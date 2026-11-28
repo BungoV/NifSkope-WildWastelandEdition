@@ -16,35 +16,39 @@ BSD License - see nifskope.h
 #include "model/nifmodel.h"
 
 #include "cellview.h"
+#include "cellstream.h"	// lane AIRPERF1 r4: the Cell Streaming row
 #include "cellsplat.h"
 #include "cellgroundlegend.h"	// lane DUNESAND3
-#include "cellfarlod.h"
+#include "features/far-lod/cellfarlod.h"
+#include "features/overlays/debugview.h"	// lane DEBUGVIEW1: Show > Debug view
 #include "cellmodpickbox.h"	// the Mods band
 #include "gl/celllights.h"
-#include "airzonepanel.h"	// lane AIRZONE1: the Air zones band
-#include "gl/cellairzone.h"	// lane AIRZONE1: the Air zones row
-#include "rtddgicell.h"	// lane RTXGI1 M2: the Ray-traced GI rows
-#include "gl/cellcull.h"	// lane SUNCELL1: the Culling row
-#include "gl/cellssr.h"	// lane CELLALL1: the SSR rows
-#include "gl/cellreflprobe.h"	// lane REFLPROBE1: the Reflection probes row
-#include "gl/cellssgi.h"
-#include "gl/cellfarground.h"	// the Far ground rows
-#include "gl/celllampshadow.h"
+#include "features/air/airzonepanel.h"	// lane AIRZONE1: the Air zones band
+#include "features/air/cellairzone.h"	// lane AIRZONE1: the Air zones row
+#include "features/gi/rtddgicell.h"	// lane RTXGI1 M2: the Ray-traced GI rows
+#include "features/near/cellcull.h"	// lane SUNCELL1: the Culling row
+#include "features/reflections/cellssr.h"	// lane CELLALL1: the SSR rows
+#include "features/reflections/cellreflprobe.h"	// lane REFLPROBE1: the Reflection probes row
+#include "features/gi/cellssgi.h"
+#include "features/far-ground/cellfarground.h"	// the Far ground rows
+#include "features/far-lod/lodpreview.h"	// lane PERFLOAD1 P8: the LOD preview rows
+#include "features/lights/celllampshadow.h"
 #include "gl/celllooks.h"
-#include "gl/cellwater.h"	// the Water row
-#include "cellaodecal.h"	// the AO decals row
-#include "gl/gametaa.h"
+#include "features/water/cellwater.h"	// the Water row
+#include "features/ao/cellaodecal.h"	// the AO decals row
+#include "features/post/gametaa.h"
 #include "gl/cellgrass.h"
-#include "gl/cellpost.h"
-#include "gl/cellbloom.h"
-#include "gl/cellfogbloom.h"
+#include "features/post/cellpost.h"
+#include "features/post/cellbloom.h"
+#include "features/post/cellfogbloom.h"
 #include "ui/widgets/wwnumberfield.h"	// the Bloom rows
 #include "ui/opencelldialog.h"	// the Load order and Cells tabs
 #include "ui/cellshowpanel.h"	// lane OPENCELLFIX1: the Show tab, the Show menu stays open
 #include "ui/widgets/wwdropdown.h"	// lane OPENCELLFIX2: the dock's one dropdown
-#include "gl/cellvolair.h"	// lane OPENCELLFIX2: the fog group's rows (notes 22)
+#include "features/air/cellvolair.h"	// lane OPENCELLFIX2: the fog group's rows (notes 22)
+#include "features/air/airlampatlas.h"	// lane MODULES1 route (a): the air's Lamp shadows row
 #include "gl/lookdevstage.h"
-#include "gl/shadowset.h"	// lane OPENCELLFIX2: the shadow group's Scene window rows (note 26)
+#include "features/shadows/shadowset.h"	// lane OPENCELLFIX2: the shadow group's Scene window rows (note 26)
 #include "wwswitch.h"
 #include "cellmodpick.h"
 #include "celledit.h"	// lane ESPWRITE2: the place mode's session and its reopen
@@ -521,6 +525,59 @@ void CellWorkspacePanel::buildUi()
 			cellFarLodTypeGroup->addAction( a );
 		}
 	}
+	// lane PERFLOAD1 P8: the LOD preview (src/features/far-lod/lodpreview.h), live, not saved; greyed when its WW_ pin is set
+	auto lodChoice = [&]( const char * name, const QString & label, const QStringList & names, int first, int cur,
+		bool pinned ) {
+		QMenu * m = showMenu->addMenu( label );
+		m->setObjectName( QLatin1String( name ) );
+		m->setEnabled( !pinned );
+		auto * grp = new QActionGroup( m );
+		grp->setExclusive( true );
+		for ( int k = 0; k < names.size(); k++ ) {
+			QAction * a = m->addAction( names.at( k ) );
+			a->setCheckable( true );
+			a->setData( first + k );
+			a->setChecked( first + k == cur );
+			grp->addAction( a );
+		}
+		return grp;
+	};
+	QActionGroup * lodLevelGroup = lodChoice( "CellWorkspaceLodLevel", tr( "LOD level" ), { tr( "Auto" ), tr( "Full" ),
+		tr( "Rep 0" ), tr( "Rep 1" ), tr( "Rep 2" ), tr( "Rep 3" ), tr( "Impostor" ) }, -1, LodPreview::force(),
+		LodPreview::pinned( "force" ) );
+	// lane LODLIVE1: one LOD level on the whole map (WW_CELL_LOD_LEVEL), rebuilt in place; the coloration row was "LOD tint"
+	QActionGroup * lodMapLevelGroup = lodChoice( "CellWorkspaceLodMapLevel", tr( "LOD map level" ), { tr( "Auto" ),
+		tr( "LOD4" ), tr( "LOD8" ), tr( "LOD16" ), tr( "LOD32" ) }, -1, LodPreview::level(), LodPreview::pinned( "level" ) );
+	QActionGroup * lodTintGroup = lodChoice( "CellWorkspaceLodTint", tr( "LOD coloration" ), { tr( "Off" ), tr( "On" ) }, 0,
+		LodPreview::tint() ? 1 : 0, LodPreview::pinned( "tint" ) );
+	QActionGroup * lodRingGroup = lodChoice( "CellWorkspaceLodRing", tr( "LOD ring" ), { tr( "All" ), tr( "Band" ),
+		tr( "LOD4" ), tr( "LOD8" ), tr( "LOD16" ), tr( "LOD32" ) }, -1, LodPreview::ring(), LodPreview::pinned( "ring" ) );
+	QActionGroup * nearGridGroup = lodChoice( "CellWorkspaceNearGrid", tr( "Near grid" ), { tr( "Follow" ), tr( "Freeze" ),
+		tr( "Off" ) }, 0, LodPreview::grid(), LodPreview::pinned( "grid" ) );
+	connect( lodTintGroup, &QActionGroup::triggered, this, [this]( QAction * a ) {
+		LodPreview::setTint( a->data().toInt() != 0 );
+		if ( glView )
+			glView->update();
+	} );
+	connect( lodRingGroup, &QActionGroup::triggered, this, [this]( QAction * a ) {
+		LodPreview::setRing( a->data().toInt() );
+		if ( glView )
+			glView->update();
+	} );
+	connect( nearGridGroup, &QActionGroup::triggered, this, [this]( QAction * a ) {
+		LodPreview::setGrid( a->data().toInt() );
+		if ( glView )
+			glView->update();
+	} );
+	// lane AIRPERF1 r4: Cell Streaming, off and back on in the running view with no reopen (off: the loaded cells stay,
+	// nothing loads or unloads; on: the block follows the camera again). WW_CELL_STREAM pins it; this session only
+	QAction * cellStreamRow = tick( showMenu, tr( "Cell Streaming" ), "CellWorkspaceCellStream", cellStreamRowOn() );
+	cellStreamRow->setEnabled( !cellStreamPinned() );
+	connect( cellStreamRow, &QAction::toggled, this, [this]( bool on ) {
+		cellStreamSetRow( on );
+		if ( glView )
+			glView->update();
+	} );
 	// lane FARDRAW1: ring 0's ground -- the baked sheet (today), live layers + shader decals, or live layers + cached pages
 	cellFarGround = showMenu->addMenu( tr( "Far ground" ) );
 	cellFarGround->setObjectName( QStringLiteral( "CellWorkspaceFarGround" ) );
@@ -554,8 +611,7 @@ void CellWorkspacePanel::buildUi()
 	}
 	section( tr( "Lighting" ), "lighting" );
 	cellLights = tick( showMenu, tr( "Cell lights" ), "CellWorkspaceCellLights", wwCellLightsOn() );
-	cellGi = tick( showMenu, tr( "Precomputed Radiance Transfer" ), "CellWorkspaceCellGi", wwCellGiOn() );	// bungo 10-27 note 12: the label only
-	/* lane RTXGI1 M2 (src/rtddgicell.h): the ray-traced GI volume in place of the baked grid where it reaches; ships Off.
+	/* lane RTXGI1 M2 (src/features/gi/rtddgicell.h): the ray-traced GI volume in place of the baked grid where it reaches; ships Off.
 	 * Live: a tick reloads the shaders (the read is a #define) and the next frame builds or frees the volume. */
 	{
 		QAction * rt = tick( showMenu, tr( "Ray-traced GI" ), "CellWorkspaceRtDdgi", rtddgiCellOn() );
@@ -567,15 +623,16 @@ void CellWorkspacePanel::buildUi()
 		} );
 	}
 	/* FIX1031B (bungo 10-31): no "Ray-traced GI cascades" picker any more: the cascades ARE the ray-traced GI; their count,
-	 * cadence and rays follow the RT quality preset below (src/rtddgicell.h rtddgiCellCascades) */
+	 * cadence and rays follow the RT quality preset below (src/features/gi/rtddgicell.h rtddgiCellCascades) */
 	/* lane RESTIRDI1 (bungo 10-29's ruling): the RT quality preset. Low = the ray-traced GI volume (as the row above), Medium =
-	 * + ReSTIR DI (ray-traced shadows for the shadow-casting lights, the 16 cube shadows off); High / Ultra = Medium for now.
+	 * + ReSTIR DI (ray-traced shadows for the shadow-casting lights, the 16 cube shadows off); High and Ultra (+ ReSTIR PT) =
+	 * Medium for now (ReSTIR GI is its own row below since RTEMIS1's toggle, bungo 11-12).
 	 * Live: a pick reloads the shaders (WW_CELL_RESTIR is a loader define); Medium and up also turn the volume on */
 	{
 		QMenu * m = showMenu->addMenu( tr( "Ray-traced quality" ) );
 		m->setObjectName( QStringLiteral( "CellWorkspaceRtPreset" ) );
 		m->setToolTip( tr( "Low: ray-traced GI only. Medium: + ReSTIR DI ray-traced shadows for the lights that cast shadows "
-			"(in place of the 16 shadow cubes). High (+ ReSTIR GI) and Ultra (+ ReSTIR PT) are Medium for now." ) );
+			"(in place of the 16 shadow cubes). High and Ultra (+ ReSTIR PT) are Medium for now." ) );
 		m->setToolTipsVisible( true );
 		QActionGroup * grp = new QActionGroup( m );
 		grp->setExclusive( true );
@@ -586,12 +643,23 @@ void CellWorkspacePanel::buildUi()
 			a->setData( k );
 			a->setChecked( k == rtddgiRtPreset() );
 			if ( k >= 2 )
-				a->setToolTip( tr( "Medium for now (ReSTIR GI / PT are planned)" ) );
+				a->setToolTip( tr( "Medium for now (ReSTIR PT is planned)" ) );
 			grp->addAction( a );
 		}
 		m->setEnabled( !rtddgiRtPresetPinned() );
 		connect( grp, &QActionGroup::triggered, this, [this]( QAction * a ) {
 			rtddgiRtPresetSet( a->data().toInt() );
+			if ( glView )
+				glView->updateShaders();
+		} );
+	}
+	/* RTEMIS1 toggle (bungo 11-12): ReSTIR GI, a traced bounce a pixel, its own row: ships Off, any RT quality while the
+	 * ray-traced GI volume runs. Live: a tick reloads the shaders (WW_CELL_RESTIRGI is a loader define) */
+	{
+		QAction * rg = tick( showMenu, tr( "ReSTIR GI" ), "CellWorkspaceRestirGi", rtddgiRestirGiOn() );
+		rg->setEnabled( !rtddgiRestirGiPinned() );
+		connect( rg, &QAction::toggled, this, [this]( bool on ) {
+			rtddgiRestirGiSetOn( on );
 			if ( glView )
 				glView->updateShaders();
 		} );
@@ -627,8 +695,9 @@ void CellWorkspacePanel::buildUi()
 			f->setEnabled( giOn && !pinned );
 		};
 		// lane PRTOFF1: without the PRT the row follows the Ray-traced GI row (the volume's sky visibility)
-		QAction * by = wwCellPrtOn() ? cellGi : showMenu->findChild<QAction *>( QStringLiteral( "CellWorkspaceRtDdgi" ) );
-		greys( by && by->isChecked() );
+		// FARWATER1 item 6: under the PRT red the old GI always draws (its row is gone), so the row is live
+		QAction * by = wwCellPrtOn() ? nullptr : showMenu->findChild<QAction *>( QStringLiteral( "CellWorkspaceRtDdgi" ) );
+		greys( wwCellPrtOn() || ( by && by->isChecked() ) );
 		if ( by )
 			connect( by, &QAction::toggled, this, greys );
 		connect( f, qOverload<double>( &QDoubleSpinBox::valueChanged ), this, [this]( double v ) {
@@ -644,7 +713,7 @@ void CellWorkspacePanel::buildUi()
 	}
 	cellFar = tick( showMenu, tr( "Far light" ), "CellWorkspaceCellFar", wwCellFarOn() );
 	// the Pass, live once a bake is relit
-	cellPass = showMenu->addMenu( tr( "Debug view" ) );	// bungo 10-27 note 13: under Precomputed Radiance Transfer
+	cellPass = showMenu->addMenu( tr( "PRT debug view" ) );	// bungo 10-27 note 13: under Precomputed Radiance Transfer (DEBUGVIEW1: renamed)
 	cellPass->setObjectName( QStringLiteral( "CellWorkspaceCellPass" ) );
 	cellPassGroup = new QActionGroup( cellPass );
 	cellPassGroup->setExclusive( true );
@@ -659,7 +728,30 @@ void CellWorkspacePanel::buildUi()
 		}
 	}
 	cellPass->setEnabled( false );
-	{	// lane RTXGI1 M2: the ray-traced GI volume's probes over the frame (src/rtddgicell.h), live; Off by default
+	{	// lane DEBUGVIEW1: the live debug views (src/features/overlays/debugview.h), Off first; WW_DEBUG_VIEW pins it
+		QMenu * m = showMenu->addMenu( tr( "Debug view" ) );
+		m->setObjectName( QStringLiteral( "CellWorkspaceDebugView" ) );
+		QActionGroup * grp = new QActionGroup( m );
+		grp->setExclusive( true );
+		const QStringList names = wwDebugViewNames();
+		for ( int k = 0; k < names.size(); k++ ) {
+			QAction * a = m->addAction( names.at( k ) );
+			a->setCheckable( true );
+			a->setData( k );
+			a->setChecked( k == wwDebugViewId() );
+			grp->addAction( a );
+		}
+		m->setEnabled( !wwDebugViewPinned() );
+		connect( grp, &QActionGroup::triggered, this, [this]( QAction * a ) {
+			const bool was = wwDebugViewShaderDefine();
+			wwDebugViewSet( a->data().toInt() );
+			if ( glView && was != wwDebugViewShaderDefine() )
+				glView->updateShaders();	// the views are the loader's WW_DEBUG_VIEWS
+			if ( glView )
+				glView->update();
+		} );
+	}
+	{	// lane RTXGI1 M2: the ray-traced GI volume's probes over the frame (src/features/gi/rtddgicell.h), live; Off by default
 		QMenu * m = showMenu->addMenu( tr( "Ray-traced GI probes" ) );
 		m->setObjectName( QStringLiteral( "CellWorkspaceRtDdgiView" ) );
 		QActionGroup * grp = new QActionGroup( m );
@@ -775,27 +867,7 @@ void CellWorkspacePanel::buildUi()
 		lookActions.append( a );
 	}
 	cellAo = tick( showMenu, tr( "Ambient Occlusion" ), "CellWorkspaceAo", wwCellAoOn() );	// note 25: no abbreviations
-	{	// lane OPENCELLFIX2 item 27 (lane SSAO2's methods): inline on the Ambient Occlusion row; a pin greys it
-		QMenu * m = showMenu->addMenu( tr( "Ambient Occlusion method" ) );
-		m->setObjectName( QStringLiteral( "CellWorkspaceAoMethod" ) );
-		auto * grp = new QActionGroup( m );
-		grp->setExclusive( true );
-		const QStringList names = { tr( "Vanilla Screen-Space Ambient Occlusion" ), tr( "Ground Truth Ambient Occlusion" ),
-			tr( "Intel Xe Ground Truth Ambient Occlusion" ), tr( "Horizon-Based Ambient Occlusion Plus" ) };
-		for ( int k = 0; k < names.size(); k++ ) {
-			QAction * a = m->addAction( names.at( k ) );
-			a->setCheckable( true );
-			a->setData( k );
-			a->setChecked( k == wwCellAoMethod() );
-			grp->addAction( a );
-		}
-		m->menuAction()->setEnabled( !wwCellAoMethodPinned() );
-		connect( grp, &QActionGroup::triggered, this, [this]( QAction * a ) {
-			wwCellAoSetMethod( a->data().toInt() );	// WW/CellAoMethod
-			if ( glView )
-				glView->update();
-		} );
-	}
+	wwAoMethodMenu( showMenu, this, [this]() { if ( glView ) glView->update(); } );	// lane MODULES1: src/features/ao/aomenu.cpp
 	cellAoDecal = tick( showMenu, tr( "Ambient occlusion decals" ), "CellWorkspaceAoDecals", aoDecalOn() );
 	cellSpecOcc = tick( showMenu, tr( "Sky specular occlusion" ), "CellWorkspaceSkySpecOcc", wwCellSpecOccOn() );	// lane SPECOCC1
 	cellSpecOcc->setEnabled( !wwCellSpecOccPinned() );
@@ -807,7 +879,7 @@ void CellWorkspacePanel::buildUi()
 	 * visibility, smoothing, out of walls). The actions stay, off the menu, for their slots. Emittance in bounce light and
 	 * Sky specular occlusion stay: the ray-traced GI's soup and its sky visibility take them. */
 	if ( !wwCellPrtOn() ) {
-		for ( QAction * a : { cellGi, cellFar, cellPass->menuAction(), cellGiGpu, cellEmissiveGrid, cellAoDecal } )
+		for ( QAction * a : { cellFar, cellPass->menuAction(), cellGiGpu, cellEmissiveGrid, cellAoDecal } )
 			showMenu->removeAction( a );
 		for ( QAction * a : lookActions ) {
 			const WwLook l = WwLook( a->data().toInt() );
@@ -839,7 +911,7 @@ void CellWorkspacePanel::buildUi()
 	cellSsr = tick( showMenu, tr( "Screen-Space Reflections" ), "CellWorkspaceSsr", wwCellSsrOn() );	// note 15: labels only
 	if ( wwCellSsrExteriorOn() != wwCellSsrOn() )
 		wwCellSsrRowSet( wwCellSsrOn() );	// note 20: one row sets both halves; an old split takes the row's state
-	// lane FIX1101A (src/gl/waterpreset.h): the water look's four GPU steps; Ultra (the default) = every water row as it ships
+	// lane FIX1101A (src/features/water/waterpreset.h): the water look's four GPU steps; Ultra (the default) = every water row as it ships
 	cellWaterQ = showMenu->addMenu( tr( "Water quality" ) );
 	cellWaterQ->setObjectName( QStringLiteral( "CellWorkspaceWaterQuality" ) );
 	cellWaterQGroup = new QActionGroup( cellWaterQ );
@@ -1088,9 +1160,35 @@ void CellWorkspacePanel::buildUi()
 	};
 	liveTick( "CellWorkspaceVolAir", tr( "Improved Volumetric Fog" ), "volAir", &wwVolAirOn, &wwVolAirSetOn );
 	liveTier( "CellWorkspaceFarAir", tr( "Far air" ), "farAir", &wwVolAirFarTier, &wwVolAirSetFarTier );
+	{	// lane MODULES1 route (a): how the air's lamps find their walls; live (read each frame), the pin WW_CELL_AIR_LAMPVIS wins
+		QMenu * m = groupsMenu->addMenu( tr( "Lamp shadows" ) );
+		m->setObjectName( QStringLiteral( "CellWorkspaceAirLampVis" ) );
+		m->setEnabled( !wwAirLampVisPinned() );
+		auto * grp = new QActionGroup( m );
+		grp->setExclusive( true );
+		const QStringList names = { tr( "Atlas" ), tr( "Ray traced" ), tr( "Probe walk" ) };
+		for ( int k = 0; k < names.size(); k++ ) {
+			QAction * a = m->addAction( names.at( k ) );
+			a->setCheckable( true );
+			a->setData( k );
+			a->setChecked( k == wwAirLampVisChoice() );
+			grp->addAction( a );
+		}
+		connect( grp, &QActionGroup::triggered, this, [this]( QAction * a ) {
+			wwAirLampVisSetChoice( a->data().toInt() );
+			wwLiveChanged( QStringLiteral( "airLampVis" ) );
+			if ( glView )
+				glView->update();
+		} );
+		wwLiveWatch( m, QStringLiteral( "airLampVis" ), [grp]() {
+			for ( QAction * a : grp->actions() )
+				if ( a->data().toInt() == wwAirLampVisChoice() && !a->isChecked() )
+					a->setChecked( true );
+		} );
+	}
 	liveTick( "CellWorkspaceVolPart", tr( "Particles" ), "volPart", &wwVolPartOn, &wwVolPartSetOn );
 	liveTick( "CellWorkspaceFogDrift", tr( "Drift" ), "fogDrift", &wwVolAirDriftOn, &wwVolAirSetDriftOn );
-	{	// lane AIRZONE1 (src/gl/cellairzone.h): the hand-placed volumes; ships Off. The read is a #define: a tick reloads the shaders
+	{	// lane AIRZONE1 (src/features/air/cellairzone.h): the hand-placed volumes; ships Off. The read is a #define: a tick reloads the shaders
 		QAction * az = tick( groupsMenu, tr( "Air zones" ), "CellWorkspaceAirZones", wwAirZonesOn() );
 		az->setEnabled( !wwAirZonesPinned() );
 		connect( az, &QAction::toggled, this, [this]( bool on ) {
@@ -1136,26 +1234,7 @@ void CellWorkspacePanel::buildUi()
 		&wwShadowSetContactTier );
 	liveTier( "CellWorkspaceTerrainShadows", tr( "Terrain shadows" ), "terrainShadows", &wwShadowTerrainTier,
 		&wwShadowSetTerrainTier );
-	{	// the AO quality tier (src/gl/cellaomethod.h); the built-in presets pick it by name; live
-		QMenu * m = groupsMenu->addMenu( tr( "Ambient Occlusion quality" ) );
-		m->setObjectName( QStringLiteral( "CellWorkspaceAoQuality" ) );
-		auto * grp = new QActionGroup( m );
-		grp->setExclusive( true );
-		const QStringList names = { tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) };
-		for ( int k = 0; k < names.size(); k++ ) {
-			QAction * a = m->addAction( names.at( k ) );
-			a->setCheckable( true );
-			a->setData( k );
-			a->setChecked( k == wwCellAoQuality() );
-			grp->addAction( a );
-		}
-		m->menuAction()->setEnabled( !wwCellAoQualityPinned() );
-		connect( grp, &QActionGroup::triggered, this, [this]( QAction * a ) {
-			wwCellAoSetQuality( a->data().toInt() );	// WW/CellAoQuality
-			if ( glView )
-				glView->update();
-		} );
-	}
+	wwAoQualityMenu( groupsMenu, this, [this]() { if ( glView ) glView->update(); } );	// lane MODULES1: src/features/ao/aomenu.cpp
 	liveTick( "CellWorkspaceShadowRules", tr( "Fusion Shaders shadow rules" ), "shadowPar",
 		[]() { return wwShadowParMask() != 0; }, []( bool on ) { wwShadowSetParMask( on ? WwParAll : 0 ); } );
 	if ( showButton )
@@ -1259,11 +1338,8 @@ void CellWorkspacePanel::buildUi()
 		head( V, "CellWorkspaceTemporalAa", "", -1, false, QStringList(), tr( "Temporal Anti-Aliasing" ) );	// round 4: Title Case
 		rows.last().overriddenBy = QStringLiteral( "CellWorkspaceModernTaa" );	// gametaa.cpp: a Modern tier replaces it
 		// Fusion Shaders
-		if ( wwCellPrtOn() )
-			head( F, "CellWorkspaceCellGi", "", -1, false,
-				{ QStringLiteral( "CellWorkspaceSkyVisRow" ), QStringLiteral( "CellWorkspaceCellPass" ) } );
-		else	// lane PRTOFF1: the GI group's row is the Ray-traced GI's; the PRT's rows below are off the menu (not drawn)
-			head( F, "CellWorkspaceRtDdgi", "", -1, false, { QStringLiteral( "CellWorkspaceSkyVisRow" ) } );
+		// lane PRTOFF1: the GI group's row is the Ray-traced GI's (FARWATER1 item 6: the PRT row is gone, also under its red)
+		head( F, "CellWorkspaceRtDdgi", "", -1, false, { QStringLiteral( "CellWorkspaceSkyVisRow" ) } );
 		rows.last().heavy = true;	// built-in Low: off (PRTP bounce light)
 		look( WwLook::ProbeShare, tr( "Probe sharing" ) );
 		look( WwLook::ProbeShareWide, tr( "Wide probe sharing" ) );
@@ -1312,6 +1388,7 @@ void CellWorkspacePanel::buildUi()
 		look( WwLook::GroundFogDerived, tr( "Ground layer from weather" ) );
 		kid( "", tr( "Far air" ), "CellWorkspaceFarAir", 0, true );
 		rows.last().heavy = true;
+		kid( "", tr( "Lamp shadows" ), "CellWorkspaceAirLampVis", -1, true );	// lane MODULES1 route (a)
 		kid( "CellWorkspaceVolPart", tr( "Particles" ) );
 		rows.last().heavy = true;
 		kid( "CellWorkspaceFogDrift", tr( "Drift" ) );
@@ -1330,10 +1407,16 @@ void CellWorkspacePanel::buildUi()
 		look( WwLook::WaterRefl, tr( "Reflections" ) );
 		look( WwLook::WaterGlint, tr( "Sun glare" ) );
 		look( WwLook::WaterOcean, tr( "Ocean waves" ) );
+		look( WwLook::EndlessSea, tr( "Endless sea" ) );	// lane FARSEA1: the sea past the bake, live
 		head( F, "CellWorkspaceFarLod", "", -1, false, QStringList(), tr( "LOD" ) );	// note 21 + 26b: one LOD group
 		kid( "", tr( "Source" ), "CellWorkspaceFarLodType" );
 		kid( "", tr( "Terrain" ), "CellWorkspaceFarGround" );
 		kid( "", tr( "Terrain pages" ), "CellWorkspaceFarGroundPages" );
+		kid( "", tr( "LOD level" ), "CellWorkspaceLodLevel" );	// lane PERFLOAD1 P8: the LOD preview
+		kid( "", tr( "LOD tint" ), "CellWorkspaceLodTint" );
+		kid( "", tr( "LOD ring" ), "CellWorkspaceLodRing" );
+		kid( "", tr( "Near grid" ), "CellWorkspaceNearGrid" );
+		kid( "CellWorkspaceCellStream", tr( "Cell Streaming" ) );	// lane AIRPERF1 r4
 		look( WwLook::BtoSway, tr( "Game trees sway" ) );
 		// LATE ITEM 25 (bungo 11-01): no menu row for the bake's channels: our LOD rendering always draws them
 		// (WwLook::FarLodAo / FarLodSky stay in the table only for the debug pins WW_LODL_AO=0 / WW_LODL_SKY=0)
@@ -1355,11 +1438,11 @@ void CellWorkspacePanel::buildUi()
 	QHBoxLayout * pl = new QHBoxLayout( prtpRow );
 	pl->setContentsMargins( 0, 0, 0, 0 );
 	pl->setSpacing( 4 );
-	// lane VOLVIEW2: the probes, their links, the rooms, groups and thresholds (src/gl/cellvolumeview.h) under one tick
+	// lane VOLVIEW2: the probes, their links, the rooms, groups and thresholds (src/features/gi/cellvolumeview.h) under one tick
 	probesShow = new QCheckBox( tr( "PRTP Debug View" ), prtpRow );
 	probesShow->setObjectName( QStringLiteral( "CellWorkspaceProbesShow" ) );
 	probesShow->setChecked( QSettings().value(
-		QString( "%1/probes" ).arg( QLatin1String( CELL_SHOW_GROUP ) ), true ).toBool() );
+		QString( "%1/probes" ).arg( QLatin1String( CELL_SHOW_GROUP ) ), false ).toBool() );	// MODULES1 item 6: off by default
 	probesPlace = new QPushButton( tr( "Place" ), prtpRow );
 	probesPlace->setObjectName( QStringLiteral( "CellWorkspaceProbesPlace" ) );
 	probesPlace->setStyleSheet( wwBoxedButtonQss( QStringLiteral( "3px 10px" ) ) );
@@ -1577,12 +1660,6 @@ void CellWorkspacePanel::buildUi()
 		if ( glView )
 			glView->update();
 	} );
-	// the bounce of the last bake, drawn while Cell lights is on
-	connect( cellGi, &QAction::toggled, this, [this]( bool on ) {
-		wwCellGiSetOn( on );
-		if ( glView )
-			glView->update();
-	} );
 	// a shader switch (the far sectors load with the cell)
 	connect( cellFar, &QAction::toggled, this, [this]( bool on ) {
 		wwCellFarSetOn( on );
@@ -1615,6 +1692,26 @@ void CellWorkspacePanel::buildUi()
 		say( tr( "rebuilding %1 ..." ).arg( QFileInfo( g_path ).fileName() ), false );
 		emit reopenRequested( g_path );
 	} );
+	// lane PERFLOAD1 P8: the far trees take the forced level per frame; the far object rows at a far rebuild in place
+	connect( lodLevelGroup, &QActionGroup::triggered, this, [this, liveFirst]( QAction * a ) {
+		const int slot = LodPreview::objectSlot();
+		LodPreview::setForce( a->data().toInt() );
+		if ( glView )
+			glView->update();
+		if ( LodPreview::objectSlot() == slot || syncing || g_path.isEmpty() || !cellFarLodWanted() )
+			return;
+		if ( !liveFirst() )
+			say( tr( "LOD level: the far objects take it at the next far build (no reopen)" ), false );
+	} );
+	connect( lodMapLevelGroup, &QActionGroup::triggered, this, [this, liveFirst]( QAction * a ) {	// lane LODLIVE1
+		LodPreview::setLevel( a->data().toInt() );
+		if ( glView )
+			glView->update();
+		if ( syncing || g_path.isEmpty() || !cellFarLodWanted() )
+			return;
+		if ( !liveFirst() )
+			say( tr( "LOD map level: the far LOD takes it at the next far build (no reopen)" ), false );
+	} );
 	connect( cellFarLod, &QAction::toggled, this, [this, liveFirst]( bool on ) {
 		cellFarLodSetWanted( on );
 		if ( syncing || g_path.isEmpty() )
@@ -1645,7 +1742,7 @@ void CellWorkspacePanel::buildUi()
 		emit reopenRequested( g_path );
 	} );
 
-	// ---- lane AIRZONE1: the hand-placed volumes (src/airzonepanel.h), under PRTP on the Display tab
+	// ---- lane AIRZONE1: the hand-placed volumes (src/features/air/airzonepanel.h), under PRTP on the Display tab
 	page = box( showL, "CellWorkspaceAirZones", 0 );
 	page->addWidget( new AirZonePanel( this ) );
 

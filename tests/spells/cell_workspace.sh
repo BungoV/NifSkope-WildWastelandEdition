@@ -1,4 +1,5 @@
 #!/bin/bash
+export WW_CELL_STREAM="${WW_CELL_STREAM:-0}"	# AIRPERF1 r4: this harness opens a fixed block (streaming is the default now)
 #
 # lane BAKEBLOCK1 (block rule): the cell is asked n=1; the panel's Bake loads the 5x5 + far LOD by itself.
 #
@@ -96,7 +97,7 @@ newer=1
 for s in src/cellworkspace.cpp src/cellworkspace.h src/cellworkspacetest.cpp \
          src/cellrefs.cpp src/cellrefs.h src/cellview.cpp src/cellclick.cpp \
          src/esmdata.cpp src/nifskope.cpp src/nifskope_ui.cpp src/nifskope.h \
-         src/probebake.cpp src/probealbedo.cpp src/probeplace.cpp; do
+         src/features/gi/probebake.cpp src/features/gi/probealbedo.cpp src/features/gi/probeplace.cpp; do
 	if [ ! -f "$REPO/$s" ] || [ "$REPO/$s" -nt "$EXE" ]; then
 		say "  $s is missing or NEWER than the exe"
 		newer=0

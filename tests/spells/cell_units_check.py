@@ -19,12 +19,13 @@ ALLOW = {
     ('cellbloom.cpp', 'kUnitA'), ('cellbloom.cpp', 'kUnitB'),
     ('cellhdr.cpp', 'kSrcUnit'), ('cellhdr.cpp', 'kFogBloomUnit'), ('cellfogbloom.cpp', 'kDepthUnit'),
     ('cellpost.cpp', 'kUnitCur'), ('cellpost.cpp', 'kUnitBlur'), ('cellpost.cpp', 'kUnitDepth'), ('cellpost.cpp', 'kUnitMv'),
+    ('cellpost.cpp', 'kUnitNear'),	# MODULES1: DOFLENS1's lens near layer, the same own-program pass as kUnitCur
     ('gametaa.cpp', 'kUnitCur'), ('gametaa.cpp', 'kUnitHist'), ('gametaa.cpp', 'kUnitMv'), ('gametaa.cpp', 'kUnitDepth'),
 }
 ENTRY = re.compile(r'^\s*constexpr int (\w+) = (\d+);', re.M)
 KALL = re.compile(r'kAll\[\] = \{([^}]*)\}', re.S)
 LIT_CONST = re.compile(r'constexpr int ((?:\w+ = \d+,\s*)*\w+ = \d+);')
-LIT_LIMIT = re.compile(r'\bunits\s*>\s*\d+')
+LIT_LIMIT = re.compile(r'\bunits\s*>\s*\d+(?![.\d])')	# MODULES1: a float (lodgen's `units > 0.0f`) is a world size
 
 
 def judge_table(text):
@@ -78,6 +79,11 @@ def main():
     for f in sorted(os.listdir(gl)):
         if f.endswith(('.cpp', '.h')) and f != 'cellunits.h':
             files[f] = open(os.path.join(gl, f), encoding='utf-8', errors='replace').read()
+    feat = os.path.join(root, 'src', 'features')	# MODULES1: the sources moved into the modules
+    for m in sorted(os.listdir(feat)) if os.path.isdir(feat) else []:
+        for f in sorted(os.listdir(os.path.join(feat, m))):
+            if f.endswith(('.cpp', '.h')) and f not in files:
+                files[f] = open(os.path.join(feat, m, f), encoding='utf-8', errors='replace').read()
 
     units, tbad = judge_table(table)
     print('  T  ' + ('PASS' if not tbad else 'FAIL') + '  ' + ', '.join(f'{n} {v}' for n, v in units))

@@ -33,7 +33,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "glshape.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 #include "cellsplat.h"	// lane TERRBLEND1: wwCellLandIs
-#include "gl/cellbindless.h"	// lane BINDLESS2
+#include "features/near/cellbindless.h"	// lane BINDLESS2
+#include "gl/wwuploadcap.h"	// lane EMPTY240 R4-1: a mesh left for the next paint
 
 #include "gl/controllers.h"
 #include "gl/glscene.h"
@@ -41,9 +42,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "io/material.h"
 #include "gl/renderer.h"
 #include "gl/celllights.h"
-#include "gl/cellwater.h"	// lane WATER1
-#include "gl/cellfxlit.h"	// lane FXRES1: wwCellFxRoomLit
-#include "gl/cellvolair.h"	// lane TREELEAF4: wwVolPartOn
+#include "features/water/cellwater.h"	// lane WATER1
+#include "features/lights/cellfxlit.h"	// lane FXRES1: wwCellFxRoomLit
+#include "features/air/cellvolair.h"	// lane TREELEAF4: wwVolPartOn
 #include "gl/glmesh.h"
 #include "gl/gltex.h"	// lane TREELEAF2: TexCache::wwCovArmed
 #include "gl/wwleafcov.h"	// lane TREELEAF2
@@ -841,12 +842,29 @@ bool Shape::wwDecalDrawsFirst() const
 {
 	// lane FXD1: the game draws its decals before its sorted blended pass. Red control WW_CELL_FXD_RED=late: never
 	WW_SWITCH_STATIC( bool, late, wwEnv( "WW_CELL_FXD_RED" ) == "late" );
-	return surfaceDecal && drawInSecondPass && !late && wwCellLightsWanted( scene );
+	/* AIRPERF1 round 3: the effect shader's decals too (a wall stain model with a .bgem, Decal flag). They stayed in
+	 * the blended pass in bucket order, so a stain painted over the mist cards between it and the eye: a dark, clear
+	 * panel in the mist. Red WW_CELL_FXDECAL_RED=late: the effect decals stay in the blended pass. */
+	WW_SWITCH_STATIC( bool, fxLate, wwEnv( "WW_CELL_FXDECAL_RED" ).trimmed() == "late" );
+	if ( !( surfaceDecal || effectDecal ) || !drawInSecondPass || late || !wwCellLightsWanted( scene ) )
+		return false;
+	if ( effectDecal && !surfaceDecal ) {
+		static QSet<QString> told;	// once per material and rule
+		const QString key = bsesp->materialFileName() + ( fxLate ? "|late" : "|first" );
+		if ( !told.contains( key ) ) {
+			told.insert( key );
+			fprintf( stderr, "decal order: effect decal %s (shape %d) -> %s (red WW_CELL_FXDECAL_RED=late)\n",
+				bsesp->materialFileName().isEmpty() ? "(material in the NIF)" : qPrintable( bsesp->materialFileName() ),
+				int( id() ), fxLate ? "in the blended pass, bucket order (red)" : "with the decals, before the water and the blended pass" );
+		}
+		return !fxLate;
+	}
+	return true;
 }
 
 bool Shape::wwWaterDraws() const
 {
-	// lane WATER1: a registered water surface, drawn by src/gl/cellwater.h while the Cell lights row is on
+	// lane WATER1: a registered water surface, drawn by src/features/water/cellwater.h while the Cell lights row is on
 	return wwCellWaterWanted( scene, id() );
 }
 
@@ -857,7 +875,7 @@ bool Shape::wwFxSoftCard() const
 
 bool Shape::wwFxResSoft() const
 {
-	// lane FXRES1 (src/gl/cellfxres.h): the effects the soft fade reads the opaque depth for; the layer keeps no depth
+	// lane FXRES1 (src/features/particles/cellfxres.h): the effects the soft fade reads the opaque depth for; the layer keeps no depth
 	return bsesp && !bslsp && bsesp->soft && bsesp->falloff.softDepth > 0.0f && drawInSecondPass && !effectDecal
 		&& !surfaceDecal && !depthWrite && !wwCellFxRoomLit( scene, id(), true );
 }
@@ -942,7 +960,7 @@ void Shape::updateShader()
 		depthWrite = bssp->depthWrite;
 		isDoubleSided = bssp->isDoubleSided;
 		isVertexAlphaAnimation = bssp->isVertexAlphaAnimation;
-		/* lane TREECROWN1: a far-LOD tree bucket (src/lodinative.cpp, "FarLOD r<i> ...") stores its wind weight
+		/* lane TREECROWN1: a far-LOD tree bucket (src/features/far-lod/lodinative.cpp, "FarLOD r<i> ...") stores its wind weight
 		 * in vertex alpha and says so with the NIF Tree_Anim bit, but its .bgsm (a LOD material, Tree off) won
 		 * here, so the weight became OPACITY: ElmYwLOD leaves under weight 90/255 failed the alpha test and the
 		 * crown went missing. WW_CELL_FARLOD_RED=bgsmtree is the old path, the red control. */
@@ -967,7 +985,7 @@ void Shape::setUniforms( NifSkopeOpenGLContext::Program * prog ) const
 		scene->renderer->updateBoneTransforms( boneTransforms.data(), boneTransforms.size() / 3 );
 
 	const Transform &	v = viewTrans();
-	if ( prog->wwBindless ) {	// lane BINDLESS2: the matrices go to the draw's row (src/gl/cellbindless.h)
+	if ( prog->wwBindless ) {	// lane BINDLESS2: the matrices go to the draw's row (src/features/near/cellbindless.h)
 		WwBl::setMatrices( v.rotation.data(), v.toMatrix4().data() );
 	} else {
 		prog->uni3m( "normalMatrix", v.rotation );
@@ -1060,7 +1078,12 @@ bool Shape::bindShape() const
 	if ( !h ) [[unlikely]]
 		return false;
 
+	WwUp::st().meshDeferredHit = false;
 	context->bindShape( *h, vertexAttrs, triangles.constData() );
+	if ( WwUp::st().meshDeferredHit ) [[unlikely]] {	// lane EMPTY240 R4-1: over the paint's upload budget
+		WwUp::st().meshDeferredHit = false;
+		return false;
+	}
 
 	return true;
 }

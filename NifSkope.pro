@@ -190,13 +190,13 @@ HEADERS += \
 	src/gl/BSMesh.h \
 	src/gl/bsshape.h \
 	src/gl/controllers.h \
-	src/gl/psyslive.h \
+	src/features/particles/psyslive.h \
 	src/gl/glcontext.hpp \
 	src/gl/glcontroller.h \
 	src/gl/glmarker.h \
 	src/gl/glmesh.h \
 	src/gl/glnode.h \
-	src/gl/glparticles.h \
+	src/features/particles/glparticles.h \
 	src/gl/glproperty.h \
 	src/gl/glscene.h \
 	src/gl/glshape.h \
@@ -234,101 +234,123 @@ HEADERS += \
 	src/gl/renderer.h \
 	src/gl/scenelighting.h \
 	src/gl/lookdevstage.h \
-	src/gl/sunshadow.h \
-	src/gl/shadowset.h \
-	src/gl/skyephem.h \
-	src/gl/skyplace.h \
-	src/gl/skyplacerun.h \
-	src/gl/cellsunlit.h \
-	src/gl/preciproof.h \
-	src/gl/rainwetlaw.h \
-	src/gl/skydisc.h \
-	src/gl/fxparity.h \
-	src/gl/fxparityrules.h \
-	src/gl/gametaa.h \
-	src/gl/taainputs.h \
+	src/features/shadows/sunshadow.h \
+	src/features/shadows/shadowset.h \
+	src/features/sky/skyephem.h \
+	src/features/sky/skyplace.h \
+	src/features/sky/skyplacerun.h \
+	src/features/sky/cellsunlit.h \
+	src/features/weather/preciproof.h \
+	src/features/weather/rainwetlaw.h \
+	src/features/sky/skydisc.h \
+	src/features/particles/fxparity.h \
+	src/features/particles/fxparityrules.h \
+	src/features/post/gametaa.h \
+	src/features/post/taainputs.h \
 	src/gl/campath.h \
 	src/gl/celllights.h \
-	src/gl/cellcluster.h \
-	src/gl/cellflickclock.h \
-	src/gl/cellclustergl.h \
-	src/gl/cellfxlit.h \
+	src/features/lights/celllights_p.h \
+	src/features/lights/lights.h \
+	src/features/lights/cellcluster.h \
+	src/features/lights/cellflickclock.h \
+	src/features/lights/cellclustergl.h \
+	src/features/lights/cellfxlit.h \
 	src/gl/fxroomrule.h \
-	src/gl/celllensflare.h \
-	src/gl/cellprecip.h \
-	src/gl/precipmath.h \
-	src/gl/precipspec.h \
+	src/features/post/celllensflare.h \
+	src/features/weather/cellprecip.h \
+	src/features/weather/precipmath.h \
+	src/features/weather/precipspec.h \
 	src/gl/progcachekeep.h \
-	src/gl/cellcull.h \
-	src/gl/cellumbra.h \
-	src/gl/cellwater.h \
-	src/gl/cellocean.h \
-	src/gl/oceanspectrum.h \
-	src/gl/cellwatergi.h \
-	src/gl/cellwaterinfo.h \
-	src/gl/cellunderwater.h \
+	src/features/near/cellcull.h \
+	src/features/near/cellpcmb.h \
+	src/features/near/cellpcmbload.h \
+	src/features/near/cellshadowocc.h \
+	src/features/near/cellumbra.h \
+	src/features/water/cellwater.h \
+	src/features/water/endlesssea.h \
+	src/features/water/cellocean.h \
+	src/features/water/oceanspectrum.h \
+	src/features/gi/cellwatergi.h \
+	src/features/water/cellwaterinfo.h \
+	src/features/water/cellunderwater.h \
 	src/gl/cellgrass.h \
-	src/gl/cellpost.h \
-	src/gl/cellhdr.h \
-	src/gl/cellvrs.h \
-	src/gl/cellfxres.h \
-	src/gl/cellbloom.h \
-	src/gl/cellfogbloom.h \
-	src/gl/atmosphere.h \
-	src/gl/cloudmap.h \
-	src/gl/weatherrecx.h \
-	src/gl/weatherrecxmath.h \
-	src/gl/cloudnoise.h \
-	src/gl/cloudvol.h \
-	src/gl/cloudshadow.h \
-	src/gl/cloudshadowmath.h \
-	src/gl/cloudfly.h \
-	src/gl/cloudflymath.h \
-	src/gl/cloudvolmath.h \
-	src/gl/atmomath.h \
-	src/gl/cellprobeview.h \
-	src/gl/cellvolumeview.h \
-	src/gl/cellssr.h \
-	src/gl/cellreflprobe.h \
-	src/gl/cellreflcam.h \
-	src/gl/cellssgi.h \
-	src/gl/cellssgiplan.h \
-	src/gl/contactlines.h \
-	src/gl/celllampshadow.h \
+	src/features/post/cellpost.h \
+	src/features/exposure/cellhdr.h \
+	src/features/exposure/exposure.h \
+	src/features/exposure/physunits.h \
+	src/features/near/cellvrs.h \
+	src/features/particles/cellfxres.h \
+	src/features/post/cellbloom.h \
+	src/features/vkframe/vkframe.h \
+	src/features/vkframe/vkframegraph.h \
+	src/features/vkframe/vkpresent.h \
+	src/features/post/cellfogbloom.h \
+	src/features/sky/atmosphere.h \
+	src/features/clouds/cloudmap.h \
+	src/features/weather/weatherrecx.h \
+	src/features/weather/wxoverride.h \
+	src/features/weather/weatherrecxmath.h \
+	src/features/weather/weathergen.h \
+	src/features/clouds/cloudnoise.h \
+	src/features/clouds/cloudvol.h \
+	src/features/clouds/cloudshadow.h \
+	src/features/clouds/cloudshadowmath.h \
+	src/features/clouds/cloudfusionlaw.h \
+	src/features/clouds/cloudfly.h \
+	src/features/clouds/cloudflymath.h \
+	src/features/clouds/cloudvolmath.h \
+	src/features/clouds/cloudrecx14math.h \
+	src/features/sky/atmomath.h \
+	src/features/gi/cellprobeview.h \
+	src/features/gi/cellvolumeview.h \
+	src/features/reflections/cellssr.h \
+	src/features/reflections/cellreflprobe.h \
+	src/features/reflections/cellreflcam.h \
+	src/features/gi/cellssgi.h \
+	src/features/gi/cellssgiplan.h \
+	src/features/shadows/contactlines.h \
+	src/features/lights/celllampshadow.h \
+	src/features/lights/lightmeas.h \
+	src/features/overlays/debugview.h \
 	src/gl/celllooks.h \
-	src/gl/cellnifxlights.h \
-	src/gl/cellaodecalgl.h \
-	src/gl/cellvolair.h \
+	src/features/lights/cellnifxlights.h \
+	src/features/ao/cellaodecalgl.h \
+	src/features/air/cellvolair.h \
+	src/features/air/airlampatlas.h \
 	src/gl/fogterrain.h \
-	src/gl/cellpasstime.h \
+	src/features/shared/cellpasstime.h \
+	src/features/shared/wwtelemetry.h \
+	src/features/ao/ao.h \
 	src/gl/geokeepclock.h \
 	src/gl/streamtexpool.h \
 	src/gl/texgrave.h \
-	src/gl/cellqueue.h \
-	src/gl/celldrawpacket.h \
-	src/gl/cellbindless.h \
-	src/gl/cellbindlesspool.h \
-	src/gl/cellbindlessreopen.h \
-	src/gl/cellgpucull.h \
-	src/gl/cellfarinst.h \
-	src/gl/cellfarground.h \
-	src/gl/cellfgsched.h \
+	src/features/near/cellqueue.h \
+	src/features/near/celldrawpacket.h \
+	src/features/near/cellbindless.h \
+	src/features/near/cellbindlesspool.h \
+	src/features/near/cellbindlessreopen.h \
+	src/features/near/cellgpucull.h \
+	src/features/far-lod/cellfarinst.h \
+	src/features/far-ground/cellfarground.h \
+	src/features/far-ground/cellfgsched.h \
 	src/gl/cellunits.h \
 	src/ui/scenewindow.h \
-	src/gl/impostordraw.h \
-	src/impostoroct.h \
-	src/impostorcard.h \
-	src/impostorchunk.h \
-	src/impostorpreviewtest.h \
+	src/ui/scenewxrows.h \
+	src/ui/livepanel.h \
+	src/features/far-lod/impostordraw.h \
+	src/features/far-lod/impostoroct.h \
+	src/features/far-lod/impostorcard.h \
+	src/features/far-lod/impostorchunk.h \
+	src/features/far-lod/impostorpreviewtest.h \
 	src/io/material.h \
 	src/io/pbrmfile.h \
 	src/io/pbrmresolve.h \
 	src/io/nifxfile.h \
-	src/io/nifxlights.h \
-	src/io/lodmfile.h \
-	src/io/lodvfile.h \
-	src/io/loddecal.h \
-	src/terrainpreview.h \
+	src/features/lights/nifxlights.h \
+	src/features/far-lod/lodmfile.h \
+	src/features/far-lod/lodvfile.h \
+	src/features/far-lod/loddecal.h \
+	src/features/far-ground/terrainpreview.h \
 	src/io/MeshFile.h \
 	src/io/nifstream.h \
 	src/lib/importex/3ds.h \
@@ -386,7 +408,7 @@ HEADERS += \
 	src/xml/nifexpr.h \
 	src/xml/xmlconfig.h \
 	src/animgraph.h \
-	src/bakegeom.h \
+	src/features/gi/bakegeom.h \
 	src/bsamodel.h \
 	src/freezeanim.h \
 	src/gamemanager.h \
@@ -400,26 +422,26 @@ HEADERS += \
 	src/shortcutregistry.h \
 	src/skeletontools.h \
 	src/starterscene.h \
-	src/btdterrain.h \
+	src/features/far-ground/btdterrain.h \
 	src/esmdata.h \
-	src/esmwater.h \
-	src/esmweather.h \
+	src/features/water/esmwater.h \
+	src/features/weather/esmweather.h \
 	src/recx.h \
-	src/lodgen.h \
-	src/lodgenao.h \
-	src/lodgenchunkpass.h \
-	src/lodgengpu.h \
-	src/lodgenloadorder.h \
-	src/lodbfile.h \
-	src/lodgenlayout.h \
-	src/lodgenparallel.h \
+	src/features/far-lod/lodgen.h \
+	src/features/far-lod/lodgenao.h \
+	src/features/far-lod/lodgenchunkpass.h \
+	src/features/far-lod/lodgengpu.h \
+	src/features/far-lod/lodgenloadorder.h \
+	src/features/far-lod/lodbfile.h \
+	src/features/far-lod/lodgenlayout.h \
+	src/features/far-lod/lodgenparallel.h \
 	src/nifparsestress.h \
-	src/lodtfile.h \
-	src/lodofile.h \
-	src/lodifile.h \
-	src/lodpfile.h \
-	src/lodpplace.h \
-	src/lodpbake.h \
+	src/features/far-lod/lodtfile.h \
+	src/features/far-lod/lodofile.h \
+	src/features/far-lod/lodifile.h \
+	src/features/far-lod/lodpfile.h \
+	src/features/far-lod/lodpplace.h \
+	src/features/far-lod/lodpbake.h \
 	src/cellpick.h \
 	src/cellclick.h \
 	src/cellground.h \
@@ -428,79 +450,86 @@ HEADERS += \
 	src/cellpanel.h \
 	src/cellpicktest.h \
 	src/cellview.h \
-	src/cellfarlod.h \
+	src/features/far-lod/cellfarlod.h \
 	src/cellmodpick.h \
 	src/cellmodpickbox.h \
 	src/cellmodsource.h \
-	src/cellfarvanilla.h \
-	src/cellfarhide.h \
+	src/features/far-lod/cellfarvanilla.h \
+	src/features/far-lod/cellfarhide.h \
+	src/features/far-lod/treeladder.h \
+	src/features/far-lod/lodpreview.h \
 	src/cellmesh.h \
 	src/cellspeed.h \
 	src/cellstream.h \
+	src/cellstreamrule.h \
 	src/cellstreamtex.h \
 	src/cellspawn.h \
 	src/cellcambounds.h \
 	src/celltexahead.h \
+	src/wwhwuse.h \
 	src/cellmodelahead.h \
-	src/probealbedo.h \
-	src/probebake.h \
-	src/pgi_format.h \
-	src/pgiwrite.h \
-	src/probefar.h \
-	src/probeincr.h \
-	src/probebvh.h \
-	src/bakert.h \
-	src/rtddgi.h \
-	src/reflcensus.h \
-	src/reflcensuscli.h \
-	src/rtddgimath.h \
-	src/rtddgi/rtddgi_gpu.h \
-	src/rtddgicell.h \
-	src/airzone.h \
-	src/airzonemath.h \
-	src/airzonepanel.h \
+	src/features/gi/probealbedo.h \
+	src/features/gi/probebake.h \
+	src/features/gi/pgi_format.h \
+	src/features/gi/pgiwrite.h \
+	src/features/gi/probefar.h \
+	src/features/gi/probeincr.h \
+	src/features/gi/probebvh.h \
+	src/features/gi/bakert.h \
+	src/features/gi/rtddgi.h \
+	src/features/reflections/reflcensus.h \
+	src/features/reflections/reflcensuscli.h \
+	src/features/gi/rtddgimath.h \
+	src/features/gi/rtddgi/rtddgi_gpu.h \
+	src/features/gi/rtddgicell.h \
+	src/features/gi/rttraceset.h \
+	src/features/gi/rtfartrace.h \
+	src/features/gi/rttracesetrule.h \
+	src/features/air/airzone.h \
+	src/features/air/airzonemath.h \
+	src/features/air/airzonepanel.h \
 	src/io/espwrite.h \
 	src/cellsurface.h \
 	src/celledit.h \
 	src/celleditpanel.h \
-	src/gl/cellairzone.h \
-	src/probemask.h \
-	src/probeemit.h \
-	src/probegi.h \
-	src/probegifine.h \
-	src/proberelight.h \
-	src/farlight.h \
-	src/farlightmap.h \
-	src/proberooms.h \
-	src/probevolcheck.h \
-	src/probevolfine.h \
-	src/roomfitbatch.h \
-	src/probevolumes.h \
-	src/probevolumesgi.h \
-	src/probesky.h \
+	src/features/air/cellairzone.h \
+	src/features/gi/probemask.h \
+	src/features/gi/probeemit.h \
+	src/features/gi/probegi.h \
+	src/features/gi/probegifine.h \
+	src/features/gi/proberelight.h \
+	src/features/far-lod/farlight.h \
+	src/features/far-lod/farlightmap.h \
+	src/features/gi/proberooms.h \
+	src/features/gi/probevolcheck.h \
+	src/features/gi/probevolfine.h \
+	src/features/gi/roomfitbatch.h \
+	src/features/gi/probevolumes.h \
+	src/features/gi/probevolumesgi.h \
+	src/features/gi/probesky.h \
 	src/celldoorlive.h \
 	src/cellworldanim.h \
-	src/probeplace.h \
+	src/features/gi/probeplace.h \
 	src/cellrefs.h \
 	src/cellactor.h \
 	src/cellweapon.h \
 	src/cellcable.h \
 	src/celldecal.h \
-	src/aovolume.h \
-	src/cellaodecal.h \
+	src/features/ao/aovolume.h \
+	src/features/ao/cellaodecal.h \
 	src/esmplaced.h \
 	src/cellworkspace.h \
 	src/cellfavorites.h \
 	src/cellfavoritespanel.h \
-	src/lodinative.h \
-	src/lodtsheets.h \
-	src/lodgenaggregate.h \
+	src/features/far-lod/lodinative.h \
+	src/features/far-lod/lodtsheets.h \
+	src/features/far-lod/lodgenaggregate.h \
 	src/nativeemit.h \
 	src/nearlib.h \
-	src/watermark.h \
-	src/watermarkpanel.h \
-	src/watercurves.h \
-	src/waterwindow.h \
+	src/features/far-lod/watermark.h \
+	src/features/far-lod/watermarkpanel.h \
+	src/features/far-lod/watercurves.h \
+	src/features/far-lod/waterwindow.h \
 	src/wwfullscreen.h \
 	src/rdccapture.h \
 	src/nifsnapshot.h \
@@ -536,7 +565,7 @@ SOURCES += \
 	src/gl/glmarker.cpp \
 	src/gl/glmesh.cpp \
 	src/gl/glnode.cpp \
-	src/gl/glparticles.cpp \
+	src/features/particles/glparticles.cpp \
 	src/gl/glproperty.cpp \
 	src/gl/glscene.cpp \
 	src/gl/glshape.cpp \
@@ -577,81 +606,102 @@ SOURCES += \
 	src/uialigntest.cpp \
 	src/viewfulltest.cpp \
 	src/wwfullscreen.cpp \
-	src/wateruitest.cpp \
-	src/wateruitest_lod.cpp \
+	src/features/far-lod/wateruitest.cpp \
+	src/features/far-lod/wateruitest_lod.cpp \
 	src/physics/physicspreview.cpp \
 	src/physics/ragdollsim.cpp \
 	src/gl/hknpencode.cpp \
 	src/gl/renderer.cpp \
-	src/gl/impostordraw.cpp \
-	src/impostoroct.cpp \
-	src/impostorcard.cpp \
-	src/impostorchunk.cpp \
-	src/impostorpreviewtest.cpp \
-	src/lightanglestest.cpp \
+	src/features/far-lod/impostordraw.cpp \
+	src/features/far-lod/impostoroct.cpp \
+	src/features/far-lod/impostorcard.cpp \
+	src/features/far-lod/impostorchunk.cpp \
+	src/features/far-lod/impostorpreviewtest.cpp \
+	src/features/lights/lightanglestest.cpp \
 	src/scenetest.cpp \
 	src/gl/scenelighting.cpp \
 	src/gl/lookdevstage.cpp \
-	src/gl/sunshadow.cpp \
-	src/gl/shadowset.cpp \
-	src/gl/fxparity.cpp \
-	src/gl/gametaa.cpp \
-	src/gl/taainputs.cpp \
+	src/features/shadows/sunshadow.cpp \
+	src/features/shadows/shadowset.cpp \
+	src/features/particles/fxparity.cpp \
+	src/features/post/gametaa.cpp \
+	src/features/post/taainputs.cpp \
 	src/gl/campath.cpp \
 	src/gl/celllights.cpp \
-	src/gl/cellcluster.cpp \
-	src/gl/cellclustergl.cpp \
-	src/gl/cellfxlit.cpp \
-	src/gl/celllensflare.cpp \
-	src/gl/cellprecip.cpp \
-	src/gl/cellcull.cpp \
-	src/gl/cellfarinst.cpp \
-	src/gl/cellfarground.cpp \
-	src/gl/cellumbra.cpp \
-	src/gl/cellwater.cpp \
-	src/gl/cellocean.cpp \
-	src/gl/cellwaterinfo.cpp \
-	src/gl/cellunderwater.cpp \
+	src/features/lights/celllamps.cpp \
+	src/features/lights/cellcluster.cpp \
+	src/features/lights/cellclustergl.cpp \
+	src/features/lights/cellfxlit.cpp \
+	src/features/post/celllensflare.cpp \
+	src/features/overlays/overlays.cpp \
+	src/features/weather/cellprecip.cpp \
+	src/features/near/cellcull.cpp \
+	src/features/near/cellpcmbload.cpp \
+	src/features/far-lod/cellfarinst.cpp \
+	src/features/far-ground/cellfarground.cpp \
+	src/features/near/cellumbra.cpp \
+	src/features/near/cellumbradepth.cpp \
+	src/features/water/cellwater.cpp \
+	src/features/water/endlesssea.cpp \
+	src/features/water/esmwater.cpp \
+	src/features/water/cellocean.cpp \
+	src/features/water/cellwaterinfo.cpp \
+	src/features/water/cellunderwater.cpp \
 	src/gl/cellgrass.cpp \
-	src/gl/cellpost.cpp \
-	src/gl/cellhdr.cpp \
-	src/gl/cellvrs.cpp \
-	src/gl/cellfxres.cpp \
-	src/gl/cellbloom.cpp \
-	src/gl/cellfogbloom.cpp \
-	src/gl/atmosphere.cpp \
-	src/gl/cloudmap.cpp \
-	src/gl/weatherrecx.cpp \
-	src/gl/skyplacerun.cpp \
-	src/gl/cloudvol.cpp \
-	src/gl/cloudshadow.cpp \
-	src/gl/cloudfly.cpp \
-	src/gl/cellprobeview.cpp \
-	src/gl/cellvolumeview.cpp \
-	src/gl/cellssr.cpp \
-	src/gl/cellreflprobe.cpp \
-	src/gl/cellssgi.cpp \
-	src/gl/celllampshadow.cpp \
+	src/features/post/cellpost.cpp \
+	src/features/exposure/cellhdr.cpp \
+	src/features/exposure/exposure.cpp \
+	src/features/exposure/physunits.cpp \
+	src/features/near/cellvrs.cpp \
+	src/features/particles/cellfxres.cpp \
+	src/features/particles/particlepreroll.cpp \
+	src/features/post/cellbloom.cpp \
+	src/features/vkframe/vkframe.cpp \
+	src/features/vkframe/vkpresent.cpp \
+	src/features/post/cellfogbloom.cpp \
+	src/features/sky/atmosphere.cpp \
+	src/features/clouds/cloudmap.cpp \
+	src/features/weather/weatherrecx.cpp \
+	src/features/weather/wxoverride.cpp \
+	src/features/sky/skyplacerun.cpp \
+	src/features/clouds/cloudvol.cpp \
+	src/features/clouds/cloudshadow.cpp \
+	src/features/clouds/cloudfly.cpp \
+	src/features/gi/cellprobeview.cpp \
+	src/features/gi/cellvolumeview.cpp \
+	src/features/reflections/cellssr.cpp \
+	src/features/reflections/cellreflprobe.cpp \
+	src/features/gi/cellssgi.cpp \
+	src/features/lights/celllampshadow.cpp \
+	src/features/lights/lightmeas.cpp \
+	src/features/overlays/debugview.cpp \
 	src/gl/celllooks.cpp \
-	src/gl/cellnifxlights.cpp \
-	src/gl/cellaodecalgl.cpp \
-	src/gl/cellvolair.cpp \
+	src/features/lights/cellnifxlights.cpp \
+	src/features/ao/cellaodecalgl.cpp \
+	src/features/air/cellvolair.cpp \
+	src/features/air/airlampatlas.cpp \
+	src/features/air/volpartdump.cpp \
 	src/gl/fogterrain.cpp \
-	src/gl/cellpasstime.cpp \
-	src/gl/cellqueue.cpp \
-	src/gl/celldrawpacket.cpp \
-	src/gl/cellbindless.cpp \
-	src/gl/cellgpucull.cpp \
+	src/features/shared/cellpasstime.cpp \
+	src/features/shared/wwtelemetry.cpp \
+	src/features/ao/ao.cpp \
+	src/features/ao/aomenu.cpp \
+	src/features/near/cellqueue.cpp \
+	src/features/near/celldrawpacket.cpp \
+	src/features/near/cellbindless.cpp \
+	src/features/near/cellgpucull.cpp \
 	src/ui/scenewindow.cpp \
+	src/ui/scenewxrows.cpp \
+	src/ui/livepanel.cpp \
 	src/io/materialfile.cpp \
 	src/io/pbrmfile.cpp \
 	src/io/pbrmresolve.cpp \
 	src/io/nifxfile.cpp \
-	src/io/nifxlights.cpp \
-	src/io/lodmfile.cpp \
-	src/io/lodvfile.cpp \
-	src/io/loddecal.cpp \
-	src/terrainpreview.cpp \
+	src/features/lights/nifxlights.cpp \
+	src/features/far-lod/lodmfile.cpp \
+	src/features/far-lod/lodvfile.cpp \
+	src/features/far-lod/loddecal.cpp \
+	src/features/far-ground/terrainpreview.cpp \
 	src/io/MeshFile.cpp \
 	src/io/nifstream.cpp \
 	src/lib/importex/3ds.cpp \
@@ -740,7 +790,7 @@ SOURCES += \
 	src/xml/nifexpr.cpp \
 	src/xml/nifxml.cpp \
 	src/animgraph.cpp \
-	src/bakegeom.cpp \
+	src/features/gi/bakegeom.cpp \
 	src/bsamodel.cpp \
 	src/freezeanim.cpp \
 	src/gamemanager.cpp \
@@ -758,24 +808,25 @@ SOURCES += \
 	src/skeletontools.cpp \
 	src/unfucktools.cpp \
 	src/starterscene.cpp \
-	src/btdterrain.cpp \
+	src/features/far-ground/btdterrain.cpp \
 	src/esmdata.cpp \
-	src/esmweather.cpp \
+	src/features/weather/esmweather.cpp \
 	src/recx.cpp \
-	src/lodgen.cpp 	src/lodgenmanager.cpp 	src/lodtfile.cpp \
-	src/lodgenchunkpass.cpp \
-	src/lodgengpu.cpp \
-	src/lodgenloadorder.cpp \
-	src/lodbfile.cpp \
-	src/lodgenlayout.cpp \
-	src/lodgenparallel.cpp \
+	src/recxmodroots.cpp \
+	src/features/far-lod/lodgen.cpp 	src/features/far-lod/lodgenmanager.cpp 	src/features/far-lod/lodtfile.cpp \
+	src/features/far-lod/lodgenchunkpass.cpp \
+	src/features/far-lod/lodgengpu.cpp \
+	src/features/far-lod/lodgenloadorder.cpp \
+	src/features/far-lod/lodbfile.cpp \
+	src/features/far-lod/lodgenlayout.cpp \
+	src/features/far-lod/lodgenparallel.cpp \
 	src/nifparsestress.cpp \
-	src/lodofile.cpp \
-	src/lodifile.cpp \
-	src/lodpfile.cpp \
-	src/lodpplace.cpp \
-	src/lodpfixture.cpp \
-	src/lodpbake.cpp \
+	src/features/far-lod/lodofile.cpp \
+	src/features/far-lod/lodifile.cpp \
+	src/features/far-lod/lodpfile.cpp \
+	src/features/far-lod/lodpplace.cpp \
+	src/features/far-lod/lodpfixture.cpp \
+	src/features/far-lod/lodpbake.cpp \
 	src/cellpick.cpp \
 	src/cellclick.cpp \
 	src/cellground.cpp \
@@ -784,13 +835,14 @@ SOURCES += \
 	src/cellpanel.cpp \
 	src/cellpicktest.cpp \
 	src/cellview.cpp \
-	src/cellfarlod.cpp \
+	src/features/far-lod/cellfarlod.cpp \
 	src/cellmodpick.cpp \
 	src/cellmodpickbox.cpp \
 	src/cellmodpicktest.cpp \
 	src/cellmodsource.cpp \
-	src/cellfarvanilla.cpp \
-	src/cellfarhide.cpp \
+	src/features/far-lod/cellfarvanilla.cpp \
+	src/features/far-lod/cellfarhide.cpp \
+	src/features/far-lod/lodpreview.cpp \
 	src/cellmesh.cpp \
 	src/cellspeed.cpp \
 	src/cellstream.cpp \
@@ -799,16 +851,19 @@ SOURCES += \
 	src/cellstreamwalk.cpp \
 	src/wwsharedread.cpp \
 	src/celltexahead.cpp \
+	src/wwhwuse.cpp \
 	src/cellmodelahead.cpp \
-	src/probealbedo.cpp \
-	src/probebake.cpp \
-	src/pgiwrite.cpp \
-	src/bakert.cpp \
-	src/rtddgi.cpp \
-	src/reflcensuscli.cpp \
-	src/rtddgicell.cpp \
-	src/airzone.cpp \
-	src/airzonepanel.cpp \
+	src/features/gi/probealbedo.cpp \
+	src/features/gi/probebake.cpp \
+	src/features/gi/pgiwrite.cpp \
+	src/features/gi/bakert.cpp \
+	src/features/gi/rtddgi.cpp \
+	src/features/reflections/reflcensuscli.cpp \
+	src/features/gi/rtddgicell.cpp \
+	src/features/gi/rttraceset.cpp \
+	src/features/gi/rtfartrace.cpp \
+	src/features/air/airzone.cpp \
+	src/features/air/airzonepanel.cpp \
 	src/io/espwrite.cpp \
 	src/cellsurface.cpp \
 	src/celledit.cpp \
@@ -816,45 +871,45 @@ SOURCES += \
 	src/io/espwritecli.cpp \
 	src/io/espwritegates.cpp \
 	src/io/espwriteroundtrip.cpp \
-	src/gl/cellairzone.cpp \
-	src/probegi.cpp \
-	src/probegifine.cpp \
-	src/proberelight.cpp \
-	src/farlight.cpp \
-	src/farlightmap.cpp \
-	src/proberooms.cpp \
-	src/probevolcheck.cpp \
-	src/probevolfine.cpp \
-	src/probevolumes.cpp \
-	src/probevolumesgi.cpp \
-	src/probesky.cpp \
+	src/features/air/cellairzone.cpp \
+	src/features/gi/probegi.cpp \
+	src/features/gi/probegifine.cpp \
+	src/features/gi/proberelight.cpp \
+	src/features/far-lod/farlight.cpp \
+	src/features/far-lod/farlightmap.cpp \
+	src/features/gi/proberooms.cpp \
+	src/features/gi/probevolcheck.cpp \
+	src/features/gi/probevolfine.cpp \
+	src/features/gi/probevolumes.cpp \
+	src/features/gi/probevolumesgi.cpp \
+	src/features/gi/probesky.cpp \
 	src/celldoorlive.cpp \
 	src/cellworldanim.cpp \
-	src/probefar.cpp \
-	src/probeincr.cpp \
-	src/probeplace.cpp \
+	src/features/gi/probefar.cpp \
+	src/features/gi/probeincr.cpp \
+	src/features/gi/probeplace.cpp \
 	src/cellrefs.cpp \
 	src/cellactor.cpp \
 	src/cellweapon.cpp \
 	src/cellcable.cpp \
 	src/celldecal.cpp \
-	src/aovolume.cpp \
-	src/cellaodecal.cpp \
+	src/features/ao/aovolume.cpp \
+	src/features/ao/cellaodecal.cpp \
 	src/esmplaced.cpp \
 	src/cellworkspace.cpp \
 	src/cellfavorites.cpp \
 	src/cellfavoritespanel.cpp \
 	src/cellworkspacetest.cpp \
 	src/cellcensustest.cpp \
-	src/lodinative.cpp \
-	src/lodtsheets.cpp \
-	src/lodgenaggregate.cpp \
+	src/features/far-lod/lodinative.cpp \
+	src/features/far-lod/lodtsheets.cpp \
+	src/features/far-lod/lodgenaggregate.cpp \
 	src/nativeemit.cpp \
 	src/nearlib.cpp \
-	src/watermark.cpp \
-	src/watermarkpanel.cpp \
-	src/watercurves.cpp \
-	src/waterwindow.cpp \
+	src/features/far-lod/watermark.cpp \
+	src/features/far-lod/watermarkpanel.cpp \
+	src/features/far-lod/watercurves.cpp \
+	src/features/far-lod/waterwindow.cpp \
 	src/rdccapture.cpp \
 	src/skeletonops.cpp \
 	src/uvtools.cpp \
@@ -1102,8 +1157,8 @@ build_pass|!debug_and_release {
 		docs/CLI.md
 
 	copyDirs( $$SHADERS, shaders )
-	# the record extension files this program ships (docs/RECX.md): the vanilla weathers' ground fog
-	copyDirs( res/Data, Data )
+	# lane WEATHERRECX1: the data this program used to ship in res/Data (the weathers' .recx, the fog, precipitation and
+	# moon textures) lives in the MO2 mod "Fusion Shaders - Assets" (src/recx.h wwAssetsModRoot); nothing is copied
 	#copyDirs( $$LANG, lang )
 	copyFiles( $$XML $$QSS res/qt.conf )
 

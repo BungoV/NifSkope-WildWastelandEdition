@@ -30,17 +30,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ***** END LICENCE BLOCK *****/
 
-#include "lodgen.h"
+#include "features/far-lod/lodgen.h"
+#include "wwloadwatch.h"	// lane PERFLOAD1: the main-thread step mark and the log drain
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
-#include "lodgengpu.h"
-#include "proberelight.h"
+#include "features/far-lod/lodgengpu.h"
+#include "features/gi/proberelight.h"
 #include "celldoorlive.h"	// lane DOORLIVE1: the port's NifSkope::door
 #include "glview.h"
 #include "nifcli.h"
 #include "nifskope.h"
 #include "hkxanimui.h"
 #include "version.h"
-#include "gl/cellpasstime.h"
+#include "features/shared/cellpasstime.h"
 #include "harnesswindow.h"
 #include "data/nifvalue.h"
 #include "model/nifmodel.h"
@@ -62,7 +63,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <QUrl>
 #include <cstdio>	// lane PERF1: setvbuf
 
-#include "probeincr.h"
+#include "features/gi/probeincr.h"
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -143,7 +144,7 @@ QCoreApplication * createApplication( int &argc, char *argv[] )
 		// -no-gui: start as core app without all the GUI overhead
 		if ( !qstrcmp( argv[i], "-no-gui" ) ) {
 			/* A headless LOD bake that may use the GPU needs the GUI platform for
-			 * its offscreen OpenGL context (src/lodgengpu.h); it still opens no
+			 * its offscreen OpenGL context (src/features/far-lod/lodgengpu.h); it still opens no
 			 * window, and a QGuiApplication is not a QApplication, so main()
 			 * below still takes the headless path. */
 			if ( lodgenGpuWantedForArgs( argc, argv ) || probeRelightGpuWantedForArgs( argc, argv ) )
@@ -163,6 +164,311 @@ QCoreApplication * createApplication( int &argc, char *argv[] )
 void wwCardTimesMainEntry();	// CARDBAKE2, nifskope_ui.cpp
 bool wwCardBatchOn();
 bool wwCardBatchStart();
+// lane PERFLOAD1 (P2, 11-10): the stderr pump and the main-thread watch.
+// Measured 11-09: the frame-end flush of the redirected stderr log sat in ONE WriteFile for 12.2 s and for 29.5 s
+// (a stalled disk); live replies are printed to stderr first, so the live port was silent too. With the pump stderr
+// is a pipe: the main thread's writes end in memory and a writer thread puts them into the log (same bytes, same
+// order). WW_STDERR_PUMP=0 is the old direct write. The watch thread prints a line when the main thread has not come
+// back to its event loop (or to a load step mark) for 1 s, and then how long that step took; WW_MAIN_WATCH=0 is the
+// old silence. Design: a producer/consumer log queue with one writer thread (as spdlog's async logger).
+#ifdef Q_OS_WIN
+#include <io.h>
+#include <fcntl.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace WwPump
+{
+struct State
+{
+	std::atomic<bool> on{ false }, stop{ false }, readerDone{ false }, writerDone{ false }, holding{ false };
+	int savedFd = -1;
+	HANDLE readH = nullptr, outH = nullptr;
+	bool text = false;	// fd 2 was in text mode: a note's line ends CR LF
+	std::mutex mu;	// guards queue, notes, writerBusy
+	std::string queue, notes;
+	bool writerBusy = false;
+	std::atomic<long long> bytes{ 0 }, writes{ 0 }, slow{ 0 }, longestMs{ 0 }, backlogPeak{ 0 };
+};
+// never freed: the detached threads may outlive the statics' destructors
+State & st()
+{
+	static State * p = new State;
+	return *p;
+}
+
+//! One line from any thread (no newline in it): placed at a line start of the log.
+void note( const char * line )
+{
+	State & s = st();
+	if ( !s.on ) {
+		std::fprintf( stderr, "%s\n", line );
+		std::fflush( stderr );
+		return;
+	}
+	std::lock_guard<std::mutex> lock( s.mu );
+	s.notes += line;
+	s.notes += s.text ? "\r\n" : "\n";
+}
+
+//! Pipe -> memory. Polls: a blocking ReadFile would also block the drain's PeekNamedPipe on this handle.
+void reader()
+{
+	State & s = st();
+	static char buf[1 << 16];
+	for ( ;; ) {
+		const bool stopping = s.stop;	// read BEFORE the peek: text written before the stop is still taken
+		DWORD avail = 0;
+		if ( !PeekNamedPipe( s.readH, nullptr, 0, nullptr, &avail, nullptr ) )
+			break;
+		if ( !avail ) {
+			if ( stopping )
+				break;
+			Sleep( 2 );
+			continue;
+		}
+		s.holding = true;
+		DWORD got = 0;
+		if ( !ReadFile( s.readH, buf, sizeof buf, &got, nullptr ) ) {
+			s.holding = false;
+			break;
+		}
+		for ( ;; ) {	// 64 MB waiting = the log's disk is far behind: only then the program waits again
+			{
+				std::lock_guard<std::mutex> lock( s.mu );
+				if ( s.queue.size() < ( size_t( 64 ) << 20 ) || s.stop ) {
+					s.queue.append( buf, got );
+					if ( (long long) s.queue.size() > s.backlogPeak )
+						s.backlogPeak = (long long) s.queue.size();
+					break;
+				}
+			}
+			Sleep( 2 );
+		}
+		s.holding = false;
+	}
+	s.readerDone = true;
+}
+
+void writeAll( const char * p, size_t n )
+{
+	State & s = st();
+	while ( n ) {
+		const DWORD part = DWORD( n < ( size_t( 1 ) << 20 ) ? n : ( size_t( 1 ) << 20 ) );
+		DWORD done = 0;
+		const ULONGLONG t0 = GetTickCount64();
+		const BOOL ok = WriteFile( s.outH, p, part, &done, nullptr );
+		const long long ms = (long long) ( GetTickCount64() - t0 );
+		if ( !ok || !done )
+			return;	// the log is gone (closed pipe, full disk): the text is dropped, the program never waits for it
+		s.bytes += done;
+		s.writes++;
+		if ( ms >= 250 ) {
+			s.slow++;
+			if ( ms > s.longestMs )
+				s.longestMs = ms;
+			char line[160];
+			std::snprintf( line, sizeof line, "stderr pump: one log write took %lld ms; the main thread did not wait", ms );
+			std::lock_guard<std::mutex> lock( s.mu );
+			s.notes += line;
+			s.notes += s.text ? "\r\n" : "\n";
+		}
+		p += done;
+		n -= done;
+	}
+}
+
+//! Memory -> the log. Notes go in at a line start, or after 1 s without one.
+void writer()
+{
+	State & s = st();
+	bool lineStart = true;
+	int idle = 0;
+	std::string out;
+	for ( ;; ) {
+		out.clear();
+		{
+			std::lock_guard<std::mutex> lock( s.mu );
+			const bool last = s.stop && s.readerDone;
+			if ( s.queue.empty() && s.notes.empty() && last )
+				break;
+			out.swap( s.queue );
+			if ( !s.notes.empty() ) {
+				const size_t nl = out.find( '\n' );
+				bool used = true;
+				if ( lineStart )
+					out.insert( 0, s.notes );
+				else if ( nl != std::string::npos )
+					out.insert( nl + 1, s.notes );
+				else if ( out.empty() && ( ++idle > 500 || last ) )
+					out = ( s.text ? "\r\n" : "\n" ) + s.notes;
+				else
+					used = false;
+				if ( used )
+					s.notes.clear();
+			}
+			s.writerBusy = !out.empty();
+		}
+		if ( out.empty() ) {
+			Sleep( 2 );
+			continue;
+		}
+		idle = 0;
+		writeAll( out.data(), out.size() );
+		lineStart = out.back() == '\n';
+		std::lock_guard<std::mutex> lock( s.mu );
+		s.writerBusy = false;
+	}
+	s.writerDone = true;
+}
+
+//! All text written so far is in the log file (up to 5 s).
+void drain()
+{
+	std::fflush( stderr );
+	State & s = st();
+	if ( !s.on )
+		return;
+	const ULONGLONG t0 = GetTickCount64();
+	while ( GetTickCount64() - t0 < 5000 ) {
+		DWORD avail = 0;
+		const bool pipeEmpty = !PeekNamedPipe( s.readH, nullptr, 0, nullptr, &avail, nullptr ) || !avail;
+		if ( pipeEmpty && !s.holding ) {
+			std::lock_guard<std::mutex> lock( s.mu );
+			if ( s.queue.empty() && s.notes.empty() && !s.writerBusy )
+				return;
+		}
+		Sleep( 1 );
+	}
+}
+
+//! At exit: stderr is the log again, the threads empty the queue, one line sums the run up.
+void shutdown()
+{
+	State & s = st();
+	if ( !s.on )
+		return;
+	std::fflush( stderr );
+	_dup2( s.savedFd, 2 );
+	s.stop = true;
+	const ULONGLONG t0 = GetTickCount64();
+	while ( !( s.readerDone && s.writerDone ) && GetTickCount64() - t0 < 5000 )
+		Sleep( 1 );
+	s.on = false;
+	std::fprintf( stderr, "stderr pump: %lld bytes in %lld writes, slow writes (250 ms or more) %lld, longest %lld ms, most text waiting %lld KB\n",
+		(long long) s.bytes, (long long) s.writes, (long long) s.slow, (long long) s.longestMs, (long long) s.backlogPeak / 1024 );
+	std::fflush( stderr );
+}
+}	// namespace WwPump
+
+static void wwStderrPumpStart()
+{
+	WwPump::State & s = WwPump::st();
+	if ( s.on )
+		return;
+	std::fflush( stderr );
+	if ( wwEnv( "WW_STDERR_PUMP" ) == "0" ) {
+		std::fprintf( stderr, "stderr pump: off (WW_STDERR_PUMP=0, the main thread writes the log itself)\n" );
+		return;
+	}
+	const intptr_t h = _get_osfhandle( 2 );
+	if ( h == -1 || h == -2 )
+		return;	// no stderr at all
+	const DWORD type = GetFileType( (HANDLE) h );
+	if ( type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE )
+		return;	// a console is left alone
+	const int oldMode = _setmode( 2, _O_BINARY );
+	if ( oldMode == -1 )
+		return;
+	_setmode( 2, oldMode );
+	s.text = ( oldMode & _O_TEXT ) != 0;
+	int fds[2] = { -1, -1 };
+	s.savedFd = _dup( 2 );
+	if ( s.savedFd < 0 )
+		return;
+	if ( _pipe( fds, 1 << 20, ( s.text ? _O_TEXT : _O_BINARY ) | _O_NOINHERIT ) != 0 ) {
+		_close( s.savedFd );
+		return;
+	}
+	s.readH = (HANDLE) _get_osfhandle( fds[0] );
+	s.outH = (HANDLE) _get_osfhandle( s.savedFd );
+	if ( _dup2( fds[1], 2 ) != 0 ) {
+		_close( fds[0] );
+		_close( fds[1] );
+		_close( s.savedFd );
+		return;
+	}
+	_close( fds[1] );
+	s.on = true;
+	wwStderrDrainFn = WwPump::drain;
+	std::thread( WwPump::reader ).detach();
+	std::thread( WwPump::writer ).detach();
+	std::atexit( WwPump::shutdown );
+	std::fprintf( stderr, "stderr pump: on (log writes leave the main thread; WW_STDERR_PUMP=0 writes them directly)\n" );
+}
+
+namespace WwWatch
+{
+std::atomic<long long> beat{ 0 };
+std::atomic<const char *> stage{ "program start" };
+std::atomic<bool> off{ false };
+
+void step( const char * what )
+{
+	stage = what;
+	beat = (long long) GetTickCount64();
+}
+
+void run()
+{
+	bool late = false;
+	long long since = 0;
+	char line[320];
+	while ( !off ) {
+		Sleep( 100 );
+		const long long b = beat;
+		const long long n = (long long) GetTickCount64();
+		if ( !late && n - b >= 1000 ) {
+			late = true;
+			since = b;
+			const char * what = stage;
+			if ( what )
+				std::snprintf( line, sizeof line, "main thread: over 1 s without handling events, in the step after \"%s\" (the window and the live port wait)", what );
+			else
+				std::snprintf( line, sizeof line, "main thread: over 1 s without handling events, inside one event (a frame, a live step or the UI)" );
+			WwPump::note( line );
+		} else if ( late && b != since ) {
+			std::snprintf( line, sizeof line, "main thread: that step took %lld ms", b - since );
+			WwPump::note( line );
+			late = false;
+		}
+	}
+}
+}	// namespace WwWatch
+
+static void wwMainWatchStart( QObject * app )
+{
+	if ( wwEnv( "WW_MAIN_WATCH" ) == "0" ) {
+		std::fprintf( stderr, "main watch: off (WW_MAIN_WATCH=0)\n" );
+		return;
+	}
+	WwWatch::step( "program start" );
+	wwMainStepFn = WwWatch::step;
+	QTimer * t = new QTimer( app );
+	t->setInterval( 100 );
+	QObject::connect( t, &QTimer::timeout, app, []() { WwWatch::step( nullptr ); } );
+	t->start();
+	std::atexit( []() { WwWatch::off = true; } );
+	std::thread( WwWatch::run ).detach();
+	std::fprintf( stderr, "main watch: on (a main-thread step over 1 s prints its own line; WW_MAIN_WATCH=0 is the old silence)\n" );
+}
+#else
+static void wwStderrPumpStart() {}
+static void wwMainWatchStart( QObject * ) {}
+#endif
+
 bool wwStderrFrameFlush = false;	// lane FLYFIX1: GLView::paintGL flushes stderr once a frame when set
 int main( int argc, char * argv[] )
 {
@@ -188,20 +494,45 @@ int main( int argc, char * argv[] )
 	/* lane CELLALL1: WW_ALL_ON=1, the "all on" preset for his sheets: every cell-view feature's pin set to on before
 	 * anything reads one (each feature reads its pin once, lazily). A pin already set wins (WW_CELL_SSR_EXT=0 beside
 	 * WW_ALL_ON=1 keeps that one off). Not in it: the GPU relight (a measurement run: it relights twice and times
-	 * it) and Scene mode Lookdev itself (WW_LOOKDEV, the weather that lights an exterior). */
+	 * it) and Scene mode Lookdev itself (WW_LOOKDEV, the weather that lights an exterior).
+	 * MODULES1 (bungo 11-06, "you turn on all our graphical features"): every tier at its top shipped tier, the FO4CS
+	 * bloom with the physical glare, the far LOD's AO and sky. Not in it: the old probe GI (WW_CELL_GI, retired: RTXGI
+	 * only), depth of field and motion blur (never in his shots). */
 	if ( wwEnvInt( "WW_ALL_ON" ) == 1 ) {
-		static const char * const kAllOn[] = { "WW_CELL_LIT", "WW_CELL_GI", "WW_CELL_FAR", "WW_CELL_IS", "WW_TAA",
-			"WW_CELL_CULL", "WW_CELL_AO", "WW_CELL_SHADOW", "WW_CELL_WATER", "WW_CELL_SSR", "WW_CELL_SSR_EXT",
-			"WW_CELL_AODECAL", "WW_LOOKDEV_SHADOWS", "WW_LOOKDEV_FOG", "WW_CELL_AIR", "WW_CELL_VOLPART", "WW_CELL_PARTICLES", "WW_CELL_PREVIS",
-			"WW_CELL_FARLOD", "WW_CELL_GRASS", "WW_CELL_DOF", "WW_CELL_MBLUR" };	// final merge: FARLOD1 + GRASSMB1
+		static const char * const kAllOn[][2] = { { "WW_CELL_LIT", "1" }, { "WW_CELL_FAR", "1" }, { "WW_CELL_IS", "1" },
+			{ "WW_TAA", "1" }, { "WW_CELL_CULL", "1" }, { "WW_CELL_AO", "1" }, { "WW_CELL_SHADOW", "1" },
+			{ "WW_CELL_WATER", "1" }, { "WW_CELL_SSR", "1" }, { "WW_CELL_SSR_EXT", "1" }, { "WW_CELL_AODECAL", "1" },
+			{ "WW_LOOKDEV_SHADOWS", "1" }, { "WW_LOOKDEV_FOG", "1" }, { "WW_CELL_AIR", "1" }, { "WW_CELL_VOLPART", "1" },
+			{ "WW_CELL_PARTICLES", "1" }, { "WW_CELL_PREVIS", "1" }, { "WW_CELL_FARLOD", "1" }, { "WW_CELL_GRASS", "1" },	// final merge: FARLOD1 + GRASSMB1
+			{ "WW_CELL_RTDDGI", "1" }, { "WW_CELL_BLOOM", "fo4cs" }, { "WW_CELL_GLARE", "1" }, { "WW_CELL_LENSFLARE", "1" },
+			{ "WW_CELL_FLICKER", "1" }, { "WW_CELL_FOGLEAK", "1" }, { "WW_CELL_SPECOCC", "1" }, { "WW_CELL_XEMI", "1" },
+			{ "WW_CELL_XEMI_GI", "1" }, { "WW_CELL_LIGHT_PHYS", "1" }, { "WW_CELL_AIR_CLUSTERS", "1" }, { "WW_CELL_AIR_MS", "1" },
+			{ "WW_RENDER_SSGI", "1" }, { "WW_CELL_REFLPROBE", "1" }, { "WW_CELL_WATER_SKYVIS", "1" },
+			{ "WW_LOOKDEV_GROUND", "1" }, { "WW_LOOKDEV_CLOUDTIME", "1" }, { "WW_CELL_FARLOD_SWAYTIME", "1" },
+			{ "WW_LODL_AO", "1" }, { "WW_LODL_SKY", "1" },
+			{ "WW_SHADOW_CASCADE", "ultra" }, { "WW_SHADOW_CONTACT", "ultra" }, { "WW_SHADOW_TERRAIN", "ultra" },
+			{ "WW_SUNPATH", "1" }, { "WW_ATMO", "ultra" }, { "WW_CELL_RT_PRESET", "ultra" }, { "WW_CELL_SSGI_QUALITY", "ultra" },
+			{ "WW_TAA2", "ultra" }, { "WW_CELL_WATER_PRESET", "ultra" }, { "WW_CELL_LAMPSHADOW", "ultra" },
+			{ "WW_CELL_AIR_FAR", "4" }, { "WW_CELL_AO_METHOD", "xegtao" }, { "WW_CELL_AO_QUALITY", "ultra" },
+			/* MODULES1 round 10 (bungo 11-11: "No volumetric clouds, the 2d clouds"): a flight starts with the Cloud Map
+			 * on and the 2D layers lit by the model (WW_CLOUDVOL low), and with the clouds' shadows. Before, WW_CLOUDMAP
+			 * was not in this list: a flight is a harness run, the Cloud Map row pinned itself Off, and the clouds
+			 * (Ultra) refused "Cloud Map off or no weather", so the record-coloured layers drew. */
+			{ "WW_CLOUDMAP", "1" }, { "WW_CLOUDVOL", "low" }, { "WW_CLOUDSHADOW", "low" }, { "WW_CELL_AIR_GRID", "ultra" },
+			// MODULES1 R6-12: the atmosphere's other rows at their SHIPPED values (a harness pinned them Off, so the
+			// Scene panel read Aerial Perspective / Sun and Sky Light / Night Sky / Sky Light in GI = Off in a flight)
+			{ "WW_ATMO_AP", "1" }, { "WW_ATMO_SUN", "full" }, { "WW_ATMO_NIGHT", "1" }, { "WW_ATMO_GI", "1" },
+			{ "WW_ATMO_BODYSIZE", "medium" } };	// R6-12 b: the Sun and Moon Size row's shipped value	// part 18 audit: a harness pins clouds 0 and the grid Low otherwise
 		QByteArray set, kept;
-		for ( const char * k : kAllOn ) {
+		for ( const auto & kv : kAllOn ) {
+			const char * k = kv[0];
 			if ( wwEnvIsSet( k ) ) {
 				kept += QByteArray( " " ) + k + "=" + wwEnv( k );
 				continue;
 			}
-			qputenv( k, "1" );
-			set += QByteArray( " " ) + k;
+			qputenv( k, kv[1] );
+			wwEnvChanged();	// MODULES1 item 8: the env accessors' cache
+			set += QByteArray( " " ) + k + "=" + kv[1];
 		}
 		fprintf( stderr, "all on: set%s | kept%s\n", set.constData(), kept.isEmpty() ? " none" : kept.constData() );
 	}
@@ -303,7 +634,7 @@ int main( int argc, char * argv[] )
 
 		/* WW_LODGEN_RESOURCES=<entry>;<entry>;... - the LOD generator's resource
 		 * stack, in Mod Organizer's order (the LAST one overrides the earlier
-		 * ones), for a headless card bake: tools/bake_impostor_cards.sh passes
+		 * ones), for a headless card bake: src/features/far-lod/bake_impostor_cards.sh passes
 		 * the same stack the generator will read, so a mod's trees photograph
 		 * with their own textures instead of vanilla's. Session only, never
 		 * written to QSettings (GameManager::save() is what persists, and only
@@ -332,7 +663,7 @@ int main( int argc, char * argv[] )
 
 		/* lane BAKEINCR1: WW_CELL_BAKEINCR_CHECK=... is the incremental probe bake's check: it runs here,
 		 * after the game manager and the resource stack are set exactly as a bake sets them, and before
-		 * any window, then exits (src/probeincr.cpp). */
+		 * any window, then exits (src/features/gi/probeincr.cpp). */
 		if ( !wwEnvIsEmpty( "WW_CELL_BAKEINCR_CHECK" ) )
 			return ProbeIncr::checkMain();
 
@@ -361,9 +692,11 @@ int main( int argc, char * argv[] )
 		if ( parser.isSet( pathOption ) ) {
 			const QString pf = QFileInfo( parser.value( pathOption ) ).absoluteFilePath();
 			qputenv( "WW_RENDER_PATH", pf.toLocal8Bit() );
+			wwEnvChanged();	// MODULES1 item 8: the env accessors' cache
 			if ( !wwEnvIsSet( "WW_RENDER_SHOT" ) ) {
 				const QFileInfo fi( pf );
 				qputenv( "WW_RENDER_SHOT", ( fi.path() + QLatin1Char( '/' ) + fi.completeBaseName() + QStringLiteral( ".png" ) ).toLocal8Bit() );
+				wwEnvChanged();	// MODULES1 item 8: the env accessors' cache
 			}
 		}
 
@@ -407,6 +740,8 @@ int main( int argc, char * argv[] )
 		if ( IPCsocket * ipc = IPCsocket::create( port ) ) {
 			//qDebug() << "IPCSocket exec";
 			wwStartupMark( "ipc socket" );
+			wwStderrPumpStart();	// lane PERFLOAD1 (P2): log writes leave the main thread
+			wwMainWatchStart( a );	// and a main-thread step over 1 s prints its own line
 			ipc->execCommand( QString( "NifSkope::open %1" ).arg( fnames.pop() ) );
 			wwStartupMark( "window open command" );
 
@@ -488,6 +823,7 @@ void wwLiveDrain( QUdpSocket * socket )
 				win = doc;
 				break;
 			}
+		wwMainStep( "a live port step" );	// lane PERFLOAD1 P5
 		const QString reply = c.step + QStringLiteral( " -> " ) + ( win ? wwLiveCommand( win, c.step ) : QStringLiteral( "refused no window" ) );
 		fprintf( stderr, "live(port): %s\n", qPrintable( reply ) );
 		socket->writeDatagram( (const char *)reply.constData(), reply.size() * qsizetype( sizeof( QChar ) ), c.host, c.port );

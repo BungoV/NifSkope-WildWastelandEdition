@@ -35,7 +35,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "gl/glcontroller.h" // Inherited
 #include "data/niftypes.h"
-#include "gl/fxparityrules.h"	// lane FXPARITY1
+#include "features/particles/fxparityrules.h"	// lane FXPARITY1
 
 #include <QPointer>
 
@@ -463,6 +463,14 @@ class PSysSimController final : public Controller
 		Vector3 axisLocal, axisSetup, originSetup;
 	};
 	QVector<BombMod> bombs;
+
+	//! lane PARTFX1: BSWindModifier, the weather's wind x Strength on every live particle (ORDER_FORCE, as gravity)
+	struct WindMod
+	{
+		QString name;
+		float strength = 0.25f;
+	};
+	QVector<WindMod> winds;
 
 	/*! BSPSysInheritVelocityModifier — new particles are thrown by whatever is
 	 *  carrying the emitter.

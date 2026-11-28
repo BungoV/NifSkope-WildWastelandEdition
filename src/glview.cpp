@@ -32,6 +32,13 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "glview.h"
 #include "wwswitch.h"	// the WW_* switch store
+#include "features/overlays/debugview.h"	// lane DEBUGVIEW1: the live debug views
+#include "filebuf.hpp"	// MODULES1: FileBuffer::trimMappedViews
+#include "wwhwuse.h"	// lane EMPTY240 round 3: the stream pool, the RAM cache and the archive census in `hardware use:`
+#include "features/vkframe/vkframe.h"	// lane VKFRAME1: the Vulkan frame's words in `hardware use:`, the `vk frame:` line
+#include "features/vkframe/vkpresent.h"	// lane VKFRAME1 PRESENT FIRST: the frame to the screen through a Vulkan swapchain
+#include "features/near/cellbindless.h"	// lane EMPTY240 R3-4: the `near draws:` line's bindless and multi-draw verdict
+#include "features/ao/ao.h"	// lane EMPTY240 R3-4: and the depth prepass's note
 #include "wwflyfix.h"	// FLYFIX1's free-camera rules (their old way is a test twin now)
 #include "cellspeed.h"
 #include "cellcambounds.h"	// the camera never shows an out-of-bounds or under-terrain view
@@ -46,40 +53,44 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "cellclick.h"		// one call, in mouseReleaseEvent
 #include "gl/controllers.h"
 #include "gl/lookdevstage.h"
-#include "gl/sunshadow.h"
-#include "gl/shadowset.h"	// contact shadows
-#include "gl/cellcull.h"
-#include "gl/glparticles.h"
+#include "features/shadows/sunshadow.h"
+#include "features/shadows/shadowset.h"	// contact shadows
+#include "features/near/cellcull.h"
+#include "features/particles/glparticles.h"
 #include "gl/renderer.h"
-#include "gl/cellhdr.h"
-#include "gl/celllensflare.h"	// lane LIGHTS3 (LENSFLARE1)
-#include "gl/cellprecip.h"	// lane WEATHERLOOK1 B
-#include "gl/gametaa.h"	// lane MOTION1: the game's temporal AA
-#include "gl/taainputs.h"	// lane TAAINPUTS1: velocity + reactive mask for a temporal resolve
-#include "gl/cellpost.h"	// lane GRASSMB1: the game's depth of field + motion blur
+#include "features/exposure/cellhdr.h"
+#include "features/post/celllensflare.h"	// lane LIGHTS3 (LENSFLARE1)
+#include "features/weather/cellprecip.h"	// lane WEATHERLOOK1 B
+#include "features/post/gametaa.h"	// lane MOTION1: the game's temporal AA
+#include "features/post/taainputs.h"	// lane TAAINPUTS1: velocity + reactive mask for a temporal resolve
+#include "features/post/cellpost.h"	// lane GRASSMB1: the game's depth of field + motion blur
 #include "gl/cellgrass.h"	// lane GRASSMB1: the grass wind's clock
-#include "impostorchunk.h"
-#include "cellfarlod.h"		// the far field's planes, sway and cards
-#include "gl/cellwater.h"	// far water held until its dry mask's lookup lands
-#include "landlodspec.h"		// the land-LOD blend centre's glide
+#include "features/far-lod/impostorchunk.h"
+#include "features/far-lod/cellfarlod.h"		// the far field's planes, sway and cards
+#include "features/water/cellwater.h"	// far water held until its dry mask's lookup lands
+#include "features/water/endlesssea.h"	// lane FARSEA1: the endless sea follows the camera; the far plane reaches its rim
+#include "features/far-ground/landlodspec.h"		// the land-LOD blend centre's glide
 #include "cellmodpick.h"	// "Mods differ from the far LOD bake" over the view
-#include "impostorpreviewtest.h"
+#include "features/far-lod/impostorpreviewtest.h"
 #include "gl/glshape.h"
 #include "gl/gltex.h"
 #include "model/nifmodel.h"
 #include "model/undocommands.h"
 #include "data/nifitem.h"
 #include "nifsnapshot.h"
-#include "probesky.h"	// one call a frame
-#include "gl/cellairzone.h"	// the hand-placed volumes' overlay
+#include "features/gi/probesky.h"	// one call a frame
+#include "features/air/cellairzone.h"	// the hand-placed volumes' overlay
 #include "celledit.h"	// the cell view's place mode
 #include "cellsurface.h"	// the surface pick's planes
-#include "rtddgicell.h"	// the ray-traced GI volume, one call a frame
+#include "features/gi/rtddgicell.h"	// the ray-traced GI volume, one call a frame
 #include "celldoorlive.h"	// one call a frame
 #include "cellworldanim.h"	// the cell's world clock
+#include "gl/wwuploadcap.h"	// lane EMPTY240 R4-1: the paint's upload budget
+#include "wwsyncwait.h"	// lane EMPTY240 R4-2: the `frame overlap:` line
+#include "wwbetweenpaints.h"	// lane EMPTY240 R5-3: the `between paints:` line
 #include "shortcutregistry.h"
 #include "wwskin.h"
-#include "gl/cellqueue.h"
+#include "features/near/cellqueue.h"
 #include "spells/animationsetup.h"
 #include "skeletontools.h"	// skeletonAnalyse: the Skeleton Manager's own classes
 #include "ui/settingsdialog.h"
@@ -90,7 +101,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "spells/blocks.h"	// blockLink for Separate / Duplicate
 #include "spells/simplify.h"	// tlSimplifyShapeToRatio for the Decimate operator
 
+#include <atomic>
 #include <memory>
+#include <thread>
 
 #include <QApplication>
 #include <QFontMetrics>
@@ -115,6 +128,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <QScreen>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QThreadPool>	// lane EMPTY240 LATE ITEM 5: the workers in the `hardware use:` line
 
 namespace {
 //! A QMenu that cancels itself once the pointer moves well clear of it, so the small operator pop-ups (Delete /
@@ -157,19 +171,23 @@ private:
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLExtraFunctions>	// the GPU timer
 #include "gl/celllights.h"	// the imagespace measure
-#include "gl/atmosphere.h"	// the sky in the exposure's mean
-#include "gl/cellprobeview.h"	// the Pass overlays
-#include "gl/cellvolumeview.h"	// the Space stage's view
-#include "gl/cellssr.h"
-#include "gl/cellssgi.h"
-#include "gl/cellvolair.h"
-#include "gl/cellreflprobe.h"
-#include "gl/cellpasstime.h"
+#include "features/sky/atmosphere.h"	// the sky in the exposure's mean
+#include "features/gi/cellprobeview.h"	// the Pass overlays
+#include "features/gi/cellvolumeview.h"	// the Space stage's view
+#include "features/reflections/cellssr.h"
+#include "features/gi/cellssgi.h"
+#include "features/air/cellvolair.h"
+#include "features/reflections/cellreflprobe.h"
+#include "features/shared/cellpasstime.h"
 #include "gl/geokeepclock.h"
-#include "gl/cellfarground.h"
-#include "gl/cellocean.h"
-#include "gl/cellunderwater.h"
-#include "gl/cloudvol.h"	// the volume clouds' depth test
+#include "features/far-ground/cellfarground.h"
+#include "features/water/cellocean.h"
+#include "features/water/cellunderwater.h"
+#include "features/clouds/cloudvol.h"	// the volume clouds' depth test
+#include "features/exposure/physunits.h"	// lane PHYSUNITS1: emissives in cd/m2
+#include "wwloadwatch.h"	// lane PERFLOAD1 P5: the frame's unbracketed steps name themselves to the main-thread watch
+#include "framepacer.h"	// lane EMPTY240 ITEM 0: the next frame starts when the last one is done
+#include "harnesswindow.h"	// wwWorldClockLive: a harness keeps the old pacing
 
 // NOTE: The FPS define is a frame limiter,
 //	NOT the guaranteed FPS in the viewport.
@@ -347,8 +365,8 @@ GLView::GLView( QWindow * p )
 	fmt.setProfile( QSurfaceFormat::CoreProfile );
 	fmt.setOption( QSurfaceFormat::DeprecatedFunctions, false );
 
-	// V-Sync
-	fmt.setSwapInterval( DEBUG_FRAME_TIME ? 0 : 1 );
+	// V-Sync: off unless the View > Vertical Sync row (or WW_VSYNC=1, or the red WW_FRAMETIMER_RED=1) asks (EMPTY240)
+	fmt.setSwapInterval( ( DEBUG_FRAME_TIME || !wwVsyncOn() ) ? 0 : 1 );
 	fmt.setSwapBehavior( QSurfaceFormat::DoubleBuffer );
 
 	fmt.setDepthBufferSize( 24 );
@@ -3234,7 +3252,10 @@ void GLView::glProjection( [[maybe_unused]] int x, [[maybe_unused]] int y )
 		if ( const float farReach = wwCellFarLodReach( scene ); farReach > 0.0f ) {
 			const Vector3 o = scene->view * wwCellFarLodOrigin( scene );	// the reach is measured from the far centre
 			fr = std::max< GLdouble >( fr, GLdouble( o.length() ) + GLdouble( farReach ) * 1.05 );
+			fr = std::max< GLdouble >( fr, GLdouble( wwEndlessSeaReach( scene ) ) * 1.05 );	// lane FARSEA1: the sea's rim
 			nr = wwCellFarLodNear( nr );
+			nr = wwCellFarLodNearCap( scene, nr, std::tan( ( wwPathActive ? GLdouble( wwPathFov ) : GLdouble( cfg.fov / Zoom ) )
+				/ 360 * M_PI ), aspect );	// lane PERFLOAD1: never past the far land
 			fr = std::max< GLdouble >( fr, nr + scale() );
 			wwCellFarLodPlanes( nr, fr );	// the near gate reads these
 		}
@@ -3263,6 +3284,9 @@ void GLView::glProjection( [[maybe_unused]] int x, [[maybe_unused]] int y )
 static quint64 wwPaintCounter = 0;
 static qint64 wwPaintNanos = 0;
 quint64 wwGlPaintCount() { return wwPaintCounter; }
+//! lane EMPTY240 R12-1: one step per resizeGL (valid context or not): the TAA jitter's kept viewport is asked again
+static quint64 wwResizeGen = 0;
+quint64 wwGlResizeGen() { return wwResizeGen; }
 qint64 wwGlPaintNanos() { return wwPaintNanos; }
 
 // the imagespace's measure (src/gl/celllights.h).
@@ -3302,11 +3326,14 @@ static void wwCellImageSpaceMeasurePass( Scene * scene )
 	std::vector<float> px( size_t( w ) * size_t( h ) * 4 );
 	// the stencil (renderer.cpp): bit 0 a cell-lit fragment landed, bit 1 the last one was blended/not cell-lit
 	std::vector<unsigned char> cover( size_t( w ) * size_t( h ) );
+	QElapsedTimer wwReadClock;	// lane EMPTY240 R4-2: a same-frame read-back (only when the linear frame could not measure)
+	wwReadClock.start();
 	fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, fbo->handle() );
 	glPixelStorei( GL_PACK_ALIGNMENT, 4 );
 	glReadPixels( 0, 0, w, h, GL_RGBA, GL_FLOAT, px.data() );
 	glPixelStorei( GL_PACK_ALIGNMENT, 1 );
 	glReadPixels( 0, 0, w, h, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, cover.data() );
+	WwSync::add( WwSync::ReadPixels, double( wwReadClock.nsecsElapsed() ) );
 	glPixelStorei( GL_PACK_ALIGNMENT, 4 );
 	fn->glBindFramebuffer( GL_FRAMEBUFFER, GLuint( prevFbo ) );
 	glViewport( vp[0], vp[1], vp[2], vp[3] );
@@ -3323,7 +3350,9 @@ static void wwCellImageSpaceMeasurePass( Scene * scene )
 			if ( std::isfinite( px[i * 4 + c] ) )
 				sum += wgt[c] * px[i * 4 + c];
 	}
-	wwCellImageSpaceSetAdapted( scene, wwAtmoAdapted( float( sum / double( std::max( counted, 1 ) ) ), counted,
+	// lane PHYSUNITS1 (RESUME 11-09 b): the seed takes the physical camera's meter too (one law, wwPhysMeter)
+	const float physMeter = wwPhysMeter( px.data(), int( cover.size() ), cover.data() );
+	wwCellImageSpaceSetAdapted( scene, wwAtmoAdapted( physMeter >= 0.0f ? physMeter : float( sum / double( std::max( counted, 1 ) ) ), counted,
 		int( cover.size() ) ), counted );
 	// the game blooms a quarter-size copy of the HDR; a full-size (dump) measure is averaged 4x4
 	wwCellImageSpaceSetBloom( scene, px.data(), w, h, div == 1 ? 4 : 1 );
@@ -3347,47 +3376,779 @@ static void wwCellImageSpaceMeasurePass( Scene * scene )
 	}
 }
 
-//! the depth probe for the tome's visibility gate (WW_CELL_UMBRA_DUMP=<dir> with WW_CELL_UMBRA_DEPTH=1).
-static void wwCellUmbraDepthPass( Scene * scene )
+namespace
 {
-	if ( !scene || !scene->renderer || !wwCellUmbraDepthWanted( scene ) )
-		return;
-	auto fn = scene->renderer->fn;
-	GLint prevFbo = 0, vp[4] = { 0, 0, 0, 0 };
-	glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo );
-	glGetIntegerv( GL_VIEWPORT, vp );
-	const int w = std::max( 1, int( vp[2] ) ), h = std::max( 1, int( vp[3] ) );
-	static std::unique_ptr<QOpenGLFramebufferObject> fbo;
-	if ( !fbo || fbo->width() != w || fbo->height() != h ) {
-		QOpenGLFramebufferObjectFormat fmt;
-		fmt.setAttachment( QOpenGLFramebufferObject::Attachment::CombinedDepthStencil );
-		fbo = std::make_unique<QOpenGLFramebufferObject>( w, h, fmt );
+constexpr const char * kFpsKey = "Settings/Render/View/Show Framerate";
+struct WwFpsMeter
+{
+	bool init = false, on = false;
+	QElapsedTimer win;
+	int frames = 0;
+	double cpuMs = 0.0;
+	QString line;
+	// lane MODULES1 item 7: the GPU's own frame time, GL_TIMESTAMP pairs read 4 frames late (no stall)
+	double gpuMs = 0.0;
+	int gpuN = 0;
+	GLuint q[4][2] = {};
+	bool pending[4] = {};
+	bool qMade = false, qOk = false;
+	int slot = 0;
+};
+WwFpsMeter & wwFps()
+{
+	static WwFpsMeter m;
+	if ( !m.init ) {
+		m.init = true;
+		m.on = QSettings().value( QLatin1StringView( kFpsKey ), false ).toBool();
 	}
-	if ( !fbo->isValid() )
+	return m;
+}
+}	// namespace
+
+bool wwFramerateOverlayOn()
+{
+	return wwFps().on;
+}
+
+/* lane MODULES1 item 7 (bungo 11-09: the CPU ms of ~200 included the GPU wait): mark 0 at the paint's start, mark 1
+ * before the 2D overlays; the pair from 4 paints ago is read only when its result is there. Red
+ * WW_FPS_GPU_RED=1: no GPU figure, as before. */
+static void wwFpsGpuMark( int which )
+{
+	WwFpsMeter & m = wwFps();
+	WW_SWITCH_STATIC( bool, gpuRed, wwEnvInt( "WW_FPS_GPU_RED" ) == 1 );
+	QOpenGLContext * c = QOpenGLContext::currentContext();
+	if ( !m.on || gpuRed || !c )
 		return;
-	GLfloat prevClear[4];
-	glGetFloatv( GL_COLOR_CLEAR_VALUE, prevClear );
-	fbo->bind();
-	glViewport( 0, 0, w, h );
-	glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
-	glDepthMask( GL_TRUE );
-	glClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT );
-	wwCellUmbraProbing( true );
-	scene->draw();
-	wwCellUmbraProbing( false );
-	glDepthMask( GL_TRUE );
-	std::vector<float> depth( size_t( w ) * size_t( h ) );
-	fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, fbo->handle() );
-	glPixelStorei( GL_PACK_ALIGNMENT, 4 );
-	glReadPixels( 0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data() );
-	fn->glBindFramebuffer( GL_FRAMEBUFFER, GLuint( prevFbo ) );
-	glViewport( vp[0], vp[1], vp[2], vp[3] );
-	glClearColor( prevClear[0], prevClear[1], prevClear[2], prevClear[3] );
-	wwCellUmbraDepthWrite( scene, depth.data(), w, h );
+	using QueryCounterFn = void ( QOPENGLF_APIENTRYP )( GLuint, GLenum );
+	using QueryU64Fn = void ( QOPENGLF_APIENTRYP )( GLuint, GLenum, GLuint64 * );
+	static QueryCounterFn qc = nullptr;
+	static QueryU64Fn qu = nullptr;
+	QOpenGLExtraFunctions * xf = c->extraFunctions();
+	if ( !m.qMade ) {
+		m.qMade = true;
+		qc = reinterpret_cast<QueryCounterFn>( c->getProcAddress( "glQueryCounter" ) );
+		qu = reinterpret_cast<QueryU64Fn>( c->getProcAddress( "glGetQueryObjectui64v" ) );
+		m.qOk = qc && qu && xf;
+		if ( m.qOk )
+			xf->glGenQueries( 8, &m.q[0][0] );
+	}
+	if ( !m.qOk )
+		return;
+	constexpr GLenum kTimestamp = 0x8E28;	// GL_TIMESTAMP
+	constexpr GLenum kAvailable = 0x8867;	// GL_QUERY_RESULT_AVAILABLE
+	const int s = m.slot;
+	if ( which == 0 ) {
+		if ( m.pending[s] ) {
+			GLuint avail = 0;
+			xf->glGetQueryObjectuiv( m.q[s][1], kAvailable, &avail );
+			if ( avail ) {
+				GLuint64 t0 = 0, t1 = 0;
+				qu( m.q[s][0], GL_QUERY_RESULT, &t0 );
+				qu( m.q[s][1], GL_QUERY_RESULT, &t1 );
+				if ( t1 > t0 ) {
+					m.gpuMs += double( t1 - t0 ) * 1.0e-6;
+					m.gpuN++;
+				}
+			}
+			m.pending[s] = false;
+		}
+		qc( m.q[s][0], kTimestamp );
+		m.pending[s] = false;
+	} else {
+		qc( m.q[s][1], kTimestamp );
+		m.pending[s] = true;
+		m.slot = ( s + 1 ) % 4;
+	}
+}
+
+void wwSetFramerateOverlay( bool on )
+{
+	WwFpsMeter & m = wwFps();
+	m.on = on;
+	m.frames = 0;
+	m.cpuMs = 0.0;
+	m.line.clear();
+	m.win.invalidate();
+	QSettings().setValue( QLatin1StringView( kFpsKey ), on );
+}
+
+/* lane EMPTY240 ITEM 0: the frame pacer (framepacer.h). The rows are read from QSettings once, then held here. */
+namespace
+{
+struct WwPacingRows
+{
+	bool init = false;
+	bool vsync = false;
+	int cap = 0;
+};
+WwPacingRows & wwPacingRows()
+{
+	static WwPacingRows r;
+	if ( !r.init ) {
+		r.init = true;
+		QSettings s;
+		r.vsync = s.value( QStringLiteral( "GLView/Display/VSync" ), false ).toBool();
+		r.cap = s.value( QStringLiteral( "GLView/Display/FrameCap" ), 0 ).toInt();
+	}
+	return r;
+}
+
+bool wwFrameTimerRed()
+{
+	return wwEnvInt( "WW_FRAMETIMER_RED" ) == 1;
+}
+
+struct WwPacer
+{
+	bool queued = false;
+	int cap = 0;	// Hz, 0 = off
+	int interval = -1;	// the swap interval set on the view's context (-1 = not yet)
+	bool swapOk = true;
+	WwFramePacer::Clock clock;
+	QString said;	// the last pacing line's facts
+	double saidAt = -10.0;
+	// R3-0b: request to paint, the `frame request:` line every 5 s
+	double requestAt = -1.0, reqSum = 0.0, reqMax = 0.0, reqWinAt = -1.0;
+	int reqN = 0;
+	// R5-3: a paint sent by the tick asks for the next one here; the frames started straight from the last / by a post
+	bool inTick = false, wantNext = false;
+	int straight = 0, posted = 0;
+	// R6-2: the view's 6 ms gears timer, stopped while the pacer drives frames; R6-3: ticks that sent a paint, requests dropped
+	QPointer<QTimer> gearsTimer;
+	bool gearsLooked = false, gearsRed = false, gearsStopped = false;
+	int gearsSaid = 0, ticks = 0, dropped = 0;
+	int straightPosted = 0;	// R7-3: straight frames that left only posted messages / due timers to the loop
+};
+WwPacer & wwPacer()
+{
+	static WwPacer p;
+	return p;
+}
+
+//! the pacing and frame-wall clock (QueryPerformanceCounter; processSeconds() steps with the system tick)
+double wwPaceNowS()
+{
+	static QElapsedTimer t;
+	if ( !t.isValid() )
+		t.start();
+	return double( t.nsecsElapsed() ) * 1e-9;
+}
+
+//! lane EMPTY240 item 1: this paint's marks and the second's sums (framepacer.h WwFrameWall)
+struct WwWall
+{
+	WwFrameWall::Marks cur;
+	WwFrameWall::Window win;
+	bool connected = false;
+};
+WwWall & wwWall()
+{
+	static WwWall w;
+	return w;
+}
+
+//! adds the scope's seconds to one named part of this paint
+struct WwWallPart
+{
+	double & part;
+	const double t0;
+	explicit WwWallPart( double & p ) : part( p ), t0( wwPaceNowS() ) {}
+	~WwWallPart()
+	{
+		const double d = wwPaceNowS() - t0;
+		part += d;
+		PassTime::gapNamed( d );	// lane VKFRAME1 build 88: named, so out of the gaps' other-in-frame
+	}
+};
+
+/* lane VKFRAME1 build 91: other-in-frame's frame-start (the pass timers' frame start to the first pass, the wall's
+ * named transform left out) by step, summed over the frame wall's window: a clock read at each step's end */
+struct WwStartSteps
+{
+	static constexpr int Count = 5;
+	double ms[Count] = {};
+	double last = -1.0;
+	// lane EMPTY240 R12-1: "camera and uniforms" by call
+	static constexpr int CamCount = 7;
+	double cam[CamCount] = {};
+	double camLast = -1.0;
+};
+WwStartSteps & wwStartSteps()
+{
+	static WwStartSteps s;
+	return s;
+}
+void wwStartStepBegin()
+{
+	wwStartSteps().last = wwStartSteps().camLast = wwPaceNowS();
+}
+//! lane EMPTY240 R12-1: the end of one call inside "camera and uniforms" (a clock read)
+void wwCamStepMark( int step )
+{
+	WwStartSteps & s = wwStartSteps();
+	const double now = wwPaceNowS();
+	if ( s.camLast >= 0.0 )
+		s.cam[step] += ( now - s.camLast ) * 1e3;
+	s.camLast = now;
+}
+void wwStartStepEnd( int step )
+{
+	WwStartSteps & s = wwStartSteps();
+	const double now = wwPaceNowS();
+	if ( s.last >= 0.0 )
+		s.ms[step] += ( now - s.last ) * 1e3;
+	s.last = now;
+}
+QByteArray wwStartStepsTake( double frames )
+{
+	static const char * const names[WwStartSteps::Count] = { "texture params", "clear, compile, centre", "camera and uniforms",
+		"cell cull frame", "cell lights" };
+	WwStartSteps & s = wwStartSteps();
+	QByteArray out = " | frame-start by step =";
+	for ( int i = 0; i < WwStartSteps::Count; i++ )
+		out += QByteArray( i ? " + " : " " ) + names[i] + " " + QByteArray::number( frames > 0.0 ? s.ms[i] / frames : 0.0, 'f', 3 );
+	static const char * const camNames[WwStartSteps::CamCount] = { "cam dump", "shadow view", "debug view", "projection",
+		"view and light", "global uniforms", "vertex attribs" };
+	out += " | camera and uniforms by call (EMPTY240 R12-1) =";
+	for ( int i = 0; i < WwStartSteps::CamCount; i++ )
+		out += QByteArray( i ? " + " : " " ) + camNames[i] + " " + QByteArray::number( frames > 0.0 ? s.cam[i] / frames : 0.0, 'f', 3 );
+	s = WwStartSteps();
+	return out;
+}
+
+/* lane EMPTY240 R10-5: build 84's spikes after the goto sat in gaps outside the GPU zones (frame 296: 647 ms CPU after
+ * the texture pump; frame 402: 1264 ms CPU after the sun cascades). A drawing-thread step over 50 ms prints its name;
+ * a clock read each end, no GL, at most 32 lines. */
+struct WwSlowStep
+{
+	const char * name;
+	const double t0;
+	explicit WwSlowStep( const char * n ) : name( n ), t0( wwPaceNowS() ) {}
+	~WwSlowStep()
+	{
+		const double ms = ( wwPaceNowS() - t0 ) * 1e3;
+		static int said = 0;
+		if ( ms < 50.0 || said >= 32 )
+			return;
+		said++;
+		std::fprintf( stderr, "frame slow step: %s %.1f ms CPU in paint %llu (EMPTY240 R10-5: a drawing-thread step "
+			"outside the GPU zones over 50 ms)\n", name, ms, static_cast<unsigned long long>( wwPaintCounter ) );
+	}
+};
+}	// namespace
+
+bool wwVsyncOn()
+{
+	if ( wwEnvIsSet( "WW_VSYNC" ) )
+		return wwEnvInt( "WW_VSYNC" ) != 0;
+	if ( wwFrameTimerRed() )
+		return true;	// build 71
+	return wwPacingRows().vsync;
+}
+
+void wwSetVsync( bool on )
+{
+	wwPacingRows().vsync = on;
+	QSettings().setValue( QStringLiteral( "GLView/Display/VSync" ), on );
+}
+
+int wwFrameCapRow()
+{
+	if ( wwEnvIsSet( "WW_FRAME_CAP" ) ) {
+		const QString v = wwEnvStr( "WW_FRAME_CAP" ).trimmed();
+		return v.compare( QLatin1String( "refresh" ), Qt::CaseInsensitive ) == 0 ? -1 : v.toInt();
+	}
+	return wwPacingRows().cap;
+}
+
+void wwSetFrameCap( int row )
+{
+	wwPacingRows().cap = row;
+	QSettings().setValue( QStringLiteral( "GLView/Display/FrameCap" ), row );
+}
+
+/* At the paint's start: the cap's clock, the swap interval when the row changed, and the pacing line on a change.
+ * `wants` = this view wants the next frame (a cell view with a live clock, a playing animation, a held key). */
+static void wwPacerFrameStart( GLView * v, bool wants, bool cellView )
+{
+	WwPacer & p = wwPacer();
+	const bool red = wwFrameTimerRed();
+	const double refresh = v->screen() ? v->screen()->refreshRate() : 0.0;
+	const int row = wwFrameCapRow();
+	p.cap = red ? 0 : WwFramePacer::capHz( row, refresh );
+	const double now = wwPaceNowS();
+	WwFramePacer::started( p.clock, p.cap, now );
+	if ( p.requestAt >= 0.0 ) {
+		const double ms = ( now - p.requestAt ) * 1e3;
+		p.requestAt = -1.0;
+		p.reqSum += ms;
+		p.reqMax = std::max( p.reqMax, ms );
+		p.reqN++;
+	}
+	if ( p.reqWinAt < 0.0 )
+		p.reqWinAt = now;
+	if ( now - p.reqWinAt >= 5.0 && p.reqN > 0 ) {
+		std::fprintf( stderr, "frame request: the paint starts %.2f ms after the frame's request (mean of %d, longest %.2f), "
+			"delivered %s; %d frames started straight after the last one's swap (the message queue empty), %d through the "
+			"event loop (red WW_PACERLOOP_RED=1: every frame through the loop, build 77); %d paints for %d pacer ticks, %d ticks "
+			"dropped the requests left posted (red WW_PAINTONCE_RED=1: a tick's posted request painted the frame again, build 78); "
+			"%d straight frames left only posted messages or due timers to the loop, at most 3 frames (red WW_STRAIGHTPOST_RED=1: "
+			"any posted message, Qt's own wake too, sends the frame through the loop, build 80)\n",
+			p.reqSum / double( p.reqN ), p.reqN,
+			p.reqMax, wwEnvInt( "WW_PAINTDIRECT_RED" ) == 1
+				? "by Qt's update timer (WW_PAINTDIRECT_RED=1: QWindow::requestUpdate, 5 ms + the timer's rounding)"
+				: "at once (the update request sent by the pacer, Qt's timer not waited for)", p.straight, p.posted,
+			p.reqN, p.ticks, p.dropped, p.straightPosted );
+		p.reqWinAt = now;
+		p.reqSum = p.reqMax = 0.0;
+		p.reqN = 0;
+		p.straight = p.posted = 0;
+		p.ticks = p.dropped = 0;
+		p.straightPosted = 0;
+	}
+	const int interval = ( DEBUG_FRAME_TIME || !wwVsyncOn() ) ? 0 : 1;
+	if ( interval != p.interval ) {
+		using SwapFn = int ( QOPENGLF_APIENTRYP )( int );	// wglSwapIntervalEXT
+		QOpenGLContext * c = QOpenGLContext::currentContext();
+		const auto swap = c ? reinterpret_cast<SwapFn>( c->getProcAddress( "wglSwapIntervalEXT" ) ) : nullptr;
+		p.swapOk = swap && swap( interval ) != 0;
+		p.interval = interval;
+	}
+	const QString driver = red ? QStringLiteral( "the 6 ms timer (WW_FRAMETIMER_RED=1)" )
+		: wants ? ( cellView && wwEnvInt( "WW_FRAMETIMER_RED" ) != 2
+			? QStringLiteral( "frames (a cell view draws continuously, each starts when the last is done)" )
+			: QStringLiteral( "frames (each starts when the last is done)" ) )
+		: cellView ? QStringLiteral( "the 6 ms timer (WW_FRAMETIMER_RED=2: a cell view with its clock stopped)" )
+		: QStringLiteral( "the 6 ms timer (an editing view, nothing moves)" );
+	const QString cap = p.cap <= 0 ? QStringLiteral( "off" )
+		: row < 0 ? QStringLiteral( "%1 fps (monitor refresh)" ).arg( p.cap ) : QStringLiteral( "%1 fps" ).arg( p.cap );
+	const QString facts = driver + cap + QString::number( interval ) + QString::number( int( p.swapOk ) );
+	if ( facts != p.said && now - p.saidAt >= 1.0 ) {
+		p.said = facts;
+		p.saidAt = now;
+		const double res = wwTimerResolutionMs();
+		std::fprintf( stderr, "frame pacing: driven by %s, cap %s, vsync %s%s, timer resolution %s\n", qPrintable( driver ),
+			qPrintable( cap ), interval ? "on" : "off", p.swapOk ? "" : " (wglSwapIntervalEXT refused: the driver's own setting)",
+			res > 0.0 ? qPrintable( QStringLiteral( "%1 ms" ).arg( res, 0, 'f', 2 ) ) : "unknown" );
+	}
+}
+
+static void wwPacerTick( GLView * v );
+
+/* lane EMPTY240 R6-2: build 78's between-paints held "Timer to QTimer" 1.6 times a frame at load: the view's own 6 ms
+ * timer (GLView ctor, 1000 / FPS) runs advanceGears (cell stream step, physics, animation) beside the pacer's tick, which
+ * already runs it once a frame. While the pacer drives frames the timer is stopped; it starts again when the view stops
+ * wanting frames (an editing view, nothing moves). Red WW_GEARSTIMER_RED=1: the timer always runs, build 78. */
+static void wwGearsTimer( GLView * v, bool pacerDrives )
+{
+	WwPacer & p = wwPacer();
+	if ( !p.gearsLooked ) {
+		p.gearsLooked = true;
+		p.gearsRed = wwEnvInt( "WW_GEARSTIMER_RED" ) == 1;
+		for ( QTimer * t : v->findChildren<QTimer *>( Qt::FindDirectChildrenOnly ) )
+			if ( !t->isSingleShot() && t->interval() == 1000 / FPS )
+				p.gearsTimer = t;
+	}
+	QTimer * t = p.gearsTimer.data();
+	const bool stop = pacerDrives && !p.gearsRed;
+	if ( !t || stop == p.gearsStopped )
+		return;
+	p.gearsStopped = stop;
+	if ( stop )
+		t->stop();
+	else
+		t->start();
+	if ( p.gearsSaid < 4 || p.gearsSaid % 100 == 0 )
+		std::fprintf( stderr, "frame gears: the view's %d ms gears timer %s (change %d; red WW_GEARSTIMER_RED=1: it runs beside "
+			"the pacer, build 78)\n", t->interval(), stop ? "stopped, the pacer's tick steps the gears once a frame"
+			: "running, the pacer is idle", p.gearsSaid + 1 );
+	p.gearsSaid++;
+}
+
+//! at the paint's end (every return): queue the next frame when the view wants one
+static void wwPacerAfterPaint( GLView * v, bool wants )
+{
+	WwPacer & p = wwPacer();
+	wwGearsTimer( v, wants && !wwFrameTimerRed() );
+	if ( !wants || p.queued || wwFrameTimerRed() )
+		return;
+	if ( p.inTick ) {
+		p.wantNext = true;	// lane EMPTY240 R5-3: the tick that sent this paint goes on (or posts) after the swap
+		return;
+	}
+	p.queued = true;
+	p.posted++;
+	QTimer::singleShot( 0, v, [v]() { wwPacerTick( v ); } );
+}
+
+/*! the queued frame: wait out the cap (short sleeps, then re-posts so input still runs), then a tick and a paint.
+ * lane EMPTY240 R5-3: build 77 spent 1.47 ms a frame between the swap and the next paint going round the event loop for
+ * the posted tick. A paint this tick sent asks for the next one here instead: with the thread's message queue empty
+ * (no input, timer, paint, posted or sent message waits) the next frame starts straight away, up to 4 frames before
+ * the loop gets a turn; anything waiting: posted as before. Red WW_PACERLOOP_RED=1: every frame through the loop. */
+static void wwPacerTick( GLView * v )
+{
+	WwPacer & p = wwPacer();
+	p.queued = false;
+	const bool loopRed = wwEnvInt( "WW_PACERLOOP_RED" ) == 1;
+	for ( int run = 0;; run++ ) {
+		const double wait = WwFramePacer::waitSeconds( p.clock, p.cap, wwPaceNowS() );
+		if ( wait > 0.0 ) {
+			{
+				WwWallPart wallPart( wwWall().cur.capWait );
+				wwPreciseSleep( WwFramePacer::sleepSeconds( wait ) );
+			}
+			p.queued = true;
+			QTimer::singleShot( 0, v, [v]() { wwPacerTick( v ); } );
+			return;
+		}
+		{
+			WwWallPart wallPart( wwWall().cur.gears );	// lane EMPTY240 R4-2: named out of between-paints
+			QMetaObject::invokeMethod( v, "advanceGears", Qt::DirectConnection );
+		}
+		p.requestAt = wwPaceNowS();
+		v->update();
+		/* lane EMPTY240 R3-0b (build 74: 9 ms between paints of a 4 ms frame): update() asks QWindow::requestUpdate, whose
+		 * UpdateRequest comes from the platform's update timer (5 ms + the timer's rounding). The pacer sends it now; the
+		 * timer's own request later finds nothing dirty. Red WW_PAINTDIRECT_RED=1: wait for Qt's timer. */
+		if ( wwEnvInt( "WW_PAINTDIRECT_RED" ) != 1 && v->isExposed() ) {
+			QEvent ev( QEvent::UpdateRequest );
+			p.inTick = !loopRed;
+			p.wantNext = false;
+			QCoreApplication::sendEvent( v, &ev );
+			p.inTick = false;
+			p.ticks++;
+			/* lane EMPTY240 R6-3: update() above (and advanceGears' own update calls) posted an UpdateRequest at high
+			 * priority; the paint just sent cleared updatePending, so that post stayed in the queue: the message queue was
+			 * never empty (build 78: 0 straight frames) and it painted the same frame again with no gears step (849 paints
+			 * for ~425 ticks). When the pacer paints next anyway (asked or queued), the leftover requests go. Red
+			 * WW_PAINTONCE_RED=1: they stay, build 78. */
+			if ( ( p.wantNext || p.queued ) && wwEnvInt( "WW_PAINTONCE_RED" ) != 1 ) {
+				QCoreApplication::removePostedEvents( v, QEvent::UpdateRequest );
+				p.dropped++;
+			}
+		}
+		if ( !p.wantNext )
+			return;	// no paint asked for the next frame here (or it posted it itself)
+		p.wantNext = false;
+		/* lane EMPTY240 R7-3: build 80 started 0 frames straight (622 through the loop): every tick's update() posts an
+		 * UpdateRequest, and the post leaves Qt's wake message in the queue after R6-3 drops the request, so the queue
+		 * was never empty. Posted messages and due timers now wait for the loop's turn (at most 3 straight frames); input,
+		 * a paint or a sent message still sends the frame through the loop. Red WW_STRAIGHTPOST_RED=1: any posted
+		 * message too, build 80. */
+		if ( run < 3 && !p.queued ) {
+			const int waits = WwBetween::queueWaits();
+			if ( waits == 0 || ( waits == 1 && wwEnvInt( "WW_STRAIGHTPOST_RED" ) != 1 ) ) {
+				p.straightPosted += waits;
+				p.straight++;
+				continue;
+			}
+		}
+		p.queued = true;
+		p.posted++;
+		QTimer::singleShot( 0, v, [v]() { wwPacerTick( v ); } );
+		return;
+	}
+}
+
+/* lane EMPTY240 item 1: at a paint's start the last paint is closed (its wall = start to start); with the pass timers
+ * on, the second's line: every part named, and how much of the wall the pass timers hold. */
+static void wwWallStart( GLView * v )
+{
+	WwWall & w = wwWall();
+	if ( !w.connected ) {
+		w.connected = true;
+		QObject::connect( v, &QOpenGLWindow::frameSwapped, v, []() {
+			wwWall().cur.swapAt = wwPaceNowS();
+			WwBetween::swapped();	// lane EMPTY240 R5-3
+		} );
+	}
+	const double now = wwPaceNowS();
+	if ( w.cur.start >= 0.0 && w.cur.finish >= w.cur.start ) {	// lane EMPTY240 R4-2: the paint's CPU time, to the swap's return
+		const bool swapped = w.cur.swapAt >= w.cur.finish && w.cur.swapAt <= now;
+		WwSync::cpuFrame( ( ( swapped ? w.cur.swapAt : w.cur.finish ) - w.cur.start ) * 1.0e3,
+			swapped ? ( w.cur.swapAt - w.cur.finish ) * 1.0e3 : 0.0 );
+	}
+	WwFrameWall::add( w.win, w.cur, now );
+	w.cur = WwFrameWall::Marks();
+	w.cur.start = now;
+	if ( w.win.frames > 0 && now - w.win.t0 >= 1.0 ) {
+		if ( PassTime::on() && w.win.wall > 0.0 ) {
+			const double n = double( w.win.frames ), ms = 1e3 / n;
+			QByteArray line = QByteArray( "frame wall: " ) + QByteArray::number( w.win.wall * ms, 'f', 2 ) + " ms a frame ("
+				+ QByteArray::number( n / w.win.wall, 'f', 1 ) + " fps, " + QByteArray::number( w.win.frames ) + " frames) =";
+			for ( int p = 0; p < WwFrameWall::PartCount; p++ )
+				line += QByteArray( p ? " + " : " " ) + WwFrameWall::partName( p ) + " "
+					+ QByteArray::number( w.win.part[p] * ms, 'f', 2 );
+			line += QByteArray( " | the pass timers hold " )
+				+ QByteArray::number( 100.0 * w.win.part[WwFrameWall::Passes] / w.win.wall, 'f', 0 ) + " %"
+				+ PassTime::otherInFrameTake()	// lane VKFRAME1 build 88
+				+ wwStartStepsTake( n );	// lane VKFRAME1 build 91
+			std::fprintf( stderr, "%s\n", line.constData() );
+		}
+		w.win = WwFrameWall::Window();
+		wwStartSteps() = WwStartSteps();
+	}
+}
+
+/* lane EMPTY240 R2-3 (build 72: a GPU reset, TDR, at the first goto; the cascade rebuilds of the jump ran 105-548 ms
+ * while the uncapped pacer queued 64-160 ms cell frames): two jobs per frame, always on.
+ * 1. The frames-in-flight cap: each paint's end sets a fence, the next paint but one waits on it (1 s at most), so the
+ *    driver never holds more than WwFramePacer::framesInFlight frames of GL work. Red WW_FRAMEQUEUE_RED=1: no cap.
+ * 2. Each paint's GPU time (GL_TIMESTAMP at its start and end, read only once available: no stall). A camera jump
+ *    opens a 240-frame window; when it closes, `frame gpu longest:` names the longest frame (a frame's GPU time bounds
+ *    every GL job in it; the Vulkan steps have their own gpu ms on the rtddgi lines). Any frame over 250 ms says so. */
+namespace
+{
+struct WwGpuFrames
+{
+	static constexpr int kSlots = 8;
+	bool made = false, ok = false;
+	GLuint q[kSlots][2] = {};
+	quint64 frameOf[kSlots] = {};
+	bool pending[kSlots] = {};
+	bool begun = false;
+	int slot = 0;
+	GLsync fence[4] = {};
+	int capSaid = -1;
+	int waits = 0, timeouts = 0;
+	double waitLongestMs = 0.0, jumpU = 0.0;
+	WwFramePacer::GpuLongest win;
+	Vector3 lastPos;
+	bool havePos = false;
+	// LATE ITEM 5: the `hardware use:` window (5 s)
+	QElapsedTimer hwWin, paintT;
+	double hwGpuMs = 0.0, hwPaintMs = 0.0, hwWorkers = 0.0, hwOwn = 0.0;	// hwOwn: EMPTY240 R3-1, the stream pool
+	double hwKind[WwHw::BusyKinds] = {};	// EMPTY240 R5-4: hwOwn by what the workers do
+	int hwFrames = 0;
+};
+WwGpuFrames & wwGpuFrames()
+{
+	static WwGpuFrames g;
+	return g;
+}
+using WwQueryCounterFn = void ( QOPENGLF_APIENTRYP )( GLuint, GLenum );
+using WwQueryU64Fn = void ( QOPENGLF_APIENTRYP )( GLuint, GLenum, GLuint64 * );
+WwQueryCounterFn wwGpuQc = nullptr;
+WwQueryU64Fn wwGpuQu = nullptr;
+}	// namespace
+
+static void wwGpuFrameBegin( const Vector3 & pos )
+{
+	WwGpuFrames & g = wwGpuFrames();
+	QOpenGLContext * c = QOpenGLContext::currentContext();
+	QOpenGLExtraFunctions * xf = c ? c->extraFunctions() : nullptr;
+	if ( !xf )
+		return;
+	if ( !g.made ) {
+		g.made = true;
+		wwGpuQc = reinterpret_cast<WwQueryCounterFn>( c->getProcAddress( "glQueryCounter" ) );
+		wwGpuQu = reinterpret_cast<WwQueryU64Fn>( c->getProcAddress( "glGetQueryObjectui64v" ) );
+		g.ok = wwGpuQc && wwGpuQu;
+		if ( g.ok )
+			xf->glGenQueries( 2 * WwGpuFrames::kSlots, &g.q[0][0] );
+	}
+	const quint64 frame = wwPaintCounter;
+	// 1. the cap (re-read each paint: a live set takes the next frame)
+	const int cap = WwFramePacer::framesInFlight( wwEnvInt( "WW_FRAMEQUEUE_RED" ) );
+	if ( cap != g.capSaid ) {
+		g.capSaid = cap;
+		std::fprintf( stderr, "frame queue: %s\n", cap > 0
+			? QByteArray( "at most " ).append( QByteArray::number( cap ) )
+				.append( " frames queued ahead of the GPU (each paint waits on the fence of the paint 2 back, 1 s at most; red WW_FRAMEQUEUE_RED=1: no cap)" ).constData()
+			: "no cap (WW_FRAMEQUEUE_RED=1: the driver queues as many frames as it likes, build 72)" );
+	}
+	for ( int i = 0; i < 4; i++ ) {
+		const bool mine = cap > 0 && i == int( frame % quint64( cap ) );
+		if ( !g.fence[i] || ( cap > 0 && !mine ) )
+			continue;
+		if ( mine ) {
+			QElapsedTimer t;
+			t.start();
+			const GLenum r = xf->glClientWaitSync( g.fence[i], 0x00000001 /* GL_SYNC_FLUSH_COMMANDS_BIT */, 1000000000ull );
+			const double ms = double( t.nsecsElapsed() ) * 1.0e-6;
+			WwSync::add( WwSync::CapFence, ms * 1.0e6 );	// lane EMPTY240 R4-2
+			if ( r == 0x911B /* GL_TIMEOUT_EXPIRED */ ) {
+				g.timeouts++;
+				std::fprintf( stderr, "frame queue: the paint 2 back still runs on the GPU after 1 s (frame %llu): going on\n",
+					(unsigned long long)frame );
+			}
+			if ( ms > 0.05 ) {
+				g.waits++;
+				g.waitLongestMs = std::max( g.waitLongestMs, ms );
+			}
+		}
+		xf->glDeleteSync( g.fence[i] );
+		g.fence[i] = nullptr;
+	}
+	// 2. a jump opens the window
+	if ( g.havePos ) {
+		const double dx = double( pos[0] ) - double( g.lastPos[0] );
+		const double dy = double( pos[1] ) - double( g.lastPos[1] );
+		const double dz = double( pos[2] ) - double( g.lastPos[2] );
+		if ( WwFramePacer::GpuLongest::jumped( dx, dy, dz, 4096.0 ) ) {
+			if ( g.win.left <= 0 ) {
+				g.waits = 0;
+				g.timeouts = 0;
+				g.waitLongestMs = 0.0;
+			}
+			g.jumpU = std::sqrt( dx * dx + dy * dy + dz * dz );
+			g.win.open( (long long)frame, 240 );
+		}
+	}
+	g.lastPos = pos;
+	g.havePos = true;
+	g.paintT.start();
+	PassTime::gpuWatchFrame( true, frame );	// lane EMPTY240 R3-0: the GPU zones of this paint
+	if ( !g.ok )
+		return;
+	constexpr GLenum kTimestamp = 0x8E28;	// GL_TIMESTAMP
+	constexpr GLenum kAvailable = 0x8867;	// GL_QUERY_RESULT_AVAILABLE
+	for ( int s = 0; s < WwGpuFrames::kSlots; s++ ) {
+		if ( !g.pending[s] )
+			continue;
+		GLuint avail = 0;
+		xf->glGetQueryObjectuiv( g.q[s][1], kAvailable, &avail );
+		if ( !avail )
+			continue;
+		g.pending[s] = false;
+		GLuint64 t0 = 0, t1 = 0;
+		wwGpuQu( g.q[s][0], GL_QUERY_RESULT, &t0 );
+		wwGpuQu( g.q[s][1], GL_QUERY_RESULT, &t1 );
+		if ( t1 <= t0 )
+			continue;
+		const double ms = double( t1 - t0 ) * 1.0e-6;
+		g.hwGpuMs += ms;
+		WwSync::gpuFrame( ms );	// lane EMPTY240 R4-2
+		if ( ms > 250.0 )
+			std::fprintf( stderr, "frame gpu long: frame %llu took %.1f ms on the GPU (a reset comes at 2000)\n",
+				(unsigned long long)g.frameOf[s], ms );
+		if ( g.win.add( (long long)g.frameOf[s], ms ) )
+			std::fprintf( stderr, "frame gpu longest: %.1f ms at frame %lld, of the %d frames after a camera jump of %.0f u "
+				"(from frame %lld, mean %.1f ms a frame); frames queued ahead of the GPU: %s, the cap waited %d times, "
+				"longest %.1f ms, %d waits over 1 s (a frame's GPU time bounds every GL job in it; the Vulkan steps: the rtddgi lines)\n",
+				g.win.longestMs, g.win.longestAt, g.win.frames, g.jumpU, g.win.from, g.win.sumMs / double( std::max( 1, g.win.frames ) ),
+				cap > 0 ? "capped at 2" : "no cap (WW_FRAMEQUEUE_RED=1)", g.waits, g.waitLongestMs, g.timeouts );
+	}
+	// this paint's start, in a free slot (one still in flight after 8 paints: this paint goes untimed)
+	g.begun = false;
+	g.slot = int( frame % quint64( WwGpuFrames::kSlots ) );
+	if ( !g.pending[g.slot] ) {
+		wwGpuQc( g.q[g.slot][0], kTimestamp );
+		g.begun = true;
+	}
+}
+
+static void wwGpuFrameFinish()
+{
+	WwGpuFrames & g = wwGpuFrames();
+	QOpenGLContext * c = QOpenGLContext::currentContext();
+	QOpenGLExtraFunctions * xf = c ? c->extraFunctions() : nullptr;
+	if ( !xf )
+		return;
+	PassTime::gpuWatchFrame( false, wwPaintCounter );
+	if ( g.ok && g.begun ) {
+		wwGpuQc( g.q[g.slot][1], 0x8E28 );
+		g.pending[g.slot] = true;
+		g.frameOf[g.slot] = wwPaintCounter;
+		g.begun = false;
+	}
+	if ( g.capSaid > 0 ) {
+		const int i = int( wwPaintCounter % quint64( g.capSaid ) );
+		if ( g.fence[i] )
+			xf->glDeleteSync( g.fence[i] );
+		g.fence[i] = xf->glFenceSync( 0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0 );
+	}
+	/* LATE ITEM 5 (bungo 11-12: "fully utilized, just as if a game would"): one line each 5 s of painting. GPU busy = the
+	 * GL frames' GPU time over the wall (the Vulkan traces overlap on the same queue and are not in it); draw thread =
+	 * the paints' CPU time over the wall; workers = Qt's pool, mean active / size; the cache = the GPU geometry cache. */
+	if ( g.paintT.isValid() ) {
+		g.hwPaintMs += double( g.paintT.nsecsElapsed() ) * 1.0e-6;
+		g.paintT.invalidate();
+	}
+	const QThreadPool * pool = QThreadPool::globalInstance();
+	g.hwWorkers += double( pool->activeThreadCount() );
+	g.hwOwn += double( WwHw::busyCount().load( std::memory_order_relaxed ) );
+	for ( int k = 0; k < WwHw::BusyKinds; k++ )
+		g.hwKind[k] += double( WwHw::busyKind( k ).load( std::memory_order_relaxed ) );
+	g.hwFrames++;
+	if ( !g.hwWin.isValid() ) {
+		g.hwWin.start();
+		g.hwGpuMs = g.hwPaintMs = g.hwWorkers = g.hwOwn = 0.0;
+		std::fill( g.hwKind, g.hwKind + WwHw::BusyKinds, 0.0 );
+		g.hwFrames = 0;
+		return;
+	}
+	const double wallMs = double( g.hwWin.nsecsElapsed() ) * 1.0e-6;
+	if ( wallMs < 5000.0 )
+		return;
+	const PassTime::CacheCounts & cc = PassTime::cacheCounts();
+	// EMPTY240 round 3: the stream pool (R3-1), the RAM cache (R3-3) and the archive opens (R3-2)
+	const WwHw::Cache rc = WwHw::cache();
+	std::uint64_t arOpens = 0, arShared = 0;
+	std::size_t arLive = 0;
+	WwHw::archiveOpens( &arOpens, &arShared, &arLive );
+	const double fr = double( std::max( 1, g.hwFrames ) );
+	std::fprintf( stderr, "hardware use: GPU busy %.0f %% (GL frames' GPU time over the wall), draw thread busy %.0f %%, "
+		"workers busy %.1f / %d (stream pool: the one cell builder %.2f, model parse %.2f, texture read-ahead %.2f, archive "
+		"trim %.2f, other %.2f) + %.1f / %d (Qt's pool), %.1f fps; RAM cache %lld / %lld MB (%lld files, %lld hits, %lld misses, %lld evicted%s), archives opened %llu "
+		"(%llu shared a live mapping, %zu mapped now), GPU geometry cache %lld / %lld MB; "
+		"%s\n",
+		std::min( 100.0, 100.0 * g.hwGpuMs / wallMs ), std::min( 100.0, 100.0 * g.hwPaintMs / wallMs ),
+		g.hwOwn / fr, WwHw::poolSlots(), g.hwKind[WwHw::BusyBuilder] / fr, g.hwKind[WwHw::BusyModels] / fr,
+		g.hwKind[WwHw::BusyTextures] / fr, g.hwKind[WwHw::BusyTrim] / fr, g.hwKind[WwHw::BusyOther] / fr, g.hwWorkers / fr, pool->maxThreadCount(), 1000.0 * double( g.hwFrames ) / wallMs,
+		(long long)( rc.bytes >> 20 ), (long long)( rc.budget >> 20 ), (long long) rc.files, (long long) rc.hits,
+		(long long) rc.misses, (long long) rc.evicted, rc.on ? "" : "; off: WW_RAMCACHE_RED=1",
+		(unsigned long long) arOpens, (unsigned long long) arShared, arLive,
+		(long long)( cc.usedBytes >> 20 ), (long long)( cc.maxBytes >> 20 ),
+		qPrintable( rtddgiAsyncUse( g.hwFrames ) + wwVkFrameUse( g.hwFrames, g.hwGpuMs, wallMs ) ) );
+	/* EMPTY240 R3-4: the draws' program routes in the same window. A cell-lit draw that asks the bindless twin sets only
+	 * its row (the twin is the per-draw program cache); one that does not runs the whole setupProgram walk. */
+	std::int64_t rt[WwHw::RouteCount];
+	WwHw::routeTake( rt );
+	std::fprintf( stderr, "near draws: %.0f program setups a frame: %.0f cell-lit, %.0f asked the bindless twin, %.0f drawn "
+		"bindless, %.0f PBR material, %.0f water; bindless row %s, multi-draw %s; depth prepass: %s\n",
+		double( rt[WwHw::RouteCalls] ) / fr, double( rt[WwHw::RouteCell] ) / fr, double( rt[WwHw::RouteAsked] ) / fr,
+		double( rt[WwHw::RouteBindless] ) / fr, double( rt[WwHw::RoutePbrm] ) / fr, double( rt[WwHw::RouteWater] ) / fr,
+		WwBl::on() ? "on" : "off (the look is off or the context lacks the extensions)", WwBl::mdiOn() ? "on" : "off",
+		wwCellAoPrepassEcho().toUtf8().constData() );
+	std::fprintf( stderr, "near draws not asking the twin, a frame: %.0f no lighting shader, %.0f bindless off, %.0f far ring "
+		"(WW_CELL_FARINST_BL off), %.0f not FO4, %.0f selecting, %.0f refraction, %.0f census; %.0f asked but the twin was "
+		"missing (EMPTY240 R4-3)\n",
+		double( rt[WwHw::RouteNoLsp] ) / fr, double( rt[WwHw::RouteBlOff] ) / fr, double( rt[WwHw::RouteFarRing] ) / fr,
+		double( rt[WwHw::RouteVersion] ) / fr, double( rt[WwHw::RouteSelecting] ) / fr,
+		double( rt[WwHw::RouteRefraction] ) / fr, double( rt[WwHw::RouteCensus] ) / fr,
+		double( rt[WwHw::RouteTwinMissing] ) / fr );
+	WwSync::line( wallMs, g.hwFrames );	// lane EMPTY240 R4-2: CPU, GPU and the waits beside the wall
+	g.hwWin.start();
+	g.hwGpuMs = g.hwPaintMs = g.hwWorkers = g.hwOwn = 0.0;
+	std::fill( g.hwKind, g.hwKind + WwHw::BusyKinds, 0.0 );
+	g.hwFrames = 0;
 }
 
 void GLView::paintGL()
 {
+	wwWallStart( this );	// lane EMPTY240 item 1: the last paint's wall, start to start
+	WwBetween::paintStart();	// lane EMPTY240 R5-3: the `between paints:` line
+	struct WwWallEnd
+	{
+		~WwWallEnd() { wwWall().cur.finish = wwPaceNowS(); }
+	} wwWallEnd;
+	/* lane EMPTY240 ITEM 0: the next frame is queued when this one is done (build 71 waited for the 6 ms coarse timer:
+	 * ~64 frames a second). R2-1: a cell view always (bungo's flight has no WW_FLY, so its clock read "stopped" and
+	 * build 72 fell back to the timer); an editing view while something moves. Red WW_FRAMETIMER_RED=2 = build 72. */
+	const bool wwPacerCell = scene && scene->nifModel && wwCellLightsFor( scene->nifModel );
+	const bool wwPacerWants = WwFramePacer::wantsFrames( wwPacerCell, wwWorldClockLive(),
+		( animState & AnimEnabled ) && ( animState & AnimPlay ) && scene && scene->timeMin() != scene->timeMax(),
+		kbdState != 0, wwEnvInt( "WW_FRAMETIMER_RED" ) );
+	wwPacerFrameStart( this, wwPacerWants, wwPacerCell );
+	struct WwPacerEnd
+	{
+		GLView * v;
+		bool wants;
+		~WwPacerEnd() { wwPacerAfterPaint( v, wants ); }
+	} wwPacerEnd{ this, wwPacerWants };
 	CellSpeed::Acc speedAcc( "frames painted (paintGL, with first-use uploads)" );
 	CellTexAhead::Frame texAheadFrame;   // a frame that loads no texture ends the read-ahead
 	wwPaintCounter++;
@@ -3397,7 +4158,17 @@ void GLView::paintGL()
 	} wwFirstFrame{ wwPaintCounter == 1 };
 	QElapsedTimer wwStream1Clock;	// lane STREAM1: the whole paint, for the hitch figures
 	wwStream1Clock.start();
-	wwCellStreamEvict();
+	wwFpsGpuMark( 0 );	// lane MODULES1 item 7: F3's GPU ms
+	wwGpuFrameBegin( Pos );	// lane EMPTY240 R2-3: the frames-in-flight cap and the `frame gpu longest:` window
+	struct WwGpuFrameDone
+	{
+		~WwGpuFrameDone() { wwGpuFrameFinish(); }
+	} wwGpuFrameDone;
+	WwUp::Paint wwUpPaint( &PassTime::cacheCounts().texBytes );	// lane EMPTY240 R4-1: this paint's upload budget
+	{
+		PassTime::Zone wwZone( "stream evict" );
+		wwCellStreamEvict();
+	}
 	// the streaming read-ahead's ready files go up before anything draws, a few MB a
 	// paint (WW_TEX_PUMP_MB, default 24), so a cell that comes into view finds them loaded. Red: texpump.
 	static const bool wwPumpRed = PassTime::stream1Red( "texpump" );
@@ -3407,6 +4178,7 @@ void GLView::paintGL()
 			return qint64( v > 0 ? v : 24 );
 		}() );
 		textures->setPumpOwnsDrain( PassTime::stream1Loaded() );
+		PassTime::Zone wwZone( "texture pump" );
 		textures->wwPump( model, wwPumpMb << 20 );
 	}
 	PassTime::stream1PaintBegin();
@@ -3430,15 +4202,28 @@ void GLView::paintGL()
 		QElapsedTimer & clock;
 		~WwPaintTime() { wwPaintNanos += clock.nsecsElapsed(); }
 	} wwPaintTime{ wwPaintClock };
+	wwEnvChanged();	// MODULES1 item 8: the env accessors' cache lives one frame at most (a backstop for any writer)
 	// the frame's per-pass timers (one bool test while the Frame Timers row is off)
-	PassTime::frameBegin();
-	if ( scene && scene->textures )
-		scene->textures->wwParamFrame();	// the texture parameter shadow trusts nothing from an older frame
+	wwWall().cur.begin = wwPaceNowS();
+	{
+		WwWallPart wallPart( wwWall().cur.timers );	// lane EMPTY240 R10-4: named out of other-in-frame
+		PassTime::frameBegin();
+	}
+	wwStartStepBegin();	// lane VKFRAME1 build 91
+	if ( scene && scene->textures ) {
+		WwSlowStep slowStep( "texture parameter frame" );
+		scene->textures->wwParamFrame();
+	}	// the texture parameter shadow trusts nothing from an older frame
+	wwStartStepEnd( 0 );
 	struct WwPassFrame
 	{
 		~WwPassFrame()
 		{
+			const double t0 = wwPaceNowS();
 			PassTime::frameEnd();
+			wwWall().cur.end = wwPaceNowS();
+			wwWall().cur.timers += wwWall().cur.end - t0;	// lane EMPTY240 R10-4
+			wwWall().cur.passes = PassTime::lastFrameCpuSumMs() * 1e-3;
 			extern bool wwStderrFrameFlush;	// the frame's log lines in one write
 			if ( wwStderrFrameFlush )
 				std::fflush( stderr );
@@ -3547,8 +4332,11 @@ void GLView::paintGL()
 		// avoid potential infinite recursion in case a message box is opened while initializing the scene
 		isDisabled = true;
 		textures->setNifFolder( model->getFolder() );
-		scene->make( model );
-		scene->transform( Transform(), scene->timeMin() );
+		{
+			WwSlowStep slowStep( "scene make (a document compile)" );
+			scene->make( model );
+			scene->transform( Transform(), scene->timeMin() );
+		}
 
 		axis = (scene->bounds().radius <= 0) ? 1024.0 * scale() : scene->bounds().radius;
 
@@ -3598,18 +4386,41 @@ void GLView::paintGL()
 	// Scene::transform only skips when scene content is untouched).
 	if ( gizmoMode != 0 || elemTransform || riggingWeightPaintMode || vertexPaintMode || segmentPaintMode )
 		scene->transformDirty = true;
+	wwStartStepEnd( 1 );
 	// Before anything transforms: pose the marked skeleton and hand its pose to
 	// every scene that snaps to it. No-op, and costs one branch, when unmarked.
-	applyWorkspaceSkeleton( viewTrans );
-	wwDoorLiveTick( scene, this );	// the live door's pose (a no-op unless WW_CELL_DOOR_ANIM)
-	wwCellWorldAnimFrame( scene, time );	// a cell's world clock (a no-op unless World animation)
-	scene->transform( viewTrans, time );
+	{
+		WwWallPart wallPart( wwWall().cur.transform );	// lane EMPTY240 R10-4: named out of other-in-frame
+		{
+			WwSlowStep slowStep( "workspace skeleton and live door" );
+			applyWorkspaceSkeleton( viewTrans );
+			wwDoorLiveTick( scene, this );	// the live door's pose (a no-op unless WW_CELL_DOOR_ANIM)
+		}
+		{
+			WwSlowStep slowStep( "cell world animation" );
+			wwCellWorldAnimFrame( scene, time );	// a cell's world clock (a no-op unless World animation)
+		}
+		{
+			WwSlowStep slowStep( "endless sea follow" );
+			wwEndlessSeaFollow( scene, viewTrans );	// lane FARSEA1: the endless sea to the camera's step (a no-op without one)
+		}
+		WwSlowStep slowStep( "scene transform" );
+		scene->transform( viewTrans, time );
+	}
+	wwStartStepBegin();	// the transform is the wall's own named part
 	wwCellCamDump( scene );	// the eye, with or without the Cell lights row (a no-op when unset)
+	wwCamStepMark( 0 );	// lane EMPTY240 R12-1: the step by call
 
 	// Setup projection mode
-	wwGameTaaArmJitter( true );
+	const bool shView = wwShadowViewPass( scene );	// MODULES1 R6-8: a shadow debug view: no jitter, no post chain
+	wwCamStepMark( 1 );
+	const bool dvView = wwDebugViewId() != 0;	// lane DEBUGVIEW1: a debug view: the same, the far cards kept, the clear black
+	wwDebugViewFrame();
+	wwCamStepMark( 2 );
+	wwGameTaaArmJitter( !shView && !dvView );
 	glProjection();
 	wwGameTaaArmJitter( false );
+	wwCamStepMark( 3 );
 
 	cx->setViewTransform( scene->view, int( cfg.upAxis ), envMapRotation );
 	auto &	globalUniforms = *( cx->globalUniforms );
@@ -3617,7 +4428,8 @@ void GLView::paintGL()
 	globalUniforms.brightnessScale = brightnessScale;
 	globalUniforms.glowScale = ( scene->hasOption(Scene::DoGlow) ? glowScale : 0.0f );
 	if ( const WwCellLighting * cl = wwCellLightsFor( scene->nifModel ) )
-		globalUniforms.glowScale *= cl->glowScale;	// lane MUSGI1 r5: a sunlit interior's lamp scale on the emissive surfaces
+		globalUniforms.glowScale *= wwPhysSkyOn() ? wwPhysEmitScale()	// lane PHYSUNITS1: cd/m2 per emissive unit x G
+			: cl->glowScale;	// lane MUSGI1 r5: a sunlit interior's lamp scale on the emissive surfaces
 	FloatVector4	mat_amb( 0.0f );
 	FloatVector4	mat_diff( 0.0f );
 	FloatVector4	lightDir( 0.0f, 0.0f, 1.0f, 0.0f );
@@ -3687,36 +4499,73 @@ void GLView::paintGL()
 	globalUniforms.glowScaleSRGB = float( std::sqrt( globalUniforms.glowScale ) );
 	globalUniforms.doSkinning = std::int32_t( scene->hasOption(Scene::DoSkinning) );
 	globalUniforms.sceneOptions = std::int32_t( scene->options );
+	wwCamStepMark( 4 );
 	cx->setGlobalUniforms();
+	wwCamStepMark( 5 );
 
 	cx->setDefaultVertexAttribs( Scene::defaultAttrMask, Scene::defaultVertexAttrs );
+	wwCamStepMark( 6 );
 
 	if ( scene->hasOption(Scene::DoMultisampling) )
 		glEnable( GL_MULTISAMPLE );
 
+	wwStartStepEnd( 2 );
 	/* Lookdev: the three sun-shadow cascade maps, rendered before
 	 * anything else this frame so the ground and the PBR shapes can receive.
 	 * A no-op with the Shadows row off (the default): no map, no program swap. */
-	wwCellCullFrame();	// the last frame's culling counts, printed when they change
-	wwCellCullCameraView( scene->view );	// previs culls only through this eye
-	wwCellUnderwaterFrame( scene );	// the eye under water, decided before anything draws
+	{
+		WwSlowStep slowStep( "cell cull frame and underwater test" );
+		wwCellCullFrame();	// the last frame's culling counts, printed when they change
+		wwCellCullCameraView( scene->view );	// previs culls only through this eye
+		wwCellUnderwaterFrame( scene );	// the eye under water, decided before anything draws
+		wwStartStepEnd( 3 );
+	}
 	if ( wwLookdevActive() ) {
 		PassTime::Scope pt( PassTime::SunShadows );
 		wwSunShadowPass( scene );
 	}
-	wwCellFlickerFrame( scene );	// this frame's flicker, before any pass reads the lights
-	wwCellXemiLightsFrame( scene );	// placed lights recoloured by their XEMI source, before the lights are read
+	{
+		WwSlowStep slowStep( "cell light flicker" );
+		wwStartStepBegin();	// after the lookdev sun cascades (a pass)
+		wwCellFlickerFrame( scene );	// this frame's flicker, before any pass reads the lights
+	}
+	{
+		WwSlowStep slowStep( "cell XEMI lights" );
+		wwCellXemiLightsFrame( scene );	// placed lights recoloured by their XEMI source, before the lights are read
+	}
+	wwStartStepEnd( 4 );
 	// the cell lights' depth cubes (a no-op unless the document draws cell-lit)
 	PassTime::begin( PassTime::CellShadows );
 	wwCellShadowPass( scene );
 	PassTime::end( PassTime::CellShadows );
-	probeSkyTick( scene, scene->nifModel, this );	// an exterior's bounce follows the weather
-	rtddgiCellFrame( scene );	// the ray-traced GI volume builds, updates and uploads (off: nothing)
+	wwMainStep( "probe sky tick (the bounce follows the hour)" );	// lane PERFLOAD1 P5
+	{
+		WwWallPart wallPart( wwWall().cur.probe );
+		PassTime::Zone wwZone( "probe sky" );
+		probeSkyTick( scene, scene->nifModel, this );	// an exterior's bounce follows the weather
+	}
+	wwMainStep( "rtddgi cell frame (GI relight, builds, uploads)" );
+	{
+		WwWallPart wallPart( wwWall().cur.gi );
+		PassTime::Zone wwZone( "gi frame" );
+		rtddgiCellFrame( scene );	// the ray-traced GI volume builds, updates and uploads (off: nothing)
+	}
 
 	PassTime::begin( PassTime::Background );	// the sky (or background) and the ground plane
 	if ( perspectiveMode ) {
 		// Lookdev: the lookdev cube background replaces the (FO76+) skybox
-		bool	colorBufCleared = wwLookdevActive() ? wwLookdevDrawBackground( scene ) : scene->renderer->drawSkyBox( scene );
+		bool	colorBufCleared = false;
+		if ( shView || dvView ) {	// MODULES1 R6-8: the sky is a flat neutral under a shadow debug view (black under a debug view)
+			GLfloat pc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			glGetFloatv( GL_COLOR_CLEAR_VALUE, pc );
+			const float g = shView ? 0.5f : 0.0f;
+			glClearColor( g, g, g, 1.0f );
+			glClear( GL_COLOR_BUFFER_BIT );
+			glClearColor( pc[0], pc[1], pc[2], pc[3] );
+			colorBufCleared = true;
+		} else {
+			colorBufCleared = wwLookdevActive() ? wwLookdevDrawBackground( scene ) : scene->renderer->drawSkyBox( scene );
+		}
 		if ( clearNeeded ) {
 			glClear( colorBufCleared ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT
 										: GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT );
@@ -3835,7 +4684,16 @@ void GLView::paintGL()
 	PassTime::begin( PassTime::Obscurance );	// one bracket per pass
 	wwCellAoPass( scene, cellPasses );
 	PassTime::end( PassTime::Obscurance );
-	rtddgiRestirPass( scene );	// lane RESTIRDI1: the RT quality preset's ReSTIR DI on that pass's g-buffer (Low: nothing)
+	{
+		WwWallPart wallPart( wwWall().cur.restir );
+		PassTime::Zone wwZone( "restir" );
+		rtddgiRestirPass( scene );	// lane RESTIRDI1: the RT quality preset's ReSTIR DI on that pass's g-buffer (Low: nothing)
+	}
+	{
+		WwWallPart wallPart( wwWall().cur.restir );
+		PassTime::Zone wwZone( "restirgi" );
+		rtddgiRestirGiPass( scene );	// RTEMIS1 part 2: ReSTIR GI on the same g-buffer (the ReSTIR GI row; off: nothing)
+	}
 	PassTime::begin( PassTime::Water );	// lane TIMING1: the water zone (its draws in the sorted pass join it)
 	wwCellOceanPass( scene, cellPasses );	// lane WATERLOOK1: the wind's waves, before any pass that draws water
 	PassTime::end( PassTime::Water );
@@ -3880,6 +4738,8 @@ void GLView::paintGL()
 			// the cell's draw into one linear frame, tone-mapped once (gl/cellhdr.h)
 			PassTime::begin( PassTime::Background );	// the sky through the air counts as the sky
 			const bool hdr = ( workspaceDrawScenes.isEmpty() || cellFirst ) && wwCellHdrBegin( scene );
+			if ( hdr )
+				wwCellAoPrepassShare( scene );	// MODULES1: the obscurance's depth pre-pass under the main pass (EQUAL)
 			wwLookdevSkyLinearDraw( scene, hdr );	// the sky inside the linear frame (WW_SKY_LINEAR; off: no call does anything)
 			wwCellFarLodFrame( scene );	// the far sway's uniforms; no GL call while off
 			if ( hdr ) {
@@ -3887,11 +4747,13 @@ void GLView::paintGL()
 				wwLookdevDrawGroundCellFrame( scene );	// the booth floor (a harness pin; no GL call unset)
 			}
 			PassTime::end( PassTime::Background );
+			wwCellFarLodArmEarly( hdr );	// MODULES1 part 27: the lit far cards draw inside, before the sorted pass
 			scene->draw();	// opaque / sorted / effects timed inside (Scene::drawShapes)
+			wwCellAoPrepassEnd( scene );	// MODULES1: depth func back to LEQUAL, the pre-pass census line
 			wwVolAirSkyDraw( scene, true );	// the sky's air probes (gates only; no GL call otherwise)
 			if ( hdr )
 				rtddgiCellViewDrawLinear( scene, viewTrans );	// the Ray-traced GI probes inside the linear frame (fog, exposure)
-			if ( !hdr )
+			if ( !hdr && !shView )
 				wwCloudVolLookdevFront( scene );	// clouds in front of a single NIF (its opaque depth)
 			if ( hdr ) {
 				PassTime::begin( PassTime::FarCards );
@@ -3899,7 +4761,8 @@ void GLView::paintGL()
 				wwCellFarDotsDraw( scene );	// the far bulbs, into the linear frame
 				PassTime::subEnd( PassTime::FarDots );
 				PassTime::subBegin( PassTime::FarCardsLit );
-				wwCellFarLodCards( scene, true, true );	// the far tree cards, lit, into the linear frame
+				if ( !wwCellFarLodDrewEarly() )	// MODULES1 part 27: here only with the red WW_CELL_FARLOD_LATE=1
+					wwCellFarLodCards( scene, true, true );	// the far tree cards, lit, into the linear frame
 				PassTime::subEnd( PassTime::FarCardsLit );
 				PassTime::end( PassTime::FarCards );
 				PassTime::begin( PassTime::Precip );
@@ -3926,7 +4789,8 @@ void GLView::paintGL()
 			// the cards when the frame is not HDR (lit and toned by their own program), then the
 			// census a gate reads
 			PassTime::begin( PassTime::FarCards );
-			wwCellFarLodCards( scene, false, hdr );
+			if ( !shView )	// R6-8
+				wwCellFarLodCards( scene, false, hdr );
 			wwCellFarLodSkyCensus( scene );
 			PassTime::end( PassTime::FarCards );
 			// the game's temporal AA on the finished (tone-mapped) frame; inert when the row is off
@@ -3939,17 +4803,21 @@ void GLView::paintGL()
 					if ( !wwGameTaaInputsRan() )	// the before-tone-map resolve ran it already
 						wwTaaInputsPass( scene );	// inert unless asked for (gl/taainputs.h)
 				}
-				wwCellPostApply( scene );
+				if ( !shView && !dvView )	// R6-8: no depth of field or motion blur over a shadow debug view
+					wwCellPostApply( scene );
 				PassTime::subBegin( PassTime::PostFlare );	// the post zone's parts
-				wwCellLensFlareDraw( scene );	// the lights' flares, a screen pass; inert when off
+				if ( !shView && !dvView )
+					wwCellLensFlareDraw( scene );	// the lights' flares, a screen pass; inert when off
 				PassTime::subEnd( PassTime::PostFlare );
-				{
+				if ( !shView && !dvView ) {
 					PassTime::Swap taaT( PassTime::Post, PassTime::Taa );	// blits + vectors + resolve + copy-back
 					wwGameTaaResolve( scene );
 				}
 				wwTaaInputsView( scene );	// the inputs' debug view (WW_TAAINPUTS_VIEW)
 				wwCellGrassFrameEnd();	// the grass wind's clock steps once per frame
 			}
+			// lane VKPOST2: a tone pass no TAA crossing took lands before the workspaces, overlays and QPainter draw
+			WwVkPresent::toneFlush();
 			for ( Scene * ws : std::as_const( workspaceDrawScenes ) )
 				ws->draw();
 		}
@@ -3978,1240 +4846,11 @@ void GLView::paintGL()
 	}
 
 	PassTime::begin( PassTime::Overlays );	// everything after the frame (closed by frameEnd)
-	// the PRTP band's Pass overlays (surfel tiles, lit probes, the picked probe's links)
-	wwCellProbeViewDraw( scene, viewTrans );
-	wwCellVolumeViewDraw( scene, viewTrans );   // rooms, shapes, thresholds; VOLVIEW2: in the PRTP Debug View
-	wwAirZoneViewDraw( scene, viewTrans );	// the hand-placed volumes while the panel shows them
-	cellEditFrame( this, scene, viewTrans );	// the place mode's probe, ghost and placed edits
-	rtddgiCellViewDraw( scene, viewTrans );	// the Ray-traced GI probes row (states / irradiance)
-
-	if ( !cleanView ) {	// Clean View hides the paint helpers (block kept at its old indent)
-	// Selected-bone weight heatmap. Per-corner colours are supplied by the
-	// Rigging Manager, while the viewport owns only an ephemeral triangle soup.
-	if ( !riggingWeightPreviewSoup.isEmpty()
-		&& riggingWeightPreviewSoup.size() == riggingWeightPreviewColors.size()
-		&& !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-		scene->loadModelViewMatrix( viewTrans );
-		glEnable( GL_POLYGON_OFFSET_FILL );
-		glPolygonOffset( -1.0f, -1.0f );
-		scene->drawTriangles( riggingWeightPreviewSoup.constData(),
-			size_t( riggingWeightPreviewSoup.size() ), riggingWeightPreviewColors.constData(), true );
-		glDisable( GL_POLYGON_OFFSET_FILL );
-		glDisable( GL_BLEND );
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
-	}
-
-	// Blender-style Weight Paint selection mask. Unlike Edit Mode, Weight Paint must not cover the useful heat
-	// colours with orange selection fill.
-	const bool elementPaintMode = riggingWeightPaintMode || vertexPaintMode || segmentPaintMode;
-	const int elementPaintTarget = riggingWeightPaintMode ? riggingWeightPaintTarget
-		: vertexPaintMode ? vertexPaintTarget : segmentPaintTarget;
-	if ( model && elementPaintMode && elementPaintTarget >= 0
-		&& !pickedElems.isEmpty() && !scene->selecting ) {
-		Shape * s = shapeForBlock( elementPaintTarget );
-		QSet<int> selectedVerts = pickedVertexRefs().value( elementPaintTarget );
-		if ( s && !s->isHidden() && !selectedVerts.isEmpty()
-			&& !s->verts.isEmpty() && !s->triangles.isEmpty() ) {
-			const float dpr = float( devicePixelRatioF() );
-			const int nv = s->verts.size();
-			const bool faceMask = bool( pickMode & 4 );
-			const bool vertexMask = bool( pickMode & 1 );
-			const bool edgeMask = bool( pickMode & 2 );
-			const QSet<int> hiddenT = editHiddenTris.value( elementPaintTarget );
-
-			QSet<int> selectedFaces;
-			QSet<quint64> selectedEdges;
-			auto edgeKey = []( int a, int b ) {
-				return ( quint64( std::min( a, b ) ) << 32 ) | quint64( std::max( a, b ) );
-			};
-			for ( const PickedElement & pe : pickedElems ) {
-				if ( pe.shapeBlock != elementPaintTarget )
-					continue;
-				if ( pe.type == 3 )
-					selectedFaces.insert( pe.e0 );
-				else if ( pe.type == 2 )
-					selectedEdges.insert( edgeKey( pe.e0, pe.e1 ) );
-			}
-
-			Transform wt = shapeRenderTrans( s );
-			QVector<Vector3> worldVerts( nv );
-			for ( int i = 0; i < nv; i++ )
-				worldVerts[i] = wt * editVertexLocal( s, i );
-
-			// In face mode a triangle is selected explicitly. Vertex and edge modes
-			// use the actual paintable vertex set, allowing Blender's characteristic
-			// soft grey transition across a triangle with a partly selected corner set.
-			QVector<Vector3> maskSoup;
-			QVector<FloatVector4> maskColors;
-			maskSoup.reserve( s->triangles.size() * 3 );
-			maskColors.reserve( s->triangles.size() * 3 );
-			const FloatVector4 clearMask( 0.55f, 0.55f, 0.55f, 0.0f );
-			const FloatVector4 greyMask( 0.55f, 0.55f, 0.55f, 0.68f );
-			for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-				if ( hiddenT.contains( ti ) )
-					continue;
-				const Triangle & t = s->triangles.at( ti );
-				if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-					continue;
-				const bool faceSelected = faceMask && selectedFaces.contains( ti );
-				for ( int corner = 0; corner < 3; corner++ ) {
-					const int vi = t[corner];
-					maskSoup.append( worldVerts.at( vi ) );
-					maskColors.append( faceMask
-						? ( faceSelected ? clearMask : greyMask )
-						: ( selectedVerts.contains( vi ) ? clearMask : greyMask ) );
-				}
-			}
-
-			if ( !maskSoup.isEmpty() ) {
-				glEnable( GL_DEPTH_TEST );
-				glDepthFunc( GL_LEQUAL );
-				glDepthMask( GL_FALSE );
-				glEnable( GL_BLEND );
-				glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-				scene->loadModelViewMatrix( viewTrans );
-				glEnable( GL_POLYGON_OFFSET_FILL );
-				glPolygonOffset( -2.0f, -2.0f );
-				scene->drawTriangles( maskSoup.constData(), size_t( maskSoup.size() ),
-					maskColors.constData(), true );
-				glDisable( GL_POLYGON_OFFSET_FILL );
-				glDisable( GL_BLEND );
-				glDepthMask( GL_TRUE );
-				glDepthFunc( GL_LESS );
-			}
-
-			// Build the visible cage once. Face mode uses only the boundary between
-			// selected and protected faces; vertex/edge modes retain Blender's
-			// black cage with selected endpoints/edges changed to white.
-			struct MaskEdge {
-				int a = -1;
-				int b = -1;
-				int adjacent = 0;
-				bool selectedSide = false;
-				bool protectedSide = false;
-			};
-			QHash<quint64, MaskEdge> maskEdges;
-			for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-				if ( hiddenT.contains( ti ) )
-					continue;
-				const Triangle & t = s->triangles.at( ti );
-				if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-					continue;
-				const bool selected = selectedFaces.contains( ti );
-				for ( int e = 0; e < 3; e++ ) {
-					const int a = t[e], b = t[( e + 1 ) % 3];
-					const quint64 key = edgeKey( a, b );
-					MaskEdge & edge = maskEdges[key];
-					edge.a = std::min( a, b );
-					edge.b = std::max( a, b );
-					edge.adjacent++;
-					edge.selectedSide = edge.selectedSide || selected;
-					edge.protectedSide = edge.protectedSide || !selected;
-				}
-			}
-
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glDepthMask( GL_FALSE );
-			scene->loadModelViewMatrix( viewTrans );
-			if ( faceMask ) {
-				QVector<Vector3> boundary;
-				for ( auto it = maskEdges.constBegin(); it != maskEdges.constEnd(); ++it ) {
-					const MaskEdge & edge = it.value();
-					if ( edge.selectedSide && ( edge.protectedSide || edge.adjacent == 1 ) )
-						boundary << worldVerts.at( edge.a ) << worldVerts.at( edge.b );
-				}
-				if ( !boundary.isEmpty() ) {
-					glDisable( GL_DEPTH_TEST );
-					scene->setGLLineWidth( 1.35f * dpr * wireWidthMul );
-					scene->setGLColor( 1.0f, 1.0f, 1.0f, 0.95f );
-					scene->drawLines( boundary.constData(), size_t( boundary.size() ), nullptr );
-					glEnable( GL_DEPTH_TEST );
-				}
-			} else if ( vertexMask || edgeMask ) {
-				const FloatVector4 black( 0.0f, 0.0f, 0.0f, 1.0f );
-				const FloatVector4 white( 1.0f, 1.0f, 1.0f, 1.0f );
-				QVector<Vector3> lines;
-				QVector<FloatVector4> lineColors;
-				lines.reserve( maskEdges.size() * 2 );
-				lineColors.reserve( maskEdges.size() * 2 );
-				for ( auto it = maskEdges.constBegin(); it != maskEdges.constEnd(); ++it ) {
-					const MaskEdge & edge = it.value();
-					lines << worldVerts.at( edge.a ) << worldVerts.at( edge.b );
-					if ( edgeMask && selectedEdges.contains( it.key() ) )
-						lineColors << white << white;
-					else
-						lineColors << ( selectedVerts.contains( edge.a ) ? white : black )
-							<< ( selectedVerts.contains( edge.b ) ? white : black );
-				}
-				if ( !lines.isEmpty() ) {
-					scene->setGLLineWidth( 1.0f * dpr * wireWidthMul );
-					scene->drawLines( lines.constData(), size_t( lines.size() ), lineColors.constData() );
-				}
-				if ( vertexMask ) {
-					QVector<Vector3> unselectedPoints, selectedPoints;
-					for ( int vi = 0; vi < nv; vi++ )
-						( selectedVerts.contains( vi ) ? selectedPoints : unselectedPoints )
-							.append( worldVerts.at( vi ) );
-					scene->setGLPointSize( vertexPointSize * dpr );
-					if ( !unselectedPoints.isEmpty() ) {
-						scene->setGLColor( black );
-						scene->drawPoints( unselectedPoints.constData(), size_t( unselectedPoints.size() ) );
-					}
-					if ( !selectedPoints.isEmpty() ) {
-						glDisable( GL_DEPTH_TEST );
-						scene->setGLColor( white );
-						scene->drawPoints( selectedPoints.constData(), size_t( selectedPoints.size() ) );
-						glEnable( GL_DEPTH_TEST );
-					}
-				}
-			}
-			glDepthMask( GL_TRUE );
-			glDepthFunc( GL_LESS );
-		}
-	}
-	}	// end of the Clean View paint helpers
-
-	// Other open NIF documents form a neutral, read-only scene assembly around the active document. They do
-	// not participate in picking or saving.
-	if ( !sessionDocumentPreviewSoup.isEmpty() && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_TRUE );
-		scene->loadModelViewMatrix( viewTrans );
-		scene->setGLColor( 0.46f, 0.54f, 0.62f, 1.0f );
-		glEnable( GL_POLYGON_OFFSET_FILL );
-		glPolygonOffset( 1.0f, 1.0f );
-		const bool shaded =
-			sessionDocumentPreviewColors.size() == sessionDocumentPreviewSoup.size();
-		scene->drawTriangles( sessionDocumentPreviewSoup.constData(),
-			size_t( sessionDocumentPreviewSoup.size() ),
-			shaded ? sessionDocumentPreviewColors.constData() : nullptr, true );
-		glDisable( GL_POLYGON_OFFSET_FILL );
-		glDepthFunc( GL_LESS );
-	}
-
-	// Ghosted documents, in a second pass after the opaque one.
-	if ( !sessionDocumentGhostSoup.isEmpty() && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-		scene->loadModelViewMatrix( viewTrans );
-		const bool shaded =
-			sessionDocumentGhostColors.size() == sessionDocumentGhostSoup.size();
-		scene->drawTriangles( sessionDocumentGhostSoup.constData(),
-			size_t( sessionDocumentGhostSoup.size() ),
-			shaded ? sessionDocumentGhostColors.constData() : nullptr, true );
-		glDisable( GL_BLEND );
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
-	}
-
-	// Rigging donor overlay: copied, read-only donor geometry in target model space. It is deliberately
-	// outside Scene, so it cannot be picked, saved, skinned, or confused with target blocks.
-	if ( !riggingDonorPreviewSoup.isEmpty() && !scene->selecting && !cleanView
-		&& ( riggingDonorPreviewFilled || riggingDonorPreviewWireframe ) ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		scene->loadModelViewMatrix( viewTrans );
-		if ( riggingDonorPreviewFilled ) {
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			scene->setGLColor( 0.08f, 0.66f, 1.0f, riggingDonorPreviewOpacity );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -2.0f, -2.0f );
-			scene->drawTriangles( riggingDonorPreviewSoup.constData(),
-				size_t( riggingDonorPreviewSoup.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDisable( GL_BLEND );
-		}
-		if ( riggingDonorPreviewWireframe ) {
-			scene->setGLColor( 0.18f, 0.82f, 1.0f, 1.0f );
-			scene->setGLLineWidth( Settings::lineWidthHighlight * 0.8f );
-			scene->drawTriangles( riggingDonorPreviewSoup.constData(),
-				size_t( riggingDonorPreviewSoup.size() ), nullptr, false );
-		}
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
-	}
-
-	// Collision Manager live preview: translucent amber fill plus a bright
-	// wire overlay. This is a world-space triangle soup owned by the viewport,
-	// not a model block, so cancelling the operator is a zero-cost clear.
-	if ( !collisionPreviewSoup.isEmpty() && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-		glDepthMask( GL_FALSE );
-		scene->loadModelViewMatrix( viewTrans );
-		// While the sim runs the preview is the SCENE, not a proposal, so it is drawn like unselected geometry
-		// in Edit Mode -- near-black -- and orange is reserved for the bone actually being held.
-		const bool simulating = physicsPreview.active();
-		if ( simulating )
-			scene->setGLColor( 0.09f, 0.09f, 0.10f, 0.55f );
-		else
-			scene->setGLColor( 1.0f, 0.58f, 0.08f, 0.28f );
-		glEnable( GL_POLYGON_OFFSET_FILL );
-		glPolygonOffset( -1.0f, -1.0f );
-		scene->drawTriangles( collisionPreviewSoup.constData(), size_t( collisionPreviewSoup.size() ), nullptr, true );
-		glDisable( GL_POLYGON_OFFSET_FILL );
-		glDepthMask( GL_TRUE );
-		if ( simulating )
-			scene->setGLColor( 0.16f, 0.16f, 0.18f, 1.0f );
-		else
-			scene->setGLColor( 1.0f, 0.72f, 0.16f, 1.0f );
-		scene->setGLLineWidth( Settings::lineWidthHighlight );
-		scene->drawTriangles( collisionPreviewSoup.constData(), size_t( collisionPreviewSoup.size() ), nullptr, false );
-		glDisable( GL_BLEND );
-	}
-
-	// Physics Sim extras: the floor, and whatever has been shot at it.
-	if ( physicsPreview.active() && !scene->selecting ) {
-		/* Pinned bodies in a red-orange, the way a secondary selection reads in
-		 * Edit Mode: related to the thing in hand, distinct from it.
-		 */
-		const QVector<Vector3> nailed = physicsPreview.pinnedSoup();
-		if ( !nailed.isEmpty() ) {
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			glDepthMask( GL_FALSE );
-			scene->loadModelViewMatrix( viewTrans );
-			scene->setGLColor( 0.85f, 0.28f, 0.10f, 0.35f );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -1.5f, -1.5f );
-			scene->drawTriangles( nailed.constData(), size_t( nailed.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDepthMask( GL_TRUE );
-			scene->setGLColor( 0.95f, 0.40f, 0.14f, 1.0f );
-			scene->setGLLineWidth( Settings::lineWidthHighlight );
-			scene->drawTriangles( nailed.constData(), size_t( nailed.size() ), nullptr, false );
-			glDisable( GL_BLEND );
-		}
-
-		// the bone in hand, in orange over the black rest
-		const QVector<Vector3> held = physicsPreview.grabbedSoup();
-		if ( !held.isEmpty() ) {
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			glDepthMask( GL_FALSE );
-			scene->loadModelViewMatrix( viewTrans );
-			scene->setGLColor( 1.0f, 0.55f, 0.08f, 0.40f );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -2.0f, -2.0f );
-			scene->drawTriangles( held.constData(), size_t( held.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDepthMask( GL_TRUE );
-			scene->setGLColor( 1.0f, 0.72f, 0.16f, 1.0f );
-			scene->setGLLineWidth( Settings::lineWidthHighlight );
-			scene->drawTriangles( held.constData(), size_t( held.size() ), nullptr, false );
-			glDisable( GL_BLEND );
-		}
-
-		// The beam, and the point on the shape the hand actually has hold of.
-		Vector3 grip, hand;
-		if ( physicsPreview.grabBeam( grip, hand ) ) {
-			const float pxScale = float( devicePixelRatioF() );
-			glDisable( GL_DEPTH_TEST );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			scene->loadModelViewMatrix( viewTrans );
-
-			const QVector<Vector3> beam { grip, hand };
-			// the same orange as the bone in hand, so the two read as one object
-			scene->setGLColor( 1.0f, 0.72f, 0.16f, 0.75f );
-			scene->setGLLineWidth( 1.6f * pxScale );
-			scene->drawLines( beam.constData(), size_t( beam.size() ), nullptr );
-
-			// A cross at the grip rather than a dot: it is a POINT on a surface, and a filled marker large
-			// enough to see would hide the very detail you are aiming at.
-			const float s = std::max( 0.4f, cameraDistance() * 0.012f );
-			QVector<Vector3> mark;
-			mark << grip - Vector3( s, 0, 0 ) << grip + Vector3( s, 0, 0 )
-				 << grip - Vector3( 0, s, 0 ) << grip + Vector3( 0, s, 0 )
-				 << grip - Vector3( 0, 0, s ) << grip + Vector3( 0, 0, s );
-			scene->setGLColor( 1.0f, 0.85f, 0.35f, 0.95f );
-			scene->setGLLineWidth( 2.0f * pxScale );
-			scene->drawLines( mark.constData(), size_t( mark.size() ), nullptr );
-
-			// and where the hand is asking it to be, which is not the same place
-			// whenever the rig cannot reach -- that gap IS the chain going taut
-			QVector<Vector3> target;
-			const float t = s * 0.7f;
-			target << hand - Vector3( t, t, 0 ) << hand + Vector3( t, t, 0 )
-				   << hand - Vector3( t, -t, 0 ) << hand + Vector3( t, -t, 0 );
-			scene->setGLColor( 1.0f, 1.0f, 1.0f, 0.6f );
-			scene->setGLLineWidth( 1.2f * pxScale );
-			scene->drawLines( target.constData(), size_t( target.size() ), nullptr );
-
-			glDisable( GL_BLEND );
-			glEnable( GL_DEPTH_TEST );
-		}
-
-		// bodies outside their joint limits, drawn over the rest in red
-		const QVector<Vector3> bad = physicsPreview.limitSoup();
-		if ( !bad.isEmpty() ) {
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			glDepthMask( GL_FALSE );
-			scene->loadModelViewMatrix( viewTrans );
-			scene->setGLColor( 1.0f, 0.22f, 0.18f, 0.45f );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -2.0f, -2.0f );
-			scene->drawTriangles( bad.constData(), size_t( bad.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDepthMask( GL_TRUE );
-			glDisable( GL_BLEND );
-		}
-		const QVector<Vector3> ground = physicsPreview.groundSoup();
-		const QVector<PhysicsPreview::Shot> & shots = physicsPreview.shots();
-		if ( !ground.isEmpty() || !shots.isEmpty() ) {
-			const float pxScale = float( devicePixelRatioF() );
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			scene->loadModelViewMatrix( viewTrans );
-
-			if ( !ground.isEmpty() ) {
-				glDepthMask( GL_FALSE );
-				scene->setGLColor( 0.55f, 0.58f, 0.62f, 0.35f );
-				scene->drawTriangles( ground.constData(), size_t( ground.size() ), nullptr, true );
-				glDepthMask( GL_TRUE );
-				scene->setGLColor( 0.75f, 0.78f, 0.82f, 0.8f );
-				scene->setGLLineWidth( 1.2f * pxScale );
-				scene->drawTriangles( ground.constData(), size_t( ground.size() ), nullptr, false );
-			}
-
-			for ( const PhysicsPreview::Shot & sh : shots ) {
-				// a landed trace fades out; one still in flight stays solid
-				const float fade = sh.flying ? 1.0f
-					: std::max( 0.0f, 1.0f - sh.age / PhysicsPreview::TRACE_FADE );
-				if ( fade <= 0.0f )
-					continue;
-				glDisable( GL_DEPTH_TEST );
-				const QVector<Vector3> line { sh.from, sh.to };
-				scene->setGLColor( 1.0f, 0.95f, 0.55f, 0.85f * fade );
-				scene->setGLLineWidth( 2.0f * pxScale );
-				scene->drawLines( line.constData(), size_t( line.size() ), nullptr );
-				glEnable( GL_DEPTH_TEST );
-
-				// the round itself, or the mark it left
-				const float r = sh.radius * PhysicsPreview::SCALE * ( sh.flying ? 1.0f : 1.6f );
-				const Vector3 c = sh.flying ? ( sh.pos * PhysicsPreview::SCALE ) : sh.to;
-				QVector<Vector3> ball;
-				const int SEG = 10;
-				for ( int a = 0; a < SEG; a++ ) {
-					const float t0 = float( a ) / SEG * 2.0f * float( M_PI );
-					const float t1 = float( a + 1 ) / SEG * 2.0f * float( M_PI );
-					// three rings, so it reads as a ball from any angle without a mesh
-					ball << c + Vector3( std::cos( t0 ) * r, std::sin( t0 ) * r, 0 )
-						 << c + Vector3( std::cos( t1 ) * r, std::sin( t1 ) * r, 0 )
-						 << c + Vector3( std::cos( t0 ) * r, 0, std::sin( t0 ) * r )
-						 << c + Vector3( std::cos( t1 ) * r, 0, std::sin( t1 ) * r )
-						 << c + Vector3( 0, std::cos( t0 ) * r, std::sin( t0 ) * r )
-						 << c + Vector3( 0, std::cos( t1 ) * r, std::sin( t1 ) * r );
-				}
-				if ( sh.flying )
-					scene->setGLColor( 1.0f, 0.9f, 0.4f, 1.0f );
-				else
-					scene->setGLColor( 1.0f, 0.42f, 0.2f, fade );
-				scene->setGLLineWidth( 2.0f * pxScale );
-				scene->drawLines( ball.constData(), size_t( ball.size() ), nullptr );
-			}
-			glDisable( GL_BLEND );
-		}
-	}
-
-	// Flat shading: the textured shapes were skipped, so fill every visible
-	// mesh with a uniform dark grey (Blender wireframe-mode faces). X-ray
-	// makes the fill half-transparent so geometry behind shows through.
-	if ( model && scene->flatGrey && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LESS );
-		glDepthMask( scene->xRay ? GL_FALSE : GL_TRUE );
-		for ( Shape * s : scene->shapes ) {
-			if ( !s || s->isHidden() || s->verts.isEmpty() || s->triangles.isEmpty() )
-				continue;
-			const QSet<int> hidT = editMode ? editHiddenTris.value( s->id() ) : QSet<int>();
-			int nv = s->verts.size();
-			QVector<Vector3> soup;
-			soup.reserve( s->triangles.size() * 3 );
-			auto displayLocal = [this, s]( int vi ) {
-				return scene->hasOption( Scene::DoSkinning )
-					? s->skinVertex( vi, s->verts[vi] ) : s->verts[vi];
-			};
-			for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-				if ( hidT.contains( ti ) )
-					continue;
-				const Triangle & t = s->triangles.at( ti );
-				if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-					continue;
-				soup << displayLocal( t[0] ) << displayLocal( t[1] ) << displayLocal( t[2] );
-			}
-			if ( soup.isEmpty() )
-				continue;
-			scene->loadModelViewMatrix( s->viewTrans() );
-			scene->setGLColor( 0.20f, 0.20f, 0.21f, scene->xRay ? 0.45f : 1.0f );
-			scene->drawTriangles( soup.constData(), size_t( soup.size() ), nullptr, true );
-		}
-		glDepthMask( GL_TRUE );
-		glDisable( GL_BLEND );
-	}
-
-	if ( !cleanView ) {	// Clean View hides outlines, gizmos, wire/edit overlays, skeletons, origins
-	// Blender-style selection outlines around the object-mode selection
-	if ( model && !editMode && !objSelection.isEmpty() && !scene->selecting )
-		drawObjectOutlines();
-
-	// Pivot gizmo: RGB axes at the selected node's origin (oriented to the node),
-	// plus the active constraint axis while a modal G/R/S transform is running.
-	// In edit mode it follows the picked elements rather than the tree selection.
-	bool showGizmo = editMode ? ( !pickedElems.isEmpty() || elemTransform )
-	                          : ( objActive >= 0 || scene->currentBlock.isValid() );
-	if ( model && showGizmo ) {
-		int gb;
-		if ( editMode && editShapeBlock >= 0 ) {
-			gb = editShapeBlock;
-		} else if ( !editMode && objActive >= 0 ) {
-			gb = objActive;	// follow the active object/node (incl. block-list picks)
-		} else {
-			gb = model->getBlockNumber( QModelIndex( scene->currentBlock ) );
-			while ( gb >= 0 && !model->blockInherits( model->getBlockIndex( gb ), "NiAVObject" ) )
-				gb = model->getParent( gb );
-		}
-		Node * gizmoNode = ( gb >= 0 ) ? scene->getNode( model, model->getBlockIndex( gb ) ) : nullptr;
-
-		if ( gizmoNode ) {
-			glDisable( GL_DEPTH_TEST );
-			glDepthMask( GL_FALSE );
-
-			QModelIndex iGb = model->getBlockIndex( gb );
-			// during a modal gesture keep the frozen frame; otherwise follow the settings
-			Matrix basis = gizmoMode ? gizmoBasisM : gizmoBasis( iGb );
-			Vector3 pivot = gizmoMode ? gizmoPivotWorld : gizmoPivotPoint( iGb );
-			if ( elemTransform )
-				pivot = elemPivot;	// element transforms orbit the element median / cursor
-			else if ( editMode && !pickedElems.isEmpty() )
-				pivot = ( gizmoPivot == 3 ) ? cursorPos : pickedMedian();	// edit-mode gizmo sits on the selection
-
-			Transform nt;
-			nt.rotation = basis;
-			nt.translation = pivot;
-			nt.scale = 1.0f;
-			float gs = gizmoScale( pivot );
-
-			scene->setGLLineWidth( Settings::lineWidthAxes * ( gizmoMode ? 1.6f : 1.0f ) );
-			scene->loadModelViewMatrix( viewTrans * nt );
-
-			// object origin dot (Blender): always shown for the selected object /
-			// node so geometry-less nodes (NiNode, lights) are visible and can be
-			// grabbed, even with the gizmo handles toggled off
-			if ( !editMode ) {
-				scene->setGLPointSize( 8.0f * float( devicePixelRatioF() ) );
-				if ( gb == objActive )
-					scene->setGLColor( 1.0f, 0.616f, 0.0f, 1.0f );	// active #FF9D00
-				else
-					scene->setGLColor( 1.0f, 0.447f, 0.0f, 1.0f );	// secondary #FF7200
-				Vector3 o;
-				scene->drawPoints( &o, 1 );
-			}
-
-			if ( gizmoHandlesOn ) {
-				// Blender-style handles: arrows with solid cone tips (move), rings (rotate), solid boxes
-				// (scale), center circle (view- plane move); modelview is already the gizmo basis at the
-				// pivot.
-				const float L = gs;
-				const float axR[3][4] = {
-					{ 1.000f, 0.200f, 0.322f, 1.0f },	// X
-					{ 0.545f, 0.863f, 0.000f, 1.0f },	// Y
-					{ 0.157f, 0.565f, 1.000f, 1.0f }	// Z
-				};
-				const float hw = Settings::lineWidthAxes * ( gizmoMode ? 1.5f : 1.1f );
-
-				// solid cone: apex at base+dir*len, 12-segment fan + base disc
-				auto solidCone = [this]( const Vector3 & base, const Vector3 & dir, float radius, float len ) {
-					Vector3 n( dir );
-					n.normalize();
-					Vector3 u = Vector3::crossproduct( n, ( std::fabs( n[2] ) < 0.9f )
-						? Vector3( 0.0f, 0.0f, 1.0f ) : Vector3( 1.0f, 0.0f, 0.0f ) );
-					u.normalize();
-					Vector3 v = Vector3::crossproduct( n, u );
-					Vector3 apex = base + n * len;
-					const int sd = 12;
-					QVector<Vector3> tris;
-					tris.reserve( sd * 6 );
-					for ( int i = 0; i < sd; i++ ) {
-						float a0 = float( i ) * float( M_PI * 2.0 / sd );
-						float a1 = float( i + 1 ) * float( M_PI * 2.0 / sd );
-						Vector3 p0 = base + ( u * std::cos( a0 ) + v * std::sin( a0 ) ) * radius;
-						Vector3 p1 = base + ( u * std::cos( a1 ) + v * std::sin( a1 ) ) * radius;
-						tris << apex << p0 << p1;		// side
-						tris << base << p1 << p0;		// base disc
-					}
-					scene->drawTriangles( tris.constData(), size_t( tris.size() ), nullptr, true );
-				};
-				// solid axis-aligned cube (gizmo-local space)
-				auto solidBox = [this]( const Vector3 & c, float h ) {
-					Vector3 p[8];
-					for ( int i = 0; i < 8; i++ )
-						p[i] = c + Vector3( ( i & 1 ) ? h : -h, ( i & 2 ) ? h : -h, ( i & 4 ) ? h : -h );
-					static const int F[12][3] = {
-						{ 0, 2, 3 }, { 0, 3, 1 }, { 4, 5, 7 }, { 4, 7, 6 },
-						{ 0, 1, 5 }, { 0, 5, 4 }, { 2, 6, 7 }, { 2, 7, 3 },
-						{ 0, 4, 6 }, { 0, 6, 2 }, { 1, 3, 7 }, { 1, 7, 5 }
-					};
-					QVector<Vector3> tris;
-					tris.reserve( 36 );
-					for ( auto & f : F )
-						tris << p[f[0]] << p[f[1]] << p[f[2]];
-					scene->drawTriangles( tris.constData(), size_t( tris.size() ), nullptr, true );
-				};
-				auto axisColor = [this, &axR]( int i, bool hov ) {
-					if ( hov )
-						scene->setGLColor( 1.0f, 1.0f, 1.0f, 1.0f );
-					else
-						scene->setGLColor( axR[i][0], axR[i][1], axR[i][2], axR[i][3] );
-				};
-				auto drawArrow = [&]( int i, bool hov ) {
-					Vector3 u;
-					u[i] = 1.0f;
-					axisColor( i, hov );
-					scene->setGLLineWidth( hw );
-					scene->drawLine( u * ( L * 0.2f ), u * ( L * 0.92f ) );
-					solidCone( u * ( L * 0.92f ), u, L * 0.045f, L * 0.18f );
-				};
-				auto drawRing = [&]( int i, bool hov ) {
-					Vector3 u;
-					u[i] = 1.0f;
-					axisColor( i, hov );
-					scene->setGLLineWidth( hw );
-					scene->drawCircle( Vector3(), u, L * 0.85f, 64 );
-				};
-				auto drawScaleHandle = [&]( int i, bool hov, bool withShaft ) {
-					Vector3 u;
-					u[i] = 1.0f;
-					axisColor( i, hov );
-					if ( withShaft ) {
-						// modal scale: Blender look, shaft ending in a box
-						scene->setGLLineWidth( hw );
-						scene->drawLine( u * ( L * 0.2f ), u * ( L * 0.85f ) );
-						solidBox( u * ( L * 0.9f ), L * 0.05f );
-					} else {
-						solidBox( u * ( L * 0.62f ), L * 0.045f );
-					}
-				};
-
-				if ( gizmoMode ) {
-					// modal G/R/S: only the relevant sub-gizmo, only the locked
-					// axis once constrained, and for plane moves the two
-					// in-plane arrows (the excluded axis is hidden)
-					for ( int i = 0; i < 3; i++ ) {
-						if ( gizmoAxis > 0 && gizmoAxis != 1 + i )
-							continue;
-						if ( gizmoMode == 1 && gizmoPlane == 1 + i )
-							continue;
-						if ( gizmoMode == 1 )
-							drawArrow( i, false );
-						else if ( gizmoMode == 2 )
-							drawRing( i, false );
-						else
-							drawScaleHandle( i, false, true );
-					}
-				} else {
-					for ( int i = 0; i < 3; i++ ) {
-						drawArrow( i, gizmoHover == 1 + i );
-						drawScaleHandle( i, gizmoHover == 8 + i, false );
-						drawRing( i, gizmoHover == 5 + i );
-					}
-					// plane-move handles: small quads between axis pairs,
-					// coloured by the plane's normal axis (Blender)
-					for ( int i = 0; i < 3; i++ ) {
-						int j = ( i + 1 ) % 3, k = ( i + 2 ) % 3;
-						Vector3 a, b;
-						a[j] = 1.0f;
-						b[k] = 1.0f;
-						bool hov = ( gizmoHover == 12 + i );
-						scene->setGLColor( axR[i][0], axR[i][1], axR[i][2], hov ? 0.95f : 0.5f );
-						Vector3 q[6] = {
-							a * ( L * 0.3f ) + b * ( L * 0.3f ), a * ( L * 0.5f ) + b * ( L * 0.3f ),
-							a * ( L * 0.5f ) + b * ( L * 0.5f ),
-							a * ( L * 0.3f ) + b * ( L * 0.3f ), a * ( L * 0.5f ) + b * ( L * 0.5f ),
-							a * ( L * 0.3f ) + b * ( L * 0.5f )
-						};
-						scene->drawTriangles( q, 6, nullptr, true );
-					}
-					// center circle (view-plane move) + white view-rotate ring,
-					// both billboarded to the camera
-					Matrix vtInv = viewTrans.rotation.inverted();
-					Matrix bInv = basis.inverted();
-					Vector3 camN = bInv * ( vtInv * Vector3( 0.0f, 0.0f, 1.0f ) );
-					scene->setGLColor( 1.0f, 1.0f, 1.0f, gizmoHover == 4 ? 1.0f : 0.6f );
-					scene->setGLLineWidth( Settings::lineWidthAxes * 1.2f );
-					scene->drawCircle( Vector3(), camN, L * 0.12f, 32 );
-					scene->setGLColor( 1.0f, 1.0f, 1.0f, gizmoHover == 11 ? 0.95f : 0.4f );
-					scene->setGLLineWidth( Settings::lineWidthAxes * 1.1f );
-					scene->drawCircle( Vector3(), camN, L * 1.02f, 64 );
-				}
-			}
-
-			if ( gizmoMode && ( gizmoAxis > 0 || gizmoPlane > 0 ) ) {
-				// constraint guide lines through the pivot, in the same Blender
-				// axis colours as the gizmo (plane constraints show both axes)
-				static const float gc[3][3] = {
-					{ 1.000f, 0.200f, 0.322f },	// X #FF3352
-					{ 0.545f, 0.863f, 0.000f },	// Y #8BDC00
-					{ 0.157f, 0.565f, 1.000f }	// Z #2890FF
-				};
-				scene->loadModelViewMatrix( viewTrans );
-				scene->setGLLineWidth( Settings::lineWidthAxes * 0.8f );
-				for ( int i = 0; i < 3; i++ ) {
-					bool show = ( gizmoAxis == 1 + i )
-					            || ( gizmoMode == 1 && gizmoPlane > 0 && gizmoPlane != 1 + i );
-					if ( !show )
-						continue;
-					Vector3 unit;
-					unit[i] = 1.0f;
-					Vector3 a = basis * unit;
-					scene->setGLColor( gc[i][0], gc[i][1], gc[i][2], 0.9f );
-					scene->drawLine( pivot - a * ( gs * 40.0f ), pivot + a * ( gs * 40.0f ) );
-				}
-			}
-
-			glDepthMask( GL_TRUE );
-			glEnable( GL_DEPTH_TEST );
-		}
-	}
-
-	// Blender-style wireframe overlay: a black wireframe drawn on top of the solid/shaded render, so the
-	// texture shows through the faces.
-	if ( model && wireframeOverlay && !scene->selecting ) {
-		auto edgeKey = []( int a, int b ) {
-			return ( quint64( std::min( a, b ) ) << 32 ) | quint64( std::max( a, b ) );
-		};
-
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		if ( scene->xRay )
-			glDisable( GL_DEPTH_TEST );	// X-ray: every edge shows through
-		scene->setGLColor( 0.0f, 0.0f, 0.0f, 1.0f );	// Blender wireframe black
-		scene->setGLLineWidth( Settings::lineWidthWireframe * wireWidthMul );
-
-		// unique edge lists are cached across frames (the QSet dedup pass over
-		// every triangle was running per repaint); only the camera-dependent
-		// positions are rebuilt each frame
-		if ( !wireEdgeCacheValid ) {
-			wireEdgeCache.clear();
-			wireEdgeCacheKey.clear();
-			wireEdgeCacheValid = true;
-		}
-		for ( Shape * s : scene->shapes ) {
-			if ( !s || s->isHidden() || s->verts.isEmpty() || s->triangles.isEmpty() )
-				continue;
-			// edited meshes are wired by the edit overlay (keeps selection colours)
-			if ( editMode && editShapeBlocks.contains( s->id() ) )
-				continue;
-			const QSet<int> hidT = editMode ? editHiddenTris.value( s->id() ) : QSet<int>();
-			int nv = s->verts.size();
-
-			// pull the wire toward the camera (local space) so it sits just in
-			// front of the textured faces instead of z-fighting them
-			Transform mv = s->viewTrans();
-			Vector3 eyeL = mv.inverted() * Vector3( 0.0f, 0.0f, 0.0f );
-
-			const quint64 wkey = quint64( quint32( s->triangles.size() ) )
-				| ( quint64( quint32( nv ) ) << 24 ) | ( quint64( quint32( hidT.size() ) ) << 48 );
-			auto itW = wireEdgeCache.constFind( s->id() );
-			if ( itW == wireEdgeCache.constEnd() || wireEdgeCacheKey.value( s->id() ) != wkey ) {
-				QVector<QPair<int, int>> built;
-				QSet<quint64> eset;
-				for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-					if ( hidT.contains( ti ) )
-						continue;
-					const Triangle & t = s->triangles.at( ti );
-					if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-						continue;
-					for ( int e = 0; e < 3; e++ ) {
-						int a = t[e], b = t[( e + 1 ) % 3];
-						quint64 k = edgeKey( a, b );
-						if ( !eset.contains( k ) ) {
-							eset.insert( k );
-							built.append( qMakePair( a, b ) );
-						}
-					}
-				}
-				itW = wireEdgeCache.insert( s->id(), built );
-				wireEdgeCacheKey.insert( s->id(), wkey );
-			}
-			const QVector<QPair<int, int>> & wedges = itW.value();
-			if ( wedges.isEmpty() )
-				continue;
-			QVector<Vector3> lines;
-			lines.reserve( wedges.size() * 2 );
-			for ( const auto & e : wedges ) {
-				lines << ( eyeL + ( s->verts[e.first] - eyeL ) * 0.998f )
-				      << ( eyeL + ( s->verts[e.second] - eyeL ) * 0.998f );
-			}
-			scene->loadModelViewMatrix( mv );
-			scene->drawLines( lines.constData(), size_t( lines.size() ), nullptr );
-		}
-		glDepthMask( GL_TRUE );
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LESS );
-	}
-
-	// object-mode selection is indicated by the Blender-style silhouette
-	// outline (drawObjectOutlines, right after the scene) - the old coloured
-	// wireframe overlay is gone
-
-	// Blender-style edit-mode overlay: black wireframe + black vertex dots, selected elements orange
-	// (#FF8500), active element white, translucent orange fill on selected faces, and an orange->black
-	// gradient on edges running into selected vertices (vertex mode only).
-	if ( model && editMode && !riggingWeightPaintMode && !vertexPaintMode && !segmentPaintMode && !editShapeBlocks.isEmpty() ) {
-		const float dpr = float( devicePixelRatioF() );
-		const FloatVector4 colWire( 0.0f, 0.0f, 0.0f, 1.0f );
-		const FloatVector4 colSel( 1.0f, 0.522f, 0.0f, 1.0f );		// Blender select #FF8500
-		const FloatVector4 colActive( 1.0f, 1.0f, 1.0f, 1.0f );	// active element
-
-		// gather the selection per shape
-		QHash<int, QSet<int>> selVerts;
-		QHash<int, QSet<quint64>> selEdges;
-		QHash<int, QSet<int>> selFaces;
-		auto edgeKey = []( int a, int b ) {
-			return ( quint64( std::min( a, b ) ) << 32 ) | quint64( std::max( a, b ) );
-		};
-		for ( const auto & pe : pickedElems ) {
-			if ( pe.type == 1 )
-				selVerts[pe.shapeBlock].insert( pe.e0 );
-			else if ( pe.type == 2 )
-				selEdges[pe.shapeBlock].insert( edgeKey( pe.e0, pe.e1 ) );
-			else if ( pe.type == 3 )
-				selFaces[pe.shapeBlock].insert( pe.e0 );
-		}
-		const PickedElement * activeElem = pickedElems.isEmpty() ? nullptr : &pickedElems.constLast();
-
-		// Selection fingerprint: the cached filledTris must follow every
-		// pickedElems mutation, and there are many mutation sites — an FNV
-		// over the elements is O(selection) per frame and needs no hooks.
-		quint64 selHash = 0xcbf29ce484222325ULL;
-		for ( const auto & pe : pickedElems ) {
-			selHash = ( selHash ^ ( quint64( quint32( pe.shapeBlock ) )
-				| ( quint64( quint32( pe.type ) ) << 24 ) ) ) * 1099511628211ULL;
-			selHash = ( selHash ^ ( quint64( quint32( pe.e0 ) )
-				| ( quint64( quint32( pe.e1 ) ) << 32 ) ) ) * 1099511628211ULL;
-		}
-		if ( !editOverlaySetsValid ) {
-			editOverlaySets.clear();
-			editOverlaySetsValid = true;
-		}
-
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		scene->loadModelViewMatrix( viewTrans );
-		Vector3 eye = viewTrans.inverted() * Vector3( 0.0f, 0.0f, 0.0f );
-
-		for ( int wb : editShapeBlocks ) {
-			Shape * s = shapeForBlock( wb );
-			if ( !s || s->verts.isEmpty() )
-				continue;
-			Transform wt = shapeRenderTrans( s );
-			int nv = s->verts.size();
-
-			// world-space vertices, pulled a hair toward the camera
-			QVector<Vector3> wv( nv );
-			for ( int i = 0; i < nv; i++ ) {
-				Vector3 w = wt * editVertexLocal( s, i );
-				wv[i] = eye + ( w - eye ) * 0.997f;
-			}
-
-			// unique edge list (hidden triangles excluded, Blender H).
-			const QSet<int> hiddenT = editHiddenTris.value( wb );
-			const QSet<quint64> qmarks = quadMarksFor( wb );
-			EditOverlaySets & es = editOverlaySets[wb];
-			const bool structuralValid = ( es.nTris == s->triangles.size() && es.nVerts == nv
-				&& es.nHidden == hiddenT.size() && es.nMarks == qmarks.size() );
-			if ( !structuralValid ) {
-				es.markAdj.clear();
-				if ( !qmarks.isEmpty() ) {
-					for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-						if ( hiddenT.contains( ti ) )
-							continue;
-						const Triangle & t = s->triangles.at( ti );
-						if ( t[0] >= nv || t[1] >= nv || t[2] >= nv
-							|| t[0] == t[1] || t[1] == t[2] || t[0] == t[2] )
-							continue;
-						for ( int e = 0; e < 3; e++ ) {
-							quint64 k = edgeKey( t[e], t[( e + 1 ) % 3] );
-							if ( qmarks.contains( k ) )
-								es.markAdj[k]++;
-						}
-					}
-				}
-				es.visVerts.clear();
-				es.edges.clear();
-				QSet<int> visSet;
-				QSet<quint64> eset;
-				for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-					if ( hiddenT.contains( ti ) )
-						continue;
-					const Triangle & t = s->triangles.at( ti );
-					if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-						continue;
-					for ( int e = 0; e < 3; e++ ) {
-						int a = t[e], b = t[( e + 1 ) % 3];
-						visSet.insert( a );
-						quint64 k = edgeKey( a, b );
-						if ( !eset.contains( k ) ) {
-							eset.insert( k );
-							if ( qmarks.contains( k ) && es.markAdj.value( k ) == 2 )
-								continue;	// interior quad diagonal: not drawn
-							es.edges.append( qMakePair( a, b ) );
-						}
-					}
-				}
-				es.visVerts.reserve( visSet.size() );
-				for ( int vi : std::as_const( visSet ) )
-					es.visVerts.append( vi );
-				es.nTris = s->triangles.size();
-				es.nVerts = nv;
-				es.nHidden = hiddenT.size();
-				es.nMarks = qmarks.size();
-				es.selHash = selHash + 1;	// force the filled-tris rebuild below
-			}
-
-			const bool vertMode = bool( pickMode & 1 );
-			const QSet<int> & sv = selVerts[wb];
-			const QSet<quint64> & se = selEdges[wb];
-
-			// Faces to fill: a face is filled when it is face-selected, OR (only in the matching select mode)
-			// all of its verts / all of its edges are selected.
-			if ( es.selHash != selHash || es.pickModeUsed != pickMode ) {
-				const bool fillByVerts = bool( pickMode & 1 ) && !sv.isEmpty();
-				const bool fillByEdges = bool( pickMode & 2 ) && !se.isEmpty();
-				es.filledTris.clear();
-				if ( selFaces.contains( wb ) )
-					es.filledTris = selFaces.value( wb );
-				if ( fillByVerts || fillByEdges ) {
-					for ( int ti = 0; ti < s->triangles.size(); ti++ ) {
-						if ( hiddenT.contains( ti ) )
-							continue;
-						const Triangle & t = s->triangles.at( ti );
-						if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-							continue;
-						bool allV = fillByVerts && sv.contains( t[0] ) && sv.contains( t[1] ) && sv.contains( t[2] );
-						bool allE = fillByEdges && se.contains( edgeKey( t[0], t[1] ) )
-							&& se.contains( edgeKey( t[1], t[2] ) ) && se.contains( edgeKey( t[2], t[0] ) );
-						if ( allV || allE )
-							es.filledTris.insert( ti );
-					}
-				}
-				es.selHash = selHash;
-				es.pickModeUsed = pickMode;
-			}
-			const QVector<QPair<int, int>> & edges = es.edges;
-			const QHash<quint64, int> & markAdj = es.markAdj;
-			const QSet<int> & filledTris = es.filledTris;
-			const QVector<int> & visVerts = es.visVerts;
-
-			// Selection (fills, selected edges/verts, outlines) is drawn with the depth test OFF so nearby
-			// unconnected geometry can never occlude it - the edit cage stays on top, Blender-style.
-			QVector<Vector3> foutline;	// non-active filled faces (orange outline)
-			QVector<Vector3> aoutline;	// the active/primary face (white outline)
-			if ( !filledTris.isEmpty() ) {
-				// The FILL is depth-tested unless X-ray is on:
-				// 753af78 turned the depth test off for the fills, the selected edges/verts and the outlines
-				// together, so nearby unconnected geometry could not occlude the selection.
-				if ( scene->xRay )
-					glDisable( GL_DEPTH_TEST );
-				// the active face's quad partner counts as active too: a marked
-				// quad must read as ONE uniformly-lit face, not a light half and
-				// a dark half split along its hidden diagonal (the active fill
-				// is lighter than the selected fill, so the tone step showed)
-				int actPartner = -1;
-				if ( activeElem && activeElem->type == 3 && activeElem->shapeBlock == wb
-					&& !qmarks.isEmpty() )
-					actPartner = quadPartnerTri( wb, activeElem->e0 );
-				QVector<Vector3> ftris, atris;
-				for ( int fi : filledTris ) {
-					if ( fi < 0 || fi >= s->triangles.size() )
-						continue;
-					const Triangle & t = s->triangles.at( fi );
-					if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-						continue;
-					bool act = ( activeElem && activeElem->type == 3
-					             && activeElem->shapeBlock == wb
-					             && ( activeElem->e0 == fi || ( actPartner >= 0 && fi == actPartner ) ) );
-					QVector<Vector3> & dst = act ? atris : ftris;
-					dst << wv[t[0]] << wv[t[1]] << wv[t[2]];
-					// only the active face gets the white outline (Blender); the rest of the selection stays
-					// orange.
-					QVector<Vector3> & odst = act ? aoutline : foutline;
-					for ( int e = 0; e < 3; e++ ) {
-						const int a = t[e], b = t[( e + 1 ) % 3];
-						const quint64 k = edgeKey( a, b );
-						if ( !qmarks.isEmpty() && qmarks.contains( k ) && markAdj.value( k ) == 2 )
-							continue;
-						odst << wv[a] << wv[b];
-					}
-				}
-				if ( !ftris.isEmpty() ) {
-					scene->setGLColor( 1.0f, 0.522f, 0.0f, 0.30f );
-					scene->drawTriangles( ftris.constData(), size_t( ftris.size() ), nullptr, true );
-				}
-				if ( !atris.isEmpty() ) {
-					scene->setGLColor( 1.0f, 0.72f, 0.35f, 0.36f );	// active face: lighter
-					scene->drawTriangles( atris.constData(), size_t( atris.size() ), nullptr, true );
-				}
-				glEnable( GL_DEPTH_TEST );
-			}
-
-			// base wireframe with per-endpoint colours (gradient in vertex mode)
-			QVector<Vector3> lineVerts;
-			QVector<FloatVector4> lineCols;
-			lineVerts.reserve( edges.size() * 2 );
-			lineCols.reserve( edges.size() * 2 );
-			for ( const auto & e : edges ) {
-				lineVerts << wv[e.first] << wv[e.second];
-				FloatVector4 ca = colWire, cb = colWire;
-				if ( vertMode ) {
-					if ( sv.contains( e.first ) )
-						ca = colSel;
-					if ( sv.contains( e.second ) )
-						cb = colSel;
-				}
-				lineCols << ca << cb;
-			}
-			if ( !lineVerts.isEmpty() ) {
-				scene->setGLLineWidth( 1.0f * dpr * wireWidthMul );
-				scene->drawLines( lineVerts.constData(), size_t( lineVerts.size() ), lineCols.constData() );
-			}
-
-			// unselected vertex dots (depth-tested)
-			if ( vertMode ) {
-				scene->setGLPointSize( vertexPointSize * dpr );
-				scene->setGLColor( colWire );
-				if ( hiddenT.isEmpty() ) {
-					scene->drawPoints( wv.constData(), size_t( nv ) );
-				} else {
-					QVector<Vector3> visPts;
-					visPts.reserve( visVerts.size() );
-					for ( int vi : visVerts )
-						visPts.append( wv[vi] );
-					if ( !visPts.isEmpty() )
-						scene->drawPoints( visPts.constData(), size_t( visPts.size() ) );
-				}
-			}
-
-			// selected elements, on top of their own surface:
-			// Depth-tested unless X-ray is on, same as the fill above.
-			if ( scene->xRay )
-				glDisable( GL_DEPTH_TEST );
-
-			// outline around every filled face: white in edge/face select mode
-			// (Blender), orange in pure vertex mode so the selection still reads
-			// as orange instead of white
-			if ( !foutline.isEmpty() ) {
-				scene->setGLLineWidth( 1.7f * dpr * wireWidthMul );
-				scene->setGLColor( colSel );	// non-primary selected faces: orange
-				scene->drawLines( foutline.constData(), size_t( foutline.size() ), nullptr );
-			}
-			if ( !aoutline.isEmpty() ) {
-				scene->setGLLineWidth( 1.7f * dpr * wireWidthMul );
-				scene->setGLColor( 1.0f, 1.0f, 1.0f, 0.95f );	// active/primary face: white (Blender)
-				scene->drawLines( aoutline.constData(), size_t( aoutline.size() ), nullptr );
-			}
-
-			// selected edges (any mode), slightly wider like Blender
-			if ( selEdges.contains( wb ) ) {
-				QVector<Vector3> selLines, actLines;
-				for ( const auto & e : edges ) {
-					quint64 k = edgeKey( e.first, e.second );
-					if ( !se.contains( k ) )
-						continue;
-					bool act = ( activeElem && activeElem->type == 2 && activeElem->shapeBlock == wb
-					             && edgeKey( activeElem->e0, activeElem->e1 ) == k );
-					QVector<Vector3> & dst = act ? actLines : selLines;
-					dst << wv[e.first] << wv[e.second];
-				}
-				scene->setGLLineWidth( selLineWidth * dpr );
-				if ( !selLines.isEmpty() ) {
-					scene->setGLColor( colSel );
-					scene->drawLines( selLines.constData(), size_t( selLines.size() ), nullptr );
-				}
-				if ( !actLines.isEmpty() ) {
-					scene->setGLColor( colActive );
-					scene->drawLines( actLines.constData(), size_t( actLines.size() ), nullptr );
-				}
-			}
-
-			// selected / active vertex dots
-			if ( vertMode && !sv.isEmpty() ) {
-				scene->setGLPointSize( vertexPointSize * dpr );
-				QVector<Vector3> selPts, actPts;
-				for ( int vi : sv ) {
-					if ( vi < 0 || vi >= nv )
-						continue;
-					bool act = ( activeElem && activeElem->type == 1
-					             && activeElem->shapeBlock == wb && activeElem->e0 == vi );
-					( act ? actPts : selPts ).append( wv[vi] );
-				}
-				if ( !selPts.isEmpty() ) {
-					scene->setGLColor( colSel );
-					scene->drawPoints( selPts.constData(), size_t( selPts.size() ) );
-				}
-				if ( !actPts.isEmpty() ) {
-					scene->setGLColor( colActive );
-					scene->drawPoints( actPts.constData(), size_t( actPts.size() ) );
-				}
-			}
-
-			glEnable( GL_DEPTH_TEST );
-		}
-
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
-	}
-
-	// picked reference elements outside edit mode (snap targets etc.)
-	if ( model && !editMode && !pickedElems.isEmpty() ) {
-		glDisable( GL_DEPTH_TEST );
-		glDepthMask( GL_FALSE );
-		scene->loadModelViewMatrix( viewTrans );
-		float ms = std::max( float( Dist ) / 100.0f, 0.005f ) * gizmoSizeMul;
-
-		for ( const auto & pe : pickedElems ) {
-			Shape * s = shapeForBlock( pe.shapeBlock );
-			if ( !s )
-				continue;
-			Transform wt = shapeRenderTrans( s );
-			int nv = s->verts.size();
-
-			if ( pe.type == 1 ) {
-				if ( pe.e0 >= nv )
-					continue;
-				Vector3 v = wt * editVertexLocal( s, pe.e0 );
-				scene->setGLColor( 0.0f, 0.0f, 0.0f, 1.0f );	// contrast halo
-				scene->drawSphereSimple( v, ms * 0.62f, 16, 2 );
-				scene->setGLColor( 1.0f, 0.5f, 0.0f, 1.0f );	// orange verts
-				scene->drawSphereSimple( v, ms * 0.45f, 16, 2 );
-			} else if ( pe.type == 2 ) {
-				if ( pe.e0 >= nv || pe.e1 >= nv )
-					continue;
-				Vector3 a = wt * editVertexLocal( s, pe.e0 ), b = wt * editVertexLocal( s, pe.e1 );
-				scene->setGLColor( 0.0f, 0.0f, 0.0f, 1.0f );
-				scene->setGLLineWidth( Settings::lineWidthAxes * 3.4f );
-				scene->drawLine( a, b );
-				scene->setGLColor( 1.0f, 0.9f, 0.2f, 1.0f );	// yellow edges
-				scene->setGLLineWidth( Settings::lineWidthAxes * 1.6f );
-				scene->drawLine( a, b );
-			} else if ( pe.type == 3 && pe.e0 >= 0 && pe.e0 < s->triangles.size() ) {
-				const Triangle & t = s->triangles.at( pe.e0 );
-				if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
-					continue;
-				Vector3 tri[3] = { wt * editVertexLocal( s, t[0] ),
-					wt * editVertexLocal( s, t[1] ), wt * editVertexLocal( s, t[2] ) };
-				// filled translucent face + solid outline
-				scene->setGLColor( 1.0f, 0.4f, 0.85f, 0.45f );	// magenta fill
-				scene->drawTriangles( tri, 3, nullptr, true );
-				scene->setGLColor( 0.0f, 0.0f, 0.0f, 1.0f );
-				scene->setGLLineWidth( Settings::lineWidthAxes * 3.2f );
-				scene->drawLine( tri[0], tri[1] );
-				scene->drawLine( tri[1], tri[2] );
-				scene->drawLine( tri[2], tri[0] );
-				scene->setGLColor( 1.0f, 0.55f, 0.95f, 1.0f );
-				scene->setGLLineWidth( Settings::lineWidthAxes * 1.5f );
-				scene->drawLine( tri[0], tri[1] );
-				scene->drawLine( tri[1], tri[2] );
-				scene->drawLine( tri[2], tri[0] );
-			}
-		}
-
-		if ( pickedElems.size() > 1 ) {
-			// median marker
-			Vector3 m = pickedMedian();
-			scene->setGLColor( 1.0f, 1.0f, 1.0f, 1.0f );
-			scene->setGLLineWidth( Settings::lineWidthAxes );
-			for ( int c = 0; c < 3; c++ ) {
-				Vector3 d;
-				d[c] = ms * 1.5f;
-				scene->drawLine( m - d, m + d );
-			}
-		}
-
-		glDepthMask( GL_TRUE );
-		glEnable( GL_DEPTH_TEST );
-	}
-
-	// Pose Mode: bone-influence overlay under the skeleton, then the skeleton.
-	// The Skeleton Manager draws the armature too, but not the weight overlay —
-	// that one belongs to the bone you are actively posing.
-	if ( poseMode || skeletonView ) {
-		if ( poseMode )
-			drawPoseWeights();
-		drawPoseSkeleton();
-	}
-
-	// Overlays > Show Skeleton. AFTER the pose armature deliberately: when both
-	// are on the overlay's class colours are what should be read, and it is the
-	// overlay whose census the harness reads back.
-	drawSkeletonOverlay();
-
-	// Blender-style origin dots + parent relationship lines for the selection
-	if ( model && showOrigins && ( !objSelection.isEmpty() || ( editMode && !editShapeBlocks.isEmpty() ) ) ) {
-		const QSet<int> & selN = editMode ? editShapeBlocks : objSelection;
-		glDisable( GL_DEPTH_TEST );
-		glDepthMask( GL_FALSE );
-		scene->loadModelViewMatrix( viewTrans );
-		float dpr = float( devicePixelRatioF() );
-		for ( int ob : selN ) {
-			Node * n = scene->getNode( model, model->getBlockIndex( ob ) );
-			if ( !n )
-				continue;
-			Vector3 o = n->worldTrans().translation;
-			scene->setGLPointSize( 9.0f * dpr );
-			scene->setGLColor( 0.05f, 0.05f, 0.05f, 1.0f );
-			scene->drawPoints( &o, 1 );
-			scene->setGLPointSize( 6.0f * dpr );
-			// selection colours matching the block list / wireframe:
-			// active (last-selected) #FF9D00, other selected #FF7200
-			bool isActive = editMode ? ( ob == editShapeBlock ) : ( ob == objActive );
-			if ( isActive )
-				scene->setGLColor( 1.0f, 0.616f, 0.0f, 1.0f );
-			else
-				scene->setGLColor( 1.0f, 0.447f, 0.0f, 1.0f );
-			scene->drawPoints( &o, 1 );
-			// dashed relationship line to the parent's origin
-			int pb = model->getParent( ob );
-			if ( pb >= 0 && model->blockInherits( model->getBlockIndex( pb ), "NiAVObject" ) ) {
-				Node * pn = scene->getNode( model, model->getBlockIndex( pb ) );
-				if ( pn ) {
-					scene->setGLLineWidth( 1.0f * dpr );
-					scene->setGLColor( 0.75f, 0.75f, 0.75f, 0.7f );
-					scene->drawDashLine( o, pn->worldTrans().translation, 24 );
-				}
-			}
-		}
-		glDepthMask( GL_TRUE );
-		glEnable( GL_DEPTH_TEST );
-	}
-	}	// end of the Clean View helpers
+	static QElapsedTimer wwOvlClock;	// lane PERFLOAD1 (P5): the overlays zone's cost split, printed for slow frames only
+	wwOvlClock.start();
+	paintEditorOverlays( viewTrans );
+	const qint64 wwOvlEditorNs = wwOvlClock.nsecsElapsed();
+	//	// features/overlays: the editor overlays after the frame
 
 	// The old GL corner axes indicator is replaced by the Blender-style
 	// navigation gizmo drawn with QPainter at the end of paintGL().
@@ -5237,10 +4876,32 @@ void GLView::paintGL()
 	 * SHOTFIX1: not in a harness grab either (the log still says it): it was OPENREDS g10's 468 px "blob" */
 	const QString modPickNote = ( model && !passTimeClean ) ? cellModPickViewNote( model ) : QString();
 	const QStringList passTimeLines = ( passTimeClean || scene->selecting ) ? QStringList() : PassTime::overlay();
+	// F3: the framerate overlay, this paint's CPU time so far (the whole frame but the 2D overlays)
+	QString fpsLine;
+	if ( !passTimeClean && !scene->selecting && wwFps().on ) {
+		WwFpsMeter & fm = wwFps();
+		if ( !fm.win.isValid() )
+			fm.win.start();
+		fm.frames++;
+		fm.cpuMs += double( wwStream1Clock.nsecsElapsed() ) * 1.0e-6;
+		wwFpsGpuMark( 1 );
+		const qint64 ms = fm.win.elapsed();
+		if ( ms >= 500 ) {
+			fm.line = QStringLiteral( "%1 fps   %2 ms CPU   %3 ms GPU" ).arg( double( fm.frames ) * 1000.0 / double( ms ), 0, 'f', 1 )
+				.arg( fm.cpuMs / double( fm.frames ), 0, 'f', 2 )
+				.arg( fm.gpuN > 0 ? QString::number( fm.gpuMs / double( fm.gpuN ), 'f', 2 ) : QStringLiteral( "--" ) );
+			fm.frames = 0;
+			fm.cpuMs = 0.0;
+			fm.gpuMs = 0.0;
+			fm.gpuN = 0;
+			fm.win.restart();
+		}
+		fpsLine = fm.line.isEmpty() ? QStringLiteral( "-- fps" ) : fm.line;
+	}
 	// the PRTP Debug View's room and threshold labels (empty when the view is off)
 	const std::vector<WwCellVolumeLabel> volLabels = scene->selecting ? std::vector<WwCellVolumeLabel>()
 		: wwCellVolumeViewLabels( scene->nifModel );
-	if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || drawSnapMarker || boxSelectDrag || circleSelecting || knifeActive || loopCutActive || riggingWeightPaintMode || vertexPaintMode || segmentPaintMode || !modPickNote.isEmpty() || !passTimeLines.isEmpty() || !volLabels.empty() ) ) {
+	if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || drawSnapMarker || boxSelectDrag || circleSelecting || knifeActive || loopCutActive || riggingWeightPaintMode || vertexPaintMode || segmentPaintMode || !modPickNote.isEmpty() || !passTimeLines.isEmpty() || !volLabels.empty() || !fpsLine.isEmpty() ) ) {
 		// The scene passes (esp.
 		if ( QOpenGLContext * glCtx = QOpenGLContext::currentContext() ) {
 			QOpenGLFunctions * f = glCtx->functions();
@@ -5254,7 +4915,8 @@ void GLView::paintGL()
 			// of the currently bound VAO's state, and the renderer caches and reuses that VAO.
 		}
 		glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
-		QPainter painter( this );
+		// lane VKFRAME1 round 10: into the view on Vulkan when it is on (WW_VKVIEW=1), else the back buffer
+		QPainter painter( WwVkPresent::painterTarget( this ) );
 		if ( !volLabels.empty() ) {	// each room's name (and its group) and each threshold's two rooms
 			painter.setRenderHint( QPainter::TextAntialiasing, true );
 			QFont f = painter.font();
@@ -5310,6 +4972,18 @@ void GLView::paintGL()
 			}
 			f.setBold( false );
 			f.setPointSizeF( base );
+			painter.setFont( f );
+		}
+		if ( !fpsLine.isEmpty() ) {	// F3: top left
+			QFont f = painter.font();
+			f.setPointSizeF( 9.5 );
+			f.setBold( true );
+			painter.setFont( f );
+			painter.setPen( QColor( 0, 0, 0, 210 ) );
+			painter.drawText( QPointF( 11, 21 ), fpsLine );
+			painter.setPen( QColor( 235, 240, 200 ) );
+			painter.drawText( QPointF( 10, 20 ), fpsLine );
+			f.setBold( false );
 			painter.setFont( f );
 		}
 		if ( !passTimeLines.isEmpty() ) {	// top right, one pass a line (CPU / GPU ms)
@@ -5452,7 +5126,7 @@ void GLView::paintGL()
 		}
 		if ( model && showCursor )
 			drawCursorOverlay( painter );
-		if ( scene->hasOption( Scene::ShowAxes ) )
+		if ( scene->hasOption( Scene::ShowAxes ) && !navGizmoOff )	// AIRPERF1 round 3: none in full screen
 			drawNavGizmo( painter );
 		if ( drawSnapMarker ) {
 			// Blender snap marker: orange square outline + white center dot
@@ -5714,7 +5388,23 @@ void GLView::paintGL()
 	else if ( wwCellWaterWantsRepaint() )
 		QTimer::singleShot( 16, this, [this]() { update(); } );
 
+	const qint64 wwOvlBodyNs = wwOvlClock.nsecsElapsed();
 	emit paintUpdate();
+	const qint64 wwOvlAllNs = wwOvlClock.nsecsElapsed();
+	if ( wwOvlAllNs >= 8000000 ) {	// 8 ms; at most one line a second
+		static double wwOvlSaid = -10.0;
+		static int wwOvlSlow = 0;
+		wwOvlSlow++;
+		const double now = PassTime::processSeconds();
+		if ( now - wwOvlSaid >= 1.0 ) {
+			std::fprintf( stderr, "overlays slow: t=%.1f %.1f ms = editor overlays %.1f (place mode %s) + text, meters and readbacks %.1f"
+				" + inspect refresh %.1f; slow frames since the last line %d\n", now, wwOvlAllNs / 1e6, wwOvlEditorNs / 1e6,
+				cellEditSession().placing ? "on" : "off", ( wwOvlBodyNs - wwOvlEditorNs ) / 1e6,
+				( wwOvlAllNs - wwOvlBodyNs ) / 1e6, wwOvlSlow );
+			wwOvlSaid = now;
+			wwOvlSlow = 0;
+		}
+	}
 }
 
 void GLView::update()
@@ -5752,6 +5442,7 @@ bool GLView::wwPaintNow()
 
 void GLView::resizeGL( int width, int height )
 {
+	wwResizeGen++;	// lane EMPTY240 R12-1
 	pixelWidth = width;
 	pixelHeight = height;
 
@@ -6732,13 +6423,32 @@ void GLView::wwCellStreamEvict()
 	// lane STREAMTEX4 (STREAMTEX2's fence): the frees whose fence the GPU passed go now (handles, then names)
 	if ( textures )
 		textures->wwGraveSweep();
+	// MODULES1: the archive pages that reads touched leave the working set every 2 s; the game keeps only the
+	// archives' index and reads what it needs (red WW_ARCHIVE_TRIM_RED=1: they stay until Windows trims them)
+	{
+		static QElapsedTimer trimClock;
+		WW_SWITCH_STATIC( bool, trimRed, wwEnvIsSet( "WW_ARCHIVE_TRIM_RED" ) && wwEnv( "WW_ARCHIVE_TRIM_RED" ) != "0" );
+		static std::atomic<bool> trimBusy { false };	// on a worker: the walk over the views must not hold a paint
+		if ( !trimRed && model && ( !trimClock.isValid() || trimClock.elapsed() >= 2000 ) && !trimBusy.exchange( true ) ) {
+			trimClock.start();
+			std::thread( [] {
+				WwHw::Busy wwBusy( WwHw::BusyTrim );	// lane EMPTY240 R3-1, R5-4: by kind
+				FileBuffer::trimMappedViews();
+				trimBusy = false;
+			} ).detach();
+		}
+	}
 	if ( !textures || !model || !cellStreamOn( model ) )
 		return;
 	static QElapsedTimer clock;
 	static std::uint32_t nextEvict = 0;
 	static std::uint32_t paintSec[4] = { 0, 0, 0, 0 };
 	static std::uint32_t paints = 0;
-	static const std::uint32_t keep = std::uint32_t( cellStreamTexKeepSec() );
+	/* MODULES1 R7 item 7: both keeps follow a live set of WW_CELL_STREAM_TEXKEEP / _GEOKEEP (their readers re-read, but
+	 * the first value was held here). Red WW_R7LIVE_RED=1 (launch): the first values stay. */
+	static const std::uint32_t keepOnce = std::uint32_t( cellStreamTexKeepSec() );
+	static const bool keepStuck = qgetenv( "WW_R7LIVE_RED" ).trimmed() == "1";
+	const std::uint32_t keep = keepStuck ? keepOnce : std::uint32_t( cellStreamTexKeepSec() );
 	if ( !clock.isValid() )
 		clock.start();
 	const std::uint32_t sec = std::uint32_t( clock.elapsed() / 1000 ) + 1U;
@@ -6746,7 +6456,14 @@ void GLView::wwCellStreamEvict()
 	// cached meshes by the same rule (undrawn for the keep and by the last 3 paints), on the
 	// cache's paint counter; red WW_STREAM1_RED=geokeep leaves them to the cache's own ~1800 paints
 	static GeoKeepClock geoClock;
-	static const std::uint32_t geoKeep = std::uint32_t( cellStreamGeoKeepSec() );
+	static const std::uint32_t geoKeepOnce = std::uint32_t( cellStreamGeoKeepSec() );
+	const std::uint32_t geoKeep = keepStuck ? geoKeepOnce : std::uint32_t( cellStreamGeoKeepSec() );
+	static std::uint32_t keepSaid = ~0U;
+	if ( keepSaid != keep * 1000U + geoKeep ) {
+		keepSaid = keep * 1000U + geoKeep;
+		fprintf( stderr, "stream keep: an undrawn texture stays %u s, an undrawn mesh %u s%s\n", keep, geoKeep,
+			keepStuck ? " (RED WW_R7LIVE_RED: the first values, a live set changes nothing)" : " (WW_CELL_STREAM_TEXKEEP / _GEOKEEP, live)" );
+	}
 	static const bool geoRed = PassTime::stream1Red( "geokeep" );
 	if ( NifSkopeOpenGLContext * cx = scene ? scene->renderer : nullptr; cx && !geoRed ) {
 		if ( const std::uint32_t since = geoClock.paint( sec, cx->wwCacheEpoch(), geoKeep ) )
@@ -6998,8 +6715,21 @@ void GLView::navGizmoBalls( QPointF pos[6], float depth[6] ) const
 	}
 }
 
+void GLView::wwSetNavGizmoOff( bool off )
+{
+	// AIRPERF1 round 3: full screen on = no gizmo. The draw and the hit test both read navGizmoOff.
+	navGizmoOff = off;
+	if ( off ) {
+		navGizmoHover = -1;
+		navGizmoDrag = false;
+	}
+	update();
+}
+
 int GLView::navGizmoHitTest( const QPointF & p ) const
 {
+	if ( navGizmoOff )
+		return -1;	// AIRPERF1 round 3: no hover, no axis snap, no ring drag while it is not drawn
 	QPointF center;
 	float R, ballR;
 	navGizmoLayout( center, R, ballR );
@@ -19901,6 +19631,16 @@ void GLView::selectAll( int action )
 	// deselect), 1 = select all, 2 = deselect all
 	if ( !model )
 		return;
+	/* lane NIGHTHAZE1: select all in a cell view (thousands of refs, A key, Select > All, every caller) froze the
+	 * window: refused there, deselect kept; a plain NIF view selects all as before */
+	if ( action != 2 && cellCamBoundsIsCell( model ) ) {
+		const bool clears = action == 0 && ( editMode ? !pickedElems.isEmpty() : !objSelection.isEmpty() );
+		if ( !clears ) {
+			std::fprintf( stderr, "select all: refused in the cell view (%d shapes; deselect still works)\n",
+				scene ? int( scene->shapes.size() ) : 0 );
+			return;
+		}
+	}
 	if ( riggingWeightPaintMode )
 		setRiggingWeightPaintBrushEnabled( false );
 	if ( vertexPaintMode )
@@ -21963,6 +21703,28 @@ QString GLView::wwCameraGoTo( const float eye[3], const float rot[3], float fovD
 		.arg( double( fovDeg ), 0, 'f', 2 ).arg( double( back.length() ), 0, 'f', 3 );
 }
 
+/* MODULES1 M11: the camera as the live port's `goto` takes it: the eye (world units), yaw in degrees from +Y (north)
+ * toward +X (east), pitch in degrees above the horizon */
+QString GLView::wwCameraWhere()
+{
+	const Transform vt = viewTransform();
+	const double sc = vt.scale != 0.0f ? double( vt.scale ) : 1.0;
+	double eye[3], fwd[3];
+	for ( int a = 0; a < 3; a++ ) {
+		double c = 0.0;
+		for ( int k = 0; k < 3; k++ )
+			c -= double( vt.rotation( k, a ) ) * double( vt.translation[k] );
+		eye[a] = c / sc;
+		fwd[a] = -double( vt.rotation( 2, a ) );
+	}
+	const double yaw = std::atan2( fwd[0], fwd[1] ) * 57.29577951308232;
+	const double pitch = std::asin( std::clamp( fwd[2], -1.0, 1.0 ) ) * 57.29577951308232;
+	const QString g = QStringLiteral( "goto %1 %2 %3 %4 %5" ).arg( eye[0], 0, 'f', 1 ).arg( eye[1], 0, 'f', 1 ).arg( eye[2], 0, 'f', 1 )
+		.arg( yaw, 0, 'f', 2 ).arg( pitch, 0, 'f', 2 );
+	return QStringLiteral( "camera where: eye %1,%2,%3 yaw %4 pitch %5 | %6" ).arg( eye[0], 0, 'f', 1 ).arg( eye[1], 0, 'f', 1 )
+		.arg( eye[2], 0, 'f', 1 ).arg( yaw, 0, 'f', 2 ).arg( pitch, 0, 'f', 2 ).arg( g );
+}
+
 QString GLView::wwPlaceCamera( const Vector3 & eye, const Vector3 & at )
 {
 	Vector3 f = at - eye;
@@ -22568,6 +22330,14 @@ bool GLView::event( QEvent * e )
 		flyResync = true;
 		mouseRot = Vector3();
 		break;
+	case QEvent::UpdateRequest:
+		// lane VKFRAME1: painted and presented through a Vulkan flip-model swapchain (not GL's SwapBuffers); false =
+		// WW_VKPRESENT_RED=1, the row off or a new size: QOpenGLWindow's own paint and swap
+		if ( WwVkPresent::frame( this, [this]() { paintGL(); } ) ) {
+			emit frameSwapped();
+			return true;
+		}
+		break;
 	default:
 		break;
 	}
@@ -22668,9 +22438,58 @@ int GLView::convertKeyCode( int n, Qt::KeyboardModifiers mods, bool anyModifiers
 	return -1;
 }
 
+bool GLView::flyOwnsShortcuts() const
+{
+	return freeCamera && !cellEditArmRed();
+}
+
+void GLView::flyKeySwallowed( int key, int modifiers )
+{
+	switch ( key ) {
+	case Qt::Key_Shift: case Qt::Key_Control: case Qt::Key_Alt: case Qt::Key_Meta: case Qt::Key_AltGr:
+	case Qt::Key_CapsLock: case Qt::Key_NumLock: case Qt::Key_unknown: case 0:
+		return;	// a modifier on its own is no shortcut
+	default:
+		break;
+	}
+	static QSet<quint64> seen;
+	const quint64 id = ( quint64( quint32( modifiers ) ) << 32 ) | quint32( key );
+	if ( seen.contains( id ) )
+		return;
+	seen.insert( id );
+	const int mods = modifiers & int( Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier );
+	std::fprintf( stderr, "fly keys: %s swallowed (free camera on: only move / look / zoom keys, Shift, F11 and the exit keys Shift+F / Esc work)\n",
+		qPrintable( QKeySequence( key | mods ).toString( QKeySequence::PortableText ) ) );
+}
+
 void GLView::keyPressEvent( QKeyEvent * event )
 {
-	if ( cellEditKey( this, event->key(), int( event->modifiers() ) ) ) {	// Shift+A, the place mode's keys
+	// lane AIRPERF1 r3 (bungo 11-11: "no other shortcuts are toggled if I am in the free cam mode"): the free camera's
+	// lockout is the FIRST thing here now; before, the place mode, the physics sim, the paint modes and the modal
+	// tools all read the key ahead of it. Red WW_FLYKEYS_RED=1 = the old order.
+	if ( flyOwnsShortcuts() ) {
+		if ( ShortcutRegistry::get().matches( "viewport.free_camera", event->key(), event->modifiers() )
+			|| event->key() == Qt::Key_Escape ) {
+			setFreeCamera( false );
+			event->accept();
+			return;
+		}
+		const int fk = convertKeyCode( event->key(), event->modifiers() );
+		const bool cameraKey = fk == Key_Shift
+			|| fk == Key_MoveLeft || fk == Key_MoveRight || fk == Key_MoveForward || fk == Key_MoveBack
+			|| fk == Key_MoveDown || fk == Key_MoveUp
+			|| fk == Key_RotateUp || fk == Key_RotateDown || fk == Key_RotateLeft || fk == Key_RotateRight
+			|| fk == Key_ZoomIn || fk == Key_ZoomOut;
+		if ( cameraKey )
+			kbdState = kbdState | ( 1ULL << fk );
+		else
+			flyKeySwallowed( event->key(), int( event->modifiers() ) );
+		event->accept();
+		return;
+	}
+	// lane AIRPERF1 r3: this runs ahead of the free camera's key lockout, so it is told which camera owns WASD
+	if ( cellEditKey( this, event->key(), int( event->modifiers() ),
+			freeCamera ? 1 : ( view == ViewWalk ? 2 : 0 ), event->isAutoRepeat() ) ) {	// Shift+A, the place mode's keys
 		event->accept();
 		return;
 	}
@@ -22948,8 +22767,13 @@ void GLView::keyPressEvent( QKeyEvent * event )
 	// duplicate the selection and start a move (object + edit mode)
 	if ( !riggingWeightPaintMode && !vertexPaintMode && !segmentPaintMode
 		&& shortcuts.matches( "viewport.duplicate", event->key(), mods ) && model ) {
-		duplicateSelection();
-		return;
+		// lane AIRPERF1 r3: in the walk view Shift+D is a fast "move right", never a duplicate
+		if ( view != ViewWalk || cellEditArmRed() ) {
+			duplicateSelection();
+			return;
+		}
+		if ( !event->isAutoRepeat() )
+			std::fprintf( stderr, "place arm: Shift+D duplicate swallowed (the camera owns the keys: camera=walk repeat=0)\n" );
 	}
 
 	// join the selected compatible meshes into the active one (object)

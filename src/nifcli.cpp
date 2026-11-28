@@ -11,22 +11,22 @@ See the LICENSE.md file for the full license text.
 
 #include "nifcli.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
-#include "probeplace.h"
-#include "probealbedo.h"	// lane REDFIX1: gobocensus
-#include "gl/skyplacerun.h"	// lane INTSKY1: skyplace
+#include "features/gi/probeplace.h"
+#include "features/gi/probealbedo.h"	// lane REDFIX1: gobocensus
+#include "features/sky/skyplacerun.h"	// lane INTSKY1: skyplace
 
 int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritecli.cpp
-#include "cellaodecal.h"	// lane AODECAL1: aobake
-#include "probebake.h"
-#include "pgiwrite.h"
-#include "probefar.h"		// lane PRTPFAR
-#include "probegi.h"		// lane ROOMCLAMP1: probegi
-#include "rtddgi.h"		// lane RTXGI1: rtddgi
-#include "reflcensuscli.h"	// lane TOOLS1101: reflcensus
-#include "farlightmap.h"	// lane FARLIGHTMAP1: farlightmap
-#include "proberelight.h"	// lane GPURELIGHT1: gpurelight
-#include "probevolumes.h"	// lane VOLFIT1: volumes
-#include "probevolcheck.h"	// lane VOLRAY1: volcheck
+#include "features/ao/cellaodecal.h"	// lane AODECAL1: aobake
+#include "features/gi/probebake.h"
+#include "features/gi/pgiwrite.h"
+#include "features/gi/probefar.h"		// lane PRTPFAR
+#include "features/gi/probegi.h"		// lane ROOMCLAMP1: probegi
+#include "features/gi/rtddgi.h"		// lane RTXGI1: rtddgi
+#include "features/reflections/reflcensuscli.h"	// lane TOOLS1101: reflcensus
+#include "features/far-lod/farlightmap.h"	// lane FARLIGHTMAP1: farlightmap
+#include "features/gi/proberelight.h"	// lane GPURELIGHT1: gpurelight
+#include "features/gi/probevolumes.h"	// lane VOLFIT1: volumes
+#include "features/gi/probevolcheck.h"	// lane VOLRAY1: volcheck
 
 #include "freezeanim.h"
 #include "gamemanager.h"
@@ -37,33 +37,33 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "model/nifmodel.h"
 #include "skeletontools.h"
 #include "starterscene.h"
-#include "btdterrain.h"
+#include "features/far-ground/btdterrain.h"
 #include "esmdata.h"
-#include "esmweather.h"
-#include "lodgen.h"
-#include "lodgenchunkpass.h"
-#include "lodgengpu.h"
-#include "lodgenloadorder.h"
-#include "lodgenlayout.h"
-#include "lodgenparallel.h"
+#include "features/weather/esmweather.h"
+#include "features/far-lod/lodgen.h"
+#include "features/far-lod/lodgenchunkpass.h"
+#include "features/far-lod/lodgengpu.h"
+#include "features/far-lod/lodgenloadorder.h"
+#include "features/far-lod/lodgenlayout.h"
+#include "features/far-lod/lodgenparallel.h"
 #include "nifparsestress.h"
 #include "nativeemit.h"
 #include "nearlib.h"
-#include "lodifile.h"
-#include "lodinative.h"	// lane FAR3: farobjcensus
-#include "lodofile.h"
-#include "lodpbake.h"
-#include "lodpplace.h"
-#include "lodbfile.h"
-#include "io/loddecal.h"
-#include "gl/cellwaterinfo.h"	// lane WATERDATA1: lodl --water-info
-#include "terrainpreview.h"
+#include "features/far-lod/lodifile.h"
+#include "features/far-lod/lodinative.h"	// lane FAR3: farobjcensus
+#include "features/far-lod/lodofile.h"
+#include "features/far-lod/lodpbake.h"
+#include "features/far-lod/lodpplace.h"
+#include "features/far-lod/lodbfile.h"
+#include "features/far-lod/loddecal.h"
+#include "features/water/cellwaterinfo.h"	// lane WATERDATA1: lodl --water-info
+#include "features/far-ground/terrainpreview.h"
 #include <QDateTime>
 #include <QDirIterator>
-#include "lodtfile.h"
-#include "watermark.h"
-#include "io/lodmfile.h"
-#include "io/lodvfile.h"
+#include "features/far-lod/lodtfile.h"
+#include "features/far-lod/watermark.h"
+#include "features/far-lod/lodmfile.h"
+#include "features/far-lod/lodvfile.h"
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -2832,7 +2832,7 @@ static LodtWaterOptions gLodlWater = lodlWaterDefaults();
  *  empty when the flag was not given.
  *
  *  `gLgSwitchDigest` is sha1 over the ARGUMENT VECTOR, in order, with the
- *  tokens in gLgSwitchSkip (src/lodgenchunkpass.cpp) and their values dropped;
+ *  tokens in gLgSwitchSkip (src/features/far-lod/lodgenchunkpass.cpp) and their values dropped;
  *  the record's `switches` line folds the IDENTITY WORD into it as well
  *  (lodgenSwitchesWithIdentity, lane INCRGATE1). It is deliberately
  *  CONSERVATIVE: reordering flags, or spelling a default explicitly, changes
@@ -2857,7 +2857,7 @@ static bool gLgOneRoot = false;
  *  `--terrain-option hybrid|dynamic`, hybrid the default. A global for
  *  the reason the others here are. */
 static LodgenTerrainOption gLgTerrainOption = LodgenTerrainOption::Hybrid;
-//! lane TERRLIVE1: `--terrain-preview <spec.json>` (src/terrainpreview.h)
+//! lane TERRLIVE1: `--terrain-preview <spec.json>` (src/features/far-ground/terrainpreview.h)
 static QString gLgTerrainPreview;
 
 /*! The argument vector verbatim and the resource stack as the run was given
@@ -2882,7 +2882,7 @@ static bool gLgNativeCache = true;
 
 /*! Print a line AND record it if it is a census line. One choke point, so a
  *  census line that is printed is a census line that is recorded. The FLOOR is
- *  in the gate: `tests/spells/lodgen_bakerec.sh` leg (a) greps the bake's own
+ *  in the gate: `tests/features/far-lod/lodgen_bakerec.sh` leg (a) greps the bake's own
  *  log for the registered keywords and requires the record's set to equal it,
  *  so a print site that forgot this helper fails a check. */
 static void censusOut( const QString & line )
@@ -2892,7 +2892,7 @@ static void censusOut( const QString & line )
 }
 
 /* lodbRecordPath(), lodbFindRecord(), the switch-digest skip lists and
- * lodgenSwitchDigestOf() moved to src/lodgenchunkpass.cpp with the rest of the
+ * lodgenSwitchDigestOf() moved to src/features/far-lod/lodgenchunkpass.cpp with the rest of the
  * ledger (lane INCRGATE1, 2026-09-24), so the panel writes the same record. */
 
 /*! `--keep-bto` (lane BTOFREE1, 2026-09-16), a global for the same reason the
@@ -3128,7 +3128,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		 * one rule is the only way a wrong mask is caught. In this tree it
 		 * WAS written twice and never compared: `lodbNormalise()` had no
 		 * caller anywhere in src/, and every gate used the Python half
-		 * (`tests/spells/lodb_read.py`) alone, so a fifth volatile field
+		 * (`tests/features/far-lod/lodb_read.py`) alone, so a fifth volatile field
 		 * masked in one half and not the other would have gone unnoticed.
 		 *
 		 * A DIGEST is enough: the gate normalises the same file with the
@@ -4387,7 +4387,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		 *
 		 * Lane INCRGATE1 (2026-09-24) moved the ledger itself -- the diff, the
 		 * refusals, the `.lodj` cache hooks and the record -- into
-		 * `src/lodgenchunkpass.cpp`, so the LOD Generation panel runs the same
+		 * `src/features/far-lod/lodgenchunkpass.cpp`, so the LOD Generation panel runs the same
 		 * code. The words printed here did not change.
 		 *
 		 * The pass is built FIRST because the IDENTITY WORD is read off it: the
@@ -5070,12 +5070,12 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		 * complete. Its presence beside the outputs is what says "this bake
 		 * finished".
 		 *
-		 * It is DETERMINISTIC except for the FIVE things `src/lodbfile.h` names
+		 * It is DETERMINISTIC except for the FIVE things `src/features/far-lod/lodbfile.h` names
 		 * -- the `baked` line, a plugin's path field, the resource lines, the
 		 * `stage times:` census line and the `peak working set:` clause of the
 		 * `bake census:` one -- so two full bakes of the same tree write the
 		 * same bytes everywhere else.
-		 * Gate B4 and `tests/spells/lodgen_bakerec.sh` leg (h) check exactly
+		 * Gate B4 and `tests/features/far-lod/lodgen_bakerec.sh` leg (h) check exactly
 		 * that. */
 		{
 			QStringList recWarn;
@@ -7175,7 +7175,7 @@ int usage()
 		  << "  lodl <file.lodl> --water-mark-fixture   mark the file as a user would (a\n"
 		  << "                                          stroke, names, a colour, a still\n"
 		  << "                                          lake, a dye mouth) and save it; the\n"
-		  << "                                          re-bake gate of tests/farwater1\n"
+		  << "                                          re-bake gate of tests/features/far-lod/farwater1\n"
 		  << "  lodl <file.lodl> --water-rebake-note    the line the marking panel shows\n"
 		  << "                                          about the last re-bake (from a\n"
 		  << "                                          <file>.premarks beside it; read only)\n"
@@ -8161,9 +8161,9 @@ int nifskopeCliMain( const QStringList & args )
 		return rc;
 	}
 	// `weather` reads WTHR/CLMT records from a plugin load list: no NIF, no model
-	// layer (lane PBRR2B, the W1 gates; src/esmweather.cpp)
+	// layer (lane PBRR2B, the W1 gates; src/features/weather/esmweather.cpp)
 	// `probeplace` places PRTP probes over a dumped soup: no NIF, no model layer
-	// (lane PRTPPLACE; src/probeplace.cpp)
+	// (lane PRTPPLACE; src/features/gi/probeplace.cpp)
 	// `aobake` reads or bakes one model's AO decal volume; gate A's lookup vs brute force (lane AODECAL1)
 	if ( cmd == QLatin1String( "aobake" ) ) {
 		if ( !initModelLayer() ) { err().flush(); return 1; }	// it loads the model's NIF
@@ -8179,14 +8179,14 @@ int nifskopeCliMain( const QStringList & args )
 		return rc;
 	}
 	// `probebake` places, then bakes the probes to FO4CS `.tbk` v3 sector files
-	// (lane PRTPBAKE; src/probebake.cpp)
+	// (lane PRTPBAKE; src/features/gi/probebake.cpp)
 	if ( cmd == QLatin1String( "probebake" ) ) {
 		const int rc = probeBakeCli( a );
 		out().flush();
 		err().flush();
 		return rc;
 	}
-	// lane PGI0: `pgiwrite` re-packs a bake's .tbk v5 sector files into .pgi (src/pgiwrite.cpp); `pgicheck` validates
+	// lane PGI0: `pgiwrite` re-packs a bake's .tbk v5 sector files into .pgi (src/features/gi/pgiwrite.cpp); `pgicheck` validates
 	if ( cmd == QLatin1String( "pgiwrite" ) || cmd == QLatin1String( "pgicheck" ) ) {
 		const int rc = cmd == QLatin1String( "pgiwrite" ) ? pgiWriteCli( a ) : pgiCheckCli( a );
 		out().flush();
@@ -8216,14 +8216,14 @@ int nifskopeCliMain( const QStringList & args )
 		err().flush();
 		return rc;
 	}
-	// `probegi` places, bakes and relights a soup by the lights given, then dumps (lane ROOMCLAMP1; src/probegi.cpp)
+	// `probegi` places, bakes and relights a soup by the lights given, then dumps (lane ROOMCLAMP1; src/features/gi/probegi.cpp)
 	if ( cmd == QLatin1String( "probegi" ) ) {
 		const int rc = probeGiCli( a );
 		out().flush();
 		err().flush();
 		return rc;
 	}
-	// `rtddgi` builds a ray-traced DDGI volume over a soup and dumps it (lane RTXGI1 M1; src/rtddgi.cpp)
+	// `rtddgi` builds a ray-traced DDGI volume over a soup and dumps it (lane RTXGI1 M1; src/features/gi/rtddgi.cpp)
 	if ( cmd == QLatin1String( "rtddgi" ) ) {
 		const int rc = rtddgiCli( a );
 		out().flush();
@@ -8238,15 +8238,29 @@ int nifskopeCliMain( const QStringList & args )
 		err().flush();
 		return rc;
 	}
-	// `restir` runs ReSTIR DI on a soup's BVH, the CPU twin against the GPU (lane RESTIRDI1; src/rtddgi.cpp restirCli)
+	// `restir` runs ReSTIR DI on a soup's BVH, the CPU twin against the GPU (lane RESTIRDI1; src/features/gi/rtddgi.cpp restirCli)
 	if ( cmd == QLatin1String( "restir" ) ) {
 		const int rc = restirCli( a );
 		out().flush();
 		err().flush();
 		return rc;
 	}
-	// `volumes` builds the Space stage (rooms, thresholds, shapes) of a soup (lane VOLFIT1; src/probevolumes.cpp)
-	// `volcheck` checks a Space stage's shapes against the soup's real triangles by rays (lane VOLRAY1; src/probevolcheck.cpp)
+	// `restirgi` runs ReSTIR GI, the CPU twin against the GPU (RTEMIS1 part 2; src/features/gi/rtddgi.cpp restirgiCli)
+	if ( cmd == QLatin1String( "restirgi" ) ) {
+		const int rc = restirgiCli( a );
+		std::fflush( stdout );
+		err().flush();
+		return rc;
+	}
+	// `airrays` gates the air's lamp-shadow rays (lane MODULES1 route b; src/features/gi/rtddgi.cpp airraysCli)
+	if ( cmd == QLatin1String( "airrays" ) ) {
+		const int rc = airraysCli( a );
+		out().flush();
+		err().flush();
+		return rc;
+	}
+	// `volumes` builds the Space stage (rooms, thresholds, shapes) of a soup (lane VOLFIT1; src/features/gi/probevolumes.cpp)
+	// `volcheck` checks a Space stage's shapes against the soup's real triangles by rays (lane VOLRAY1; src/features/gi/probevolcheck.cpp)
 	if ( cmd == QLatin1String( "volcheck" ) ) {
 		const int rc = probeVolCheckCli( a );
 		out().flush();
@@ -8260,7 +8274,7 @@ int nifskopeCliMain( const QStringList & args )
 		return rc;
 	}
 	// `gpurelight` records the relight's operators on a synthetic three-door scene and gates the CPU and GPU relights
-	// (lane GPURELIGHT1; src/proberelight.cpp)
+	// (lane GPURELIGHT1; src/features/gi/proberelight.cpp)
 	if ( cmd == QLatin1String( "gpurelight" ) ) {
 		const int rc = probeRelightCli( a );
 		out().flush();
@@ -8268,7 +8282,7 @@ int nifskopeCliMain( const QStringList & args )
 		return rc;
 	}
 	// `probefar` bakes the far map: one hoisted probe per cell from the world's LOD files
-	// (lane PRTPFAR; src/probefar.cpp)
+	// (lane PRTPFAR; src/features/gi/probefar.cpp)
 	if ( cmd == QLatin1String( "probefar" ) ) {
 		const int rc = probeFarCli( a );
 		out().flush();
@@ -8698,7 +8712,7 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--no-identity" ) ) lgIdentity = false;
 		else if ( t == QLatin1String( "--no-ao" ) ) lgBakeAO = false;
 		/* `--no-gpu`: this run on the CPU whatever Settings > NIF > LOD bake >
-		 * Use GPU says (src/lodgengpu.h). The path taken, not this token, goes
+		 * Use GPU says (src/features/far-lod/lodgengpu.h). The path taken, not this token, goes
 		 * into the chunk digest (lodgenGpuDigestWord). */
 		else if ( t == QLatin1String( "--no-gpu" ) ) lgNoGpu = true;
 		/* THE THREAD BUDGET, and the exact way back. `--threads 1` runs the
@@ -8913,7 +8927,7 @@ int nifskopeCliMain( const QStringList & args )
 		 * and the triple RENORMALISED, never clamped. The sheet is written
 		 * UNCOMPRESSED (B8G8R8A8 through a DX10 header) with a full mip chain,
 		 * because a BC re-encode puts back the 4x4 block grid that is the one
-		 * thing the cache removed. BC7 (src/lodgenbc7.h) is not used here. What
+		 * thing the cache removed. BC7 (src/features/far-lod/lodgenbc7.h) is not used here. What
 		 * this costs over a worldspace is in the lane report; it is not a
 		 * decision this flag makes for anyone. */
 		else if ( t == QLatin1String( "--msn-cache" ) ) lodgenSetMsnCacheDir( next() );
@@ -9200,7 +9214,7 @@ int nifskopeCliMain( const QStringList & args )
 			/* `next()` and NOT `args[++i]`: the loop walks `a`, which starts at the
 			 * subcommand's first argument, while `args` is the whole argv. Reading
 			 * the wrong list took the token three places to the left and this switch
-			 * never worked until tests/spells/lodgen_ladder.sh ran it. */
+			 * never worked until tests/features/far-lod/lodgen_ladder.sh ran it. */
 			const QString v = next().toLower();
 			if ( v == QLatin1String( "near" ) ) {
 				lgLibraryNear = true;
@@ -9611,7 +9625,7 @@ int nifskopeCliMain( const QStringList & args )
 		QStringList mo2Plugins;
 		if ( !lgMo2Profile.isEmpty() ) {
 			/* His MO2 load order read off disk, no usvfs (lane LOADORDER1,
-			 * src/lodgenloadorder.h): the plugins as full paths, masters first,
+			 * src/features/far-lod/lodgenloadorder.h): the plugins as full paths, masters first,
 			 * and the stack Data -> mods bottom-up -> overwrite, --resource above. */
 			if ( !lodgenApplyMo2Profile( lgMo2Profile, lgMo2Mods, lgDataRoot, lgResources,
 					lgMo2 || !lgPluginsTxt.isEmpty(), &stack, &file, out(), err() ) )
@@ -9971,7 +9985,7 @@ int nifskopeCliMain( const QStringList & args )
 			btdRegion[0], btdRegion[1], btdRegion[2], btdRegion[3], btdLod, outFile );
 	else if ( cmd == QLatin1String( "lodl" ) ) {
 		/* --water-mark-selftest runs the MARKING tool's own gates
-		 * (src/watermark.cpp), which rewrite the file, so it is answered
+		 * (src/features/far-lod/watermark.cpp), which rewrite the file, so it is answered
 		 * here rather than inside the scene builder. */
 		if ( lodtWaterMarkSelfTestOnly ) {
 			QString report, werr;
@@ -9981,7 +9995,7 @@ int nifskopeCliMain( const QStringList & args )
 				err() << "error: " << werr << Qt::endl;
 			rc = ok ? 0 : 1;
 		} else if ( lodtWaterMarkFixtureOnly ) {
-			// lane FARWATER1: mark the file as a user would, for the re-bake gate (tests/farwater1)
+			// lane FARWATER1: mark the file as a user would, for the re-bake gate (tests/features/far-lod/farwater1)
 			QString report, werr;
 			const bool ok = lodtWaterMarkFixture( file, &report, &werr );
 			if ( ok )
@@ -10046,7 +10060,7 @@ int nifskopeCliMain( const QStringList & args )
 	 * --native above.
 	 *
 	 * The .lodl's AO plane is computed by ONE function (lodtComputeAo,
-	 * src/lodtfile.cpp) from the container's own stored height word and nothing
+	 * src/features/far-lod/lodtfile.cpp) from the container's own stored height word and nothing
 	 * else, and that same function serves both the writer and --refresh-ao.
 	 * That is what makes a refreshed plane byte-identical to a written one -- it
 	 * is the plane's stated contract, not a coincidence. Putting the placed

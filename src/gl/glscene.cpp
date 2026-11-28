@@ -37,8 +37,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "hkxplayback.h"
 
 #include "gl/renderer.h"
-#include "gl/cellhdr.h"
-#include "gl/cellwater.h"	// lane WATER1
+#include "features/exposure/cellhdr.h"
+#include "features/water/cellwater.h"	// lane WATER1
 #include "gl/celllights.h"	// lane GLOWHAZE1: wwCellFxRed
 #include "gl/gltex.h"
 #include "gl/glcontroller.h"
@@ -46,7 +46,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "gl/glmesh.h"
 #include "gl/bsshape.h"
 #include "gl/BSMesh.h"
-#include "gl/glparticles.h"
+#include "features/particles/glparticles.h"
 #include "gl/gltex.h"
 #include "model/nifmodel.h"
 #include "glview.h"
@@ -54,12 +54,13 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <QAction>
 #include <QOpenGLContext>
-#include "gl/cellpasstime.h"	// lane PERF1
-#include "gl/cellvrs.h"	// lane VRS1
-#include "gl/cellfxres.h"	// lane FXRES1
-#include "gl/cellqueue.h"	// lane GPUDRIVEN1
-#include "gl/cellgpucull.h"	// lane GPUDRIVEN1 step B
-#include "gl/taainputs.h"	// lane TAAINPUTS1
+#include "features/shared/cellpasstime.h"	// lane PERF1
+#include "features/near/cellvrs.h"	// lane VRS1
+#include "features/particles/cellfxres.h"	// lane FXRES1
+#include "features/far-lod/cellfarlod.h"	// MODULES1 part 27: the far cards before the sorted pass
+#include "features/near/cellqueue.h"	// lane GPUDRIVEN1
+#include "features/near/cellgpucull.h"	// lane GPUDRIVEN1 step B
+#include "features/post/taainputs.h"	// lane TAAINPUTS1
 
 #include <QOpenGLFunctions>
 #include <QCoreApplication>
@@ -594,6 +595,8 @@ void Scene::drawShapes()
 	wwCellVrsPass( this, false, false );
 	PassTime::end( PassTime::Opaque );
 	wwCellDrawProbe( this, QStringLiteral( "after the first pass" ) );
+	wwCellFarLodEarly( this );	// MODULES1 part 27: the far cards under the smoke (paintGL arms it; no call unarmed)
+	wwCellDrawProbe( this, QStringLiteral( "after the far cards" ) );
 	drawGrid();
 
 	if ( !secondPass.list().isEmpty() )
@@ -742,7 +745,7 @@ void Scene::drawDeferredShapes( NodeList & secondPass )
 {
 	secondPass.alphaSort();
 	++fxDepthPassNow;	// lane EFX2: the opaque depth is grabbed again at this pass's first Soft effect
-	// lane FXRES1 (src/gl/cellfxres.h): the large Soft effects leave the order for the low-resolution layer
+	// lane FXRES1 (src/features/particles/cellfxres.h): the large Soft effects leave the order for the low-resolution layer
 	const QVector<Node *> fxLayer = wwCellFxResSplit( secondPass.list() );
 	auto inFxLayer = [&fxLayer]( Node * node ) { return !fxLayer.isEmpty() && fxLayer.contains( node ); };
 
@@ -757,7 +760,7 @@ void Scene::drawDeferredShapes( NodeList & secondPass )
 		if ( isDecal( node ) )
 			node->drawShapes();
 	}
-	/* lane WATER1: then the water (src/gl/cellwater.h), as the game draws its water after the opaque frame and
+	/* lane WATER1: then the water (src/features/water/cellwater.h), as the game draws its water after the opaque frame and
 	 * its decals and before the blended pass: the water refracts the bed, and the haze over it blends on top */
 	auto isWater = [&isDecal]( Node * node ) {
 		Shape * s = dynamic_cast<Shape *>( node );

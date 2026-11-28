@@ -44,6 +44,28 @@ struct WwRecxHit
 //! the roots, first wins (above); pluginFiles = the loaded plugins' full paths, in load order
 QStringList wwRecxRoots( const QStringList & pluginFiles, const QString & gameData );
 
+/*! lane WEATHERRECX1: the mod folders of the mod manager's profile, lowest first (MO2's resource stack). A mod with no
+ *  plugin (Fusion Shaders - Assets) is a root when it holds Plugins/. Set once by the application (recxmodroots.cpp);
+ *  unset (the offline gates) = only WW_RECX_MODS. */
+using WwRecxModRootsFn = QStringList ( * )();
+void wwRecxSetModRoots( WwRecxModRootsFn fn );
+
+/* lane WEATHERRECX1: the graphics provider (the Fusion Shaders data mod, MO2 mods\Fusion Shaders - Assets): every
+ * graphics .recx NifSkope writes goes under Plugins/<this>/; the old name "FO4CS" is still read for one release */
+inline QString wwRecxProvider()
+{
+	return QStringLiteral( "Fusion Shaders - Assets" );
+}
+inline QString wwRecxOldProvider()
+{
+	return QStringLiteral( "FO4CS" );
+}
+
+/*! lane WEATHERRECX1: the Fusion Shaders data mod's folder (its Textures and Plugins), empty when there is none:
+ *  WW_ASSETS_MOD=<dir>, else <MO2>/mods/<wwRecxProvider()> beside the profile NifSkope reads, enabled or not.
+ *  Defined in recxmodroots.cpp (the application only; the offline gates never call it). */
+QString wwAssetsModRoot();
+
 /*! The winning `block` ("groundFog") for one record of `category` ("Weathers"), its record key `key` ("weather"):
  *  the plugin that defines the record (file name with extension), its id inside that plugin, its EditorID.
  *  pluginFiles (load order) set the providers' merge order. Re-scans the roots when a file changed (at most every
@@ -62,5 +84,28 @@ quint64 wwRecxScan( const QStringList & roots, const QString & category, int * f
 
 //! the files read and the parse errors of the last scan of `category`, one line each (the census)
 QString wwRecxScanSummary( const QString & category );
+
+/* lane WEATHERRECX2 (spec COMMON "override"): what an entry replaces of its record.
+ *   absent or false: augment (the file adds to the record); true: the file is the whole record (it may stand alone);
+ *   a list of function names (the category's list, spec): only those replace the record's, the rest augments.
+ * A name not in `valid` is dropped with a line in `dropped` ("override "<n>" dropped (not-function: <valid>)"). */
+struct WwRecxOverride
+{
+	bool set = false;	// the key is there (false counts: an explicit augment)
+	bool all = false;	// true
+	QStringList funcs;	// the list's valid names, in the spelling of `valid`
+	QStringList dropped;
+	//! the function (or a part of it: "clouds.layers" under "clouds") is replaced by the file
+	bool covers( const QString & func ) const;
+	//! "override", "override[fog,clouds.layers]" or "augment"
+	QString word() const;
+};
+WwRecxOverride wwRecxOverride( const QJsonObject & entry, const QStringList & valid );
+
+/* lane WEATHERRECX2 (spec COMMON "base"): an entry's "base" (a part file name or a list of them) merged under its own
+ * keys. A name is looked for beside the file, then in <category folder>/Parts/<name>.recx. A part file is
+ * { "version": "1.8", "part": { <blocks>, "base": ... } }; later parts win over earlier ones, the entry over all;
+ * objects merge key by key. A cycle or a missing part is dropped with a line in `log`. Done for every entry on read. */
+QJsonObject wwRecxExpandEntry( const QJsonObject & entry, const QString & filePath, const QString & catDir, QStringList & log );
 
 #endif

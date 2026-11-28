@@ -1,9 +1,10 @@
 #!/bin/bash
+export WW_CELL_STREAM="${WW_CELL_STREAM:-0}"	# AIRPERF1 r4: this harness opens a fixed block (streaming is the default now)
 #
 # lane BAKEBLOCK1 (block rule): the cell alone (n=1) on purpose -- an edit-mark view test, no bake; a bake there
-#   would load the 5x5 + far LOD by itself (tests/spells/cell_bakeblock.sh).
+#   would load the 5x5 + far LOD by itself (tests/features/gi/cell_bakeblock.sh).
 #
-# EDITOR-ONLY SHAPES IN THE CELL VIEW (lane FXREST1, 2026-10-03; src/lodgen.cpp lodgenLoadModel, docs/PRTP_PLAN.md 2an).
+# EDITOR-ONLY SHAPES IN THE CELL VIEW (lane FXREST1, 2026-10-03; src/features/far-lod/lodgen.cpp lodgenLoadModel, docs/PRTP_PLAN.md 2an).
 #
 # The game removes every node or shape whose name holds the word "EditorMarker" anywhere, any case. The viewer
 # dropped only names that START with it, so a shrub's 'VisibilityEditorMarker' box (an effect mesh) drew as a

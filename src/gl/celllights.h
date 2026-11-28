@@ -21,6 +21,9 @@ BSD License - see nifskope.h
 #include <string_view>
 #include <vector>
 
+#include "features/ao/ao.h"	// lane MODULES1: the AO module's interface (its rows, pass and targets)
+#include "features/lights/lights.h"	// lane MODULES1: the lights module's interface (shadows, flicker, XEMI, spheres)
+
 class Scene;
 class NodeList;
 
@@ -84,6 +87,8 @@ struct WwCellLight
 	quint32 lens = 0;               //!< lane LIGHTS3 (LENSFLARE1): the base's LENS (0 none)
 	float byteColor[3] = { 0, 0, 0 };   //!< lane LIGHTS3: DATA colour bytes / 255 (the lens flare's colour influence)
 	quint32 xemi = 0;                   //!< lane LIGHTS4: the placement's XEMI code (cellfxlit.h wwCellXemiCode), 0 none
+	float physG = 0.0f;                 //!< lane PHYSUNITS1: the Game Light Brightness in its colour (0: none, a .nifx light)
+	float physIn = 0.0f;                //!< MODULES1 R6-13: the unit factor in its colour (1 = the record's own; 0: not a placed LIGH)
 	//! lane LIGHTFLICKER1: 0 steady, 1 flicker (LIGH flag 0x8), 2 pulse (0x80 | 0x100), with DATA's Flicker Effect
 	int flicker = 0;
 	float flickerPeriod = 0.0f, flickerIntensity = 0.0f, flickerMovement = 0.0f;
@@ -212,7 +217,7 @@ struct WwCellLighting
 	QString godRayNote = QStringLiteral( "fallback" );
 	QStringList recxPlugins;			//!< lane LIGHTS5 (FOGSCALE1): the load order's files (recx.h roots and merge order)
 	QString recxData;					//!< the game's Data folder
-	//! lane NIFXLIGHT1: the fixtures with a .nifx (src/gl/cellnifxlights.cpp applies them while Mesh lights is on),
+	//! lane NIFXLIGHT1: the fixtures with a .nifx (src/features/lights/cellnifxlights.cpp applies them while Mesh lights is on),
 	//! the start-off placed lights the list above skipped (their state carries over), and the bulb-tier lights
 	QVector<WwNifxFixture> nifxFixtures;
 	QVector<WwCellLight> nifxOffPlaced, nifxBulbs;
@@ -221,6 +226,9 @@ struct WwCellLighting
 	 *  lights take it (red WW_CELL_NIFX_SCALE_RED=1: 1) and as the emissive surfaces and their RT GI glow take it (red
 	 *  WW_CELL_GLOW_SCALE_RED=1: 1) */
 	float nifxScale = 1.0f, glowScale = 1.0f;
+	/*! lane PHYSUNITS1: an interior's ambient, directional and fog on its lamps' real scale (the median lamp factor
+	 *  wwPhysLampK over its lamps; x Game Light Brightness at upload); 0 = none (the red, an exterior) */
+	float physAmbK = 0.0f;
 	QString summary;                    //!< one census line
 };
 
@@ -230,7 +238,7 @@ const WwCellLighting * wwCellLightsFor( const void * nif );
 //! lane NIFXLIGHT2: moves on each Mesh lights (.nifx) publish for the document (0: the lights as built)
 int wwCellLightsNifxStamp( const void * nif );
 
-/*! The bounce (src/probegi.h): a voxel grid of probe ambient cubes, six slabs (+X -X +Y -Y +Z -Z) of
+/*! The bounce (src/features/gi/probegi.h): a voxel grid of probe ambient cubes, six slabs (+X -X +Y -Y +Z -Z) of
  *  dims[2] each, x fastest, rgba per voxel; the shader adds albedo x E(N) / pi. */
 struct WwCellGi
 {
@@ -242,22 +250,22 @@ struct WwCellGi
 	std::vector<float> sky;	// the same layout, rgb = the probes' open-sky share, a = valid
 	QString summary;
 	bool skyLit = false;   //!< the grid holds the weather's sky; it stands in for the weather's ambient
-	/*! With rooms (src/proberooms.h), rgba and sky hold 12 slabs (slot 0's six, then slot 1's);
+	/*! With rooms (src/features/gi/proberooms.h), rgba and sky hold 12 slabs (slot 0's six, then slot 1's);
 	 *  slotRooms = per voxel the packed rooms of its two slots, rooms = per fine cell its packed rooms */
 	std::vector<float> slotRooms, rooms;	// (Qt reserves "slots")
 	float roomsOrigin[3] = { 0, 0, 0 };
 	float roomsCell = 16.0f;
 	int roomsDims[3] = { 0, 0, 0 };
-	/*! lane PERF1 (src/proberooms.h GiVolumeSet): the interior volumes' shapes, 12 floats each (center, type; size,
+	/*! lane PERF1 (src/features/gi/proberooms.h GiVolumeSet): the interior volumes' shapes, 12 floats each (center, type; size,
 	 *  room; rotation degrees, 0), and per voxel its slots' thresholds (the packed rooms across, slot 0's weight,
 	 *  slot 1's; the slot texture's g, b, a) */
 	std::vector<float> volShapes, slotThresh;
 	QString volCensus;
-	/*! lane EMISSIVEGRID1 (src/probegifine.h): the fine boxes round bright glow, 8 floats a box, and their atlas (dims[0] x
+	/*! lane EMISSIVEGRID1 (src/features/gi/probegifine.h): the fine boxes round bright glow, 8 floats a box, and their atlas (dims[0] x
 	 *  dims[1] a layer, fineLayers layers, rgba), uploaded after the grid's own layers; empty: none (the row off) */
 	std::vector<float> fineBox, fine;
 	int fineLayers = 0;
-	/*! SKY2 FOGSLICE1 (src/probegi.h ProbeGiResult::air): the air's own volume, six slabs of airDims[2] each, x fastest,
+	/*! SKY2 FOGSLICE1 (src/features/gi/probegi.h ProbeGiResult::air): the air's own volume, six slabs of airDims[2] each, x fastest,
 	 *  rgba (a = 1), every voxel filled; empty: none (the air reads the grid) */
 	std::vector<float> air;
 	float airOrigin[3] = { 0, 0, 0 };
@@ -295,10 +303,10 @@ int wwCellPassRed();
 const WwCellGi * wwCellGiFor( const void * nif );
 //! lane LIGHTPHYS4: moves on each wwCellGiPublish for the document (0: none yet)
 int wwCellGiVersion( const void * nif );
-//! the GI row (ships off); the pin WW_CELL_GI wins. Draws only while the Cell lights row is on.
+//! the old baked GI: on exactly under the PRT red (FARWATER1 item 6: its pin and row are gone). Draws only while Cell lights is on.
 bool wwCellGiOn();
 /*! lane PRTOFF1 (bungo 10-29): the old baked probe GI (PRT) draws only under the red WW_CELL_PRT_RED=1 (read once, at
- *  launch). Off: wwCellGiOn() is false whatever the row or WW_CELL_GI say, WW_CELL_GI_FROM loads no bake, nothing
+ *  launch). Off: wwCellGiOn() is false, WW_CELL_GI_FROM loads no bake, nothing
  *  relights one, the march is never compiled and the shaders hold no grid read (WW_CELL_PRT, src/gl/glcontext.cpp) */
 bool wwCellPrtOn();
 /*! lane PERF1: the GI's visibility, WW_CELL_GI_VIS: 0 the volumes (default: the pixel's volume, the threshold blend),
@@ -308,24 +316,7 @@ int wwCellGiVis();
  *  (the screen GI at full resolution), 2 inline (no screen pass: each surface reads the volumes), 3 red (the screen
  *  pass runs, the surfaces read inline). With WW_CELL_GI_VIS=march: no screen pass. */
 int wwCellGiRate();
-void wwCellGiSetOn( bool on );
-/*! Rows for AO (WW/CellAo, WW_CELL_AO), light shadows (WW/CellShadow, WW_CELL_SHADOW) and GPU relight
- *  (WW/CellGiGpu, WW_CELL_GI_GPU, read when a cell opens). Each env pin wins over its row. */
-bool wwCellAoOn();
-void wwCellAoSetOn( bool on );
-bool wwCellAoPinned();	// lane GAPTOOL1: the Scene window's SSAO row greys on the pin
-/*! lane SSAO2: the Ambient Occlusion method (src/gl/cellaomethod.h WwAoMethod): WW/CellAoMethod, pin
- *  WW_CELL_AO_METHOD=vanilla|gtao|xegtao|hbao; live (the next frame runs it) */
-int wwCellAoMethod();
-void wwCellAoSetMethod( int method );
-bool wwCellAoMethodPinned();
-/*! lane PERFFIX2 (item 9): the AO quality tier 0 Low .. 3 Ultra (cellaomethod.h WwAoTier*; the default Ultra is the
- *  picture before the tiers): WW/CellAoQuality, pin WW_CELL_AO_QUALITY=low|medium|high|ultra; live */
-int wwCellAoQuality();
-void wwCellAoSetQuality( int tier );
-bool wwCellAoQualityPinned();
-bool wwCellShadowOn();
-void wwCellShadowSetOn( bool on );
+//! the GPU relight row (WW/CellGiGpu, WW_CELL_GI_GPU, read when a cell opens); the env pin wins over its row
 bool wwCellGiGpuOn();
 void wwCellGiGpuSetOn( bool on );
 /*! The Sky visibility row, 0-100 % (WW/CellSkyVis, default 100; pin WW_CELL_SKYSTR). As FO4CS's Skylighting
@@ -374,7 +365,7 @@ bool wwCellSpecOccPinned();
 void wwCellSpecOccSetOn( bool on );
 int wwCellSpecOccMode();
 
-/*! Distant light from the surfels (src/farlight.h): past the band's near end a surface's placed-light diffuse
+/*! Distant light from the surfels (src/features/far-lod/farlight.h): past the band's near end a surface's placed-light diffuse
  *  fades from the real lights to the bake's surfels; `placed` is subtracted so the far bounce is not counted twice. */
 struct WwCellFar
 {
@@ -406,32 +397,20 @@ bool wwCellLightsOn();
 void wwCellCamDump( Scene * scene );
 void wwCellLightsSetOn( bool on );
 
-/*! LIGHT FLICKER (lane LIGHTFLICKER1): a placed LIGH with flag 0x8 (flicker) or 0x80 / 0x100 (pulse) varies each frame as
- *  the game does (measured; celllights.cpp wwCellFlickerFrame): a dimmer on its colour and an
- *  offset of its position. One value per light per frame, written into the light buffer that the surfaces, the effects
- *  and the air all read, so they always agree. The bake (GI, relight, far light) keeps the steady light.
- *  The Light flicker row ships off (WW/CellFlicker; the pin WW_CELL_FLICKER wins). WW_CELL_FLICKER_RED=1 holds every
- *  light steady (dimmer 1, no offset: the row-off picture). WW_CELL_FLICKER_STEP=<seconds> a fixed step a frame (gates),
- *  WW_CELL_FLICKER_DUMP=<file> one line per flickering light per frame. */
-bool wwCellFlickerOn();
-void wwCellFlickerSetOn( bool on );
-//! once a frame, before the draw: advance the scene's document's flickering lights by the frame's time
-void wwCellFlickerFrame( Scene * scene );
-//! the view should repaint every frame: the row on and not red, cell-lit, the document has a flickering light
-bool wwCellFlickerWantsFrames( Scene * scene );
-//! light i's value this frame (dimmer on its colour, world offset); false (1, 0) when it is steady
-bool wwCellFlickerOf( const void * nif, qsizetype i, float * dimmer, float offset[3] );
-/*! lane LIGHTS4 (XEMI-LIGHT): once a frame, the colour factor of each light whose placement has XEMI: its source's
- *  colour^2.2 when its row (Placement / Region emittance) is on, else 1. A change rebuilds the light buffer. */
-void wwCellXemiLightsFrame( Scene * scene );
-
 //! this scene draws cell-lit: the row on, the scene's document published, a perspective non-picking draw
 bool wwCellLightsWanted( Scene * scene );
 //! the uniforms of the renderer's CURRENT program (a no-op for a program without `cellOn`)
 void wwCellLightsUniforms( Scene * scene );
-//! lane VOLAIR1: the uploaded light buffer as spheres (world x, y, z, radius per light, the buffer's order, copies
-//! included; cellLightCount of them), or null when it is not this scene's; valid after wwCellLightsUniforms
-const std::vector<float> * wwCellLightSpheres( Scene * scene );
+//! VKFRAME1 round 11: what the tone pass on the present device reads besides the frame, as wwCellLightsUniforms bound it
+struct WwCellToneInputs
+{
+	const unsigned char * lut = nullptr;  //!< the grading LUT, 16^3 RGB8 (null: none drawn)
+	unsigned long long lutGen = 0;        //!< one more each upload
+	unsigned measure = 0;                 //!< the measure's bloom, a GL 2D texture (0: none drawn), mw x mh
+	int mw = 0, mh = 0;
+	unsigned long long measureGen = 0;    //!< one more each change (each call while the GPU blurs it)
+};
+const WwCellToneInputs & wwCellToneInputs();
 //! a harness probe pass (WW_CELL_LIT_PROBE or WW_CELL_FOG_PROBE) on a cell-lit scene: effects are not drawn
 bool wwCellProbePass( Scene * scene );
 //! lane FO4CELLGI1: a probe (WW_CELL_LIT_PROBE) or a Pass is asked, or WW_CELL_VIEWS_RED=1: the shaders compile the views
@@ -442,60 +421,15 @@ bool wwCellAlbedoProbePass( Scene * scene );
 QString wwCellLightsEcho( Scene * scene );
 //! the red bits (1 linear, 2 axis, 4 nodalc); the cell view applies "axis" when it publishes
 int wwCellLightsRed();
-//! a material's number for the cube probe (WW_CELL_CUBE_DUMP set), else 0
-int wwCellCubeTag( const QString & material );
 
-/*! The imagespace: the game's HDR -> display chain (exposure from mean luminance, Hable tonemap, grade, LUT),
- *  transcribed from the shipped Shaders011.fxp. Row ships off; WW_CELL_IS pins it, WW_CELL_IS_DUMP=<file> dumps it. */
-bool wwCellImageSpaceOn();
-void wwCellImageSpaceSetOn( bool on );
-//! the cell view draws through the imagespace: cell-lit, the row on, the document's cell has one
-bool wwCellImageSpaceWanted( Scene * scene );
-//! the measure pass's switch: while true every cell-lit fragment writes its raw linear colour
-void wwCellImageSpaceMeasuring( bool on );
-//! true inside the measure pass: every program that is neither cell-lit nor an effect is masked
-bool wwCellImageSpaceIsMeasuring();
-//! effects write their color into the measure, as the game's effects feed its adaptation and bloom
-bool wwCellImageSpaceMeasuresEffects();
+#include "features/exposure/exposure.h"	// lane MODULES1 (exposure): the imagespace row (wwCellImageSpace*)
 /*! A cell-lit effect draws with fo4_effectcell.prog, the game's effect shader transcribed (linear color, soft
  *  fade, fog, imagespace). WW_CELL_FX_RED=legacy|nosoft|nolin|hide|prewater: harness switches. */
 int wwCellFxRed();
-//! the measured mean luminance of the last measure (negative before any)
-void wwCellImageSpaceSetAdapted( Scene * scene, float lum, int pixels );
-//! lane PERF1: the document's adapted value (negative before any measure)
-float wwCellImageSpaceAdapted( Scene * scene );
-/*! Bloom from the measure's float RGBA: HNAM scale * max(0, c - threshold), blurred 15 taps each way; the
- *  shader adds it to the HDR before the exposure */
-void wwCellImageSpaceSetBloom( Scene * scene, const float * rgba, int w, int h, int step );
-//! lane PERFFIX1: the bloom's threshold and scale (the imagespace HDR data's 3rd, 4th floats); false = no imagespace
-bool wwCellImageSpaceBloomParams( Scene * scene, float & thresh, float & scale );
-//! lane PERFFIX1: the vanilla bloom blurred on the GPU (cellhdr.cpp), w x h RGBA32F, sampled in place of the CPU's
-void wwCellImageSpaceSetBloomGpu( Scene * scene, unsigned tex, int w, int h );
-QString wwCellImageSpaceEcho( Scene * scene );
 
-/*! Shadows: each shadow-casting light near the camera (up to kShadowSlots) gets a depth cube rendered from the
- *  document's opaque shapes, re-rendered only when the document, lights or slots change. WW_CELL_SHADOW=0 skips it. */
-void wwCellShadowPass( Scene * scene );
-//! lane DOORLIVE1: a caster moved (a live door): the next pass re-renders every held shadow slot
-void wwCellShadowKick( const void * nif );
-//! lane LIVESET1: a section of the document was rebuilt live: every held slot and the lamp store start over
-void wwCellShadowsForget( const void * nif );
-QString wwCellShadowEcho( Scene * scene );
-
-/*! Ambient obscurance: the game's screen-space AO (INI settings, not the cell's) computed from a pass of the
- *  opaque cell-lit fragments by res/shaders/cell_ao.frag; it multiplies the lit color before the fog. WW_CELL_AO=0 skips it. */
-void wwCellAoPass( Scene * scene, bool run );
-/*! lane PERFHUNT2: the sorted list this paint's obscurance walk collected, appended to out in its collected order (the
- *  same walk, same camera, same paint: what another collectShapes would add). false (out untouched): no walk this paint
- *  for that scene. Taken once; the next obscurance pass forgets it. */
-bool wwCellAoSortedTake( Scene * scene, NodeList & out );
 /*! lane PERFHUNT2: the obscurance and SSR passes' sorted draws run under the setup memo as the main sorted pass does
  *  (scene globals once per program, the cell-uniform class record replayed). Red WW_CELL_SORTMEMO_RED=1: unarmed. */
 bool wwCellSortedMemo();
-//! called with every program setupProgram binds: the opaque pass's masks, and the obscurance a cell-lit draw reads
-void wwCellAoDraw( Scene * scene, bool cellProgram );
-//! lane PERF3: the opaque pass is drawing
-bool wwCellAoInPass();
 /*! lane PRTP6: a cell water shape (cellwater.h) drawn through a cell program reads no probe GI (water is dynamic);
  *  called per draw after wwCellAoDraw. Red WW_CELL_WATER_PRTP_RED=1: it reads the GI as before. */
 void wwCellGiWaterDraw( Scene * scene, int block, bool cellProgram );

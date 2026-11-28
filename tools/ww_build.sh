@@ -138,10 +138,11 @@ else
 fi
 echo "exe newer than the sources"
 cmp res/style.qss release/style.qss || { echo "style.qss copy out of step"; exit 5; }
-for f in res/shaders/*; do
-	[ -f "release/shaders/$(basename "$f")" ] && ! cmp -s "$f" "release/shaders/$(basename "$f")" && { echo "shader copy out of step: $f"; exit 5; }
+for f in $(cd res/shaders && find . -type f | sed 's|^\./||'); do	# MODULES1: the modules' folders (features/<m>/) too
+	[ -f "release/shaders/$f" ] && ! cmp -s "res/shaders/$f" "release/shaders/$f" && { echo "shader copy out of step: res/shaders/$f"; exit 5; }
 done
 echo "copies in step"
+bash "$ROOT/tools/ww_spirv.sh" "$ROOT" < /dev/null || true	# lane HLSLBULK1 R5: the SPIR-V set of the HLSL live path (never fails the build)
 
 # lane STARTSPEED1: the shader-cache warm start. When the shaders changed since the last warm start (or there
 # was none), the new exe starts once, headless, and quits at its first frame (WW_STARTUP_QUIT=1), so the next
@@ -164,7 +165,7 @@ if [ "$WARM" != 0 ]; then
 		echo "warm: the NifSkope lock is taken or has waiters, skipped (the next start links cold)"
 	else
 		wt0=$(date +%s)
-		wcmd="cd '$ROOT' && WW_STARTUP_QUIT=1 WW_SETTINGS_SCOPE=ww_warm timeout 900 release/NifSkope.exe > release/ww_warm.log 2>&1"
+		wcmd="bash '$ROOT/tools/ww_warm.sh' '$ROOT'"	# MODULES1: ends the NifSkope 10 s after its first frame
 		if [ -n "$WRUN" ]; then
 			MEMCAP=8 bash "$WRUN" nifskope bash -c "$wcmd" < /dev/null > /dev/null 2>&1
 		else

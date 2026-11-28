@@ -37,8 +37,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "model/nifmodel.h"
 #include "cellspeed.h"
 #include "celltexahead.h"
-#include "cellpasstime.h"	// lane PERF1
+#include "features/shared/cellpasstime.h"	// lane PERF1
 #include "wwalphacov.h"	// lane TREELEAF1
+#include "features/near/cellbindless.h"	// lane VKOBJ3: WW_VKOBJ_TEX
+#include "features/vkframe/vkobjtex.h"	// lane VKOBJ3: the cache's BC twins
 
 #include "libfo76utils/src/filebuf.hpp"
 #include "libfo76utils/src/pbr_lut.hpp"
@@ -55,6 +57,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <QOpenGLContext>
 #include <QString>
 #include <QtEndian>
+#include <chrono>
 #include <cstdio>
 
 #include "dds.h"
@@ -664,6 +667,9 @@ private:
 	const char *	bytes = nullptr;
 };
 
+//! lane VKOBJ3: set by TexCache::loadTex around its texLoad (only the cache's own loads may take a twin)
+bool wwVkObjTexArm = false;
+
 //! Create texture with glTexStorage2D using GLI (lane STREAM1: from a gli::texture or, in place, a DdsView)
 #ifndef Q_OS_MACOS
 template< class TextureT >
@@ -674,9 +680,28 @@ static GLuint GLI_create_texture(
 	gli::gl::format const format = glProfile.translate( texture.format(), texture.swizzles() );
 	target = glProfile.translate( texture.target() );
 
+	/* lane VKOBJ3: WW_VKOBJ_TEX=1, a cache load (TexCache::loadTex arms it) of a block-compressed 2D texture is made on the
+	 * present device (its storage is the Vulkan image's; the uploads below fill it as GL's own) */
+	bool wwTwin = false;
+	if ( wwVkObjTexArm && WwBl::vkTexOn() && texture.target() == gli::TARGET_2D && texture.layers() == 1
+		&& texture.faces() == 1 && gli::is_compressed( texture.format() ) ) {
+		const glm::tvec3<GLsizei> e( texture.extent() );
+		unsigned tw = 0;
+		std::string why;
+		if ( WwVkPresent::objTexMake( format.Internal, e.x, e.y, int( texture.levels() ), tw, why ) ) {
+			if ( id[0] )
+				glDeleteTextures( 1, id );	// a fresh name with no storage yet
+			id[0] = GLuint( tw );
+			wwTwin = true;
+		}
+	}
 	if ( !id[0] )
 		glGenTextures( 1, id );
 	glBindTexture( target, id[0] );
+	if ( wwTwin ) {	// the twin maker sampled it nearest: GL's defaults again
+		glTexParameteri( target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR );
+		glTexParameteri( target, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+	}
 	glTexParameteri( target, GL_TEXTURE_BASE_LEVEL, 0 );
 	glTexParameteri( target, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(texture.levels() - 1) );
 	if ( gli::component_count(texture.format()) == 1 ) {
@@ -696,8 +721,9 @@ static GLuint GLI_create_texture(
 	switch ( texture.target() ) {
 	case gli::TARGET_2D:
 	case gli::TARGET_CUBE:
-		fn->glTexStorage2D( target, static_cast<GLint>(texture.levels()), format.Internal,
-							textureExtent.x, textureExtent.y );
+		if ( !wwTwin )	// lane VKOBJ3: the twin's storage is the imported memory
+			fn->glTexStorage2D( target, static_cast<GLint>(texture.levels()), format.Internal,
+								textureExtent.x, textureExtent.y );
 		break;
 	default:
 		return 0;
@@ -947,28 +973,49 @@ static gli::texture load_if_valid( const char * data, unsigned int size, DdsView
 /*! lane TREELEAF1: an alpha-tested base map's BC3 mips, rewritten in this load's own bytes before the upload so each level
  *  keeps level 0's coverage at ref (src/gl/wwalphacov.h; the leaves stop breaking into flecks / blobs as they shrink on
  *  screen). Anything but a 2D, one-layer, one-face BC3 chain with mips is left as the file has it. */
-static void wwCovPreserve( const QString & filepath, QByteArray & data, int ref )
+//! the rewrite itself: -1 = not a chain it rewrites, else the levels changed (st[] per level, *levels the chain's length)
+static int wwCovPreserveCore( QByteArray & data, int ref, WwAlphaCov::LevelStat * st, int * levels )
 {
 	DdsView	v;
 	load_if_valid( data.constData(), static_cast<unsigned int>( data.size() ), &v );
-	if ( v.empty() || v.levels() < 2 || v.layers() != 1 || v.faces() != 1 || v.target() != gli::TARGET_2D
+	if ( v.empty() || v.levels() < 2 || v.levels() > 32 || v.layers() != 1 || v.faces() != 1 || v.target() != gli::TARGET_2D
 		|| ( v.format() != gli::FORMAT_RGBA_DXT5_UNORM_BLOCK16 && v.format() != gli::FORMAT_RGBA_DXT5_SRGB_BLOCK16 ) )
-		return;
+		return -1;
 	const char *	base = data.constData();
 	char *	bytes = data.data();	// detaches when shared: the rewrite never reaches a cached copy of the file
 	std::uint8_t *	lv[32];
 	for ( size_t l = 0; l < v.levels(); l++ )
 		lv[l] = reinterpret_cast<std::uint8_t *>( bytes + ( static_cast<const char *>( v.data( 0, 0, l ) ) - base ) );
+	*levels = int( v.levels() );
+	return WwAlphaCov::preserve( lv, int( v.levels() ), int( v.extent().x ), int( v.extent().y ), ref, st );
+}
+
+/* lane EMPTY240 R9-d: build 83 spent 23.3 ms of one 32.4 ms load on the drawing thread in "decode and upload" for
+ * BNS/Landscape/Grass/BeachGrass01_d.dds (5462 KB = a 2048 BC3 chain): the coverage rewrite decodes and re-encodes
+ * every mip. The read-ahead workers (celltexahead.cpp) now rewrite a "|wwcov" entry's bytes after reading them, so
+ * the drawing thread only uploads. No census line here (worker thread). */
+void wwCovPreserveBytes( QByteArray & data, int ref )
+{
 	WwAlphaCov::LevelStat	st[32];
-	const int changed = WwAlphaCov::preserve( lv, int( v.levels() ), int( v.extent().x ), int( v.extent().y ), ref, st );
+	int	levels = 0;
+	(void) wwCovPreserveCore( data, ref, st, &levels );
+}
+
+static void wwCovPreserve( const QString & filepath, QByteArray & data, int ref )
+{
+	WwAlphaCov::LevelStat	st[32];
+	int	levels = 0;
+	const int changed = wwCovPreserveCore( data, ref, st, &levels );
+	if ( changed < 0 )
+		return;
 	// WW_TEX_CENSUS=1 (lane PERF1's upload census): one line per rewritten texture, level 0 and the 16 x 16 level's coverage
 	WW_SWITCH_STATIC( bool, census, wwEnvInt( "WW_TEX_CENSUS" ) == 1 );
 	if ( census ) {
 		QString lvls;
-		for ( size_t l = 1; l < v.levels(); l++ )
+		for ( int l = 1; l < levels; l++ )
 			lvls += QStringLiteral( " %1:%2>%3" ).arg( l ).arg( st[l].before, 0, 'f', 3 ).arg( st[l].after, 0, 'f', 3 );
 		std::fprintf( stderr, "tex leafcov: ref %d level0 %.3f rewritten %d of %d levels%s %s\n", ref, st[0].before, changed,
-			int( v.levels() ) - 1, qPrintable( lvls ), qPrintable( filepath ) );
+			levels - 1, qPrintable( lvls ), qPrintable( filepath ) );
 	}
 }
 
@@ -1426,6 +1473,11 @@ void TexCache::wwFo4SrgbTagAsUnorm( const NifModel * nif, const QString & filepa
 	glTexParameteri( GL_TEXTURE_2D, 0x8A48, 0x8A4A );	// TEXTURE_SRGB_DECODE_EXT = SKIP_DECODE_EXT
 }
 
+// lane EMPTY240 R8-2: texLoad's parts for loadTex's `texture load slow:` line (drawing thread only)
+double wwTexLoadBytesMs = 0.0, wwTexLoadQueryMs = 0.0;
+bool wwTexLoadTaken = false;
+qint64 wwTexLoadSize = 0;
+
 GLuint TexCache::texLoad( const NifModel * nif, const QString & filepath,
 							TexFmt & format, GLenum & target, GLuint & width, GLuint & height, GLuint * id )
 {
@@ -1440,11 +1492,21 @@ GLuint TexCache::texLoad( const NifModel * nif, const QString & filepath,
 			return texLoadColor( nif, filepath, target, width, height, data, id );
 	} else {
 		CellSpeed::Acc speedAcc( "  texture file bytes (taken ready, or read here)" );   // lane SPEED1
+		const auto wwB0 = std::chrono::steady_clock::now();	// lane EMPTY240 R8-2
 		bool	fileFound;
 		if ( !nif )
 			fileFound = Game::GameManager::get_file( data, Game::OTHER, filepath, "textures", "" );
-		else   // lane SPEED1: a cell's files are read ahead by worker threads (celltexahead.h)
-			fileFound = CellTexAhead::take( nif, filepath, data ) || nif->getResourceFile( data, filepath, "textures", "" );
+		else {   // lane SPEED1: a cell's files are read ahead by worker threads (celltexahead.h)
+			// lane EMPTY240 R9-d: a "|wwcov" load takes the bytes the workers rewrote (red WW_COVAHEAD_RED=1: the raw file)
+			WW_SWITCH_STATIC( bool, covAheadRed, wwEnvInt( "WW_COVAHEAD_RED" ) == 1 );
+			bool	covDone = false;
+			wwTexLoadTaken = CellTexAhead::take( nif, filepath, data, covAheadRed ? 0 : wwCovLoadRef, &covDone );
+			if ( covDone )
+				wwCovLoadRef = 0;	// the worker rewrote the mips: texLoadDDS uploads them as they are
+			fileFound = wwTexLoadTaken || nif->getResourceFile( data, filepath, "textures", "" );
+		}
+		wwTexLoadBytesMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - wwB0 ).count();
+		wwTexLoadSize = data.size();
 		if ( !fileFound )
 			throw QString( "could not open file" );
 	}
@@ -1494,6 +1556,7 @@ GLuint TexCache::texLoad( const NifModel * nif, const QString & filepath,
 		target = GL_TEXTURE_2D;
 
 	if ( mipmaps > 0 ) {
+		const auto wwQ0 = std::chrono::steady_clock::now();	// lane EMPTY240 R8-2: the driver's size queries
 		GLenum t = target;
 		if ( target == GL_TEXTURE_CUBE_MAP )
 			t = GL_TEXTURE_CUBE_MAP_POSITIVE_X;
@@ -1529,6 +1592,7 @@ GLuint TexCache::texLoad( const NifModel * nif, const QString & filepath,
 		glGetTexLevelParameteriv( t, 0, GL_TEXTURE_COMPRESSED, &tmp );
 		format.isCompressed = bool( tmp );
 		wwFo4SrgbTagAsUnorm( nif, filepath, target, format.internalFormat );
+		wwTexLoadQueryMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - wwQ0 ).count();
 	} else {
 		throw QString( "unknown texture format" );
 	}

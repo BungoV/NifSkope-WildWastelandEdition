@@ -35,15 +35,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "gamemanager.h"
 #include "wwswitch.h"	// the WW_* switch store
 #include "celldoorlive.h"	// a path frame poses the live door
-#include "probesky.h"	// the live driver waits for a pending sky relight
-#include "rtddgicell.h"	// and for the ray-traced GI volume (rtddgiCellPending)
-#include "gl/cloudvol.h"	// and for the clouds' coverage tables (built on workers)
-#include "gl/cloudshadow.h"	// and for the cloud shadow map's sliced rebuild
-#include "gl/shadowset.h"	// ... and for the terrain shadow sweep
-#include "lodgen.h"
-#include "lodgengpu.h"
-#include "lodgenlayout.h"
+#include "features/gi/probesky.h"	// the live driver waits for a pending sky relight
+#include "features/gi/rtddgicell.h"	// and for the ray-traced GI volume (rtddgiCellPending)
+#include "features/clouds/cloudvol.h"	// and for the clouds' coverage tables (built on workers)
+#include "features/clouds/cloudshadow.h"	// and for the cloud shadow map's sliced rebuild
+#include "features/shadows/shadowset.h"	// ... and for the terrain shadow sweep
+#include "features/far-lod/lodgen.h"
+#include "features/far-lod/lodgengpu.h"
+#include "features/far-lod/lodgenlayout.h"
 #include "esmdata.h"
+#include "cellcambounds.h"	// lane NIGHTHAZE1: cellCamBoundsIsCell (select all refused in a cell view)
 #include "cellclick.h"		// lane CELLVIEW2
 #include "cellpanel.h"		// lane CELLVIEW2
 #include "cellpicktest.h"	// lane CELLVIEW2
@@ -59,21 +60,22 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "harnesswindow.h"
 #include "gl/campath.h"		// WW_RENDER_PATH
 #include "gl/lookdevstage.h"	// the path's hour step
-#include "gl/gametaa.h"
-#include "gl/cellpost.h"
-#include "gl/cellssgi.h"
-#include "gl/cellvolair.h"	// the air temporal follows the path frame
-#include "gl/cellbloom.h"
-#include "gl/celllensflare.h"	// the lens flare echo per path frame
+#include "features/post/gametaa.h"
+#include "features/post/cellpost.h"
+#include "features/gi/cellssgi.h"
+#include "features/air/cellvolair.h"	// the air temporal follows the path frame
+#include "features/post/cellbloom.h"
+#include "features/post/celllensflare.h"	// the lens flare echo per path frame
 #include "gl/celllooks.h"
-#include "gl/sunshadow.h"
+#include "features/shadows/sunshadow.h"
 #include "ui_nifskope.h"
 
-#include "bakegeom.h"
+#include "features/gi/bakegeom.h"
 #include "bsamodel.h"
 #include "glview.h"
-#include "impostorchunk.h"
-#include "impostorpreviewtest.h"
+#include "framepacer.h"	// lane EMPTY240: View > Vertical Sync and View > Frame Cap
+#include "features/far-lod/impostorchunk.h"
+#include "features/far-lod/impostorpreviewtest.h"
 #include "ui/wwglyphs.h"
 #include "nifmerge.h"
 #include "gl/gltools.h"
@@ -105,7 +107,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <QScopeGuard>
 #include "version.h"
 #include "gl/controllers.h"
-#include "gl/glparticles.h"
+#include "features/particles/glparticles.h"
 #include "gl/glscene.h"
 #include "hkxplayback.h"
 #include "hkxanimui.h"
@@ -116,7 +118,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "gl/glproperty.h"
 #include "gl/scenelighting.h"
 #include "ui/scenewindow.h"
-#include "io/lodmfile.h"
+#include "ui/livepanel.h"	// lane MODULES1 item 13
+#include "features/weather/wxoverride.h"	// lane MODULES1 item 12: wxsave
+#include "features/far-lod/lodmfile.h"
 #include "io/pbrmfile.h"
 #include "io/pbrmresolve.h"
 #include "libfo76utils/src/ddstxt16.hpp"
@@ -236,8 +240,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <QtEndian>
 #include "ui/opencellmenu.h"
 #include "ui/opencelldialog.h"	// the WW_OPENCELL_SHOT harness
-#include "gl/cellpasstime.h"
+#include "features/shared/cellpasstime.h"
 #include "celltexahead.h"
+#include "features/shared/wwtelemetry.h"	// lane MODULES1
+#include "features/exposure/physunits.h"	// lane PHYSUNITS1: wwPhysEcho on the path's side file
 #include <vector>
 
 namespace {
@@ -1658,7 +1664,7 @@ bool wwPbrmCardSssOnly( const NifModel * nif, const QString & looseRoot, const Q
 
 /*! Resolve one shape's .pbrm through the viewport's one resolver (io/pbrmresolve: the direct name, the
  *  same-name sibling, the diffuse stem), reading the loose root first and then the stack -- the mesh-LOD
- *  mask path's order (src/lodgen.cpp ~1849-1869). Fills `s` (no sources yet) and returns true when one served. */
+ *  mask path's order (src/features/far-lod/lodgen.cpp ~1849-1869). Fills `s` (no sources yet) and returns true when one served. */
 bool wwPbrmResolveShape( Scene * sc, const QString & looseRoot, int b, const QModelIndex & iShader,
 	const QString & matName, const QString & diffuse, WwPbrmCardShape & s )
 {
@@ -1930,41 +1936,7 @@ static void wwCellStreamPathRun( GLView * ogl, const QString & pathFile, const Q
 }
 
 // WW_RENDER_PATH=<file> (main.cpp maps --path <file> to it).
-bool wwCellParticlesOn();	// src/cellview.cpp
-
-/* a held still shot starts its emitters cold; run them WW_CELL_PARTICLES_PREROLL (5) s first, as the
- * game's are already burning. Particles row only; red WW_CELL_PARTICLES_RED=nopreroll. */
-static QString wwParticlePreroll( GLView * ogl, float shotT )
-{
-	Scene * sc = ogl ? ogl->getScene() : nullptr;
-	if ( !sc || !wwCellParticlesOn() || qEnvironmentVariableIntValue( "WW_RENDER_FRAMES" ) > 0 )
-		return QString();
-	const bool red = qgetenv( "WW_CELL_PARTICLES_RED" ).trimmed() == "nopreroll";
-	bool ok = false;
-	float secs = qEnvironmentVariable( "WW_CELL_PARTICLES_PREROLL" ).toFloat( &ok );
-	if ( !ok || !( secs >= 0.0f ) )
-		secs = 5.0f;
-	if ( red )
-		secs = 0.0f;
-	int systems = 0, steps = 0, live = 0;
-	QMap<QString, int> byName;	// the census names each system, so a gate can read one model's systems
-	for ( Node * n : sc->nodes.list() ) {
-		auto * ps = dynamic_cast<Particles *>( n );
-		if ( !ps )
-			continue;
-		const int k = secs > 0.0f ? ps->wwPreroll( shotT - secs, shotT, 1.0f / 30.0f ) : 0;
-		systems += k > 0;
-		steps += k;
-		live += ps->liveCount();
-		byName[ps->getName()] += ps->liveCount();
-	}
-	QStringList census;
-	for ( auto it = byName.cbegin(); it != byName.cend(); ++it )
-		census << QStringLiteral( "%1=%2" ).arg( it.key() ).arg( it.value() );
-	return QStringLiteral( "particle preroll: %1 s%2, %3 systems, %4 steps, live %5 at t %6 | %7" ).arg( secs )
-		.arg( red ? QStringLiteral( " (red WW_CELL_PARTICLES_RED=nopreroll)" ) : QString() ).arg( systems ).arg( steps )
-		.arg( live ).arg( shotT ).arg( census.join( QLatin1Char( ' ' ) ) );
-}
+QString wwParticlePreroll( GLView * ogl, float shotT );	// src/features/particles/particlepreroll.cpp
 
 static void wwRenderPathRun( GLView * ogl, const QString & pathFile, const QString & out, float shotT )
 {
@@ -2096,8 +2068,10 @@ static void wwRenderPathRun( GLView * ogl, const QString & pathFile, const QStri
 	// the stepped hour went on into every later row of the launch; put the pinned hour back
 	if ( stepHour )
 		wwLookdevSetHour( hour0 );
-	if ( sideOk )
+	if ( sideOk ) {
 		log << "paints " << ( preroll + frames - unpainted ) << " of " << ( preroll + frames ) << " frames painted\n";
+		log << wwPhysEcho() << "\n";	// lane PHYSUNITS1: the row's camera (EV100 metered / applied) and scale
+	}
 	wwGameTaaSetFrame( -1 );
 	wwCellPostSetPath( -1, 0.0f );
 	wwCellSsgiSetPath( -1 );
@@ -2198,6 +2172,8 @@ QString wwLiveSettleBackground( GLView * ogl )
 }
 
 //! Runs the stages the sets since the last picture owe; the reply says what was redone
+static bool g_wwLiveForceApply = false;	// lane MODULES1 item 10: an explicit `apply` retries a timed-out reopen
+
 QString wwLiveApply( NifSkope * skope )
 {
 	WwLiveState & L = wwLive();
@@ -2230,13 +2206,26 @@ QString wwLiveApply( NifSkope * skope )
 	const quint64 refusedBefore = wwLiveShaderRefusals();
 	const QSize viewBefore( ogl->width(), ogl->height() );
 	const QStringList chromeBefore = wwLiveChrome( skope );
+	bool owedSkip = false;
 	if ( liveSec == 1 )
 		did << liveWhy;
 	if ( owed & 1 ) {
 		ogl->updateShaders();
 		did << QStringLiteral( "shaders" );
 	}
-	if ( owed & 2 ) {
+	/* lane MODULES1 item 10: a reopen that timed out is not retried by every later step (a shot froze the window
+	 * 3 min each time); it waits for a new set or an explicit `apply`, and the reply says so. Red
+	 * WW_LIVE_REOPEN_RETRY_RED=1: every step retries, as before. */
+	static quint64 timedOutGen = ~0ull;
+	if ( ( owed & 2 ) && !g_wwLiveForceApply && timedOutGen == wwSwitchGen()
+		&& wwEnvStr( "WW_LIVE_REOPEN_RETRY_RED" ).trimmed() != QLatin1String( "1" ) ) {
+		std::fprintf( stderr, "live: reopen not retried (the last one timed out at gen %llu; set a switch or send apply)\n",
+			(unsigned long long)timedOutGen );
+		std::fflush( stderr );
+		did << QStringLiteral( "reopen NOT retried: the last one timed out with nothing set since (send apply to retry)" );
+		owedSkip = true;
+	}
+	if ( ( owed & 2 ) && !owedSkip ) {
 		// the handler's next run ends at the hook (wwLiveReopenHook) once the cells are in
 		L.reopening = true;
 		L.reopenDone = false;
@@ -2274,8 +2263,9 @@ QString wwLiveApply( NifSkope * skope )
 		L.reopening = false;
 		std::fprintf( stderr, "live: reopen %s in %lld ms\n", L.reopenDone ? "done" : "TIMED OUT", (long long)reopenMs );
 		std::fflush( stderr );
+		timedOutGen = L.reopenDone ? ~0ull : wwSwitchGen();
 		if ( !L.reopenDone || reopenMs > 180000 )
-			L.reopenRefused = QStringLiteral( "reopen %1 in %2 ms (limit 180000)" )
+			L.reopenRefused =QStringLiteral( "reopen %1 in %2 ms (limit 180000)" )
 				.arg( L.reopenDone ? QStringLiteral( "too slow" ) : QStringLiteral( "TIMED OUT" ) ).arg( reopenMs );
 		did << ( L.reopenDone ? QStringLiteral( "reopen %1 ms" ).arg( reopenMs ) : QStringLiteral( "reopen TIMED OUT" ) );
 		/* the reopen must hand back the viewport the rows before it drew in (port run: 1920x1026 became
@@ -2346,6 +2336,7 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 	if ( verb == QLatin1StringView( "row" ) ) {
 		L.rowRefused = false;
 		L.reopenRefused.clear();
+		WwTelemetry::setRow( rest.toUtf8() );
 		return QStringLiteral( "row %1" ).arg( rest );
 	}
 	if ( verb == QLatin1StringView( "set" ) || verb == QLatin1StringView( "env" ) || verb == QLatin1StringView( "unset" ) ) {
@@ -2357,6 +2348,10 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 		const QByteArray value = unset ? QByteArray() : rest.mid( eq + 1 ).toLocal8Bit();
 		WwSwitchStage stage = WwSwitchStage::Live;
 		const QString r = wwSwitchSet( name, value, unset, &stage );
+		if ( WwTelemetry::on() )	// lane MODULES1: a live set and the generation it made (cost rows carry gen)
+			WwTelemetry::record( "switch", unset ? "unset" : "set", "\"name\":" + WwTelemetry::str( name ) + ",\"value\":"
+				+ WwTelemetry::str( value ) + ",\"read\":\"live\",\"stage\":" + WwTelemetry::str( wwSwitchStageName( stage ) )
+				+ ",\"result\":" + WwTelemetry::str( r.toUtf8() ) );
 		if ( r.startsWith( QLatin1StringView( "refused" ) ) ) {
 			L.rowRefused = true;
 			return r;
@@ -2370,6 +2365,9 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 	if ( verb == QLatin1StringView( "reset" ) ) {
 		QList<std::pair<QByteArray, WwSwitchStage>> moved;
 		const QString r = wwSwitchReset( rest.toLatin1(), &moved );
+		if ( WwTelemetry::on() )
+			WwTelemetry::record( "switch", "reset", "\"what\":" + WwTelemetry::str( rest.toUtf8() ) + ",\"read\":\"live\",\"result\":"
+				+ WwTelemetry::str( r.toUtf8() ) );
 		for ( const auto & m : moved )
 			if ( m.second == WwSwitchStage::Shaders || m.second == WwSwitchStage::Reopen ) {
 				L.owed |= m.second == WwSwitchStage::Shaders ? 1 : 2;
@@ -2377,6 +2375,10 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 			}
 		return r;
 	}
+	if ( verb == QLatin1StringView( "panel" ) )	// lane MODULES1 item 13: `panel <path>` builds the Live Panel dock
+		return wwLivePanelOpen( skope, rest );
+	if ( verb == QLatin1StringView( "wxsave" ) )	// lane MODULES1 item 12: the overrides as a new .recx
+		return wwWxSaveRecx();
 	if ( verb == QLatin1StringView( "status" ) )
 		return QStringLiteral( "gen %1 owed %2 %3" ).arg( wwSwitchGen() ).arg( L.owed ).arg( L.owedNames.join( QLatin1Char( ',' ) ) );
 	if ( verb == QLatin1StringView( "quit" ) ) {
@@ -2385,7 +2387,9 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 	}
 	if ( L.rowRefused && verb != QLatin1StringView( "apply" ) )
 		return QStringLiteral( "skipped (a set of this row was refused: relaunch)" );
+	g_wwLiveForceApply = verb == QLatin1StringView( "apply" );
 	const QString applied = wwLiveApply( skope );
+	g_wwLiveForceApply = false;
 	if ( verb == QLatin1StringView( "apply" ) )
 		return applied;
 	QElapsedTimer t;
@@ -2414,6 +2418,28 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 		float fov = 70.0f;
 		cp.sample( 0, eye, at, fov );
 		return ogl->wwPlaceCamera( eye, at ) + QStringLiteral( " (path fov %1 not applied)" ).arg( double( fov ), 0, 'f', 1 );
+	}
+	/* MODULES1 M11: `goto X Y Z YAW PITCH` puts the eye there (yaw degrees from +Y toward +X, pitch degrees up; both 0 when
+	 * left out), `where` prints the camera and its `goto` line (notes/modules1/bungo_refs/SPOTS_1110_goto.txt: one per spot) */
+	if ( verb == QLatin1StringView( "where" ) ) {
+		const QString r = ogl->wwCameraWhere();
+		std::fprintf( stderr, "%s\n", qPrintable( r ) );
+		return r;
+	}
+	if ( verb == QLatin1StringView( "goto" ) ) {
+		const QStringList a = rest.split( QRegularExpression( QStringLiteral( "[\\s,]+" ) ), Qt::SkipEmptyParts );
+		double v[5] = { 0, 0, 0, 0, 0 };
+		bool ok = a.size() >= 3 && a.size() <= 5;
+		for ( int i = 0; ok && i < a.size(); i++ )
+			v[i] = a[i].toDouble( &ok );
+		if ( !ok )
+			return QStringLiteral( "goto refused: X Y Z [YAW [PITCH]] (got \"%1\")" ).arg( rest );
+		const double y = v[3] / 57.29577951308232, p = std::clamp( v[4], -89.0, 89.0 ) / 57.29577951308232;
+		const Vector3 eye = Vector3( static_cast<float>( v[0] ), static_cast<float>( v[1] ), static_cast<float>( v[2] ) );
+		const Vector3 at = eye + Vector3( float( std::sin( y ) * std::cos( p ) ), float( std::cos( y ) * std::cos( p ) ), float( std::sin( p ) ) ) * 100.0f;
+		const QString r = ogl->wwPlaceCamera( eye, at ) + QStringLiteral( " | " ) + ogl->wwCameraWhere();
+		std::fprintf( stderr, "camera goto: %s\n", qPrintable( r ) );
+		return r;
 	}
 	if ( verb != QLatin1StringView( "shot" ) && verb != QLatin1StringView( "path" ) && verb != QLatin1StringView( "gpums" ) )
 		return QStringLiteral( "refused unknown verb: %1" ).arg( verb );
@@ -2597,6 +2623,7 @@ static void wwCardBatchNext()
 		QDir( bakeDir ).removeRecursively();
 		QDir().mkpath( bakeDir );
 		qputenv( "WW_IMPOSTOR_BAKE", QDir::toNativeSeparators( bakeDir ).toLocal8Bit() );
+		wwEnvChanged();	// MODULES1 item 8: the env accessors' cache
 		// every window starts from the process-start look, as each per-base launch's one window did
 		QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
 		QApplication::setStyle( QStyleFactory::create( b.style ) );
@@ -8812,7 +8839,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 		wwHkxModelHarness( skope );
 	}
 	{
-		// WW_LIGHTANGLES_TEST, src/lightanglestest.cpp
+		// WW_LIGHTANGLES_TEST, src/features/lights/lightanglestest.cpp
 		extern void wwLightAnglesHarness( NifSkope * );
 		wwLightAnglesHarness( skope );
 	}
@@ -21226,7 +21253,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						 * resolves a .pbrm through the viewport's one resolver (io/pbrmresolve:
 						 * the direct name, the same-name sibling, the diffuse stem), read from
 						 * the loose root first and then the stack -- the mesh-LOD mask path's
-						 * order (src/lodgen.cpp ~1849-1869). Counted pbr-sourced here; its law
+						 * order (src/features/far-lod/lodgen.cpp ~1849-1869). Counted pbr-sourced here; its law
 						 * is evaluated after the loop, and a map it cannot read refuses it. */
 						std::vector<WwPbrmCardShape> pbrmShapes;
 						auto pbrmTry = [&]( int b, const QModelIndex & iShader, const QString & matName, const QString & diffuse ) {
@@ -21635,7 +21662,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						 * `aa` line names the arm that served. */
 						/* THE FACTOR: 4 x 4 samples a texel,
 						 * raised from IMPOSTORAA1's 2 x 2. Measured on the 512-unit cube
-						 * (tests/spells/lodgen_octahedral.sh F1, N 8, tile 64): the 2x
+						 * (tests/features/far-lod/lodgen_octahedral.sh F1, N 8, tile 64): the 2x
 						 * bake reproduces its own ideal 2x2 estimator exactly and that
 						 * estimator reads 1.27-1.32 texels against F1's bar of 1.0 -- the
 						 * DESIGN could not pass, whatever the code did -- while 3x3 and
@@ -23403,7 +23430,7 @@ void NifSkope::setLeftColumnMode( LeftColumnMode mode )
 	 * so a fourth page of this stack could be reached; bungo's "What? I
 	 * wanted it in that right panel though" retired that page, and a clamp
 	 * that still admitted 3 would let a stale saved mode select a page this
-	 * stack no longer has. Gate L6 of tests/spells/water_ui.sh counts the
+	 * stack no longer has. Gate L6 of tests/features/far-lod/water_ui.sh counts the
 	 * strip's tabs and the stack's pages at 3 in both workspace states. */
 	if ( mode < LeftBlocks || mode > LeftHeader )
 		mode = LeftBlocks;
@@ -23536,6 +23563,13 @@ void NifSkope::initDockWidgets()
 	hostLayout->addWidget( leftColumnStack, 1 );
 	dLeft->setWidget( host );
 	addDockWidget( Qt::LeftDockWidgetArea, dLeft );
+	// lane MODULES1 item 13: the Live Panel (WW_LIVEPANEL opens it at start; the live port's `panel <path>` any time)
+	wwLivePanelSetHooks( [this]( const QString & step ) { return wwLiveCommand( this, step ); }, [this]() {
+		if ( GLView * v = getGLView() )
+			v->update();
+	} );
+	if ( !wwEnvStr( "WW_LIVEPANEL" ).trimmed().isEmpty() )
+		QTimer::singleShot( 0, this, [this]() { std::fprintf( stderr, "%s\n", qPrintable( wwLivePanelOpen( this, QString() ) ) ); } );
 	setLeftColumnMode( LeftBlocks );
 	connect( leftColumnSelector, &QTabBar::currentChanged, this, [this]( int tab ) {
 		if ( tab >= 0 )
@@ -25924,6 +25958,54 @@ void NifSkope::initDockWidgets()
 			fullButton->setAutoRaise( true );
 			ui->tRender->addWidget( fullButton );
 		}
+		// F3 (bungo 11-09): the live framerate in the viewport's corner (glview.h wwFramerateOverlayOn)
+		{
+			QAction * aFps = new QAction( tr( "Show Framerate" ), this );
+			aFps->setObjectName( QStringLiteral( "aViewportFramerate" ) );
+			aFps->setShortcut( QKeySequence( Qt::Key_F3 ) );
+			aFps->setCheckable( true );
+			aFps->setChecked( wwFramerateOverlayOn() );
+			connect( aFps, &QAction::toggled, this, [this]( bool on ) {
+				wwSetFramerateOverlay( on );
+				if ( ogl )
+					ogl->update();
+			} );
+			addAction( aFps );	// the key works while every bar is hidden
+			if ( ui->mView )
+				ui->mView->addAction( aFps );
+		}
+		// lane EMPTY240 ITEM 0 (bungo 11-11: "Vsync should never be on by default"): vsync, and the frame cap
+		if ( ui->mView ) {
+			QAction * aVsync = new QAction( tr( "Vertical Sync" ), this );
+			aVsync->setObjectName( QStringLiteral( "aViewportVsync" ) );
+			aVsync->setCheckable( true );
+			aVsync->setChecked( wwVsyncOn() );
+			connect( aVsync, &QAction::toggled, this, [this]( bool on ) {
+				wwSetVsync( on );
+				if ( ogl )
+					ogl->update();
+			} );
+			ui->mView->addAction( aVsync );
+			QMenu * capMenu = ui->mView->addMenu( tr( "Frame Cap" ) );
+			capMenu->setObjectName( QStringLiteral( "mViewportFrameCap" ) );
+			QActionGroup * capGroup = new QActionGroup( capMenu );
+			const int capNow = wwFrameCapRow();
+			const std::pair<int, QString> caps[] = { { 0, tr( "Off" ) }, { -1, tr( "Monitor Refresh" ) }, { 30, QStringLiteral( "30" ) },
+				{ 60, QStringLiteral( "60" ) }, { 120, QStringLiteral( "120" ) }, { 144, QStringLiteral( "144" ) },
+				{ 240, QStringLiteral( "240" ) }, { 360, QStringLiteral( "360" ) }, { 500, QStringLiteral( "500" ) } };
+			for ( const auto & [hz, name] : caps ) {
+				QAction * a = capMenu->addAction( name );
+				a->setCheckable( true );
+				a->setChecked( hz == capNow );
+				capGroup->addAction( a );
+				const int capHz = hz;
+				connect( a, &QAction::triggered, this, [this, capHz]() {
+					wwSetFrameCap( capHz );
+					if ( ogl )
+						ogl->update();
+				} );
+			}
+		}
 
 		auto currentShadeMode = std::make_shared<int>( 2 );
 		auto soloContribution = std::make_shared<int>( -1 );
@@ -27245,21 +27327,21 @@ void NifSkope::initMenu()
 							{ "LodgenMsnCacheEdit", "msnCache", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
 							{ "LodgenCoverFullSpin", "coverFull", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "96.0" },
 							{ "LodgenRoadsCheck", "roads", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenRoadDetailSpin", "roadDetail", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1.0" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1.0" },
 							{ "LodgenRoadGroundPaintSpin", "roadGroundPaint", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1.0" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1.0" },
 							{ "LodgenRoadCoverSuppressSpin", "roadCoverSuppress", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1.0" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1.0" },
 							{ "LodgenRoadCompositeBox", "roadComposite", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "0" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenRoadRaisedCheck", "roadRaised", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "0" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenRoadSidewalksCheck", "roadSidewalks", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenFlatObjectsCheck", "flatObjects", nullptr,
-								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1" },
+								"the road pass writes nothing on this chunk -- the command line own --no-roads moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_roads.sh reads the road rows", nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenTerrainObjectAoCheck", "terrainObjectAo", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenTerrainObjectAoStrengthSpin", "terrainObjectAoStrength", "LodgenTerrainObjectAoCheck", nullptr, nullptr, nullptr, nullptr, nullptr, "0.5" },
 							{ "LodgenWaterBodiesCheck", "waterBodies", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1" },
@@ -27270,16 +27352,16 @@ void NifSkope::initMenu()
 							{ "LodgenWaterShoreCheck", "waterShore", "LodgenWaterBodiesCheck", nullptr, nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenWaterVelocitiesEdit", "waterVelocities", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
 							{ "LodgenAggregateCheck", "aggregate", nullptr,
-								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; tools/bake_impostor_cards.sh builds one and tests/spells/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "0" },
+								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; src/features/far-lod/bake_impostor_cards.sh builds one and tests/features/far-lod/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenAggregateMinSpin", "aggregateMin", nullptr,
-								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; tools/bake_impostor_cards.sh builds one and tests/spells/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "8" },
+								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; src/features/far-lod/bake_impostor_cards.sh builds one and tests/features/far-lod/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "8" },
 							{ "LodgenAggregateTileSpin", "aggregateTile", nullptr,
-								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; tools/bake_impostor_cards.sh builds one and tests/spells/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "64" },
+								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; src/features/far-lod/bake_impostor_cards.sh builds one and tests/features/far-lod/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "64" },
 							{ "LodgenAggregateViewsSpin", "aggregateViews", nullptr,
-								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; tools/bake_impostor_cards.sh builds one and tests/spells/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "8" },
+								"aggregate sheets need a card library and this gate arms none, so the run has nothing to aggregate; src/features/far-lod/bake_impostor_cards.sh builds one and tests/features/far-lod/lodgen_card_arrays.sh reads it", nullptr, nullptr, nullptr, nullptr, "8" },
 							{ "LodgenNativeLadderCheck", "nativeLadder", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenNativeOccludersCheck", "nativeOccluders", nullptr,
-								"no occluder box is found on this chunk -- the command line own --native-no-occluders moves only the ledger here (measured 2026-09-12); tests/spells/lodgen_native.sh reads it", nullptr, nullptr, nullptr, nullptr, "1" },
+								"no occluder box is found on this chunk -- the command line own --native-no-occluders moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_native.sh reads it", nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenKeepBtoCheck", "keepBto", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenMergeCheck", "merge", nullptr,
 								"hidden under the FO4 Community Shaders target this gate arms, and a hidden row reads as its default by design; the stock-engine target is where it reaches the bake", nullptr, nullptr, nullptr, nullptr, "1" },
@@ -27288,17 +27370,17 @@ void NifSkope::initMenu()
 							{ "LodgenThreadsSpin", "threads", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenChunkThreadsSpin", "chunkThreads", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenVtBorderSpin", "vtBorder", nullptr,
-								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/spells/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "8" },
+								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/features/far-lod/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "8" },
 							{ "LodgenVtMipsSpin", "vtMips", nullptr,
-								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/spells/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "2" },
+								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/features/far-lod/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "2" },
 							{ "LodgenVtCompressBox", "vtCompress", nullptr,
-								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/spells/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
+								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/features/far-lod/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenVtHeightCheck", "vtHeight", nullptr,
-								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/spells/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
+								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/features/far-lod/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenVtCoverInColorCheck", "vtCoverInColor", nullptr,
-								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/spells/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
+								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/features/far-lod/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenVtHalfAuxCheck", "vtHalfAux", nullptr,
-								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/spells/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
+								"the terrain virtual texture module is off in this gate module set -- the pyramid is worldspace-wide, not one chunk; tests/features/far-lod/lodgen_terrain_vt.sh reads the pyramid rows", nullptr, nullptr, nullptr, nullptr, "0" },
 						};
 						const int wwNewRowCount = int( sizeof( wwNewRows ) / sizeof( wwNewRows[0] ) );
 						// what a row says, whatever kind of row it is
@@ -28193,7 +28275,7 @@ void NifSkope::initMenu()
 						 * into that stand-in mod folder and walks what landed: the
 						 * FO4CSLOD root, and no legacy .BTO / .BTR anywhere (bungo's
 						 * R2). Settings are put back as the run leg puts them back.
-						 * Every line carries "MO2DISK"; tests/spells/lodgen_panel_mo2.sh
+						 * Every line carries "MO2DISK"; tests/features/far-lod/lodgen_panel_mo2.sh
 						 * counts its own. */
 						if ( wwEnvInt( "WW_LODGEN_MO2DISK" ) == 1 ) {
 							QMap<QString, QVariant> savedGroup3;
@@ -29575,7 +29657,7 @@ void NifSkope::openDlg()
 void NifSkope::onLoadBegin()
 {
 	// Disconnect the models from the views
-	swapModels();
+	swapModels( true );
 	if ( header ) header->setEmptyMessage( tr( "Loading header…" ) );
 
 	ogl->setDisabled( true );
@@ -29597,7 +29679,7 @@ void NifSkope::onLoadComplete( bool success, QString & fname )
 	updateImportExportMenu(mImport);
 
 	// Reconnect the models to the views
-	swapModels();
+	swapModels( false );
 	// Set List vs Tree
 	setListMode();
 
@@ -30434,8 +30516,15 @@ void NifSkope::toggleViewportFullScreen()
 {
 	viewFull.setExtraChrome( { viewportHeader } );
 	viewFull.toggle();
-	if ( ogl )
+	if ( ogl ) {
+		// AIRPERF1 round 3 (bungo 11-11): no navigation gizmo in full screen. Red WW_VIEWFULL_GIZMO_RED=1: it stays.
+		WW_SWITCH_STATIC( bool, gizmoRed, wwEnvInt( "WW_VIEWFULL_GIZMO_RED" ) == 1 );
+		const bool off = viewFull.active() && !gizmoRed;
+		ogl->wwSetNavGizmoOff( off );
+		fprintf( stderr, "view full screen: %s, navigation gizmo %s%s\n", viewFull.active() ? "on" : "off",
+			off ? "hidden (not drawn, no clicks)" : "shown", gizmoRed ? " (red WW_VIEWFULL_GIZMO_RED=1: it stays)" : "" );
 		ogl->update();
+	}
 }
 
 bool NifSkope::eventFilter( QObject * o, QEvent * e )
@@ -30557,6 +30646,26 @@ bool NifSkope::eventFilter( QObject * o, QEvent * e )
 		// Shift+F toggles the free camera whenever the pointer is over the viewport, no matter which widget
 		// currently has key focus.
 		auto ke = static_cast<QKeyEvent *>( e );
+		// lane AIRPERF1 r3 (bungo 11-11: "no other shortcuts are toggled if I am in the free cam mode"): the one gate
+		// for every QAction and QShortcut of the window and for every key branch of this filter. Accepting the
+		// override stops Qt's shortcut matching, so the key arrives as a plain KeyPress at the view (it holds the
+		// keyboard grab), which moves the camera or swallows it. Kept: F11 (full screen), Shift+F / Esc (leave).
+		// Red WW_FLYKEYS_RED=1 = the old rule.
+		if ( ogl && ogl->flyOwnsShortcuts() && !QApplication::activePopupWidget() && !QApplication::activeModalWidget()
+			&& !( ke->key() == Qt::Key_F11 && !( ke->modifiers() & ~Qt::KeypadModifier ) ) ) {
+			if ( e->type() == QEvent::ShortcutOverride ) {
+				e->accept();
+				return true;
+			}
+			if ( ShortcutRegistry::get().matches( "viewport.free_camera", ke->key(), ke->modifiers() )
+				|| ke->key() == Qt::Key_Escape ) {
+				if ( !ke->isAutoRepeat() )
+					ogl->setFreeCamera( false );
+				e->accept();
+				return true;
+			}
+			return false;
+		}
 		// Block List: X or Delete removes the selected block(s) and their branches, on a multi-selection,
 		// exactly as the viewport does — and with the viewport's split between the two keys.
 		if ( o == list && ogl && nif
@@ -30588,6 +30697,16 @@ bool NifSkope::eventFilter( QObject * o, QEvent * e )
 			&& !( ke->modifiers() & ( Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier ) ) ) {
 			if ( e->type() == QEvent::KeyPress && !ke->isAutoRepeat() )
 				removeSelectedWorkspaceDocuments();
+			return true;
+		}
+		/* lane NIGHTHAZE1: Ctrl+A on the Block List in a cell view selected every block (tens of thousands) and the
+		 * selection sync froze the window: refused there, a click or deselect still works; a plain NIF keeps it */
+		if ( ( o == list || ( list && o == list->viewport() ) ) && ke->matches( QKeySequence::SelectAll )
+			&& nif && cellCamBoundsIsCell( nif ) ) {
+			if ( e->type() == QEvent::KeyPress && !ke->isAutoRepeat() )
+				std::fprintf( stderr, "select all: refused in the cell view (Block List Ctrl+A, %d blocks)\n",
+					nif->getBlockCount() );
+			e->accept();
 			return true;
 		}
 		// Block List Ctrl+C / Ctrl+V are the Copy Branch / Paste Branch spells (QKeySequence::Copy/Paste
