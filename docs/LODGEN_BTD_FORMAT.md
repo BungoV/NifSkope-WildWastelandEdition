@@ -1,4 +1,4 @@
-# `.lodl` v1 / v2 / v3 - the whole-worldspace landscape file
+# `.lodl` v1 to v5 - the whole-worldspace landscape file
 
 **THE EXTENSION CHANGED ON 2026-09-09 AND THE BYTES DID NOT.** bungo's
 ruling: this file is `.lodl`; `.lodt`, which it used to be, now names the
@@ -26,8 +26,9 @@ plus a PLUGIN TABLE, every stored form plugin-local - see "Plugin-local form IDs
 (or 3, 2) still forces the older layout byte for byte. A `.btd` conversion has no
 plugin to name and stays at version 4 or lower. The reader accepts 1 to 5.**
 **Since lane WATER1 (2026-09-27) both front ends write version 3 by default**
-(the CLI and the LOD Generation panel switch the water module on); the reader
-accepts 1, 2 and 3. `--no-water-bodies` is the way back: it writes version 2,
+(the CLI and the LOD Generation panel switch the water module on; since lane LODL5 an `.esm` run then
+writes version 5, above). `--no-water-bodies` is the way back: it writes version 2 (version 5 on an `.esm`
+run unless `WW_LODL_VERSION=2`),
 byte-identical to what this writer produced before the section existed. If the
 body classifier refuses a worldspace (too many bodies, no water), a DEFAULT
 run falls back to version 2 and says so in its notes; an explicit
