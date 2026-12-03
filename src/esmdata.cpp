@@ -564,6 +564,45 @@ QString EsmWorld::recordPlugin( quint32 formID ) const
 	return f.mid( f.lastIndexOf( QChar( '/' ) ) + 1 );
 }
 
+// lane LODL5: the base file names of the load order, index = ESMFile input file index
+static QStringList esmBaseNames( const QString & srcPath )
+{
+	QStringList out;
+	for ( QString f : srcPath.split( QChar( ',' ), Qt::SkipEmptyParts ) ) {
+		f = f.trimmed();
+		f.replace( QChar( 92 ), QChar( '/' ) );
+		out << f.mid( f.lastIndexOf( QChar( '/' ) ) + 1 );
+	}
+	return out;
+}
+
+bool EsmWorld::formOwner( quint32 formID, QString & plugin, quint32 & local ) const
+{
+	plugin.clear();
+	local = 0;
+	if ( !esm || !formID )
+		return false;
+	const unsigned int fi = esm->getFormIDFile( formID );
+	const QStringList files = esmBaseNames( srcPath );
+	if ( fi >= unsigned( files.size() ) || fi >= esm->getFileCount() )
+		return false;
+	plugin = files[int( fi )];
+	local = ESMFile::getFormIDLocal( formID );
+	return true;
+}
+
+quint32 EsmWorld::formInPlugin( const QString & plugin, quint32 local ) const
+{
+	if ( !esm || plugin.isEmpty() )
+		return 0;
+	const QStringList files = esmBaseNames( srcPath );
+	for ( int i = 0; i < files.size(); i++ ) {
+		if ( files[i].compare( plugin, Qt::CaseInsensitive ) == 0 )
+			return esm->makeFormID( unsigned( i ), local );
+	}
+	return 0;
+}
+
 bool EsmWorld::hasCell( int cx, int cy ) const
 {
 	return cellIndex.contains( qMakePair( cx, cy ) );

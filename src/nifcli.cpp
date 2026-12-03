@@ -3508,6 +3508,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			err() << "readback FAILED: " << rerr << Qt::endl;
 			return 1;
 		}
+		if ( waterWorld )	// lane LODL5: a v5 file's plugin-local forms -> load-order IDs (no-op for v1-v4)
+			rf.bindLoadOrder( *waterWorld );
 		out() << "  readback: cells " << rf.cellsX() << "x" << rf.cellsY()
 			  << "  rate " << rf.samplesPerCell()
 			  << "  levels " << rf.levelCount()
@@ -3857,6 +3859,19 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		if ( !rf.open( written, &rerr ) ) {
 			err() << "readback FAILED: " << rerr << Qt::endl;
 			return 1;
+		}
+		if ( rf.formsAreLocal() ) {	// lane LODL5: the LAND cross-check below compares load-order IDs
+			int unresolved = 0;
+			QString bindNote;
+			rf.bindLoadOrder( world, &unresolved, &bindNote );
+			out() << "  readback: v5 plugin table " << rf.pluginTable().join( QStringLiteral( ", " ) )
+				  << "; bound to the load order, unresolved " << unresolved
+				  << ( bindNote.isEmpty() ? QString() : QStringLiteral( " (" ) + bindNote + QStringLiteral( ")" ) )
+				  << Qt::endl;
+			if ( unresolved != 0 ) {
+				err() << "readback FAILED: v5 forms the load order does not hold" << Qt::endl;
+				return 1;
+			}
 		}
 		out() << "  readback: cells " << rf.cellsX() << "x" << rf.cellsY()
 			  << "  rate " << rf.samplesPerCell()

@@ -20,6 +20,7 @@ BSD License - see nifskope.h
 
 class NifModel;
 class QWidget;
+class EsmWorld;	// lane LODL5: binds a v5 .lodl's plugin-local forms
 
 //! What a .btd file's header says about its worldspace, read without
 //! decompressing anything. Cell coordinates are game cells (4096 units).
@@ -297,8 +298,10 @@ struct LodlFarWater
 
 //! Appends every water ring under `parent` (the caller holds updates and runs updateModel).
 //! False (with `error`) when the file has no body plane; nothing is appended then.
+//! Lane LODL5: `world` turns a v5 file's plugin-local body forms (each ring's `blocks`) into load-order IDs; null
+//! leaves them as the file stores them.
 bool nifAppendLodlFarWater( NifModel * nif, const QModelIndex & parent, const QString & lodlPath,
-	const float shift[3], std::vector<LodlFarWater> & rings, QString * error );
+	const float shift[3], std::vector<LodlFarWater> & rings, QString * error, const EsmWorld * world = nullptr );
 
 //! Lane SHORE1: `farwatercensus <ws.lodl> --ring x0,y0,x1,y1,texels [--grid] [--percell] --out <quads.txt>`
 int farWaterCensusCli( const QStringList & args, QTextStream & out );

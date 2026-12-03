@@ -824,6 +824,7 @@ int terrainPreviewRun( const EsmWorld & world, const QString & dataRoot, const Q
 	QString why;
 	if ( !L.open( spec.value( "lodl" ).toString(), &why ) )
 		return fail( QStringLiteral( ".lodl: " ) + why );
+	L.bindLoadOrder( world );	// lane LODL5: v5 LTEX forms -> load-order IDs (no-op for v1-v4)
 	L.setBlockCacheSize( 512 );
 
 	QSurfaceFormat fmt;

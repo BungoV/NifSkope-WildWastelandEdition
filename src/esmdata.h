@@ -384,6 +384,14 @@ public:
 	 *  Empty when the form is not in the load order. */
 	QString recordPlugin( quint32 formID ) const;
 
+	/*! Lane LODL5: the plugin that DEFINES `formID` (its top byte, or its light slot) as a base file name, and the
+	 *  ID inside that plugin. Not recordPlugin: an override in a later plugin does not own the ID. False when the
+	 *  form names no loaded plugin. (.lodl v5 stores forms this way, docs/LODGEN_BTD_FORMAT.md.) */
+	bool formOwner( quint32 formID, QString & plugin, quint32 & local ) const;
+	/*! Lane LODL5: the inverse -- the load-order form ID of `local` inside the loaded plugin whose base file name is
+	 *  `plugin` (case ignored); 0 when that plugin is not loaded or `local` does not fit it. */
+	quint32 formInPlugin( const QString & plugin, quint32 local ) const;
+
 	//! FNV-1a 64 over the LOAD ORDER, in the order load() was given: for each plugin, its lower-cased BASE FILE
 	//! NAME's UTF-8 bytes, then its byte size as a little-endian u64.
 	quint64 loadOrderHash() const;

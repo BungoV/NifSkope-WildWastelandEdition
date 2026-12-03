@@ -12,6 +12,7 @@ BSD License - see nifskope.h
 #include <QHash>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include <functional>
@@ -19,6 +20,23 @@ BSD License - see nifskope.h
 #include <vector>
 
 class EsmWorld;
+
+/*! Lane LODL5: a load order, copied out of an EsmWorld -- each loaded plugin's base file name and the load-order
+ *  ID of its local ID 0 -- so a .lodl v5 file's plugin-local forms can be resolved where no world is at hand (a
+ *  worker thread). Plain values: safe to copy into a lambda and outlive the world it came from. */
+struct LodtLoadOrder
+{
+	QStringList names;
+	QVector<quint32> base;       //!< load-order ID of local 0 (FE | slot << 12 for a light plugin)
+	QVector<quint32> localMax;   //!< 0xFFF for a light plugin, 0xFFFFFF otherwise
+
+	static LodtLoadOrder of( const EsmWorld & world );
+	bool isEmpty() const { return names.isEmpty(); }
+	//! The load-order ID of `local` in `plugin` (case ignored); 0 when not loaded or `local` does not fit it.
+	quint32 form( const QString & plugin, quint32 local ) const;
+	//! -1 when `plugin` is not loaded.
+	int indexOf( const QString & plugin ) const;
+};
 
 /*! The landscape file's magic, first four bytes, little-endian.
  *
@@ -88,7 +106,8 @@ struct LodtWaterBody
 	float flowX = 0.0f, flowY = 0.0f;        //!< mean flow, world units/second
 	quint8 colour[4] = { 0, 0, 0, 0 };       //!< RGBA override; A = 0 means none
 	quint8 confidence = 0;       //!< 0..255
-	quint8 flowSource = 0;       //!< 0 none, 1 form NAM0, 2 bed, 3 drain, 4 stroke
+	quint8 flowSource = 0;       //!< 0 none, 1 form NAM0, 2 bed, 3 drain, 4 stroke,
+	                             //!< 5 source flowmap (v5, written by the Fusion generator, never by NifSkope)
 	quint32 nameOffset = 0;      //!< into the name blob, 0 = unnamed
 };
 
@@ -370,6 +389,31 @@ public:
 	quint32 watrForm( int i ) const { return watr.value( i, 0 ); }
 	quint32 gcvrForm( int i ) const { return gcvr.value( i, 0 ); }
 
+	/* ---- version 5: plugin-local form IDs (docs/LODGEN_BTD_FORMAT.md) -----
+	 *
+	 * A v5 file stores every form -- the LTEX/WATR/GCVR tables, the default
+	 * water type and each body's WATR form -- as (index << 24) | local ID,
+	 * `index` into the file's own plugin table, so the file survives a changed
+	 * load order. open() keeps those words as stored (they are consistent
+	 * within the file, which is all a colour hash or a tool needs) and refuses
+	 * an index past the table. bindLoadOrder() rewrites them into load-order
+	 * IDs of a loaded world, which is what any ESM lookup wants. v1-v4 files
+	 * already store load-order IDs: binding them changes nothing. */
+
+	//! The file's plugin table (empty before v5).
+	const QStringList & pluginTable() const { return plugins; }
+	//! True while the form accessors answer plugin-local words (a v5 file not yet bound).
+	bool formsAreLocal() const { return ver >= 5 && !bound; }
+	/*! A stored word as plugin + local ID. False for 0, for a v1-v4 file and once bound
+	 *  (then the word is a load-order ID). */
+	bool splitStoredForm( quint32 word, QString & plugin, quint32 & local ) const;
+	/*! Rewrite every stored form into a load-order ID of `world`. A form whose plugin is not loaded,
+	 *  or whose local ID does not fit it, becomes 0 ("none") and is counted in `*unresolved`; the
+	 *  first such plugin is named in `*note`. A no-op for v1-v4 and for a file already bound. */
+	void bindLoadOrder( const EsmWorld & world, int * unresolved = nullptr, QString * note = nullptr );
+	//! The same against a copied snapshot (LodtLoadOrder), for a worker thread that holds no world.
+	void bindLoadOrder( const LodtLoadOrder & order, int * unresolved = nullptr, QString * note = nullptr );
+
 	/* ---- version 3: water bodies, flow and shore --------------------------
 	 *
 	 * Every one of these answers a NEUTRAL value on a file that carries no such
@@ -514,6 +558,8 @@ private:
 	float quantum = 8.0f, hMin = 0.0f, hMax = 0.0f;
 	quint32 sect = 0;
 	QVector<quint32> ltex, watr, gcvr;
+	QStringList plugins;   //!< v5 plugin table
+	bool bound = false;    //!< bindLoadOrder() has run on a v5 file
 	quint64 oQuad = 0, oCell = 0, oOver = 0, oAo = 0, oDir = 0, oData = 0;
 	int nBlocks = 0;
 

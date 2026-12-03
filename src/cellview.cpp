@@ -33,6 +33,7 @@ BSD License - see nifskope.h
 #include "esmfile.hpp"		// lane LEFTOVERS1: light-plugin form IDs back to their file
 #include "features/weather/esmweather.h"		// the fog packing
 #include "features/far-lod/lodgen.h"
+#include "features/far-lod/lodtfile.h"	// lane LODL5: LodtLoadOrder for the water info worker
 #include "nativeemit.h"
 #include "features/gi/probeplace.h"		// lane PRTPPLACE
 #include "features/gi/rttraceset.h"		// lane AIRPERF1 r4: a streamed cell's soup for the ray-traced GI
@@ -7702,8 +7703,9 @@ static bool cellBuild( NifModel * nif, const CellSceneSpec & specAsked, CellChun
 	}
 	if ( !chunk ) {	// lane WATERDATA1: the worldspace's baked water planes, far LOD on or off ("" = interior)
 		QStringList infoSearched;
+		const LodtLoadOrder infoOrder = LodtLoadOrder::of( world );	// lane LODL5: a v5 file's body forms
 		wwCellWaterInfoSet( nif, spec.interior ? QString() : !liveFarLodl.isEmpty() ? liveFarLodl
-			: cellFarLodl( cellLodWs( spec.world, &world ), dataRoot, infoSearched ) );
+			: cellFarLodl( cellLodWs( spec.world, &world ), dataRoot, infoSearched ), &infoOrder );
 	}
 
 	nif->holdUpdates( false );

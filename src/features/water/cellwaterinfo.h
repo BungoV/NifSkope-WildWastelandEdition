@@ -7,6 +7,7 @@
 #include <vector>
 
 class Scene;
+struct LodtLoadOrder;	// lane LODL5: features/far-lod/lodtfile.h
 
 /*! Lane WATERDATA1 (2026-10-27): THE BAKED WATER PLANES FOR THE WATER SHADER.
  *
@@ -95,7 +96,9 @@ QString wwWaterFlowCensus( const WwWaterInfoTables & t );
 //! The packed depth code (0..255) of a depth in world units.
 uint32_t wwWaterInfoDepthCode( double depth );
 //! Builds the tables from a .lodl (pure CPU). False with the reason when the file has no water bodies or shore.
-bool wwWaterInfoBuild( const QString & lodl, WwWaterInfoTables & t, QString * error );
+//! Lane LODL5: `order` resolves a v5 file's plugin-local body forms; without it a v5 file's bodyForms read 0 (none).
+bool wwWaterInfoBuild( const QString & lodl, WwWaterInfoTables & t, QString * error,
+	const LodtLoadOrder * order = nullptr );
 //! The census lines of a build (counts and bytes), as the CLI and the gate print them.
 QString wwWaterInfoCensus( const WwWaterInfoTables & t );
 //! The land side's census line (lane WATERWETBAKE1).
@@ -108,7 +111,8 @@ QString wwWaterSkyCensus( const WwWaterInfoTables & t );
 bool wwWaterInfoDump( const WwWaterInfoTables & t, const QString & dir, QString * error );
 
 //! The cell document's worldspace .lodl ("" = none, an interior). Starts the build on a worker thread.
-void wwCellWaterInfoSet( const void * nif, const QString & lodl );
+//! Lane LODL5: `order` (copied into the worker) resolves a v5 file's plugin-local body forms.
+void wwCellWaterInfoSet( const void * nif, const QString & lodl, const LodtLoadOrder * order = nullptr );
 //! With fo4_water.prog bound: uploads the tables once they are built and binds them at units unit..unit+2 when
 //! the program reads them, and the flow tables at the next two units when it reads waterFlowIndex (lane
 //! WATERFLOWBAKE1). Returns the units it used (0, 2, 3 or 5). Lane WATERSKYVISFAR1: the sky plane at

@@ -1161,6 +1161,12 @@ void prepare( const void * nif, const EsmWorld & world, const QString & lodlPath
 		note( QStringLiteral( "far ground: refused -- %1" ).arg( why ) );
 		return;
 	}
+	{	// lane LODL5: a v5 file's LTEX forms are plugin-local; the texture lookups below want load-order IDs
+		QString bindNote;
+		L.bindLoadOrder( world, nullptr, &bindNote );
+		if ( !bindNote.isEmpty() )
+			note( QStringLiteral( "far ground: %1" ).arg( bindNote ) );
+	}
 	L.setBlockCacheSize( 512 );
 	Doc d;
 	d.first = blockFirst;

@@ -3408,6 +3408,25 @@ bool WaterMarkDoc::save( QString * error )
 		patch32( hdr, kOffDye, 0 );
 		sect &= ~kSectDye;
 	}
+	/* Lane LODL5: a version 5 file's plugin table, after the last section, as the file had it -- every stored form
+	 * (the tables, the body records this tool rewrites, the default water) indexes it, and this tool only ever
+	 * hands a body a form the file already stores. Its u64 at 0x110 lies past `hdr` and is patched in the output
+	 * below; the count and reserved word at 0x118 were copied verbatim with the header. */
+	quint64 pluginAt = 0;
+	if ( lodl->headerVersion() >= 5 ) {
+		QByteArray t;
+		for ( const QString & p : lodl->pluginTable() ) {
+			const QByteArray u = p.toUtf8();
+			const quint16 n = quint16( u.size() );
+			t.append( char( n & 0xFF ) );
+			t.append( char( n >> 8 ) );
+			t.append( u );
+		}
+		if ( out.write( t ) != t.size() )
+			return fail( QStringLiteral( "could not write the plugin table" ) );
+		pluginAt = pos;
+		pos += quint64( t.size() );
+	}
 	patch64( hdr, kOffSize, pos );
 	patch32( hdr, kOffSect, sect );
 	out.seek( 0 );
@@ -3418,6 +3437,12 @@ bool WaterMarkDoc::save( QString * error )
 		patch64( s, 0, skyAt );
 		if ( !out.seek( kOffSky ) || out.write( s ) != s.size() )
 			return fail( QStringLiteral( "could not rewrite the sky plane's offset" ) );
+	}
+	if ( pluginAt ) {	// lane LODL5: the version-5 plugin table's offset at 0x110
+		QByteArray s( 8, char( 0 ) );
+		patch64( s, 0, pluginAt );
+		if ( !out.seek( 0x110 ) || out.write( s ) != s.size() )
+			return fail( QStringLiteral( "could not rewrite the plugin table's offset" ) );
 	}
 	out.close();
 	in.close();
@@ -3484,7 +3509,9 @@ QString WaterMarkCarryReport::line() const
 		"another also took), %5 with no home; %6 stroke(s) -> %7 carried (%8 re-resolved by their points), "
 		"%9 dropped (%10 raster layer(s) on another grid)" )
 		.arg( bodies ).arg( mapped ).arg( moved ).arg( shared ).arg( unmapped )
-		.arg( strokes ).arg( carried ).arg( resolved ).arg( dropped ).arg( rastersDropped );
+		.arg( strokes ).arg( carried ).arg( resolved ).arg( dropped ).arg( rastersDropped )
+		+ ( formsDropped ? QStringLiteral( "; %1 hand-set water form(s) not carried (the new file's plugin table "
+			"cannot store them)" ).arg( formsDropped ) : QString() );
 }
 
 bool WaterMarkDoc::carryOut( WaterMarkCarry & c, QString * error ) const
@@ -3499,6 +3526,8 @@ bool WaterMarkDoc::carryOut( WaterMarkCarry & c, QString * error ) const
 	c.cellMinX = lodl->cellMinX();
 	c.cellMinY = lodl->cellMinY();
 	c.idRate = idRate;
+	c.version = lodl->headerVersion();   // lane LODL5
+	c.plugins = lodl->pluginTable();
 	QHash<int, int> slot;	// old id -> index into c.bodies
 	auto want = [&]( int id ) {
 		if ( id < 1 || id > table.size() || slot.contains( id ) )
@@ -3605,9 +3634,35 @@ void WaterMarkDoc::carryIn( const WaterMarkCarry & c, WaterMarkCarryReport & rep
 		if ( u & ( 1u << 2 ) )
 			for ( int k = 0; k < 4; k++ )
 				r.colour[k] = b.rec.colour[k];
-		if ( ( u & ( 1u << 0 ) ) && b.rec.watrForm )
-			r.watrForm = b.rec.watrForm;
-		r.flags = quint8( ( r.flags & quint8( ~WaterMarkCarry::kUserFlags ) ) | u );
+		quint8 uKeep = u;
+		if ( ( u & ( 1u << 0 ) ) && b.rec.watrForm ) {
+			/* Lane LODL5: the form is stored as the OLD file stored it. Between two load-order files (v1-v4) it
+			 * is the same word; between two v5 files it moves to the new table's index of the same plugin; any
+			 * other pair (v4 <-> v5, or a plugin the new table lacks) cannot be translated without a load order
+			 * and is dropped and counted rather than written as a form of the wrong plugin. */
+			const int newVer = lodl ? lodl->headerVersion() : 0;
+			quint32 w = 0;
+			if ( c.version < 5 && newVer < 5 ) {
+				w = b.rec.watrForm;
+			} else if ( c.version >= 5 && newVer >= 5 && int( b.rec.watrForm >> 24 ) < c.plugins.size() ) {
+				const QString p = c.plugins[int( b.rec.watrForm >> 24 )];
+				const QStringList & nt = lodl->pluginTable();
+				for ( int k = 0; k < nt.size(); k++ )
+					if ( nt[k].compare( p, Qt::CaseInsensitive ) == 0 ) {
+						w = ( quint32( k ) << 24 ) | ( b.rec.watrForm & 0x00FFFFFFu );
+						break;
+					}
+			}
+			if ( w ) {
+				r.watrForm = w;
+			} else {
+				rep.formsDropped++;
+				// the form was the only hand edit: the body is the new bake's again
+				if ( !( u & ( ( 1u << 2 ) | ( 1u << 5 ) ) ) && b.name.isEmpty() )
+					uKeep = quint8( u & ~( 1u << 0 ) );
+			}
+		}
+		r.flags = quint8( ( r.flags & quint8( ~WaterMarkCarry::kUserFlags ) ) | uKeep );
 		if ( !b.name.isEmpty() )
 			names[best - 1] = b.name;
 	}
@@ -3834,8 +3889,8 @@ QString WaterMarkDoc::describeBody( int id ) const
 	if ( !body( id, b ) )
 		return QStringLiteral( "no body selected" );
 	static const char * kCls[3] = { "sea", "river", "lake" };
-	static const char * kSrc[5] = { "none", "the water form's own velocity", "the river bed",
-		"a lower body nearby", "a stroke" };
+	static const char * kSrc[6] = { "none", "the water form's own velocity", "the river bed",
+		"a lower body nearby", "a stroke", "the source flowmap" };   // lane LODL5: 5 (v5, Fusion-written)
 	const QString nm = bodyName( id );
 	const QString dot = QStringLiteral( "  -  " );
 	QString s = QStringLiteral( "body %1" ).arg( id );
@@ -3846,7 +3901,7 @@ QString WaterMarkDoc::describeBody( int id ) const
 	s += dot + QStringLiteral( "plane %1" ).arg( double( b.waterHeight ), 0, 'f', 1 );
 	s += dot + QStringLiteral( "water form %1" ).arg( b.watrForm, 8, 16, QLatin1Char( '0' ) );
 	s += dot + QStringLiteral( "flow from %1" )
-		.arg( QLatin1String( kSrc[qBound( 0, int( b.flowSource ), 4 )] ) );
+		.arg( QLatin1String( kSrc[qBound( 0, int( b.flowSource ), 5 )] ) );
 	if ( b.colour[3] )
 		s += dot + QStringLiteral( "colour override" );
 	return s;

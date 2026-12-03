@@ -975,7 +975,7 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 		}
 		QString werr;
 		const bool water0 = !rings.empty() && rings[0].built;
-		if ( !nifAppendLodlFarWater( nif, iFar, lodlPath, shift, wr, &werr ) ) {
+		if ( !nifAppendLodlFarWater( nif, iFar, lodlPath, shift, wr, &werr, &world ) ) {
 			say( QStringLiteral( "far lod: water NONE -- %1" ).arg( werr ) );
 		} else {
 			if ( stream && water0 && !wr.empty() )
@@ -1028,7 +1028,7 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 				|| ( world.seaWaterType() != 0 && world.waterRecord( world.seaWaterType(), sea ) );
 			/* lane SKYSEA1: the sheet draws with the record the baked sea draws with (its body's WATR), so both sides
 			 * of the seam shade alike; red WW_ENDLESS_SEA_RED=worldrec keeps the worldspace default. */
-			const quint32 seaForm = wwEndlessSeaBodyForm( lodlPath );
+			const quint32 seaForm = wwEndlessSeaBodyForm( lodlPath, &world );
 			QString seaRecSaid = QStringLiteral( "; sheet record: the worldspace default (sea body form %1)" )
 				.arg( seaForm, 8, 16, QChar( '0' ) );
 			if ( seaForm != 0 && recOk.value( seaForm, -1 ) > 0 ) {

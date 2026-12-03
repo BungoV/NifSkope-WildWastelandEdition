@@ -246,7 +246,7 @@ uint32_t wwWaterInfoDepthCode( double depth )
 		/ WwWaterInfoTables::kDepthMax ) * 255.0 + 0.5 ) );
 }
 
-bool wwWaterInfoBuild( const QString & lodl, WwWaterInfoTables & t, QString * error )
+bool wwWaterInfoBuild( const QString & lodl, WwWaterInfoTables & t, QString * error, const LodtLoadOrder * loadOrder )
 {
 	auto fail = [error]( const QString & m ) {
 		if ( error )
@@ -261,6 +261,9 @@ bool wwWaterInfoBuild( const QString & lodl, WwWaterInfoTables & t, QString * er
 	QString err;
 	if ( !f.open( lodl, &err ) )
 		return fail( err );
+	if ( loadOrder )   // lane LODL5: a v5 file's body forms become load-order IDs (a no-op for v1-v4)
+		f.bindLoadOrder( *loadOrder );
+	const bool formsUnresolved = f.formsAreLocal();   // v5 with no load order: the forms name no record here
 	f.setBlockCacheSize( 64 );	// a tile's heights touch every pyramid level: 1 block thrashed (172 s)
 	const int S = f.bodyIdSamples(), E = WwWaterInfoTables::kTileEdge;
 	if ( !f.bodyCount() || S <= 0 || f.shorePlaneSamples() <= 0 )
@@ -292,7 +295,7 @@ bool wwWaterInfoBuild( const QString & lodl, WwWaterInfoTables & t, QString * er
 		if ( !f.waterBody( k, B ) )
 			continue;
 		bh[k] = B.waterHeight;
-		t.bodyForms[size_t( k )] = B.watrForm;
+		t.bodyForms[size_t( k )] = formsUnresolved ? 0u : B.watrForm;
 		float * o = &t.bodies[size_t( k ) * 4];
 		o[0] = B.waterHeight;
 		o[1] = float( B.cls );
@@ -690,7 +693,7 @@ void upload( Renderer * r, Gpu & g, const std::shared_ptr<Job> & job )
 
 } // namespace
 
-void wwCellWaterInfoSet( const void * nif, const QString & lodl )
+void wwCellWaterInfoSet( const void * nif, const QString & lodl, const LodtLoadOrder * order )
 {
 	State & s = st();
 	if ( lodl.isEmpty() ) {
@@ -698,16 +701,18 @@ void wwCellWaterInfoSet( const void * nif, const QString & lodl )
 		return;
 	}
 	const QFileInfo fi( lodl );
-	const QString key = QStringLiteral( "%1|%2|%3" ).arg( fi.absoluteFilePath() ).arg( fi.size() )
-		.arg( fi.lastModified().toMSecsSinceEpoch() );
+	const LodtLoadOrder lo = order ? *order : LodtLoadOrder();   // a copy: the worker outlives the caller's world
+	// lane LODL5: the load order is part of the key -- a v5 file's body forms resolve against it
+	const QString key = QStringLiteral( "%1|%2|%3|%4" ).arg( fi.absoluteFilePath() ).arg( fi.size() )
+		.arg( fi.lastModified().toMSecsSinceEpoch() ).arg( lo.names.join( QLatin1Char( ',' ) ) );
 	std::shared_ptr<Job> job = s.cache.value( key );
 	if ( !job ) {
 		s.cache.clear();	// one worldspace's tables kept
 		job = std::make_shared<Job>();
 		s.cache.insert( key, job );
-		std::thread( [job, lodl]() {
+		std::thread( [job, lodl, lo]() {
 			QString err;
-			const bool ok = wwWaterInfoBuild( lodl, job->t, &err );
+			const bool ok = wwWaterInfoBuild( lodl, job->t, &err, lo.isEmpty() ? nullptr : &lo );
 			job->error = err;
 			job->state.store( ok ? 1 : 2, std::memory_order_release );
 		} ).detach();

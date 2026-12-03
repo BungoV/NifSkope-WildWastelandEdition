@@ -82,6 +82,25 @@ unsigned int ESMFile::getFormIDFile(unsigned int formID) const
   return formID >> 24;
 }
 
+unsigned int ESMFile::makeFormID(unsigned int fileIdx,
+                                 unsigned int localID) const
+{
+  if (fileIdx >= esmFiles.size())
+    return 0U;
+  for (size_t slot = 0; slot < lightFiles.size(); slot++)
+  {
+    if (lightFiles[slot] == fileIdx)
+    {
+      if (localID > 0x00000FFFU)
+        return 0U;
+      return 0xFE000000U | (std::uint32_t(slot) << 12) | localID;
+    }
+  }
+  if (fileIdx >= 0xFEU || localID > 0x00FFFFFFU)
+    return 0U;
+  return (fileIdx << 24) | localID;
+}
+
 unsigned int ESMFile::loadRecords(
     size_t& groupCnt, FileBuffer& buf, size_t endPos, unsigned int parent,
     const std::uint32_t *fidMap, unsigned int fileIdx)

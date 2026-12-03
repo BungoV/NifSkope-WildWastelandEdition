@@ -17,8 +17,14 @@ no file on disk and in no command.
 `version 3` (header 0x100 = 256 bytes since lane WATER1, 2026-09-27, 0xF8 = 248
 before it; adding WATER BODIES - a body table, a per-texel body-ID plane, flow,
 shore distance, a stroke store and, since WATER1, a surface plane for sloped
-water) and `version 4` (header 0x110 = 272 bytes, lane WATERSKYVISFAR1, 2026-10-27:
-version 3 plus the sky-visibility plane of the wet texels).**
+water), `version 4` (header 0x110 = 272 bytes, lane WATERSKYVISFAR1, 2026-10-27:
+version 3 plus the sky-visibility plane of the wet texels) and `version 5`
+(header 0x120 = 288 bytes, lane LODL5, 2026-12-03, Bryant's layout: version 4
+plus a PLUGIN TABLE, every stored form plugin-local - see "Plugin-local form IDs
+(version 5)").**
+**Since lane LODL5 a `.esm` run writes version 5 by default; `WW_LODL_VERSION=4`
+(or 3, 2) still forces the older layout byte for byte. A `.btd` conversion has no
+plugin to name and stays at version 4 or lower. The reader accepts 1 to 5.**
 **Since lane WATER1 (2026-09-27) both front ends write version 3 by default**
 (the CLI and the LOD Generation panel switch the water module on); the reader
 accepts 1, 2 and 3. `--no-water-bodies` is the way back: it writes version 2,
@@ -177,10 +183,14 @@ refusal. The magic makes that a clean rejection whatever the file is named.
 | **0x100** | uint64 | **v4 only** (lane WATERSKYVISFAR1) — offset: **sky plane** store. Read only when bit 10 of `0x44` is set. See "The sky plane" |
 | **0x108** | uint32 | **v4 only** — the sky plane's samples a cell (= the body-ID plane's rate) |
 | **0x10C** | uint32 | **v4 only** — reserved, 0 |
+| **0x110** | uint64 | **v5 only** (lane LODL5) — offset: **plugin table** (after the last section) |
+| **0x118** | uint32 | **v5 only** — plugin count, 1..255 |
+| **0x11C** | uint32 | **v5 only** — reserved, 0 (a reader refuses anything else) |
 
 Header is **0x98 = 152 bytes at version 1**, **0xA0 = 160 bytes at version 2**
 and **0x100 = 256 bytes at version 3** (0xF8 = 248 bytes before lane WATER1;
-the version did not change, see below), **0x110 = 272 bytes at version 4**. Every section offset is measured from the
+the version did not change, see below), **0x110 = 272 bytes at version 4**,
+**0x120 = 288 bytes at version 5**. Every section offset is measured from the
 start of the file, so the header size is not something a reader has to compute —
 but it **is** the floor a reader checks `blockDataOffset` against, and the
 writer refuses if its own assembled header is not the size its version declares.
@@ -396,6 +406,58 @@ it a separate bit instead: one more flag bit and every reader taught it.
 16 bytes a cell - 590 KB for the Commonwealth, 10 MB for the 804-cell port.
 Flat and uncompressed on purpose: it is the culling and water-plane lookup,
 wanted before any block is decompressed.
+
+---
+
+## Plugin-local form IDs (version 5)
+
+Lane LODL5 (2026-12-03), Bryant's layout. Up to version 4 every stored form is a
+**load-order** ID: the file is right only for the load order that baked it. Version
+5 stores each form against a **plugin table** written in the file, so a changed
+load order still finds the same records.
+
+**Bytes.** `0x00..0x10F` are version 4 byte for byte. `0x110` u64 is the table's
+offset, `0x118` u32 its count (1..255), `0x11C` u32 reserved 0. The table sits
+after the last section (after the dye plane when there is one) and before the
+file's end, which `0x90` (total file size) covers:
+
+```
+count x { uint16 len; char name[len]; }   // UTF-8, no NUL, e.g. "Fallout4.esm"
+```
+
+**The stored word** is `(index << 24) | local`: `index` is the plugin's position
+in the table, `local` the form's ID inside its own plugin. **0 means none**, as
+before. Which words are stored this way:
+
+- the LTEX, WATR and GCVR form tables;
+- the worldspace default water type at `0x9C`;
+- each body record's WATR form at `+0x08`.
+
+Nothing else in the file is a form (slots and body IDs index the tables).
+
+**Local ID.** For a full plugin, the low 24 bits of the load-order ID. For a
+light plugin (load-order ID `FE xxx yyy`), the low **12** bits `yyy`; its index
+in the table names it, so the 12-bit slot is not stored. The owner is the plugin
+that DEFINES the form (its master index), not the last one to override it.
+
+**The writer** (`lodtWrite`, the `.esm` source) interns plugins in order of
+first use. The worldspace's own WRLD seeds the table first, so it is never empty
+and index 0 is the worldspace's master. A form whose owner it cannot name fails
+the write and removes the partial file. `WW_LODL_VERSION=4` writes the version-4
+layout, byte-identical to the writer before this lane; `WW_LODL_VERSION=5` with
+a source that has no load order (a `.btd`, the self-test fixtures) refuses.
+
+**A reader** refuses: a count of 0 or over 255, a reserved word other than 0, a
+table offset or a name that runs past the file, and **any stored nonzero form
+whose index is past the table**. It then resolves each word against the running
+load order by plugin NAME (case-insensitive). NifSkope's `LodtFile::open` keeps
+the stored words; `LodtFile::bindLoadOrder( world )` rewrites them into load-order
+IDs, and a plugin the load order lacks makes its forms 0 (none), with a note
+naming it. Binding a version 1-4 file does nothing. Consumers with no load order
+(hash colours, the watermark panel's hex lists) use the stored words, which are
+consistent inside one file. A hand-set body form carried between two files
+(watermark `carryIn`) is remapped by plugin name between two version-5 files,
+kept between two older files, and otherwise dropped and counted.
 
 ---
 
@@ -811,7 +873,7 @@ is the largest body.
 | 0x02 | uint8 | class: 0 sea, 1 river, 2 lake |
 | 0x03 | uint8 | flags: bit0 user-edited, bit1 flow from a stroke, bit2 colour override present, bit3 merge was ambiguous, bit4 TINY (< 4 texels), bit5 class was set by hand |
 | 0x04 | float | water height, world units (the body's one plane) |
-| 0x08 | uint32 | WATR form id, RESOLVED — never 0, never 0xFFFF |
+| 0x08 | uint32 | WATR form id, RESOLVED — never 0, never 0xFFFF (version 5: plugin-local, see "Plugin-local form IDs") |
 | 0x0C | uint32 | area, texels of the body-ID plane |
 | 0x10 | int16 x4 | cell bbox: x0, y0, x1, y1 (inclusive, the file's own cell space) |
 | 0x18 | uint16 | source body (flows FROM), 0 = none |
@@ -819,7 +881,7 @@ is the largest body.
 | 0x1C | float x2 | mean flow, world units per second, X then Y |
 | 0x24 | uint8 x4 | colour override R, G, B, A — **A = 0 means no override** |
 | 0x28 | uint8 | flow confidence 0..255 |
-| 0x29 | uint8 | flow source: 0 none, 1 the form's NAM0, 2 bed slope, 3 drain, 4 user stroke |
+| 0x29 | uint8 | flow source: 0 none, 1 the form's NAM0, 2 bed slope, 3 drain, 4 user stroke, 5 source flowmap (accepted, never written by NifSkope) |
 | 0x2A | uint16 | reserved, written 0 |
 | 0x2C | uint32 | name offset into the name blob, 0 = unnamed |
 
@@ -913,6 +975,12 @@ the velocity source is unavailable the census says so and the body's flow source
 is 0 rather than a made-up number.
 
 Measured on the Commonwealth: none 134, form NAM0 181, bed 2, drain 30.
+
+**Flow source 5, source flowmap** (lane LODL5): the body's flow came from the
+source worldspace's own flowmap, one texture spanning the map. Another LOD
+generator writes it; NifSkope never does, and accepts and names it ("the source
+flowmap") everywhere the other sources are named. The flow plane's words mean the
+same whatever the source byte says.
 
 ### The shore-distance plane
 

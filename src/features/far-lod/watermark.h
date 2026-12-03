@@ -235,6 +235,10 @@ struct WaterMarkCarry
 	int cellMinX = 0, cellMinY = 0;         //!< the old grid: a raster layer is in its texels
 	quint32 idRate = 0;
 	int userBodies = 0;                     //!< bodies with a name, colour, class or form set by hand
+	/*! Lane LODL5: the old file's version and (v5) plugin table, so a hand-set WATR form -- stored as the old
+	 *  file stored it -- is re-encoded against the new file's table, or dropped when it cannot be. */
+	int version = 0;
+	QStringList plugins;
 	bool any() const { return !strokes.isEmpty() || userBodies > 0; }
 };
 
@@ -243,6 +247,7 @@ struct WaterMarkCarryReport
 {
 	int bodies = 0, mapped = 0, moved = 0, unmapped = 0, shared = 0;
 	int strokes = 0, carried = 0, resolved = 0, dropped = 0, rastersDropped = 0;
+	int formsDropped = 0;   //!< lane LODL5: hand-set WATR forms the new file's plugin table cannot store
 	QString line() const;
 };
 

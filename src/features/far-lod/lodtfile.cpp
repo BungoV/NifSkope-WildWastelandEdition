@@ -59,7 +59,7 @@ namespace
  * section offsets, so 0x00..0x97 is unchanged and every offset a version 1
  * reader uses still sits where it did; only the first section moved, and it is
  * addressed by an offset in the header. The writer emits 2; both are read. */
-constexpr quint32 LODL_VERSION = 4;
+constexpr quint32 LODL_VERSION = 5;
 constexpr quint32 LODL_VERSION_MIN = 1;
 constexpr qsizetype LODL_HEADER_V1 = 0x98;
 constexpr qsizetype LODL_HEADER_V2 = 0xA0;
@@ -80,6 +80,13 @@ constexpr qsizetype LODL_HEADER_V3_OLD = 0xF8;
 /* Version 4 (lane WATERSKYVISFAR1) = version 3 + the sky plane's u64 offset at 0x100, its u32 rate at 0x108 and a
  * reserved u32. Written only when the sky plane is; a file without it stays version 3, byte for byte. */
 constexpr qsizetype LODL_HEADER_V4 = 0x110;
+/* Version 5 (lane LODL5, Bryant's spec 2026-12) = version 4 byte for byte (the sky fields are zero when there is no
+ * sky plane) + the plugin table's absolute u64 offset at 0x110, its u32 count 1..255 at 0x118 and a reserved u32 that
+ * must be 0. The table is count x { u16 byte length, UTF-8 file name, no NUL }, after the last section. Every stored
+ * form -- LTEX/WATR/GCVR tables, the default water type at 0x9C, each body's WATR form at +0x08 -- is then
+ * (index << 24) | local ID; 0 is "none". A light plugin's local ID is its 12 bits (what an FE form keeps). */
+constexpr qsizetype LODL_HEADER_V5 = 0x120;
+constexpr quint32 LODL_PLUGIN_MAX = 255;
 
 /*! Header size by version -- a TABLE, not a ternary.
  *
@@ -97,6 +104,7 @@ static inline qsizetype lodtHeaderBytes( int version )
 	case 2:  return LODL_HEADER_V2;
 	case 3:  return LODL_HEADER_V3;
 	case 4:  return LODL_HEADER_V4;
+	case 5:  return LODL_HEADER_V5;
 	default: return 0;
 	}
 }
@@ -242,6 +250,61 @@ struct LodtSource
 	QString placedWaterNote;
 	//! Write exactly here instead of the layout path (the slope fixture). Empty = the layout path.
 	QString outFile;
+	/*! Lane LODL5: the plugin that DEFINES a load-order form and the ID inside it (EsmWorld::formOwner). Set =
+	 *  the source has a load order, and the writer emits version 5 with plugin-local forms; null = a synthetic or
+	 *  load-order-free source, which keeps the version it always wrote. */
+	std::function<bool( quint32 form, QString & plugin, quint32 & local )> splitForm;
+	/*! Lane LODL5: a form whose plugin seeds the table when no stored form names one (the table must hold at least
+	 *  one plugin) -- the worldspace's own WRLD. 0 = none. */
+	quint32 anchorForm = 0;
+};
+
+/*! Lane LODL5: interns plugins for a v5 file's table in order of first use and encodes each load-order form as
+ *  (index << 24) | local ID. The first failure (a form naming no loaded plugin, a 256th plugin) sticks in `error`
+ *  and every later call answers 0; the writer checks `error` before it writes anything that depends on it. */
+struct LodlFormEncoder
+{
+	std::function<bool( quint32, QString &, quint32 & )> split;
+	QStringList table;
+	QHash<QString, int> index;   //!< lower-cased name -> table index
+	QString error;
+
+	quint32 operator()( quint32 form )
+	{
+		if ( !form || !error.isEmpty() )
+			return 0;
+		QString plugin;
+		quint32 local = 0;
+		if ( !split || !split( form, plugin, local ) || plugin.isEmpty() ) {
+			error = QString( "form %1 names no loaded plugin; a version 5 file cannot store it" )
+				.arg( form, 8, 16, QChar( '0' ) );
+			return 0;
+		}
+		if ( local > 0x00FFFFFFu ) {
+			error = QString( "form %1: local ID %2 does not fit 24 bits" )
+				.arg( form, 8, 16, QChar( '0' ) ).arg( local, 0, 16 );
+			return 0;
+		}
+		const QString key = plugin.toLower();
+		auto it = index.constFind( key );
+		int i;
+		if ( it == index.constEnd() ) {
+			if ( quint32( table.size() ) >= LODL_PLUGIN_MAX ) {
+				error = QString( "more than %1 plugins own forms in this file" ).arg( LODL_PLUGIN_MAX );
+				return 0;
+			}
+			if ( plugin.toUtf8().size() > 0xFFFF ) {
+				error = QString( "plugin name %1 is longer than 65535 bytes" ).arg( plugin.left( 64 ) );
+				return 0;
+			}
+			i = table.size();
+			table << plugin;
+			index.insert( key, i );
+		} else {
+			i = it.value();
+		}
+		return ( quint32( i ) << 24 ) | local;
+	}
 };
 
 /*! Lane WATER1: lay sloped water meshes onto the level-0 texel grid.
@@ -412,6 +475,9 @@ struct WaterInput
 	std::function<void( int gy, quint16 * row )> heightRow;
 	//! WATR NAM0 linear velocity, X and Y. False = this arm is unavailable.
 	std::function<bool( quint32 form, float &, float & )> velocity;
+	/*! Lane LODL5: a load-order form as the FILE stores it (v5: plugin index << 24 | local ID). Null = stored as is.
+	 *  Only the body table's bytes go through it -- velocity and the census still see load-order forms. */
+	std::function<quint32( quint32 form )> encodeForm;
 	LodtWaterOptions opt;
 	/*! Lane WATER1: the sloped surface, or null. Null or empty = the pass is
 	 *  exactly what it was, texel for texel and byte for byte. */
@@ -1770,7 +1836,7 @@ static bool lodtBuildWater( const WaterInput & in, quint64 baseOffset,
 		table.u8( quint8( W.cls ) );
 		table.u8( flags );
 		table.f32( W.wh );
-		table.u32( W.form );
+		table.u32( in.encodeForm ? in.encodeForm( W.form ) : W.form );   // lane LODL5: v5 stores it plugin-local
 		table.u32( quint32( W.area ) );
 		table.u16( quint16( qint16( in.minX + W.x0 / spc ) ) );
 		table.u16( quint16( qint16( in.minY + W.y0 / spc ) ) );
@@ -2730,11 +2796,26 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 		return fail( QStringLiteral( "WW_LODT_VERSION is retired: the landscape file "
 			"is .lodl now (.lodt names the terrain texture sheets) -- set "
 			"WW_LODL_VERSION instead" ) );
+	/* Lane LODL5: a source with a load order writes version 5, whose forms are plugin-local and so survive a changed
+	 * load order. WW_LODL_VERSION still wins (WW_LODL_VERSION=4 is the byte-identical way back); a source with no
+	 * load order (the self-test fixtures, a bare .btd) keeps the version it always wrote and cannot be forced to 5. */
+	if ( src.splitForm && version < 5 )
+		version = 5;
 	if ( wwEnvIsSet( "WW_LODL_VERSION" ) )
 		version = quint32( wwEnvInt( "WW_LODL_VERSION" ) );
 	if ( version < LODL_VERSION_MIN || version > LODL_VERSION )
 		return fail( QStringLiteral( "header version %1 is not one this writer knows (%2..%3)" )
 			.arg( version ).arg( LODL_VERSION_MIN ).arg( LODL_VERSION ) );
+	if ( version >= 5 && !src.splitForm )
+		return fail( QStringLiteral( "version 5 stores forms against a plugin table, and this source has no load "
+			"order -- set WW_LODL_VERSION to 4 or lower" ) );
+	LodlFormEncoder enc;
+	enc.split = src.splitForm;
+	const bool localForms = version >= 5;
+	auto storeForm = [&]( quint32 form ) -> quint32 { return localForms ? enc( form ) : form; };
+	if ( localForms && src.anchorForm )
+		enc( src.anchorForm );   // seeds the table so it is never empty; its plugin owns the worldspace anyway
+	enc.error.clear();           // an unresolvable anchor only fails to seed; a stored form is what must resolve
 
 	/* Lane WATER1: the sloped water, laid onto the texel grid NOW, because a
 	 * mesh's WATR form has to be in the type table and the table is written
@@ -2812,7 +2893,7 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 		 * plane from the file alone -- the per-cell water height is already
 		 * resolved, so the two must agree and now visibly do. */
 		h.f32( src.defaultWaterHeight );
-		h.u32( src.defaultWaterType );
+		h.u32( storeForm( src.defaultWaterType ) );   // lane LODL5: plugin-local at version 5
 	}
 	/* Version 3's water fields, from 0xA0. They are written as zeroes and
 	 * patched at the end, because the sections they point at are appended AFTER
@@ -2843,6 +2924,11 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 	if ( version >= 4 ) {
 		offSkyAt = h.size();        h.u64( 0 );                // lane WATERSKYVISFAR1: the sky plane, 0x100
 		offSkyRateAt = h.size();    h.u32( 0 ); h.u32( 0 );    // its rate, reserved
+	}
+	qsizetype offPluginAt = 0, offPluginCountAt = 0;
+	if ( version >= 5 ) {
+		offPluginAt = h.size();      h.u64( 0 );                // lane LODL5: the plugin table, 0x110
+		offPluginCountAt = h.size(); h.u32( 0 ); h.u32( 0 );    // its count, reserved
 	}
 	/* The header size is what every section offset is measured against, so it
 	 * is checked here rather than asserted in a debug build nobody runs. */
@@ -2896,7 +2982,7 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 	{
 		Buf t;
 		for ( quint32 f : ltexForms )
-			t.u32( f );
+			t.u32( storeForm( f ) );
 		append( t );
 	}
 
@@ -2904,7 +2990,7 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 	{
 		Buf t;
 		for ( quint32 f : watrForms )
-			t.u32( f );
+			t.u32( storeForm( f ) );
 		append( t );
 	}
 
@@ -2915,10 +3001,15 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 	{
 		Buf t;
 		for ( quint32 f : gcvrForms )
-			t.u32( f );
+			t.u32( storeForm( f ) );
 		for ( size_t s = 0; s < gcvrSlots.size(); s++ )
 			t.u16( gcvrSlots[s] );
 		append( t );
+	}
+	if ( !enc.error.isEmpty() ) {
+		f.close();
+		QFile::remove( path );
+		return fail( enc.error );
 	}
 
 	/* The quadrant slot table is GLOBAL, not per block -- exactly as FO76 does
@@ -3123,6 +3214,8 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 		wi.watrForms = &watrForms;
 		wi.defaultWaterType = src.defaultWaterType;
 		wi.defaultWaterHeight = src.defaultWaterHeight;
+		if ( localForms )   // lane LODL5: the body records' WATR forms, as the tables store theirs
+			wi.encodeForm = [&enc]( quint32 form ) { return enc( form ); };
 		wi.opt = opts.water;
 		wi.opt.skyVis = opts.water.skyVis && version >= 4;
 		if ( wi.opt.skyVis && opts.water.skyStatics && opts.staticTops )   // lane WATERSKYVISFAR2
@@ -3285,6 +3378,28 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 		}
 	}
 
+	/* Lane LODL5: the plugin table, after the last section. Every form above was encoded through `enc`, which
+	 * interned its plugin in order of first use; the table is complete only now. */
+	if ( localForms ) {
+		if ( enc.error.isEmpty() && enc.table.isEmpty() )
+			enc.error = QStringLiteral( "no stored form and no worldspace names a plugin; a version 5 file needs at "
+				"least one in its table -- set WW_LODL_VERSION to 4" );
+		if ( !enc.error.isEmpty() ) {
+			f.close();
+			QFile::remove( path );
+			return fail( enc.error );
+		}
+		Buf t;
+		for ( const QString & p : enc.table ) {
+			const QByteArray u = p.toUtf8();
+			t.u16( quint16( u.size() ) );
+			t.b.append( u );
+		}
+		patch64( hdr, offPluginAt, pos );
+		patch32( hdr, offPluginCountAt, quint32( enc.table.size() ) );
+		append( t );
+	}
+
 	patch64( hdr, offSizeAt, pos );
 	if ( !f.seek( qint64( dirStart ) ) || f.write( dirBuf.b ) != dirBuf.b.size()
 		|| !f.seek( 0 ) || f.write( hdr ) != hdr.size() )
@@ -3314,6 +3429,9 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 			.arg( src.defaultWaterType, 8, 16, QChar( '0' ) );
 	if ( error && src.fillRange )
 		*error += QStringLiteral( "\n  landless-cell fill: %1 cells filled" ).arg( filledCells );
+	if ( error && localForms )
+		*error += QStringLiteral( "\n  plugin table (v5 local forms): %1 -- %2" )
+			.arg( enc.table.size() ).arg( enc.table.join( QStringLiteral( ", " ) ) );
 	if ( error && !waterSummary.isEmpty() )
 		*error += QStringLiteral( "\n  " ) + waterSummary;
 	if ( error && !src.placedWaterNote.isEmpty() )
@@ -3428,8 +3546,8 @@ static bool lodtWriteSourceOrV2Bare( const LodtSource & src, const QString & out
 		return false;
 	}
 	if ( error )
-		*error = err2 + QStringLiteral( "\n  water: bodies not written (%1); the file is "
-			"version 2" ).arg( err.mid( tag.size() ) );
+		*error = err2 + QStringLiteral( "\n  water: bodies not written (%1); the file has no water sections "
+			"(version %2)" ).arg( err.mid( tag.size() ) ).arg( src.splitForm ? 5 : 2 );
 	return true;
 }
 
@@ -3519,6 +3637,11 @@ bool lodtWrite( const EsmWorld & world, const QString & outDir,
 	src.defaultLand = world.defaultLandHeight();
 	src.defaultWaterType = world.defaultWaterType();
 	src.defaultWaterHeight = world.defaultWaterHeight();
+	// lane LODL5: a load order is here, so the file is version 5 with plugin-local forms
+	src.splitForm = [&world]( quint32 form, QString & plugin, quint32 & local ) {
+		return world.formOwner( form, plugin, local );
+	};
+	src.anchorForm = world.worldspace();
 
 	src.range = [get, seams]( int cx, int cy, float & lo, float & hi ) {
 		if ( !get( cx, cy ) )
@@ -4178,6 +4301,42 @@ bool LodtFile::open( const QString & path, QString * error )
 		defWaterH = rd<float>( buf, 0x98 );
 		defWaterType = rd<quint32>( buf, 0x9C );
 	}
+	/* Lane LODL5: version 5's plugin table, after the last section. Every bound is checked in 64 bits against the
+	 * file size before a byte is read, so a hostile offset or length is a refusal and never a huge allocation. */
+	plugins.clear();
+	bound = false;
+	if ( ver >= 5 ) {
+		const quint64 oPlug = rd<quint64>( buf, 0x110 );
+		const quint32 nPlug = rd<quint32>( buf, 0x118 );
+		const quint32 plugReserved = rd<quint32>( buf, 0x11C );
+		const quint64 fsz = quint64( file.size() );
+		if ( plugReserved != 0 )
+			return fail( QStringLiteral( "version 5 reserved word at 0x11C is %1, not 0" ).arg( plugReserved ) );
+		if ( nPlug < 1 || nPlug > LODL_PLUGIN_MAX )
+			return fail( QStringLiteral( "plugin count %1 is outside 1..%2" ).arg( nPlug ).arg( LODL_PLUGIN_MAX ) );
+		if ( oPlug < quint64( LODL_HEADER_V5 ) || oPlug > fsz || fsz - oPlug < quint64( nPlug ) * 2u )
+			return fail( QStringLiteral( "plugin table at %1 (%2 entries) does not fit the file" )
+				.arg( oPlug ).arg( nPlug ) );
+		// at most 255 x (2 + 65535) bytes, and never past the file's end
+		const quint64 want = qMin( fsz - oPlug, quint64( nPlug ) * ( 2u + 0xFFFFu ) );
+		if ( !file.seek( qint64( oPlug ) ) )
+			return fail( QStringLiteral( "cannot seek to the plugin table" ) );
+		const QByteArray pt = file.read( qint64( want ) );
+		if ( quint64( pt.size() ) != want )
+			return fail( QStringLiteral( "short read of the plugin table" ) );
+		qsizetype at = 0;
+		for ( quint32 i = 0; i < nPlug; i++ ) {
+			if ( at + 2 > pt.size() )
+				return fail( QStringLiteral( "plugin table entry %1 runs past the file" ).arg( i ) );
+			const int len = int( rd<quint16>( pt, at ) );
+			at += 2;
+			if ( len == 0 || at + len > pt.size() )
+				return fail( QStringLiteral( "plugin table entry %1 (%2 bytes) is empty or runs past the file" )
+					.arg( i ).arg( len ) );
+			plugins << QString::fromUtf8( pt.constData() + at, len );
+			at += len;
+		}
+	}
 
 	minX = rd<qint32>( buf, 0x08 ); minY = rd<qint32>( buf, 0x0C );
 	maxX = rd<qint32>( buf, 0x10 ); maxY = rd<qint32>( buf, 0x14 );
@@ -4409,9 +4568,132 @@ bool LodtFile::open( const QString & path, QString * error )
 		skyS = skyStore.tileEdge;
 	}
 
+	/* Lane LODL5: every stored form of a v5 file names a plugin of its table. An index past it is REFUSED by name
+	 * (0 is "none" and passes): reading on would hand a consumer a form of no plugin at all. */
+	if ( ver >= 5 ) {
+		const quint32 n = quint32( plugins.size() );
+		auto bad = [n]( quint32 w ) { return w != 0 && ( w >> 24 ) >= n; };
+		auto refuse = [&]( const QString & where, quint32 w ) {
+			return fail( QStringLiteral( "%1 stores form %2, whose plugin index %3 is past the %4-entry plugin table" )
+				.arg( where ).arg( w, 8, 16, QChar( '0' ) ).arg( w >> 24 ).arg( n ) );
+		};
+		if ( bad( defWaterType ) )
+			return refuse( QStringLiteral( "the default water type (0x9C)" ), defWaterType );
+		for ( int i = 0; i < ltex.size(); i++ )
+			if ( bad( ltex[i] ) )
+				return refuse( QStringLiteral( "LTEX table entry %1" ).arg( i ), ltex[i] );
+		for ( int i = 0; i < watr.size(); i++ )
+			if ( bad( watr[i] ) )
+				return refuse( QStringLiteral( "WATR table entry %1" ).arg( i ), watr[i] );
+		for ( int i = 0; i < gcvr.size(); i++ )
+			if ( bad( gcvr[i] ) )
+				return refuse( QStringLiteral( "GCVR table entry %1" ).arg( i ), gcvr[i] );
+		for ( int i = 0; i < bodies.size(); i++ )
+			if ( bad( bodies[i].watrForm ) )
+				return refuse( QStringLiteral( "water body %1" ).arg( i + 1 ), bodies[i].watrForm );
+	}
+
 	if ( error )
 		error->clear();
 	return true;
+}
+
+bool LodtFile::splitStoredForm( quint32 word, QString & plugin, quint32 & local ) const
+{
+	plugin.clear();
+	local = 0;
+	if ( !formsAreLocal() || !word || int( word >> 24 ) >= plugins.size() )
+		return false;
+	plugin = plugins[int( word >> 24 )];
+	local = word & 0x00FFFFFFu;
+	return true;
+}
+
+LodtLoadOrder LodtLoadOrder::of( const EsmWorld & world )
+{
+	LodtLoadOrder o;
+	for ( QString f : world.pluginList().split( QChar( ',' ), Qt::SkipEmptyParts ) ) {
+		f = f.trimmed();
+		f.replace( QChar( 92 ), QChar( '/' ) );
+		const QString name = f.mid( f.lastIndexOf( QChar( '/' ) ) + 1 );
+		// local 1 fits any plugin, light or full, so its ID minus 1 is the plugin's base and 0 means "not loaded"
+		const quint32 one = world.formInPlugin( name, 1 );
+		if ( !one )
+			continue;
+		o.names << name;
+		o.base << ( one - 1 );
+		o.localMax << ( ( one >> 24 ) == 0xFEu ? 0x00000FFFu : 0x00FFFFFFu );
+	}
+	return o;
+}
+
+int LodtLoadOrder::indexOf( const QString & plugin ) const
+{
+	for ( int i = 0; i < names.size(); i++ )
+		if ( names[i].compare( plugin, Qt::CaseInsensitive ) == 0 )
+			return i;
+	return -1;
+}
+
+quint32 LodtLoadOrder::form( const QString & plugin, quint32 local ) const
+{
+	const int i = indexOf( plugin );
+	return ( i >= 0 && local <= localMax[i] ) ? ( base[i] | local ) : 0;
+}
+
+void LodtFile::bindLoadOrder( const EsmWorld & world, int * unresolved, QString * note )
+{
+	if ( !formsAreLocal() ) {   // v1-v4 (or bound already): nothing to copy out of the world
+		if ( unresolved )
+			*unresolved = 0;
+		if ( note )
+			note->clear();
+		return;
+	}
+	bindLoadOrder( LodtLoadOrder::of( world ), unresolved, note );
+}
+
+void LodtFile::bindLoadOrder( const LodtLoadOrder & order, int * unresolved, QString * note )
+{
+	int miss = 0;
+	QString first;
+	if ( formsAreLocal() ) {
+		// one lookup per plugin: the table is at most 255 names, the forms tens of thousands
+		QVector<int> at( plugins.size() );
+		for ( int i = 0; i < plugins.size(); i++ )
+			at[i] = order.indexOf( plugins[i] );
+		auto conv = [&]( quint32 w ) -> quint32 {
+			if ( !w )
+				return 0;
+			const int pi = int( w >> 24 );
+			const quint32 local = w & 0x00FFFFFFu;
+			const int oi = pi < plugins.size() ? at[pi] : -1;
+			const quint32 f = ( oi >= 0 && local <= order.localMax[oi] ) ? ( order.base[oi] | local ) : 0;
+			if ( !f ) {
+				miss++;
+				if ( first.isEmpty() && pi < plugins.size() )
+					first = oi >= 0
+						? QStringLiteral( "%1 local %2 does not fit it" ).arg( plugins[pi] ).arg( local, 0, 16 )
+						: QStringLiteral( "%1 is not loaded" ).arg( plugins[pi] );
+			}
+			return f;
+		};
+		defWaterType = conv( defWaterType );
+		for ( quint32 & w : ltex )
+			w = conv( w );
+		for ( quint32 & w : watr )
+			w = conv( w );
+		for ( quint32 & w : gcvr )
+			w = conv( w );
+		for ( LodtWaterBody & b : bodies )
+			b.watrForm = conv( b.watrForm );
+		bound = true;
+	}
+	if ( unresolved )
+		*unresolved = miss;
+	if ( note )
+		*note = miss ? QStringLiteral( "%1 stored form(s) of this v5 file resolve to no loaded record's ID (%2); "
+			"they read as none" ).arg( miss ).arg( first ) : QString();
 }
 
 /*! One plane container's fixed head and directory. The payloads stay on disk;
@@ -4931,8 +5213,9 @@ bool lodtWaterCensus( const QString & path, QString * text, QString * error )
 
 	QStringList L;
 	static const char * const cname[3] = { "sea", "river", "lake" };
-	static const char * const fname[5] = { "none", "form NAM0", "bed", "drain", "stroke" };
-	int cls[3] = { 0, 0, 0 }, fsrc[5] = { 0, 0, 0, 0, 0 };
+	// lane LODL5: 5 = source flowmap (v5; the Fusion generator writes it, this writer never does)
+	static const char * const fname[6] = { "none", "form NAM0", "bed", "drain", "stroke", "flowmap" };
+	int cls[3] = { 0, 0, 0 }, fsrc[6] = { 0, 0, 0, 0, 0, 0 };
 	qint64 mismatched = 0, tiny = 0;
 	QHash<quint32, QPair<int, qint64>> perForm;
 	for ( int i = 1; i <= n; i++ ) {
@@ -4940,7 +5223,7 @@ bool lodtWaterCensus( const QString & path, QString * text, QString * error )
 		f.waterBody( i, b );
 		if ( b.cls < 3 )
 			cls[b.cls]++;
-		if ( b.flowSource < 5 )
+		if ( b.flowSource < 6 )
 			fsrc[b.flowSource]++;
 		if ( b.flags & ( 1u << 4 ) )
 			tiny++;
@@ -4957,6 +5240,10 @@ bool lodtWaterCensus( const QString & path, QString * text, QString * error )
 	L << QString( "file %1  version %2  sections 0x%3" )
 		.arg( QFileInfo( path ).fileName() ).arg( f.headerVersion() )
 		.arg( f.sectionFlags(), 0, 16 );
+	if ( f.formsAreLocal() )   // lane LODL5: the forms below are (plugin index << 24) | local ID
+		L << QString( "plugin table (forms below are index<<24 | local): %1" )
+			.arg( [&] { QStringList l; for ( int i = 0; i < f.pluginTable().size(); i++ )
+				l << QString( "%1=%2" ).arg( i, 2, 16, QChar( '0' ) ).arg( f.pluginTable()[i] ); return l.join( "  " ); }() );
 	L << QString( "bodies %1  record %2 bytes  planes: id %3/cell, flow %4/cell, "
 			"shore %5/cell (quantum %6 units)  strokes %7" )
 		.arg( n ).arg( f.bodyRecordBytes() ).arg( f.bodyIdSamples() )
@@ -4970,7 +5257,7 @@ bool lodtWaterCensus( const QString & path, QString * text, QString * error )
 	L << QString( "class: sea %1  river %2  lake %3" ).arg( cls[0] ).arg( cls[1] ).arg( cls[2] );
 	{
 		QStringList a;
-		for ( int k = 0; k < 5; k++ )
+		for ( int k = 0; k < 6; k++ )
 			if ( fsrc[k] )
 				a << QString( "%1 %2" ).arg( QLatin1String( fname[k] ) ).arg( fsrc[k] );
 		L << QString( "flow source: %1" ).arg( a.join( QStringLiteral( "  " ) ) );
@@ -5008,7 +5295,7 @@ bool lodtWaterCensus( const QString & path, QString * text, QString * error )
 				.arg( QString::number( b.watrForm, 16 ).rightJustified( 8, QChar( '0' ) ) )
 				.arg( QLatin1String( b.cls < 3 ? cname[b.cls] : "?" ), -6 )
 				.arg( b.area, 9 ).arg( double( b.waterHeight ), 8, 'f', 1 )
-				.arg( QLatin1String( b.flowSource < 5 ? fname[b.flowSource] : "?" ), -9 )
+				.arg( QLatin1String( b.flowSource < 6 ? fname[b.flowSource] : "?" ), -9 )
 				.arg( b.outlet, 6 )
 				.arg( QString( "%1, %2" ).arg( double( b.flowX ), 0, 'f', 3 )
 					.arg( double( b.flowY ), 0, 'f', 3 ), -18 )

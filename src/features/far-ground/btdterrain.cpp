@@ -3913,7 +3913,7 @@ int farWaterCensusCli( const QStringList & args, QTextStream & out )
  * sample), dry inside the cut; then one growth step onto dry ground below a wet neighbour's surface; then each
  * texel row's runs of one body at one surface become one quad. */
 bool nifAppendLodlFarWater( NifModel * nif, const QModelIndex & parent, const QString & lodlPath,
-	const float shift[3], std::vector<LodlFarWater> & rings, QString * error )
+	const float shift[3], std::vector<LodlFarWater> & rings, QString * error, const EsmWorld * world )
 {
 	auto fail = [error]( const QString & message ) {
 		if ( error )
@@ -3925,6 +3925,8 @@ bool nifAppendLodlFarWater( NifModel * nif, const QModelIndex & parent, const QS
 	LodtFile f;
 	if ( !f.open( lodlPath, error ) )
 		return false;
+	if ( world )	// lane LODL5: v5 plugin-local body forms -> load-order IDs (no-op for v1-v4)
+		f.bindLoadOrder( *world );
 	if ( f.bodyCount() <= 0 || f.bodyIdSamples() <= 0 )
 		return fail( QStringLiteral( "the .lodl has no water bodies (no body plane): no far water" ) );
 	f.setBlockCacheSize( 256 );

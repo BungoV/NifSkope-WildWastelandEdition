@@ -139,6 +139,15 @@ class ESMFile
   // input file index of a mapped form ID (FE IDs resolve through the light
   // slot); 0xFFFFFFFF for an unknown light slot
   unsigned int getFormIDFile(unsigned int formID) const;
+  // lane LODL5: the inverse of getFormIDFile + getFormIDLocal -- the mapped
+  // ID of local ID localID in input file fileIdx (a light plugin gets FE +
+  // its slot); 0 when fileIdx is no input file or a light plugin's local ID
+  // does not fit its 12 bits
+  unsigned int makeFormID(unsigned int fileIdx, unsigned int localID) const;
+  inline size_t getFileCount() const
+  {
+    return esmFiles.size();
+  }
   // the ID inside its plugin, as facegen / previs file names spell it
   static inline unsigned int getFormIDLocal(unsigned int formID)
   {

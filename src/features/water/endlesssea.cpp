@@ -66,12 +66,14 @@ bool wwEndlessSeaOn()
 	return red != "off" && wwLookOn( WwLook::EndlessSea );
 }
 
-quint32 wwEndlessSeaBodyForm( const QString & lodlPath )
+quint32 wwEndlessSeaBodyForm( const QString & lodlPath, const EsmWorld * world )
 {
 	WW_SWITCH_STATIC( QByteArray, red, wwEnv( "WW_ENDLESS_SEA_RED" ).trimmed() );
 	LodtFile f;
 	if ( red == "worldrec" || !f.open( lodlPath, nullptr ) )
 		return 0;
+	if ( world )	// lane LODL5
+		f.bindLoadOrder( *world );
 	float z = 0.0f;
 	quint32 form = 0;
 	return seaBody( f, z, &form ) ? form : 0;

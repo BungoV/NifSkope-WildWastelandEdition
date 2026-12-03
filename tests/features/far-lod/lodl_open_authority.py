@@ -20,6 +20,7 @@ samples each parent sample gains, in the order right, below, below-right.
 
 USAGE
     python lodl_open_authority.py <file.lodl> info
+    python lodl_open_authority.py <file.lodl> plugins     (version, plugin table, stored forms; v5 refusals)
     python lodl_open_authority.py <file.lodl> height GX GY [GX GY ...]
     python lodl_open_authority.py <file.lodl> cell CX CY
     python lodl_open_authority.py <file.lodl> ao AX AY
@@ -53,6 +54,65 @@ class Lodt:
         # how many uint16 planes ride in a block payload
         self.planes = 2 + (1 if (self.sect & 1) else 0) + (1 if (self.sect & 2) else 0)
         self._cache = {}
+        self._read_plugins()
+
+    # -- version 5: the plugin table (lane LODL5, docs "Plugin-local form IDs") --
+    def _read_plugins(self):
+        self.plugins = []
+        if self.version < 5:
+            return
+        if self.version > 5:
+            raise SystemExit('version %d is newer than this decoder (1..5)' % self.version)
+        self.f.seek(0x110)
+        t = self.f.read(16)
+        if len(t) < 16:
+            raise SystemExit('version 5 header is short')
+        off, count, reserved = struct.unpack('<QII', t)
+        if reserved != 0:
+            raise SystemExit('plugin table reserved word is %d, not 0' % reserved)
+        if not 1 <= count <= 255:
+            raise SystemExit('plugin count %d is outside 1..255' % count)
+        if off < 0x120 or off >= self.total:
+            raise SystemExit('plugin table offset 0x%x is outside the file' % off)
+        self.f.seek(off)
+        for _ in range(count):
+            n = self.f.read(2)
+            if len(n) < 2:
+                raise SystemExit('plugin table runs past the file')
+            (ln,) = struct.unpack('<H', n)
+            name = self.f.read(ln)
+            if len(name) < ln or self.f.tell() > self.total:
+                raise SystemExit('plugin name runs past the file')
+            self.plugins.append(name.decode('utf-8'))
+        for form in self.stored_forms():
+            if form and (form >> 24) >= count:
+                raise SystemExit('stored form %08x names plugin %d of %d' % (form, form >> 24, count))
+
+    def stored_forms(self):
+        """Every stored form word: the LTEX/WATR/GCVR tables, the default water (v2+), the body WATR forms (v3+)."""
+        out = []
+        for off, n in ((self.oLtex, self.nLtex), (self.oWatr, self.nWatr), (self.oGcvr, self.nGcvr)):
+            if off and n:
+                self.f.seek(off)
+                out += list(struct.unpack('<%dI' % n, self.f.read(4 * n)))
+        if self.version >= 2:
+            self.f.seek(0x9C)
+            out += list(struct.unpack('<I', self.f.read(4)))
+        if self.version >= 3:
+            self.f.seek(0xA0)
+            bOff, bCount, bRec = struct.unpack('<QII', self.f.read(16))
+            for i in range(bCount if bOff else 0):
+                self.f.seek(bOff + i * bRec + 0x08)
+                out += list(struct.unpack('<I', self.f.read(4)))
+        return out
+
+    def form_name(self, form):
+        """A stored word as 'plugin:local' (v5) or hex (v1-v4)."""
+        if not form:
+            return '0'
+        if self.version < 5:
+            return '%08x' % form
+        return '%s:%06x' % (self.plugins[form >> 24], form & 0xFFFFFF)
 
     # -- the pyramid ------------------------------------------------------
     def blocks_x(self, level):
@@ -162,6 +222,10 @@ def main():
         print(d.spc, d.blockEdge, d.levels, d.nBlocks)
         print(d.nLtex, d.nWatr, d.nGcvr, d.aoS, d.ovS, d.sect)
         print(' '.join(d.plane_keys()))
+    elif what == 'plugins':
+        # lane LODL5: the version, the plugin table, and every stored form named against it
+        print(d.version, len(d.plugins), ' '.join(d.plugins))
+        print(' '.join(d.form_name(f) for f in d.stored_forms()))
     elif what == 'height':
         for i in range(0, len(a), 2):
             print('%.3f' % d.height(int(a[i]), int(a[i + 1])))

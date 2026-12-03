@@ -8,6 +8,7 @@ class QModelIndex;
 class Scene;
 class Transform;
 struct WwWaterRecord;
+class EsmWorld;	// lane LODL5
 
 /*! Lane FARSEA1 (2026-11-09): THE ENDLESS SEA TO THE HORIZON.
  *
@@ -50,7 +51,8 @@ QString wwEndlessSeaAppend( NifModel * nif, const QModelIndex & parent, const Ww
 //! The Endless sea row and its red.
 bool wwEndlessSeaOn();
 //! Lane SKYSEA1: the sea body's own WATR form (the record the baked sea draws with), 0 = none or red worldrec.
-quint32 wwEndlessSeaBodyForm( const QString & lodlPath );
+//! Lane LODL5: `world` resolves a v5 file's plugin-local form to a load-order ID; null returns the stored word.
+quint32 wwEndlessSeaBodyForm( const QString & lodlPath, const EsmWorld * world = nullptr );
 //! Lane SKYSEA1: how far the sheet reaches under the baked water inside the box, world units (red seamcut: 0).
 float wwEndlessSeaOverlap();
 //! The seam band, world units (0 = no fade).
