@@ -530,8 +530,11 @@ BEFORE the atlas; the stock engine reads none of it.
 - `_gsaos`: gloss and specular composed as above from the chunk shape's
   slot 7, smoothness and strength (the generator carries the source's into
   the chunk, as vanilla chunks carry theirs); AO neutral (255), the chunk
-  carries it per vertex; subsurface mask 1 for a source an alpha-tested shape
-  uses.
+  carries it per vertex; subsurface (A) = the source material's own subsurface
+  map, texel by texel at the colour's mapping (a PBRM `primarySubsurface`
+  map's R, or a source `.lodm`'s mask A), **0 everywhere without one**.
+  Alpha-test plays no part (lane LODSSS1, 2026-12-05; it was 1 for every
+  alpha-tested source before, which gave the electrical tower full subsurface).
 - `_rmaos`: the source `.lodm`'s third texture raw; mask as above.
 - `_g` / `_e`: the emissive, by the laws above — the colour times its own
   alpha times the SOURCE'S EMISSIVE COLOUR for a legacy source that is not
