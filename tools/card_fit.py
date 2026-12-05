@@ -205,22 +205,37 @@ def cmd_fit(a):
     raw = open(src_n, 'rb').read()
     w, h, mips, dxgi, arr, sizes, per = dds_layout(raw)
     assert dxgi == 98 and arr == len(j['layers']), 'expected a BC7 _n with one slice per layer'
-    color = a.set + ('_bc.DDS' if os.path.isfile(a.set + '_bc.DDS') else '_d.DDS')
     blobs = [raw[HDR + s * per:HDR + (s + 1) * per] for s in range(arr)]
+
+    def color_slice(li):
+        """The layer's coverage sheet and slice. A mixed set holds `_bc` for its pbr layers only (indexed by
+        familyLayer) and `_d` for all N or for its legacy layers: decide by each file's own slice count."""
+        L = j['layers'][li]
+        fam = L.get('family', 'pbr')
+        path = a.set + ('_bc.DDS' if fam == 'pbr' and os.path.isfile(a.set + '_bc.DDS') else '_d.DDS')
+        n_slices = dds_layout(open(path, 'rb').read())[4]
+        if n_slices == arr:
+            return path, li
+        if n_slices == sum(1 for x in j['layers'] if x.get('family', 'pbr') == fam):
+            return path, int(L['familyLayer'])
+        raise SystemExit('layer %d: %s has %d slices, neither %d layers nor the %s family count' % (
+            li, path, n_slices, arr, fam))
     for li in layers:
         L = j['layers'][li]
         cid = L['id'].lower()
         tw, th = photo_frame(os.path.join(a.cards, cid + '.txt'))
         nrm = np.asarray(Image.open(os.path.join(a.cards, cid + '_oct_normal.png')).convert('RGBA'))
         alb = np.asarray(Image.open(os.path.join(a.cards, cid + '_oct_albedo.png')).convert('RGBA'))
-        set_alpha = decode_slice_mip0(color, li, a.work, a.texconv)[..., 3]
+        cpath, cslice = color_slice(li)
+        set_alpha = decode_slice_mip0(cpath, cslice, a.work, a.texconv)[..., 3]
         fitted = fit_sheet(nrm, alb[..., 3].copy(), tw, th, fw, fh)
         assert fitted.shape[:2] == set_alpha.shape == (h, w), (fitted.shape, set_alpha.shape, (h, w))
         sl = finish_slice(fitted, set_alpha, fw, fh)
         Image.fromarray(sl, 'RGBA').save(os.path.join(a.work, 'fitted_s%d.png' % li))
         blobs[li] = encode_bc7(sl, a.work, 'n_%d' % li, mips, a.texconv)
         assert len(blobs[li]) == per, 'slice %d encoded %d bytes, expected %d' % (li, len(blobs[li]), per)
-        print('layer %d %s %s: photo %dx%d -> frame %dx%d fitted' % (li, cid, L.get('source', '?'), tw, th, fw, fh))
+        print('layer %d %s %s: photo %dx%d -> frame %dx%d fitted (coverage %s slice %d)' % (
+            li, cid, L.get('source', '?'), tw, th, fw, fh, '_' + os.path.basename(cpath).split('_')[-1], cslice))
     dst = os.path.join(a.stage, os.path.basename(src_n))
     with open(dst, 'wb') as f:
         f.write(raw[:HDR] + b''.join(blobs))

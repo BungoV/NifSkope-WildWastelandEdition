@@ -6,14 +6,18 @@ the old bilinear path FAILS as required (35.08 deg, 10.47 deg error), non-intege
 - Cause of the flat TreeMaple02 impostors (Fusion Shaders LODLIGHT1 found leaf normals 27 deg from the view axis vs
   42-46 on real foliage): the 11-27 Commonwealth repack kept each tree's (set, layer) slot and RESIZED photos larger
   than the slot's frame with a plain per-channel bilinear, before the frame dilation. The flat background was averaged
-  into every leaf edge and the encoded xy was averaged without renormalising. 29 of 79 layers (12 sets) went through it.
+  into every leaf edge and the encoded xy was averaged without renormalising. 29 of 79 layers went through it (9 sets; 4 of them mixed legacy/pbr).
   The photographer itself was fine: TreeMaple02Green's own photo reads 40.7 deg at 224x256 and 38.7 at a native 112x128.
 - card_fit.py applies the photographer's own box law (coverage-weighted, decoded 3-vectors renormalised, frame-local,
   photo dilated first), then the repack's set-size dilation and height repair, and re-encodes only the named slices;
-  every other slice keeps its BC7 bytes verbatim.
+  every other slice keeps its BC7 bytes verbatim. On a mixed set a layer's coverage is read from `_bc` (pbr, by
+  familyLayer) or `_d` (all N slices), decided by each file's own slice count.
 - Commonwealth.LodgenCards.896x1024 `_n` refitted (layers 1-4, Maple02): median 25.2/31.6/31.3/31.6 -> 33.1/37.4/37.0/
   36.7 deg, texel neighbour 15.1/13.2/13.0/13.3 -> 24.8/19.5/19.1/17.4, halo (alpha 16-128) 12 -> 45 deg, background
-  7 -> 51-53 (pine 50, aspen 48). Pine and aspen slices byte-identical. Not checked in game.
+  7 -> 51-53 (pine 50, aspen 48). Pine and aspen slices byte-identical. Not checked in game. A native 112x128 photo
+  of Maple02Green reads 38.7 / 20.1 (the refit 37.4 / 19.5); Bare and Red have no reference. Still open: the other
+  25 resized layers, the same resize in `_bc` (Maple02 halo luminance 0.36-0.43 of the interior: a dark fringe),
+  and the repack script itself, which would undo this on a rerun.
 - Latent twin, not changed: lodgen.cpp halves `nrm` with `QImage::scaled( SmoothTransformation )` when auxDiv > 1
   (encoded normals averaged, not renormalised; after the dilation, so no background leak). Off by default.
 
