@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Fit a photographed impostor card into a card array whose frame is smaller than the photo (lane IMPNRM1, 12-05).
 
+  python card_fit.py survey --objects <Objects> --cards <photo dir> --work <dir> [--json f] [--min-med 35 --min-nbr 20]
+  python card_fit.py refit --set <Objects>/<ws>.LodgenCards.<WxH> --cards <photo dir> [--layers resized|1,2]
+         --stage <dir> --work <dir>        (all sheets: _n, _bc/_d, _rvaos with G kept; lane IMPNRM2)
   python card_fit.py fit --set <Objects>/<ws>.LodgenCards.<WxH> --cards <photo dir> --layers 1,2,3,4
-         --stage <dir> --work <dir> [--texconv <texconv.exe>]
+         --stage <dir> --work <dir> [--texconv <texconv.exe>]      (`_n` only, the IMPNRM1 first cut)
   python card_fit.py selftest
+
+The repack (impostorsss1 pack_cw_16.py) imports fit_plain / fit_sheet from here since IMPNRM2.
 
 WHY. A card set keeps its (set, layer) -> form mapping between bakes, so a re-photographed tree whose new frame
 is larger than its set's frame has to come down to the set's frame (Commonwealth 11-27: 29 of 79 layers, e.g.

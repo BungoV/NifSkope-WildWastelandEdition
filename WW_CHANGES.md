@@ -19,7 +19,12 @@ content: the 11-27 repack's per-channel bilinear resize hit the colour, coverage
   background median mostly 6-8 -> 48-66 (dilated from the leaves, not grey); colour fringe
   (halo / interior luminance) 0.28-0.46 -> 0.88-1.06; cut coverage unchanged (+-0.008). After: 11 suspect, 7 resized
   (Maple01 Green/Orange/Red, Maple02 x4: their own photos read 17.7-19.1 neighbour) and 4 unresized layers that match
-  their photos (Elm x3, Aspen01). Not checked in game. The repack script is unchanged and would undo this on a rerun.
+  their photos (Elm x3, Aspen01). Not checked in game.
+- The bake itself: the repack (impostorsss1 pack_cw_16.py, outside this repo) now imports fit_plain / fit_sheet from
+  card_fit.py instead of its bilinear resize (emissive too). Gate: a full repack into a stage reproduces every installed
+  `_n`, `_bc`, `_d` of all 16 sets byte for byte; `_rvaos` differs only in G (255 vs the SKYVIS sky); `.lodm` differs
+  only in `specular` of six legacy layers (128x512 3-5, 256x512 1-3; +0.0001..+0.011, from the box-fitted mask photo),
+  not installed.
 
 ## IMPNRM1 (2026-12-05): tools/card_fit.py fits a re-photographed card into a smaller set frame without flattening its normals
 
