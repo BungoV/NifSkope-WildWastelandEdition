@@ -1,3 +1,22 @@
+## IMPNRM1 (2026-12-05): tools/card_fit.py fits a re-photographed card into a smaller set frame without flattening its normals
+
+No exe change. Gate: `python tools/card_fit.py selftest` -> new law exact (median 46.68 = truth, mean error 0.00 deg),
+the old bilinear path FAILS as required (35.08 deg, 10.47 deg error), non-integer ratio runs.
+
+- Cause of the flat TreeMaple02 impostors (Fusion Shaders LODLIGHT1 found leaf normals 27 deg from the view axis vs
+  42-46 on real foliage): the 11-27 Commonwealth repack kept each tree's (set, layer) slot and RESIZED photos larger
+  than the slot's frame with a plain per-channel bilinear, before the frame dilation. The flat background was averaged
+  into every leaf edge and the encoded xy was averaged without renormalising. 29 of 79 layers (12 sets) went through it.
+  The photographer itself was fine: TreeMaple02Green's own photo reads 40.7 deg at 224x256 and 38.7 at a native 112x128.
+- card_fit.py applies the photographer's own box law (coverage-weighted, decoded 3-vectors renormalised, frame-local,
+  photo dilated first), then the repack's set-size dilation and height repair, and re-encodes only the named slices;
+  every other slice keeps its BC7 bytes verbatim.
+- Commonwealth.LodgenCards.896x1024 `_n` refitted (layers 1-4, Maple02): median 25.2/31.6/31.3/31.6 -> 33.1/37.4/37.0/
+  36.7 deg, texel neighbour 15.1/13.2/13.0/13.3 -> 24.8/19.5/19.1/17.4, halo (alpha 16-128) 12 -> 45 deg, background
+  7 -> 51-53 (pine 50, aspen 48). Pine and aspen slices byte-identical. Not checked in game.
+- Latent twin, not changed: lodgen.cpp halves `nrm` with `QImage::scaled( SmoothTransformation )` when auxDiv > 1
+  (encoded normals averaged, not renormalised; after the dilation, so no background leak). Off by default.
+
 ## VKBLOOM1 (2026-11-12): the Fusion Shaders bloom and the exposure measure join the tone pass on Vulkan (WW_VKVIEW=1)
 
 Changed, not built, not checked live. Offline: tests/vkframe/toneview.sh gained a BLOOM arm (GL's own bloom chain and
