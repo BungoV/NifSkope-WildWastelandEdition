@@ -130,6 +130,30 @@ def fit_sheet(nrm, alpha, tw, th, fw, fh):
     return out
 
 
+def fit_plain(img, alpha, tw, th, fw, fh, alpha_is_coverage):
+    """Colour-like channels (albedo, the mask photo) by the same frame-local area box, weighted by coverage.
+    alpha_is_coverage: channel 3 is the coverage itself (albedo) and comes down as its plain area mean (the
+    photographer's AA box); otherwise channel 3 is data and is weighted like the rest."""
+    H, W = img.shape[:2]
+    cols, rows = W // tw, H // th
+    assert cols * tw == W and rows * th == H
+    img = dilate_frames(img, alpha, tw, th, keep_alpha=alpha_is_coverage)
+    Ax, Ay = box_matrix(fw, tw), box_matrix(fh, th)
+    out = np.zeros((rows * fh, cols * fw, 4), np.uint8)
+    for j in range(rows):
+        for i in range(cols):
+            src = img[j * th:(j + 1) * th, i * tw:(i + 1) * tw].astype(np.float64)
+            w = alpha[j * th:(j + 1) * th, i * tw:(i + 1) * tw].astype(np.float64) / 255.0 + 1e-4
+
+            def rs(c):
+                return Ay @ c @ Ax.T
+            den = rs(w)
+            ch = [rs(w * src[..., c]) / den for c in range(3)]
+            ch.append(rs(src[..., 3]) / rs(np.ones_like(w)) if alpha_is_coverage else rs(w * src[..., 3]) / den)
+            out[j * fh:(j + 1) * fh, i * fw:(i + 1) * fw] = np.clip(np.rint(np.stack(ch, -1)), 0, 255).astype(np.uint8)
+    return out
+
+
 def finish_slice(fitted, set_alpha, fw, fh):
     """What the repack does to every layer at the set's size: dilate against the set's coverage, repair height."""
     n = dilate_frames(fitted, set_alpha, fw, fh)
@@ -195,6 +219,254 @@ def photo_frame(sidecar):
     raise SystemExit('no oct line in ' + sidecar)
 
 
+def coverage_slice(base, j, li):
+    """The layer's coverage sheet and slice. A mixed set holds `_bc` for its pbr layers only (indexed by
+    familyLayer) and `_d` for all N or for its legacy layers: decide by each file's own slice count."""
+    arr = len(j['layers'])
+    L = j['layers'][li]
+    fam = L.get('family', 'pbr')
+    path = base + ('_bc.DDS' if fam == 'pbr' and os.path.isfile(base + '_bc.DDS') else '_d.DDS')
+    if not os.path.isfile(path):
+        path = base + ('_d.DDS' if path.endswith('_bc.DDS') else '_bc.DDS')
+    n_slices = dds_layout(open(path, 'rb').read())[4]
+    if n_slices == arr:
+        return path, li
+    if n_slices == sum(1 for x in j['layers'] if x.get('family', 'pbr') == fam):
+        return path, int(L['familyLayer'])
+    raise SystemExit('layer %d: %s has %d slices, neither %d layers nor the %s family count' % (
+        li, path, n_slices, arr, fam))
+
+
+def sheet_stats(N, C):
+    """sheetstat's metrics: over colour alpha > 0.5 the angle asin|xy| median / p90 and the mean horizontal
+    texel-neighbour angle; the halo (alpha 16..128) and background (alpha < 16) medians."""
+    N = N.astype(np.float64) / 255.0
+    a = C[..., 3].astype(np.float64) / 255.0
+    cov = a > 0.5
+    xy = N[..., :2] * 2 - 1
+    r = np.linalg.norm(xy, axis=-1)
+    allang = np.degrees(np.arcsin(np.clip(r, 0, 1)))
+    z = np.sqrt(np.clip(1 - r ** 2, 0, 1))
+    n = np.dstack([xy, z])
+    dn = np.degrees(np.arccos(np.clip((n[:, 1:] * n[:, :-1]).sum(-1), -1, 1)))[cov[:, 1:] & cov[:, :-1]]
+    halo = (a >= 16 / 255.0) & (a <= 0.5)
+    bg = a < 16 / 255.0
+    nan = float('nan')
+    return dict(med=float(np.median(allang[cov])) if cov.any() else nan,
+                p90=float(np.percentile(allang[cov], 90)) if cov.any() else nan,
+                nbr=float(dn.mean()) if dn.size else nan,
+                halo=float(np.median(allang[halo])) if halo.any() else nan,
+                bg=float(np.median(allang[bg])) if bg.any() else nan,
+                cov=float(cov.mean()))
+
+
+def cmd_survey(a):
+    """Every layer of every `<ws>.LodgenCards.*` set under --objects: the shipped `_n` slice's stats against its
+    coverage, the native photo's stats (if --cards has it) and whether the layer was resized into its slot."""
+    os.makedirs(a.work, exist_ok=True)
+    sets = sorted(f[:-5] for f in os.listdir(a.objects) if '.LodgenCards.' in f and f.endswith('.lodm'))
+    rows = []
+    print('%-22s %2s %-9s %-34s %-17s %-6s | %5s %5s %5s %5s | %-11s | %s' % (
+        'set', 'L', 'id', 'source', 'photo->frame', 'fam', 'med', 'nbr', 'halo', 'bg', 'photo med/nb', 'verdict'))
+    for s in sets:
+        base = os.path.join(a.objects, s)
+        j = read_lodm(base + '.lodm')['array']
+        fw, fh = j['frame']
+        for li, L in enumerate(j['layers']):
+            cid = L['id'].lower()
+            N = decode_slice_mip0(base + '_n.DDS', li, a.work, a.texconv)
+            cpath, cs = coverage_slice(base, j, li)
+            C = decode_slice_mip0(cpath, cs, a.work, a.texconv)
+            st = sheet_stats(N, C)
+            side = os.path.join(a.cards, cid + '.txt')
+            pm = pn = float('nan')
+            tw, th = fw, fh
+            if os.path.isfile(side):
+                tw, th = photo_frame(side)
+                pst = sheet_stats(np.asarray(Image.open(os.path.join(a.cards, cid + '_oct_normal.png')).convert('RGBA')),
+                                  np.asarray(Image.open(os.path.join(a.cards, cid + '_oct_albedo.png')).convert('RGBA')))
+                pm, pn = pst['med'], pst['nbr']
+            resized = (tw, th) != (fw, fh)
+            soft = st['med'] < a.min_med or st['nbr'] < a.min_nbr
+            verdict = ('SUSPECT' if soft else 'ok') + (' resized' if resized else '')
+            print('%-22s %2d %-9s %-34s %-17s %-6s | %5.1f %5.1f %5.1f %5.1f | %5.1f/%5.1f | %s' % (
+                s.split('.')[-1], li, cid, os.path.basename(L.get('source', '?'))[:34], '%dx%d->%dx%d' % (tw, th, fw, fh),
+                L.get('family', 'pbr'), st['med'], st['nbr'], st['halo'], st['bg'], pm, pn, verdict))
+            rows.append(dict(set=s, layer=li, id=cid, source=L.get('source', '?'), photo=[tw, th], frame=[fw, fh],
+                             family=L.get('family', 'pbr'), resized=resized, photo_med=pm, photo_nbr=pn, **st))
+    if a.json:
+        with open(a.json, 'w', encoding='utf-8') as f:
+            json.dump(rows, f, indent=1)
+    sus = [r for r in rows if r['med'] < a.min_med or r['nbr'] < a.min_nbr]
+    print('END SURVEY sets=%d layers=%d resized=%d suspect=%d (suspect and resized %d)' % (
+        len(sets), len(rows), sum(r['resized'] for r in rows), len(sus), sum(r['resized'] for r in sus)))
+    return 0
+
+
+def encode_bc3(arr, work, tag, mips, texconv):
+    """The repack's BC3 command (encode_slice_texconv with BC3_UNORM), the same switches."""
+    png = os.path.join(work, tag + '.png')
+    dds = os.path.join(work, tag + '.dds')
+    Image.fromarray(arr, 'RGBA').save(png)
+    r = subprocess.run([texconv, '-f', 'BC3_UNORM', '-m', str(mips), '-o', work, '-y', '-nologo', png],
+                       capture_output=True, text=True, creationflags=NOWIN)
+    assert r.returncode == 0 and os.path.isfile(dds), 'texconv failed %s: %s %s' % (tag, r.stdout, r.stderr)
+    b = open(dds, 'rb').read()
+    return b[148 if b[84:88] == b'DX10' else 128:]
+
+
+def rgba8_layout(raw):
+    assert raw[:4] == b'DDS ' and raw[84:88] == b'DX10'
+    h, w = struct.unpack_from('<II', raw, 12)
+    mips = max(1, struct.unpack_from('<I', raw, 28)[0])
+    dxgi, _dim, _misc, arr = struct.unpack_from('<IIII', raw, 128)
+    assert dxgi == 28, 'rvaos dxgi %d' % dxgi
+    sizes = [max(1, w >> m) * max(1, h >> m) * 4 for m in range(mips)]
+    per = sum(sizes)
+    assert len(raw) == HDR + per * arr
+    return w, h, mips, arr, sizes, per
+
+
+def rvaos_chain(mip0, old_blob, w, h, mips):
+    """The repack's RGBA8 mip chain (2x2 box, +2 >> 2) of the new R, B, A; G (sky visibility, filled by the SKYVIS
+    post-pass) is copied verbatim from the installed slice at every mip."""
+    out = bytearray()
+    cur = mip0.astype(np.uint16)
+    off = 0
+    for m in range(mips):
+        mw, mh = max(1, w >> m), max(1, h >> m)
+        old = np.frombuffer(old_blob, np.uint8, mw * mh * 4, off).reshape(mh, mw, 4)
+        lvl = np.ascontiguousarray(cur, np.uint8).copy()
+        lvl[..., 1] = old[..., 1]
+        out += lvl.tobytes()
+        off += mw * mh * 4
+        if m + 1 < mips:
+            cur = (cur[0::2, 0::2] + cur[0::2, 1::2] + cur[1::2, 0::2] + cur[1::2, 1::2] + 2) >> 2
+    return bytes(out)
+
+
+def refit_layer(cards, cid, legacy, fw, fh):
+    """One layer at the set's frame from its photos: albedo, normal, mask, then the repack's own finish
+    (dilate everything against the new coverage, repair height). Returns mip-0 albedo, normal, rvaos (G=255)."""
+    side = os.path.join(cards, cid + '.txt')
+    tw, th = photo_frame(side)
+    alb = np.asarray(Image.open(os.path.join(cards, cid + '_oct_albedo.png')).convert('RGBA'))
+    nrm = np.asarray(Image.open(os.path.join(cards, cid + '_oct_normal.png')).convert('RGBA'))
+    rm = np.asarray(Image.open(os.path.join(cards, cid + ('_oct_gsaos.png' if legacy else '_oct_rmaos.png'))).convert('RGBA'))
+    cov = alb[..., 3].copy()
+    alb2 = fit_plain(alb, cov, tw, th, fw, fh, True)
+    nrm2 = fit_sheet(nrm, cov, tw, th, fw, fh)
+    rm2 = fit_plain(rm, cov, tw, th, fw, fh, False)
+    ca = alb2[..., 3].copy()
+    nrm2 = dilate_frames(nrm2, ca, fw, fh)
+    rm2 = dilate_frames(rm2, ca, fw, fh)
+    alb2 = dilate_frames(alb2, ca, fw, fh, keep_alpha=True)
+    nrm2 = repair_oct_height(nrm2, alb2[..., 3], fw, fh)
+    rv = rm2.copy()
+    if legacy:
+        rv[..., 0] = 255 - rm2[..., 0]
+    rv[..., 1] = 255
+    return (tw, th), alb2, nrm2, rv
+
+
+def cmd_refit(a):
+    """Refit the named layers (default: every layer whose photo frame differs from the set's frame) into every
+    file of the set: `_n` (BC7), the colour sheet(s) `_bc` and/or `_d` (BC3; a mixed set keeps a pbr layer in
+    both), `_rvaos` (RGBA8, G kept). Writes the changed files into --stage; every other slice stays verbatim."""
+    j = read_lodm(a.set + '.lodm')['array']
+    fw, fh = j['frame']
+    N = len(j['layers'])
+    if a.layers in (None, '', 'resized'):
+        layers = [li for li, L in enumerate(j['layers'])
+                  if photo_frame(os.path.join(a.cards, L['id'].lower() + '.txt')) != (fw, fh)]
+    else:
+        layers = [int(x) for x in a.layers.split(',')]
+    if not layers:
+        print('END REFIT %s nothing to refit' % os.path.basename(a.set))
+        return 0
+    os.makedirs(a.stage, exist_ok=True)
+    os.makedirs(a.work, exist_ok=True)
+    files = {}
+
+    def load(suffix):
+        if suffix not in files:
+            raw = open(a.set + suffix, 'rb').read()
+            lay = rgba8_layout(raw) if suffix == '_rvaos.DDS' else dds_layout(raw)
+            per, arr = (lay[5], lay[3]) if suffix == '_rvaos.DDS' else (lay[6], lay[4])
+            files[suffix] = dict(raw=raw, lay=lay, per=per, arr=arr,
+                                 blobs=[raw[HDR + s * per:HDR + (s + 1) * per] for s in range(arr)], touched=set())
+        return files[suffix]
+
+    def colour_targets(li):
+        """Every (file, slice) that holds layer li's colour."""
+        L = j['layers'][li]
+        fam = L.get('family', 'pbr')
+        famn = sum(1 for x in j['layers'] if x.get('family', 'pbr') == fam)
+        out = []
+        for suf in ('_bc.DDS', '_d.DDS'):
+            if not os.path.isfile(a.set + suf):
+                continue
+            f = load(suf)
+            if f['arr'] == N:
+                out.append((suf, li))
+            elif suf == '_bc.DDS' and fam == 'pbr' and f['arr'] == famn:
+                out.append((suf, int(L['familyLayer'])))
+            elif suf == '_d.DDS' and fam == 'legacy' and f['arr'] == famn:
+                out.append((suf, int(L['familyLayer'])))
+        assert out, 'layer %d: no colour slice found' % li
+        return out
+
+    fn, fr = load('_n.DDS'), load('_rvaos.DDS')
+    assert fn['arr'] == N and fr['arr'] == N
+    w, h, mips = fn['lay'][0], fn['lay'][1], fn['lay'][2]
+    for li in layers:
+        L = j['layers'][li]
+        cid = L['id'].lower()
+        legacy = L.get('family', 'pbr') == 'legacy'
+        (tw, th), alb, nrm, rv = refit_layer(a.cards, cid, legacy, fw, fh)
+        assert alb.shape[:2] == (h, w), (alb.shape, (h, w))
+        for nm, im in (('alb', alb), ('nrm', nrm), ('rvaos', rv)):
+            Image.fromarray(im, 'RGBA').save(os.path.join(a.work, '%s_s%d.png' % (nm, li)))
+        fn['blobs'][li] = encode_bc7(nrm, a.work, 'n_%d' % li, mips, a.texconv)
+        fn['touched'].add(li)
+        cblob = encode_bc3(alb, a.work, 'c_%d' % li, mips, a.texconv)
+        tg = colour_targets(li)
+        for suf, s in tg:
+            f = files[suf]
+            assert len(cblob) == f['per']
+            f['blobs'][s] = cblob
+            f['touched'].add(s)
+        fr['blobs'][li] = rvaos_chain(rv, fr['blobs'][li], w, h, mips)
+        fr['touched'].add(li)
+        print('layer %d %s %s %s: photo %dx%d -> frame %dx%d; colour into %s' % (
+            li, cid, os.path.basename(L.get('source', '?')), 'legacy' if legacy else 'pbr', tw, th, fw, fh,
+            ' '.join('%s[%d]' % (s_, k) for s_, k in tg)))
+    ok = True
+    for suf, f in sorted(files.items()):
+        if not f['touched']:
+            continue
+        new = f['raw'][:HDR] + b''.join(f['blobs'])
+        assert len(new) == len(f['raw'])
+        kept = [s for s in range(f['arr']) if s not in f['touched']]
+        same = all(new[HDR + s * f['per']:HDR + (s + 1) * f['per']] == f['raw'][HDR + s * f['per']:HDR + (s + 1) * f['per']]
+                   for s in kept)
+        changed = [s for s in sorted(f['touched'])
+                   if new[HDR + s * f['per']:HDR + (s + 1) * f['per']] != f['raw'][HDR + s * f['per']:HDR + (s + 1) * f['per']]]
+        if suf == '_rvaos.DDS':  # G verbatim at every mip of every touched slice
+            for s in f['touched']:
+                o = np.frombuffer(f['raw'], np.uint8, f['per'], HDR + s * f['per']).reshape(-1, 4)
+                n_ = np.frombuffer(new, np.uint8, f['per'], HDR + s * f['per']).reshape(-1, 4)
+                same = same and bool((o[:, 1] == n_[:, 1]).all())
+        dst = os.path.join(a.stage, os.path.basename(a.set) + suf)
+        with open(dst, 'wb') as fo:
+            fo.write(new)
+        print('  %-10s touched %s changed %s kept_verbatim %s%s' % (
+            suf, sorted(f['touched']), changed, 'ok' if same else 'FAIL', ' (G kept)' if suf == '_rvaos.DDS' else ''))
+        ok = ok and same
+    print('END REFIT %s layers=%s %s' % (os.path.basename(a.set), layers, 'ok' if ok else 'FAIL'))
+    return 0 if ok else 1
+
+
 def cmd_fit(a):
     j = read_lodm(a.set + '.lodm')['array']
     fw, fh = j['frame']
@@ -208,18 +480,7 @@ def cmd_fit(a):
     blobs = [raw[HDR + s * per:HDR + (s + 1) * per] for s in range(arr)]
 
     def color_slice(li):
-        """The layer's coverage sheet and slice. A mixed set holds `_bc` for its pbr layers only (indexed by
-        familyLayer) and `_d` for all N or for its legacy layers: decide by each file's own slice count."""
-        L = j['layers'][li]
-        fam = L.get('family', 'pbr')
-        path = a.set + ('_bc.DDS' if fam == 'pbr' and os.path.isfile(a.set + '_bc.DDS') else '_d.DDS')
-        n_slices = dds_layout(open(path, 'rb').read())[4]
-        if n_slices == arr:
-            return path, li
-        if n_slices == sum(1 for x in j['layers'] if x.get('family', 'pbr') == fam):
-            return path, int(L['familyLayer'])
-        raise SystemExit('layer %d: %s has %d slices, neither %d layers nor the %s family count' % (
-            li, path, n_slices, arr, fam))
+        return coverage_slice(a.set, j, li)
     for li in layers:
         L = j['layers'][li]
         cid = L['id'].lower()
@@ -330,9 +591,24 @@ def main():
     f.add_argument('--stage', required=True)
     f.add_argument('--work', required=True)
     f.add_argument('--texconv', default=TEXCONV)
+    v = sub.add_parser('survey')
+    v.add_argument('--objects', required=True)
+    v.add_argument('--cards', required=True)
+    v.add_argument('--work', required=True)
+    v.add_argument('--json')
+    v.add_argument('--min-med', type=float, default=35.0)
+    v.add_argument('--min-nbr', type=float, default=20.0)
+    v.add_argument('--texconv', default=TEXCONV)
+    r = sub.add_parser('refit')
+    r.add_argument('--set', required=True)
+    r.add_argument('--cards', required=True)
+    r.add_argument('--layers', default='resized')
+    r.add_argument('--stage', required=True)
+    r.add_argument('--work', required=True)
+    r.add_argument('--texconv', default=TEXCONV)
     sub.add_parser('selftest')
     a = ap.parse_args()
-    return cmd_fit(a) if a.cmd == 'fit' else selftest()
+    return {'fit': cmd_fit, 'survey': cmd_survey, 'refit': cmd_refit}.get(a.cmd, lambda _a: selftest())(a)
 
 
 if __name__ == '__main__':

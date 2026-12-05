@@ -1,3 +1,26 @@
+## IMPNRM2 (2026-12-05): card_fit.py refits every resized card layer in every sheet (normal, colour, mask), surveys the corpus
+
+No exe change. bungo: "leaves on impostors need to be visible from a distance and not soft blobs". The game samples
+the card sheets at mip 0 only (F4FS FarDraw.hlsl CardSample, SampleLevel(..., 0)), so the soft blobs were mip-0
+content: the 11-27 repack's per-channel bilinear resize hit the colour, coverage and mask sheets as well as `_n`.
+- `card_fit.py survey --objects <dir> --cards <photos>`: every layer of every `<ws>.LodgenCards.*` set, its shipped
+  `_n` stats against its coverage slice (sheetstat metrics), the native photo's stats, resized or not, SUSPECT under
+  35 deg median / 20 deg neighbour. Commonwealth before: 31 of 79 suspect, 27 of them resized.
+- `card_fit.py refit --set <base> --cards <photos>` (default: every layer whose photo frame differs from the set's):
+  the photographer's area box, frame-local and coverage-weighted, on all three photos; albedo alpha is the plain area
+  mean (the AA box), the normal renormalised; then the repack's own dilation + height repair against the NEW coverage.
+  Writes `_n` (BC7), the colour sheet(s) (BC3; a mixed set's pbr layer goes into both `_bc[familyLayer]` and `_d[li]`)
+  and `_rvaos` (RGBA8, the repack's mip chain, G = SKYVIS sky copied verbatim at every mip). Every other slice verbatim.
+- Control: refit of two unresized layers (128x512 6 legacy, 7 pbr) reproduces `_bc`, `_d`, `_rvaos` byte for byte and
+  `_n` within 1 count on 34 texels whose 8-bit xy is over unit length (renormalised).
+- Rebaked and installed (game down, 31 files backed up md5-checked to E:/trash/impnrm2_cards_backup and the lane
+  notes): 128x512, 256x1024, 256x512, 384x1024, 512x1024, 512x512, 640x1024, 768x1024, 896x1024 (29 layers).
+  Resized layers: median 22.6-41.8 -> 33.2-43.4, neighbour 12.7-31.5 -> 16.4-41.1, halo median 7-16 -> 42-69,
+  background median mostly 6-8 -> 48-66 (dilated from the leaves, not grey); colour fringe
+  (halo / interior luminance) 0.28-0.46 -> 0.88-1.06; cut coverage unchanged (+-0.008). After: 11 suspect, 7 resized
+  (Maple01 Green/Orange/Red, Maple02 x4: their own photos read 17.7-19.1 neighbour) and 4 unresized layers that match
+  their photos (Elm x3, Aspen01). Not checked in game. The repack script is unchanged and would undo this on a rerun.
+
 ## IMPNRM1 (2026-12-05): tools/card_fit.py fits a re-photographed card into a smaller set frame without flattening its normals
 
 No exe change. Gate: `python tools/card_fit.py selftest` -> new law exact (median 46.68 = truth, mean error 0.00 deg),
