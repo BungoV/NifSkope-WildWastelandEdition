@@ -1,3 +1,29 @@
+## LODSSS1 (2026-12-05): NifSkope mesh LOD sheets: `_gsaos.A` is the source material's subsurface map, not alpha-test
+
+Built and gated; the Commonwealth sheets in the mod folder were rewritten (A only) and checked live on disk, not in game.
+
+- The texture-arrays bake wrote `_gsaos.A` (the subsurface weight) as 255 for every source an alpha-tested shape used and 0
+  for the rest, so the electrical tower got full subsurface and the leaves got it everywhere. It now copies the source
+  material's own subsurface map texel by texel, at the same mapping as the colour: a PBRM `primarySubsurface` map's R
+  (route through `pbrmResolve`, as the mask resolver), or a source `.lodm`'s mask A. A source with no map writes 0.
+  Alpha-test plays no part (`lodgenSubsurfacePlane`, src/features/far-lod/lodgen.cpp). The emissive glow rule still reads
+  alpha-test, unchanged.
+- The bake report gains `subsurface: N source(s) from a PBRM map, N from a .lodm, N unreadable (0), N without a map (0; N
+  of them alpha-tested)`, and stderr names each map used.
+- New question `lodgen --sss-planes LIST --sss-planes-out DIR` writes the plane the bake would write for each listed
+  source (`<w> <h> <name> <tex0|-> <source>`) by the same function, so a post-pass over installed sheets takes its bytes
+  from the bake's own code.
+- Gates: on a Sanctuary `--arrays` bake (-20 24 -19 25, MO2 profile) the old exe (53a4f2c0) and the new one agree byte
+  for byte on every other file (19 of 19) and on every `_gsaos` header and colour half; the new alpha equals the
+  post-pass encoder fed by `--sss-planes` on 19 of 19 layers at every mip. On the installed Commonwealth sheets the old
+  alpha is reproduced exactly from the old law on 155 of 155 layers (control). 90-100% of the subsurface texels sit on
+  covered colour texels, against 9-62% with the plane flipped.
+- Commonwealth, installed: 20 slices carry a map (BNS trees 512x512 0-16, ElmBranchesLOD 512x512 19, FIR branches
+  256x256 34, RedPine branches 256x256 36); 135 are 0 everywhere, among them the electrical tower (256x256 50: was 255,
+  now 0/0/0) and the vanilla trees with no PBRM. A full rebake will also merge 6 layer pairs that only alpha-test told
+  apart, so its layer indices move.
+- Docs: LODGEN_IMPOSTOR_SPEC.md and LODGEN_TEXTURE_ARRAYS.md state the new law.
+
 ## VKBLOOM1 (2026-11-12): the Fusion Shaders bloom and the exposure measure join the tone pass on Vulkan (WW_VKVIEW=1)
 
 Changed, not built, not checked live. Offline: tests/vkframe/toneview.sh gained a BLOOM arm (GL's own bloom chain and

@@ -86,7 +86,7 @@ The channel roles are the `.lodm` family contract
 |---|---|---|
 | `_d` / `_bc` | the source's colour with its own alpha | the source `.lodm`'s base colour |
 | `_n` | the source normal's **X and Y**; height **NEUTRAL (128)**; sway **0** | the source `.lodm`'s normal; blue = height only when it says `heightInBlue` |
-| `_gsaos` / `_rmaos` | gloss = smoothness × the vanilla `_s` map's G; specular = the map's R (the normal's alpha without a map) × the specular strength; **AO neutral (255)**; subsurface mask **1** for a source an alpha-tested shape uses | the source `.lodm`'s third texture **raw**; mask as legacy |
+| `_gsaos` / `_rmaos` | gloss = smoothness × the vanilla `_s` map's G; specular = the map's R (the normal's alpha without a map) × the specular strength; **AO neutral (255)**; subsurface (A) = the source material's own subsurface map texel by texel (PBRM `primarySubsurface` R, or a source `.lodm`'s mask A), **0** without one; alpha-test plays no part (LODSSS1) | the source `.lodm`'s third texture **raw**; A as legacy |
 | `_g` / `_e` | the colour × its own alpha × the **source's emissive colour**, where the shape is not alpha-tested; **black** where it is; **black** where the emissive colour is black — which is every measured vanilla LOD material | the source `.lodm`'s `emissive` **raw**; black when it names none |
 
 **Height and sway are neutral on a mesh layer, and AO is neutral, on purpose.** A

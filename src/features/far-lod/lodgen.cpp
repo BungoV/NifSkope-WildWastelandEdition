@@ -5526,7 +5526,8 @@ static void lodgenCardMaskToRvaos( std::vector<quint32> & px, bool pbr )
  *     per vertex), `_gsaos` = gloss (smoothness x the vanilla `_s` map's G),
  *     specular (the map's R, the normal's alpha without one, x the specular
  *     strength), AO neutral (the chunk carries it per vertex), subsurface
- *     mask 1 for a source an alpha-tested shape uses, and `_g` the EMISSIVE:
+ *     mask = the source material's own subsurface map, texel by texel
+ *     (lodgenSubsurfacePlane; 0 without one), and `_g` the EMISSIVE:
  *     the vanilla glow rule, the diffuse times its own alpha where the shape
  *     is not alpha-tested and black where it is, BC1. Sheets `_d/_gsaos/_g`.
  *   - PBR, from a source `.lodm` of family pbr (lodmSourceCandidate): `_bc`
@@ -5581,6 +5582,148 @@ static bool lodgenEmissiveShipsBlack( const std::vector<std::vector<quint32>> & 
 		}
 	}
 	return true;
+}
+
+/*! THE SUBSURFACE BYTE of a mesh-LOD sheet (`_gsaos.A` / `_rmaos.A`), lane LODSSS1,
+ *  bungo 2026-12-05: "subsurface is a per-texel material input. Only areas white on
+ *  the source material's subsurface mask get it; a material with no subsurface map
+ *  is 0 everywhere. Alpha-test must play no part." One plane of w x h bytes, sampled
+ *  at the colour's texel centres with the same mip rule as the normal and the mask:
+ *   - a source `.lodm` that names its third texture: that texture's A (lodmfile.h:
+ *     the third texture's A is the subsurface mask);
+ *   - else the source's PBRM, found by the ONE resolver (as lodgenResolveMaterialMask
+ *     finds it), with an enabled `primarySubsurface` map: the map's R (the _SSS maps
+ *     are R8, which the loader decodes to (r, r, r, 1));
+ *   - else 0 on every texel. A map that is named but cannot be read is 0 too.
+ *  Before this lane the byte was 255 on every texel of a layer any alpha-tested
+ *  shape used and 0 elsewhere, which gave the steel power pylon leaf transmission.
+ *  `kind`: 0 none, 1 PBRM map, 2 .lodm third texture, 3 named but unreadable.
+ *  Returns the path read (or the unreadable one named); empty for kind 0. */
+static QString lodgenSubsurfacePlane( const QString & dataRoot, const QString & material, const QString & tex0,
+	int w, int h, QHash<QString, DDSTexture16 *> & texCache, std::vector<quint8> & plane, int * kind )
+{
+	plane.assign( size_t( qMax( 0, w ) ) * size_t( qMax( 0, h ) ), 0 );
+	if ( kind )
+		*kind = 0;
+	QString from;
+	int channel = 0, k = 0;
+	{
+		const QString cand = lodmSourceCandidate( material, tex0 );
+		QString rel = cand;
+		rel.replace( QChar( '\\' ), QChar( '/' ) );
+		QByteArray bytes;
+		if ( !rel.isEmpty() && lodgenReadAsset( dataRoot, rel, "materials", ".lodm", bytes ) ) {
+			const LodmMaterial lm = lodmParse( bytes );
+			if ( lm.ok && !lm.mask.isEmpty() ) {
+				from = lm.mask;
+				channel = 3;
+				k = 2;
+			}
+		}
+	}
+	if ( k == 0 ) {
+		PbrmResolveInput rin;
+		rin.material = material;
+		rin.cutAuthoringPath = true;
+		rin.sibling = true;
+		rin.fo76 = false;
+		rin.stemDiffuse = tex0;
+		auto reader = [&dataRoot]( const QString & path, QByteArray & bytes ) -> bool {
+			QString rel = path;
+			rel.replace( QChar( '\\' ), QChar( '/' ) );
+			if ( rel.startsWith( QStringLiteral( "Materials/" ) ) )
+				rel.replace( 0, 1, QChar( 'm' ) );
+			return lodgenReadAsset( dataRoot, rel, "materials", ".pbrm", bytes );
+		};
+		const PbrmResolveResult rr = pbrmResolve( rin, reader );
+		const PbrmMaterial::Slot & ss = rr.material.subsurface;
+		if ( rr.route != PbrmRoute::Legacy && ss.enabled && ss.pathValid && !ss.lookupPath.isEmpty() ) {
+			from = ss.lookupPath;
+			channel = 0;
+			k = 1;
+		}
+	}
+	if ( k == 0 )
+		return QString();
+	const DDSTexture16 * t = lodgenLoadTexture( dataRoot, from, texCache );
+	if ( !t || w <= 0 || h <= 0 ) {
+		if ( kind )
+			*kind = 3;
+		return from;
+	}
+	const float mip = qBound( 0.0f, std::log2( qMax( 1.0f, float( t->getWidth() ) / w ) ), float( t->getMaxMipLevel() ) );
+	for ( int y = 0; y < h; y++ ) {
+		for ( int x = 0; x < w; x++ ) {
+			const float u = ( float( x ) + 0.5f ) / w, v = ( float( y ) + 0.5f ) / h;
+			const FloatVector4 s = t->getPixelT( u, v, mip );
+			plane[size_t( y ) * w + x] = quint8( qBound( 0, int( s[channel] * 255.0f + 0.5f ), 255 ) );
+		}
+	}
+	if ( kind )
+		*kind = k;
+	return from;
+}
+
+bool lodgenSubsurfacePlanes( const QString & dataRoot, const QString & listPath, const QString & outDir,
+	QStringList * lines, QString * error )
+{
+	QFile lf( listPath );
+	if ( !lf.open( QIODevice::ReadOnly | QIODevice::Text ) ) {
+		if ( error )
+			*error = QStringLiteral( "could not read %1" ).arg( listPath );
+		return false;
+	}
+	QDir().mkpath( outDir );
+	QHash<QString, DDSTexture16 *> texCache;
+	bool ok = true;
+	while ( !lf.atEnd() ) {
+		const QString line = QString::fromUtf8( lf.readLine() ).trimmed();
+		if ( line.isEmpty() || line.startsWith( QChar( '#' ) ) )
+			continue;
+		// <w> <h> <name> <tex0|-> <source key...>: the bake's src.tex0 (the arrays sidecar's `color`
+		// column on a legacy layer) and its source key; a key that names a material is the material,
+		// else the source has none and the key is the diffuse
+		const QStringList t = line.split( QChar( ' ' ), Qt::SkipEmptyParts );
+		if ( t.size() < 5 ) {
+			ok = false;
+			if ( lines )
+				lines->append( QStringLiteral( "sss-bad-line %1" ).arg( line ) );
+			continue;
+		}
+		const int w = t[0].toInt(), h = t[1].toInt();
+		const QString name = t[2], tex0 = t[3] == QLatin1String( "-" ) ? QString() : t[3];
+		const QString key = t.mid( 4 ).join( QChar( ' ' ) );
+		const QString lower = key.toLower();
+		const bool isMaterial = lower.endsWith( QLatin1String( ".bgsm" ) ) || lower.endsWith( QLatin1String( ".bgem" ) )
+			|| lower.endsWith( QLatin1String( ".pbrm" ) );
+		std::vector<quint8> plane;
+		int kind = 0;
+		const QString from = lodgenSubsurfacePlane( dataRoot, isMaterial ? key : QString(), isMaterial ? tex0 : key,
+			w, h, texCache, plane, &kind );
+		QFile of( outDir + QStringLiteral( "/" ) + name + QStringLiteral( ".r8" ) );
+		if ( !of.open( QIODevice::WriteOnly ) || of.write( reinterpret_cast<const char *>( plane.data() ), qint64( plane.size() ) ) != qint64( plane.size() ) ) {
+			ok = false;
+			if ( lines )
+				lines->append( QStringLiteral( "sss-write-failed %1" ).arg( name ) );
+			continue;
+		}
+		int mn = 255, mx = 0;
+		double sum = 0.0;
+		for ( quint8 b : plane ) {
+			mn = qMin( mn, int( b ) );
+			mx = qMax( mx, int( b ) );
+			sum += b;
+		}
+		if ( plane.empty() )
+			mn = 0;
+		if ( lines )
+			lines->append( QStringLiteral( "sss %1 kind %2 min %3 mean %4 max %5 from %6" ).arg( name ).arg( kind )
+				.arg( mn ).arg( plane.empty() ? 0.0 : sum / double( plane.size() ), 0, 'f', 3 ).arg( mx )
+				.arg( from.isEmpty() ? QStringLiteral( "-" ) : from ) );
+	}
+	for ( DDSTexture16 * tx : texCache )
+		delete tx;
+	return ok;
 }
 
 bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dataRoot,
@@ -5676,6 +5819,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	QMap<QString, ArrayClass> classes;               // "family|WxH" -> class (QMap: stable order)
 	QHash<QString, DDSTexture16 *> texCache;
 	int unreadable = 0, lodmLayers = 0, ownEmitSources = 0, mergedLayers = 0;
+	// lane LODSSS1: where each source's subsurface byte came from, per SOURCE (before the merge)
+	int sssFromPbrm = 0, sssFromLodm = 0, sssUnreadable = 0, sssNone = 0, sssAlphaTestedNone = 0;
 	// gate-only way back: one layer per spelling, as before
 	const bool dedupeLayers = wwEnv( "WW_LODGEN_NO_LAYER_DEDUPE" ).isEmpty();
 	for ( auto it = sources.constBegin(); it != sources.constEnd(); ++it ) {
@@ -5724,7 +5869,28 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			ownEmitSources++;
 		const float emissiveScale = lodmEmissive ? lm.emissiveScale : vanillaScale;
 		const bool glowRule = !pbr && !src.alphaTested && !lodmEmissive && colorEmits;
-		const quint32 mask = src.alphaTested ? 0xFFU : 0U;
+		/* THE SUBSURFACE BYTE (lane LODSSS1): the source material's own map, texel by
+		 * texel, 0 without one. Alpha-test plays no part (lodgenSubsurfacePlane). */
+		std::vector<quint8> sssPlane;
+		int sssKind = 0;
+		const QString sssFrom = lodgenSubsurfacePlane( dataRoot, src.material, src.tex0, w, h, texCache, sssPlane, &sssKind );
+		if ( sssKind == 1 )
+			sssFromPbrm++;
+		else if ( sssKind == 2 )
+			sssFromLodm++;
+		else if ( sssKind == 3 )
+			sssUnreadable++;
+		else {
+			sssNone++;
+			if ( src.alphaTested )
+				sssAlphaTestedNone++;
+		}
+		if ( sssKind == 3 )
+			fprintf( stderr, "lodgen: arrays: %s subsurface map %s unreadable, written 0\n",
+				it.key().toLocal8Bit().constData(), sssFrom.toLocal8Bit().constData() );
+		else if ( sssKind != 0 )
+			fprintf( stderr, "lodgen: arrays: %s subsurface from %s\n",
+				it.key().toLocal8Bit().constData(), sssFrom.toLocal8Bit().constData() );
 		const float smooth = qBound( 0.0f, src.smoothness, 1.0f );
 		const float mult = src.specMult > 0.0f ? src.specMult : 1.0f;
 		auto b8 = []( float f ) { return quint32( qBound( 0, int( f * 255.0f + 0.5f ), 255 ) ); };
@@ -5765,7 +5931,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 					// THE ONE GLOSS LAW (lodgen.h).
 					r = b8( lodgenLegacyGloss( smooth, sG ) ); g = b8( qMin( 1.0f, sR * mult ) ); bl = 255U;
 				}
-				rm[size_t( y ) * w + x] = ( mask << 24 ) | ( r << 16 ) | ( g << 8 ) | bl;
+				rm[size_t( y ) * w + x] = ( quint32( sssPlane[size_t( y ) * w + x] ) << 24 ) | ( r << 16 ) | ( g << 8 ) | bl;
 				/* The emissive. A source .lodm's texture, raw. Otherwise the
 				 * VANILLA LOD GLOW RULE: a vanilla LOD chunk shape carries
 				 * Own-Emit with a black emissive colour and no glow slot, and
@@ -5995,6 +6161,10 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		*report += QString( "; %1 duplicate layer(s) merged (identical texels)" ).arg( mergedLayers );
 	if ( report && blackEmissiveDropped > 0 )
 		*report += QString( "; %1 black emissive sheet(s) not written" ).arg( blackEmissiveDropped );
+	if ( report )
+		*report += QString( "; subsurface: %1 source(s) from a PBRM map, %2 from a .lodm, %3 unreadable (0),"
+			" %4 without a map (0; %5 of them alpha-tested)" )
+			.arg( sssFromPbrm ).arg( sssFromLodm ).arg( sssUnreadable ).arg( sssNone ).arg( sssAlphaTestedNone );
 	return true;
 }
 

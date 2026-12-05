@@ -1024,6 +1024,16 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dataRoot,
 	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error );
 
+/*! The mesh-LOD sheets' subsurface byte, alone (lane LODSSS1): for every line
+ * `<w> <h> <name> <tex0|-> <source key>` of listPath (tex0 = the source's diffuse,
+ * the sidecar's `color` column), the w x h plane the arrays bake
+ * writes into `_gsaos.A` for that source, by the SAME function, into
+ * outDir/<name>.r8. One `sss <name> kind <k> min mean max from <path>` line per
+ * plane (kind 0 none, 1 PBRM map, 2 .lodm, 3 unreadable). A key ending in
+ * .bgsm/.bgem/.pbrm is a material, any other a diffuse. */
+bool lodgenSubsurfacePlanes( const QString & dataRoot, const QString & listPath, const QString & outDir,
+	QStringList * lines, QString * error );
+
 // Merge each chunk's shapes down to one per material the engine can tell apart (name, the ten texture slots,
 // alpha, shader flags and constants, vertex descriptor, and the array set its `A` line names), AFTER the
 // arrays and the atlas: vanilla chunks hold three shapes, ours held ten before this.

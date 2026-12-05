@@ -8418,6 +8418,8 @@ int nifskopeCliMain( const QStringList & args )
 	bool lgLodtVerify = false;
 	bool lgRefreshAo = false;
 	QString lgDumpLand;
+	// lane LODSSS1: the arrays' subsurface planes alone, by the bake's own function
+	QString lgSssPlanes, lgSssPlanesOut;
 	// the painted area, per cell, from the master's LAND records
 	QString lgDumpLayers;
 	QString lgDumpShapes;
@@ -9025,6 +9027,8 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--water-velocities" ) ) gLodlWater.velocityPlugin = next();
 		else if ( t == QLatin1String( "--water-report" ) ) gLodlWater.reportPath = next();
 		else if ( t == QLatin1String( "--dump-land" ) ) lgDumpLand = next();
+		else if ( t == QLatin1String( "--sss-planes" ) ) lgSssPlanes = next();
+		else if ( t == QLatin1String( "--sss-planes-out" ) ) lgSssPlanesOut = next();
 		else if ( t == QLatin1String( "--dump-layers" ) ) lgDumpLayers = next();
 		else if ( t == QLatin1String( "--dump-shapes" ) ) lgDumpShapes = next();
 		else if ( t == QLatin1String( "--heightmap-size" ) ) {
@@ -9697,6 +9701,24 @@ int nifskopeCliMain( const QStringList & args )
 			out() << "files: " << files.size() << Qt::endl;
 			for ( const QString & f : files )
 				out() << "file: " << f << Qt::endl;
+		}
+		/* --sss-planes LIST --sss-planes-out DIR (lane LODSSS1): the subsurface byte the
+		 * arrays bake writes for each listed source, by lodgenSubsurfacePlane itself, so a
+		 * post-pass over installed sheets takes its bytes from the bake's own code. */
+		if ( !lgSssPlanes.isEmpty() ) {
+			QStringList lines;
+			QString serr;
+			const bool sok = lodgenSubsurfacePlanes(
+				lgDataRoot.isEmpty() ? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : lgDataRoot,
+				lgSssPlanes, lgSssPlanesOut.isEmpty() ? QStringLiteral( "." ) : lgSssPlanesOut, &lines, &serr );
+			for ( const QString & l : lines )
+				out() << l << Qt::endl;
+			if ( !serr.isEmpty() )
+				err() << "error: " << serr << Qt::endl;
+			out() << "sss-planes: " << ( sok ? "ok" : "FAILED" ) << Qt::endl;
+			out().flush();
+			err().flush();
+			return sok ? 0 : 1;
 		}
 		if ( !lgProbe.isEmpty() ) {
 			QString entry, kind, path;
