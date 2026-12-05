@@ -205,6 +205,15 @@ quint64 fnvStr( quint64 h, const QString & s )
 	return lodoFnv1a64( b.constData(), size_t( b.size() ), h );
 }
 
+/*! Every material the .lodo library names, as the arrays stage reads a source
+ *  (12-05, the grey far objects: a swap variant's material is only ever in the
+ *  library, never in a chunk, so the arrays pass before the write never saw it). */
+std::vector<LodgenArraySource> & nativeArraySources()
+{
+	static std::vector<LodgenArraySource> v;
+	return v;
+}
+
 //! The material key the chunk builder buckets by (lodgen.cpp, `ObjBucket & bucket = buckets[...]`).
 QString materialKey( const NativeSrcShape & s )
 {
@@ -1059,6 +1068,11 @@ bool nativeObjectCensus( const EsmWorld & world, std::vector<quint32> * baseIdsO
 }
 
 } // namespace
+
+const std::vector<LodgenArraySource> & lodgenNativeArraySources()
+{
+	return nativeArraySources();
+}
 
 /* ---------------------------------------------------------------- arming */
 
@@ -2476,6 +2490,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 		}
 		quint64 modelHash = Q_UINT64_C( 0xCBF29CE484222325 );
 		QMap<QString, LodoMaterial> materialRows;          // key -> row (layer unassigned in v1)
+		nativeArraySources().clear();
 		QMap<QString, QString> materialString;
 
 		/* ---- THE OBJECT PASS, FANNED OUT (lane PERF1, 2026-09-17) -------------
@@ -2514,6 +2529,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			std::vector<QString> matKey;     // first use, in shape order, this model only
 			std::vector<LodoMaterial> matRow;
 			std::vector<QString> matStr;
+			std::vector<LodgenArraySource> matSrc;   // what the arrays rerun needs to compose the layer
 		};
 		std::vector<ModelJob> modelJobs;
 		modelJobs.reserve( size_t( models.size() ) );
@@ -2574,6 +2590,13 @@ bool lodgenNativeWrite( QString * report, QString * error )
 					j.matRow.push_back( row );
 					// v1: the string is the SOURCE material, or the diffuse when the shape names none
 					j.matStr.push_back( sh.matName.isEmpty() ? sh.tex0 : sh.matName );
+					LodgenArraySource src;
+					src.material = sh.matName; src.tex0 = sh.tex0; src.tex1 = sh.tex1; src.tex7 = sh.tex7;
+					src.smoothness = sh.smoothness; src.specMult = sh.specMult;
+					for ( int c = 0; c < 3; c++ )
+						src.emitColor[c] = sh.emitColor[c];
+					src.emitMult = sh.emitMult; src.ownEmit = sh.ownEmit; src.alphaTested = sh.hasAlpha;
+					j.matSrc.push_back( src );
 				}
 			}
 			// sway, the chunk builder's law, over ALL the model's shapes in its own space
@@ -2797,6 +2820,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 					continue;
 				materialRows.insert( j.matKey[k], j.matRow[k] );
 				materialString.insert( j.matKey[k], j.matStr[k] );
+				nativeArraySources().push_back( j.matSrc[k] );
 			}
 		}
 

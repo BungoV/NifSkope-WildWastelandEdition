@@ -4965,6 +4965,52 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 				return 1;
 			}
 			censusOut( nrep );
+			/* 12-05, the grey far objects: the arrays pass above saw only the chunk
+			 * shapes, so a material that lives only in the .lodo library (a swap
+			 * variant's replacement) had no sidecar row and Fusion Shaders drew it
+			 * flat grey. Rerun it with the library's materials AFTER the chunk
+			 * sources (no chunk layer moves) and without touching the chunks. */
+			if ( arrays && !writtenBto.isEmpty() && !lodgenNativeArraySources().empty() ) {
+				const QString ws = world.worldspaceEdid();
+				const QString base = objectsDir() + "/" + ws + QStringLiteral( ".LodgenArrays" );
+				// merge and the far rings rewrote the chunks in between: the first run's rows must all
+				// come back unchanged, or the A lines the first run wrote name the wrong layers
+				auto sidecarRows = [&]() {
+					QFile f( base + QStringLiteral( ".txt" ) );
+					QStringList rows;
+					if ( f.open( QIODevice::ReadOnly | QIODevice::Text ) )
+						for ( const QString & l : QString::fromUtf8( f.readAll() ).split( QChar( '\n' ) ) )
+							if ( !l.trimmed().isEmpty() && !l.startsWith( QChar( '#' ) ) )
+								rows.append( l.trimmed() );
+					return rows;
+				};
+				const QStringList before = sidecarRows();
+				QString rep, aerr;
+				if ( !lodgenBuildTextureArrays( writtenBto,
+					dataRoot.isEmpty() ? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot,
+					base, objectsGame( QStringLiteral( "LodgenArrays" ) ),
+					&rep, &aerr, &lodgenNativeArraySources(), false ) ) {
+					err() << "error: arrays (library materials): " << aerr << Qt::endl;
+					lodgenNativeEnd();
+					return 1;	// the sheets and the sidecar may be half rewritten: no valid output
+				}
+				const QStringList after = sidecarRows();
+				const QSet<QString> afterSet( after.begin(), after.end() );
+				int moved = 0;
+				for ( const QString & r : before )
+					if ( !afterSet.contains( r ) ) {
+						if ( moved++ < 5 )
+							err() << "arrays (library materials): first-run row changed: " << r << Qt::endl;
+					}
+				if ( moved > 0 ) {
+					err() << "error: arrays (library materials): " << moved << " of " << before.size()
+						<< " first-run sidecar rows changed" << Qt::endl;
+					lodgenNativeEnd();
+					return 1;
+				}
+				censusOut( QStringLiteral( "arrays rewritten with library materials: " ) + rep
+					+ QString( "; sidecar %1 -> %2 rows, all %1 first-run rows unchanged" ).arg( before.size() ).arg( after.size() ) );
+			}
 			/* The aggregate SHEETS, written after the pair because the compositor
 			 * runs inside the .lodi write and the DDS writer lives in lodgen.cpp.
 			 * They go into the output DATA tree, never the card bake tree: a set is

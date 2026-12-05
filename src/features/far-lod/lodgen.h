@@ -1021,8 +1021,27 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
  * each chunk's manifest (the chunk's `M` lines name the source materials), and
  * a sidecar arrayFileBase.txt listing every layer. Run BEFORE the atlas, which
  * repoints diffuse paths; the stock engine reads none of it. */
+/*! Lane LODCOLOUR1: a source the arrays bake takes from the NATIVE LIBRARY rather
+ * than a chunk shape -- a `.lodo` material row no chunk shape carries (a
+ * material-swap variant's replacement). Without a layer the runtime draws such a
+ * row flat grey. The fields a chunk shape would have carried. */
+struct LodgenArraySource
+{
+	QString material, tex0, tex1, tex7;
+	float smoothness = 1.0f, specMult = 1.0f;
+	float emitColor[3] = { 0.0f, 0.0f, 0.0f };
+	float emitMult = 1.0f;
+	bool ownEmit = false, alphaTested = false;
+};
+
+/*! `extras` (lane LODCOLOUR1): sources taken AFTER every chunk source, so the chunk
+ * sources keep the layer numbers they have without them; a key a chunk shape
+ * already carries is skipped. `writeAssignments` false = no UV2 and no `A` lines
+ * (the second run, over chunks whose `A` lines the first run wrote). A merged
+ * spelling (identical texels) gets its own sidecar row on its layer. */
 bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dataRoot,
-	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error );
+	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error,
+	const std::vector<LodgenArraySource> * extras = nullptr, bool writeAssignments = true );
 
 /*! The mesh-LOD sheets' subsurface byte, alone (lane LODSSS1): for every line
  * `<w> <h> <name> <tex0|-> <source key>` of listPath (tex0 = the source's diffuse,

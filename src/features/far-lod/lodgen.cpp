@@ -5727,7 +5727,8 @@ bool lodgenSubsurfacePlanes( const QString & dataRoot, const QString & listPath,
 }
 
 bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dataRoot,
-	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error )
+	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error,
+	const std::vector<LodgenArraySource> * extras, bool writeAssignments )
 {
 	auto fail = [error]( const QString & message ) {
 		if ( error )
@@ -5784,7 +5785,15 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 
 	// pass 1: every distinct source, keyed by material (else diffuse), lower-case
 	QMap<QString, ShapeSrc> sources;     // QMap for a stable order
-	for ( const QString & path : btoPaths ) {
+	/* lane LODCOLOUR1: the rerun (writeAssignments false) runs after the merge and the
+	 * far rings rewrote the chunks, so rescanning them loses sources and renumbers the
+	 * layers the first run's `A` lines name (12-05 test: 70 of 144 rows moved). It takes
+	 * the first run's pass-1 sources as they were instead; only the library adds. */
+	static QMap<QString, ShapeSrc> firstRunSources;
+	const bool reuseFirstRun = !writeAssignments && !firstRunSources.isEmpty();
+	if ( reuseFirstRun )
+		sources = firstRunSources;
+	for ( const QString & path : ( reuseFirstRun ? QStringList() : btoPaths ) ) {
 		NifModel nif;
 		if ( !nif.loadFromFile( path ) )
 			continue;
@@ -5805,26 +5814,59 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	}
 	if ( sources.isEmpty() )
 		return fail( QStringLiteral( "no textured shapes in the input files" ) );
+	if ( writeAssignments )
+		firstRunSources = sources;
+	/* lane LODCOLOUR1: the native library's material rows no chunk shape carries
+	 * (a swap variant's replacement, another spelling of a chunk material), in a
+	 * map of their own and taken AFTER the chunk sources: the chunk sources keep
+	 * their layer numbers, so the `A` lines a first run wrote stay true. Another
+	 * spelling of a chunk material lands on that material's layer (identical
+	 * texels) and gets its own sidecar row. */
+	QMap<QString, ShapeSrc> extraSources;
+	int extrasOffered = 0;
+	if ( extras ) {
+		for ( const LodgenArraySource & e : *extras ) {
+			ShapeSrc s;
+			s.tex0 = e.tex0; s.tex1 = e.tex1; s.tex7 = e.tex7; s.material = e.material;
+			s.smoothness = e.smoothness; s.specMult = e.specMult;
+			s.emitColor = Color3( e.emitColor[0], e.emitColor[1], e.emitColor[2] );
+			s.emitMult = e.emitMult; s.ownEmit = e.ownEmit; s.alphaTested = e.alphaTested;
+			if ( s.tex0.isEmpty() && s.material.isEmpty() )
+				continue;
+			const QString k = sourceKey( s );
+			if ( sources.contains( k ) || extraSources.contains( k ) )
+				continue;
+			extraSources.insert( k, s );
+			extrasOffered++;
+		}
+	}
+	QVector<QPair<QString, ShapeSrc>> order;
+	order.reserve( sources.size() + extraSources.size() );
+	for ( auto it = sources.constBegin(); it != sources.constEnd(); ++it )
+		order.append( qMakePair( it.key(), it.value() ) );
+	for ( auto it = extraSources.constBegin(); it != extraSources.constEnd(); ++it )
+		order.append( qMakePair( it.key(), it.value() ) );
 
 	// pass 2: resolve a source .lodm, load, class by family and the colour's size, one layer per source in key order
 	/* `emissiveFrom` is what the layer's emissive was taken FROM, for the
 	 * sidecar: a source .lodm's emissive texture where one was named, the
 	 * COLOUR texture where the vanilla glow rule composed it (colour x its own
 	 * alpha), and empty where the layer emits nothing. */
-	struct Layer { QString key, color, normal, mask, emissiveFrom, lodm; float emissiveScale = 0.0f; };
+	struct Layer { QString key, color, normal, mask, emissiveFrom, lodm; float emissiveScale = 0.0f; bool extra = false; };
 	// `alias`: a source key whose composed texels are IDENTICAL to a layer already in the class (all four
 	// sheets, bit for bit, and the same emissive multiple) -> that layer.
 	struct ArrayClass { bool pbr = false; int w = 0, h = 0; QVector<Layer> layers; std::vector<std::vector<quint32>> bc, n, rm, em;
 		QHash<size_t, QVector<int>> byHash; QHash<QString, int> alias; };
 	QMap<QString, ArrayClass> classes;               // "family|WxH" -> class (QMap: stable order)
 	QHash<QString, DDSTexture16 *> texCache;
-	int unreadable = 0, lodmLayers = 0, ownEmitSources = 0, mergedLayers = 0;
+	int unreadable = 0, lodmLayers = 0, ownEmitSources = 0, mergedLayers = 0, extraLayers = 0, aliasRows = 0;
 	// lane LODSSS1: where each source's subsurface byte came from, per SOURCE (before the merge)
 	int sssFromPbrm = 0, sssFromLodm = 0, sssUnreadable = 0, sssNone = 0, sssAlphaTestedNone = 0;
 	// gate-only way back: one layer per spelling, as before
 	const bool dedupeLayers = wwEnv( "WW_LODGEN_NO_LAYER_DEDUPE" ).isEmpty();
-	for ( auto it = sources.constBegin(); it != sources.constEnd(); ++it ) {
-		const ShapeSrc & src = it.value();
+	for ( const auto & kv : order ) {
+		const QString & srcKey = kv.first;
+		const ShapeSrc & src = kv.second;
 		// the source .lodm, when there is one: its family and its textures
 		LodmMaterial lm;
 		QString lodmPath;
@@ -5887,10 +5929,10 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		}
 		if ( sssKind == 3 )
 			fprintf( stderr, "lodgen: arrays: %s subsurface map %s unreadable, written 0\n",
-				it.key().toLocal8Bit().constData(), sssFrom.toLocal8Bit().constData() );
+				srcKey.toLocal8Bit().constData(), sssFrom.toLocal8Bit().constData() );
 		else if ( sssKind != 0 )
 			fprintf( stderr, "lodgen: arrays: %s subsurface from %s\n",
-				it.key().toLocal8Bit().constData(), sssFrom.toLocal8Bit().constData() );
+				srcKey.toLocal8Bit().constData(), sssFrom.toLocal8Bit().constData() );
 		const float smooth = qBound( 0.0f, src.smoothness, 1.0f );
 		const float mult = src.specMult > 0.0f ? src.specMult : 1.0f;
 		auto b8 = []( float f ) { return quint32( qBound( 0, int( f * 255.0f + 0.5f ), 255 ) ); };
@@ -5974,15 +6016,17 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			}
 			if ( same >= 0 ) {
 				// the same texels under another spelling: its placements take that layer
-				cls.alias.insert( it.key(), same );
+				cls.alias.insert( srcKey, same );
 				mergedLayers++;
 				fprintf( stderr, "lodgen: arrays: %s = layer %d (%s), identical texels\n",
-					it.key().toLocal8Bit().constData(), same, cls.layers[same].key.toLocal8Bit().constData() );
+					srcKey.toLocal8Bit().constData(), same, cls.layers[same].key.toLocal8Bit().constData() );
 				continue;
 			}
 			cls.byHash[hv].append( cls.layers.size() );
 		}
-		cls.layers.append( Layer{ it.key(), colorPath, normalPath, maskPath, emissiveFrom, lodmPath, emissiveScale } );
+		cls.layers.append( Layer{ srcKey, colorPath, normalPath, maskPath, emissiveFrom, lodmPath, emissiveScale, extraSources.contains( srcKey ) } );
+		if ( cls.layers.last().extra )
+			extraLayers++;
 		cls.bc.push_back( std::move( bc ) );
 		cls.n.push_back( std::move( n ) );
 		cls.rm.push_back( std::move( rm ) );
@@ -6017,6 +6061,12 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		const QString & sizeKey = it.key();
 		ArrayClass * fams[2] = { it.value().first, it.value().second };
 		const ArrayClass & any = *( fams[0] ? fams[0] : fams[1] );
+		// the rerun keeps the chunk shapes' layer numbers (extras go after them); in a mixed set a new
+		// legacy layer would move every pbr layer, and the A lines of the first run would be wrong
+		if ( !writeAssignments && fams[0] && fams[1] )
+			for ( const Layer & L : fams[0]->layers )
+				if ( L.extra )
+					return fail( QString( "library material %1 would renumber the pbr layers of %2" ).arg( L.key, sizeKey ) );
 		const QString stem = QStringLiteral( "." ) + sizeKey;
 		const QString fileBase = arrayFileBase + stem, gameBase = arrayGameBase + stem;
 		// the shared normal sheet: every layer, legacy then pbr
@@ -6087,9 +6137,19 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 				   << L.emissiveScale << ' ' << l << '\n';
 				textures++;
 			}
-			// the other spellings of a merged layer resolve to it (no sidecar line: one line per layer)
-			for ( auto a = cls.alias.constBegin(); a != cls.alias.constEnd(); ++a )
+			// the other spellings of a merged layer resolve to it, and each gets its own sidecar line:
+			// the runtime joins a .lodo material by its source name, so a spelling without a line
+			// is drawn flat grey (12-05: ElmTrunksLOD, CommonwealthRockSlab01/02LOD_d)
+			for ( auto a = cls.alias.constBegin(); a != cls.alias.constEnd(); ++a ) {
 				layerOf.insert( a.key(), qMakePair( lodmGame, first + a.value() ) );
+				const Layer & T = cls.layers[a.value()];
+				ss << ( cls.pbr ? "pbr" : "legacy" ) << ' ' << sizeKey << ' ' << ( first + a.value() ) << ' ' << lodmGame << ' '
+				   << T.color << ' ' << ( T.normal.isEmpty() ? QStringLiteral( "-" ) : T.normal ) << ' '
+				   << ( T.mask.isEmpty() ? QStringLiteral( "-" ) : T.mask ) << ' '
+				   << ( T.emissiveFrom.isEmpty() ? QStringLiteral( "-" ) : T.emissiveFrom ) << ' '
+				   << a.key() << ' ' << T.emissiveScale << ' ' << a.value() << '\n';
+				aliasRows++;
+			}
 		}
 		arr.insert( QStringLiteral( "layers" ), layers );
 		// one multiple per layer, parallel to `layers`: two layers of one array
@@ -6103,7 +6163,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 
 	// pass 4: the layer into UV2.y of every vertex, and a line per shape in the chunk's manifest
 	int shapesWithLayer = 0, shapesWithoutUv2 = 0;
-	for ( const QString & path : btoPaths ) {
+	// the rerun with library materials leaves the chunks alone: the first run already wrote them
+	for ( const QString & path : ( writeAssignments ? btoPaths : QStringList() ) ) {
 		NifModel nif;
 		if ( !nif.loadFromFile( path ) )
 			continue;
@@ -6161,6 +6222,10 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		*report += QString( "; %1 duplicate layer(s) merged (identical texels)" ).arg( mergedLayers );
 	if ( report && blackEmissiveDropped > 0 )
 		*report += QString( "; %1 black emissive sheet(s) not written" ).arg( blackEmissiveDropped );
+	if ( report && ( extrasOffered > 0 || aliasRows > 0 ) )
+		*report += QString( "; library materials: %1 offered beyond the chunk sources, %2 new layer(s), %3 spelling row(s) on a merged layer%4" )
+			.arg( extrasOffered ).arg( extraLayers ).arg( aliasRows )
+			.arg( writeAssignments ? QString() : QStringLiteral( ", A lines kept from the first run" ) );
 	if ( report )
 		*report += QString( "; subsurface: %1 source(s) from a PBRM map, %2 from a .lodm, %3 unreadable (0),"
 			" %4 without a map (0; %5 of them alpha-tested)" )
