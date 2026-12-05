@@ -2374,6 +2374,37 @@ bool lodgenReadModelBytes( const QString & dataRoot, const QString & model, QByt
 	return lodgenReadAsset( dataRoot, path, "meshes", ".nif", bytes );
 }
 
+LodgenOptIns lodgenSourceOptIns( const QString & dataRoot, const QString & material, const QString & tex0 )
+{
+	const QString cand = lodmSourceCandidate( material, tex0 );
+	if ( cand.isEmpty() )
+		return {};
+	static QMutex mx;
+	static QHash<QString, LodgenOptIns> cache;
+	const QString key = dataRoot + QLatin1Char( '|' ) + cand.toLower();
+	{
+		QMutexLocker l( &mx );
+		const auto it = cache.constFind( key );
+		if ( it != cache.constEnd() )
+			return *it;
+	}
+	LodgenOptIns oi;
+	QString rel = cand;
+	rel.replace( QChar( '\\' ), QChar( '/' ) );
+	QByteArray bytes;
+	if ( lodgenReadAsset( dataRoot, rel, "materials", ".lodm", bytes ) ) {
+		const LodmMaterial lm = lodmParse( bytes );
+		if ( lm.ok || lm.switchOnly ) {
+			oi.subsurface = lm.optSubsurface;
+			oi.glow = lm.optGlow;
+			oi.sway = lm.optSway;
+		}
+	}
+	QMutexLocker l( &mx );
+	cache.insert( key, oi );
+	return oi;
+}
+
 namespace
 {
 
@@ -4463,7 +4494,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			np.treeHash = treeHash;
 			for ( const LodSrcShape & s : shapes ) {
 				np.hasAlpha = np.hasAlpha || s.hasAlpha;
-				np.emits = np.emits || ( s.ownEmit && ( s.emitColor.red() > 0.0f || s.emitColor.green() > 0.0f || s.emitColor.blue() > 0.0f ) );
+				np.emits = np.emits || ( s.ownEmit && lodgenSourceOptIns( opts.dataRoot, s.matName, s.tex0 ).glow && ( s.emitColor.red() > 0.0f || s.emitColor.green() > 0.0f || s.emitColor.blue() > 0.0f ) );
 			}
 			np.objectIndex = objectIndex;
 			np.chunkX = chunkX; np.chunkY = chunkY; np.dim = dim;
@@ -4476,6 +4507,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		const bool swaying = opts.treeSway && isTree && localSpan > 1.0e-4f;
 
 		for ( const LodSrcShape & s : shapes ) {
+			// THE OPT-INS (lane LODOPTIN1): own-emit and sway only where the source .lodm says so
+			const LodgenOptIns optIns = lodgenSourceOptIns( opts.dataRoot, s.matName, s.tex0 );
+			const bool shapeOwnEmit = s.ownEmit && optIns.glow;
+			const bool shapeSway = swaying && optIns.sway;
 			// One bucket per distinct material: textures, the specular slot, the constants and the source
 			// material's name, so two sources sharing a diffuse but not a material never merge into one shape
 			// (they used to: the key was the diffuse and normal alone).
@@ -4485,7 +4520,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				// two sources that emit differently are two shapes: the key says so
 				+ QString( "|%1|%2|%3|%4|%5" ).arg( double( s.emitColor.red() ) )
 					.arg( double( s.emitColor.green() ) ).arg( double( s.emitColor.blue() ) )
-					.arg( double( s.emitMult ) ).arg( s.ownEmit ? 1 : 0 )
+					.arg( double( s.emitMult ) ).arg( shapeOwnEmit ? 1 : 0 )
 				+ ( s.hasAlpha ? QStringLiteral( "|at" ) : QString() )];
 			if ( bucket.cellTris.isEmpty() ) {
 				bucket.cellTris.resize( segs );
@@ -4497,7 +4532,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.specMult = s.specMult;
 				bucket.emitColor = s.emitColor;
 				bucket.emitMult = s.emitMult;
-				bucket.ownEmit = s.ownEmit;
+				bucket.ownEmit = shapeOwnEmit;
 				bucket.hasAlpha = s.hasAlpha;
 				bucket.alphaFlags = s.alphaFlags;
 				bucket.alphaThreshold = s.alphaThreshold;
@@ -4587,7 +4622,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					? Vector2( uMid - s.uv[v][0], s.uv[v][1] ) : s.uv[v] );
 				Color4 c = idColor;
 				if ( opts.identity ) {
-					if ( swaying ) {
+					if ( shapeSway ) {
 						// Height dominates because a trunk is a cantilever deflection grows faster than
 						// linearly with height and the radial term separates a branch tip from the trunk at
 						// the same height.
@@ -5645,6 +5680,12 @@ static QString lodgenSubsurfacePlane( const QString & dataRoot, const QString & 
 	}
 	if ( k == 0 )
 		return QString();
+	// THE OPT-IN (lane LODOPTIN1): a map is used only where the source .lodm says `"subsurface": true`
+	if ( !lodgenSourceOptIns( dataRoot, material, tex0 ).subsurface ) {
+		if ( kind )
+			*kind = 4;
+		return from;
+	}
 	const DDSTexture16 * t = lodgenLoadTexture( dataRoot, from, texCache );
 	if ( !t || w <= 0 || h <= 0 ) {
 		if ( kind )
@@ -5862,6 +5903,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	int unreadable = 0, lodmLayers = 0, ownEmitSources = 0, mergedLayers = 0, extraLayers = 0, aliasRows = 0;
 	// lane LODSSS1: where each source's subsurface byte came from, per SOURCE (before the merge)
 	int sssFromPbrm = 0, sssFromLodm = 0, sssUnreadable = 0, sssNone = 0, sssAlphaTestedNone = 0;
+	int sssNotOptedIn = 0, glowOptIns = 0;   // lane LODOPTIN1
 	// gate-only way back: one layer per spelling, as before
 	const bool dedupeLayers = wwEnv( "WW_LODGEN_NO_LAYER_DEDUPE" ).isEmpty();
 	for ( const auto & kv : order ) {
@@ -5879,7 +5921,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 				lm = lodmParse( bytes );
 				if ( lm.ok )
 					lodmPath = cand;
-				else
+				else if ( !lm.switchOnly )
 					fprintf( stderr, "lodgen: arrays: %s rejected: %s\n", cand.toLocal8Bit().constData(), lm.error.toLocal8Bit().constData() );
 			}
 		}
@@ -5895,7 +5937,9 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		const DDSTexture16 * nm = normalPath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, normalPath, texCache );
 		const DDSTexture16 * sp = maskPath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, maskPath, texCache );
 		// the emissive, when a source .lodm names one; there is no vanilla slot to fall back on
-		const QString emissivePath = lm.ok ? lm.emissive : QString();
+		// THE GLOW OPT-IN (lane LODOPTIN1): no glow of any kind unless the source .lodm says `"glow": true`
+		const bool glowOpt = lodgenSourceOptIns( dataRoot, src.material, src.tex0 ).glow;
+		const QString emissivePath = ( lm.ok && glowOpt ) ? lm.emissive : QString();
 		const DDSTexture16 * em = emissivePath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, emissivePath, texCache );
 		const int w = d->getWidth(), h = d->getHeight();
 		ArrayClass & cls = classes[QString( "%1|%2x%3" ).arg( pbr ? QStringLiteral( "pbr" ) : QStringLiteral( "legacy" ) ).arg( w ).arg( h )];
@@ -5903,14 +5947,16 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		cls.w = w;
 		cls.h = h;
 		// THE EMISSIVE, both halves.
-		const bool lodmEmissive = lm.ok && ( !lm.emissive.isEmpty() || lm.pbr );
+		const bool lodmEmissive = glowOpt && lm.ok && ( !lm.emissive.isEmpty() || lm.pbr );
 		const bool colorEmits = src.emitColor.red() > 0.0f || src.emitColor.green() > 0.0f
 			|| src.emitColor.blue() > 0.0f;
-		const float vanillaScale = lodgenEmissiveScale( src.ownEmit, src.emitColor, src.emitMult );
+		const float vanillaScale = glowOpt ? lodgenEmissiveScale( src.ownEmit, src.emitColor, src.emitMult ) : 0.0f;
 		if ( vanillaScale > 0.0f )
 			ownEmitSources++;
+		if ( glowOpt )
+			glowOptIns++;
 		const float emissiveScale = lodmEmissive ? lm.emissiveScale : vanillaScale;
-		const bool glowRule = !pbr && !src.alphaTested && !lodmEmissive && colorEmits;
+		const bool glowRule = glowOpt && !pbr && !src.alphaTested && !lodmEmissive && colorEmits;
 		/* THE SUBSURFACE BYTE (lane LODSSS1): the source material's own map, texel by
 		 * texel, 0 without one. Alpha-test plays no part (lodgenSubsurfacePlane). */
 		std::vector<quint8> sssPlane;
@@ -5922,6 +5968,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			sssFromLodm++;
 		else if ( sssKind == 3 )
 			sssUnreadable++;
+		else if ( sssKind == 4 )
+			sssNotOptedIn++;
 		else {
 			sssNone++;
 			if ( src.alphaTested )
@@ -6230,6 +6278,9 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		*report += QString( "; subsurface: %1 source(s) from a PBRM map, %2 from a .lodm, %3 unreadable (0),"
 			" %4 without a map (0; %5 of them alpha-tested)" )
 			.arg( sssFromPbrm ).arg( sssFromLodm ).arg( sssUnreadable ).arg( sssNone ).arg( sssAlphaTestedNone );
+	if ( report )
+		*report += QString( "; opt-ins (source .lodm): %1 subsurface map(s) not opted in (0), %2 source(s) opted into glow" )
+			.arg( sssNotOptedIn ).arg( glowOptIns );
 	return true;
 }
 

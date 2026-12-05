@@ -136,6 +136,9 @@ struct NativeSrcShape
 	//! lane EMISSIVEGI1: the glow map flag and path (LodSrcShape); the probe bake only, never materialKey()
 	bool glowFlag = false;
 	QString glowTex;
+	//! lane LODOPTIN1: the source .lodm opts this shape into far sway (`"sway": true`); the emitter's sway law
+	//! writes 0 on a shape without it. Set by the .lodo emitter's stack loader only.
+	bool optSway = false;
 	float smoothness = 1.0f, specMult = 1.0f;
 	NearShapeFacts nearFacts;   //!< lane NEAR1: read by src/nearlib.cpp only
 };

@@ -2564,6 +2564,19 @@ bool lodgenNativeWrite( QString * report, QString * error )
 				m.loaded = s.loader( s.user, m.path, &m.shapes ) && !m.shapes.empty();
 			if ( !m.loaded )
 				return;
+			/* THE OPT-INS (lane LODOPTIN1): glow and sway only where the shape's source .lodm says so. The
+			 * stack loader's `user` is the data root; any other loader (a test harness) keeps its shapes as given
+			 * and sways every tree shape, as before. */
+			for ( NativeSrcShape & sh : m.shapes ) {
+				if ( s.loader == lodgenNativeLoadModel && s.user ) {
+					const LodgenOptIns oi = lodgenSourceOptIns( *static_cast<const QString *>( s.user ), sh.matName, sh.tex0 );
+					sh.ownEmit = sh.ownEmit && oi.glow;
+					sh.glowFlag = sh.glowFlag && oi.glow;
+					sh.optSway = oi.sway;
+				} else {
+					sh.optSway = true;
+				}
+			}
 			for ( NativeSrcShape & sh : m.shapes ) {
 				const quint32 nv = quint32( sh.geom.pos.size() / 3 );
 				for ( quint32 v = 0; v < nv; v++ ) {
@@ -2611,7 +2624,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			for ( NativeSrcShape & sh : m.shapes ) {
 				const size_t nv = sh.geom.pos.size() / 3;
 				sh.geom.sway.assign( nv, 0 );
-				if ( !m.tree || span <= 1.0e-4f )
+				if ( !m.tree || span <= 1.0e-4f || !sh.optSway )
 					continue;
 				for ( size_t v = 0; v < nv; v++ ) {
 					const float * p = &sh.geom.pos[v * 3];

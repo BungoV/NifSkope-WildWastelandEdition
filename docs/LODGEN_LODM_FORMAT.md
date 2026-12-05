@@ -74,6 +74,9 @@ emits a key whose value is the default (that is what keeps the file compact).
 | `textures` | object | every kind but `terrainVT` | see §2.1 |
 | `emissiveScale` | number | `source`, `card`, `aggregate` | the multiple a consumer scales the emissive **sheet** by; absent = 1; **0 means this set emits nothing**, and an `aggregate` always writes 0 because it has no emissive sheet at all (§3a) |
 | `heightInBlue` | bool | `source` only | the source normal's blue channel carries height, not Z |
+| `subsurface` | bool | `source` only | **opt-in** (lane LODOPTIN1, 2026-12-05): the material's far LOD gets a subsurface byte (mask A) only when this is JSON `true`; the byte comes from this file's mask A, else the `.pbrm` `primarySubsurface` map. Absent = 0 |
+| `glow` | bool | `source` only | **opt-in**: the far LOD glows (emissive sheet, `emissiveScale`, Own_Emit on the chunk shape, `LODO_MAT_EMITS`) only when `true`; from this file's emissive, else the vanilla rule. Absent = no glow |
+| `sway` | bool | `source` only | **opt-in**: the far mesh's per-vertex sway weight (`.lodo` vertex byte 14, BTO colour A) is written only on shapes whose material says `true`; a tree's trunk must opt in with its branches, the law bends the whole object. Absent = 0. (A card file's `sway` is the string `"model"`, §3.3, and is not this key) |
 | `card` | object | `card` | §3 |
 | `aggregate` | object | `aggregate` | §3a |
 | `array` | object | `array`, `cardArray` | §4 |
@@ -576,6 +579,8 @@ stack (mod folders and archives in Mod Organizer order, **last entry wins**, a
 loose file beating an archive wherever the archive sits), then the loose data
 root (`--data-root` / `WW_LODGEN_DATA_ROOT`), then the game's own resources.
 `lodgen --probe <relpath>` reports which entry actually supplied a file.
+
+**A switch-only source `.lodm`** (no `family`, no `textures`, just `{"lodm":1, ...opt-ins}`) changes no texture, no family and no route: a reader treats it as "no .lodm" for everything but the three opt-ins.
 
 **What a source `.lodm` does:** its textures replace the source shape's for that
 slot (an empty slot keeps the vanilla texture), its third texture is taken

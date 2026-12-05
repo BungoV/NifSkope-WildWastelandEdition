@@ -408,6 +408,10 @@ bool lodgenAggregateWrite( const QString & outRoot, const QString & worldspace,
 //! differently.
 QString lodgenStageTimeLine( qint64 msLandscape, qint64 msMeshes, qint64 msTextures, qint64 msImpostors,
 	const QString & librarySplit = QString() );
+//! lane LODOPTIN1: a source material's far-LOD opt-ins, read from its source .lodm (lodmSourceCandidate) through
+//! the bake's resource stack; all false without one. Cached for the process, thread-safe.
+struct LodgenOptIns { bool subsurface = false, glow = false, sway = false; };
+LodgenOptIns lodgenSourceOptIns( const QString & dataRoot, const QString & material, const QString & tex0 );
 struct NativeSrcShape;
 bool lodgenNativeLoadModel( void * user, const QString & model, std::vector<NativeSrcShape> * out );
 /*! the level-0 alpha of a diffuse texture as the AO
