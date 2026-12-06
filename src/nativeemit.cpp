@@ -2349,13 +2349,15 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	 * treat what is behind them. 0 = solid, 1 = OVERLAY (every shape on the
 	 * row blends, or is a decal that tests: a stain sheet, a skybridge's glass;
 	 * its texture alpha decides where it blocks a ray), 2 = alpha-TESTED only
-	 * (fences, cards: they cast as solid, as before). Built from the shapes' own
+	 * (fences, cards: solid, and since LODOPTIN1 only when their texture does not
+	 * load or WW_AO_TEST_SOLID=1; otherwise row 1 at their own ref). Built from the shapes' own
 	 * material facts -- the NIF alpha property and the BGSM/BGEM switches --
 	 * never from a name. In memory only: the .lodo does not carry it, so a
 	 * vertex-AO bake does not reuse a previous library (the reuse test below). */
 	std::vector<quint8> matCaster;
 	std::vector<const LodgenAoAlpha *> matAlpha;    //!< per row: the see-through row's alpha, else null
 	int matOverlayRows = 0, matOverlayMixed = 0, matTestOnlyRows = 0, matOverlayModels = 0, matOverlayNoTex = 0;
+	int matTestAlphaRows = 0, matTestNoTex = 0;   // LODOPTIN1: alpha-tested rows cast by texel / kept solid (no texture)
 	QHash<QString, QSet<QString>> modelSwapKeys;     // plain model key -> its shapes' folded material keys
 	int modelsLoaded = 0, modelsFailed = 0;
 	int basesWritten = 0, basesWithoutMesh = 0;
@@ -2929,9 +2931,11 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			 * when EVERY shape on it is; a row with both kinds stays solid and is
 			 * counted. A row whose texture does not load stays solid and is counted. */
 			const bool overlayCastLib = wwEnvStr( "WW_AO_OVERLAY_CASTERS" ) == QStringLiteral( "1" );
+			const bool testSolidLib = overlayCastLib || wwEnvStr( "WW_AO_TEST_SOLID" ) == QStringLiteral( "1" );
 			{
 				std::vector<quint8> anyOver( lib.materials.size(), 0 ), anySolid( lib.materials.size(), 0 ), anyTest( lib.materials.size(), 0 );
-				std::vector<const NativeSrcShape *> first( lib.materials.size(), nullptr );
+				std::vector<quint8> anyPlain( lib.materials.size(), 0 );   // LODOPTIN1: a shape that neither blends nor tests
+				std::vector<const NativeSrcShape *> first( lib.materials.size(), nullptr ), firstTest( lib.materials.size(), nullptr );
 				for ( const Model * pm : ladderModels )
 					for ( const NativeSrcShape & sh : pm->shapes ) {
 						const quint16 mid = materialId.value( materialKey( sh ), 0xFFFF );
@@ -2944,9 +2948,14 @@ bool lodgenNativeWrite( QString * report, QString * error )
 								first[mid] = &sh;
 						} else {
 							anySolid[mid] = 1;
+							if ( !f.alphaTest )
+								anyPlain[mid] = 1;
 						}
-						if ( f.alphaTest )
+						if ( f.alphaTest ) {
 							anyTest[mid] = 1;
+							if ( !firstTest[mid] )
+								firstTest[mid] = &sh;
+						}
 					}
 				const QString * dataRoot = s.loader == lodgenNativeLoadModel ? static_cast<const QString *>( s.user ) : nullptr;
 				matCaster.assign( lib.materials.size(), 0 );
@@ -2966,6 +2975,22 @@ bool lodgenNativeWrite( QString * report, QString * error )
 							matOverlayNoTex++;
 					} else if ( anyOver[i] ) {
 						matOverlayMixed++;
+					}
+					/* LODOPTIN1 (12-06): an alpha-TESTED row (every shape on it tests, none blends or is plain
+					 * opaque: the pylon's lattice cards) blocks a ray only where its diffuse alpha passes the test,
+					 * at the shape's own ref, like the see-through rows above. Cast solid, a lattice tower hid its
+					 * own sky: baked min(AO, sky) 0.25 on the far pylons against 0.87 on the trees beside them, and
+					 * the sides turned from the sun drew near black. WW_AO_TEST_SOLID=1 casts them solid (refuter). */
+					if ( anyTest[i] && !anyOver[i] && !anyPlain[i] && !testSolidLib && dataRoot && firstTest[i] ) {
+						const NativeSrcShape & sh = *firstTest[i];
+						const QString tex = sh.tex0.isEmpty() ? sh.effectTex0 : sh.tex0;
+						matAlpha[i] = lodgenAoAlphaMap( *dataRoot, tex, sh.nearFacts.alphaRef );
+						if ( matAlpha[i] ) {
+							matCaster[i] = 1;
+							matTestAlphaRows++;
+							continue;
+						}
+						matTestNoTex++;
 					}
 					if ( anyTest[i] ) {
 						matCaster[i] = 2;
@@ -5895,7 +5920,10 @@ bool lodgenNativeWrite( QString * report, QString * error )
 							.arg( vaoOverlayCast ? QStringLiteral( "; every row cast as solid (WW_AO_OVERLAY_CASTERS=1)" )
 								: QString( "; %1 see-through triangle(s) of %2 placement-ring(s) block rays only where their texture is opaque"
 									" (%3 see-through row(s) without a loadable texture kept solid)" ).arg( vaoOverTris ).arg( vaoOverInst ).arg( matOverlayNoTex ) )
-							.arg( vaoTestTris ).arg( vaoTestInst ).arg( matOverlayModels ) )
+							.arg( vaoTestTris ).arg( vaoTestInst ).arg( matOverlayModels )
+						+ QString( "; %1 alpha-tested row(s) cast by texel at their own ref (%2 kept solid: no loadable texture)%3" )
+							.arg( matTestAlphaRows ).arg( matTestNoTex )
+							.arg( wwEnvStr( "WW_AO_TEST_SOLID" ) == QStringLiteral( "1" ) ? QStringLiteral( "; WW_AO_TEST_SOLID=1: none" ) : QString() ) )
 				: QStringLiteral( "OFF (--native-no-vertex-ao)" ) );
 		/* v7 (2026-09-18, lane LODIV7). Both halves state their OFF value by
 		 * the switch that turns them off, so a reader of the census never has
