@@ -6,6 +6,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QHash>
+#include <QVector>
 
 
 //! 64 MiB, per the spec.
@@ -19,9 +21,55 @@ static bool pbrmProvides( const QString & name, int version )
 		return version <= 1;
 	if ( name == QLatin1String( "standard.thinWalled" ) )	// lane IMPOSTORSSS3: the editor writes v1 with root thinWalled
 		return version <= 1;
+	if ( name == QLatin1String( "standard.openPbrNames" ) )	// PBRM v7 key names, translated on load (pbrmLegacyKeyNames)
+		return version <= 1;
 	return false;
 }
 
+
+/* PBRM v7 key names: the editor writes slot `values` under OpenPBR-style names (requirement
+ * standard.openPbrNames). The table is generated (E:/Projects/Claude/notes/lodoptin1/keymap7/map.tsv ->
+ * PbrmKeyNames.inl; do not edit it). On load every new name is mapped back to its legacy name, the new
+ * name winning when both are present, so every key read below keeps its legacy spelling. Mirrors the
+ * editor's translateKeyNames( ..., false ) (wt-pbrmed-openpbr1 src/materialdocument.cpp). Only `values`
+ * objects of a member whose name is a table slot are touched; other objects are walked for nested
+ * containers (resources/Landscape). */
+struct PbrmKeyNameRow { const char * slot; const char * legacy; const char * openPbr; };
+static const PbrmKeyNameRow pbrmKeyNameRows[] = {
+#include "PbrmKeyNames.inl"
+};
+
+static QJsonObject pbrmLegacyKeyNames( const QJsonObject & container )
+{
+	static const QHash<QString, QVector<const PbrmKeyNameRow *>> bySlot = [] {
+		QHash<QString, QVector<const PbrmKeyNameRow *>> t;
+		for ( const PbrmKeyNameRow & row : pbrmKeyNameRows )
+			t[QLatin1String( row.slot )].append( &row );
+		return t;
+	}();
+	QJsonObject out = container;
+	for ( auto it = container.constBegin(); it != container.constEnd(); ++it ) {
+		if ( !it.value().isObject() )
+			continue;
+		QJsonObject member = it.value().toObject();
+		const auto rows = bySlot.constFind( it.key() );
+		if ( rows != bySlot.constEnd() && member.value( QStringLiteral( "values" ) ).isObject() ) {
+			QJsonObject values = member.value( QStringLiteral( "values" ) ).toObject();
+			for ( const PbrmKeyNameRow * row : *rows ) {
+				const QString from = QLatin1String( row->openPbr );
+				if ( !values.contains( from ) )
+					continue;
+				values.insert( QLatin1String( row->legacy ), values.value( from ) );	// the new name wins
+				values.remove( from );
+			}
+			member.insert( QStringLiteral( "values" ), values );
+		} else {
+			member = pbrmLegacyKeyNames( member );
+		}
+		out.insert( it.key(), member );
+	}
+	return out;
+}
 
 bool pbrmNormalisePath( const QString & authored, QString & out )
 {
@@ -181,7 +229,11 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.error = QStringLiteral( "malformed JSON payload: %1" ).arg( perr.errorString() );
 		return m;
 	}
-	const QJsonObject root = doc.object();
+	QJsonObject root = doc.object();
+	// PBRM v7 key names -> the legacy names every read below uses (pbrmLegacyKeyNames)
+	for ( const char * c : { "primaryUv", "secondaryUv", "tertiaryUv", "resources" } )
+		if ( root.value( QLatin1String( c ) ).isObject() )
+			root.insert( QLatin1String( c ), pbrmLegacyKeyNames( root.value( QLatin1String( c ) ).toObject() ) );
 
 	if ( root.value( QStringLiteral( "schema" ) ).toString() != QLatin1String( "FO4.PBRM.Material" ) ) {
 		m.error = QStringLiteral( "unknown schema" );
