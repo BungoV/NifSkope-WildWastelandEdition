@@ -516,6 +516,34 @@ top). Payload stays `lodm` 3: a reader that does not know `maskLayout` must not 
 (its mask channels moved). The `.lodo` `cardCorpusHash` covers the sheets, so a set rewritten this
 way reads as a different corpus to a reader that checks it.
 
+### 4.3 Layout v3 keys and the `_sss` sheet: thin-walled back-lobe transmittance (2026-12-07, lanes IMPOSTORSSS2/3)
+
+`lodgenBuildCardArrays` writes these keys on a `cardArray`:
+
+| key | meaning |
+|---|---|
+| `array.maskLayout` | `"rmaos"` when any layer is pbr, else `"gsaos"` (per-family mask, A = subsurface mask). `tools/card_skyvis.py` later turns it into `"rvaos"` (§4.2) |
+| `array.swayInNormalA` | `true`: the `_n` sheet's A carries the wind weight |
+| `array.offsetsFromPivot` | `true` when the layers' `frameOffset` are measured from the trunk pivot rather than the bounds centre. The bake refuses an array whose layers disagree |
+| `array.subsurface` | game path of `<base>_sss.DDS`, present when any layer has a subsurface sheet |
+| `array.subsurfaceLaw` | `"openpbr-thin-back-1"` beside `array.subsurface`: the sheet holds the law below. A sheet without it is from before 2026-12-07 (front plus back, no 1/2 (1+g)) |
+
+**The `_sss` sheet** (one slice per layer, the same frames as `_d`) is the stacked transmittance of
+OpenPBR's thin-walled back lobe (OpenPBR Surface v1.1.2, eq. 85, f_T = 1/2 S (1+g) f-), along the
+view axis, through every shape of the tree. Per leaf layer i:
+
+- **w** = `primarySubsurface.weight` x the `_SSS` map mask (R of a one-channel map, A of a BGRA map).
+- **g** = `primarySubsurfaceParams` anisotropy x 2 - 1, or 0 when that slot is absent or disabled.
+- **S** = `scatterTint` (linear). With `useBaseColor`, S = base^sat, rescaled to keep the base's Rec.709 luminance, x brightness x scatterTint. Otherwise, for a BGRA map, S = sRGB->linear of its RGB.
+- **W** = clamp(w x 1/2 (1+g)) only when the `.pbrm` is thin-walled, as the runtime decides it (FusionShaders `PBRM.cpp`): `openPbr.geometry_thin_walled`, else root `thinWalled` (the editor writes it with `requirements["standard.thinWalled"] = 1`; an explicit `false` wins), else a `Vegetation` file with neither key. A subsurface mode alone never makes a file thin. For that Vegetation case w = clamp(transmission x thickness x thicknessValue) and `transmissionTint` is folded into S. **Any other `.pbrm` gives W = 0**: Diffusion Profile and Combined have no back lobe at runtime, so the leaf blocks like bark.
+- A shape with no `.pbrm` that is **alpha-tested** counts as a thin-walled leaf with w = 1, g = 0 and S = the base-colour law at saturation 2, brightness 1. Every other shape (bark, opaque, a `.pbrm` with subsurface off) has W = 0.
+- Per channel, t_i = 1 - a_i (1 - W_i S_i), where a_i is the blend alpha (1 when alpha-tested). The texel's T is the product of t_i over every layer, averaged over the covered supersamples.
+
+Stored: **A = max_ch(T)**, and **RGB = sRGB(T / A)**, the hue normalised to a maximum of 1. The
+reader rebuilds T = sRGB->linear(RGB) x A. The baker writes one `pbrmthin` line per `.pbrm` shape
+into the set's sidecar `.txt`: `thin` (0 no, 1 key, 2 Vegetation alias), then `w`, `g`
+and `back` = W.
+
 ---
 
 ## 5. `kind: "terrainVT"` — the pyramid index

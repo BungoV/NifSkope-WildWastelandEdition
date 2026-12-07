@@ -1270,6 +1270,21 @@ namespace {
 
 int wwPbrmBakeSerial = 0;
 
+/*! lane IMPOSTORSSS3: the per-layer weight the channel-14 stack multiplies into the subsurface colour S
+ *  (OpenPBR Surface v1.1.2 thin-walled eq. 85, back lobe f_T = 1/2 S (1+g) f-): w x 1/2 (1+g) on a
+ *  thin-walled .pbrm, 0 on any other (Diffusion Profile / Combined: the runtime draws no back lobe, so
+ *  the leaf blocks like bark). The shader then makes t = 1 - a (1 - mask x this x S) per channel.
+ *  Plants (gates only): noweight drops w, noback drops 1/2 (1+g), nonthin transmits a non-thin file as w. */
+static float wwSssBackWeight( const PbrmMaterial & m )
+{
+	const QString plant = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" );
+	const float w = plant == QLatin1String( "noweight" ) ? 1.0f : m.subsurfaceWeight;
+	if ( !m.thinWalled )
+		return plant == QLatin1String( "nonthin" ) ? w : 0.0f;
+	const float back = plant == QLatin1String( "noback" ) ? 1.0f : 0.5f * ( 1.0f + m.subsurfaceAnisotropy );
+	return qBound( 0.0f, w * back, 1.0f );
+}
+
 struct WwPbrmCardShape
 {
 	int block = -1;
@@ -2770,7 +2785,7 @@ static void wwCardBakeFinished( NifSkope * skope )
 	if ( QFileInfo::exists( bake + QStringLiteral( "_front.png" ) ) ) {
 		mv( bake + QStringLiteral( "_front.png" ), QStringLiteral( "_front.png" ) );
 		mv( bake + QStringLiteral( "_side.png" ), QStringLiteral( "_side.png" ) );
-		for ( const char * s : { "albedo", "normal", "gsaos", "rmaos", "g", "e", "sss" } )	// layout v3: optional _sss
+		for ( const char * s : { "albedo", "normal", "gsaos", "rmaos", "g", "e", "s", "sss" } )	// layout v3: optional _sss; IMPOSTORSSS3: and the owed specular _s
 			mv( bake + QStringLiteral( "_oct_" ) + QLatin1String( s ) + QStringLiteral( ".png" ),
 				QStringLiteral( "_oct_" ) + QLatin1String( s ) + QStringLiteral( ".png" ) );
 		mv( bake + QStringLiteral( ".txt" ), QStringLiteral( ".txt" ) );
@@ -21452,8 +21467,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									if ( !s.specDefault )
 										pbrmSpec = true;
 									if ( s.sssHasMap && !s.sssRaw.isEmpty() ) {
-										const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" )
-											? 1.0f : s.m.subsurfaceWeight;
+										const float sssW = wwSssBackWeight( s.m );	// lane IMPOSTORSSS3: thin-walled back lobe
 										s.bsp->wwSssUseBaseColor = s.m.subsurfaceUseBaseColor;
 										s.bsp->wwSssMaskInR = s.m.subsurfaceUseBaseColor || s.sssSingleChannel;
 										s.bsp->wwSssWeight = sssW;
@@ -21483,8 +21497,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 										pending.push_back( { s.bsp, sssPath, s.bsp->wwTextureOverride.value( 7 ),
 											s.bsp->wwTextureOverride.contains( 7 ) } );
 										if ( hasMap && !sssRawPath.isEmpty() ) {
-											const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" )
-												? 1.0f : s.m.subsurfaceWeight;
+											const float sssW = wwSssBackWeight( s.m );	// lane IMPOSTORSSS3: thin-walled back lobe
 											s.bsp->wwSssUseBaseColor = s.m.subsurfaceUseBaseColor;
 											s.bsp->wwSssMaskInR = s.m.subsurfaceUseBaseColor || singleCh;
 											s.bsp->wwSssWeight = sssW;
@@ -21510,6 +21523,9 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 								<< ( familyPbr ? "used" : !pbrmSssSlots.empty() ? "sss-only" : s.refusal.isEmpty() ? "unused" : "refused" ) << " tree " << s.tree << "\n";
 							if ( !s.refusal.isEmpty() )
 								ms << "pbrmrefused " << s.served << " " << s.refusal << "\n";
+							// lane IMPOSTORSSS3: what the stack pass multiplied for this shape (gates read it)
+							ms << "pbrmthin " << s.served << " thin " << s.m.thinWalledSource << " w " << s.m.subsurfaceWeight
+								<< " g " << s.m.subsurfaceAnisotropy << " back " << wwSssBackWeight( s.m ) << "\n";
 						}
 						if ( !familyPbr )
 							pbrmSpec = false;

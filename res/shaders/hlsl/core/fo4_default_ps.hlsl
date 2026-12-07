@@ -75,6 +75,7 @@ cbuffer LooseUniforms : register(b31, space0)
     int landSplatDbg;	// lane ALLON2: 0 edge guard, 1 red WW_TERRBLEND_RED=edgepass (no guard), 2 probe WW_TERRBLEND_PROBE=edge
     int wwMulDecal;	// MODULES1 M2: 1 a multiply decal (DestColor, Zero), 2 a 2x one (DestColor, SrcColor); 0 none
     bool hasBacklight;
+    bool lodSubsurfaceRaw;	// lane IMPOSTORSSS3: channel 11 reads the .pbrm _SSS mask packed in SpecularMap.a (fo4_default.frag)
 };
 Texture2D<float4> GlowMap : register(t0, space0);
 SamplerState _GlowMap_sampler : register(s0, space0);
@@ -556,7 +557,11 @@ void frag_main()
                                                     // near tree: every shape is alpha-tested (the bark card too), and
                                                     // the branch cards are the ones that carry the tree-animation
                                                     // flag; the bake picks the rule for the model.
-                                                    float leaf = leafPick;
+                                                    // lane IMPOSTORSSS3: a .pbrm shape packs its _SSS map (or 0 when absent) in
+                                                    // SpecularMap.a, as fo4_default.frag's channel 11 reads it.
+                                                    float leaf = lodSubsurfaceRaw
+                                                        ? SpecularMap.SampleBias(_SpecularMap_sampler, offset, wwMipBias).w
+                                                        : leafPick;
                                                     // G: the WIND WEIGHT W (IMPOSTORWIND1, sway A): the raw vertex alpha on a
                                                     // tree-animation shape -- the only wind input the game's tree vertex
                                                     // shader reads -- and 0 on any other shape, which the game never moves.

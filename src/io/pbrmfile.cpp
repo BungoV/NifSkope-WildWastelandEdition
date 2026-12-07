@@ -1,6 +1,7 @@
 #include "io/pbrmfile.h"
 
 #include <QFile>
+#include <cmath>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -15,6 +16,8 @@ static constexpr qint64 PBRM_MAX_PAYLOAD = 64 * 1024 * 1024;
 static bool pbrmProvides( const QString & name, int version )
 {
 	if ( name == QLatin1String( "standard.primaryUv" ) )
+		return version <= 1;
+	if ( name == QLatin1String( "standard.thinWalled" ) )	// lane IMPOSTORSSS3: the editor writes v1 with root thinWalled
 		return version <= 1;
 	return false;
 }
@@ -222,6 +225,10 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	QString canon = m.shader.trimmed();
 	if ( canon.endsWith( QLatin1String( " Surface" ), Qt::CaseInsensitive ) )
 		canon.chop( 8 );
+	// lane IMPOSTORSSS3: the retired "Vegetation" shader reads as Standard + thin-walled (contract "One surface")
+	const bool wasVegetation = canon.compare( QLatin1String( "Vegetation" ), Qt::CaseInsensitive ) == 0;
+	if ( wasVegetation )
+		canon = QStringLiteral( "Standard" );
 	if ( canon.compare( QLatin1String( "Standard" ), Qt::CaseInsensitive ) != 0
 		&& canon.compare( QLatin1String( "Advanced Subsurface" ), Qt::CaseInsensitive ) != 0 ) {
 		m.unsupported = true;
@@ -368,6 +375,48 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.subsurfaceBaseColorBrightness = qBound( 0.0f, pbrmNumber( vSss, "baseColorBrightness", 1.0f ), 4.0f );
 		if ( samplable( m.subsurface ) && !m.overrideSubsurfaceWeight )
 			m.features |= PbrmMaterial::SubsurfaceTexture;
+
+		/* lane IMPOSTORSSS3: OpenPBR thin-walled (notes/lodoptin1/thinwall_contract.md; the editor's load
+		 * migration, wt-pbrmed-openpbr1 src/materialdocument.cpp ~1002-1065, is the reference). */
+		const QJsonObject vParams = uv.value( QStringLiteral( "primarySubsurfaceParams" ) ).toObject();
+		const bool paramsOn = vParams.value( QStringLiteral( "enabled" ) ).toBool( false );
+		const QJsonObject pv = vParams.value( QStringLiteral( "values" ) ).toObject();
+		m.subsurfaceAnisotropy = paramsOn
+			? qBound( 0.0f, pbrmNumber( pv, "anisotropy", 0.5f ), 1.0f ) * 2.0f - 1.0f : 0.0f;
+		/* Which files are thin-walled follows the runtime (FusionShaders wt-openpbr1 src/Materials/PBRM.cpp
+		 * ~1561-1580 and 1163-1165): openPbr.geometry_thin_walled > root thinWalled > the legacy Vegetation alias
+		 * (only when neither key is present). An explicit false wins, and a subsurface mode alone never makes a file
+		 * thin. */
+		bool hasThinKey = false, thinKey = false;
+		if ( root.value( QStringLiteral( "thinWalled" ) ).isBool() ) {
+			hasThinKey = true;
+			thinKey = root.value( QStringLiteral( "thinWalled" ) ).toBool();
+		}
+		const QJsonValue gtw = root.value( QStringLiteral( "openPbr" ) ).toObject().value( QStringLiteral( "geometry_thin_walled" ) );
+		if ( gtw.isBool() ) {
+			hasThinKey = true;
+			thinKey = gtw.toBool();
+		}
+		if ( hasThinKey ) {
+			m.thinWalled = thinKey;
+			m.thinWalledSource = thinKey ? 1 : 0;
+		} else if ( m.subsurface.enabled ) {
+			if ( wasVegetation ) {
+				m.thinWalled = true;
+				m.thinWalledSource = 2;
+				const double transmission = vSss.value( QStringLiteral( "transmission" ) ).toDouble( 0.0 );
+				const double scale = vSss.value( QStringLiteral( "thickness" ) ).toDouble( 1.0 );
+				const double thicknessValue = vSss.value( QStringLiteral( "thicknessValue" ) ).toDouble( 1.0 );
+				m.subsurfaceWeight = float( qBound( 0.0, transmission * scale * thicknessValue, 1.0 ) );
+				float tt[3] = { 1.0f, 1.0f, 1.0f };
+				pbrmColor( vSss, "transmissionTint", tt );
+				auto lin = []( float c ) { return c <= 0.04045f ? c / 12.92f : std::pow( ( c + 0.055f ) / 1.055f, 2.4f ); };
+				auto enc = []( float c ) { return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow( c, 1.0f / 2.4f ) - 0.055f; };
+				if ( tt[0] < 1.0f || tt[1] < 1.0f || tt[2] < 1.0f )
+					for ( int k = 0; k < 3; k++ )
+						m.subsurfaceScatterTint[k] = qBound( 0.0f, enc( lin( m.subsurfaceScatterTint[k] ) * lin( tt[k] ) ), 1.0f );
+			}
+		}
 	}
 
 	// Composition (lane PBRR4; FO4CS PBRM.cpp:654-664 + 747-757). Unknown mode names fall

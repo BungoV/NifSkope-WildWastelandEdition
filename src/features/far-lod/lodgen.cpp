@@ -19909,8 +19909,11 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 		arr.insert( QStringLiteral( "swayInNormalA" ), true );
 		if ( anyPivot )
 			arr.insert( QStringLiteral( "offsetsFromPivot" ), true );
-		if ( anySss )
+		if ( anySss ) {
 			arr.insert( QStringLiteral( "subsurface" ), gameBase + QStringLiteral( "_sss.DDS" ) );
+			// lane IMPOSTORSSS3: the sheet's law (docs/LODGEN_LODM_FORMAT.md 4.3), so a reader can tell an old sheet
+			arr.insert( QStringLiteral( "subsurfaceLaw" ), QStringLiteral( "openpbr-thin-back-1" ) );
+		}
 		arr.insert( QStringLiteral( "specular" ), specs );
 		// the sway source and leaf numbers, parallel to `layers` too, when any layer's is the model's
 		if ( anySwayModel ) {

@@ -655,13 +655,16 @@ void main()
 			/* Orchestrator decision 12-07 (bungo may overrule): a LEGACY leaf (no .pbrm at all; channel 11's leaf
 			 * test) transmits with s = 1 and c = the base-colour law at its defaults (saturation 2, brightness 1).
 			 * Bark/opaque legacy shapes keep s = 0; a .pbrm shape with subsurface off keeps s = 0. */
+			/* lane IMPOSTORSSS3 (orchestrator 12-07): only an ALPHA-TESTED shape is a legacy leaf (bark that shares
+			 * the tree-animation flag blocks, t = 1 - a), and it is thin-walled with w = 1, g = 0: the back lobe
+			 * 1/2 w (1+g) S = 1/2 S, S the base-colour law. */
 			if ( !lodSubsurfaceRaw && !lodSssHasPbrm && !lodSssPlantOne && lodSssLegacyLeaf
-				&& ( lodMaskByTree ? lodTreeAnim : alphaFlags > 0 ) ) {
+				&& ( alphaFlags & 7 ) != 0 && ( !lodMaskByTree || lodTreeAnim ) ) {
 				vec3 baseLin = wwSssSrgbToLinear( clamp( baseMap.rgb * C.rgb, 0.0, 1.0 ) );
 				vec3 baseSat = baseLin * baseLin;
 				const vec3 kRec709L = vec3( 0.2126, 0.7152, 0.0722 );
 				float lumSat = dot( baseSat, kRec709L );
-				sc = clamp( lumSat > 1.0e-6 ? baseSat * ( dot( baseLin, kRec709L ) / lumSat ) : baseLin, 0.0, 1.0 );
+				sc = 0.5 * clamp( lumSat > 1.0e-6 ? baseSat * ( dot( baseLin, kRec709L ) / lumSat ) : baseLin, 0.0, 1.0 );
 			}
 			if ( lodSubsurfaceRaw ) {
 				vec4 sm = texture( SpecularMap, offset, wwMipBias );
