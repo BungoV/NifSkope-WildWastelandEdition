@@ -1,3 +1,22 @@
+## IMPOSTORSSS3 + PBRM v7 key names (2026-12-08): impostor `_sss` = OpenPBR thin-walled back-lobe transmittance; release 0.3.5
+
+Built and gated on fixtures and three game trees (maple, fir, elm).
+
+- The law, per leaf layer: W = thin ? clamp(w * 0.5 * (1 + g)) : 0, g = anisotropy*2 - 1 (0 when absent).
+  - Channel 14 multiplies t = 1 - a(1 - W * mask * S) through the stack.
+  - The sheet stores A = max_ch(T) and RGB = sRGB(T / A). A is the whole back share: Fusion Shaders code 88 applies no 0.675 factor to it.
+  - A non-thin material (rock, fruit, bark) transmits nothing. A subsurface mode alone never makes a file thin.
+- Thin precedence matches the runtime: `openPbr.geometry_thin_walled`, then root `thinWalled` (an explicit false wins), then the legacy Vegetation alias (only when neither key exists).
+- `.lodm` arrays gain `subsurfaceLaw "openpbr-thin-back-1"` (docs/LODGEN_LODM_FORMAT.md 4.3). The sidecar gains `pbrmthin <path> thin S w W g G back B`.
+- The .pbrm reader takes the PBRM v7 OpenPBR key names first and falls back to the legacy names (src/io/PbrmKeyNames.inl, 868 rows). Provides `standard.openPbrNames` v1. The envelope Version is still 6.
+- Plants: `WW_IMPOSTOR_SSS_PLANT=noweight|noback|nonthin|barkone`.
+- Merged lanes/lodsss: LODSSS1, LODCOLOUR1, LODOPTIN1, far-LOD vertex AO.
+- Gates: scratchpad/impostorsss3_20261207 (gitignored), GATES_PREREGISTERED.md plus two amendments.
+  - Fixture F1-F4: PASS, each with a planted red.
+  - T4/T5 red trials: PASS. T2 ratio thin/noback: 0.500.
+  - Still FAIL as preregistered: T1 fir (needle stacks multiply under 1/255), T3 maple and elm (dominant-channel heuristic).
+- WW_VER 0.3.5.
+
 ## IMPOSTORSSS2 v3 + trunk pivot (2026-12-07): coloured subsurface sheet, per-family mask, pivot-relative frame offsets
 
 Built and gated on fixtures and three game trees (maple, fir, elm). Not installed, not rebaked map-wide.
