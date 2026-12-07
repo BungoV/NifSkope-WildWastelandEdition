@@ -1277,7 +1277,8 @@ struct WwPbrmCardShape
 	QString served, route;
 	PbrmMaterial m;
 	int tree = 0;
-	QString colour, normal, rmaos, emissive, spec, weight;    // the retarget names (game paths)
+	QString colour, normal, rmaos, emissive, spec, weight, sssRaw;    // the retarget names (game paths)
+	bool sssHasMap = false, sssSingleChannel = false;
 	float emissiveScale = 0.0f;
 	bool specDefault = true;
 	QString refusal;
@@ -1295,6 +1296,14 @@ struct WwPbrmSssSlot
 {
 	BSShaderLightingProperty * bsp;
 	QString sssTex, restore;
+	bool hadOverride = false;
+};
+
+//! One shape's slot 7 swap for channel 14 (layout v3 raw _SSS map).
+struct WwPbrmSssStackSlot
+{
+	BSShaderLightingProperty * bsp;
+	QString sssRawTex, restore;
 	bool hadOverride = false;
 };
 
@@ -1317,8 +1326,10 @@ int wwByte( float c )
 
 //! A texture by its .pbrm lookup path (normalised, no `textures\`): the loose root first, then the stack.
 std::unique_ptr<DDSTexture16> wwPbrmLoadTexture( const NifModel * nif, const QString & looseRoot,
-	const QString & lookup, QString & why )
+	const QString & lookup, QString & why, bool * singleChannel = nullptr )
 {
+	if ( singleChannel )
+		*singleChannel = false;
 	QString rel = lookup;
 	rel.replace( QChar( '\\' ), QChar( '/' ) );
 	if ( !rel.startsWith( QStringLiteral( "textures/" ), Qt::CaseInsensitive ) )
@@ -1334,6 +1345,24 @@ std::unique_ptr<DDSTexture16> wwPbrmLoadTexture( const NifModel * nif, const QSt
 	if ( b.isEmpty() ) {
 		why = QStringLiteral( "unreadable %1" ).arg( rel );
 		return nullptr;
+	}
+	if ( singleChannel && b.size() >= 128 && b.startsWith( "DDS " ) ) {
+		const uchar * h = reinterpret_cast<const uchar *>( b.constData() );
+		auto u32 = [h]( int off ) { return qFromLittleEndian<quint32>( h + off ); };
+		const quint32 pfFlags = u32( 80 );
+		const quint32 fourCC = u32( 84 );
+		if ( ( pfFlags & 0x4U ) != 0 ) {
+			if ( fourCC == 0x30315844U && b.size() >= 148 ) {	// "DX10"
+				const quint32 dxgi = u32( 128 );
+				*singleChannel = ( dxgi >= 60U && dxgi <= 64U ) || ( dxgi >= 79U && dxgi <= 81U );	// R8 / BC4
+			} else {
+				*singleChannel = ( fourCC == 0x31495441U || fourCC == 0x55344342U || fourCC == 0x53344342U );	// ATI1 / BC4U / BC4S
+			}
+		} else if ( ( pfFlags & 0x20000U ) != 0 && ( pfFlags & 0x1U ) == 0 ) {
+			*singleChannel = true;	// DDPF_LUMINANCE without alpha
+		} else if ( ( pfFlags & 0x40U ) != 0 && u32( 88 ) == 8U && u32( 96 ) == 0U && u32( 100 ) == 0U && u32( 104 ) == 0U ) {
+			*singleChannel = true;	// 8-bit R8
+		}
 	}
 	try {
 		// raw stored values (noSRGBExpand): the law decodes what it decodes itself
@@ -1433,8 +1462,13 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 		return false;
 	if ( emOn && ( f & PbrmMaterial::EmissiveTexture ) && !need( m.emissive, em ) )
 		return false;
-	if ( ( f & PbrmMaterial::SubsurfaceTexture ) && !need( m.subsurface, sss ) )
-		return false;
+	const bool sssWanted = m.subsurface.enabled && m.subsurface.pathValid;
+	bool sssSingle = false;
+	if ( ( f & PbrmMaterial::SubsurfaceTexture ) || sssWanted ) {
+		sss = wwPbrmLoadTexture( nif, looseRoot, m.subsurface.lookupPath, why, &sssSingle );
+		if ( !sss && ( f & PbrmMaterial::SubsurfaceTexture ) )
+			return false;
+	}
 
 	// a grid: the map's own, halved until neither side exceeds 2048; 4 x 4 for a constant
 	struct Grid { int w = 4, h = 4; };
@@ -1546,6 +1580,24 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 		if ( !write( img, QStringLiteral( "rmaos" ), s.rmaos ) )
 			return false;
 	}
+	// layout v3 channel-14 raw _SSS map (RGB colour + A mask, or R mask when useBaseColor / single-channel)
+	if ( sssWanted && sss ) {
+		const Grid g = gridOf( { sss.get() } );
+		QImage img( g.w, g.h, QImage::Format_ARGB32 );
+		for ( int y = 0; y < g.h; y++ ) {
+			QRgb * d = reinterpret_cast<QRgb *>( img.scanLine( y ) );
+			const float v = ( float( y ) + 0.5f ) / float( g.h );
+			for ( int x = 0; x < g.w; x++ ) {
+				const float u = ( float( x ) + 0.5f ) / float( g.w );
+				const FloatVector4 p = at( sss, u, v, g.w );
+				d[x] = qRgba( wwByte( p[0] ), wwByte( p[1] ), wwByte( p[2] ), wwByte( p[3] ) );
+			}
+		}
+		if ( !write( img, QStringLiteral( "sss_raw" ), s.sssRaw ) )
+			return false;
+		s.sssHasMap = true;
+		s.sssSingleChannel = sssSingle;
+	}
 	// the specular: sqrt(F0') and the weight. A v4/v5 document: weight 1, white, its own F0.
 	{
 		const bool v6 = m.specularV6;
@@ -1626,12 +1678,21 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 /*! Write only the .pbrm subsurface mask (in alpha) into `<stem>_sss.dds`, for a shape on a mixed
  *  legacy+pbrm model so channel 11 still reads its _SSS map (or 0 when absent) without altering channel 10. */
 bool wwPbrmCardSssOnly( const NifModel * nif, const QString & looseRoot, const QString & texDir,
-	const QString & gameDir, const QString & stem, const PbrmMaterial & m, QString & outName, QString & why )
+	const QString & gameDir, const QString & stem, const PbrmMaterial & m, QString & outName, QString & why,
+	QString * outRawName = nullptr, bool * outHasMap = nullptr, bool * outSingleChannel = nullptr )
 {
+	if ( outRawName )
+		outRawName->clear();
+	if ( outHasMap )
+		*outHasMap = false;
+	if ( outSingleChannel )
+		*outSingleChannel = false;
+	const bool sssWanted = m.subsurface.enabled && m.subsurface.pathValid;
+	bool sssSingle = false;
 	std::unique_ptr<DDSTexture16> sss;
-	if ( m.features & PbrmMaterial::SubsurfaceTexture ) {
-		sss = wwPbrmLoadTexture( nif, looseRoot, m.subsurface.lookupPath, why );
-		if ( !sss )
+	if ( ( m.features & PbrmMaterial::SubsurfaceTexture ) || sssWanted ) {
+		sss = wwPbrmLoadTexture( nif, looseRoot, m.subsurface.lookupPath, why, &sssSingle );
+		if ( !sss && ( m.features & PbrmMaterial::SubsurfaceTexture ) )
 			return false;
 	}
 	int gw = 4, gh = 4;
@@ -1663,6 +1724,26 @@ bool wwPbrmCardSssOnly( const NifModel * nif, const QString & looseRoot, const Q
 		return false;
 	}
 	outName = gameDir + "\\" + file;
+	if ( outRawName && sssWanted && sss ) {
+		QImage rimg( gw, gh, QImage::Format_ARGB32 );
+		for ( int y = 0; y < gh; y++ ) {
+			QRgb * d = reinterpret_cast<QRgb *>( rimg.scanLine( y ) );
+			const float v = ( float( y ) + 0.5f ) / float( gh );
+			for ( int x = 0; x < gw; x++ ) {
+				const float u = ( float( x ) + 0.5f ) / float( gw );
+				const FloatVector4 p = sss->getPixelT( u, v, mip );
+				d[x] = qRgba( wwByte( p[0] ), wwByte( p[1] ), wwByte( p[2] ), wwByte( p[3] ) );
+			}
+		}
+		const QString rfile = stem + QStringLiteral( "_sss_raw.dds" );
+		if ( wwWriteDdsBgra( texDir + "/" + rfile, rimg ) ) {
+			*outRawName = gameDir + "\\" + rfile;
+			if ( outHasMap )
+				*outHasMap = true;
+			if ( outSingleChannel )
+				*outSingleChannel = sssSingle;
+		}
+	}
 	return true;
 }
 
@@ -2689,7 +2770,7 @@ static void wwCardBakeFinished( NifSkope * skope )
 	if ( QFileInfo::exists( bake + QStringLiteral( "_front.png" ) ) ) {
 		mv( bake + QStringLiteral( "_front.png" ), QStringLiteral( "_front.png" ) );
 		mv( bake + QStringLiteral( "_side.png" ), QStringLiteral( "_side.png" ) );
-		for ( const char * s : { "albedo", "normal", "gsaos", "rmaos", "g", "e" } )
+		for ( const char * s : { "albedo", "normal", "gsaos", "rmaos", "g", "e", "sss" } )	// layout v3: optional _sss
 			mv( bake + QStringLiteral( "_oct_" ) + QLatin1String( s ) + QStringLiteral( ".png" ),
 				QStringLiteral( "_oct_" ) + QLatin1String( s ) + QStringLiteral( ".png" ) );
 		mv( bake + QStringLiteral( ".txt" ), QStringLiteral( ".txt" ) );
@@ -21231,8 +21312,10 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 					std::unique_ptr<QTemporaryDir> pbrmTmp;
 					std::vector<WwPbrmSpecSlot> pbrmSpecSlots;
 					std::vector<WwPbrmSssSlot> pbrmSssSlots;
+					std::vector<WwPbrmSssStackSlot> pbrmSssStackSlots;
 					bool pbrmSpec = false;
 					bool pbrmSubsurface = false;
+					bool pbrmSssAny = false;
 
 					{
 						Scene * sc = skope->ogl->getScene();
@@ -21330,6 +21413,8 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 							ms << "lodm " << candidate << " " << lm.family << " " << diffuse << "\n";
 						}
 						familyPbr = ( texturedShapes > 0 && pbrShapes == texturedShapes );
+						for ( auto & s : pbrmShapes )	// never a legacy leaf in the stack pass, whatever its subsurface
+							s.bsp->wwSssHasPbrm = true;
 						/* The .pbrm shapes' sources, only when they make the card pbr: a MIXED
 						 * model stays legacy exactly as before (DONE.md step 7 design 2) and its
 						 * sidecar names the .pbrm shapes whose data went unused. */
@@ -21366,6 +21451,19 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									pbrmSpecSlots.push_back( { s.bsp, s.spec, s.weight, s.rmaos } );
 									if ( !s.specDefault )
 										pbrmSpec = true;
+									if ( s.sssHasMap && !s.sssRaw.isEmpty() ) {
+										const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" )
+											? 1.0f : s.m.subsurfaceWeight;
+										s.bsp->wwSssUseBaseColor = s.m.subsurfaceUseBaseColor;
+										s.bsp->wwSssMaskInR = s.m.subsurfaceUseBaseColor || s.sssSingleChannel;
+										s.bsp->wwSssWeight = sssW;
+										s.bsp->wwSssBaseSat = s.m.subsurfaceBaseColorSaturation;
+										s.bsp->wwSssBaseBright = s.m.subsurfaceBaseColorBrightness;
+										for ( int k = 0; k < 3; k++ )
+											s.bsp->wwSssScatterTint[k] = wwSrgbToLinear( s.m.subsurfaceScatterTint[k] );
+										pbrmSssStackSlots.push_back( { s.bsp, s.sssRaw, s.rmaos, true } );
+										pbrmSssAny = true;
+									}
 								}
 								lodmShapes++;
 							}
@@ -21378,10 +21476,26 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 								std::vector<WwPbrmSssSlot> pending;
 								for ( auto & s : pbrmShapes ) {
 									QString sssPath, why;
+									QString sssRawPath;
+									bool hasMap = false, singleCh = false;
 									if ( wwPbrmCardSssOnly( nif, looseRoot, texDir, QStringLiteral( "textures\\" ) + sub,
-											QString::number( s.block ), s.m, sssPath, why ) ) {
+											QString::number( s.block ), s.m, sssPath, why, &sssRawPath, &hasMap, &singleCh ) ) {
 										pending.push_back( { s.bsp, sssPath, s.bsp->wwTextureOverride.value( 7 ),
 											s.bsp->wwTextureOverride.contains( 7 ) } );
+										if ( hasMap && !sssRawPath.isEmpty() ) {
+											const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" )
+												? 1.0f : s.m.subsurfaceWeight;
+											s.bsp->wwSssUseBaseColor = s.m.subsurfaceUseBaseColor;
+											s.bsp->wwSssMaskInR = s.m.subsurfaceUseBaseColor || singleCh;
+											s.bsp->wwSssWeight = sssW;
+											s.bsp->wwSssBaseSat = s.m.subsurfaceBaseColorSaturation;
+											s.bsp->wwSssBaseBright = s.m.subsurfaceBaseColorBrightness;
+											for ( int k = 0; k < 3; k++ )
+												s.bsp->wwSssScatterTint[k] = wwSrgbToLinear( s.m.subsurfaceScatterTint[k] );
+											pbrmSssStackSlots.push_back( { s.bsp, sssRawPath, s.bsp->wwTextureOverride.value( 7 ),
+												s.bsp->wwTextureOverride.contains( 7 ) } );
+											pbrmSssAny = true;
+										}
 									}
 								}
 								if ( !pending.empty() ) {
@@ -21727,10 +21841,16 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 										f->glPixelStorei( GL_PACK_ALIGNMENT, 4 );
 										f->glReadPixels( 0, 0, w, h, GL_RGBA, GL_FLOAT, fb.data() );
 										fbo.release();
-										fOut->assign( size_t( w ) * size_t( h ), 1.0f );
-										for ( int y = 0; y < h; y++ )
-											for ( int x = 0; x < w; x++ )
-												( *fOut )[size_t( y ) * size_t( w ) + size_t( x )] = fb[( size_t( h - 1 - y ) * size_t( w ) + size_t( x ) ) * 4];
+										fOut->assign( size_t( w ) * size_t( h ) * 3, 1.0f );
+										for ( int y = 0; y < h; y++ ) {
+											const float * src = fb.data() + size_t( h - 1 - y ) * size_t( w ) * 4;
+											float * dst = fOut->data() + size_t( y ) * size_t( w ) * 3;
+											for ( int x = 0; x < w; x++ ) {
+												dst[3 * x + 0] = src[4 * x + 0];
+												dst[3 * x + 1] = src[4 * x + 1];
+												dst[3 * x + 2] = src[4 * x + 2];
+											}
+										}
 									} else {
 									std::vector<uchar> buf( size_t( w ) * size_t( h ) * 4 );
 									f->glPixelStorei( GL_PACK_ALIGNMENT, 4 );
@@ -21814,6 +21934,15 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						// centre -- and from those, TWO different things.
 						const float halfH0 = skope->ogl->orthographicHalfHeight();
 						QVector<float> frameOffX( gCols * gRows, 0.0f ), frameOffY( gCols * gRows, 0.0f );
+						// Pivot-relative sidecar offsets: P = (0, 0, bs.center[2]), delta = bs.center - P.
+						// WW_IMPOSTOR_PIVOT=0 restores centre-relative offsets + sidecar byte for byte;
+						// WW_IMPOSTOR_PIVOT=oldoffsets writes the pivot flag with old offsets (planted red).
+						const QString pivotEnv = wwEnvStr( "WW_IMPOSTOR_PIVOT" );
+						const bool pivotOff = ( pivotEnv == QLatin1String( "0" ) );
+						const bool pivotOldOffsets = ( pivotEnv == QLatin1String( "oldoffsets" ) );
+						const bool pivotTag = !pivotOff;
+						const bool pivotShift = !pivotOff && !pivotOldOffsets;
+						QVector<float> pivotDeltaX( gCols * gRows, 0.0f ), pivotDeltaY( gCols * gRows, 0.0f );
 						// the ring's camera echo: what the renderer held for each frame, in degrees
 						QVector<float> echoAz( gCols * gRows, -999.0f ), echoEl( gCols * gRows, -999.0f );
 						float maxDx = 1.0f, maxDy = 1.0f;			// the widest SINGLE view's half box
@@ -21995,6 +22124,8 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 							specS = QImage( S_W, S_H, QImage::Format_ARGB32 );
 							specS.fill( qRgba( 51, 51, 51, 255 ) );
 						}
+						QImage sssSheet( S_W, S_H, QImage::Format_ARGB32 );
+						sssSheet.fill( 0 );
 						auto pbrmSlot7 = [&]( int which ) {
 							for ( const auto & p : pbrmSpecSlots )
 								p.bsp->wwTextureOverride.insert( 7, which == 0 ? p.spec : which == 1 ? p.weight : p.restore );
@@ -22007,14 +22138,17 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						 * card has .pbrm subsurface; WW_IMPOSTOR_SSS_STACK=0 restores the front-layer value byte for
 						 * byte (=force runs it on any card: the G4 planted break). */
 						const QString sssStackEnv = wwEnvStr( "WW_IMPOSTOR_SSS_STACK" );
-						const bool sssStack = aaOn && ( sssStackEnv == QLatin1String( "force" )
-							|| ( pbrmSubsurface && sssStackEnv != QLatin1String( "0" ) ) );
+						const bool sssKill = ( sssStackEnv == QLatin1String( "0" ) );
+						// layout v3 + orchestrator decision 12-07: legacy leaves transmit too, so the pass runs on every
+						// card (a card with no transmitting texel writes no _sss sheet). =0 is the byte-identical way back.
+						const bool sssStack = aaOn && !sssKill;
 						{
 							const QString pl = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" );
 							wwSssStackPlant = pl == QLatin1String( "front" ) ? 2 : pl == QLatin1String( "barkone" ) ? 3
-								: pl == QLatin1String( "norestore" ) ? 4 : 0;	// 4: bsshape leaves the stack state on (G5 extra)
+								: pl == QLatin1String( "norestore" ) ? 4 : pl == QLatin1String( "nolegacy" ) ? 5 : 0;	// 4: bsshape leaves the stack state on (G5 extra)
 						}
 						long long sssStray = 0, sssCovered = 0;	// the self-check: T < 1 on an uncovered sample must never happen
+						long long sssNonZero = 0;
 						auto pbrmSssSwap = [&]( bool on ) {
 							for ( const auto & p : pbrmSssSlots ) {
 								if ( on ) {
@@ -22026,6 +22160,20 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									else
 										p.bsp->wwTextureOverride.remove( 7 );
 									p.bsp->wwSubsurfaceInMaskAlpha = false;
+								}
+							}
+						};
+						auto pbrmSssStackSwap = [&]( bool on ) {
+							for ( const auto & p : pbrmSssStackSlots ) {
+								if ( on ) {
+									p.bsp->wwTextureOverride.insert( 7, p.sssRawTex );
+									p.bsp->wwSssStackActive = true;
+								} else {
+									if ( p.hadOverride )
+										p.bsp->wwTextureOverride.insert( 7, p.restore );
+									else
+										p.bsp->wwTextureOverride.remove( 7 );
+									p.bsp->wwSssStackActive = false;
 								}
 							}
 						};
@@ -22076,16 +22224,22 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 								skope->ogl->setRotation( rx, 0.0f, rz );
 								// this view's own silhouette centre: every channel is cropped around the same point
 								const float ox = frameOffX[j * gCols + i], oy = frameOffY[j * gCols + i];
-								if ( ringOn ) {
-									// THE ECHO: the camera paintGL will use, read back from the view, not the
-									// angle asked for.
+								if ( pivotShift || ringOn ) {
+									// THE ECHO / PIVOT PROJECTION: the camera paintGL will use, read back from the
+									// view, not the angle asked for.
 									const Transform vt = skope->ogl->viewTransform();
-									const float ex = vt.rotation( 2, 0 ), ey = vt.rotation( 2, 1 ), ez = vt.rotation( 2, 2 );
-									float az = std::atan2( ey, ex ) * 180.0f / 3.14159265f;
-									if ( az < 0.0f )
-										az += 360.0f;
-									echoAz[j * gCols + i] = az;
-									echoEl[j * gCols + i] = std::asin( qBound( -1.0f, ez, 1.0f ) ) * 180.0f / 3.14159265f;
+									if ( pivotShift ) {
+										pivotDeltaX[j * gCols + i] = vt.rotation( 0, 0 ) * bs.center[0] + vt.rotation( 0, 1 ) * bs.center[1];
+										pivotDeltaY[j * gCols + i] = vt.rotation( 1, 0 ) * bs.center[0] + vt.rotation( 1, 1 ) * bs.center[1];
+									}
+									if ( ringOn ) {
+										const float ex = vt.rotation( 2, 0 ), ey = vt.rotation( 2, 1 ), ez = vt.rotation( 2, 2 );
+										float az = std::atan2( ey, ex ) * 180.0f / 3.14159265f;
+										if ( az < 0.0f )
+											az += 360.0f;
+										echoAz[j * gCols + i] = az;
+										echoEl[j * gCols + i] = std::asin( qBound( -1.0f, ez, 1.0f ) ) * 180.0f / 3.14159265f;
+									}
 								}
 								QImage tA, tN, tD, tS, tM, tE, tP, tW, tT;
 								if ( !aaOn ) {
@@ -22117,15 +22271,17 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									const QImage s10 = channelOff( 10, RW, RH, halfH, ox, oy );
 									if ( !pbrmSssSlots.empty() ) pbrmSssSwap( true );
 									const QImage s11 = channelOff( 11, RW, RH, halfH, ox, oy );
+									if ( !pbrmSssSlots.empty() ) pbrmSssSwap( false );
 									std::vector<float> s14;
 									if ( sssStack ) {
+										if ( !pbrmSssStackSlots.empty() ) pbrmSssStackSwap( true );
 										skope->ogl->setBackground( bgs[1] );	// white: the product starts at T = 1
 										wwLodChannelView = 14;
 										renderOff( RW, RH, halfH, ox, oy, &s14 );
 										wwLodChannelView = 0;
 										skope->ogl->setBackground( bgs[0] );	// what matteOff leaves every channel pass on
+										if ( !pbrmSssStackSlots.empty() ) pbrmSssStackSwap( false );
 									}
-									if ( !pbrmSssSlots.empty() ) pbrmSssSwap( false );
 									const QImage s13 = channelOff( 13, RW, RH, halfH, ox, oy );
 									QImage s10p, s10w;
 									if ( pbrmSpec ) {
@@ -22137,7 +22293,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									}
 									const int nch = pbrmSpec ? 6 : 4;
 
-									const bool sssHave = sssStack && s14.size() == size_t( RW ) * size_t( RH );
+									const bool sssHave = sssStack && s14.size() == size_t( RW ) * size_t( RH ) * 3;
 									tT = QImage( tw, th, QImage::Format_ARGB32 );
 									tT.fill( 0 );
 									QImage * outs[8] = { &tA, &tN, &tD, &tS, &tM, &tE, &tP, &tW };
@@ -22159,7 +22315,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 											int sa = 0, cr = 0, cg = 0, cb = 0;
 											int ch[6][3] = {};
 											float nx = 0.0f, ny = 0.0f, nz = 0.0f;
-											double tSum = 0.0;
+											double tSum[3] = { 0.0, 0.0, 0.0 };
 											int tCnt = 0;
 											for ( int q = 0; q < KK; q++ ) {
 												const int sx = aaK * x + q % aaK, sy = aaK * y + q / aaK;
@@ -22170,12 +22326,13 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 													by0 = qMin( by0, sy ); by1 = qMax( by1, sy );
 												}
 												if ( sssHave ) {
-													const float tv = s14[size_t( sy ) * size_t( RW ) + size_t( sx )];
+													const float * tv = s14.data() + ( size_t( sy ) * size_t( RW ) + size_t( sx ) ) * 3;
 													if ( a == 0 ) {
-														if ( tv < 1.0f - 1.0e-4f )
+														if ( tv[0] < 1.0f - 1.0e-4f || tv[1] < 1.0f - 1.0e-4f || tv[2] < 1.0f - 1.0e-4f )
 															sssStray++;
 													} else {
-														tSum += double( qBound( 0.0f, tv, 1.0f ) );
+														for ( int k = 0; k < 3; k++ )
+															tSum[k] += double( qBound( 0.0f, tv[k], 1.0f ) );
 														tCnt++;
 														sssCovered++;
 													}
@@ -22201,9 +22358,19 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 												continue;
 											auto un = [sa]( int c ) { return qBound( 0, ( c * 255 + sa / 2 ) / sa, 255 ); };
 											tA.setPixel( X, Y, qRgba( un( cr ), un( cg ), un( cb ), cov ) );
-											if ( sssHave && tCnt > 0 ) {	// the plain mean over the covered samples, not un(): T is no premultiplied value
-												const int tb = qBound( 0, int( tSum / double( tCnt ) * 255.0 + 0.5 ), 255 );
-												tT.setPixel( X, Y, qRgba( tb, tb, tb, 255 ) );
+											if ( sssHave && tCnt > 0 ) {	// mean linear T over covered samples; A = max_ch(T), RGB = T / A (sRGB)
+												const float tr = float( tSum[0] / double( tCnt ) );
+												const float tg = float( tSum[1] / double( tCnt ) );
+												const float tb = float( tSum[2] / double( tCnt ) );
+												const float amt = qMax( tr, qMax( tg, tb ) );
+												const int ab = wwByte( amt );
+												if ( ab > 0 && amt > 1.0e-6f ) {
+													tT.setPixel( X, Y, qRgba(
+														wwByte( wwLinearToSrgb( tr / amt ) ),
+														wwByte( wwLinearToSrgb( tg / amt ) ),
+														wwByte( wwLinearToSrgb( tb / amt ) ),
+														ab ) );
+												}
 											}
 											for ( int c = 0; c < nch; c++ )
 												chOut[c]->setPixel( X, Y, qRgba( un( ch[c][0] ), un( ch[c][1] ), un( ch[c][2] ), 255 ) );
@@ -22295,12 +22462,22 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 										 * texture; B multiplies that texture's AO (neutral for
 										 * the vanilla pair) by the height-neighbourhood AO. */
 										const QRgb ps = pS.pixel( x, y );
-										const int mask = ( sssStack && !tT.isNull() ) ? qRed( pT.pixel( x, y ) )
-											: pbrmSubsurface
-											? unp( qRed( pM.pixel( x, y ) ) )
-											: ( unp( qRed( pM.pixel( x, y ) ) ) >= 128 ? 255 : 0 );
+										int maskA;
+										if ( sssKill ) {
+											maskA = pbrmSubsurface
+												? unp( qRed( pM.pixel( x, y ) ) )
+												: ( unp( qRed( pM.pixel( x, y ) ) ) >= 128 ? 255 : 0 );
+										} else {
+											maskA = 255;	// layout v3: A = sky visibility (open sky; card_skyvis.py fills it)
+											if ( sssStack && !tT.isNull() ) {
+												const QRgb pt = pT.pixel( x, y );
+												sssSheet.setPixel( i * tw + x, j * th + y, pt );
+												if ( qAlpha( pt ) > 0 )
+													sssNonZero++;
+											}
+										}
 										rmaos.setPixel( i * tw + x, j * th + y,
-											qRgba( unp( qRed( ps ) ), unp( qGreen( ps ) ), unp( qBlue( ps ) ) * ao / 255, mask ) );
+											qRgba( unp( qRed( ps ) ), unp( qGreen( ps ) ), unp( qBlue( ps ) ) * ao / 255, maskA ) );
 										/* The emissive sheet, un-premultiplied like the rest and
 										 * opaque: it ships as BC1 and has no alpha to spend. */
 										const QRgb pe = pE.pixel( x, y );
@@ -22329,6 +22506,9 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						// the fifth, a pbr card's specular, only when owed: _oct_s.png
 						if ( pbrmSpec )
 							specS.save( outDir + "/" + base + QStringLiteral( "_oct_s.png" ) );
+						// layout v3: optional subsurface sheet (_oct_sss.png), only when any texel has subsurface
+						if ( !sssKill && sssStack && sssNonZero > 0 )
+							sssSheet.save( outDir + "/" + base + QStringLiteral( "_oct_sss.png" ) );
 						if ( ct.on )
 							ct.write += st.elapsed();
 						// The frame's SIZE CLASS, on a line of its own.
@@ -22336,8 +22516,12 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						ms << "specular " << ( pbrmSpec ? "_s" : "none" ) << "\n";
 						// lane IMPOSTORSSS2: named only when the stack pass ran; `stray` must read 0
 						if ( sssStack )
-							ms << "sssstack transmit " << ( pbrmSubsurface ? "pbrm" : "force" ) << " covered " << sssCovered
+							ms << "sssstack transmit " << ( pbrmSssAny ? "pbrm" : "force" ) << " covered " << sssCovered
 							   << " stray " << sssStray << "\n";
+						if ( !sssKill ) {
+							ms << "masklayout " << ( familyPbr ? "rmaos" : "gsaos" ) << "\n";
+							ms << "subsurface " << ( ( sssStack && sssNonZero > 0 ) ? "_sss" : "none" ) << "\n";
+						}
 						wwSssStackPlant = 0;
 						// THE GAP, on a line of its own, because the mip cap is DERIVED from it and a reader
 						// must not have to re-guess the law that produced the sheet.
@@ -22350,13 +22534,18 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						ms << ( ringOn ? "ring " : "oct " ) << ( ringOn ? ringV : octN ) << " " << tw << " " << th << " " << fullHalfW << " " << fullHalfH << " "
 						   << bs.center[0] << " " << bs.center[1] << " " << bs.center[2] << " " << depthSpan << " "
 						   << ( familyPbr ? "pbr" : "legacy" ) << " " << tile << " spec1" << "\n";
+						if ( pivotTag )
+							ms << "offsetsfrompivot 1\n";
 						// PER-FRAME POSITIONING, one line per frame: `frameoff i j ox oy`, the offset in MODEL
-						// UNITS from the card's centre along that view's own RIGHT and UP axes.
+						// UNITS from the pivot (or bounds centre when WW_IMPOSTOR_PIVOT=0) along that view's own
+						// RIGHT and UP axes.
 						for ( int j = 0; j < gRows; j++ )
-							for ( int i = 0; i < gCols; i++ )
+							for ( int i = 0; i < gCols; i++ ) {
+								const int v = j * gCols + i;
 								ms << "frameoff " << i << " " << j << " "
-								   << frameOffX[j * gCols + i] << " "
-								   << -frameOffY[j * gCols + i] << "\n";
+								   << ( pivotShift ? frameOffX[v] + pivotDeltaX[v] : frameOffX[v] ) << " "
+								   << ( pivotShift ? -frameOffY[v] + pivotDeltaY[v] : -frameOffY[v] ) << "\n";
+							}
 						ms << "frameclamped " << clamped << "\n";
 						/* THE RING'S CAMERA ECHO, one line per frame: `ringview v azim elev`, in
 						 * degrees, read back from the view at the moment the frame was drawn.

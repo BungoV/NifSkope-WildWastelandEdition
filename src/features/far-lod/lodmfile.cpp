@@ -157,6 +157,12 @@ LodmMaterial lodmParse( const QByteArray & bytes )
 	// the emissive MULTIPLE (the colour is folded into the sheet); absent means 1
 	m.emissiveScale = float( m.root.value( QStringLiteral( "emissiveScale" ) ).toDouble( 1.0 ) );
 	m.heightInBlue = m.root.value( QStringLiteral( "heightInBlue" ) ).toBool( false );
+	if ( m.kind == QLatin1String( "card" ) )
+		m.offsetsFromPivot = m.root.value( QStringLiteral( "card" ) ).toObject()
+			.value( QStringLiteral( "offsetsFromPivot" ) ).toBool( false );
+	else if ( m.kind == QLatin1String( "cardArray" ) )
+		m.offsetsFromPivot = m.root.value( QStringLiteral( "array" ) ).toObject()
+			.value( QStringLiteral( "offsetsFromPivot" ) ).toBool( false );
 	m.ok = true;
 	return m;
 }

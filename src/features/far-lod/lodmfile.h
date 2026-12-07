@@ -106,6 +106,7 @@ struct LodmMaterial
 	//! those from `root`.
 	float emissiveScale = 1.0f;
 	bool heightInBlue = false;
+	bool offsetsFromPivot = false;
 	QJsonObject root;			//!< the whole payload, for the card/array blocks
 	int payloadVersion = 0;		//!< the payload's `lodm`: 1, 2 (card sway) or 3 (array layout)
 	/*! lodm 3 only: the per-family sheets, [0] legacy and [1] pbr (`normal` above is

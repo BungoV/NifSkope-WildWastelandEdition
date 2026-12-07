@@ -79,6 +79,15 @@ static bool pbrmBool( const QJsonObject & values, const char * key, bool dflt )
 static void pbrmColor( const QJsonObject & values, const char * key, float * rgb )
 {
 	const QJsonValue v = values.value( QLatin1String( key ) );
+	if ( v.isArray() ) {
+		const QJsonArray a = v.toArray();
+		if ( a.size() >= 3 && a.at( 0 ).isDouble() && a.at( 1 ).isDouble() && a.at( 2 ).isDouble() ) {
+			rgb[0] = qBound( 0.0f, float( a.at( 0 ).toDouble() ), 1.0f );
+			rgb[1] = qBound( 0.0f, float( a.at( 1 ).toDouble() ), 1.0f );
+			rgb[2] = qBound( 0.0f, float( a.at( 2 ).toDouble() ), 1.0f );
+		}
+		return;
+	}
 	if ( !v.isString() )
 		return;
 	QString s = v.toString().trimmed();
@@ -353,6 +362,10 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.subsurfaceWeight = qBound( 0.0f, pbrmNumber( vSss, "weight", 1.0f ), 1.0f );
 		m.overrideSubsurfaceWeight = pbrmBool( vSss, "overrideWeight", !samplable( m.subsurface ) )
 			|| !samplable( m.subsurface );
+		pbrmColor( vSss, "scatterTint", m.subsurfaceScatterTint );
+		m.subsurfaceUseBaseColor = pbrmBool( vSss, "useBaseColor", false );
+		m.subsurfaceBaseColorSaturation = qBound( 0.0f, pbrmNumber( vSss, "baseColorSaturation", 2.0f ), 4.0f );
+		m.subsurfaceBaseColorBrightness = qBound( 0.0f, pbrmNumber( vSss, "baseColorBrightness", 1.0f ), 4.0f );
 		if ( samplable( m.subsurface ) && !m.overrideSubsurfaceWeight )
 			m.features |= PbrmMaterial::SubsurfaceTexture;
 	}

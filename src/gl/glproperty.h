@@ -815,6 +815,15 @@ public:
 	QHash<int, QString> wwTextureOverride;
 	//! True when wwTextureOverride[7] packs the .pbrm subsurface mask in alpha (impostor bake).
 	bool wwSubsurfaceInMaskAlpha = false;
+	//! Impostor layout v3 channel-14 per-shape subsurface state (only read when wwLodChannelView == 14).
+	bool wwSssStackActive = false;
+	bool wwSssHasPbrm = false;	//!< the shape resolved a .pbrm (any subsurface state): never a legacy leaf
+	bool wwSssUseBaseColor = false;
+	bool wwSssMaskInR = false;
+	float wwSssWeight = 1.0f;
+	float wwSssBaseSat = 2.0f;
+	float wwSssBaseBright = 1.0f;
+	float wwSssScatterTint[3] = { 1.0f, 1.0f, 1.0f };
 
 	//! The resolved-state fields of one WW_PBRM_CENSUS row (lane PBRR0): the
 	//! route that served the shape, its file, the .pbrm envelope, the refusal.

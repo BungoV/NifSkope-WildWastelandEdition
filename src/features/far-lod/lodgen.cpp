@@ -3107,6 +3107,7 @@ struct LodgenCard
 	//! PER-FRAME POSITIONING. Every frame shifts its OWN silhouette to its own centre, so the frame has to hold
 	//! the widest SINGLE VIEW instead of the union of all of them.
 	QVector<float> octFrameOff;
+	bool octOffsetsFromPivot = false;
 	float octHalfW = 0, octHalfH = 0, octSpan = 0;
 	Vector3 octCenter;
 	bool octPbr = false;        // the set's family: pbr (_bc/_n/_rmaos) or legacy (_d/_n/_gsaos)
@@ -3540,6 +3541,8 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 				rawFrameOff.append( float( line[2].toInt() ) );
 				rawFrameOff.append( line[3].toFloat() );
 				rawFrameOff.append( line[4].toFloat() );
+			} else if ( line[0] == QLatin1String( "offsetsfrompivot" ) && line.size() >= 2 ) {
+				card.octOffsetsFromPivot = ( line[1].toInt() != 0 );
 			} else if ( line[0] == QLatin1String( "projection" ) && line.size() >= 2 ) {
 				// THE BAKE'S CAMERA, in the bake's own words: `ortho` or `persp`.
 				card.octProjection = line[1];
@@ -3637,6 +3640,24 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 				if ( emi.size() != alb.size() )
 					emi = QImage();
 			}
+			// layout v3: optional subsurface sheet (RGB sRGB colour, A amount), written only when non-zero
+			QImage sssImg;
+			bool hasSss = false;
+			{
+				const QString octSss = dir + "/" + id + QStringLiteral( "_oct_sss.png" );
+				if ( QFile::exists( octSss ) ) {
+					QImage t = QImage( octSss ).convertToFormat( QImage::Format_ARGB32 );
+					if ( t.size() == alb.size() ) {
+						for ( int y = 0; y < t.height() && !hasSss; y++ ) {
+							const QRgb * row = reinterpret_cast<const QRgb *>( t.constScanLine( y ) );
+							for ( int x = 0; x < t.width(); x++ )
+								if ( qAlpha( row[x] ) > 0 ) { hasSss = true; break; }
+						}
+						if ( hasSss )
+							sssImg = std::move( t );
+					}
+				}
+			}
 			/* The fifth sheet, a pbr set's SPECULAR: `_s`, RGB sqrt(F0')
 			 * and A the specular weight. Optional twice over: the bake writes it only
 			 * when a shape departs from the default specular, and never on a legacy set. */
@@ -3660,6 +3681,8 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					lodgenDilateFrames( emi, alb, card.octTileW, card.octTileH, deep );
 				if ( !spc.isNull() )
 					lodgenDilateFrames( spc, alb, card.octTileW, card.octTileH, deep );
+				if ( !sssImg.isNull() )
+					lodgenDilateFrames( sssImg, alb, card.octTileW, card.octTileH, deep );
 				lodgenDilateFrames( alb, alb, card.octTileW, card.octTileH, deep );	// last: it is also the coverage
 				/* AFTER the dilate, never before: the dilate is what floods the
 				 * height outside the silhouette with the frame's average. */
@@ -3695,7 +3718,7 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 				};
 				bool ok = true;
 				const QString colorSfx = QLatin1String( lodmColorSuffix( card.octPbr ) ) + QStringLiteral( ".DDS" );
-				const QString maskSfx = QLatin1String( lodmCardMaskSuffix() ) + QStringLiteral( ".DDS" );
+				const QString maskSfx = QLatin1String( lodmMaskSuffix( card.octPbr ) ) + QStringLiteral( ".DDS" );
 				/* THE AUX HALVING. The base colour keeps the frame's size - it
 				 * carries the coverage in alpha, so it is the silhouette - and
 				 * the other three come down by `auxDiv`. Done AFTER the frame
@@ -3728,9 +3751,8 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					if ( QFile::exists( path ) )
 						continue;
 					if ( s.suffix == maskSfx ) {
-						// the mask is the `_rvaos` RGBA8 sheet (one layer, DX10), not a block codec
+						// layout v3: per-family mask (_rmaos / _gsaos) RGBA8, A = sky visibility
 						std::vector<quint32> rv = pixels( *s.img );
-						lodgenCardMaskToRvaos( rv, card.octPbr );
 						ok = lodgenWriteDdsArrayRgba8( path, aw, ah, std::vector<std::vector<quint32>>{ rv }, auxMips ) && ok;
 					} else {
 						ok = lodgenWriteDds( path, aw, ah, pixels( *s.img ), true, auxMips,
@@ -3748,6 +3770,10 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					const QImage spcA = down( spc );
 					ok = lodgenWriteDds( base + QStringLiteral( "_s.DDS" ), aw, ah, pixels( spcA ), true, auxMips,
 							false, 0, 0, false, true ) && ok;
+				}
+				if ( !sssImg.isNull() && !QFile::exists( base + QStringLiteral( "_sss.DDS" ) ) ) {
+					const QImage sssA = down( sssImg );
+					ok = lodgenWriteDds( base + QStringLiteral( "_sss.DDS" ), aw, ah, pixels( sssA ), true, auxMips ) && ok;
 				}
 				// the same move as the crossed-quad path above
 				const QString game = QStringLiteral( "Data\\" ) + lodgenFo4csGameCardPath()
@@ -3768,15 +3794,20 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					}
 					tex.insert( QLatin1String( lodmColorKey( card.octPbr ) ), game + colorSfx );
 					tex.insert( QStringLiteral( "normal" ), game + QStringLiteral( "_n.DDS" ) );
-					tex.insert( QLatin1String( lodmCardMaskKey() ), game + maskSfx );
-					// the mask layout and its one specular / metallic value (docs/LODGEN_LODM_FORMAT.md 2.1)
-					oc.insert( QStringLiteral( "maskLayout" ), QStringLiteral( "rvaos" ) );
+					tex.insert( QLatin1String( lodmMaskKey( card.octPbr ) ), game + maskSfx );
+					// layout v3: per-family mask (_rmaos / _gsaos), sway baked in normal A
+					oc.insert( QStringLiteral( "maskLayout" ), card.octPbr ? QStringLiteral( "rmaos" ) : QStringLiteral( "gsaos" ) );
+					oc.insert( QStringLiteral( "swayInNormalA" ), true );
 					oc.insert( QStringLiteral( "specular" ), cardSpec );
 					if ( !emi.isNull() )
 						tex.insert( QStringLiteral( "emissive" ), game + emSfx );
 					// a new key, no version bump: a reader ignores keys it does not know (LODGEN_LODM_FORMAT 2)
 					if ( !spc.isNull() )
 						tex.insert( QStringLiteral( "specular" ), game + QStringLiteral( "_s.DDS" ) );
+					if ( !sssImg.isNull() ) {
+						tex.insert( QStringLiteral( "subsurface" ), game + QStringLiteral( "_sss.DDS" ) );
+						oc.insert( QStringLiteral( "subsurface" ), game + QStringLiteral( "_sss.DDS" ) );
+					}
 					root.insert( QStringLiteral( "textures" ), tex );
 					// the multiple the sheet is scaled by; 0 = this set emits nothing
 					root.insert( QStringLiteral( "emissiveScale" ), double( card.octEmissiveScale ) );
@@ -3811,6 +3842,8 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 							fo.append( double( v ) );
 						oc.insert( QStringLiteral( "frameOffset" ), fo );
 					}
+					if ( card.octOffsetsFromPivot )
+						oc.insert( QStringLiteral( "offsetsFromPivot" ), true );
 					oc.insert( QStringLiteral( "depthSpan" ), double( card.octSpan ) );
 					oc.insert( QStringLiteral( "mips" ), frameMips );
 					/* THE CAMERA, NAMED. `half`,
@@ -19514,8 +19547,9 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 	// is the view-convention token: per LAYER, not per array, because an array packs whatever sets share a
 	// size class and a library part-way through a re-bake legitimately holds both vintages.
 	struct Layer { QString id, lodmGame, source, projection, conv; float halfW = 0, halfH = 0, span = 0, emissiveScale = 1.0f; Vector3 center; QJsonArray frameOff; QJsonObject coverage;
-		bool swayModel = false; double leafAmplitude = 1.0, leafFrequency = 1.0; double specular = 0.0; };
-	struct Group { bool pbr = false, ring = false; int w = 0, h = 0, aw = 0, ah = 0, oct = 0, fw = 0, fh = 0, padX = 0, padY = 0, gapX = 0, gapY = 0, mips = 1, auxMips = 1; QVector<Layer> layers; std::vector<std::vector<quint32>> color, n, mask, emis; };
+		bool swayModel = false, offsetsFromPivot = false; double leafAmplitude = 1.0, leafFrequency = 1.0; double specular = 0.0; };
+	struct Group { bool pbr = false, ring = false, hasSss = false; int w = 0, h = 0, aw = 0, ah = 0, oct = 0, fw = 0, fh = 0, padX = 0, padY = 0, gapX = 0, gapY = 0, mips = 1, auxMips = 1; QVector<Layer> layers;
+		std::vector<std::vector<quint32>> color, n, mask, emis, sss; };
 	if ( auxDiv < 1 )
 		auxDiv = 1;
 	QMap<QString, Group> groups;
@@ -19581,10 +19615,27 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 		} else {
 			emi = emi.convertToFormat( QImage::Format_ARGB32 );
 		}
+		// layout v3: optional subsurface sheet (_oct_sss.png); empty transparent layer when absent
+		QImage sssImg( cardDir + "/" + id + QStringLiteral( "_oct_sss.png" ) );
+		bool layerHasSss = false;
+		if ( !sssImg.isNull() && sssImg.size() == alb.size() ) {
+			sssImg = sssImg.convertToFormat( QImage::Format_ARGB32 );
+			for ( int y = 0; y < sssImg.height() && !layerHasSss; y++ ) {
+				const QRgb * row = reinterpret_cast<const QRgb *>( sssImg.constScanLine( y ) );
+				for ( int x = 0; x < sssImg.width(); x++ )
+					if ( qAlpha( row[x] ) > 0 ) { layerHasSss = true; break; }
+			}
+		}
+		if ( !layerHasSss ) {
+			sssImg = QImage( alb.size(), QImage::Format_ARGB32 );
+			sssImg.fill( 0 );
+		}
 		const int deep = qMax( 8, qMax( fw, fh ) / 8 );
 		lodgenDilateFrames( nrm, alb, fw, fh, deep );
 		lodgenDilateFrames( rm, alb, fw, fh, deep );
 		lodgenDilateFrames( emi, alb, fw, fh, deep );
+		if ( layerHasSss )
+			lodgenDilateFrames( sssImg, alb, fw, fh, deep );
 		lodgenDilateFrames( alb, alb, fw, fh, deep );
 		{
 			QString heightReport;
@@ -19630,6 +19681,10 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 			nrm = nrm.scaled( g.aw, g.ah, Qt::IgnoreAspectRatio, Qt::SmoothTransformation );
 			rm = rm.scaled( g.aw, g.ah, Qt::IgnoreAspectRatio, Qt::SmoothTransformation );
 			emi = emi.scaled( g.aw, g.ah, Qt::IgnoreAspectRatio, Qt::SmoothTransformation );
+			sssImg = layerHasSss ? sssImg.scaled( g.aw, g.ah, Qt::IgnoreAspectRatio, Qt::SmoothTransformation )
+				: QImage( g.aw, g.ah, QImage::Format_ARGB32 );
+			if ( !layerHasSss )
+				sssImg.fill( 0 );
 		}
 		Layer l;
 		l.id = id;
@@ -19645,6 +19700,7 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 		// PER-FRAME POSITIONING travels with the layer, like its geometry: the frames of two sets in one array
 		// sit at different offsets, so the array cannot hold one list for all of them.
 		l.frameOff = card.value( QStringLiteral( "frameOffset" ) ).toArray();
+		l.offsetsFromPivot = card.value( QStringLiteral( "offsetsFromPivot" ) ).toBool( false );
 		// THE CAMERA the layer's own sheet was photographed through travels with the layer too, and for the
 		// same reason as its geometry: an array can hold a metric set and a foreshortened one side by side,
 		// and only the layer knows which it is.
@@ -19664,12 +19720,10 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 		g.layers.append( l );
 		g.color.push_back( pixels( alb ) );
 		g.n.push_back( pixels( nrm ) );
-		{
-			std::vector<quint32> rv = pixels( rm );
-			lodgenCardMaskToRvaos( rv, lm.pbr );
-			g.mask.push_back( std::move( rv ) );
-		}
+		g.mask.push_back( pixels( rm ) );	// layout v3: keep per-family _rmaos / _gsaos (A = sky visibility)
 		g.emis.push_back( pixels( emi ) );
+		g.sss.push_back( pixels( sssImg ) );
+		g.hasSss = g.hasSss || layerHasSss;
 	}
 	if ( groups.isEmpty() )
 		return fail( QStringLiteral( "none of the card sets could be read" ) );
@@ -19701,6 +19755,15 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 				return fail( QString( "card arrays %1: the legacy and pbr sets disagree on the layout (oct, frame, "
 					"pad, gap or mips) and cannot share one array" ).arg( it.key() ) );
 		}
+		bool anyPivot = false, allPivot = true;
+		for ( Group * c : fams )
+			if ( c )
+				for ( const Layer & L : c->layers ) {
+					anyPivot = anyPivot || L.offsetsFromPivot;
+					allPivot = allPivot && L.offsetsFromPivot;
+				}
+		if ( anyPivot && !allPivot )
+			return fail( QString( "card arrays %1: layers disagree on offsetsFromPivot; rebake all cards in this size class" ).arg( it.key() ) );
 		const QString stem = QStringLiteral( "." ) + it.key();
 		const QString fileBase = arrayFileBase + stem, gameBase = arrayGameBase + stem;
 		// `_n` is BC7, as the per-card set is; every layer, legacy then pbr
@@ -19724,18 +19787,28 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 		root.insert( QStringLiteral( "kind" ), QStringLiteral( "cardArray" ) );
 		tex.insert( QStringLiteral( "normal" ), gameBase + QStringLiteral( "_n.DDS" ) );
 		const bool mixed = ( fams[0] && fams[1] );
-		std::vector<std::vector<quint32>> colorAll, maskAll;
+		std::vector<std::vector<quint32>> colorAll;
 		if ( mixed ) {
 			for ( Group * c : fams ) {
 				colorAll.insert( colorAll.end(), c->color.begin(), c->color.end() );
-				maskAll.insert( maskAll.end(), c->mask.begin(), c->mask.end() );
 			}
+		}
+		// layout v3: optional shared _sss.DDS (same layer indexing as _n.DDS), written only if any layer has subsurface
+		const bool anySss = ( fams[0] && fams[0]->hasSss ) || ( fams[1] && fams[1]->hasSss );
+		if ( anySss ) {
+			std::vector<std::vector<quint32>> sssAll;
+			for ( Group * c : fams )
+				if ( c )
+					sssAll.insert( sssAll.end(), c->sss.begin(), c->sss.end() );
+			if ( !lodgenWriteDdsArray( fileBase + QStringLiteral( "_sss.DDS" ), g.aw, g.ah, sssAll, true, g.auxMips, false ) )
+				return fail( QString( "could not write %1" ).arg( fileBase + QStringLiteral( "_sss.DDS" ) ) );
+			arrays++;
 		}
 		for ( Group * c : fams ) {
 			if ( !c )
 				continue;
 			const QString colorSfx = QLatin1String( lodmColorSuffix( c->pbr ) ) + QStringLiteral( ".DDS" );
-			const QString maskSfx = QLatin1String( lodmCardMaskSuffix() ) + QStringLiteral( ".DDS" );
+			const QString maskSfx = QLatin1String( lodmMaskSuffix( c->pbr ) ) + QStringLiteral( ".DDS" );
 			const QString emSfx = QLatin1String( lodmEmissiveSuffix( c->pbr ) ) + QStringLiteral( ".DDS" );
 			// a black emissive is not written, as the mesh arrays have it;
 			// WW_LODGEN_KEEP_BLACK_EMISSIVE=1 is the gate's way back
@@ -19745,10 +19818,9 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 			if ( !writeEmissive )
 				blackEmissiveDropped++;
 			const std::vector<std::vector<quint32>> * colorPx = ( mixed && !c->pbr ) ? &colorAll : &c->color;
-			const std::vector<std::vector<quint32>> * maskPx = ( mixed && !c->pbr ) ? &maskAll : &c->mask;
 			const struct { QString suffix; const std::vector<std::vector<quint32>> * px; bool bc3; bool aux; bool isMask; bool skip; } sheets[3] = {
 				{ colorSfx, colorPx, true, false, false, false },
-				{ maskSfx, maskPx, true, true, true, mixed && c->pbr },
+				{ maskSfx, &c->mask, true, true, true, false },
 				// the emissive is BC1: three channels and no alpha to carry
 				{ emSfx, &c->emis, false, true, false, !writeEmissive } };
 			for ( const auto & s : sheets ) {
@@ -19756,7 +19828,7 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 					continue;
 				const int sw = s.aux ? c->aw : c->w, sh = s.aux ? c->ah : c->h;
 				const int sm = s.aux ? c->auxMips : c->mips;
-				// the mask is the `_rvaos` RGBA8 sheet, the other two stay block-coded
+				// the mask is RGBA8 (_rmaos / _gsaos), the other two stay block-coded
 				const bool wrote = s.isMask
 					? lodgenWriteDdsArrayRgba8( fileBase + s.suffix, sw, sh, *s.px, sm )
 					: lodgenWriteDdsArray( fileBase + s.suffix, sw, sh, *s.px, s.bc3, sm, false );
@@ -19766,7 +19838,7 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 			}
 			QJsonObject ft;
 			ft.insert( QLatin1String( lodmColorKey( c->pbr ) ), gameBase + colorSfx );
-			ft.insert( QLatin1String( lodmCardMaskKey() ), gameBase + maskSfx );
+			ft.insert( QLatin1String( lodmMaskKey( c->pbr ) ), gameBase + maskSfx );
 			if ( writeEmissive )
 				ft.insert( QStringLiteral( "emissive" ), gameBase + emSfx );
 			tex.insert( c->pbr ? QStringLiteral( "pbr" ) : QStringLiteral( "legacy" ), ft );
@@ -19832,8 +19904,13 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 		arr.insert( QStringLiteral( "layers" ), layers );
 		// one multiple per layer, parallel to `layers`, as the mesh arrays have it
 		arr.insert( QStringLiteral( "emissiveScale" ), scales );
-		// the mask sheet's layout, and the one specular (legacy) / metallic (pbr) value per layer
-		arr.insert( QStringLiteral( "maskLayout" ), QStringLiteral( "rvaos" ) );
+		// layout v3: per-family mask (_rmaos / _gsaos; mixed sets decide per layer), sway in normal A, optional _sss
+		arr.insert( QStringLiteral( "maskLayout" ), fams[1] ? QStringLiteral( "rmaos" ) : QStringLiteral( "gsaos" ) );
+		arr.insert( QStringLiteral( "swayInNormalA" ), true );
+		if ( anyPivot )
+			arr.insert( QStringLiteral( "offsetsFromPivot" ), true );
+		if ( anySss )
+			arr.insert( QStringLiteral( "subsurface" ), gameBase + QStringLiteral( "_sss.DDS" ) );
 		arr.insert( QStringLiteral( "specular" ), specs );
 		// the sway source and leaf numbers, parallel to `layers` too, when any layer's is the model's
 		if ( anySwayModel ) {

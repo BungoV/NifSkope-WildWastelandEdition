@@ -58,6 +58,10 @@ struct PbrmMaterial
 	Slot subsurface;
 	float subsurfaceWeight = 1.0f;
 	bool overrideSubsurfaceWeight = true;
+	float subsurfaceScatterTint[3] = { 1.0f, 1.0f, 1.0f };	//!< raw sRGB [0,1]
+	bool subsurfaceUseBaseColor = false;
+	float subsurfaceBaseColorSaturation = 2.0f;
+	float subsurfaceBaseColorBrightness = 1.0f;
 
 	// Constants. Each `override*` true means "ignore the texture channel and use
 	// the constant". Defaults are the spec's missing-value defaults.

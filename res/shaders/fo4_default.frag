@@ -69,6 +69,14 @@ uniform int lodChannelView;
 uniform bool lodMaskRaw;		// channel 10: the specular slot raw (a source .lodm's third texture)
 #ifdef WW_SSS_STACK
 uniform bool lodSssPlantOne;	// channel 14 (lane IMPOSTORSSS2, gates only): a shape without .pbrm subsurface gets t = 1
+uniform bool lodSssUseBaseColor;
+uniform bool lodSssHasPbrm;
+uniform bool lodSssLegacyLeaf;
+uniform bool lodSssMaskInR;
+uniform float lodSssWeight;
+uniform float lodSssBaseSat;
+uniform float lodSssBaseBright;
+uniform vec3 lodSssScatterTint;	// linear RGB
 #endif
 uniform bool lodSubsurfaceRaw;	// channel 11: the specular slot's alpha carries the .pbrm subsurface mask (_SSS)
 uniform bool lodEmissiveRaw;	// channel 13: the glow slot raw (a source .lodm's emissive texture)
@@ -433,6 +441,21 @@ flat in vec2 farLadder;
 uniform float farFadeFrame;
 #endif
 
+#ifdef WW_SSS_STACK
+// Single mask-channel reader for impostor layout v3 so R-vs-A is a one-line switch.
+float wwSssMaskChannel( vec4 sssTex, bool maskInR )
+{
+	return maskInR ? sssTex.r : sssTex.a;
+}
+
+vec3 wwSssSrgbToLinear( vec3 c )
+{
+	vec3 lo = c / 12.92;
+	vec3 hi = pow( ( c + 0.055 ) / 1.055, vec3( 2.4 ) );
+	return mix( hi, lo, lessThanEqual( c, vec3( 0.04045 ) ) );
+}
+#endif
+
 void main()
 {
 #ifdef WW_CELLLIGHTS
@@ -622,15 +645,43 @@ void main()
 			v = baseMap.rgb * C.rgb;
 #ifdef WW_SSS_STACK
 		} else if ( lodChannelView == 14 ) {
-			/* lane IMPOSTORSSS2: the impostor bake's STACKED TRANSMISSION. Drawn with depth off and
+			/* lane IMPOSTORSSS2 / layout v3: per-channel STACKED TRANSMISSION. Drawn with depth off and
 			 * dst = dst x src into white, so the texel ends as T = prod t_i over every layer behind it,
-			 * t_i = 1 - a_i (1 - s_i): s the .pbrm _SSS x weight (SpecularMap.a, as channel 11 reads it),
-			 * 0 on a shape with no .pbrm subsurface (opaque), a the layer's blend alpha (1 when tested).
-			 * Exact only for light from directly behind, along the view axis. */
-			float s = lodSubsurfaceRaw ? clamp( texture( SpecularMap, offset, wwMipBias ).a, 0.0, 1.0 )
-				: ( lodSssPlantOne ? 1.0 : 0.0 );
+			 * t_i = 1 - a_i (1 - s_i c_i): s_i the .pbrm _SSS mask x weight, c_i the linear subsurface
+			 * colour, 0 on a shape with no .pbrm subsurface (bark/opaque blocks), a_i the blend alpha
+			 * (1 when alpha-tested). Exact only for light from directly behind, along the view axis. */
 			float ai = ( alphaFlags & 8 ) != 0 ? clamp( color.a, 0.0, 1.0 ) : 1.0;
-			v = vec3( 1.0 - ai * ( 1.0 - s ) );
+			vec3 sc = lodSssPlantOne ? vec3( 1.0 ) : vec3( 0.0 );
+			/* Orchestrator decision 12-07 (bungo may overrule): a LEGACY leaf (no .pbrm at all; channel 11's leaf
+			 * test) transmits with s = 1 and c = the base-colour law at its defaults (saturation 2, brightness 1).
+			 * Bark/opaque legacy shapes keep s = 0; a .pbrm shape with subsurface off keeps s = 0. */
+			if ( !lodSubsurfaceRaw && !lodSssHasPbrm && !lodSssPlantOne && lodSssLegacyLeaf
+				&& ( lodMaskByTree ? lodTreeAnim : alphaFlags > 0 ) ) {
+				vec3 baseLin = wwSssSrgbToLinear( clamp( baseMap.rgb * C.rgb, 0.0, 1.0 ) );
+				vec3 baseSat = baseLin * baseLin;
+				const vec3 kRec709L = vec3( 0.2126, 0.7152, 0.0722 );
+				float lumSat = dot( baseSat, kRec709L );
+				sc = clamp( lumSat > 1.0e-6 ? baseSat * ( dot( baseLin, kRec709L ) / lumSat ) : baseLin, 0.0, 1.0 );
+			}
+			if ( lodSubsurfaceRaw ) {
+				vec4 sm = texture( SpecularMap, offset, wwMipBias );
+				float s = clamp( wwSssMaskChannel( sm, lodSssMaskInR ) * lodSssWeight, 0.0, 1.0 );
+				vec3 c;
+				if ( lodSssUseBaseColor ) {
+					vec3 baseLin = wwSssSrgbToLinear( clamp( baseMap.rgb * C.rgb, 0.0, 1.0 ) );
+					vec3 baseSat = pow( max( baseLin, vec3( 0.0 ) ), vec3( lodSssBaseSat ) );
+					const vec3 kRec709 = vec3( 0.2126, 0.7152, 0.0722 );
+					float lumBase = dot( baseLin, kRec709 );
+					float lumSat = dot( baseSat, kRec709 );
+					c = ( lumSat > 1.0e-6 ? baseSat * ( lumBase / lumSat ) : baseLin ) * lodSssBaseBright * lodSssScatterTint;
+				} else if ( lodSssMaskInR ) {
+					c = lodSssScatterTint;
+				} else {
+					c = wwSssSrgbToLinear( clamp( sm.rgb, 0.0, 1.0 ) );
+				}
+				sc = clamp( s * max( c, vec3( 0.0 ) ), 0.0, 1.0 );
+			}
+			v = 1.0 - ai * ( 1.0 - sc );
 #endif
 		} else if ( lodChannelView == 11 ) {
 			/* The impostor bake's subsurface mask source. A .pbrm shape packs its

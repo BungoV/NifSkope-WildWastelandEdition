@@ -3181,7 +3181,8 @@ bool Renderer::setupProgramCE1( const NifModel * nif, Program * prog, Shape * me
 	 * shape bakes the legacy pair, which needs the specular strength whether
 	 * or not lighting is on (specStrength above is zeroed when it is off). */
 	prog->uni1i( "lodMaskRaw", bsprop->wwTextureOverride.contains( 7 ) ? 1 : 0 );
-	prog->uni1i( "lodSubsurfaceRaw", ( bsprop->wwTextureOverride.contains( 7 ) && bsprop->wwSubsurfaceInMaskAlpha ) ? 1 : 0 );
+	prog->uni1i( "lodSubsurfaceRaw", ( bsprop->wwTextureOverride.contains( 7 )
+		&& ( wwLodChannelView == 14 ? bsprop->wwSssStackActive : bsprop->wwSubsurfaceInMaskAlpha ) ) ? 1 : 0 );
 	/* The impostor bake's emissive channel: a shape whose GLOW slot (2) a
 	 * source .lodm retargeted reads that texture raw - GlowMap is bound from
 	 * fileName( 2 ) above, which consults the retarget, and falls back to the
@@ -3202,8 +3203,18 @@ bool Renderer::setupProgramCE1( const NifModel * nif, Program * prog, Shape * me
 	 * Red WW_SUN_SHADOW_STABLE_RED=treeanim: the property's flag (here and in the casters). */
 	prog->uni1i( "lodTreeAnim", ( ( wwSunShadowStableRed() & 128 ) ? bsprop->isVertexAlphaAnimation : mesh->isVertexAlphaAnimation ) ? 1 : 0 );
 	prog->uni1i( "lodMaskByTree", wwLodMaskByTree );
-	if ( wwLodChannelView == 14 )	// lane IMPOSTORSSS2: the planted no-.pbrm t = 1 (gates only)
+	if ( wwLodChannelView == 14 ) {	// lane IMPOSTORSSS2 / layout v3
 		prog->uni1i( "lodSssPlantOne", wwSssStackPlant == 3 ? 1 : 0 );
+		prog->uni1i( "lodSssHasPbrm", bsprop->wwSssHasPbrm ? 1 : 0 );
+		prog->uni1i( "lodSssLegacyLeaf", wwSssStackPlant == 5 ? 0 : 1 );	// 5 = plant nolegacy (gate red)
+		prog->uni1i( "lodSssUseBaseColor", bsprop->wwSssUseBaseColor ? 1 : 0 );
+		prog->uni1i( "lodSssMaskInR", bsprop->wwSssMaskInR ? 1 : 0 );
+		prog->uni1f( "lodSssWeight", bsprop->wwSssWeight );
+		prog->uni1f( "lodSssBaseSat", bsprop->wwSssBaseSat );
+		prog->uni1f( "lodSssBaseBright", bsprop->wwSssBaseBright );
+		prog->uni3f( "lodSssScatterTint", bsprop->wwSssScatterTint[0],
+			bsprop->wwSssScatterTint[1], bsprop->wwSssScatterTint[2] );
+	}
 	prog->uni1f( "lodSpecStrength", lsp ? lsp->specularStrength : 1.0f );
 	prog->uni1f( "wwMipBias", wwTaa2MipBias() );	// lane PERFFIX4: sharper material maps under the TAA2 jitter
 

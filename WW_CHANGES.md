@@ -1,3 +1,23 @@
+## IMPOSTORSSS2 v3 + trunk pivot (2026-12-07): coloured subsurface sheet, per-family mask, pivot-relative frame offsets
+
+Built and gated on fixtures and three game trees (maple, fir, elm). Not installed, not rebaked map-wide.
+
+- Layout v3:
+  - The mask sheet is _rmaos (pbr) or _gsaos (legacy). Its A is sky visibility (placeholder 255).
+  - Subsurface moves to an optional `_oct_sss.png`: RGB = sRGB(T_ch / A), A = max_ch(T), T_ch = prod(1 - a_i(1 - s_i c_i)).
+  - Sidecar: `masklayout`, `subsurface _sss|none`. .lodm: `array.maskLayout`, `array.swayInNormalA`, `array.subsurface`.
+- Per material, read read-only from the .pbrm:
+  - useBaseColor / baseColorSaturation / baseColorBrightness.
+  - An R8 map puts the mask in R with colour = scatterTint. A 4-channel map gives colour = lin(RGB), amount = A x weight.
+- Legacy leaf: a no-.pbrm leaf layer transmits with the base-colour law (sat 2, bright 1); bark blocks. `WW_IMPOSTOR_SSS_PLANT=nolegacy` is the red.
+- Trunk pivot:
+  - frameoff is relative to (0,0,center.z): new = old + dot(center.xy, right). center and half are unchanged.
+  - Sidecar `offsetsfrompivot 1`; .lodm `card.offsetsFromPivot` / `array.offsetsFromPivot`. A card array refuses mixed vintages.
+  - `WW_IMPOSTOR_PIVOT=0` gives the old offsets back; `oldoffsets` is the planted red.
+- Fix: the batch mover dropped `_oct_sss.png`.
+- Gates and proof: scratchpad/impostorsss2_20261207/DONE.md (gitignored).
+  - Three FAILs are explained there as gate blindness, not bake faults: elm legacy-leaf fraction, maple/elm barkone bark split, elm dominant-channel test.
+
 ## IMPOSTORSSS2 (2026-12-07): the impostor subsurface is the transmission through every leaf layer, not the front one
 
 Built and gated on fixtures and two game trees. Not installed, not rebaked map-wide.
