@@ -1,0 +1,4 @@
+# fo4_default with channel 14 (the impostor bake's stacked transmission) compiled in. No conditions:
+# Renderer::setupProgram picks it by name while wwLodChannelView == 14 (lane IMPOSTORSSS2).
+
+shaders fo4_default.vert fo4_sss.frag

@@ -67,6 +67,9 @@ uniform vec3 tintColor;
  * is actually stored. */
 uniform int lodChannelView;
 uniform bool lodMaskRaw;		// channel 10: the specular slot raw (a source .lodm's third texture)
+#ifdef WW_SSS_STACK
+uniform bool lodSssPlantOne;	// channel 14 (lane IMPOSTORSSS2, gates only): a shape without .pbrm subsurface gets t = 1
+#endif
 uniform bool lodSubsurfaceRaw;	// channel 11: the specular slot's alpha carries the .pbrm subsurface mask (_SSS)
 uniform bool lodEmissiveRaw;	// channel 13: the glow slot raw (a source .lodm's emissive texture)
 uniform vec3 lodEmissiveColor;	// channel 13: the source's emissive colour, folded into the legacy sheet
@@ -617,6 +620,18 @@ void main()
 			 * below tone-maps before it writes, so an "unlit" render of it is
 			 * a curved albedo. The consumer lights the card. */
 			v = baseMap.rgb * C.rgb;
+#ifdef WW_SSS_STACK
+		} else if ( lodChannelView == 14 ) {
+			/* lane IMPOSTORSSS2: the impostor bake's STACKED TRANSMISSION. Drawn with depth off and
+			 * dst = dst x src into white, so the texel ends as T = prod t_i over every layer behind it,
+			 * t_i = 1 - a_i (1 - s_i): s the .pbrm _SSS x weight (SpecularMap.a, as channel 11 reads it),
+			 * 0 on a shape with no .pbrm subsurface (opaque), a the layer's blend alpha (1 when tested).
+			 * Exact only for light from directly behind, along the view axis. */
+			float s = lodSubsurfaceRaw ? clamp( texture( SpecularMap, offset, wwMipBias ).a, 0.0, 1.0 )
+				: ( lodSssPlantOne ? 1.0 : 0.0 );
+			float ai = ( alphaFlags & 8 ) != 0 ? clamp( color.a, 0.0, 1.0 ) : 1.0;
+			v = vec3( 1.0 - ai * ( 1.0 - s ) );
+#endif
 		} else if ( lodChannelView == 11 ) {
 			/* The impostor bake's subsurface mask source. A .pbrm shape packs its
 			 * _SSS map (or 0 when absent) in SpecularMap.a; legacy shapes fall back

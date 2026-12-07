@@ -36,6 +36,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //! LOD channel preview: 0 off, 1 identity hashed, 2 raw index bytes, 3 baked
 //! AO, 4 class parameter. Defined in glproperty.cpp.
 extern int wwLodChannelView;
+extern int wwSssStackPlant;	// lane IMPOSTORSSS2 (gates only)
 //! The impostor bake's subsurface-mask rule for channel 11: 1 = the shape's
 //! tree-animation flag (a near tree: branch cards carry it, the bark card does
 //! not), 0 = the shape's alpha test (a LOD tree: leaf cards against an opaque trunk).

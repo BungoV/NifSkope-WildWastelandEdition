@@ -1,3 +1,23 @@
+## IMPOSTORSSS2 (2026-12-07): the impostor subsurface is the transmission through every leaf layer, not the front one
+
+Built and gated on fixtures and two game trees. Not installed, not rebaked map-wide.
+
+- One extra pass per oct view (channel 14, `fo4_sss.prog` = fo4_default.frag with WW_SSS_STACK):
+  - Depth test off, multiply blend onto white, float target.
+  - Each leaf fragment multiplies in t = 1 - a(1 - s): a = coverage, s = the .pbrm subsurface mask (_SSS A), 0 for bark and opaque layers.
+  - The mask sheet's A on covered texels holds T = prod t (mean over the AA samples). Effect shaders draw nothing (t = 1).
+  - T is exact only for light from directly behind the card's view direction. Any other light direction crosses other layers.
+- Runs when the set has .pbrm subsurface and AA is on. WW_IMPOSTOR_SSS_STACK=0 turns it off, byte-identical to before; `force` runs it on legacy sets too.
+- Sidecar gains `sssstack transmit pbrm|force covered N stray N`. stray counts uncovered samples with T < 1, expected 0. The maple has 1 of 868k: an edge sample whose 8-bit alpha rounds to 0, never written.
+- Gates (scratchpad/impostorsss2_20261207, gitignored), each with a planted red that went red:
+  - G1-G3 on fixtures.
+  - G4: identical on a vanilla tree and a legacy fixture.
+  - G5: the pass changes only mask A. Four offline refuters go red.
+  - Kill switch: identical.
+  - Determinism: identical across two runs.
+- Maple mask A: before all 255, after mean 113 (p10 42, p90 174). Fir: before mean 221, after mean 11. Dense needle stacks block almost everything.
+- Found, not fixed (HLSL lanes): release/shaders/hlsl/core/fo4_default_ps.hlsl channel 11 has no lodSubsurfaceRaw branch. Once the SPIR-V set is copied, fo4_default links from it and the old channel-11 subsurface bake silently writes the legacy leaf=1 mask. The new pass is unaffected: fo4_sss.prog has no SPIR-V and always links from GLSL.
+
 ## VKBLOOM1 (2026-11-12): the Fusion Shaders bloom and the exposure measure join the tone pass on Vulkan (WW_VKVIEW=1)
 
 Changed, not built, not checked live. Offline: tests/vkframe/toneview.sh gained a BLOOM arm (GL's own bloom chain and

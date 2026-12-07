@@ -45,6 +45,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 int wwLodChannelView = 0;
 int wwLodMaskByTree = 0;
+// lane IMPOSTORSSS2: the stack pass's planted breaks (gates only): 0 none, 2 front layer only, 3 no-.pbrm t = 1
+int wwSssStackPlant = 0;
 
 #include "message.h"
 #include "gl/controllers.h"

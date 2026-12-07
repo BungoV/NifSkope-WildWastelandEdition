@@ -484,6 +484,35 @@ void BSShape::drawShapes( NodeList * secondPass )
 		WwCellUni::noteBlendDst( GL_ONE_MINUS_CONSTANT_ALPHA );
 		glDepthMask( GL_FALSE );
 	}
+	/* lane IMPOSTORSSS2: channel 14, the impostor bake's stacked transmission. Every layer multiplies into a
+	 * white target: depth test and depth write off, dst = dst x src. A shape the stack program did not take
+	 * (an effect shader) draws nothing, so it
+	 * multiplies nothing (t = 1: light passes it, the opposite of the opaque rule; every lighting shape takes it). Planted (gates only) 2: depth on, blend replace = the front layer. */
+	const bool sssStackDraw = wwLodChannelView == 14 && !selectionFlags;
+	GLint sssPrevBlend[4] = { GL_ONE, GL_ZERO, GL_ONE, GL_ZERO };
+	if ( sssStackDraw ) {
+		if ( !shader || shader->name != std::string_view( "fo4_sss.prog" ) ) {
+			glDisable( GL_POLYGON_OFFSET_FILL );	// as the early-outs above leave
+			return;
+		}
+		glGetIntegerv( GL_BLEND_SRC_RGB, &sssPrevBlend[0] );
+		glGetIntegerv( GL_BLEND_DST_RGB, &sssPrevBlend[1] );
+		glGetIntegerv( GL_BLEND_SRC_ALPHA, &sssPrevBlend[2] );
+		glGetIntegerv( GL_BLEND_DST_ALPHA, &sssPrevBlend[3] );
+		if ( wwSssStackPlant == 2 ) {
+			glEnable( GL_DEPTH_TEST );
+			glDepthMask( GL_TRUE );
+			glDisable( GL_BLEND );
+			WwCellUni::noteBlend( false );
+		} else {
+			glDisable( GL_DEPTH_TEST );
+			glDepthMask( GL_FALSE );
+			glEnable( GL_BLEND );
+			context->fn->glBlendFuncSeparate( GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_ONE );
+			WwCellUni::noteBlend( true );
+			WwCellUni::noteBlendDst( GL_SRC_COLOR );
+		}
+	}
 	// lane CELLUNI6: GL_BLEND below from this draw's blend note (a pick has none); WW_CELL_UNI6_RED=bsshape: asked
 	const bool blendHeld = !selectionFlags && !wwCellUni6Red( "bsshape" );
 	auto blendNow = [blendHeld]() {
@@ -669,6 +698,14 @@ void BSShape::drawShapes( NodeList * secondPass )
 
 	if ( xRayDraw )
 		glDepthMask( GL_TRUE );
+	if ( sssStackDraw && wwSssStackPlant != 4 ) {	// lane IMPOSTORSSS2 (4: planted, left on): the next draw sets its own; nothing after this frame inherits ours
+		glEnable( GL_DEPTH_TEST );
+		glDepthMask( GL_TRUE );
+		glDisable( GL_BLEND );
+		context->fn->glBlendFuncSeparate( GLenum( sssPrevBlend[0] ), GLenum( sssPrevBlend[1] ), GLenum( sssPrevBlend[2] ),
+			GLenum( sssPrevBlend[3] ) );
+		WwCellUni::noteBlend( false );
+	}
 
 	glDisable( GL_POLYGON_OFFSET_FILL );
 

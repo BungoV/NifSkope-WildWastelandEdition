@@ -1320,7 +1320,9 @@ NifSkopeOpenGLContext::Program * Renderer::setupProgram( Shape * mesh, Program *
 	 * PBRM route above is chosen by name. */
 	if ( wwLodChannelView != 0 && mesh->bslsp
 		&& nif->getBSVersion() >= 130 && nif->getBSVersion() <= 139 ) {
-		if ( Program * program = useProgram( "fo4_default.prog" ) ) {
+		/* lane IMPOSTORSSS2: channel 14, the impostor bake's stacked transmission, is its own program
+		 * (fo4_default.frag with WW_SSS_STACK): fo4_default.prog compiles exactly as before. */
+		if ( Program * program = useProgram( wwLodChannelView == 14 ? "fo4_sss.prog" : "fo4_default.prog" ) ) {
 			if ( setupProgramCE1( nif, program, mesh ) )
 				return wwProgramCensus( nif, mesh, wwSp, wwKind, wwMsn, wwLodLand, program,
 				globalUniforms->lightSourcePosition[0] );
@@ -1396,6 +1398,7 @@ NifSkopeOpenGLContext::Program * Renderer::setupProgram( Shape * mesh, Program *
 			return q ? q : p;
 		}
 		if ( p->name != std::string_view( "fo4_fog.prog" ) && p->name != std::string_view( "fo4_default.prog" )
+			&& p->name != std::string_view( "fo4_sss.prog" )	// lane IMPOSTORSSS2: a stack-pass hint is never kept
 			&& p->name != std::string_view( "fo4_cell.prog" ) && p->name != std::string_view( "fo4_cellcsm.prog" )
 			&& p->name != std::string_view( "fo4_csm.prog" ) && p->name != std::string_view( "fo4_fogcsm.prog" )
 			&& p->name != std::string_view( "fo4_cellbl.prog" ) && p->name != std::string_view( "fo4_cellcsmbl.prog" )
@@ -3199,6 +3202,8 @@ bool Renderer::setupProgramCE1( const NifModel * nif, Program * prog, Shape * me
 	 * Red WW_SUN_SHADOW_STABLE_RED=treeanim: the property's flag (here and in the casters). */
 	prog->uni1i( "lodTreeAnim", ( ( wwSunShadowStableRed() & 128 ) ? bsprop->isVertexAlphaAnimation : mesh->isVertexAlphaAnimation ) ? 1 : 0 );
 	prog->uni1i( "lodMaskByTree", wwLodMaskByTree );
+	if ( wwLodChannelView == 14 )	// lane IMPOSTORSSS2: the planted no-.pbrm t = 1 (gates only)
+		prog->uni1i( "lodSssPlantOne", wwSssStackPlant == 3 ? 1 : 0 );
 	prog->uni1f( "lodSpecStrength", lsp ? lsp->specularStrength : 1.0f );
 	prog->uni1f( "wwMipBias", wwTaa2MipBias() );	// lane PERFFIX4: sharper material maps under the TAA2 jitter
 

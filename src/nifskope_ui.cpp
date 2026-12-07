@@ -1527,6 +1527,8 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 	}
 	// slot 7: roughness, metallic, AO, and subsurface mask in alpha (from primarySubsurface _SSS, 0 when absent)
 	{
+		// lane IMPOSTORSSS2: WW_IMPOSTOR_SSS_PLANT=noweight drops the weight (gates only)
+		const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" ) ? 1.0f : m.subsurfaceWeight;
 		const Grid g = gridOf( { rm.get(), sss.get() } );
 		QImage img( g.w, g.h, QImage::Format_ARGB32 );
 		for ( int y = 0; y < g.h; y++ ) {
@@ -1534,7 +1536,7 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 			for ( int x = 0; x < g.w; x++ ) {
 				const float u = ( float( x ) + 0.5f ) / float( g.w ), v = ( float( y ) + 0.5f ) / float( g.h );
 				const FloatVector4 r = at( rm, u, v, g.w );
-				const float sv = sss ? qBound( 0.0f, at( sss, u, v, g.w )[0] * m.subsurfaceWeight, 1.0f ) : 0.0f;
+				const float sv = sss ? qBound( 0.0f, at( sss, u, v, g.w )[0] * sssW, 1.0f ) : 0.0f;
 				d[x] = qRgba( wwByte( ( f & PbrmMaterial::RmaosRoughness ) ? r[0] : m.roughness ),
 					wwByte( ( f & PbrmMaterial::RmaosMetallic ) ? r[1] : m.metallic ),
 					wwByte( ( f & PbrmMaterial::RmaosAo ) ? r[2] : m.ao ),
@@ -1639,6 +1641,8 @@ bool wwPbrmCardSssOnly( const NifModel * nif, const QString & looseRoot, const Q
 			gw = qMax( 1, gw / 2 ); gh = qMax( 1, gh / 2 );
 		}
 	}
+	// lane IMPOSTORSSS2: WW_IMPOSTOR_SSS_PLANT=noweight drops the weight (gates only)
+	const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" ) ? 1.0f : m.subsurfaceWeight;
 	float mip = 0.0f;
 	if ( sss )
 		for ( int s2 = sss->getWidth(); s2 > gw; s2 /= 2 )
@@ -1649,7 +1653,7 @@ bool wwPbrmCardSssOnly( const NifModel * nif, const QString & looseRoot, const Q
 		const float v = ( float( y ) + 0.5f ) / float( gh );
 		for ( int x = 0; x < gw; x++ ) {
 			const float u = ( float( x ) + 0.5f ) / float( gw );
-			const float sv = sss ? qBound( 0.0f, sss->getPixelT( u, v, mip )[0] * m.subsurfaceWeight, 1.0f ) : 0.0f;
+			const float sv = sss ? qBound( 0.0f, sss->getPixelT( u, v, mip )[0] * sssW, 1.0f ) : 0.0f;
 			d[x] = qRgba( 0, 0, 0, wwByte( sv ) );
 		}
 	}
@@ -21676,7 +21680,9 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						const bool aaOn = aaK > 0;
 						const int p1Size = qMax( 1024, 2 * tile );		// pass one's offscreen matte, square
 						float aaCentreErr = 0.0f;						// worst silhouette-centre miss, output texels
-						auto renderOff = [&]( int w, int h, float half, float ox, float oy ) {
+						/* lane IMPOSTORSSS2: with `fOut`, the target is GL_RGBA32F and the red channel comes back as
+						 * floats (rows top-down) in *fOut, no image: the stack pass multiplies there unrounded. */
+						auto renderOff = [&]( int w, int h, float half, float ox, float oy, std::vector<float> * fOut = nullptr ) {
 							QElapsedTimer offT;
 							offT.start();
 							GLView * gl = skope->ogl;
@@ -21698,7 +21704,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 							try {
 								QOpenGLFramebufferObjectFormat ff;
 								ff.setTextureTarget( GL_TEXTURE_2D );
-								ff.setInternalTextureFormat( GL_RGBA8 );
+								ff.setInternalTextureFormat( fOut ? GL_RGBA32F : GL_RGBA8 );
 								ff.setMipmap( false );
 								ff.setSamples( 0 );
 								ff.setAttachment( QOpenGLFramebufferObject::CombinedDepthStencil );
@@ -21716,6 +21722,16 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 										rt.restart();
 										ct.renders++;
 									}
+									if ( fOut ) {
+										std::vector<float> fb( size_t( w ) * size_t( h ) * 4 );
+										f->glPixelStorei( GL_PACK_ALIGNMENT, 4 );
+										f->glReadPixels( 0, 0, w, h, GL_RGBA, GL_FLOAT, fb.data() );
+										fbo.release();
+										fOut->assign( size_t( w ) * size_t( h ), 1.0f );
+										for ( int y = 0; y < h; y++ )
+											for ( int x = 0; x < w; x++ )
+												( *fOut )[size_t( y ) * size_t( w ) + size_t( x )] = fb[( size_t( h - 1 - y ) * size_t( w ) + size_t( x ) ) * 4];
+									} else {
 									std::vector<uchar> buf( size_t( w ) * size_t( h ) * 4 );
 									f->glPixelStorei( GL_PACK_ALIGNMENT, 4 );
 									f->glReadPixels( 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf.data() );
@@ -21733,6 +21749,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									}
 									if ( ct.on )
 										ct.convNs += rt.nsecsElapsed();
+									}
 								}
 							} catch ( std::exception & ) {
 								out = QImage();
@@ -21982,6 +21999,22 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 							for ( const auto & p : pbrmSpecSlots )
 								p.bsp->wwTextureOverride.insert( 7, which == 0 ? p.spec : which == 1 ? p.weight : p.restore );
 						};
+						/* lane IMPOSTORSSS2: THE STACKED TRANSMISSION. Today's mask is the FRONT layer's s, depth-tested;
+						 * light through a crown crosses every leaf behind it. One more pass per view (offscreen arm
+						 * only), depth off, every layer multiplying t_i = 1 - a_i (1 - s_i) into white, so the mask
+						 * sheet's A on a covered texel is T = prod t_i (a shape without .pbrm subsurface is opaque:
+						 * t = 0). Exact only for light from directly behind, along the view axis. Runs only when the
+						 * card has .pbrm subsurface; WW_IMPOSTOR_SSS_STACK=0 restores the front-layer value byte for
+						 * byte (=force runs it on any card: the G4 planted break). */
+						const QString sssStackEnv = wwEnvStr( "WW_IMPOSTOR_SSS_STACK" );
+						const bool sssStack = aaOn && ( sssStackEnv == QLatin1String( "force" )
+							|| ( pbrmSubsurface && sssStackEnv != QLatin1String( "0" ) ) );
+						{
+							const QString pl = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" );
+							wwSssStackPlant = pl == QLatin1String( "front" ) ? 2 : pl == QLatin1String( "barkone" ) ? 3
+								: pl == QLatin1String( "norestore" ) ? 4 : 0;	// 4: bsshape leaves the stack state on (G5 extra)
+						}
+						long long sssStray = 0, sssCovered = 0;	// the self-check: T < 1 on an uncovered sample must never happen
 						auto pbrmSssSwap = [&]( bool on ) {
 							for ( const auto & p : pbrmSssSlots ) {
 								if ( on ) {
@@ -22054,7 +22087,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									echoAz[j * gCols + i] = az;
 									echoEl[j * gCols + i] = std::asin( qBound( -1.0f, ez, 1.0f ) ) * 180.0f / 3.14159265f;
 								}
-								QImage tA, tN, tD, tS, tM, tE, tP, tW;
+								QImage tA, tN, tD, tS, tM, tE, tP, tW, tT;
 								if ( !aaOn ) {
 									tA = frameOf( matte(), ox, oy );
 									tN = frameOf( channel( 8 ), ox, oy );		// normal, view space
@@ -22084,6 +22117,14 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									const QImage s10 = channelOff( 10, RW, RH, halfH, ox, oy );
 									if ( !pbrmSssSlots.empty() ) pbrmSssSwap( true );
 									const QImage s11 = channelOff( 11, RW, RH, halfH, ox, oy );
+									std::vector<float> s14;
+									if ( sssStack ) {
+										skope->ogl->setBackground( bgs[1] );	// white: the product starts at T = 1
+										wwLodChannelView = 14;
+										renderOff( RW, RH, halfH, ox, oy, &s14 );
+										wwLodChannelView = 0;
+										skope->ogl->setBackground( bgs[0] );	// what matteOff leaves every channel pass on
+									}
 									if ( !pbrmSssSlots.empty() ) pbrmSssSwap( false );
 									const QImage s13 = channelOff( 13, RW, RH, halfH, ox, oy );
 									QImage s10p, s10w;
@@ -22096,6 +22137,9 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 									}
 									const int nch = pbrmSpec ? 6 : 4;
 
+									const bool sssHave = sssStack && s14.size() == size_t( RW ) * size_t( RH );
+									tT = QImage( tw, th, QImage::Format_ARGB32 );
+									tT.fill( 0 );
 									QImage * outs[8] = { &tA, &tN, &tD, &tS, &tM, &tE, &tP, &tW };
 									for ( QImage * o : outs ) {
 										*o = QImage( tw, th, QImage::Format_ARGB32 );
@@ -22115,6 +22159,8 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 											int sa = 0, cr = 0, cg = 0, cb = 0;
 											int ch[6][3] = {};
 											float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+											double tSum = 0.0;
+											int tCnt = 0;
 											for ( int q = 0; q < KK; q++ ) {
 												const int sx = aaK * x + q % aaK, sy = aaK * y + q / aaK;
 												const QRgb pa = pxA.pixel( sx, sy );
@@ -22122,6 +22168,17 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 												if ( a >= 16 ) {
 													bx0 = qMin( bx0, sx ); bx1 = qMax( bx1, sx );
 													by0 = qMin( by0, sy ); by1 = qMax( by1, sy );
+												}
+												if ( sssHave ) {
+													const float tv = s14[size_t( sy ) * size_t( RW ) + size_t( sx )];
+													if ( a == 0 ) {
+														if ( tv < 1.0f - 1.0e-4f )
+															sssStray++;
+													} else {
+														tSum += double( qBound( 0.0f, tv, 1.0f ) );
+														tCnt++;
+														sssCovered++;
+													}
 												}
 												if ( a == 0 )
 													continue;
@@ -22144,6 +22201,10 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 												continue;
 											auto un = [sa]( int c ) { return qBound( 0, ( c * 255 + sa / 2 ) / sa, 255 ); };
 											tA.setPixel( X, Y, qRgba( un( cr ), un( cg ), un( cb ), cov ) );
+											if ( sssHave && tCnt > 0 ) {	// the plain mean over the covered samples, not un(): T is no premultiplied value
+												const int tb = qBound( 0, int( tSum / double( tCnt ) * 255.0 + 0.5 ), 255 );
+												tT.setPixel( X, Y, qRgba( tb, tb, tb, 255 ) );
+											}
 											for ( int c = 0; c < nch; c++ )
 												chOut[c]->setPixel( X, Y, qRgba( un( ch[c][0] ), un( ch[c][1] ), un( ch[c][2] ), 255 ) );
 											const float len = std::sqrt( nx * nx + ny * ny + nz * nz );
@@ -22163,7 +22224,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 								}
 								// row-pointer reads of the frame images (WwPx: the same QRgb pixel() returns)
 								const WwPx pA( tA, tw, th ), pD( tD, tw, th ), pM( tM, tw, th ), pN( tN, tw, th ),
-									pS( tS, tw, th ), pE( tE, tw, th ), pP( tP, tw, th ), pW( tW, tw, th );
+									pS( tS, tw, th ), pE( tE, tw, th ), pP( tP, tw, th ), pW( tW, tw, th ), pT( tT, tw, th );
 								// coverage extent for the sway law: rows and columns the object occupies
 								int top = th, bottom = -1, left = tw, right = -1;
 								for ( int y = 0; y < th; y++ )
@@ -22234,7 +22295,8 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 										 * texture; B multiplies that texture's AO (neutral for
 										 * the vanilla pair) by the height-neighbourhood AO. */
 										const QRgb ps = pS.pixel( x, y );
-										const int mask = pbrmSubsurface
+										const int mask = ( sssStack && !tT.isNull() ) ? qRed( pT.pixel( x, y ) )
+											: pbrmSubsurface
 											? unp( qRed( pM.pixel( x, y ) ) )
 											: ( unp( qRed( pM.pixel( x, y ) ) ) >= 128 ? 255 : 0 );
 										rmaos.setPixel( i * tw + x, j * th + y,
@@ -22272,6 +22334,11 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						// The frame's SIZE CLASS, on a line of its own.
 						ms << "class " << tw << " " << th << "\n";
 						ms << "specular " << ( pbrmSpec ? "_s" : "none" ) << "\n";
+						// lane IMPOSTORSSS2: named only when the stack pass ran; `stray` must read 0
+						if ( sssStack )
+							ms << "sssstack transmit " << ( pbrmSubsurface ? "pbrm" : "force" ) << " covered " << sssCovered
+							   << " stray " << sssStray << "\n";
+						wwSssStackPlant = 0;
 						// THE GAP, on a line of its own, because the mip cap is DERIVED from it and a reader
 						// must not have to re-guess the law that produced the sheet.
 						ms << "gap " << gapX << " " << gapY << "\n";
