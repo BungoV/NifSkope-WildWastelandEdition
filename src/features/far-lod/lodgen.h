@@ -408,6 +408,10 @@ bool lodgenAggregateWrite( const QString & outRoot, const QString & worldspace,
 //! differently.
 QString lodgenStageTimeLine( qint64 msLandscape, qint64 msMeshes, qint64 msTextures, qint64 msImpostors,
 	const QString & librarySplit = QString() );
+//! lane LODOPTIN1: a source material's far-LOD opt-ins, read from its source .lodm (lodmSourceCandidate) through
+//! the bake's resource stack; all false without one. Cached for the process, thread-safe.
+struct LodgenOptIns { bool subsurface = false, glow = false, sway = false; };
+LodgenOptIns lodgenSourceOptIns( const QString & dataRoot, const QString & material, const QString & tex0 );
 struct NativeSrcShape;
 bool lodgenNativeLoadModel( void * user, const QString & model, std::vector<NativeSrcShape> * out );
 /*! the level-0 alpha of a diffuse texture as the AO
@@ -1021,8 +1025,37 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
  * each chunk's manifest (the chunk's `M` lines name the source materials), and
  * a sidecar arrayFileBase.txt listing every layer. Run BEFORE the atlas, which
  * repoints diffuse paths; the stock engine reads none of it. */
+/*! Lane LODCOLOUR1: a source the arrays bake takes from the NATIVE LIBRARY rather
+ * than a chunk shape -- a `.lodo` material row no chunk shape carries (a
+ * material-swap variant's replacement). Without a layer the runtime draws such a
+ * row flat grey. The fields a chunk shape would have carried. */
+struct LodgenArraySource
+{
+	QString material, tex0, tex1, tex7;
+	float smoothness = 1.0f, specMult = 1.0f;
+	float emitColor[3] = { 0.0f, 0.0f, 0.0f };
+	float emitMult = 1.0f;
+	bool ownEmit = false, alphaTested = false;
+};
+
+/*! `extras` (lane LODCOLOUR1): sources taken AFTER every chunk source, so the chunk
+ * sources keep the layer numbers they have without them; a key a chunk shape
+ * already carries is skipped. `writeAssignments` false = no UV2 and no `A` lines
+ * (the second run, over chunks whose `A` lines the first run wrote). A merged
+ * spelling (identical texels) gets its own sidecar row on its layer. */
 bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dataRoot,
-	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error );
+	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error,
+	const std::vector<LodgenArraySource> * extras = nullptr, bool writeAssignments = true );
+
+/*! The mesh-LOD sheets' subsurface byte, alone (lane LODSSS1): for every line
+ * `<w> <h> <name> <tex0|-> <source key>` of listPath (tex0 = the source's diffuse,
+ * the sidecar's `color` column), the w x h plane the arrays bake
+ * writes into `_gsaos.A` for that source, by the SAME function, into
+ * outDir/<name>.r8. One `sss <name> kind <k> min mean max from <path>` line per
+ * plane (kind 0 none, 1 PBRM map, 2 .lodm, 3 unreadable). A key ending in
+ * .bgsm/.bgem/.pbrm is a material, any other a diffuse. */
+bool lodgenSubsurfacePlanes( const QString & dataRoot, const QString & listPath, const QString & outDir,
+	QStringList * lines, QString * error );
 
 // Merge each chunk's shapes down to one per material the engine can tell apart (name, the ten texture slots,
 // alpha, shader flags and constants, vertex descriptor, and the array set its `A` line names), AFTER the

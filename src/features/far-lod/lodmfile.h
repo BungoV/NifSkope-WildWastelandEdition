@@ -107,6 +107,14 @@ struct LodmMaterial
 	float emissiveScale = 1.0f;
 	bool heightInBlue = false;
 	bool offsetsFromPivot = false;
+	/*! THE OPT-INS (lane LODOPTIN1, bungo 2026-12-05: "it needs to be an opt in"; "Glow opt in, sway opt in,
+	 *  rest automatic"). A source material's far LOD gets a subsurface byte, a glow or a sway weight ONLY where
+	 *  its source .lodm says so with a JSON `true` (`subsurface`, `glow`, `sway`); absent or anything else = off.
+	 *  Where the data comes from does not change: the .lodm's own sheet, else the .pbrm map / vanilla rule. */
+	bool optSubsurface = false, optGlow = false, optSway = false;
+	//! a source .lodm with no `family` and no `textures`: switches only. It changes no texture, no family and
+	//! no route (`pbr` false, every texture empty); it parses with ok FALSE (error says why), so every reader sees "no .lodm"; only the opt-in reader and the card renderer test switchOnly.
+	bool switchOnly = false;
 	QJsonObject root;			//!< the whole payload, for the card/array blocks
 	int payloadVersion = 0;		//!< the payload's `lodm`: 1, 2 (card sway) or 3 (array layout)
 	/*! lodm 3 only: the per-family sheets, [0] legacy and [1] pbr (`normal` above is

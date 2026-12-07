@@ -21392,8 +21392,15 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 								continue;
 							}
 							const LodmMaterial lm = lodmParse( bytes );
-							if ( !lm.ok ) {
+							if ( !lm.ok && !lm.switchOnly ) {
 								ms << "lodm " << candidate << " rejected " << diffuse << " " << lm.error << "\n";
+								if ( pbrmTry( b, iShader, matName, diffuse ) )
+									pbrShapes++;
+								continue;
+							}
+							// lane LODOPTIN1: a switch-only .lodm (opt-ins, no family, no textures) is "no .lodm" here
+							if ( lm.switchOnly ) {
+								ms << "lodm " << candidate << " switches " << diffuse << "\n";
 								if ( pbrmTry( b, iShader, matName, diffuse ) )
 									pbrShapes++;
 								continue;

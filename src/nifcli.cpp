@@ -4965,6 +4965,52 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 				return 1;
 			}
 			censusOut( nrep );
+			/* 12-05, the grey far objects: the arrays pass above saw only the chunk
+			 * shapes, so a material that lives only in the .lodo library (a swap
+			 * variant's replacement) had no sidecar row and Fusion Shaders drew it
+			 * flat grey. Rerun it with the library's materials AFTER the chunk
+			 * sources (no chunk layer moves) and without touching the chunks. */
+			if ( arrays && !writtenBto.isEmpty() && !lodgenNativeArraySources().empty() ) {
+				const QString ws = world.worldspaceEdid();
+				const QString base = objectsDir() + "/" + ws + QStringLiteral( ".LodgenArrays" );
+				// merge and the far rings rewrote the chunks in between: the first run's rows must all
+				// come back unchanged, or the A lines the first run wrote name the wrong layers
+				auto sidecarRows = [&]() {
+					QFile f( base + QStringLiteral( ".txt" ) );
+					QStringList rows;
+					if ( f.open( QIODevice::ReadOnly | QIODevice::Text ) )
+						for ( const QString & l : QString::fromUtf8( f.readAll() ).split( QChar( '\n' ) ) )
+							if ( !l.trimmed().isEmpty() && !l.startsWith( QChar( '#' ) ) )
+								rows.append( l.trimmed() );
+					return rows;
+				};
+				const QStringList before = sidecarRows();
+				QString rep, aerr;
+				if ( !lodgenBuildTextureArrays( writtenBto,
+					dataRoot.isEmpty() ? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot,
+					base, objectsGame( QStringLiteral( "LodgenArrays" ) ),
+					&rep, &aerr, &lodgenNativeArraySources(), false ) ) {
+					err() << "error: arrays (library materials): " << aerr << Qt::endl;
+					lodgenNativeEnd();
+					return 1;	// the sheets and the sidecar may be half rewritten: no valid output
+				}
+				const QStringList after = sidecarRows();
+				const QSet<QString> afterSet( after.begin(), after.end() );
+				int moved = 0;
+				for ( const QString & r : before )
+					if ( !afterSet.contains( r ) ) {
+						if ( moved++ < 5 )
+							err() << "arrays (library materials): first-run row changed: " << r << Qt::endl;
+					}
+				if ( moved > 0 ) {
+					err() << "error: arrays (library materials): " << moved << " of " << before.size()
+						<< " first-run sidecar rows changed" << Qt::endl;
+					lodgenNativeEnd();
+					return 1;
+				}
+				censusOut( QStringLiteral( "arrays rewritten with library materials: " ) + rep
+					+ QString( "; sidecar %1 -> %2 rows, all %1 first-run rows unchanged" ).arg( before.size() ).arg( after.size() ) );
+			}
 			/* The aggregate SHEETS, written after the pair because the compositor
 			 * runs inside the .lodi write and the DDS writer lives in lodgen.cpp.
 			 * They go into the output DATA tree, never the card bake tree: a set is
@@ -8418,6 +8464,8 @@ int nifskopeCliMain( const QStringList & args )
 	bool lgLodtVerify = false;
 	bool lgRefreshAo = false;
 	QString lgDumpLand;
+	// lane LODSSS1: the arrays' subsurface planes alone, by the bake's own function
+	QString lgSssPlanes, lgSssPlanesOut;
 	// the painted area, per cell, from the master's LAND records
 	QString lgDumpLayers;
 	QString lgDumpShapes;
@@ -9025,6 +9073,8 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--water-velocities" ) ) gLodlWater.velocityPlugin = next();
 		else if ( t == QLatin1String( "--water-report" ) ) gLodlWater.reportPath = next();
 		else if ( t == QLatin1String( "--dump-land" ) ) lgDumpLand = next();
+		else if ( t == QLatin1String( "--sss-planes" ) ) lgSssPlanes = next();
+		else if ( t == QLatin1String( "--sss-planes-out" ) ) lgSssPlanesOut = next();
 		else if ( t == QLatin1String( "--dump-layers" ) ) lgDumpLayers = next();
 		else if ( t == QLatin1String( "--dump-shapes" ) ) lgDumpShapes = next();
 		else if ( t == QLatin1String( "--heightmap-size" ) ) {
@@ -9697,6 +9747,24 @@ int nifskopeCliMain( const QStringList & args )
 			out() << "files: " << files.size() << Qt::endl;
 			for ( const QString & f : files )
 				out() << "file: " << f << Qt::endl;
+		}
+		/* --sss-planes LIST --sss-planes-out DIR (lane LODSSS1): the subsurface byte the
+		 * arrays bake writes for each listed source, by lodgenSubsurfacePlane itself, so a
+		 * post-pass over installed sheets takes its bytes from the bake's own code. */
+		if ( !lgSssPlanes.isEmpty() ) {
+			QStringList lines;
+			QString serr;
+			const bool sok = lodgenSubsurfacePlanes(
+				lgDataRoot.isEmpty() ? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : lgDataRoot,
+				lgSssPlanes, lgSssPlanesOut.isEmpty() ? QStringLiteral( "." ) : lgSssPlanesOut, &lines, &serr );
+			for ( const QString & l : lines )
+				out() << l << Qt::endl;
+			if ( !serr.isEmpty() )
+				err() << "error: " << serr << Qt::endl;
+			out() << "sss-planes: " << ( sok ? "ok" : "FAILED" ) << Qt::endl;
+			out().flush();
+			err().flush();
+			return sok ? 0 : 1;
 		}
 		if ( !lgProbe.isEmpty() ) {
 			QString entry, kind, path;

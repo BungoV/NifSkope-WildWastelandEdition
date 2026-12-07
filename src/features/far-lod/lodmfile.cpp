@@ -71,6 +71,22 @@ LodmMaterial lodmParse( const QByteArray & bytes )
 			return m;
 		}
 		m.payloadVersion = pv;
+		// THE OPT-INS (lodmfile.h): a JSON true, nothing else. A card file's `sway` is a string and reads false.
+		const auto optKey = [&]( const char * key ) {
+			const QJsonValue v = m.root.value( QLatin1String( key ) );
+			return v.isBool() && v.toBool();
+		};
+		m.optSubsurface = optKey( "subsurface" );
+		m.optGlow = optKey( "glow" );
+		m.optSway = optKey( "sway" );
+		if ( pv == int( LODM_VERSION ) && k == QLatin1String( "source" )
+			&& !m.root.contains( QStringLiteral( "family" ) ) && !m.root.contains( QStringLiteral( "textures" ) ) ) {
+			m.switchOnly = true;
+			m.kind = k;
+			// not ok: every material reader sees "no .lodm"; only the opt-in reader looks at switchOnly
+			m.error = QStringLiteral( "switch-only source .lodm (opt-ins, no material)" );
+			return m;
+		}
 	}
 	m.family = m.root.value( QStringLiteral( "family" ) ).toString();
 	const bool v3 = m.payloadVersion == 3;
