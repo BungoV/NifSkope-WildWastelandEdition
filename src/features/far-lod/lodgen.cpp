@@ -5675,6 +5675,8 @@ static QString lodgenSubsurfacePlane( const QString & dataRoot, const QString & 
 		*kind = 0;
 	QString from;
 	int channel = 0, k = 0;
+	bool pbrmThinOpt = false;
+	float pbrmWeight = 1.0f;
 	{
 		const QString cand = lodmSourceCandidate( material, tex0 );
 		QString rel = cand;
@@ -5709,12 +5711,17 @@ static QString lodgenSubsurfacePlane( const QString & dataRoot, const QString & 
 			from = ss.lookupPath;
 			channel = 0;
 			k = 1;
+			if ( rr.material.thinWalled && rr.material.subsurfaceWeight > 0.0f ) {
+				pbrmThinOpt = true;
+				pbrmWeight = qBound( 0.0f, rr.material.subsurfaceWeight, 1.0f );
+			}
 		}
 	}
 	if ( k == 0 )
 		return QString();
-	// THE OPT-IN (lane LODOPTIN1): a map is used only where the source .lodm says `"subsurface": true`
-	if ( !lodgenSourceOptIns( dataRoot, material, tex0 ).subsurface ) {
+	// THE OPT-IN (lane LODOPTIN1): a map is used where the source .lodm says `"subsurface": true`,
+	// or where an OpenPBR thin-walled .pbrm explicitly carries subsurface_weight > 0.
+	if ( !pbrmThinOpt && !lodgenSourceOptIns( dataRoot, material, tex0 ).subsurface ) {
 		if ( kind )
 			*kind = 4;
 		return from;
@@ -5730,7 +5737,7 @@ static QString lodgenSubsurfacePlane( const QString & dataRoot, const QString & 
 		for ( int x = 0; x < w; x++ ) {
 			const float u = ( float( x ) + 0.5f ) / w, v = ( float( y ) + 0.5f ) / h;
 			const FloatVector4 s = t->getPixelT( u, v, mip );
-			plane[size_t( y ) * w + x] = quint8( qBound( 0, int( s[channel] * 255.0f + 0.5f ), 255 ) );
+			plane[size_t( y ) * w + x] = quint8( qBound( 0, int( s[channel] * pbrmWeight * 255.0f + 0.5f ), 255 ) );
 		}
 	}
 	if ( kind )
@@ -5933,12 +5940,13 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		QHash<size_t, QVector<int>> byHash; QHash<QString, int> alias; };
 	QMap<QString, ArrayClass> classes;               // "family|WxH" -> class (QMap: stable order)
 	QHash<QString, DDSTexture16 *> texCache;
-	int unreadable = 0, lodmLayers = 0, ownEmitSources = 0, mergedLayers = 0, extraLayers = 0, aliasRows = 0;
+	int unreadable = 0, lodmLayers = 0, pbrmLayers = 0, ownEmitSources = 0, mergedLayers = 0, extraLayers = 0, aliasRows = 0;
 	// lane LODSSS1: where each source's subsurface byte came from, per SOURCE (before the merge)
 	int sssFromPbrm = 0, sssFromLodm = 0, sssUnreadable = 0, sssNone = 0, sssAlphaTestedNone = 0;
 	int sssNotOptedIn = 0, glowOptIns = 0;   // lane LODOPTIN1
 	// gate-only way back: one layer per spelling, as before
 	const bool dedupeLayers = wwEnv( "WW_LODGEN_NO_LAYER_DEDUPE" ).isEmpty();
+	const bool usePbrm = wwEnv( "WW_LODGEN_ARRAY_PBRM" ) != QLatin1String( "0" );
 	for ( const auto & kv : order ) {
 		const QString & srcKey = kv.first;
 		const ShapeSrc & src = kv.second;
@@ -5958,10 +5966,39 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 					fprintf( stderr, "lodgen: arrays: %s rejected: %s\n", cand.toLocal8Bit().constData(), lm.error.toLocal8Bit().constData() );
 			}
 		}
-		const bool pbr = lm.ok && lm.pbr;
-		const QString colorPath = ( lm.ok && !lm.color.isEmpty() ) ? lm.color : src.tex0;
-		const QString normalPath = ( lm.ok && !lm.normal.isEmpty() ) ? lm.normal : src.tex1;
-		const QString maskPath = ( lm.ok && !lm.mask.isEmpty() ) ? lm.mask : src.tex7;
+		// when no source .lodm overrides this layer, resolve a .pbrm (PBRFlora / OpenPBR v7)
+		PbrmMaterial pm;
+		bool hasPbrm = false;
+		if ( !lm.ok && usePbrm ) {
+			PbrmResolveInput rin;
+			rin.material = src.material;
+			rin.cutAuthoringPath = true;
+			rin.sibling = true;
+			rin.fo76 = false;
+			rin.stemDiffuse = src.tex0;
+			auto reader = [&dataRoot]( const QString & path, QByteArray & bytes ) -> bool {
+				QString rel = path;
+				rel.replace( QChar( '\\' ), QChar( '/' ) );
+				if ( rel.startsWith( QStringLiteral( "Materials/" ) ) )
+					rel.replace( 0, 1, QChar( 'm' ) );
+				return lodgenReadAsset( dataRoot, rel, "materials", ".pbrm", bytes );
+			};
+			const PbrmResolveResult rr = pbrmResolve( rin, reader );
+			if ( rr.route != PbrmRoute::Legacy && rr.material.ok ) {
+				pm = rr.material;
+				hasPbrm = true;
+			}
+		}
+		const bool pbr = ( lm.ok && lm.pbr ) || hasPbrm;
+		const QString colorPath = ( lm.ok && !lm.color.isEmpty() ) ? lm.color
+			: ( hasPbrm && pm.baseColor.enabled && pm.baseColor.pathValid && !pm.baseColor.lookupPath.isEmpty() ) ? pm.baseColor.lookupPath
+			: src.tex0;
+		const QString normalPath = ( lm.ok && !lm.normal.isEmpty() ) ? lm.normal
+			: hasPbrm ? ( ( pm.normal.enabled && pm.normal.pathValid && !pm.normal.lookupPath.isEmpty() ) ? pm.normal.lookupPath : QString() )
+			: src.tex1;
+		const QString maskPath = ( lm.ok && !lm.mask.isEmpty() ) ? lm.mask
+			: hasPbrm ? ( ( pm.rmaos.enabled && pm.rmaos.pathValid && !pm.rmaos.lookupPath.isEmpty() ) ? pm.rmaos.lookupPath : QString() )
+			: src.tex7;
 		const DDSTexture16 * d = lodgenLoadTexture( dataRoot, colorPath, texCache );
 		if ( !d ) {
 			unreadable++;
@@ -5969,18 +6006,32 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		}
 		const DDSTexture16 * nm = normalPath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, normalPath, texCache );
 		const DDSTexture16 * sp = maskPath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, maskPath, texCache );
-		// the emissive, when a source .lodm names one; there is no vanilla slot to fall back on
+		// the emissive, when a source .lodm or .pbrm names one; there is no vanilla slot to fall back on
 		// THE GLOW OPT-IN (lane LODOPTIN1): no glow of any kind unless the source .lodm says `"glow": true`
 		const bool glowOpt = lodgenSourceOptIns( dataRoot, src.material, src.tex0 ).glow;
-		const QString emissivePath = ( lm.ok && glowOpt ) ? lm.emissive : QString();
+		const QString emissivePath = ( lm.ok && glowOpt ) ? lm.emissive
+			: ( hasPbrm && glowOpt && pm.emissive.enabled && pm.emissive.pathValid && !pm.emissive.lookupPath.isEmpty() && pm.emissiveIntensity > 0.0f ) ? pm.emissive.lookupPath
+			: QString();
 		const DDSTexture16 * em = emissivePath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, emissivePath, texCache );
-		const int w = d->getWidth(), h = d->getHeight();
+		int w = d->getWidth(), h = d->getHeight();
+		if ( hasPbrm ) {
+			// never upscale: clamp to the smallest available partner map
+			if ( nm ) {
+				w = qMin( w, nm->getWidth() );
+				h = qMin( h, nm->getHeight() );
+			}
+			if ( sp ) {
+				w = qMin( w, sp->getWidth() );
+				h = qMin( h, sp->getHeight() );
+			}
+		}
 		ArrayClass & cls = classes[QString( "%1|%2x%3" ).arg( pbr ? QStringLiteral( "pbr" ) : QStringLiteral( "legacy" ) ).arg( w ).arg( h )];
 		cls.pbr = pbr;
 		cls.w = w;
 		cls.h = h;
 		// THE EMISSIVE, both halves.
 		const bool lodmEmissive = glowOpt && lm.ok && ( !lm.emissive.isEmpty() || lm.pbr );
+		const bool pbrmEmissive = hasPbrm && em != nullptr;
 		const bool colorEmits = src.emitColor.red() > 0.0f || src.emitColor.green() > 0.0f
 			|| src.emitColor.blue() > 0.0f;
 		const float vanillaScale = glowOpt ? lodgenEmissiveScale( src.ownEmit, src.emitColor, src.emitMult ) : 0.0f;
@@ -5988,7 +6039,9 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			ownEmitSources++;
 		if ( glowOpt )
 			glowOptIns++;
-		const float emissiveScale = lodmEmissive ? lm.emissiveScale : vanillaScale;
+		const float emissiveScale = lodmEmissive ? lm.emissiveScale
+			: pbrmEmissive ? pm.emissiveIntensity
+			: vanillaScale;
 		const bool glowRule = glowOpt && !pbr && !src.alphaTested && !lodmEmissive && colorEmits;
 		/* THE SUBSURFACE BYTE (lane LODSSS1): the source material's own map, texel by
 		 * texel, 0 without one. Alpha-test plays no part (lodgenSubsurfacePlane). */
@@ -6022,16 +6075,25 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		};
 		std::vector<quint32> bc( size_t( w ) * h ), n( size_t( w ) * h, 0x00808080U ), rm( size_t( w ) * h ),
 			em8( size_t( w ) * h, 0xFF000000U );		// the emissive: black and opaque, it ships as BC1
+		const float dMip = hasPbrm ? mipFor( d ) : 0.0f;
 		for ( int y = 0; y < h; y++ ) {
 			for ( int x = 0; x < w; x++ ) {
 				const float u = ( float( x ) + 0.5f ) / w, v = ( float( y ) + 0.5f ) / h;
-				const FloatVector4 c = d->getPixelT( u, v, 0.0f );
-				bc[size_t( y ) * w + x] = ( b8( c[3] ) << 24 ) | ( b8( c[0] ) << 16 ) | ( b8( c[1] ) << 8 ) | b8( c[2] );
+				const FloatVector4 c = d->getPixelT( u, v, dMip );
+				if ( hasPbrm ) {
+					const quint32 cr = pm.overrideColor ? b8( pm.baseColorRGB[0] ) : b8( c[0] );
+					const quint32 cg = pm.overrideColor ? b8( pm.baseColorRGB[1] ) : b8( c[1] );
+					const quint32 cb = pm.overrideColor ? b8( pm.baseColorRGB[2] ) : b8( c[2] );
+					const quint32 ca = pm.overrideOpacity ? b8( pm.opacity ) : b8( c[3] );
+					bc[size_t( y ) * w + x] = ( ca << 24 ) | ( cr << 16 ) | ( cg << 8 ) | cb;
+				} else {
+					bc[size_t( y ) * w + x] = ( b8( c[3] ) << 24 ) | ( b8( c[0] ) << 16 ) | ( b8( c[1] ) << 8 ) | b8( c[2] );
+				}
 				float nAlpha = 1.0f;
 				if ( nm ) {
-					// X, Y from the source, resampled to the colour's size; height only when the .lodm says its blue carries it; sway 0
+					// X, Y from the source, resampled to the colour's size; height only when the .lodm/.pbrm says its blue carries it; sway 0
 					const FloatVector4 nv = nm->getPixelT( u, v, mipFor( nm ) );
-					const quint32 hb = ( lm.ok && lm.heightInBlue ) ? b8( nv[2] ) : 128U;
+					const quint32 hb = ( ( lm.ok && lm.heightInBlue ) || ( hasPbrm && pm.heightInBlue ) ) ? b8( nv[2] ) : 128U;
 					n[size_t( y ) * w + x] = ( 0U << 24 ) | ( b8( nv[0] ) << 16 ) | ( b8( nv[1] ) << 8 ) | hb;
 					nAlpha = nv[3];
 				}
@@ -6044,6 +6106,13 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 					} else {
 						r = 128U; g = 0U; bl = 255U;
 					}
+				} else if ( hasPbrm ) {
+					// a .pbrm's RMAOS channels, with constant fallbacks when a channel is overridden
+					const FloatVector4 sv = sp ? sp->getPixelT( u, v, mipFor( sp ) )
+						: FloatVector4( pm.roughness, pm.metallic, pm.ao, 1.0f );
+					r = ( sp && ( pm.features & PbrmMaterial::RmaosRoughness ) ) ? b8( sv[0] ) : b8( pm.roughness );
+					g = ( sp && ( pm.features & PbrmMaterial::RmaosMetallic ) ) ? b8( sv[1] ) : b8( pm.metallic );
+					bl = ( sp && ( pm.features & PbrmMaterial::RmaosAo ) ) ? b8( sv[2] ) : b8( pm.ao );
 				} else {
 					// the vanilla material, as the engine composes it: gloss = smoothness x _s.G, specular = _s.R (the normal's alpha without a map) x strength; AO neutral
 					float sR = nAlpha, sG = 1.0f;
@@ -6114,6 +6183,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		cls.em.push_back( std::move( em8 ) );
 		if ( lm.ok )
 			lodmLayers++;
+		if ( hasPbrm )
+			pbrmLayers++;
 	}
 	for ( DDSTexture16 * t : texCache )
 		delete t;
@@ -6299,6 +6370,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			.arg( ownEmitSources )
 			.arg( shapesWithLayer ).arg( shapesWithoutUv2 ).arg( unreadable );
 	// the two clauses, only when they did something (the switches off leave the line as it was)
+	if ( report && pbrmLayers > 0 )
+		*report += QString( "; %1 layer(s) from .pbrm" ).arg( pbrmLayers );
 	if ( report && mergedLayers > 0 )
 		*report += QString( "; %1 duplicate layer(s) merged (identical texels)" ).arg( mergedLayers );
 	if ( report && blackEmissiveDropped > 0 )
