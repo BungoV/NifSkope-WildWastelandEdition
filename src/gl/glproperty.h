@@ -99,9 +99,6 @@ void setPbrmRouteView( bool on );
 bool pbrmRouteView();
 //! The route view's colour for a route (sRGB 0..1).
 void pbrmRouteColor( PbrmRoute r, float rgb[3] );
-//! The F0 law the renderer applies: Auto, or V5 under the WW_PBRM_F0_LAW=v5
-//! red-control pin (gate R1 c). Never V5 without the pin.
-PbrmF0Law wwPbrmF0Law();
 
 bool wwRenderParticlesPin();
 bool wwPbrmCensusArmed();

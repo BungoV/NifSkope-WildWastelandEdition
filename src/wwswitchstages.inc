@@ -1246,7 +1246,6 @@
 { "WW_PBRM_AUTHORPATH_RED", 2, "src/gl/glproperty.cpp:1271 pbrmResolveForMaterial | hand: every loaded property keeps its resolved .pbrm; a measuring red, not a setting" },
 { "WW_PBRM_AUTOREPLACE", 3, "src/nifcli.cpp:436 cmdPbrmResolve | bake/CLI/test path" },
 { "WW_PBRM_CENSUS", 0, "src/gl/glproperty.cpp:1399 wwPbrmCensusArmed | re-read per frame or per call (a)" },
-{ "WW_PBRM_F0_LAW", 0, "src/gl/glproperty.cpp:1193 wwEnvF0Law | re-read per frame or per call (a)" },
 { "WW_PBRM_MODE", 0, "src/gl/glproperty.cpp:1095 wwEnvPbrmMode | re-read per frame or per call (a)" },
 { "WW_PBRM_ORDER", 0, "src/gl/glproperty.cpp:1178 wwPbrmOrderPin | re-read per frame or per call (a)" },
 { "WW_PBRM_ROUTE_VIEW", 0, "src/gl/glproperty.cpp:1240 | (b) live (R7 item 7): pbrmRouteView re-reads the pin per set (was once per process); it feeds no cell data" },

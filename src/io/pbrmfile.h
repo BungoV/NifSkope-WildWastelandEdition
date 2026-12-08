@@ -7,8 +7,7 @@
 
 /*! Reader for PBRM v6-envelope materials under the v7 OpenPBR key names (the PBR Material Editor's
  * format). v4/v5 envelopes, the legacy v6 key names and the retired Vegetation shader are NOT read:
- * pbrm.exe migrates every file before it is installed. The f0 / overrideF0 / specularV6 fields below
- * survive only for their consumers; specularV6 is always true and f0 is never authored.
+ * pbrm.exe migrates every file before it is installed.
  *
  * v6 (lane PBRR1, 2026-09-24; PBRMaterialEditorQt/docs/PBRM-v6.md and the FO4CS
  * wave 88 reader, wt-spec1 src/Materials/PBRM.cpp:787-1010): the dielectric F0
@@ -16,7 +15,7 @@
  * OpenPBR specular WEIGHT and the level comes from `primarySpecularColor`'s
  * `ior` (Pattern B: the feature parameters live on that slot's `values`, and
  * `ior`/`iorMax` are read whether or not the slot is enabled). The F0 law is
- * the v6 law (pbrmDielectricF0()); the V5 law survives only as a red control.
+ * the v6 law (pbrmDielectricF0()).
  *
  * Envelope: ASCII `PBRM`, uint32 version (6), uint32 JSON payload
  * size, then that many bytes of compact UTF-8 JSON. The declared size must
@@ -90,8 +89,6 @@ struct PbrmMaterial
 	bool overrideMetallic = true;
 	float ao = 1.0f;
 	bool overrideAo = true;
-	float f0 = 0.04f;
-	bool overrideF0 = true;
 	//! rmaos_alpha_carries: "Specular Weight" (default) or "Porosity".
 	QString alphaCarries = QStringLiteral( "Specular Weight" );
 	float porosity = 0.5f;
@@ -128,10 +125,7 @@ struct PbrmMaterial
 	bool depthWrite = true;				//!< Transparency/Depth depthWrite, default composition <= 1
 	bool twoSided = false;				//!< Shading/Core twoSided (read; not applied yet)
 
-	// --- v6 specular (envelope 6 only; defaults are the spec's) ---
-	//! true when the envelope is 6: `f0` above is then unused and the level is
-	//! min(weight x iorF0, 1) x tint (pbrmDielectricF0).
-	bool specularV6 = false;
+	// --- specular (defaults are the spec's): the level is min(weight x iorF0, 1) x tint (pbrmDielectricF0) ---
 	float specularWeight = 1.0f;			//!< RMAOS `specularWeight` constant, [0,1]
 	bool overrideSpecularWeight = true;	//!< false + alphaCarries "Specular Weight" = RMAOS alpha
 	float specularIor = 1.5f;				//!< primarySpecularColor `ior` (min(ior, iorMax) when overrideIor=false, no map)
@@ -151,7 +145,6 @@ struct PbrmMaterial
 		RmaosRoughness   = 1u << 4,
 		RmaosMetallic    = 1u << 5,
 		RmaosAo          = 1u << 6,
-		RmaosF0          = 1u << 7,
 		EmissiveTexture  = 1u << 8,
 		NormalCurvature  = 1u << 9,
 		RmaosPorosity    = 1u << 10,
@@ -162,9 +155,7 @@ struct PbrmMaterial
 		OpacityTexture   = 1u << 11,
 		//! primarySubsurface enabled with a valid map path and !overrideWeight.
 		SubsurfaceTexture = 1u << 12,
-		//! v6 names bit 7 RmaosSpecularWeight: RMAOS alpha is the WEIGHT, not
-		//! an F0. The v5 shader reads bit 7 as "alpha is F0", so the renderer
-		//! never hands it this bit for a v6 file (lane PBRR1).
+		//! Bit 7: RMAOS alpha is the specular WEIGHT.
 		RmaosSpecularWeight = 1u << 7,
 		//! PBRM-v6.md bit 25: enabled, valid primarySpecularColor path, overrideColor=false.
 		SpecularColorTexture = 1u << 25,
@@ -174,21 +165,9 @@ struct PbrmMaterial
 	quint32 features = 0;
 };
 
-//! Which F0 law to apply. Auto = by envelope, the only correct choice. V5 takes
-//! the document's RMAOS scalar as the F0 whatever the envelope says; it exists
-//! ONLY as the red control of gate R1 (c) (WW_PBRM_F0_LAW=v5).
-enum class PbrmF0Law { Auto, V5 };
-
-/*! The dielectric F0 LEVEL (before the tint), the FO4CS wave 88 upload law
- * `min( scalar x iorF0, cap )` with the same per-envelope parameters:
- *  - v6:    scalar = specularWeight, iorF0 = ((ior-1)/(ior+1))^2, cap 1.0
- *           (weight 1, ior 1.5 -> 0.040);
- *  - v4/v5: scalar = f0 (clamped to [0, 0.16] on read), iorF0 = 1 (the IOR-0
- *           upload), cap 0.16 -> the authored f0 (0.04 -> 0.040).
- * Law V5 on a v6 document takes its scalar (the weight) as the F0, the reading
- * a v5-only consumer makes: weight 1 -> 1.0.
- */
-float pbrmDielectricF0( const PbrmMaterial & m, PbrmF0Law law = PbrmF0Law::Auto );
+/*! The dielectric F0 LEVEL (before the tint), the FO4CS upload law
+ * min( specularWeight x ((ior-1)/(ior+1))^2, 1 ) (weight 1, ior 1.5 -> 0.040). */
+float pbrmDielectricF0( const PbrmMaterial & m );
 
 //! ((ior - 1) / (ior + 1))^2 with ior clamped at 0 -- FO4CS IorF0.
 float pbrmIorF0( float ior );

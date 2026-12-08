@@ -2195,24 +2195,23 @@ bool Renderer::setupProgramPBRM( const NifModel * nif, Program * prog, Shape * m
 	prog->uni1i( "emissiveIsSrgbTex", srgbAt( emissiveUnit ) );
 	prog->uni1i( "specIsSrgbTex", srgbAt( specUnit ) );
 
-	/* v6 specular (lane PBRR3, PBRM-v6-Specular.md; FO4CS wave 89 SPECV6 is the runtime twin).
+	/* Specular (lane PBRR3, PBRM-v6-Specular.md; FO4CS wave 89 SPECV6 is the runtime twin).
 	 * The shader takes the law apart, because the weight scales the whole dielectric Fresnel
 	 * (OpenPBR: weight 0 = no specular lobe), not only F0:
-	 *   pbrSpecV6     bit 7 is the WEIGHT map (v6), not an F0 map (v4/v5)
-	 *   pbrSpecWeight the weight constant (1 for v4/v5)
-	 *   pbrF0         the untinted F0 of a weight-1 surface: v6 min(IorF0(ior), 1); v4/v5 min(f0, 0.16)
+	 *   pbrSpecV6     always 1: bit 7 is the WEIGHT map. The shader set still carries the retired
+	 *                 v4/v5 F0-map branch behind it until the GLSL/HLSL/SPIR-V set is regenerated.
+	 *   pbrSpecWeight the weight constant
+	 *   pbrF0         the untinted F0 of a weight-1 surface: min(IorF0(ior), 1)
 	 *   pbrSpecTint   the constant tint, sRGB-decoded here (white when the slot is off)
 	 *   pbrIorMax     the IOR map's ceiling (bit 30: ior = A x iorMax)
-	 * so pbrSpecWeight x pbrF0 is pbrmDielectricF0 (the census level) in every case. The red
-	 * law V5 (WW_PBRM_F0_LAW=v5) is uploaded as a v5 reading: weight 1, the scalar as F0. */
-	const bool specV6 = m.specularV6 && wwPbrmF0Law() == PbrmF0Law::Auto;
-	const float specWeight = specV6 ? m.specularWeight : 1.0f;
-	const float specF0 = specV6 ? std::min( pbrmIorF0( m.specularIor ), 1.0f ) : pbrmDielectricF0( m, wwPbrmF0Law() );
+	 * so pbrSpecWeight x pbrF0 is pbrmDielectricF0 (the census level). */
+	const float specWeight = m.specularWeight;
+	const float specF0 = std::min( pbrmIorF0( m.specularIor ), 1.0f );
 	auto srgbDecode = []( float c ) {
 		return c <= 0.04045f ? c / 12.92f : std::pow( ( c + 0.055f ) / 1.055f, 2.4f );
 	};
 	prog->uni1i( "pbrFeatures", int( m.features ) );
-	prog->uni1i( "pbrSpecV6", specV6 );
+	prog->uni1i( "pbrSpecV6", 1 );
 	prog->uni1f( "pbrSpecWeight", specWeight );
 	prog->uni3f( "pbrSpecTint", srgbDecode( m.specularTint[0] ), srgbDecode( m.specularTint[1] ),
 		srgbDecode( m.specularTint[2] ) );

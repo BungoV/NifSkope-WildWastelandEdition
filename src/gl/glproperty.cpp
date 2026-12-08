@@ -1161,8 +1161,6 @@ int pbrmMode()
  *   WW_PBRM_ORDER=<route,route,...>  RED CONTROL ONLY: a permutation of the
  *       resolve order (gates R1 b / e prove a swapped order FAILS the resolver
  *       compare). A malformed value is REFUSED and the shipped order used.
- *   WW_PBRM_F0_LAW=v5                RED CONTROL ONLY: read every .pbrm's RMAOS
- *       scalar as an F0 (gate R1 c: the v6 file through the v5 law gives 1.0).
  *   WW_PBRM_SWAP=<orig>><swap>[;...] an active material swap, until the ESP
  *       reader supplies OMOD/MSWP data: a shape whose material is <orig> takes
  *       the swap route from <swap>'s diffuse. Legacy drawing is not swapped.
@@ -1193,25 +1191,6 @@ static const WwPbrmOrderPin & wwPbrmOrderPin()
 	return v;
 }
 
-static int wwEnvF0Law()
-{
-	WW_SWITCH_STATIC( int, v, []() {
-		const QString s = wwEnvStr( "WW_PBRM_F0_LAW" ).trimmed().toLower();
-		if ( s.isEmpty() )
-			return -1;
-		if ( s == QLatin1StringView( "auto" ) )
-			return 0;
-		if ( s == QLatin1StringView( "v5" ) )
-			return 1;
-		return -2;
-	}() );
-	return v;
-}
-
-PbrmF0Law wwPbrmF0Law()
-{
-	return wwEnvF0Law() == 1 ? PbrmF0Law::V5 : PbrmF0Law::Auto;
-}
 
 //! WW_PBRM_SWAP pairs, keys and values normalised to `Materials\...` lower-case.
 static const QHash<QString, QString> & wwPbrmSwapPin()
@@ -1449,8 +1428,6 @@ static QString wwPbrmCensusHeader()
 		const QByteArray note = op.refusal.isEmpty() ? QByteArray() : ( "REFUSED: " + op.refusal.toUtf8() );
 		h += wwPinEcho( "order", "WW_PBRM_ORDER", names.join( QLatin1Char( ',' ) ), -1, note.constData() );
 	}
-	h += wwPinEcho( "f0law", "WW_PBRM_F0_LAW",
-		wwPbrmF0Law() == PbrmF0Law::V5 ? QStringLiteral( "v5" ) : QStringLiteral( "auto" ), wwEnvF0Law(), "" );
 	h += wwPinEcho( "swap", "WW_PBRM_SWAP", QString::number( wwPbrmSwapPin().size() ) + QStringLiteral( "pairs" ),
 		-1, "" );
 	h += wwPinEcho( "routeview", "WW_PBRM_ROUTE_VIEW",

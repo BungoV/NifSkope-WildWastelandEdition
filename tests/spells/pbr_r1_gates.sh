@@ -7,17 +7,16 @@
 #   (b) routes     the census route of every fixture == the independent Python
 #                  resolver (pbr_r1_gates.py) over tests/fixtures/pbr_data
 #   (c) f0         the uploaded pbrF0 (read back) of the v6 twin 0.040, the v5
-#                  twin 0.040; the v6 twin under the v5 law 1.000 (red)
+#                  twin 0.040 (the v5 twin is unreadable since PBRM v7: fixture migration pending)
 #   (d) nifx       -no-gui nifx round trip byte-identical; --canonical differs (red)
 #   (e) direct     the direct-link NIF reads route=direct and draws PBR
 #   route view     every fixture's route view is its route's colour
 #
-# usage: bash tests/spells/pbr_r1_gates.sh [--out DIR] [--only a,b] [--red coverage|order|order_e|f0law|nifx]
+# usage: bash tests/spells/pbr_r1_gates.sh [--out DIR] [--only a,b] [--red coverage|order|order_e|nifx]
 #   --red coverage  the PBR arm is a copy of release/ whose pbrm_default.frag
 #                   discards every fragment: (a) must FAIL
 #   --red order     WW_PBRM_ORDER=nifx,swap,direct,sibling,fo76 (swap<->nifx): (b) must FAIL
 #   --red order_e   WW_PBRM_ORDER=swap,direct,nifx,sibling,fo76 (nifx<->direct): (b) must FAIL
-#   --red f0law     WW_PBRM_F0_LAW=v5: (c) must FAIL (v6 twin reads 1.000)
 #   --red nifx      (d) judged on the --canonical output: must FAIL
 # One NifSkope instance at a time, second monitor, --port unused; bungo's own
 # window (no --port) is never touched.
@@ -64,7 +63,7 @@ PYEOF
 		;;
 	order) ORDER_PIN="WW_PBRM_ORDER=nifx,swap,direct,sibling,fo76" ;;
 	order_e) ORDER_PIN="WW_PBRM_ORDER=swap,direct,nifx,sibling,fo76" ;;
-	f0law|nifx) ;;
+	nifx) ;;
 	*) echo "unknown red $RED"; exit 2 ;;
 esac
 echo "red=${RED:-none}" > "$OUT/arms.txt"
@@ -120,7 +119,6 @@ CASES="$(printf '%s\n' "$CASES" | tr -d '\r')"
 nifpath() { case "$1" in \$DATA/*) echo "$DATA/${1#\$DATA/}" ;; *) echo "$PBRDATA/$1" ;; esac; }
 
 PBRARM="$ARM"; [ "$RED" = "coverage" ] && PBRARM="$REDDIR"
-F0PIN=""; [ "$RED" = "f0law" ] && F0PIN="WW_PBRM_F0_LAW=v5"
 
 while IFS='|' read -r name nif pins; do
 	[ -n "$name" ] || continue
@@ -132,7 +130,7 @@ while IFS='|' read -r name nif pins; do
 		run_one "$ARM" "${name}_legacy" "$n" $pins
 	fi
 	# shellcheck disable=SC2086
-	run_one "$PBRARM" "${name}_pbr" "$n" $pins WW_PBRM_MODE=pbr $ORDER_PIN $F0PIN
+	run_one "$PBRARM" "${name}_pbr" "$n" $pins WW_PBRM_MODE=pbr $ORDER_PIN
 	if [ "$RED" = "" ]; then
 		# shellcheck disable=SC2086
 		run_one "$ARM" "${name}_route" "$n" $pins WW_PBRM_ROUTE_VIEW=1

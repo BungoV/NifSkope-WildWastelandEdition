@@ -195,17 +195,13 @@ if os.path.exists(qp):
 
 
 # ---------------------------------------------------------------- red / summary
-aim = {"noms": "furnace_metal_r99", "nosplit": "furnace_diel", "f0law": "twins", "fo4csweight": "s1",
+aim = {"noms": "furnace_metal_r99", "nosplit": "furnace_diel", "fo4csweight": "s1",
        "notint": "s3", "q9legacy": "q9"}
 if A.red != "none":
     g = aim.get(A.red)
     got = results.get(g)
     say("RED %s aims at %s: %s -> %s" % (A.red, g, "FAILED" if got is False else "passed" if got else "absent",
                                            "OK" if got is False else "BROKEN"))
-    if A.red == "f0law":
-        got2 = results.get("s2")
-        say("RED f0law aims at s2: %s -> %s" % ("FAILED" if got2 is False else "passed" if got2 else "absent",
-                                                "OK" if got2 is False else "BROKEN"))
 else:
     for g in ("furnace", "twins", "s1", "s2", "s3", "q9"):
         if g in results:

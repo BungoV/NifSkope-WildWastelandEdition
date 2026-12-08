@@ -21,10 +21,9 @@
 #   pictures tint + EON + weight in the vanilla scene (no verdict)
 #
 # usage: bash tests/spells/pbr_r3_gates.sh [--out DIR] [--only furnace,twins,...]
-#            [--red noms|nosplit|f0law|fo4csweight|notint|q9legacy]
+#            [--red noms|nosplit|fo4csweight|notint|q9legacy]
 #   noms        WW_R3_RED=noms (no multiscatter): furnace metal rough 1 must FAIL
 #   nosplit     WW_R3_RED=nosplit (no energy split): furnace dielectric must FAIL
-#   f0law       WW_PBRM_F0_LAW=v5 (the v6 weight read as F0): twins and s2 must FAIL
 #   fo4csweight WW_R3_RED=fo4csweight (the weight scales F0 only, F90 stays 1): s1 must FAIL
 #   notint      WW_R3_RED=notint (the specular colour ignored): s3 must FAIL
 #   q9legacy    WW_PBRM_MODE=legacy (the pre-R3 display default): q9 must FAIL
@@ -61,7 +60,6 @@ REDPIN=""
 case "$RED" in
 	'') ;;
 	noms|nosplit|fo4csweight|notint) REDPIN="WW_R3_RED=$RED" ;;
-	f0law) REDPIN="WW_PBRM_F0_LAW=v5" ;;
 	q9legacy) ;;
 	*) echo "unknown red $RED"; exit 2 ;;
 esac
@@ -117,7 +115,7 @@ if want furnace && { [ -z "$RED" ] || [ "$RED" = noms ] || [ "$RED" = nosplit ];
 	for c in metal_r10 metal_r50 metal_r99 diel_f004; do shot "fur_$c" "$c" $FURNACE $REDPIN; done
 fi
 # shellcheck disable=SC2086
-if want twins && { [ -z "$RED" ] || [ "$RED" = f0law ]; }; then
+if want twins && [ -z "$RED" ]; then
 	echo "twins"
 	for c in twin_v5aa twin_v6aa; do shot "twin_$c" "$c" $LIT $REDPIN; done
 fi
@@ -130,7 +128,7 @@ if want s1 && { [ -z "$RED" ] || [ "$RED" = fo4csweight ]; }; then
 	done
 fi
 # shellcheck disable=SC2086
-if want s2 && { [ -z "$RED" ] || [ "$RED" = f0law ]; }; then
+if want s2 && [ -z "$RED" ]; then
 	echo "s2"
 	for c in ior_150aa ior_200aa; do
 		shot "s2_$c" "$c" WW_STUDIO_CUBE=$WHITE WW_STUDIO_SUN=0 WW_EXPOSURE_EV=3 WW_R3_TERM=specular $REDPIN

@@ -1613,21 +1613,19 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 		s.sssHasMap = true;
 		s.sssSingleChannel = sssSingle;
 	}
-	// the specular: sqrt(F0') and the weight. A v4/v5 document: weight 1, white, its own F0.
+	// the specular: sqrt(F0') and the weight.
 	{
-		const bool v6 = m.specularV6;
-		const bool wMap = v6 && ( f & PbrmMaterial::RmaosSpecularWeight ) && rm;
-		const bool f0Map = !v6 && ( f & PbrmMaterial::RmaosF0 ) && rm;
+		const bool wMap = ( f & PbrmMaterial::RmaosSpecularWeight ) && rm;
 		const float tintC[3] = { wwSrgbToLinear( m.specularTint[0] ), wwSrgbToLinear( m.specularTint[1] ),
 			wwSrgbToLinear( m.specularTint[2] ) };
-		const float f0c = v6 ? std::min( pbrmIorF0( m.specularIor ), 1.0f ) : pbrmDielectricF0( m );
-		s.specDefault = !spSampled && !wMap && !f0Map && ( !v6 || m.specularWeight >= 1.0f )
+		const float f0c = std::min( pbrmIorF0( m.specularIor ), 1.0f );
+		s.specDefault = !spSampled && !wMap && m.specularWeight >= 1.0f
 			&& tintC[0] >= 1.0f && tintC[1] >= 1.0f && tintC[2] >= 1.0f && std::fabs( f0c - 0.04f ) < 1.0e-4f;
 		if ( s.specDefault ) {
 			s.spec = QStringLiteral( "#ff333333" );    // sqrt(0.04) = 0.2 -> 51
 			s.weight = QStringLiteral( "#ffffffff" );
 		} else {
-			const Grid g = gridOf( { ( wMap || f0Map ) ? rm.get() : nullptr, sp.get() } );
+			const Grid g = gridOf( { wMap ? rm.get() : nullptr, sp.get() } );
 			QImage img( g.w, g.h, QImage::Format_ARGB32 ), wimg( g.w, g.h, QImage::Format_ARGB32 );
 			for ( int y = 0; y < g.h; y++ ) {
 				QRgb * d = reinterpret_cast<QRgb *>( img.scanLine( y ) );
@@ -1635,20 +1633,18 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 				for ( int x = 0; x < g.w; x++ ) {
 					const float u = ( float( x ) + 0.5f ) / float( g.w ), v = ( float( y ) + 0.5f ) / float( g.h );
 					const FloatVector4 r = at( rm, u, v, g.w ), sv = at( sp, u, v, g.w );
-					float w = v6 ? ( wMap ? r[3] : m.specularWeight ) : 1.0f;
+					float w = wMap ? r[3] : m.specularWeight;
 					w = qBound( 0.0f, w, 1.0f );
 					float lvl = f0c;
-					if ( v6 && ( f & PbrmMaterial::SpecularIorTexture ) && sp )
+					if ( ( f & PbrmMaterial::SpecularIorTexture ) && sp )
 						lvl = std::min( pbrmIorF0( sv[3] * m.specularIorMax ), 1.0f );
-					if ( f0Map )
-						lvl = qBound( 0.0f, r[3], 0.16f );
 					float t3[3] = { tintC[0], tintC[1], tintC[2] };
-					if ( v6 && ( f & PbrmMaterial::SpecularColorTexture ) && sp )
+					if ( ( f & PbrmMaterial::SpecularColorTexture ) && sp )
 						for ( int k = 0; k < 3; k++ )
 							t3[k] = wwSrgbToLinear( sv[k] );
 					int o[3];
 					for ( int k = 0; k < 3; k++ )
-						o[k] = wwByte( std::sqrt( qBound( 0.0f, ( v6 ? w : 1.0f ) * t3[k] * lvl, 1.0f ) ) );
+						o[k] = wwByte( std::sqrt( qBound( 0.0f, w * t3[k] * lvl, 1.0f ) ) );
 					d[x] = qRgba( o[0], o[1], o[2], 255 );
 					dw[x] = qRgba( wwByte( w ), wwByte( w ), wwByte( w ), 255 );
 				}

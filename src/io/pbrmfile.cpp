@@ -197,7 +197,6 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.error = QStringLiteral( "schemaVersion does not match envelope version %1" ).arg( m.envelopeVersion );
 		return m;
 	}
-	m.specularV6 = true;
 	m.shader = root.value( QStringLiteral( "shader" ) ).toString();
 	if ( m.shader.trimmed().isEmpty() ) {
 		m.error = QStringLiteral( "empty shader name" );
@@ -276,7 +275,6 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	m.specularWeight = qBound( 0.0f, pbrmNumber( vRmaos, "specular_weight", 1.0f ), 1.0f );
 	m.overrideSpecularWeight = pbrmBool( vRmaos, "specular_weight_override", !samplable( m.rmaos ) )
 		|| !samplable( m.rmaos ) || !alphaIsWeight;
-	m.overrideF0 = true;		// no authored F0 since v6
 	m.overridePorosity = pbrmBool( vRmaos, "porosity_override", false );
 	m.porosity = pbrmNumber( vRmaos, "porosity", 0.5f );
 
@@ -443,13 +441,8 @@ float pbrmIorF0( float ior )
 }
 
 
-float pbrmDielectricF0( const PbrmMaterial & m, PbrmF0Law law )
+float pbrmDielectricF0( const PbrmMaterial & m )
 {
-	if ( law == PbrmF0Law::V5 ) {
-		// The red control: the document's RMAOS scalar taken as an F0, the
-		// reading a v5-only consumer makes of a v6 file. No cap, on purpose.
-		return m.specularWeight;
-	}
 	return qMin( m.specularWeight * pbrmIorF0( m.specularIor ), 1.0f );
 }
 

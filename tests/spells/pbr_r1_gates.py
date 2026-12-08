@@ -223,7 +223,7 @@ for name, case in CASES.items():
         record("resolver", ok)
     row = census_row(name + "_pbr")
     if row is None:
-        if red in ("none", "order", "order_e", "f0law", "coverage"):
+        if red in ("none", "order", "order_e", "coverage"):
             say("pbr_r1 %s census ABSENT -> FAIL" % name)
             record("b", False)
         continue
@@ -236,7 +236,7 @@ for name, case in CASES.items():
             % (name, got_route, got_path or "-", exp_route, exp_path or "-", "PASS" if ok else "FAIL"))
         record("b", ok)
     # (c)
-    if red in ("none", "f0law") and name in ("sibling_v6", "sibling_v5"):
+    if red == "none" and name in ("sibling_v6", "sibling_v5"):
         f0 = field(row, "f0")
         try:
             ok = abs(float(f0) - 0.040) <= 0.0005
@@ -316,7 +316,7 @@ if red == "none":
     say("pbr_r1 SUMMARY %d checks, %d failures (%s) -> %s" % (n, fails, per, "PASS" if fails == 0 else "FAIL"))
     rc = 0 if fails == 0 else 1
 else:
-    aim = {"coverage": "a", "order": "b", "order_e": "b", "f0law": "c", "nifx": "d"}[red]
+    aim = {"coverage": "a", "order": "b", "order_e": "b", "nifx": "d"}[red]
     got = results.get(aim, [])
     bites = any(not x for x in got)
     say("pbr_r1 RED CONTROL %s: gate (%s) %d of %d checks FAILED -> %s"

@@ -194,7 +194,6 @@ bool pbrmFromFo76Bgsm( const QByteArray & bgsm, PbrmMaterial & out, QString & wh
 	out.roughness = qBound( 0.0f, 1.0f - sm.smoothness(), 1.0f );
 	out.metallic = 0.0f;
 	out.ao = 1.0f;
-	out.f0 = 0.04f;
 	quint32 f = 0;
 	if ( out.baseColor.pathValid )
 		f |= PbrmMaterial::BaseColorTexture;

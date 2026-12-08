@@ -380,21 +380,16 @@ int cmdPbrm( const QString & file )
 	out() << "  roughness  " << m.roughness << " (override " << m.overrideRoughness << ")" << Qt::endl;
 	out() << "  metallic   " << m.metallic << " (override " << m.overrideMetallic << ")" << Qt::endl;
 	out() << "  ao         " << m.ao << " (override " << m.overrideAo << ")" << Qt::endl;
-	out() << "  f0         " << m.f0 << " (override " << m.overrideF0 << ")" << Qt::endl;
 	out() << "  alpha      " << m.alphaCarries << Qt::endl;
-	if ( m.specularV6 ) {
-		out() << "  specWeight " << m.specularWeight << " (override " << m.overrideSpecularWeight << ")" << Qt::endl;
-		out() << "  specIor    " << m.specularIor << " max " << m.specularIorMax
-		      << " (override " << m.overrideSpecularIor << ")" << Qt::endl;
-		out() << "  specTint   " << m.specularTint[0] << " " << m.specularTint[1] << " " << m.specularTint[2]
-		      << " (override " << m.overrideSpecularColor << ")" << Qt::endl;
-		slotLine( "specColor", m.specularColor );
-	}
-	// The dielectric F0 LEVEL the upload carries (FO4CS wave 88 law), and the
-	// same file read through the v4/v5 law -- the gate's red control.
+	out() << "  specWeight " << m.specularWeight << " (override " << m.overrideSpecularWeight << ")" << Qt::endl;
+	out() << "  specIor    " << m.specularIor << " max " << m.specularIorMax
+	      << " (override " << m.overrideSpecularIor << ")" << Qt::endl;
+	out() << "  specTint   " << m.specularTint[0] << " " << m.specularTint[1] << " " << m.specularTint[2]
+	      << " (override " << m.overrideSpecularColor << ")" << Qt::endl;
+	slotLine( "specColor", m.specularColor );
+	// The dielectric F0 LEVEL the upload carries (FO4CS wave 88 law).
 	out() << "  F0 level   " << QString::number( double( pbrmDielectricF0( m ) ), 'f', 3 )
-	      << ( m.specularV6 ? " (v6: weight x ((ior-1)/(ior+1))^2, cap 1)" : " (v4/v5: f0, cap 0.16)" )
-	      << "  v5-law read " << QString::number( double( pbrmDielectricF0( m, PbrmF0Law::V5 ) ), 'f', 3 ) << Qt::endl;
+	      << " (weight x ((ior-1)/(ior+1))^2, cap 1)" << Qt::endl;
 	out() << "  porosity   " << m.porosity << " (override " << m.overridePorosity << ")" << Qt::endl;
 	out() << "  normal str " << m.normalStrength << " (override " << m.overrideNormal
 	      << ", heightInBlue " << m.heightInBlue << ", curvatureInAlpha " << m.curvatureInAlpha << ")" << Qt::endl;
@@ -447,14 +442,11 @@ int cmdPbrmResolve( const QString & file )
 			return 2;
 		}
 	}
-	const PbrmF0Law law = wwEnvStr( "WW_PBRM_F0_LAW" ) == QLatin1String( "v5" )
-		? PbrmF0Law::V5 : PbrmF0Law::Auto;
 	QStringList orderNames;
 	for ( PbrmRoute r : order )
 		orderNames << QLatin1String( pbrmRouteName( r ) );
 	out() << "auto-replace: " << ( autoReplace ? "on" : "off" )
-	      << "  order: " << orderNames.join( QLatin1Char( ',' ) )
-	      << "  f0law: " << ( law == PbrmF0Law::V5 ? "v5" : "auto" ) << Qt::endl;
+	      << "  order: " << orderNames.join( QLatin1Char( ',' ) ) << Qt::endl;
 
 	auto reader = [&nif]( const QString & path, QByteArray & bytes ) -> bool {
 		bytes.clear();
@@ -487,7 +479,7 @@ int cmdPbrmResolve( const QString & file )
 		const PbrmResolveResult r = pbrmResolve( in, reader );
 		QString f0 = QStringLiteral( "none" );
 		if ( r.route != PbrmRoute::Legacy ) {
-			f0 = QString::number( double( pbrmDielectricF0( r.material, law ) ), 'f', 3 );
+			f0 = QString::number( double( pbrmDielectricF0( r.material ) ), 'f', 3 );
 			adopted++;
 		}
 		out() << QStringLiteral( "[%1] shape=\"%2\" material=\"%3\"" ).arg( b ).arg( in.shapeName, in.material ) << Qt::endl;
