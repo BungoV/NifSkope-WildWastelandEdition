@@ -6,8 +6,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
-#include <QHash>
-#include <QVector>
 
 
 //! 64 MiB, per the spec.
@@ -19,57 +17,13 @@ static bool pbrmProvides( const QString & name, int version )
 {
 	if ( name == QLatin1String( "standard.primaryUv" ) )
 		return version <= 1;
-	if ( name == QLatin1String( "standard.thinWalled" ) )	// lane IMPOSTORSSS3: the editor writes v1 with root thinWalled
+	if ( name == QLatin1String( "standard.thinWalled" ) )	// lane IMPOSTORSSS3: v1, the root geometry_thin_walled (v7; v6 spelled it thinWalled)
 		return version <= 1;
-	if ( name == QLatin1String( "standard.openPbrNames" ) )	// PBRM v7 key names, translated on load (pbrmLegacyKeyNames)
+	if ( name == QLatin1String( "standard.openPbrNames" ) )	// PBRM v7: every key below is read under its OpenPBR name (keymap7/map.tsv)
 		return version <= 1;
 	return false;
 }
 
-
-/* PBRM v7 key names: the editor writes slot `values` under OpenPBR-style names (requirement
- * standard.openPbrNames). The table is generated (E:/Projects/Claude/notes/lodoptin1/keymap7/map.tsv ->
- * PbrmKeyNames.inl; do not edit it). On load every new name is mapped back to its legacy name, the new
- * name winning when both are present, so every key read below keeps its legacy spelling. Mirrors the
- * editor's translateKeyNames( ..., false ) (wt-pbrmed-openpbr1 src/materialdocument.cpp). Only `values`
- * objects of a member whose name is a table slot are touched; other objects are walked for nested
- * containers (resources/Landscape). */
-struct PbrmKeyNameRow { const char * slot; const char * legacy; const char * openPbr; };
-static const PbrmKeyNameRow pbrmKeyNameRows[] = {
-#include "PbrmKeyNames.inl"
-};
-
-static QJsonObject pbrmLegacyKeyNames( const QJsonObject & container )
-{
-	static const QHash<QString, QVector<const PbrmKeyNameRow *>> bySlot = [] {
-		QHash<QString, QVector<const PbrmKeyNameRow *>> t;
-		for ( const PbrmKeyNameRow & row : pbrmKeyNameRows )
-			t[QLatin1String( row.slot )].append( &row );
-		return t;
-	}();
-	QJsonObject out = container;
-	for ( auto it = container.constBegin(); it != container.constEnd(); ++it ) {
-		if ( !it.value().isObject() )
-			continue;
-		QJsonObject member = it.value().toObject();
-		const auto rows = bySlot.constFind( it.key() );
-		if ( rows != bySlot.constEnd() && member.value( QStringLiteral( "values" ) ).isObject() ) {
-			QJsonObject values = member.value( QStringLiteral( "values" ) ).toObject();
-			for ( const PbrmKeyNameRow * row : *rows ) {
-				const QString from = QLatin1String( row->openPbr );
-				if ( !values.contains( from ) )
-					continue;
-				values.insert( QLatin1String( row->legacy ), values.value( from ) );	// the new name wins
-				values.remove( from );
-			}
-			member.insert( QStringLiteral( "values" ), values );
-		} else {
-			member = pbrmLegacyKeyNames( member );
-		}
-		out.insert( it.key(), member );
-	}
-	return out;
-}
 
 bool pbrmNormalisePath( const QString & authored, QString & out )
 {
@@ -229,11 +183,7 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.error = QStringLiteral( "malformed JSON payload: %1" ).arg( perr.errorString() );
 		return m;
 	}
-	QJsonObject root = doc.object();
-	// PBRM v7 key names -> the legacy names every read below uses (pbrmLegacyKeyNames)
-	for ( const char * c : { "primaryUv", "secondaryUv", "tertiaryUv", "resources" } )
-		if ( root.value( QLatin1String( c ) ).isObject() )
-			root.insert( QLatin1String( c ), pbrmLegacyKeyNames( root.value( QLatin1String( c ) ).toObject() ) );
+	const QJsonObject root = doc.object();
 
 	if ( root.value( QStringLiteral( "schema" ) ).toString() != QLatin1String( "FO4.PBRM.Material" ) ) {
 		m.error = QStringLiteral( "unknown schema" );
@@ -305,30 +255,31 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	// valid enabled texture and the override key is omitted (sparse v6 JSON
 	// emitted by pbrm.exe convert), default to sampling the map, matching the
 	// editor preview (materialpreviewwidget.cpp:502-543).
-	m.overrideColor = pbrmBool( vBase, "overrideColor", !samplable( m.baseColor ) ) || !samplable( m.baseColor );
-	pbrmColor( vBase, "color", m.baseColorRGB );
-	m.overrideOpacity = pbrmBool( vBase, "overrideOpacity", !samplable( m.baseColor ) ) || !samplable( m.baseColor );
-	m.opacity = pbrmNumber( vBase, "opacity", 1.0f );
-	m.diffuseRoughness = qBound( 0.0f, pbrmNumber( vBase, "diffuseRoughness", 0.0f ), 1.0f );
+	m.overrideColor = pbrmBool( vBase, "base_color_override", !samplable( m.baseColor ) ) || !samplable( m.baseColor );
+	pbrmColor( vBase, "base_color", m.baseColorRGB );
+	m.overrideOpacity = pbrmBool( vBase, "geometry_opacity_override", !samplable( m.baseColor ) ) || !samplable( m.baseColor );
+	m.opacity = pbrmNumber( vBase, "geometry_opacity", 1.0f );
+	m.diffuseRoughness = qBound( 0.0f, pbrmNumber( vBase, "base_diffuse_roughness", 0.0f ), 1.0f );
 
-	m.overrideNormal = pbrmBool( vNorm, "overrideNormal", !samplable( m.normal ) ) || !samplable( m.normal );
-	m.normalStrength = pbrmNumber( vNorm, "strength", 1.0f );
-	m.heightInBlue = pbrmBool( vNorm, "heightInBlue", false );
-	m.curvatureInAlpha = pbrmBool( vNorm, "curvatureInAlpha", false );
-	m.cavitySpecOcclusion = pbrmNumber( vNorm, "cavitySpecOcclusion", 1.0f );
+	m.overrideNormal = pbrmBool( vNorm, "geometry_normal_override", !samplable( m.normal ) ) || !samplable( m.normal );
+	m.normalStrength = pbrmNumber( vNorm, "geometry_normal_strength", 1.0f );
+	m.heightInBlue = pbrmBool( vNorm, "geometry_height_in_blue", false );
+	m.curvatureInAlpha = vNorm.value( QStringLiteral( "geometry_normal_alpha_carries" ) ).toString()
+		.compare( QLatin1String( "Curvature" ), Qt::CaseInsensitive ) == 0;
+	m.cavitySpecOcclusion = pbrmNumber( vNorm, "geometry_cavity_specular_occlusion", 1.0f );
 
-	m.overrideRoughness = pbrmBool( vRmaos, "overrideRoughness", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
-	m.roughness = pbrmNumber( vRmaos, "roughness", 0.5f );
-	m.overrideMetallic = pbrmBool( vRmaos, "overrideMetallic", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
-	m.metallic = pbrmNumber( vRmaos, "metallic", 0.0f );
-	m.overrideAo = pbrmBool( vRmaos, "overrideAo", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
-	m.ao = pbrmNumber( vRmaos, "ao", 1.0f );
+	m.overrideRoughness = pbrmBool( vRmaos, "specular_roughness_override", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
+	m.roughness = pbrmNumber( vRmaos, "specular_roughness", 0.5f );
+	m.overrideMetallic = pbrmBool( vRmaos, "base_metalness_override", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
+	m.metallic = pbrmNumber( vRmaos, "base_metalness", 0.0f );
+	m.overrideAo = pbrmBool( vRmaos, "ambient_occlusion_override", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
+	m.ao = pbrmNumber( vRmaos, "ambient_occlusion", 1.0f );
 	// RMAOS alpha. v4/v5: the dielectric F0 itself, clamped to [0, 0.16] like
 	// the FO4CS reader. v6: the OpenPBR specular WEIGHT, [0,1], default 1,
 	// sampled only while alphaCarries is "Specular Weight" (the v6 default)
 	// and overrideSpecularWeight is false.
 	const QLatin1String alphaDefault = m.specularV6 ? QLatin1String( "Specular Weight" ) : QLatin1String( "Dielectric F0" );
-	m.alphaCarries = vRmaos.value( QStringLiteral( "alphaCarries" ) ).toString( alphaDefault );
+	m.alphaCarries = vRmaos.value( QStringLiteral( "rmaos_alpha_carries" ) ).toString( alphaDefault );
 	const bool alphaIsWeight = m.specularV6
 		&& m.alphaCarries.compare( QLatin1String( "Specular Weight" ), Qt::CaseInsensitive ) == 0;
 	const bool alphaIsF0 = !m.specularV6
@@ -336,8 +287,8 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	const bool alphaIsPorosity = m.alphaCarries.compare( QLatin1String( "Porosity" ), Qt::CaseInsensitive ) == 0
 		|| ( !m.specularV6 && !alphaIsF0 );
 	if ( m.specularV6 ) {
-		m.specularWeight = qBound( 0.0f, pbrmNumber( vRmaos, "specularWeight", 1.0f ), 1.0f );
-		m.overrideSpecularWeight = pbrmBool( vRmaos, "overrideSpecularWeight", !samplable( m.rmaos ) )
+		m.specularWeight = qBound( 0.0f, pbrmNumber( vRmaos, "specular_weight", 1.0f ), 1.0f );
+		m.overrideSpecularWeight = pbrmBool( vRmaos, "specular_weight_override", !samplable( m.rmaos ) )
 			|| !samplable( m.rmaos ) || !alphaIsWeight;
 		m.overrideF0 = true;		// no authored F0 in v6
 	} else {
@@ -346,7 +297,7 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		// always takes its constant.
 		m.overrideF0 = pbrmBool( vRmaos, "overrideF0", !samplable( m.rmaos ) ) || !samplable( m.rmaos ) || !alphaIsF0;
 	}
-	m.overridePorosity = pbrmBool( vRmaos, "overridePorosity", false );
+	m.overridePorosity = pbrmBool( vRmaos, "porosity_override", false );
 	m.porosity = pbrmNumber( vRmaos, "porosity", 0.5f );
 
 	// v6 Pattern B: primarySpecularColor carries the specular parameters in its
@@ -356,12 +307,12 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		QJsonObject vSpec;
 		m.specularColor = pbrmSlot( uv, "primarySpecularColor", vSpec, m.diagnostics );
 		if ( m.specularV6 ) {
-			m.specularIor = qBound( 0.0f, pbrmNumber( vSpec, "ior", 1.5f ), 1000.0f );
-			m.specularIorMax = qBound( 0.0f, pbrmNumber( vSpec, "iorMax", 4.25f ), 1000.0f );
-			m.overrideSpecularColor = pbrmBool( vSpec, "overrideColor", true );
-			m.overrideSpecularIor = pbrmBool( vSpec, "overrideIor", true );
+			m.specularIor = qBound( 0.0f, pbrmNumber( vSpec, "specular_ior", 1.5f ), 1000.0f );
+			m.specularIorMax = qBound( 0.0f, pbrmNumber( vSpec, "specular_ior_max", 4.25f ), 1000.0f );
+			m.overrideSpecularColor = pbrmBool( vSpec, "specular_color_override", true );
+			m.overrideSpecularIor = pbrmBool( vSpec, "specular_ior_override", true );
 			if ( m.specularColor.enabled )
-				pbrmColor( vSpec, "color", m.specularTint );
+				pbrmColor( vSpec, "specular_color", m.specularTint );
 			if ( m.specularColor.enabled ) {
 				const bool hasMap = m.specularColor.pathValid;
 				if ( hasMap && !m.overrideSpecularColor )
@@ -378,39 +329,29 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	}
 
 	// Emission (lane PBRR4): OpenPBR emission_luminance in nits; 100 nits is linear 1.0
-	// before exposure. A pre-2026-09-17 `intensity` IS luminance/100 (the editor loads it
-	// as luminance = intensity x 100, materialdocument.cpp:211-216). With a map the
+	// before exposure. With a map the
 	// overrides default false: the map's RGB replaces the constant (ED:542-543).
-	pbrmColor( vEmis, "color", m.emissiveRGB );
-	if ( vEmis.contains( QStringLiteral( "luminance" ) ) )
-		m.emissiveIntensity = qMax( 0.0f, pbrmNumber( vEmis, "luminance", 0.0f ) ) / 100.0f;
-	else
-		m.emissiveIntensity = qMax( 0.0f, pbrmNumber( vEmis, "intensity", 0.0f ) );
-	m.emissiveMask = qBound( 0.0f, pbrmNumber( vEmis, "mask", 1.0f ), 1.0f );
-	m.overrideEmissiveColor = pbrmBool( vEmis, "overrideColor", !samplable( m.emissive ) ) || !samplable( m.emissive );
-	m.overrideEmissiveMask = pbrmBool( vEmis, "overrideMask", !samplable( m.emissive ) ) || !samplable( m.emissive );
+	pbrmColor( vEmis, "emission_color", m.emissiveRGB );
+	m.emissiveIntensity = qMax( 0.0f, pbrmNumber( vEmis, "emission_luminance", 0.0f ) ) / 100.0f;
+	m.emissiveMask = qBound( 0.0f, pbrmNumber( vEmis, "emission_mask", 1.0f ), 1.0f );
+	m.overrideEmissiveColor = pbrmBool( vEmis, "emission_color_override", !samplable( m.emissive ) ) || !samplable( m.emissive );
+	m.overrideEmissiveMask = pbrmBool( vEmis, "emission_mask_override", !samplable( m.emissive ) ) || !samplable( m.emissive );
 
 	// Tint masks (lane PBRR4, special layer 0 of the editor). The slot's enable is the
-	// switch; a channel samples the map only with a valid path and its override off
-	// (the legacy `use<c>` spelling migrates as override = !use).
+	// switch; a channel samples the map only with a valid path and its override off.
 	{
 		QJsonObject vTint;
 		m.tintMask = pbrmSlot( uv, "primaryTintMask", vTint, m.diagnostics );
 		m.tintEnabled = m.tintMask.enabled;
-		static const char * const ch[4] = { "R", "G", "B", "A" };
+		static const char * const lc[4] = { "r", "g", "b", "a" };
 		for ( int c = 0; c < 4; c++ ) {
-			const QByteArray ov = QByteArray( "overrideMask" ) + ch[c];
-			const QByteArray use = QByteArray( "use" ) + ch[c];
-			bool over = true;
-			if ( vTint.contains( QLatin1StringView( ov ) ) )
-				over = pbrmBool( vTint, ov.constData(), true );
-			else if ( vTint.contains( QLatin1StringView( use ) ) )
-				over = !pbrmBool( vTint, use.constData(), false );
+			const QByteArray ov = QByteArray( "tint_mask_" ) + lc[c] + "_override";
+			const bool over = pbrmBool( vTint, ov.constData(), true );
 			m.tintUseTexture[c] = m.tintEnabled && samplable( m.tintMask ) && !over;
-			m.tintMaskConst[c] = qBound( 0.0f, pbrmNumber( vTint, ( QByteArray( "mask" ) + ch[c] ).constData(), 0.0f ), 1.0f );
-			pbrmColor( vTint, ( QByteArray( "color" ) + ch[c] ).constData(), m.tintColor[c] );
+			m.tintMaskConst[c] = qBound( 0.0f, pbrmNumber( vTint, ( QByteArray( "tint_mask_" ) + lc[c] ).constData(), 0.0f ), 1.0f );
+			pbrmColor( vTint, ( QByteArray( "tint_color_" ) + lc[c] ).constData(), m.tintColor[c] );
 		}
-		const QString ov = vTint.value( QStringLiteral( "overlap" ) ).toString( QStringLiteral( "Normalize" ) );
+		const QString ov = vTint.value( QStringLiteral( "tint_overlap" ) ).toString( QStringLiteral( "Normalize" ) );
 		m.tintOverlap = ov == QLatin1StringView( "Add" ) ? 1 : ov == QLatin1StringView( "Priority RGBA" ) ? 2 : 0;
 	}
 
@@ -418,13 +359,13 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	{
 		QJsonObject vSss;
 		m.subsurface = pbrmSlot( uv, "primarySubsurface", vSss, m.diagnostics );
-		m.subsurfaceWeight = qBound( 0.0f, pbrmNumber( vSss, "weight", 1.0f ), 1.0f );
-		m.overrideSubsurfaceWeight = pbrmBool( vSss, "overrideWeight", !samplable( m.subsurface ) )
+		m.subsurfaceWeight = qBound( 0.0f, pbrmNumber( vSss, "subsurface_weight", 1.0f ), 1.0f );
+		m.overrideSubsurfaceWeight = pbrmBool( vSss, "subsurface_weight_override", !samplable( m.subsurface ) )
 			|| !samplable( m.subsurface );
-		pbrmColor( vSss, "scatterTint", m.subsurfaceScatterTint );
-		m.subsurfaceUseBaseColor = pbrmBool( vSss, "useBaseColor", false );
-		m.subsurfaceBaseColorSaturation = qBound( 0.0f, pbrmNumber( vSss, "baseColorSaturation", 2.0f ), 4.0f );
-		m.subsurfaceBaseColorBrightness = qBound( 0.0f, pbrmNumber( vSss, "baseColorBrightness", 1.0f ), 4.0f );
+		pbrmColor( vSss, "subsurface_color", m.subsurfaceScatterTint );
+		m.subsurfaceUseBaseColor = pbrmBool( vSss, "subsurface_use_base_color", false );
+		m.subsurfaceBaseColorSaturation = qBound( 0.0f, pbrmNumber( vSss, "subsurface_base_color_saturation", 2.0f ), 4.0f );
+		m.subsurfaceBaseColorBrightness = qBound( 0.0f, pbrmNumber( vSss, "subsurface_base_color_brightness", 1.0f ), 4.0f );
 		if ( samplable( m.subsurface ) && !m.overrideSubsurfaceWeight )
 			m.features |= PbrmMaterial::SubsurfaceTexture;
 
@@ -434,15 +375,15 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		const bool paramsOn = vParams.value( QStringLiteral( "enabled" ) ).toBool( false );
 		const QJsonObject pv = vParams.value( QStringLiteral( "values" ) ).toObject();
 		m.subsurfaceAnisotropy = paramsOn
-			? qBound( 0.0f, pbrmNumber( pv, "anisotropy", 0.5f ), 1.0f ) * 2.0f - 1.0f : 0.0f;
+			? qBound( 0.0f, pbrmNumber( pv, "subsurface_scatter_anisotropy_norm", 0.5f ), 1.0f ) * 2.0f - 1.0f : 0.0f;
 		/* Which files are thin-walled follows the runtime (FusionShaders wt-openpbr1 src/Materials/PBRM.cpp
-		 * ~1561-1580 and 1163-1165): openPbr.geometry_thin_walled > root thinWalled > the legacy Vegetation alias
+		 * ~1561-1580 and 1163-1165): openPbr.geometry_thin_walled > root geometry_thin_walled > the legacy Vegetation alias
 		 * (only when neither key is present). An explicit false wins, and a subsurface mode alone never makes a file
 		 * thin. */
 		bool hasThinKey = false, thinKey = false;
-		if ( root.value( QStringLiteral( "thinWalled" ) ).isBool() ) {
+		if ( root.value( QStringLiteral( "geometry_thin_walled" ) ).isBool() ) {
 			hasThinKey = true;
-			thinKey = root.value( QStringLiteral( "thinWalled" ) ).toBool();
+			thinKey = root.value( QStringLiteral( "geometry_thin_walled" ) ).toBool();
 		}
 		const QJsonValue gtw = root.value( QStringLiteral( "openPbr" ) ).toObject().value( QStringLiteral( "geometry_thin_walled" ) );
 		if ( gtw.isBool() ) {
@@ -457,8 +398,8 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 				m.thinWalled = true;
 				m.thinWalledSource = 2;
 				const double transmission = vSss.value( QStringLiteral( "transmission" ) ).toDouble( 0.0 );
-				const double scale = vSss.value( QStringLiteral( "thickness" ) ).toDouble( 1.0 );
-				const double thicknessValue = vSss.value( QStringLiteral( "thicknessValue" ) ).toDouble( 1.0 );
+				const double scale = vSss.value( QStringLiteral( "subsurface_thickness_scale" ) ).toDouble( 1.0 );
+				const double thicknessValue = vSss.value( QStringLiteral( "subsurface_thickness" ) ).toDouble( 1.0 );
 				m.subsurfaceWeight = float( qBound( 0.0, transmission * scale * thicknessValue, 1.0 ) );
 				float tt[3] = { 1.0f, 1.0f, 1.0f };
 				pbrmColor( vSss, "transmissionTint", tt );

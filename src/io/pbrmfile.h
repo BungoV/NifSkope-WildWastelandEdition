@@ -63,13 +63,13 @@ struct PbrmMaterial
 	float subsurfaceBaseColorSaturation = 2.0f;
 	float subsurfaceBaseColorBrightness = 1.0f;
 	/*! OpenPBR thin-walled (lane IMPOSTORSSS3, contract notes/lodoptin1/thinwall_contract.md): root
-	 *  `thinWalled` / openPbr.geometry_thin_walled (source 1), or a legacy file whose primarySubsurface
+	 *  `geometry_thin_walled` / openPbr.geometry_thin_walled (source 1), or a legacy file whose primarySubsurface
 	 *  mode is "Thin Transmission" (explicit, or absent on the retired "Vegetation" shader; source 2) --
 	 *  then subsurfaceWeight = clamp(transmission x thickness x thicknessValue, 0, 1) and the
 	 *  transmissionTint is folded (linear multiply) into subsurfaceScatterTint, as the editor's load migration
 	 *  does. Any other file (Diffusion Profile, Combined, absent mode off Vegetation) is not thin: no back lobe. */
 	bool thinWalled = false;
-	int thinWalledSource = 0;	//!< 0 not thin, 1 root thinWalled / openPbr.geometry_thin_walled, 2 legacy Vegetation alias (no key)
+	int thinWalledSource = 0;	//!< 0 not thin, 1 root geometry_thin_walled / openPbr.geometry_thin_walled, 2 legacy Vegetation alias (no key)
 	float subsurfaceAnisotropy = 0.0f;	//!< g = primarySubsurfaceParams anisotropy x 2 - 1 (0 when absent)
 
 	// Constants. Each `override*` true means "ignore the texture channel and use
@@ -100,9 +100,8 @@ struct PbrmMaterial
 	float porosity = 0.5f;
 	bool overridePorosity = false;	//!< the one flag never auto-forced
 	//! primaryEmissive (lane PBRR4, docs s3.2 item 4): the constant colour as authored
-	//! (raw sRGB), `luminance` in nits / 100 (a pre-2026-09-17 `intensity` is already
-	//! that ratio), the constant A mask, and the editor's replace semantics: with a map,
-	//! `overrideColor`/`overrideMask` default FALSE, so the map's RGB REPLACES the
+	//! (raw sRGB), `emission_luminance` in nits / 100, the constant A mask, and the editor's replace semantics: with a map,
+	//! `emission_color_override`/`emission_mask_override` default FALSE, so the map's RGB REPLACES the
 	//! constant colour (materialpreviewwidget.cpp:542-545, 2519-2520).
 	float emissiveRGB[3] = { 1.0f, 1.0f, 1.0f };
 	float emissiveIntensity = 0.0f;			//!< luminance / 100: 100 nits = linear 1.0

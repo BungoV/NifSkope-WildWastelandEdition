@@ -6,9 +6,9 @@ Built and gated on fixtures and three game trees (maple, fir, elm).
   - Channel 14 multiplies t = 1 - a(1 - W * mask * S) through the stack.
   - The sheet stores A = max_ch(T) and RGB = sRGB(T / A). A is the whole back share: Fusion Shaders code 88 applies no 0.675 factor to it.
   - A non-thin material (rock, fruit, bark) transmits nothing. A subsurface mode alone never makes a file thin.
-- Thin precedence matches the runtime: `openPbr.geometry_thin_walled`, then root `thinWalled` (an explicit false wins), then the legacy Vegetation alias (only when neither key exists).
+- Thin precedence matches the runtime: `openPbr.geometry_thin_walled`, then root `geometry_thin_walled` (an explicit false wins), then the legacy Vegetation alias (only when neither key exists).
 - `.lodm` arrays gain `subsurfaceLaw "openpbr-thin-back-1"` (docs/LODGEN_LODM_FORMAT.md 4.3). The sidecar gains `pbrmthin <path> thin S w W g G back B`.
-- The .pbrm reader takes the PBRM v7 OpenPBR key names first and falls back to the legacy names (src/io/PbrmKeyNames.inl, 868 rows). Provides `standard.openPbrNames` v1. The envelope Version is still 6.
+- The .pbrm reader reads the PBRM v7 OpenPBR key names natively (keymap7/map.tsv); the legacy names are no longer read and there is no alias layer (every installed .pbrm is converted with pbrm.exe before deploy). Removed fallbacks: emissive `intensity`, tint `use<c>`; `geometry_normal_alpha_carries` "Curvature" sets curvatureInAlpha. Kept: the v4/v5 f0 branch and the Vegetation transmission alias (`transmission`, `subsurface_thickness_scale`, `subsurface_thickness`). Provides `standard.openPbrNames` v1. The envelope Version is still 6.
 - Plants: `WW_IMPOSTOR_SSS_PLANT=noweight|noback|nonthin|barkone`.
 - Merged lanes/lodsss: LODSSS1, LODCOLOUR1, LODOPTIN1, far-LOD vertex AO.
 - Gates: scratchpad/impostorsss3_20261207 (gitignored), GATES_PREREGISTERED.md plus two amendments.
