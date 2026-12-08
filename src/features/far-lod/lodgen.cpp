@@ -6213,19 +6213,17 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		const QString & sizeKey = it.key();
 		ArrayClass * fams[2] = { it.value().first, it.value().second };
 		const ArrayClass & any = *( fams[0] ? fams[0] : fams[1] );
-		// the rerun keeps the chunk shapes' layer numbers (extras go after them); in a mixed set a new
-		// legacy layer would move every pbr layer, and the A lines of the first run would be wrong
-		if ( !writeAssignments && fams[0] && fams[1] )
-			for ( const Layer & L : fams[0]->layers )
-				if ( L.extra )
-					return fail( QString( "library material %1 would renumber the pbr layers of %2" ).arg( L.key, sizeKey ) );
 		const QString stem = QStringLiteral( "." ) + sizeKey;
 		const QString fileBase = arrayFileBase + stem, gameBase = arrayGameBase + stem;
-		// the shared normal sheet: every layer, legacy then pbr
+		// the shared normal sheet: base layers first (legacy then pbr), then extra library layers
+		// (legacy then pbr) so adding a legacy extra on the rerun never renumbers first-run pbr layers
 		std::vector<std::vector<quint32>> nAll;
-		for ( ArrayClass * c : fams )
-			if ( c )
-				nAll.insert( nAll.end(), c->n.begin(), c->n.end() );
+		for ( int ex = 0; ex < 2; ++ex )
+			for ( ArrayClass * c : fams )
+				if ( c )
+					for ( int l = 0; l < c->layers.size(); l++ )
+						if ( c->layers[l].extra == ( ex == 1 ) )
+							nAll.push_back( c->n[l] );
 		if ( !lodgenWriteDdsArray( fileBase + QStringLiteral( "_n.DDS" ), any.w, any.h, nAll, true ) )
 			return fail( QString( "could not write %1" ).arg( fileBase + QStringLiteral( "_n.DDS" ) ) );
 		arrays++;
@@ -6268,34 +6266,49 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		arr.insert( QStringLiteral( "class" ), QJsonArray{ any.w, any.h } );
 		const QString lodmGame = gameBase + QStringLiteral( ".lodm" );
 		QJsonArray layers, scales;
+		QVector<int> unifiedOf[2];
+		for ( int f = 0; f < 2; ++f )
+			if ( fams[f] )
+				unifiedOf[f].fill( -1, fams[f]->layers.size() );
 		int unified = 0;
+		for ( int ex = 0; ex < 2; ++ex ) {
+			for ( int f = 0; f < 2; ++f ) {
+				if ( !fams[f] )
+					continue;
+				ArrayClass & cls = *fams[f];
+				for ( int l = 0; l < cls.layers.size(); l++ ) {
+					const Layer & L = cls.layers[l];
+					if ( L.extra != ( ex == 1 ) )
+						continue;
+					unifiedOf[f][l] = unified;
+					layers.append( QJsonObject{ { QStringLiteral( "color" ), L.color },
+						{ QStringLiteral( "family" ), cls.pbr ? QStringLiteral( "pbr" ) : QStringLiteral( "legacy" ) },
+						{ QStringLiteral( "normalLayer" ), unified }, { QStringLiteral( "familyLayer" ), l } } );
+					scales.append( double( L.emissiveScale ) );
+					layerOf.insert( L.key, qMakePair( lodmGame, unified ) );
+					ss << ( cls.pbr ? "pbr" : "legacy" ) << ' ' << sizeKey << ' ' << unified << ' ' << lodmGame << ' '
+					   << L.color << ' ' << ( L.normal.isEmpty() ? QStringLiteral( "-" ) : L.normal ) << ' '
+					   << ( L.mask.isEmpty() ? QStringLiteral( "-" ) : L.mask ) << ' '
+					   << ( L.emissiveFrom.isEmpty() ? QStringLiteral( "-" ) : L.emissiveFrom ) << ' '
+					   << ( L.lodm.isEmpty() ? L.key : L.lodm ) << ' '
+					   << L.emissiveScale << ' ' << l << '\n';
+					unified++;
+					textures++;
+				}
+			}
+		}
 		for ( int f = 0; f < 2; ++f ) {
 			if ( !fams[f] )
 				continue;
 			ArrayClass & cls = *fams[f];
-			const int first = unified;
-			for ( int l = 0; l < cls.layers.size(); l++, unified++ ) {
-				const Layer & L = cls.layers[l];
-				layers.append( QJsonObject{ { QStringLiteral( "color" ), L.color },
-					{ QStringLiteral( "family" ), cls.pbr ? QStringLiteral( "pbr" ) : QStringLiteral( "legacy" ) },
-					{ QStringLiteral( "normalLayer" ), unified }, { QStringLiteral( "familyLayer" ), l } } );
-				scales.append( double( L.emissiveScale ) );
-				layerOf.insert( L.key, qMakePair( lodmGame, unified ) );
-				ss << ( cls.pbr ? "pbr" : "legacy" ) << ' ' << sizeKey << ' ' << unified << ' ' << lodmGame << ' '
-				   << L.color << ' ' << ( L.normal.isEmpty() ? QStringLiteral( "-" ) : L.normal ) << ' '
-				   << ( L.mask.isEmpty() ? QStringLiteral( "-" ) : L.mask ) << ' '
-				   << ( L.emissiveFrom.isEmpty() ? QStringLiteral( "-" ) : L.emissiveFrom ) << ' '
-				   << ( L.lodm.isEmpty() ? L.key : L.lodm ) << ' '
-				   << L.emissiveScale << ' ' << l << '\n';
-				textures++;
-			}
 			// the other spellings of a merged layer resolve to it, and each gets its own sidecar line:
 			// the runtime joins a .lodo material by its source name, so a spelling without a line
 			// is drawn flat grey (12-05: ElmTrunksLOD, CommonwealthRockSlab01/02LOD_d)
 			for ( auto a = cls.alias.constBegin(); a != cls.alias.constEnd(); ++a ) {
-				layerOf.insert( a.key(), qMakePair( lodmGame, first + a.value() ) );
+				const int u = unifiedOf[f][a.value()];
+				layerOf.insert( a.key(), qMakePair( lodmGame, u ) );
 				const Layer & T = cls.layers[a.value()];
-				ss << ( cls.pbr ? "pbr" : "legacy" ) << ' ' << sizeKey << ' ' << ( first + a.value() ) << ' ' << lodmGame << ' '
+				ss << ( cls.pbr ? "pbr" : "legacy" ) << ' ' << sizeKey << ' ' << u << ' ' << lodmGame << ' '
 				   << T.color << ' ' << ( T.normal.isEmpty() ? QStringLiteral( "-" ) : T.normal ) << ' '
 				   << ( T.mask.isEmpty() ? QStringLiteral( "-" ) : T.mask ) << ' '
 				   << ( T.emissiveFrom.isEmpty() ? QStringLiteral( "-" ) : T.emissiveFrom ) << ' '
