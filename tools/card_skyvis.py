@@ -18,6 +18,12 @@ legacy), G = sky, B = AO, A = subsurface, every mip taken from the decoded `_gsa
 the `.lodm` with the mask key and path -> `rvaos` / `_rvaos`, array.maskLayout "rvaos" and array.specular (one value a
 layer: the coverage-weighted mean of the source G). Spec: docs/LODGEN_LODM_FORMAT.md 4.2.
 
+Layout v3 input (lane IMPOSTORSSS3, docs 4.3): a set whose .lodm says array.maskLayout "rmaos"/"gsaos" has one
+RGBA8 mask sheet PER FAMILY (`_rmaos` pbr, `_gsaos` legacy), each holding only its family's layers, indexed by the
+layer's `familyLayer`. compose_v3() first assembles them into one RGBA8 sheet of every layer in rvaos order
+(R roughness: legacy 255 - gloss, pbr as baked; G the old spec/metal, overwritten by the sky; B AO; A
+subsurface) in --work, and finish() reads that as an already-rvaos source, keeping the .lodm's array.specular.
+
 gate: per-channel max / mean read-back error against the decoded inputs: every max must be 0 (compared texel
 count printed, > 0 required; `--red R|G|B|A` gates a copy off by 1 and must FAIL), the header (RGBA8, same
 size / mips / slices), an END line, and the sky per layer: covered mean/min/max, the spread and
@@ -42,6 +48,9 @@ HDR = 148
 
 def lodm(p):
     b = open(p, 'rb').read()
+    if b[:4] == b'LODM':   # 'LODM', u32 version, u32 length, JSON: the length word itself can hold a '{' byte
+        n = struct.unpack_from('<I', b, 8)[0]
+        return json.loads(b[12:12 + n].decode('utf-8').rstrip('\x00'))
     i = b.find(b'{')
     return json.loads(b[i:].decode('utf-8').rstrip('\x00'))
 
@@ -290,6 +299,59 @@ def write_job(path, W, H, oct_n, conv, half, centre, span, off, cov_test, cov, n
             f.write(a)
 
 
+def compose_v3(base, arr, work):
+    """Layout v3 (per-family RGBA8 masks, docs 4.3) -> one RGBA8 sheet of every layer in rvaos channel order, in
+    `work`. Refuses a layer whose family sheet is missing, not RGBA8, too short, or not the set's size and mips."""
+    layers = arr['layers']
+    nl = len(layers)
+    srcs = {}
+    for fam, sfx in (('legacy', '_gsaos.DDS'), ('pbr', '_rmaos.DDS')):
+        if any(L.get('family') == fam for L in layers):
+            p = base + sfx
+            if not os.path.isfile(p):
+                raise SystemExit('v3 compose: %s layers but no %s' % (fam, p))
+            srcs[fam] = (p, dds_info(p))
+    shapes = {(w, h, m) for _p, (w, h, m, _f, _n) in srcs.values()}
+    if len(shapes) != 1:
+        raise SystemExit('v3 compose: family masks differ in size/mips %s' % sorted(shapes))
+    W, H, mips = shapes.pop()
+    for fam, (p, (_w, _h, _m, fmt, n)) in srcs.items():
+        if fmt != RGBA8:
+            raise SystemExit('v3 compose: %s is DXGI %d, not RGBA8' % (p, fmt))
+        need = 1 + max(int(L['familyLayer']) for L in layers if L.get('family') == fam)
+        if n < need:
+            raise SystemExit('v3 compose: %s holds %d slices, its layers need %d' % (p, n, need))
+    sizes = mip_sizes(W, H, mips, RGBA8)
+    parts = []
+    for L in layers:
+        p = srcs[L['family']][0]
+        for (mw, mh, _s), m in zip(sizes, sheet_mips(p, int(L['familyLayer']))):
+            v = m[:mh, :mw].copy()
+            if L['family'] == 'legacy':
+                v[..., 0] = 255 - v[..., 0]
+            parts.append(np.ascontiguousarray(v, np.uint8).tobytes())
+    first = next(iter(srcs.values()))[0]
+    hdr = bytearray(open(first, 'rb').read(HDR))
+    struct.pack_into('<I', hdr, 140, nl)                           # DX10 arraySize: every layer of the set
+    body = b''.join(parts)
+    assert len(body) == nl * layer_span(W, H, mips, RGBA8), (len(body), nl * layer_span(W, H, mips, RGBA8))
+    os.makedirs(work, exist_ok=True)
+    dst = os.path.join(work, os.path.basename(base) + '_v3mask.DDS')
+    open(dst, 'wb').write(bytes(hdr) + body)
+    print('  v3 compose: %d layers (%s) -> %s' % (nl, ', '.join('%s %s' % (f, os.path.basename(s[0]))
+          for f, s in srcs.items()), os.path.basename(dst)))
+    return dst
+
+
+def mask_source(a, base, arr):
+    """The mask sheet the bake reads: an existing `_rvaos`, else a v3 compose, else the old `_gsaos`."""
+    if os.path.isfile(base + '_rvaos.DDS'):
+        return base + '_rvaos.DDS'
+    if arr.get('maskLayout') in ('rmaos', 'gsaos'):
+        return compose_v3(base, arr, a.work)
+    return base + '_gsaos.DDS'
+
+
 def bake(a):
     import card_skyvis_assets as assets
     base = os.path.join(a.objects, a.ws + '.LodgenCards.' + a.sheet)
@@ -298,7 +360,8 @@ def bake(a):
     oct_n = int(arr['oct'])
     d_path = base + '_d.DDS' if os.path.isfile(base + '_d.DDS') else base + '_bc.DDS'
     n_path = base + '_n.DDS'
-    g_path = base + '_rvaos.DDS' if os.path.isfile(base + '_rvaos.DDS') else base + '_gsaos.DDS'
+    g_path = mask_source(a, base, arr)
+    a._mask_src = g_path
     W, H, mips, fmt, nl = dds_info(g_path)
     assert fmt in (77, RGBA8) and dds_info(d_path)[:2] == (W, H) and dds_info(n_path)[:2] == (W, H), 'sheet layout'
     assert nl == len(arr['layers']), (nl, len(arr['layers']))
@@ -358,7 +421,7 @@ def finish(a, base, sky):
     """Write `<set>_rvaos.DDS` (RGBA8) and the `.lodm` that names it into --stage; layers without a sky value
     (a --layers run) read open sky (255)."""
     d_path = base + '_d.DDS' if os.path.isfile(base + '_d.DDS') else base + '_bc.DDS'
-    default_g = base + '_rvaos.DDS' if os.path.isfile(base + '_rvaos.DDS') else base + '_gsaos.DDS'
+    default_g = getattr(a, '_mask_src', '') or (base + '_rvaos.DDS' if os.path.isfile(base + '_rvaos.DDS') else base + '_gsaos.DDS')
     g_path = getattr(a, 'gsaos', '') or default_g
     W, H, mips, fmt, nl = dds_info(g_path)
     already_rvaos = (fmt == RGBA8)
