@@ -5,7 +5,10 @@
 #include <QStringList>
 
 
-/*! Reader for PBRM v4, v5 and v6 materials (the PBR Material Editor's format).
+/*! Reader for PBRM v6-envelope materials under the v7 OpenPBR key names (the PBR Material Editor's
+ * format). v4/v5 envelopes, the legacy v6 key names and the retired Vegetation shader are NOT read:
+ * pbrm.exe migrates every file before it is installed. The f0 / overrideF0 / specularV6 fields below
+ * survive only for their consumers; specularV6 is always true and f0 is never authored.
  *
  * v6 (lane PBRR1, 2026-09-24; PBRMaterialEditorQt/docs/PBRM-v6.md and the FO4CS
  * wave 88 reader, wt-spec1 src/Materials/PBRM.cpp:787-1010): the dielectric F0
@@ -13,10 +16,9 @@
  * OpenPBR specular WEIGHT and the level comes from `primarySpecularColor`'s
  * `ior` (Pattern B: the feature parameters live on that slot's `values`, and
  * `ior`/`iorMax` are read whether or not the slot is enabled). The F0 law is
- * chosen BY ENVELOPE -- pbrmDielectricF0() -- so a v4/v5 file reads as before
- * and a v6 file is never read through the v5 law.
+ * the v6 law (pbrmDielectricF0()); the V5 law survives only as a red control.
  *
- * Envelope: ASCII `PBRM`, uint32 version (4, 5 or 6), uint32 JSON payload
+ * Envelope: ASCII `PBRM`, uint32 version (6), uint32 JSON payload
  * size, then that many bytes of compact UTF-8 JSON. The declared size must
  * consume the rest of the file exactly — truncation and trailing bytes are both
  * errors. Payload cap 64 MiB.
@@ -63,13 +65,9 @@ struct PbrmMaterial
 	float subsurfaceBaseColorSaturation = 2.0f;
 	float subsurfaceBaseColorBrightness = 1.0f;
 	/*! OpenPBR thin-walled (lane IMPOSTORSSS3, contract notes/lodoptin1/thinwall_contract.md): root
-	 *  `geometry_thin_walled` / openPbr.geometry_thin_walled (source 1), or a legacy file whose primarySubsurface
-	 *  mode is "Thin Transmission" (explicit, or absent on the retired "Vegetation" shader; source 2) --
-	 *  then subsurfaceWeight = clamp(transmission x thickness x thicknessValue, 0, 1) and the
-	 *  transmissionTint is folded (linear multiply) into subsurfaceScatterTint, as the editor's load migration
-	 *  does. Any other file (Diffusion Profile, Combined, absent mode off Vegetation) is not thin: no back lobe. */
+	 *  `thinWalled` (not renamed in v7), overridden by openPbr.geometry_thin_walled. No key: not thin, no back lobe. */
 	bool thinWalled = false;
-	int thinWalledSource = 0;	//!< 0 not thin, 1 root geometry_thin_walled / openPbr.geometry_thin_walled, 2 legacy Vegetation alias (no key)
+	int thinWalledSource = 0;	//!< 0 not thin, 1 root thinWalled / openPbr.geometry_thin_walled
 	float subsurfaceAnisotropy = 0.0f;	//!< g = primarySubsurfaceParams anisotropy x 2 - 1 (0 when absent)
 
 	// Constants. Each `override*` true means "ignore the texture channel and use
@@ -94,9 +92,8 @@ struct PbrmMaterial
 	bool overrideAo = true;
 	float f0 = 0.04f;
 	bool overrideF0 = true;
-	//! "Dielectric F0" or "Porosity" — F0 is only sampled from RMAOS alpha in
-	//! the former case; under Porosity F0 always uses its constant.
-	QString alphaCarries = QStringLiteral( "Dielectric F0" );
+	//! rmaos_alpha_carries: "Specular Weight" (default) or "Porosity".
+	QString alphaCarries = QStringLiteral( "Specular Weight" );
 	float porosity = 0.5f;
 	bool overridePorosity = false;	//!< the one flag never auto-forced
 	//! primaryEmissive (lane PBRR4, docs s3.2 item 4): the constant colour as authored

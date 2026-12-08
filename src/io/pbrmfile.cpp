@@ -17,7 +17,7 @@ static bool pbrmProvides( const QString & name, int version )
 {
 	if ( name == QLatin1String( "standard.primaryUv" ) )
 		return version <= 1;
-	if ( name == QLatin1String( "standard.thinWalled" ) )	// lane IMPOSTORSSS3: v1, the root geometry_thin_walled (v7; v6 spelled it thinWalled)
+	if ( name == QLatin1String( "standard.thinWalled" ) )	// lane IMPOSTORSSS3: v1, the root thinWalled (not renamed in v7)
 		return version <= 1;
 	if ( name == QLatin1String( "standard.openPbrNames" ) )	// PBRM v7: every key below is read under its OpenPBR name (keymap7/map.tsv)
 		return version <= 1;
@@ -160,7 +160,8 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	};
 
 	m.envelopeVersion = int( le32( 4 ) );
-	if ( m.envelopeVersion < 4 || m.envelopeVersion > 6 ) {
+	// PBRM v7 names ride the v6 envelope; v4/v5 files are migrated by pbrm.exe before they reach us.
+	if ( m.envelopeVersion != 6 ) {
 		m.error = QStringLiteral( "unsupported envelope version %1" ).arg( m.envelopeVersion );
 		return m;
 	}
@@ -196,7 +197,7 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.error = QStringLiteral( "schemaVersion does not match envelope version %1" ).arg( m.envelopeVersion );
 		return m;
 	}
-	m.specularV6 = ( m.envelopeVersion >= 6 );
+	m.specularV6 = true;
 	m.shader = root.value( QStringLiteral( "shader" ) ).toString();
 	if ( m.shader.trimmed().isEmpty() ) {
 		m.error = QStringLiteral( "empty shader name" );
@@ -222,15 +223,8 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		}
 	}
 
-	// An unknown shader family is VALID but unsupported — never coerce it to
-	// Standard. v4 spelled some names with a trailing " Surface".
-	QString canon = m.shader.trimmed();
-	if ( canon.endsWith( QLatin1String( " Surface" ), Qt::CaseInsensitive ) )
-		canon.chop( 8 );
-	// lane IMPOSTORSSS3: the retired "Vegetation" shader reads as Standard + thin-walled (contract "One surface")
-	const bool wasVegetation = canon.compare( QLatin1String( "Vegetation" ), Qt::CaseInsensitive ) == 0;
-	if ( wasVegetation )
-		canon = QStringLiteral( "Standard" );
+	// An unknown shader family is VALID but unsupported — never coerce it to Standard.
+	const QString canon = m.shader.trimmed();
 	if ( canon.compare( QLatin1String( "Standard" ), Qt::CaseInsensitive ) != 0
 		&& canon.compare( QLatin1String( "Advanced Subsurface" ), Qt::CaseInsensitive ) != 0 ) {
 		m.unsupported = true;
@@ -274,39 +268,25 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	m.metallic = pbrmNumber( vRmaos, "base_metalness", 0.0f );
 	m.overrideAo = pbrmBool( vRmaos, "ambient_occlusion_override", !samplable( m.rmaos ) ) || !samplable( m.rmaos );
 	m.ao = pbrmNumber( vRmaos, "ambient_occlusion", 1.0f );
-	// RMAOS alpha. v4/v5: the dielectric F0 itself, clamped to [0, 0.16] like
-	// the FO4CS reader. v6: the OpenPBR specular WEIGHT, [0,1], default 1,
-	// sampled only while alphaCarries is "Specular Weight" (the v6 default)
-	// and overrideSpecularWeight is false.
-	const QLatin1String alphaDefault = m.specularV6 ? QLatin1String( "Specular Weight" ) : QLatin1String( "Dielectric F0" );
-	m.alphaCarries = vRmaos.value( QStringLiteral( "rmaos_alpha_carries" ) ).toString( alphaDefault );
-	const bool alphaIsWeight = m.specularV6
-		&& m.alphaCarries.compare( QLatin1String( "Specular Weight" ), Qt::CaseInsensitive ) == 0;
-	const bool alphaIsF0 = !m.specularV6
-		&& m.alphaCarries.compare( QLatin1String( "Dielectric F0" ), Qt::CaseInsensitive ) == 0;
-	const bool alphaIsPorosity = m.alphaCarries.compare( QLatin1String( "Porosity" ), Qt::CaseInsensitive ) == 0
-		|| ( !m.specularV6 && !alphaIsF0 );
-	if ( m.specularV6 ) {
-		m.specularWeight = qBound( 0.0f, pbrmNumber( vRmaos, "specular_weight", 1.0f ), 1.0f );
-		m.overrideSpecularWeight = pbrmBool( vRmaos, "specular_weight_override", !samplable( m.rmaos ) )
-			|| !samplable( m.rmaos ) || !alphaIsWeight;
-		m.overrideF0 = true;		// no authored F0 in v6
-	} else {
-		m.f0 = qBound( 0.0f, pbrmNumber( vRmaos, "f0", 0.04f ), 0.16f );
-		// RMAOS alpha is F0 only while alphaCarries says so; under Porosity, F0
-		// always takes its constant.
-		m.overrideF0 = pbrmBool( vRmaos, "overrideF0", !samplable( m.rmaos ) ) || !samplable( m.rmaos ) || !alphaIsF0;
-	}
+	// RMAOS alpha: the OpenPBR specular WEIGHT, [0,1], default 1, sampled only while
+	// rmaos_alpha_carries is "Specular Weight" (the default) and the override is off.
+	m.alphaCarries = vRmaos.value( QStringLiteral( "rmaos_alpha_carries" ) ).toString( QStringLiteral( "Specular Weight" ) );
+	const bool alphaIsWeight = m.alphaCarries.compare( QLatin1String( "Specular Weight" ), Qt::CaseInsensitive ) == 0;
+	const bool alphaIsPorosity = m.alphaCarries.compare( QLatin1String( "Porosity" ), Qt::CaseInsensitive ) == 0;
+	m.specularWeight = qBound( 0.0f, pbrmNumber( vRmaos, "specular_weight", 1.0f ), 1.0f );
+	m.overrideSpecularWeight = pbrmBool( vRmaos, "specular_weight_override", !samplable( m.rmaos ) )
+		|| !samplable( m.rmaos ) || !alphaIsWeight;
+	m.overrideF0 = true;		// no authored F0 since v6
 	m.overridePorosity = pbrmBool( vRmaos, "porosity_override", false );
 	m.porosity = pbrmNumber( vRmaos, "porosity", 0.5f );
 
-	// v6 Pattern B: primarySpecularColor carries the specular parameters in its
+	// Pattern B: primarySpecularColor carries the specular parameters in its
 	// sparse `values`. ior / iorMax are read whether or not the slot is enabled;
 	// the colour only when it is (a disabled slot is white).
 	{
 		QJsonObject vSpec;
 		m.specularColor = pbrmSlot( uv, "primarySpecularColor", vSpec, m.diagnostics );
-		if ( m.specularV6 ) {
+		{
 			m.specularIor = qBound( 0.0f, pbrmNumber( vSpec, "specular_ior", 1.5f ), 1000.0f );
 			m.specularIorMax = qBound( 0.0f, pbrmNumber( vSpec, "specular_ior_max", 4.25f ), 1000.0f );
 			m.overrideSpecularColor = pbrmBool( vSpec, "specular_color_override", true );
@@ -377,13 +357,12 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		m.subsurfaceAnisotropy = paramsOn
 			? qBound( 0.0f, pbrmNumber( pv, "subsurface_scatter_anisotropy_norm", 0.5f ), 1.0f ) * 2.0f - 1.0f : 0.0f;
 		/* Which files are thin-walled follows the runtime (FusionShaders wt-openpbr1 src/Materials/PBRM.cpp
-		 * ~1561-1580 and 1163-1165): openPbr.geometry_thin_walled > root geometry_thin_walled > the legacy Vegetation alias
-		 * (only when neither key is present). An explicit false wins, and a subsurface mode alone never makes a file
-		 * thin. */
+		 * ~1599-1612): openPbr.geometry_thin_walled > root thinWalled (not renamed in v7) > not thin. A subsurface
+		 * mode or shader name alone never makes a file thin. */
 		bool hasThinKey = false, thinKey = false;
-		if ( root.value( QStringLiteral( "geometry_thin_walled" ) ).isBool() ) {
+		if ( root.value( QStringLiteral( "thinWalled" ) ).isBool() ) {
 			hasThinKey = true;
-			thinKey = root.value( QStringLiteral( "geometry_thin_walled" ) ).toBool();
+			thinKey = root.value( QStringLiteral( "thinWalled" ) ).toBool();
 		}
 		const QJsonValue gtw = root.value( QStringLiteral( "openPbr" ) ).toObject().value( QStringLiteral( "geometry_thin_walled" ) );
 		if ( gtw.isBool() ) {
@@ -393,22 +372,6 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		if ( hasThinKey ) {
 			m.thinWalled = thinKey;
 			m.thinWalledSource = thinKey ? 1 : 0;
-		} else if ( m.subsurface.enabled ) {
-			if ( wasVegetation ) {
-				m.thinWalled = true;
-				m.thinWalledSource = 2;
-				const double transmission = vSss.value( QStringLiteral( "transmission" ) ).toDouble( 0.0 );
-				const double scale = vSss.value( QStringLiteral( "subsurface_thickness_scale" ) ).toDouble( 1.0 );
-				const double thicknessValue = vSss.value( QStringLiteral( "subsurface_thickness" ) ).toDouble( 1.0 );
-				m.subsurfaceWeight = float( qBound( 0.0, transmission * scale * thicknessValue, 1.0 ) );
-				float tt[3] = { 1.0f, 1.0f, 1.0f };
-				pbrmColor( vSss, "transmissionTint", tt );
-				auto lin = []( float c ) { return c <= 0.04045f ? c / 12.92f : std::pow( ( c + 0.055f ) / 1.055f, 2.4f ); };
-				auto enc = []( float c ) { return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow( c, 1.0f / 2.4f ) - 0.055f; };
-				if ( tt[0] < 1.0f || tt[1] < 1.0f || tt[2] < 1.0f )
-					for ( int k = 0; k < 3; k++ )
-						m.subsurfaceScatterTint[k] = qBound( 0.0f, enc( lin( m.subsurfaceScatterTint[k] ) * lin( tt[k] ) ), 1.0f );
-			}
 		}
 	}
 
@@ -456,9 +419,7 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 			f |= PbrmMaterial::RmaosMetallic;
 		if ( !m.overrideAo )
 			f |= PbrmMaterial::RmaosAo;
-		if ( !m.overrideF0 && alphaIsF0 )
-			f |= PbrmMaterial::RmaosF0;
-		if ( m.specularV6 && !m.overrideSpecularWeight )
+		if ( !m.overrideSpecularWeight )
 			f |= PbrmMaterial::RmaosSpecularWeight;
 		if ( alphaIsPorosity )
 			f |= PbrmMaterial::RmaosPorosity;
@@ -487,12 +448,9 @@ float pbrmDielectricF0( const PbrmMaterial & m, PbrmF0Law law )
 	if ( law == PbrmF0Law::V5 ) {
 		// The red control: the document's RMAOS scalar taken as an F0, the
 		// reading a v5-only consumer makes of a v6 file. No cap, on purpose.
-		return m.specularV6 ? m.specularWeight : m.f0;
+		return m.specularWeight;
 	}
-	if ( m.specularV6 )
-		return qMin( m.specularWeight * pbrmIorF0( m.specularIor ), 1.0f );
-	// v4/v5: IOR 0 uploads iorF0 = 1 and cap 0.16, so min(f0 x 1, 0.16).
-	return qMin( m.f0, 0.16f );
+	return qMin( m.specularWeight * pbrmIorF0( m.specularIor ), 1.0f );
 }
 
 
