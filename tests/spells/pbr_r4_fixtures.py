@@ -20,10 +20,11 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from pbr_r3_fixtures import nif_set_shader_name, white_cube  # noqa: E402
+import pbrm_v7_fixture as V7  # noqa: E402  PBRM v7 key names; PBRM_FIXTURE_SABOTAGE = the red control
 
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "tests", "fixtures", "pbr_r4_data")
-DATA = r"E:\Tools\Fallout 4\DataUnpacked\Data"
+DATA = os.environ.get("PBR_DATA") or os.environ.get("PBR_R1_DATA") or r"E:\Tools\Fallout 4\DataUnpacked\Data"  # IMPOSTORSSS3: PBR_DATA = a loose copy of the vanilla files read (no unpacked Data on this machine)
 SPHERE = os.path.join(DATA, "Meshes", "Preview", "PreviewSphere01.nif")
 PLANE = os.path.join(DATA, "Meshes", "Preview", "PreviewPlane01.nif")
 BGSM = os.path.join(DATA, "Materials", "SetDressing", "AcDuctsRusted.BGSM")
@@ -105,11 +106,10 @@ def pbrm(base="#FFFFFF", rough=0.5, metal=0.0, weight=0.0, ior=1.5, base_tex="",
     if emis is not None:
         path, ev = emis
         uv["primaryEmissive"] = {"enabled": bool(path), "path": path, "values": ev}
-    doc = {"schema": "FO4.PBRM.Material", "schemaVersion": 6, "shader": "Standard", "primaryUv": uv}
+    doc = {"shader": "Standard", "primaryUv": uv}
     if comp is not None:
         doc["settings"] = {"Transparency/Composition": comp}
-    payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-    return b"PBRM" + struct.pack("<II", 6, len(payload)) + payload
+    return V7.envelope(doc)
 
 
 EG = DIR + "/EmitGreen.dds"
@@ -175,6 +175,7 @@ def main():
     w(os.path.join(T, "EmitGreenHalf.dds"), dds2d(g))
     w(os.path.join(T, "WhiteCube.dds"), white_cube())
     w(os.path.join(T, "BlackCube.dds"), black_cube())
+    V7.check_sabotage()
     meta = {"cases": table, "tint_regions": {k: [list(a), list(b), list(c)] for k, (a, b, c) in TINT_REGIONS.items()},
             "tint_colours": TINT_COLOURS, "orient": {k: [list(a), list(b)] for k, (a, b, _) in ORIENT.items()}}
     w(os.path.join(OUT, "cases.json"), (json.dumps(meta, indent=1) + "\n").encode("utf-8"))

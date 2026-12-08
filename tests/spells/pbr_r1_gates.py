@@ -10,8 +10,9 @@ Gates (docs/NIFSKOPE_PBR_RENDERER.md s13 + RULINGS 2026-09-23):
                 actually on disk. A served row names its route; a legacy row that
                 resolved but was not served names "resolved <route> <path>".
                 The resolver is itself checked against the fixture's intent.
-  (c) f0        the F0 read back from the PBR program (census f0=): the v6 twin
-                0.040, the v5 twin 0.040 (+-0.0005).
+  (c) f0        the F0 read back from the PBR program (census f0=): sibling_v6
+                (specular_ior 1.5) 0.040, sibling_v7i (specular_ior 2.0) 0.111
+                (+-0.0005). PBRM v7 names; v5 envelopes are no longer read.
   (d) nifx      the -no-gui nifx round trip is byte-identical to its input.
   (e) direct    the direct case is served by pbrm_default.prog with route=direct.
   texfail       the texture-failure case resolved sibling, drew legacy, and the
@@ -31,7 +32,7 @@ ap.add_argument("--data", required=True)
 ap.add_argument("--red", default="none")
 A = ap.parse_args()
 OUT, PBRDATA = A.out, A.data
-VANILLA = r"E:\Tools\Fallout 4\DataUnpacked\Data"
+VANILLA = os.environ.get("PBR_DATA") or os.environ.get("PBR_R1_DATA") or r"E:\Tools\Fallout 4\DataUnpacked\Data"  # IMPOSTORSSS3: PBR_DATA = a loose copy of the vanilla files read (no unpacked Data on this machine)
 CASES = json.load(open(os.path.join(PBRDATA, "cases.json")))
 lines = []
 results = {}  # gate -> list of bools
@@ -89,7 +90,7 @@ def pbrm_ok(rel):
     if len(b) < 12 or b[:4] != b"PBRM":
         return False
     ver, size = struct.unpack_from("<II", b, 4)
-    if not (4 <= ver <= 6) or size != len(b) - 12:
+    if ver != 6 or size != len(b) - 12:   # PBRM v7: only the v6 envelope is read
         return False
     try:
         doc = json.loads(b[12:].decode("utf-8"))
@@ -236,13 +237,14 @@ for name, case in CASES.items():
             % (name, got_route, got_path or "-", exp_route, exp_path or "-", "PASS" if ok else "FAIL"))
         record("b", ok)
     # (c)
-    if red == "none" and name in ("sibling_v6", "sibling_v5"):
+    if red in ("none", "pbrmkey") and name in ("sibling_v6", "sibling_v7i"):
         f0 = field(row, "f0")
+        want = 0.040 if name == "sibling_v6" else 1.0 / 9.0
         try:
-            ok = abs(float(f0) - 0.040) <= 0.0005
+            ok = abs(float(f0) - want) <= 0.0005
         except (TypeError, ValueError):
             ok = False
-        say("pbr_r1 %s (c) f0(read back)=%s want 0.040 -> %s" % (name, f0, "PASS" if ok else "FAIL"))
+        say("pbr_r1 %s (c) f0(read back)=%s want %.3f -> %s" % (name, f0, want, "PASS" if ok else "FAIL"))
         record("c", ok)
     # (e) + texfail
     if red == "none" and name == "direct":
@@ -316,7 +318,7 @@ if red == "none":
     say("pbr_r1 SUMMARY %d checks, %d failures (%s) -> %s" % (n, fails, per, "PASS" if fails == 0 else "FAIL"))
     rc = 0 if fails == 0 else 1
 else:
-    aim = {"coverage": "a", "order": "b", "order_e": "b", "nifx": "d"}[red]
+    aim = {"coverage": "a", "order": "b", "order_e": "b", "nifx": "d", "pbrmkey": "c"}[red]
     got = results.get(aim, [])
     bites = any(not x for x in got)
     say("pbr_r1 RED CONTROL %s: gate (%s) %d of %d checks FAILED -> %s"

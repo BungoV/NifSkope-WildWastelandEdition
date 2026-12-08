@@ -23,7 +23,7 @@
 #             ring of rough 1 = numpy Burley over the Lambert plate +-2/255
 #
 # usage: bash tests/spells/pbr_r4_gates.sh [--out DIR] [--only tint,emission,...]
-#            [--red nodiv|notintmask|emitraw|emitmul|nocomp|f90scaled|lambert]
+#            [--red nodiv|notintmask|emitraw|emitmul|nocomp|f90scaled|lambert|pbrmkey]
 #   nodiv       WW_R4_RED=nodiv (Normalize never divides): tint Normalize must FAIL
 #   notintmask  WW_R4_RED=notintmask (no tint): tint must FAIL
 #   emitraw     WW_R4_RED=emitraw (luminance not /100): emission 100 nits must FAIL
@@ -31,6 +31,10 @@
 #   nocomp      WW_R4_RED=nocomp (the NIF alpha property, not the .pbrm): comp must FAIL
 #   f90scaled   WW_R3_RED=f90scaled (lane PBRR3's weight x Schlick): s1b must FAIL
 #   lambert     WW_R3_RED=lambert (no Burley): d1 must FAIL
+#   pbrmkey     fixtures written with emission_luminance under its OLD name (PBRM_FIXTURE_SABOTAGE):
+#               the reader finds no luminance, emission 100/50 nits must FAIL; the clean fixtures are rewritten after
+#               (IMPOSTORSSS3: aimed at emission, not tint -- tint fails clean, see DONE.md, so a tint red proves nothing)
+# Every .pbrm is written under the PBRM v7 key names (pbrm_v7_fixture.py).
 # One NifSkope instance at a time, second monitor, --port unused; bungo's own
 # window (no --port) is never touched.
 
@@ -50,7 +54,9 @@ while [ $# -gt 0 ]; do
 		*) echo "unknown argument $1"; exit 2 ;;
 	esac
 done
-DATA="/e/Tools/Fallout 4/DataUnpacked/Data"
+DATA="${PBR_DATA:-/e/Tools/Fallout 4/DataUnpacked/Data}"  # IMPOSTORSSS3: a loose copy of the vanilla files read
+GAME="${PBR_GAME:-/x/Programs/Steam/steamapps/common/Fallout 4/Data}"  # the archives (textures) behind it
+export PBR_DATA="$(winpath "$DATA")"
 PBRDATA="$ROOT/tests/fixtures/pbr_r4_data"
 ARM="$ROOT/release"
 PORT="${PBR_R4_PORT:-43241}"
@@ -58,7 +64,8 @@ SCOPE=pbrr4gates
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"  # absolute: NifSkope writes its shots and logs from its own working folder
 [ "$(head -c 2 "$ARM/NifSkope.exe")" = "MZ" ] || { echo "REFUSED: release/NifSkope.exe is not a finished image"; exit 2; }
-python "$HERE/pbr_r4_fixtures.py" > /dev/null || exit 2
+SAB=""; [ "$RED" = "pbrmkey" ] && SAB="emission_luminance"
+PBRM_FIXTURE_SABOTAGE="$SAB" python "$HERE/pbr_r4_fixtures.py" | grep "^SABOTAGE" ; [ "${PIPESTATUS[0]}" = 0 ] || exit 2
 cp "$PBRDATA/cases.json" "$OUT/cases.json"
 
 REDPIN=""
@@ -66,6 +73,7 @@ case "$RED" in
 	'') ;;
 	nodiv|notintmask|emitraw|emitmul|nocomp) REDPIN="WW_R4_RED=$RED" ;;
 	f90scaled|lambert) REDPIN="WW_R3_RED=$RED" ;;
+	pbrmkey) ;;
 	*) echo "unknown red $RED"; exit 2 ;;
 esac
 echo "red=${RED:-none}" > "$OUT/arms.txt"
@@ -93,7 +101,7 @@ shot() {  # shot <tag> <case> <view> [KEY=VALUE ...]  -- one picture + census
 	reg delete "HKCU\\Software\\NifTools\\NifSkope 2.0 $SCOPE" //f > /dev/null 2>&1
 	# shellcheck disable=SC2046
 	env $(common_env) WW_RENDER_VIEW="$view" \
-		WW_LODGEN_RESOURCES="$(winpath "$DATA");$(winpath "$PBRDATA")" \
+		WW_LODGEN_RESOURCES="$(winpath "$GAME");$(winpath "$DATA");$(winpath "$PBRDATA")" \
 		WW_RENDER_SHOT="$(winpath "$png")" \
 		WW_PROGRAM_CENSUS="$(winpath "$OUT/$tag.prog.txt")" \
 		WW_PBRM_CENSUS="$(winpath "$OUT/$tag.pbrm.txt")" \
@@ -114,7 +122,7 @@ TOP=1
 FRONT=0
 
 # shellcheck disable=SC2086
-if aimed plane "nodiv notintmask emitraw emitmul nocomp"; then
+if aimed plane "nodiv notintmask emitraw emitmul nocomp pbrmkey"; then
 	echo "plane reference"
 	shot p_mask p_notint0 $TOP $FURNACE WW_STUDIO_PROBE=0.5
 	shot p_orient p_orient0 $TOP $FURNACE
@@ -126,7 +134,7 @@ if aimed tint "nodiv notintmask"; then
 	for c in p_tintnrm p_tintadd p_tintpri; do shot "$c" "$c" $TOP $FURNACE $REDPIN; done
 fi
 # shellcheck disable=SC2086
-if aimed emission "emitraw emitmul"; then
+if aimed emission "emitraw emitmul pbrmkey"; then
 	echo "emission"
 	for c in p_emit100 p_emit050 p_emittex p_emittov p_emitmsk; do shot "$c" "$c" $TOP $FURNACE $REDPIN; done
 fi
@@ -156,3 +164,6 @@ if aimed d1 "lambert"; then
 fi
 
 python "$HERE/pbr_r4_gates.py" --out "$OUT" --red "${RED:-none}"
+rc=$?
+[ -n "$SAB" ] && python "$HERE/pbr_r4_fixtures.py" > /dev/null
+exit $rc

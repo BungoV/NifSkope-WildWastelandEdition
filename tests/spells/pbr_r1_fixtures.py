@@ -13,7 +13,8 @@ moves. The cases, and the route each must resolve through by the default order
 swap > nifx > (direct | sibling) > fo76 > legacy:
 
   sibling_v6    BGSM + same-name v6 .pbrm (weight 1, ior 1.5)       -> sibling
-  sibling_v5    BGSM + same-name v5 .pbrm (f0 0.04)                 -> sibling
+  sibling_v7i   BGSM + same-name .pbrm, specular_ior 2.0 (F0 0.111) -> sibling
+                (was the v5 twin; PBRM v7: v5 envelopes are no longer read)
   direct        material names a v6 .pbrm directly                  -> direct
   nifx          BGSM + a competing sibling + .nifx -> NifxTarget    -> nifx
   direct_nifx   direct .pbrm + .nifx -> NifxTarget                  -> nifx (direct when the order puts direct first)
@@ -23,14 +24,20 @@ swap > nifx > (direct | sibling) > fo76 > legacy:
   texfail       BGSM + sibling v6 whose base texture does not exist -> sibling resolved, bind aborted, legacy drawn
   (legacy = the vanilla duct itself, from $DATA)
 
+Every .pbrm is written by pbrm_v7_fixture.py under the v7 (OpenPBR) key names;
+PBRM_FIXTURE_SABOTAGE=<v7 key> writes that key under its old name (the red control).
+
 Also writes nifx_roundtrip.nifx (unknown section, odd key order, mixed spacing)
 for gate (d), and cases.json -- the case table the gate judge reads.
 """
 import json, os, shutil, struct, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pbrm_v7_fixture as V7
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "tests", "fixtures", "pbr_data")
-DATA = os.environ.get("PBR_R1_DATA") or r"E:\Tools\Fallout 4\DataUnpacked\Data"  # SKYCLOUD1102: a loose copy of the files read
+DATA = os.environ.get("PBR_DATA") or os.environ.get("PBR_R1_DATA") or r"E:\Tools\Fallout 4\DataUnpacked\Data"  # IMPOSTORSSS3: PBR_DATA = a loose copy of the vanilla files read (no unpacked Data on this machine)
 F76 = r"E:\Projects\F76\Data\materials\architecture\asylumbasewall01.bgsm"
 DUCT_NIF = os.path.join(DATA, "Meshes", "SetDressing", "ACDucts", "ACDuctConnector01.nif")
 DUCT_BGSM = os.path.join(DATA, "Materials", "SetDressing", "AcDuctsRusted.BGSM")
@@ -53,29 +60,23 @@ def w(path, data):
         f.write(data)
 
 
-def pbrm(version, base, normal, extra=None):
-    """A real PBRM envelope: magic, version, payload size, JSON payload."""
+def pbrm(base, normal, ior=1.5, extra=None):
+    """A real PBRM envelope (v6 envelope, v7 names) via pbrm_v7_fixture."""
     rm = {"overrideRoughness": True, "roughness": 0.55, "overrideMetallic": True, "metallic": 0.0,
-          "overrideAo": True, "ao": 1.0}
-    if version >= 6:
-        rm.update({"specularWeight": 1.0, "overrideSpecularWeight": True})
-    else:
-        rm.update({"f0": 0.04, "overrideF0": True})
+          "overrideAo": True, "ao": 1.0, "specularWeight": 1.0, "overrideSpecularWeight": True}
     uv = {
         "primaryBaseColor": {"enabled": True, "path": base,
                              "values": {"overrideColor": False, "overrideOpacity": True, "opacity": 1.0}},
         "primaryNormal": {"enabled": True, "path": normal, "values": {"overrideNormal": False, "strength": 1.0}},
         "primaryRmaos": {"enabled": False, "path": "", "values": rm},
+        "primarySpecularColor": {"enabled": False, "path": "",
+                                 "values": {"ior": ior, "iorMax": 4.25, "overrideIor": True,
+                                            "overrideColor": True}},
     }
-    if version >= 6:
-        uv["primarySpecularColor"] = {"enabled": False, "path": "",
-                                      "values": {"ior": 1.5, "iorMax": 4.25, "overrideIor": True,
-                                                 "overrideColor": True}}
-    doc = {"schema": "FO4.PBRM.Material", "schemaVersion": version, "shader": "Standard", "primaryUv": uv}
+    doc = {"shader": "Standard", "primaryUv": uv}
     if extra:
         doc.update(extra)
-    payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-    return b"PBRM" + struct.pack("<II", version, len(payload)) + payload
+    return V7.envelope(doc)
 
 
 def bgsm_header_len(v):
@@ -122,25 +123,25 @@ def main():
                        "shape": SHAPE, "expect_route": expect_route, "expect_path": expect_path,
                        "pins": pins or {}, "notes": notes}
 
-    v6 = pbrm(6, TEX_D, TEX_N)
-    v5 = pbrm(5, TEX_D, TEX_N)
+    v6 = pbrm(TEX_D, TEX_N)
+    v6i2 = pbrm(TEX_D, TEX_N, ior=2.0)   # F0 ((2-1)/(2+1))^2 = 0.1111: proves specular_ior is read
     nifx_doc = lambda target: json.dumps({"version": 1, "material": {SHAPE: {"pbrm": target}}}, indent=2) + "\n"
     target = "Materials\\%s\\NifxTarget.pbrm" % DIR
     w(M("NifxTarget.pbrm"), v6)
 
-    # sibling v6 / v5 (gate c twins)
+    # sibling v6 / v6 ior 2 (gate c)
     w(M("SiblingV6Duct.BGSM"), duct_bgsm); w(M("SiblingV6Duct.pbrm"), v6)
     case("sibling_v6", mat_name("SiblingV6Duct", "BGSM"), "sibling", "Materials\\%s\\SiblingV6Duct.pbrm" % DIR)
-    w(M("SiblingV5Duct.BGSM"), duct_bgsm); w(M("SiblingV5Duct.pbrm"), v5)
-    case("sibling_v5", mat_name("SiblingV5Duct", "BGSM"), "sibling", "Materials\\%s\\SiblingV5Duct.pbrm" % DIR)
+    w(M("SiblingV7Ior2.BGSM"), duct_bgsm); w(M("SiblingV7Ior2.pbrm"), v6i2)
+    case("sibling_v7i", mat_name("SiblingV7Ior2", "BGSM"), "sibling", "Materials\\%s\\SiblingV7Ior2.pbrm" % DIR)
     # direct link
     w(M("DirectV6Ducts.PBRM"), v6)
     case("direct", mat_name("DirectV6Ducts", "PBRM"), "direct", "Materials\\%s\\DirectV6Ducts.PBRM" % DIR)
     # nifx beats a sibling
-    w(M("NifxBgsmDucts.BGSM"), duct_bgsm); w(M("NifxBgsmDucts.pbrm"), v5)
+    w(M("NifxBgsmDucts.BGSM"), duct_bgsm); w(M("NifxBgsmDucts.pbrm"), v6)
     case("nifx", mat_name("NifxBgsmDucts", "BGSM"), "nifx", target, nifx=nifx_doc(target))
     # nifx beats a direct link (the gate-e red flips this one)
-    w(M("DirectNifxDct.PBRM"), v5)
+    w(M("DirectNifxDct.PBRM"), v6)
     case("direct_nifx", mat_name("DirectNifxDct", "PBRM"), "nifx", target, nifx=nifx_doc(target))
     # swap beats nifx
     w(M("SwapBgsmDucts.BGSM"), duct_bgsm)
@@ -150,13 +151,16 @@ def main():
          pins={"WW_PBRM_SWAP": "%s>Materials\\%s\\SwapTarget.BGSM" % (mat_name("SwapBgsmDucts", "BGSM"), DIR)},
          nifx=nifx_doc(target))
     # FO76 BGSM v22, bPBR, textures pointed at the FO4 duct
-    f76, fv = bgsm_set_textures(open(F76, "rb").read(), {0: TEX_D, 1: TEX_N, 6: "", 7: ""})
-    assert 20 <= fv <= 22, fv
-    w(M("Fo76BgsmDucts.BGSM"), f76)
-    case("fo76", mat_name("Fo76BgsmDucts", "BGSM"), "fo76", "Materials\\%s\\Fo76BgsmDucts.BGSM" % DIR)
+    if os.path.isfile(F76):
+        f76, fv = bgsm_set_textures(open(F76, "rb").read(), {0: TEX_D, 1: TEX_N, 6: "", 7: ""})
+        assert 20 <= fv <= 22, fv
+        w(M("Fo76BgsmDucts.BGSM"), f76)
+        case("fo76", mat_name("Fo76BgsmDucts", "BGSM"), "fo76", "Materials\\%s\\Fo76BgsmDucts.BGSM" % DIR)
+    else:   # IMPOSTORSSS3: no Fallout 76 data on this machine -> the case is absent, and said so
+        print("pbr_r1_fixtures: fo76 case SKIPPED, %s absent" % F76)
     # texture load failure: resolves, binding aborts, legacy drawn
     w(M("TexFailDucts1.BGSM"), duct_bgsm)
-    w(M("TexFailDucts1.pbrm"), pbrm(6, DIR + "/DoesNotExist_d.dds", TEX_N))
+    w(M("TexFailDucts1.pbrm"), pbrm(DIR + "/DoesNotExist_d.dds", TEX_N))
     case("texfail", mat_name("TexFailDucts1", "BGSM"), "sibling", "Materials\\%s\\TexFailDucts1.pbrm" % DIR,
          notes="bind must abort: texture load failed")
     cases["legacy"] = {"nif": "$DATA/Meshes/SetDressing/ACDucts/ACDuctConnector01.nif",
@@ -173,6 +177,7 @@ def main():
     w(os.path.join(OUT, "nifx_roundtrip.nifx"), rt.encode("utf-8"))
 
     w(os.path.join(OUT, "cases.json"), (json.dumps(cases, indent=1) + "\n").encode("utf-8"))
+    V7.check_sabotage()
     print("pbr_r1_fixtures: %d cases -> %s" % (len(cases), OUT))
 
 

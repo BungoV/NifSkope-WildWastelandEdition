@@ -111,13 +111,13 @@ for c, kind in (("metal_r10", "metal"), ("metal_r50", "metal"), ("metal_r99", "m
 
 
 # ---------------------------------------------------------------- twins
-a, b = load("twin_twin_v5aa"), load("twin_twin_v6aa")
+a, b = load("twin_twin_dflt"), load("twin_twin_v6aa")
 if a is not None and b is not None:
     d = np.abs(a - b).max(axis=2)
     lit = np.abs(a - a[0, 0]).max(axis=2) > 0
     ok = a.shape == b.shape and d.max() == 0 and lit.sum() > 1000
-    say("pbr_r3 twins v5 f0 0.04 vs v6 w1 ior1.5: max |d| %d, %d px differ, %d lit px, census f0 %s / %s -> %s"
-        % (d.max(), (d > 0).sum(), lit.sum(), census_f0("twin_twin_v5aa"), census_f0("twin_twin_v6aa"),
+    say("pbr_r3 twins specular defaults vs w1 ior1.5 written: max |d| %d, %d px differ, %d lit px, census f0 %s / %s -> %s"
+        % (d.max(), (d > 0).sum(), lit.sum(), census_f0("twin_twin_dflt"), census_f0("twin_twin_v6aa"),
            "PASS" if ok else "FAIL"))
     verdict("twins", ok)
 
@@ -196,7 +196,7 @@ if os.path.exists(qp):
 
 # ---------------------------------------------------------------- red / summary
 aim = {"noms": "furnace_metal_r99", "nosplit": "furnace_diel", "fo4csweight": "s1",
-       "notint": "s3", "q9legacy": "q9"}
+       "notint": "s3", "q9legacy": "q9", "pbrmkey": "s1"}
 if A.red != "none":
     g = aim.get(A.red)
     got = results.get(g)

@@ -8,7 +8,8 @@
 #   furnace  Studio, view Standard, the uniform white cube, sun 0, EV log2(0.8):
 #            metal base 1 at rough 0.1/0.5/1.0 -> 1.00 +-0.02 at the centre and
 #            at 60 deg; dielectric F0 0.04 -> <= 1.02 at both (and >= 0.98)
-#   twins    v5 f0 0.04 and v6 weight 1 ior 1.5, vanilla cube + sun: max |d| = 0
+#   twins    no specular keys (reader defaults) and weight 1 ior 1.5 written out,
+#            vanilla cube + sun: max |d| = 0 (PBRM v7 names; v5 is no longer read)
 #   s1       weight 0: the full picture = its diffuse-only picture (max |d| = 0);
 #            weight 1: they differ (the lobe is there to remove)
 #   s2       IOR 1.5 vs 2.0: census F0 0.040 vs 0.111 (+-0.001), and the
@@ -21,12 +22,14 @@
 #   pictures tint + EON + weight in the vanilla scene (no verdict)
 #
 # usage: bash tests/spells/pbr_r3_gates.sh [--out DIR] [--only furnace,twins,...]
-#            [--red noms|nosplit|fo4csweight|notint|q9legacy]
+#            [--red noms|nosplit|fo4csweight|notint|q9legacy|pbrmkey]
 #   noms        WW_R3_RED=noms (no multiscatter): furnace metal rough 1 must FAIL
 #   nosplit     WW_R3_RED=nosplit (no energy split): furnace dielectric must FAIL
 #   fo4csweight WW_R3_RED=fo4csweight (the weight scales F0 only, F90 stays 1): s1 must FAIL
 #   notint      WW_R3_RED=notint (the specular colour ignored): s3 must FAIL
 #   q9legacy    WW_PBRM_MODE=legacy (the pre-R3 display default): q9 must FAIL
+#   pbrmkey     fixtures written with specular_weight under its OLD name (PBRM_FIXTURE_SABOTAGE):
+#               weight 0 reads the default 1, s1 must FAIL; the clean fixtures are rewritten after
 # One NifSkope instance at a time, second monitor, --port unused; bungo's own
 # window (no --port) is never touched.
 
@@ -46,7 +49,9 @@ while [ $# -gt 0 ]; do
 		*) echo "unknown argument $1"; exit 2 ;;
 	esac
 done
-DATA="/e/Tools/Fallout 4/DataUnpacked/Data"
+DATA="${PBR_DATA:-/e/Tools/Fallout 4/DataUnpacked/Data}"  # IMPOSTORSSS3: a loose copy of the vanilla files read
+GAME="${PBR_GAME:-/x/Programs/Steam/steamapps/common/Fallout 4/Data}"  # the archives (textures) behind it
+export PBR_DATA="$(winpath "$DATA")"
 PBRDATA="$ROOT/tests/fixtures/pbr_r3_data"
 ARM="$ROOT/release"
 PORT="${PBR_R3_PORT:-43229}"
@@ -54,13 +59,14 @@ SCOPE=pbrr3gates
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"  # absolute: NifSkope writes its shots and logs from its own working folder
 [ "$(head -c 2 "$ARM/NifSkope.exe")" = "MZ" ] || { echo "REFUSED: release/NifSkope.exe is not a finished image"; exit 2; }
-python "$HERE/pbr_r3_fixtures.py" > /dev/null || exit 2
+SAB=""; [ "$RED" = "pbrmkey" ] && SAB="specular_weight"
+PBRM_FIXTURE_SABOTAGE="$SAB" python "$HERE/pbr_r3_fixtures.py" | grep "^SABOTAGE" ; [ "${PIPESTATUS[0]}" = 0 ] || exit 2
 
 REDPIN=""
 case "$RED" in
 	'') ;;
 	noms|nosplit|fo4csweight|notint) REDPIN="WW_R3_RED=$RED" ;;
-	q9legacy) ;;
+	q9legacy|pbrmkey) ;;
 	*) echo "unknown red $RED"; exit 2 ;;
 esac
 echo "red=${RED:-none}" > "$OUT/arms.txt"
@@ -88,7 +94,7 @@ shot() {  # shot <tag> <case> [KEY=VALUE ...]  -- one picture + census
 	reg delete "HKCU\\Software\\NifTools\\NifSkope 2.0 $SCOPE" //f > /dev/null 2>&1
 	# shellcheck disable=SC2046
 	env $(common_env) \
-		WW_LODGEN_RESOURCES="$(winpath "$DATA");$(winpath "$PBRDATA")" \
+		WW_LODGEN_RESOURCES="$(winpath "$GAME");$(winpath "$DATA");$(winpath "$PBRDATA")" \
 		WW_RENDER_SHOT="$(winpath "$png")" \
 		WW_PROGRAM_CENSUS="$(winpath "$OUT/$tag.prog.txt")" \
 		WW_PBRM_CENSUS="$(winpath "$OUT/$tag.pbrm.txt")" \
@@ -117,10 +123,10 @@ fi
 # shellcheck disable=SC2086
 if want twins && [ -z "$RED" ]; then
 	echo "twins"
-	for c in twin_v5aa twin_v6aa; do shot "twin_$c" "$c" $LIT $REDPIN; done
+	for c in twin_dflt twin_v6aa; do shot "twin_$c" "$c" $LIT $REDPIN; done
 fi
 # shellcheck disable=SC2086
-if want s1 && { [ -z "$RED" ] || [ "$RED" = fo4csweight ]; }; then
+if want s1 && { [ -z "$RED" ] || [ "$RED" = fo4csweight ] || [ "$RED" = pbrmkey ]; }; then
 	echo "s1"
 	for c in spec_w000 spec_w100; do
 		shot "s1_${c}_all" "$c" $LIT $REDPIN
@@ -154,3 +160,6 @@ if want pictures && [ -z "$RED" ]; then
 fi
 
 python "$HERE/pbr_r3_gates.py" --out "$OUT" --red "${RED:-none}"
+rc=$?
+[ -n "$SAB" ] && python "$HERE/pbr_r3_fixtures.py" > /dev/null
+exit $rc

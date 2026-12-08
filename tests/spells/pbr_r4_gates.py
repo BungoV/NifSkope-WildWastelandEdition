@@ -286,7 +286,7 @@ if r0 is not None and r25 is not None and r1 is not None:
 
 # ================================================================ red / summary
 aim = {"nodiv": "tint_Normalize", "notintmask": "tint", "emitraw": "emission_nits", "emitmul": "emission_map",
-       "nocomp": "comp", "f90scaled": "s1b", "lambert": "d1_ring"}
+       "nocomp": "comp", "f90scaled": "s1b", "lambert": "d1_ring", "pbrmkey": "emission_nits"}
 if A.red != "none":
     g = aim.get(A.red)
     got = results.get(g)

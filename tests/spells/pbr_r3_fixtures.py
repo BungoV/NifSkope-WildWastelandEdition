@@ -15,9 +15,12 @@ place from one template.
 """
 import json, os, shutil, struct, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pbrm_v7_fixture as V7  # PBRM v7 key names; PBRM_FIXTURE_SABOTAGE = the red control
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "tests", "fixtures", "pbr_r3_data")
-DATA = r"E:\Tools\Fallout 4\DataUnpacked\Data"
+DATA = os.environ.get("PBR_DATA") or os.environ.get("PBR_R1_DATA") or r"E:\Tools\Fallout 4\DataUnpacked\Data"  # IMPOSTORSSS3: PBR_DATA = a loose copy of the vanilla files read (no unpacked Data on this machine)
 SPHERE = os.path.join(DATA, "Meshes", "Preview", "PreviewSphere01.nif")
 BGSM = os.path.join(DATA, "Materials", "SetDressing", "AcDuctsRusted.BGSM")
 DIR = "WWPbrTest03"
@@ -62,31 +65,28 @@ def nif_set_shader_name(nif, block, name):
     return bytes(out)
 
 
-def pbrm(version, base="#FFFFFF", rough=0.5, metal=0.0, weight=1.0, ior=1.5, tint=None, f0=0.04,
-         diff_rough=None):
-    """A real PBRM envelope with constants only (every slot's texture off)."""
+def pbrm(base="#FFFFFF", rough=0.5, metal=0.0, weight=1.0, ior=1.5, tint=None, diff_rough=None,
+         spec_defaults=False):
+    """A real PBRM envelope with constants only (every slot's texture off), v7 names via
+    pbrm_v7_fixture. spec_defaults: no specular weight/IOR keys at all (the reader's defaults)."""
     bv = {"overrideColor": True, "color": base, "overrideOpacity": True, "opacity": 1.0}
     if diff_rough is not None:
         bv["diffuseRoughness"] = diff_rough
     rm = {"overrideRoughness": True, "roughness": rough, "overrideMetallic": True, "metallic": metal,
           "overrideAo": True, "ao": 1.0}
-    if version >= 6:
+    if not spec_defaults:
         rm.update({"specularWeight": weight, "overrideSpecularWeight": True})
-    else:
-        rm.update({"f0": f0, "overrideF0": True})
     uv = {
         "primaryBaseColor": {"enabled": False, "path": "", "values": bv},
         "primaryNormal": {"enabled": False, "path": "", "values": {"overrideNormal": True, "strength": 1.0}},
         "primaryRmaos": {"enabled": False, "path": "", "values": rm},
     }
-    if version >= 6:
+    if not spec_defaults:
         sv = {"ior": ior, "iorMax": 4.25, "overrideIor": True, "overrideColor": True}
         if tint:
             sv["color"] = tint
         uv["primarySpecularColor"] = {"enabled": bool(tint), "path": "", "values": sv}
-    doc = {"schema": "FO4.PBRM.Material", "schemaVersion": version, "shader": "Standard", "primaryUv": uv}
-    payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-    return b"PBRM" + struct.pack("<II", version, len(payload)) + payload
+    return V7.envelope({"shader": "Standard", "primaryUv": uv})
 
 
 def white_cube(size=64, mips=7):
@@ -107,23 +107,24 @@ def white_cube(size=64, mips=7):
 
 CASES = {
     # the white furnace: metal base 1 at three roughnesses, a dielectric F0 0.04
-    "metal_r10": dict(version=6, metal=1.0, rough=0.1),
-    "metal_r50": dict(version=6, metal=1.0, rough=0.5),
-    "metal_r99": dict(version=6, metal=1.0, rough=1.0),
-    "diel_f004": dict(version=6, metal=0.0, rough=0.5),
-    # v5 / v6 twins: F0 0.04 each way
-    "twin_v5aa": dict(version=5, metal=0.0, rough=0.5, f0=0.04),
-    "twin_v6aa": dict(version=6, metal=0.0, rough=0.5, weight=1.0, ior=1.5),
+    "metal_r10": dict(metal=1.0, rough=0.1),
+    "metal_r50": dict(metal=1.0, rough=0.5),
+    "metal_r99": dict(metal=1.0, rough=1.0),
+    "diel_f004": dict(metal=0.0, rough=0.5),
+    # twins: the reader's specular defaults vs weight 1 / IOR 1.5 written out (was v5 f0 vs v6;
+    # PBRM v7 reads no v5 envelope)
+    "twin_dflt": dict(metal=0.0, rough=0.5, spec_defaults=True),
+    "twin_v6aa": dict(metal=0.0, rough=0.5, weight=1.0, ior=1.5),
     # s1: weight 0 vs weight 1 (dielectric)
-    "spec_w000": dict(version=6, metal=0.0, rough=0.3, weight=0.0),
-    "spec_w100": dict(version=6, metal=0.0, rough=0.3, weight=1.0),
+    "spec_w000": dict(metal=0.0, rough=0.3, weight=0.0),
+    "spec_w100": dict(metal=0.0, rough=0.3, weight=1.0),
     # s2: IOR 1.5 vs 2.0
-    "ior_150aa": dict(version=6, metal=0.0, rough=0.5, ior=1.5),
-    "ior_200aa": dict(version=6, metal=0.0, rough=0.5, ior=2.0),
+    "ior_150aa": dict(metal=0.0, rough=0.5, ior=1.5),
+    "ior_200aa": dict(metal=0.0, rough=0.5, ior=2.0),
     # s3: a red specular colour on a white dielectric
-    "tint_redd": dict(version=6, metal=0.0, rough=0.3, tint="#FF0000"),
+    "tint_redd": dict(metal=0.0, rough=0.3, tint="#FF0000"),
     # EON: a diffuse-roughness sphere (pictures; no verdict)
-    "eon_dr100": dict(version=6, metal=0.0, rough=0.5, diff_rough=1.0),
+    "eon_dr100": dict(metal=0.0, rough=0.5, diff_rough=1.0),
 }
 
 
@@ -142,6 +143,7 @@ def main():
         w(os.path.join(OUT, "Materials", DIR, name + ".pbrm"), pbrm(**kw))
         table[name] = dict(kw, nif="Meshes/%s/%s.nif" % (DIR, name), material=mat)
     w(os.path.join(OUT, "Textures", DIR, "WhiteCube.dds"), white_cube())
+    V7.check_sabotage()
     w(os.path.join(OUT, "cases.json"), (json.dumps(table, indent=1) + "\n").encode("utf-8"))
     print("wrote %d cases to %s" % (len(table), OUT))
 
