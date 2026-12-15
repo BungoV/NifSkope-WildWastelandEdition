@@ -2931,6 +2931,7 @@ struct ObjBucket
 	QVector<float> groundBlend;         //!< Eye Data: 1 at terrain contact, 0 clear of it
 	// triangles grouped per cell for the dim4 segment split
 	QVector<QVector<Triangle>> cellTris;
+	std::vector<quint32> rawIdx;        //!< Wave 149B: 32-bit triangle indices when rawOut != nullptr
 	QString tex0, tex1;
 	QString tex7, matName;              //!< the source's specular slot and material (see LodSrcShape)
 	float smoothness = 1.0f, specMult = 1.0f;
@@ -2948,6 +2949,8 @@ struct ObjBucket
 	QString category; // Wave 116: "arch" / "rock" / "prop" when hlodFromNear && lodLevel >= 1
 	QString xespTag;  // Wave 135: "xesp_XXXXXXXX_<0|1>" when hlodFromNear && lodLevel >= 1 && enableParent != 0
 	QString protoTag; // Wave 148: "proto_<id>" for canonical shared-UV repeated Prop/Rock prototype
+	quint64 xespKey = 0; // Wave 149B: (enableParent << 1) | enableOpposite
+	int protoId = -1;    // Wave 149B: >= 0 for canonical prototype
 	bool isOpeningDecal = false; // Wave 132: forward SLSF1_Decal (bit 26) to pre-remesh .BTO
 	bool isTreeBucket = false;   // Wave 132: skip LOD4 meshopt_simplify on trees (already thinned!)
 };
@@ -4500,16 +4503,19 @@ static void lodgenThinLeafCards( LodSrcShape & s, float keepRatio = 0.45f, float
 bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	int chunkX, int chunkY, const LodgenObjectOptions & opts,
 	QString * manifestOut, QString * error,
-	std::vector<HlodProtoGroup> * protoGroupsOut )
+	std::vector<HlodProtoGroup> * protoGroupsOut,
+	HlodRawSource * rawOut )
 {
 	if ( protoGroupsOut )
 		protoGroupsOut->clear();
+	if ( rawOut )
+		rawOut->buckets.clear();
 	auto fail = [error]( const QString & message ) {
 		if ( error )
 			*error = message;
 		return false;
 	};
-	if ( !nif )
+	if ( !nif && !rawOut )
 		return fail( QStringLiteral( "no model" ) );
 	const int dim = opts.dim;
 	if ( dim != 4 && dim != 8 && dim != 16 && dim != 32 )
@@ -5521,6 +5527,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		// Wave 148: Route repeated standalone Prop/Rock placements (>= 2 in chunk) through canonical prototype instancing!
 		bool isCanonProto = false;
 		bool isDupProto = false;
+		int placementProtoId = -1;
 		QString placementProtoTag;
 		if ( wantProtoInst && usedNearFallback && !isTree && !isBakeOnlyModel && !isSlenderBakeOnly && !isDoorBase ) {
 			const QString pCat = classifyHlodCategory( model );
@@ -5550,6 +5557,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 						protoGroupsOut->push_back( std::move( grp ) );
 						protoKeyToIdx.insert( pKey, pid );
 						isCanonProto = true;
+						placementProtoId = pid;
 						placementProtoTag = QStringLiteral( "proto_" ) + QString::number( pid );
 					} else {
 						HlodProtoGroup & grp = (*protoGroupsOut)[size_t( pit.value() )];
@@ -5632,6 +5640,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.category = shapeCat;
 				bucket.xespTag = shapeXesp;
 				bucket.protoTag = placementProtoTag;
+				bucket.xespKey = !shapeXesp.isEmpty()
+					? ( ( quint64( r.enableParent ) << 1 ) | quint64( r.enableOpposite ? 1ULL : 0ULL ) )
+					: 0ULL;
+				bucket.protoId = isCanonProto ? placementProtoId : -1;
 				bucket.isOpeningDecal = shapeDecal;
 			}
 			if ( isTree )
@@ -5695,7 +5707,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			}
 
 			const quint32 vBase = quint32( bucket.pos.size() );
-			if ( vBase + quint32( keep.size() ) > 65535 )
+			if ( !rawOut && vBase + quint32( keep.size() ) > 65535 )
 				continue;   // bucket full; a second shape would need splitting
 			/* Mirror about the shape's own U midpoint, not 1-u: tree LOD
 			 * textures are often atlas cells, and a global flip would sample
@@ -5755,8 +5767,14 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				const quint32 a = culled ? quint32( remap[t.v1()] ) : quint32( t.v1() );
 				const quint32 b = culled ? quint32( remap[t.v2()] ) : quint32( t.v2() );
 				const quint32 cIdx = culled ? quint32( remap[t.v3()] ) : quint32( t.v3() );
-				bucket.cellTris[cellIdx].append( Triangle(
-					quint16( vBase + a ), quint16( vBase + b ), quint16( vBase + cIdx ) ) );
+				if ( rawOut ) {
+					bucket.rawIdx.push_back( vBase + a );
+					bucket.rawIdx.push_back( vBase + b );
+					bucket.rawIdx.push_back( vBase + cIdx );
+				} else {
+					bucket.cellTris[cellIdx].append( Triangle(
+						quint16( vBase + a ), quint16( vBase + b ), quint16( vBase + cIdx ) ) );
+				}
 			}
 		}
 		/* Manifest data, so not on the identity flag. */
@@ -5790,7 +5808,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 
 	// Rung 3 bake: per-placement AO into the identity B channel, ray-cast against the whole assembled chunk
 	// plus the terrain heightfield.
-	if ( opts.bakeAO && ( opts.identity || lodgenNativeActive() ) ) {
+	if ( !rawOut && opts.bakeAO && ( opts.identity || lodgenNativeActive() ) ) {
 		LodgenAoScene scene;
 		scene.hn = terrainN;
 		scene.hSpacing = terrainSpacing;
@@ -5884,6 +5902,90 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	}
 
 	// ---- emit ---------------------------------------------------------
+	const int bucketCount = buckets.size();
+	if ( rawOut ) {
+		// Wave 149B: Direct in-memory fp32 geometry handoff (zero NifModel DOM, zero fp16 quantization, zero 65535 cap).
+		rawOut->chunkOrigin[0] = cwX;
+		rawOut->chunkOrigin[1] = cwY;
+		rawOut->chunkOrigin[2] = 0.0f;
+		rawOut->dim = dim;
+		rawOut->headerVer = 0x14020007U;
+		rawOut->userVer = 12U;
+		rawOut->bsVer = 130U;
+		rawOut->buckets.clear();
+		rawOut->buckets.reserve( size_t( bucketCount ) );
+		const bool forwardSrcVCol = opts.hlodFromNear && lodLevel >= 1;
+		const float fDim = float( dim );
+		int bIdx = 0;
+		for ( auto it = buckets.begin(); it != buckets.end(); ++it, ++bIdx ) {
+			ObjBucket & bucket = it.value();
+			if ( bucket.pos.isEmpty() || bucket.rawIdx.empty() ) {
+				bucket = ObjBucket{};
+				continue;
+			}
+			HlodRawBucket rb;
+			const int nv = bucket.pos.size();
+			rb.pos.resize( size_t( nv ) * 3 );
+			rb.nrm.resize( size_t( nv ) * 3 );
+			rb.tan.resize( size_t( nv ) * 3 );
+			rb.uv.resize( size_t( nv ) * 2 );
+			for ( int v = 0; v < nv; v++ ) {
+				const Vector3 & p = bucket.pos[v];
+				rb.pos[size_t( v ) * 3 + 0] = p[0] * fDim + cwX;
+				rb.pos[size_t( v ) * 3 + 1] = p[1] * fDim + cwY;
+				rb.pos[size_t( v ) * 3 + 2] = p[2] * fDim;
+				const Vector3 & n = bucket.nrm[v];
+				rb.nrm[size_t( v ) * 3 + 0] = n[0];
+				rb.nrm[size_t( v ) * 3 + 1] = n[1];
+				rb.nrm[size_t( v ) * 3 + 2] = n[2];
+				const Vector3 & t = bucket.tan[v];
+				rb.tan[size_t( v ) * 3 + 0] = t[0];
+				rb.tan[size_t( v ) * 3 + 1] = t[1];
+				rb.tan[size_t( v ) * 3 + 2] = t[2];
+				const Vector2 & u = bucket.uv[v];
+				rb.uv[size_t( v ) * 2 + 0] = u[0];
+				rb.uv[size_t( v ) * 2 + 1] = u[1];
+			}
+			if ( forwardSrcVCol && bucket.col.size() == nv ) {
+				rb.hasVCol = true;
+				rb.col.resize( size_t( nv ) * 4 );
+				for ( int v = 0; v < nv; v++ ) {
+					const Color4 & c = bucket.col[v];
+					rb.col[size_t( v ) * 4 + 0] = quint8( qBound( 0, int( std::lround( c.red() * 255.0f ) ), 255 ) );
+					rb.col[size_t( v ) * 4 + 1] = quint8( qBound( 0, int( std::lround( c.green() * 255.0f ) ), 255 ) );
+					rb.col[size_t( v ) * 4 + 2] = quint8( qBound( 0, int( std::lround( c.blue() * 255.0f ) ), 255 ) );
+					rb.col[size_t( v ) * 4 + 3] = quint8( qBound( 0, int( std::lround( c.alpha() * 255.0f ) ), 255 ) );
+				}
+			}
+			rb.idx = std::move( bucket.rawIdx );
+			rb.tex0 = std::move( bucket.tex0 );
+			rb.tex1 = std::move( bucket.tex1 );
+			rb.tex7 = std::move( bucket.tex7 );
+			rb.matName = std::move( bucket.matName );
+			rb.g2pTex = std::move( bucket.g2pTex );
+			rb.glowTex = std::move( bucket.glowTex );
+			rb.category = std::move( bucket.category );
+			rb.xespKey = bucket.xespKey;
+			rb.protoId = bucket.protoId;
+			rb.smoothness = bucket.smoothness;
+			rb.specMult = bucket.specMult;
+			rb.g2pScale = bucket.g2pScale;
+			rb.emitColor[0] = bucket.emitColor.red();
+			rb.emitColor[1] = bucket.emitColor.green();
+			rb.emitColor[2] = bucket.emitColor.blue();
+			rb.emitMult = bucket.emitMult;
+			rb.g2pFlag = bucket.g2pFlag;
+			rb.ownEmit = bucket.ownEmit;
+			rb.glowFlag = bucket.glowFlag;
+			rb.hasAlpha = bucket.hasAlpha;
+			rb.isOpeningDecal = bucket.isOpeningDecal;
+			if ( !rb.matName.isEmpty() )
+				manifest.append( QString( "M %1 %2" ).arg( bIdx ).arg( rb.matName ) );
+			rawOut->buckets.push_back( std::move( rb ) );
+			bucket = ObjBucket{};
+		}
+		buckets.clear();
+	} else {
 	if ( !nif->createNew( 0x14020007, 12, 130 ) )
 		return fail( QStringLiteral( "could not create a Fallout 4 document" ) );
 	nif->holdUpdates( true );
@@ -6165,6 +6267,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 
 	nif->holdUpdates( false );
 	nif->updateModel();
+	}
 	if ( manifestOut ) {
 		/* First line: which chunk of which ring this is and what the columns
 		 * mean, so a consumer pairing rings never guesses. Rows keep their
@@ -6176,7 +6279,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	}
 	if ( error ) {
 		*error = QString( "placed %1 objects, %2 without usable LOD, %3 material buckets" )
-			.arg( placed ).arg( skippedNoLod ).arg( buckets.size() );
+			.arg( placed ).arg( skippedNoLod ).arg( bucketCount );
 		// The cull says what it took AND what it refused to take: a rescued
 		// placement is one that would have vanished, and that number going up
 		// is the rail doing its job, not a fault.

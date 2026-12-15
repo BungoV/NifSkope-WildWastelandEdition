@@ -6,6 +6,7 @@ BSD License - see nifskope.h
 
 #include "lodgengpu.h"
 
+#include "hlod_vk.h"
 #include "lodgenbc7.h"
 #include "gl/wwshadertext.h"	// lane VKCOMPUTE1: the BC7 shader is a file
 #include "harnesswindow.h"   // wwHarnessSettingsSuffix
@@ -92,6 +93,7 @@ const double kTargetMs = 150.0;
 struct GpuState
 {
 	bool tried = false;          // the context and its self-check are made once per process
+	bool useVk = false;          // Wave 149A: headless Vulkan 1.2 primary path (no OpenGL context needed)
 	bool ready = false;          // ... and passed
 	bool dead = false;           // a job failed after that: the context is not trusted again
 	QString why;                 // why not ready / why dead
@@ -539,21 +541,80 @@ static void makeContext()
 		.arg( renderer ).arg( got.majorVersion() ).arg( got.minorVersion() ).arg( blocks ).arg( gpuTot ).arg( cpuTot );
 }
 
+//! Main thread, once per process: try headless Vulkan 1.2 first (zero OpenGL / QGuiApplication dependency).
+static bool tryInitVk()
+{
+	GpuState & g = G();
+	if ( !hlodVkAvailable() )
+		return false;
+	const int sw = 128, sh = 64, bw = sw / 4, bh = sh / 4;
+	const std::vector<quint32> img = selfCheckImage( sw, sh );
+	const int wts[2][4] = { { 1, 1, 1, 1 }, { 1, 1, 32, 1 } };
+	int blocks = 0, bad = 0;
+	qint64 cpuTot = 0, gpuTot = 0;
+	QString over;
+	for ( const auto & wt : wts ) {
+		std::vector<quint8> cpu, gpu( size_t( bw ) * bh * 16 );
+		const qint64 c = cpuBc7( img, sw, sh, wt, cpu );
+		if ( !hlodVkEncodeBc7( img.data(), sw, sh, wt, gpu.data() ) ) {
+			g.why = QStringLiteral( "Vulkan 1.2 BC7 self-check dispatch failed" );
+			return false;
+		}
+		qint64 t = 0;
+		for ( int by = 0; by < bh; by++ )
+			for ( int bx = 0; bx < bw; bx++ ) {
+				const int b = by * bw + bx;
+				uint8_t rgba[16][4];
+				blockPixels( img.data(), sw, sh, bx, by, rgba );
+				const qint64 e = decodedError( gpu.data() + size_t( b ) * 16, rgba, wt );
+				blocks++;
+				if ( e < 0 )
+					bad++;
+				else
+					t += e;
+			}
+		cpuTot += c;
+		gpuTot += t;
+		if ( t > c && over.isEmpty() )
+			over = QString( "weights %1,%2,%3,%4: GPU error %5 > CPU %6" ).arg( wt[0] ).arg( wt[1] ).arg( wt[2] ).arg( wt[3] ).arg( t ).arg( c );
+	}
+	if ( bad || !over.isEmpty() ) {
+		g.why = bad
+			? QString( "Vulkan 1.2 BC7 self-check: %1 of %2 GPU blocks failed decode" ).arg( bad ).arg( blocks )
+			: ( QStringLiteral( "Vulkan 1.2 BC7 self-check: " ) + over );
+		return false;
+	}
+	g.tried = true;
+	g.useVk = true;
+	g.ready = true;
+	g.ready1 = QString( "%1, Vulkan 1.2 (%2); BC7 self-check %3 blocks, error GPU %4 <= CPU %5" )
+		.arg( QString::fromUtf8( hlodVkDeviceName() ) )
+		.arg( hlodVkHasRt() ? QStringLiteral( "RT cores" ) : QStringLiteral( "compute" ) )
+		.arg( blocks ).arg( gpuTot ).arg( cpuTot );
+	return true;
+}
+
 void lodgenGpuConfigure( bool forceCpu )
 {
 	GpuState & g = G();
+	hlodVkSetForceCpu( forceCpu );
 	if ( forceCpu ) {
 		g.on = false;
 		g.report = QStringLiteral( "gpu: CPU path -- switch --no-gpu" );
 		return;
 	}
 	if ( !lodgenGpuSettingEnabled() ) {
+		hlodVkSetForceCpu( true );
 		g.on = false;
 		g.report = QStringLiteral( "gpu: CPU path -- setting Use GPU off (Settings > NIF > LOD bake)" );
 		return;
 	}
-	if ( !g.tried )
-		makeContext();
+	if ( !g.tried ) {
+		if ( !tryInitVk() ) {
+			fprintf( stderr, "lodgengpu: Vulkan 1.2 BC7 init fell back (%s)\n", g.why.toUtf8().constData() );
+			makeContext();
+		}
+	}
 	if ( g.dead ) {
 		g.on = false;
 		g.report = QStringLiteral( "gpu: CPU path -- the GPU failed earlier in this session: " ) + g.lastError;
@@ -603,7 +664,18 @@ bool lodgenGpuEncodeBc7( const quint32 * px, int w, int h, const int wt[4], quin
 	QMutexLocker lock( &g.jobLock );
 	if ( !g.on )
 		return false;
-	const bool ok = onGpuThread( [&]() { return gpuBc7( px, w, h, wt, out ); } );
+	bool ok = false;
+	if ( g.useVk ) {
+		QElapsedTimer clock;
+		clock.start();
+		ok = hlodVkEncodeBc7( px, w, h, wt, out );
+		if ( ok )
+			g.gpuMs += quint64( clock.elapsed() );
+		else
+			g.lastError = QStringLiteral( "Vulkan 1.2 BC7 dispatch failed" );
+	} else {
+		ok = onGpuThread( [&]() { return gpuBc7( px, w, h, wt, out ); } );
+	}
 	if ( ok ) {
 		g.images++;
 		g.blocks += quint64( nb );

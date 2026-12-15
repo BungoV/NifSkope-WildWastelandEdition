@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "hlodremesh.h"
+#include "hlod_vk.h"
 #include "lodgenbc7.h"
 #include "xatlas/xatlas.h"
 
@@ -236,6 +237,7 @@ struct SrcTri
 	int protoId = -1;    // Wave 148: canonical repeated Prop/Rock prototype ID (>= 0 for shared-UV instancing)
 	quint8 category = 0; // Wave 116+137: 0=Arch, 1=Rock, 2=Prop, 3=BakeOnly (projection-only, never voxelized!)
 	quint64 xespKey = 0; // Wave 135: 0=static, else (parentFormId << 1) | opposite
+	Vector3 faceN = Vector3( 0, 0, 1 ); // Wave 149B: precomputed unit face normal
 	Vector3 bmin, bmax, centroid;
 };
 
@@ -277,6 +279,23 @@ struct TriBvh
 			if ( tMax < tMin )
 				return false;
 		}
+		return true;
+	}
+
+	static inline bool rayBoxT( const Vector3 & o, const Vector3 & invD, float tMin, float tMax,
+		const Vector3 & bmin, const Vector3 & bmax, float & outNear )
+	{
+		for ( int k = 0; k < 3; k++ ) {
+			const float t0 = ( bmin[k] - o[k] ) * invD[k];
+			const float t1 = ( bmax[k] - o[k] ) * invD[k];
+			const float lo = std::min( t0, t1 );
+			const float hi = std::max( t0, t1 );
+			tMin = std::max( tMin, lo );
+			tMax = std::min( tMax, hi );
+			if ( tMax < tMin )
+				return false;
+		}
+		outNear = tMin;
 		return true;
 	}
 
@@ -441,8 +460,17 @@ struct TriBvh
 					}
 				}
 			} else if ( sp + 2 <= 64 ) {
-				stack[sp++] = n.left;
-				stack[sp++] = n.right;
+				float tL = 0.0f, tR = 0.0f;
+				const bool hitL = rayBoxT( o, invD, 0.0f, bestT, nodes[size_t( n.left )].bmin, nodes[size_t( n.left )].bmax, tL );
+				const bool hitR = rayBoxT( o, invD, 0.0f, bestT, nodes[size_t( n.right )].bmin, nodes[size_t( n.right )].bmax, tR );
+				if ( hitL && hitR ) {
+					if ( tL < tR ) { stack[sp++] = n.right; stack[sp++] = n.left; }
+					else           { stack[sp++] = n.left;  stack[sp++] = n.right; }
+				} else if ( hitL ) {
+					stack[sp++] = n.left;
+				} else if ( hitR ) {
+					stack[sp++] = n.right;
+				}
 			}
 		}
 		return hit;
@@ -518,9 +546,7 @@ struct TriBvh
 								continue;
 						}
 					}
-					Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
-					const float fl = fn.length();
-					const float ndot = ( fl > 1e-8f ) ? ( Vector3::dotproduct( shellN, fn ) / fl ) : 0.0f;
+					const float ndot = Vector3::dotproduct( shellN, tr.faceN );
 					if ( ndot > 0.20f || ( tr.category == 3 && std::fabs( ndot ) > 0.20f ) ) {
 						if ( tr.category == 3 ) {
 							if ( t < bestBakeOnlyT ) {
@@ -556,8 +582,17 @@ struct TriBvh
 					}
 				}
 			} else if ( sp + 2 <= 64 ) {
-				stack[sp++] = n.left;
-				stack[sp++] = n.right;
+				float tL = 0.0f, tR = 0.0f;
+				const bool hitL = rayBoxT( o, invD, 0.0f, curMaxT, nodes[size_t( n.left )].bmin, nodes[size_t( n.left )].bmax, tL );
+				const bool hitR = rayBoxT( o, invD, 0.0f, curMaxT, nodes[size_t( n.right )].bmin, nodes[size_t( n.right )].bmax, tR );
+				if ( hitL && hitR ) {
+					if ( tL < tR ) { stack[sp++] = n.right; stack[sp++] = n.left; }
+					else           { stack[sp++] = n.left;  stack[sp++] = n.right; }
+				} else if ( hitL ) {
+					stack[sp++] = n.left;
+				} else if ( hitR ) {
+					stack[sp++] = n.right;
+				}
 			}
 		}
 		const bool useIso = hasIsoFront;
@@ -664,8 +699,17 @@ struct TriBvh
 					}
 				}
 			} else if ( sp + 2 <= 64 ) {
-				stack[sp++] = n.left;
-				stack[sp++] = n.right;
+				float tL = 0.0f, tR = 0.0f;
+				const bool hitL = rayBoxT( o, invD, tMin, bestT, nodes[size_t( n.left )].bmin, nodes[size_t( n.left )].bmax, tL );
+				const bool hitR = rayBoxT( o, invD, tMin, bestT, nodes[size_t( n.right )].bmin, nodes[size_t( n.right )].bmax, tR );
+				if ( hitL && hitR ) {
+					if ( tL < tR ) { stack[sp++] = n.right; stack[sp++] = n.left; }
+					else           { stack[sp++] = n.left;  stack[sp++] = n.right; }
+				} else if ( hitL ) {
+					stack[sp++] = n.left;
+				} else if ( hitR ) {
+					stack[sp++] = n.right;
+				}
 			}
 		}
 		if ( hit ) outDist = bestT;
@@ -759,9 +803,7 @@ struct TriBvh
 					const float d2 = Vector3::dotproduct( diff, diff );
 					if ( d2 >= maxD2 )
 						continue;
-					Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
-					const float fl = fn.length();
-					const float ndot = ( fl > 1e-8f ) ? ( Vector3::dotproduct( shellN, fn ) / fl ) : 0.0f;
+					const float ndot = Vector3::dotproduct( shellN, tr.faceN );
 					if ( ndot > 0.25f && d2 < bestFrontD2 ) {
 						bestFrontD2 = d2; fTri = ti; fU = u; fV = v; hasFront = true;
 					}
@@ -1258,8 +1300,11 @@ static bool writeDdsBc1( const QString & path, int w, int h, const std::vector<q
 enum class Bc7Kind { NormalBent, BaseColorSrgb, LinearRgba };
 
 static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<quint32> & argb,
-	const std::vector<quint8> * covered = nullptr, Bc7Kind kind = Bc7Kind::NormalBent )
+	const std::vector<quint8> * covered = nullptr, Bc7Kind kind = Bc7Kind::NormalBent,
+	qint64 * outMs = nullptr, bool * outUsedVk = nullptr )
 {
+	QElapsedTimer tBc7;
+	tBc7.start();
 	const bool srgb = ( kind == Bc7Kind::BaseColorSrgb );
 	const bool renormDisk = ( kind == Bc7Kind::NormalBent );
 	std::vector<std::vector<quint8>> mips;
@@ -1273,41 +1318,50 @@ static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<q
 	const int * wt = ( kind == Bc7Kind::BaseColorSrgb ) ? kColorWt
 		: ( kind == Bc7Kind::LinearRgba ) ? kLinearWt : kNormWt;
 	const unsigned int nThreads = std::max( 1U, std::min( 16U, std::thread::hardware_concurrency() ) );
+	const bool vkReady = hlodVkAvailable();
 	while ( true ) {
 		const int bw = std::max( 1, ( cw + 3 ) / 4 );
 		const int bh = std::max( 1, ( ch + 3 ) / 4 );
 		std::vector<quint8> blk( static_cast<size_t>( bw ) * static_cast<size_t>( bh ) * 16 );
-		auto encBand = [&]( int by0, int by1 ) {
-			for ( int by = by0; by < by1; by++ ) {
-				for ( int bx = 0; bx < bw; bx++ ) {
-					uint8_t tile[16][4];
-					for ( int dy = 0; dy < 4; dy++ ) {
-						const int sy = std::min( ch - 1, by * 4 + dy );
-						for ( int dx = 0; dx < 4; dx++ ) {
-							const int sx = std::min( cw - 1, bx * 4 + dx );
-							const quint32 p = cur[size_t( sy ) * size_t( cw ) + size_t( sx )];
-							tile[dy * 4 + dx][0] = uint8_t( ( p >> 16 ) & 0xFF );
-							tile[dy * 4 + dx][1] = uint8_t( ( p >> 8 ) & 0xFF );
-							tile[dy * 4 + dx][2] = uint8_t( p & 0xFF );
-							tile[dy * 4 + dx][3] = uint8_t( ( p >> 24 ) & 0xFF );
+		bool didVk = false;
+		if ( vkReady && bw * bh >= 256 ) {
+			didVk = hlodVkEncodeBc7( cur.data(), cw, ch, wt, blk.data() );
+			if ( didVk && outUsedVk )
+				*outUsedVk = true;
+		}
+		if ( !didVk ) {
+			auto encBand = [&]( int by0, int by1 ) {
+				for ( int by = by0; by < by1; by++ ) {
+					for ( int bx = 0; bx < bw; bx++ ) {
+						uint8_t tile[16][4];
+						for ( int dy = 0; dy < 4; dy++ ) {
+							const int sy = std::min( ch - 1, by * 4 + dy );
+							for ( int dx = 0; dx < 4; dx++ ) {
+								const int sx = std::min( cw - 1, bx * 4 + dx );
+								const quint32 p = cur[size_t( sy ) * size_t( cw ) + size_t( sx )];
+								tile[dy * 4 + dx][0] = uint8_t( ( p >> 16 ) & 0xFF );
+								tile[dy * 4 + dx][1] = uint8_t( ( p >> 8 ) & 0xFF );
+								tile[dy * 4 + dx][2] = uint8_t( p & 0xFF );
+								tile[dy * 4 + dx][3] = uint8_t( ( p >> 24 ) & 0xFF );
+							}
 						}
+						LodgenBc7::encodeBlock( tile, wt, blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 16 );
 					}
-					LodgenBc7::encodeBlock( tile, wt, blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 16 );
 				}
+			};
+			if ( nThreads <= 1U || bh < 16 ) {
+				encBand( 0, bh );
+			} else {
+				std::vector<std::thread> workers;
+				const unsigned int nt = std::min<unsigned int>( nThreads, unsigned( bh ) );
+				workers.reserve( nt );
+				for ( unsigned int i = 0; i < nt; i++ ) {
+					const int by0 = int( ( size_t( bh ) * i ) / nt );
+					const int by1 = int( ( size_t( bh ) * ( i + 1 ) ) / nt );
+					workers.emplace_back( encBand, by0, by1 );
+				}
+				for ( auto & th : workers ) th.join();
 			}
-		};
-		if ( nThreads <= 1U || bh < 16 ) {
-			encBand( 0, bh );
-		} else {
-			std::vector<std::thread> workers;
-			const unsigned int nt = std::min<unsigned int>( nThreads, unsigned( bh ) );
-			workers.reserve( nt );
-			for ( unsigned int i = 0; i < nt; i++ ) {
-				const int by0 = int( ( size_t( bh ) * i ) / nt );
-				const int by1 = int( ( size_t( bh ) * ( i + 1 ) ) / nt );
-				workers.emplace_back( encBand, by0, by1 );
-			}
-			for ( auto & th : workers ) th.join();
 		}
 		mips.push_back( std::move( blk ) );
 		if ( cw <= 1 && ch <= 1 )
@@ -1344,7 +1398,9 @@ static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<q
 		if ( !curCov.empty() ) curCov.swap( nextCov );
 		cw = nw; ch = nh;
 	}
-	return writeDdsDx10( path, w, h, srgb ? 99U : 98U, 16, mips ); // DXGI_FORMAT_BC7_UNORM_SRGB (99) / BC7_UNORM (98)
+	const bool ok = writeDdsDx10( path, w, h, srgb ? 99U : 98U, 16, mips ); // DXGI_FORMAT_BC7_UNORM_SRGB (99) / BC7_UNORM (98)
+	if ( outMs ) *outMs += tBc7.elapsed();
+	return ok;
 }
 
 static bool writeDdsBc5( const QString & path, int w, int h,
@@ -1865,10 +1921,12 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 			if ( !isFiniteVec3( p0 ) || !isFiniteVec3( p1 ) || !isFiniteVec3( p2 ) )
 				continue;
 			const Vector3 crossE = Vector3::crossproduct( p1 - p0, p2 - p0 );
-			if ( Vector3::dotproduct( crossE, crossE ) <= 1e-10f )
+			const float crossLen2 = Vector3::dotproduct( crossE, crossE );
+			if ( crossLen2 <= 1e-10f )
 				continue; // Drop zero-area / degenerate source triangles
 			SrcTri st;
 			st.p[0] = p0; st.p[1] = p1; st.p[2] = p2;
+			st.faceN = crossE * ( 1.0f / std::sqrt( crossLen2 ) );
 			st.n[0] = nrm[size_t( c0 )]; st.n[1] = nrm[size_t( c1 )]; st.n[2] = nrm[size_t( c2 )];
 			st.b[0] = bitan[size_t( c0 )]; st.b[1] = bitan[size_t( c1 )]; st.b[2] = bitan[size_t( c2 )];
 			st.t[0] = tang[size_t( c0 )]; st.t[1] = tang[size_t( c1 )]; st.t[2] = tang[size_t( c2 )];
@@ -1889,6 +1947,255 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 	}
 	if ( bvh.tris.empty() ) {
 		if ( error ) *error = QStringLiteral( "no solid textured triangles found in input NIF" );
+		return false;
+	}
+	bvh.build();
+	return true;
+}
+
+// Wave 149B: Load source scene straight from in-memory HlodRawSource (zero NifModel DOM, zero fp16 BTO round-trip!).
+static bool loadSourceFromRaw( HlodRawSource & raw, AssetStack & assets,
+	std::vector<SrcMaterial> & materials, TriBvh & bvh,
+	quint32 & outHeaderVer, quint32 & outUserVer, quint32 & outBsVer, QString * error,
+	Vector3 * outFirstShapeOrigin = nullptr, int * outSidecarPbrm = nullptr )
+{
+	if ( outSidecarPbrm ) *outSidecarPbrm = 0;
+	outHeaderVer = raw.headerVer ? raw.headerVer : 0x14020007U;
+	outUserVer = raw.userVer ? raw.userVer : 12U;
+	outBsVer = raw.bsVer ? raw.bsVer : 130U;
+	if ( outFirstShapeOrigin )
+		*outFirstShapeOrigin = Vector3( raw.chunkOrigin[0], raw.chunkOrigin[1], raw.chunkOrigin[2] );
+
+	QHash<QString, int> matMap;
+	struct MatDesc {
+		QString tex0, tex1, texSpecOrL, texRefl, g2pTex, texRmaos, texGlow;
+		bool g2pFlag = false, isFo76L = false, isPbrm = false, isLegacyMetal = false, isDecal = false, isAlphaTest = false, ownEmit = false;
+		float g2pScale = 1.0f, smooth = 0.5f, specMult = 1.0f;
+		Vector3 emitColor = Vector3( 0, 0, 0 );
+		float emitMult = 0.0f;
+		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
+		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+	};
+	auto getOrAddMat = [&]( const MatDesc & md ) -> int {
+		const QString key = md.tex0.toLower() + QChar( '|' ) + md.tex1.toLower() + QChar( '|' )
+			+ md.texSpecOrL.toLower() + QChar( '|' ) + md.texRefl.toLower()
+			+ QChar( '|' ) + ( md.g2pFlag ? md.g2pTex.toLower() : QString() )
+			+ QChar( '|' ) + md.texRmaos.toLower() + QChar( '|' ) + md.texGlow.toLower()
+			+ QString( "|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10" )
+				.arg( md.g2pFlag ? 1 : 0 ).arg( double( md.g2pScale ), 0, 'f', 3 )
+				.arg( double( md.smooth ), 0, 'f', 2 ).arg( md.isFo76L ? 1 : 0 )
+				.arg( md.isPbrm ? 1 : 0 ).arg( md.isLegacyMetal ? 1 : 0 )
+				.arg( md.isDecal ? 1 : 0 ).arg( md.isAlphaTest ? 1 : 0 )
+				.arg( md.ownEmit ? 1 : 0 ).arg( double( md.emitMult ), 0, 'f', 2 );
+		auto it = matMap.constFind( key );
+		if ( it != matMap.constEnd() )
+			return it.value();
+		SrcMaterial m;
+		m.tex0Path = md.tex0;
+		m.tex1Path = md.tex1;
+		m.texSpecPath = md.texSpecOrL;
+		m.texReflPath = md.texRefl;
+		m.texRmaosPath = md.texRmaos;
+		m.texGlowPath = md.texGlow;
+		m.g2pFlag = md.g2pFlag;
+		m.g2pScale = md.g2pScale;
+		if ( md.g2pFlag && !md.g2pTex.isEmpty() )
+			m.g2pTexPath = md.g2pTex;
+		m.smoothness = qBound( 0.05f, md.smooth, 1.0f );
+		m.specMult = qBound( 0.0f, md.specMult, 2.0f );
+		m.isFo76Lighting = md.isFo76L;
+		m.isPbrm = md.isPbrm;
+		m.isLegacyMetal = md.isLegacyMetal;
+		m.isDecal = md.isDecal;
+		m.isAlphaTest = md.isAlphaTest;
+		m.ownEmit = md.ownEmit;
+		m.emitColor = md.emitColor;
+		m.emitMult = md.emitMult;
+		m.roughConst = md.roughConst;
+		m.metalConst = md.metalConst;
+		m.aoConst = md.aoConst;
+		m.specWConst = md.specWConst;
+		m.ovRough = md.ovRough;
+		m.ovMetal = md.ovMetal;
+		m.ovAo = md.ovAo;
+		m.ovSpecW = md.ovSpecW;
+		const int id = int( materials.size() );
+		materials.push_back( std::move( m ) );
+		matMap.insert( key, id );
+		return id;
+	};
+
+	size_t estTris = 0;
+	for ( const HlodRawBucket & rb : raw.buckets )
+		estTris += rb.idx.size() / 3;
+	bvh.tris.reserve( estTris );
+
+	for ( HlodRawBucket & rb : raw.buckets ) {
+		const size_t nv = rb.pos.size() / 3;
+		if ( nv < 3 || rb.idx.size() < 3 ) {
+			rb = HlodRawBucket{};
+			continue;
+		}
+		const QString catLo = rb.category.toLower();
+		const quint8 shapeCat = ( catLo == QLatin1String( "bakeonly" ) ) ? 3
+			: ( catLo == QLatin1String( "rock" ) ) ? 1
+			: ( catLo == QLatin1String( "prop" ) ) ? 2 : 0;
+
+		QString tex0 = rb.tex0;
+		QString tex1 = rb.tex1;
+		QString tex2 = ( rb.glowFlag && !rb.glowTex.isEmpty() ) ? rb.glowTex : QString();
+		QString tex3 = ( rb.g2pFlag && !rb.g2pTex.isEmpty() ) ? rb.g2pTex : QString();
+		QString texSpec = rb.tex7;
+		QString texRmaos;
+		bool g2pFlag = rb.g2pFlag && !rb.g2pTex.isEmpty();
+		bool ownEmit = rb.ownEmit;
+		bool isPbrmMat = false;
+		float g2pScale = ( std::isfinite( rb.g2pScale ) && rb.g2pScale >= 0.0f ) ? rb.g2pScale : 1.0f;
+		float smooth = ( std::isfinite( rb.smoothness ) && rb.smoothness > 0.0f ) ? rb.smoothness : 0.5f;
+		float specMult = ( std::isfinite( rb.specMult ) && rb.specMult > 0.0f ) ? rb.specMult : 1.0f;
+		Vector3 emitColor = ownEmit ? Vector3( rb.emitColor[0], rb.emitColor[1], rb.emitColor[2] ) : Vector3( 0, 0, 0 );
+		float emitMult = ( ownEmit && std::isfinite( rb.emitMult ) && rb.emitMult >= 0.0f ) ? rb.emitMult : 0.0f;
+		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
+		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+
+		auto applyPbrmMat = [&]( const PbrmMaterial & pm ) {
+			isPbrmMat = true;
+			if ( pm.baseColor.enabled && pm.baseColor.pathValid ) tex0 = pm.baseColor.lookupPath;
+			if ( pm.normal.enabled && pm.normal.pathValid ) tex1 = pm.normal.lookupPath;
+			if ( pm.rmaos.enabled && pm.rmaos.pathValid ) texRmaos = pm.rmaos.lookupPath;
+			if ( pm.emissive.enabled && pm.emissive.pathValid ) {
+				tex2 = pm.emissive.lookupPath;
+				ownEmit = true;
+				emitColor = Vector3( pm.emissiveRGB[0], pm.emissiveRGB[1], pm.emissiveRGB[2] );
+				emitMult = std::max( 0.0f, pm.emissiveIntensity );
+			}
+			roughConst = pm.roughness; ovRough = pm.overrideRoughness;
+			metalConst = pm.metallic;  ovMetal = pm.overrideMetallic;
+			aoConst = pm.ao;           ovAo = pm.overrideAo;
+			specWConst = pm.specularWeight; ovSpecW = pm.overrideSpecularWeight;
+		};
+
+		const QString matPath = rb.matName.trimmed();
+		if ( matPath.endsWith( QLatin1String( ".pbrm" ), Qt::CaseInsensitive ) ) {
+			QByteArray pbytes;
+			if ( assets.readFile( matPath, "materials", ".pbrm", pbytes ) ) {
+				const PbrmMaterial pm = pbrmParse( pbytes );
+				if ( pm.ok && !pm.unsupported )
+					applyPbrmMat( pm );
+			}
+		} else if ( matPath.endsWith( QLatin1String( ".bgsm" ), Qt::CaseInsensitive ) ) {
+			const QString sidecarPath = matPath.left( matPath.size() - 5 ) + QStringLiteral( ".pbrm" );
+			QByteArray pbytes;
+			if ( assets.readFile( sidecarPath, "materials", ".pbrm", pbytes ) ) {
+				const PbrmMaterial pm = pbrmParse( pbytes );
+				if ( pm.ok && !pm.unsupported ) {
+					applyPbrmMat( pm );
+					if ( outSidecarPbrm ) (*outSidecarPbrm)++;
+				}
+			}
+		}
+
+		if ( tex0.trimmed().isEmpty() ) {
+			rb = HlodRawBucket{};
+			continue;
+		}
+		bool isLegacyMetal = false;
+		if ( !isPbrmMat ) {
+			const QString mp = ( matPath + QChar( ' ' ) + tex0 ).toLower();
+			const bool nonMetal = mp.contains( QLatin1String( "brick" ) ) || mp.contains( QLatin1String( "wood" ) )
+				|| mp.contains( QLatin1String( "concrete" ) ) || mp.contains( QLatin1String( "plaster" ) )
+				|| mp.contains( QLatin1String( "stone" ) ) || mp.contains( QLatin1String( "dirt" ) )
+				|| mp.contains( QLatin1String( "asphalt" ) ) || mp.contains( QLatin1String( "glass" ) );
+			if ( !nonMetal ) {
+				isLegacyMetal = mp.contains( QLatin1String( "metal" ) ) || mp.contains( QLatin1String( "steel" ) )
+					|| mp.contains( QLatin1String( "wroughtiron" ) ) || mp.contains( QLatin1String( "castiron" ) )
+					|| mp.contains( QLatin1String( "_iron" ) ) || mp.contains( QLatin1String( "chrome" ) )
+					|| mp.contains( QLatin1String( "vertibird" ) ) || mp.contains( QLatin1String( "aluminum" ) )
+					|| mp.contains( QLatin1String( "corrugated" ) ) || mp.contains( QLatin1String( "tinroof" ) )
+					|| mp.contains( QLatin1String( "tincan" ) ) || mp.contains( QLatin1String( "sheetmetal" ) )
+					|| mp.contains( QLatin1String( "industrial" ) ) || mp.contains( QLatin1String( "generator" ) )
+					|| mp.contains( QLatin1String( "pipe" ) ) || mp.contains( QLatin1String( "tank" ) )
+					|| mp.contains( QLatin1String( "machinery" ) );
+			}
+		}
+
+		MatDesc md;
+		md.tex0 = tex0; md.tex1 = tex1;
+		md.texSpecOrL = texSpec;
+		md.g2pTex = tex3;
+		md.texRmaos = texRmaos;
+		md.texGlow = ( ownEmit || !tex2.isEmpty() ) ? tex2 : QString();
+		md.g2pFlag = g2pFlag; md.g2pScale = g2pScale;
+		md.smooth = smooth; md.specMult = specMult;
+		md.isFo76L = false; md.isPbrm = isPbrmMat; md.isLegacyMetal = isLegacyMetal;
+		md.isDecal = rb.isOpeningDecal || ( shapeCat == 3 );
+		md.isAlphaTest = rb.hasAlpha;
+		md.ownEmit = ownEmit; md.emitColor = emitColor; md.emitMult = emitMult;
+		md.roughConst = roughConst; md.metalConst = metalConst;
+		md.aoConst = aoConst; md.specWConst = specWConst;
+		md.ovRough = ovRough; md.ovMetal = ovMetal; md.ovAo = ovAo; md.ovSpecW = ovSpecW;
+		const int matId = getOrAddMat( md );
+
+		const bool hasNrm = ( rb.nrm.size() == nv * 3 );
+		const bool hasTan = ( rb.tan.size() == nv * 3 );
+		const bool hasUv  = ( rb.uv.size() == nv * 2 );
+		const bool hasCol = ( rb.hasVCol && rb.col.size() == nv * 4 );
+
+		const size_t nIdx = rb.idx.size();
+		for ( size_t ii = 0; ii + 2 < nIdx; ii += 3 ) {
+			const quint32 c0 = rb.idx[ii], c1 = rb.idx[ii + 1], c2 = rb.idx[ii + 2];
+			if ( c0 >= nv || c1 >= nv || c2 >= nv )
+				continue;
+			const Vector3 p0( rb.pos[size_t( c0 ) * 3], rb.pos[size_t( c0 ) * 3 + 1], rb.pos[size_t( c0 ) * 3 + 2] );
+			const Vector3 p1( rb.pos[size_t( c1 ) * 3], rb.pos[size_t( c1 ) * 3 + 1], rb.pos[size_t( c1 ) * 3 + 2] );
+			const Vector3 p2( rb.pos[size_t( c2 ) * 3], rb.pos[size_t( c2 ) * 3 + 1], rb.pos[size_t( c2 ) * 3 + 2] );
+			if ( !isFiniteVec3( p0 ) || !isFiniteVec3( p1 ) || !isFiniteVec3( p2 ) )
+				continue;
+			const Vector3 crossE = Vector3::crossproduct( p1 - p0, p2 - p0 );
+			const float crossLen2 = Vector3::dotproduct( crossE, crossE );
+			if ( crossLen2 <= 1e-10f )
+				continue;
+			SrcTri st;
+			st.p[0] = p0; st.p[1] = p1; st.p[2] = p2;
+			st.faceN = crossE * ( 1.0f / std::sqrt( crossLen2 ) );
+			const quint32 cs[3] = { c0, c1, c2 };
+			for ( int k = 0; k < 3; k++ ) {
+				const size_t v = size_t( cs[k] );
+				Vector3 wn = hasNrm ? Vector3( rb.nrm[v * 3], rb.nrm[v * 3 + 1], rb.nrm[v * 3 + 2] ) : st.faceN;
+				if ( wn.length() > 1e-6f ) wn.normalize(); else wn = Vector3( 0, 0, 1 );
+				Vector3 wt = hasTan ? Vector3( rb.tan[v * 3], rb.tan[v * 3 + 1], rb.tan[v * 3 + 2] ) : Vector3( 0, 1, 0 );
+				if ( wt.length() > 1e-6f ) wt.normalize();
+				Vector3 wb = Vector3::crossproduct( wn, wt ); // matches lodgen.cpp:6069 Bitangent X/Y/Z
+				if ( wb.length() > 1e-6f ) wb.normalize();
+				st.n[k] = wn;
+				st.t[k] = wt;
+				st.b[k] = wb;
+				st.uv[k] = hasUv ? Vector2( rb.uv[v * 2], rb.uv[v * 2 + 1] ) : Vector2( 0, 0 );
+				st.col[k] = hasCol
+					? Vector3( float( rb.col[v * 4] ) * ( 1.0f / 255.0f ),
+						float( rb.col[v * 4 + 1] ) * ( 1.0f / 255.0f ),
+						float( rb.col[v * 4 + 2] ) * ( 1.0f / 255.0f ) )
+					: Vector3( 1, 1, 1 );
+			}
+			st.useVCol = hasCol;
+			st.matId = matId;
+			st.protoId = rb.protoId;
+			st.category = shapeCat;
+			st.xespKey = rb.xespKey;
+			for ( int k = 0; k < 3; k++ ) {
+				st.bmin[k] = std::min( p0[k], std::min( p1[k], p2[k] ) );
+				st.bmax[k] = std::max( p0[k], std::max( p1[k], p2[k] ) );
+				st.centroid[k] = ( p0[k] + p1[k] + p2[k] ) * ( 1.0f / 3.0f );
+			}
+			bvh.tris.push_back( st );
+		}
+		rb = HlodRawBucket{}; // Release bucket RAM immediately as we populate bvh.tris
+	}
+	raw.buckets.clear();
+	raw.buckets.shrink_to_fit();
+
+	if ( bvh.tris.empty() ) {
+		if ( error ) *error = QStringLiteral( "no solid textured triangles found in raw chunk source" );
 		return false;
 	}
 	bvh.build();
@@ -3866,8 +4173,63 @@ struct VisStats
 	qint64 xatlasMs = 0;
 };
 
+// Wave 149A: Build Vulkan 1.2 scene ONCE per chunk (GPU BLAS+TLAS on RT cores, else BVH-SSBO fallback).
+static HlodVkScene * buildHlodVkScene( const TriBvh & bvh )
+{
+	if ( !hlodVkAvailable() || bvh.tris.empty() )
+		return nullptr;
+	const size_t nTris = bvh.tris.size();
+	if ( hlodVkHasRt() ) {
+		std::vector<float> verts( nTris * 9 );
+		std::vector<int32_t> clIds( nTris );
+		for ( size_t i = 0; i < nTris; i++ ) {
+			const SrcTri & tr = bvh.tris[i];
+			float * dst = &verts[i * 9];
+			dst[0] = tr.p[0][0]; dst[1] = tr.p[0][1]; dst[2] = tr.p[0][2];
+			dst[3] = tr.p[1][0]; dst[4] = tr.p[1][1]; dst[5] = tr.p[1][2];
+			dst[6] = tr.p[2][0]; dst[7] = tr.p[2][1]; dst[8] = tr.p[2][2];
+			clIds[i] = int32_t( tr.clusterId );
+		}
+		if ( HlodVkScene * sc = hlodVkCreateScene( verts.data(), clIds.data(), int( nTris ), nullptr, 0, nullptr, 0 ) )
+			return sc;
+	}
+	// Pure Vulkan 1.2 BVH-SSBO fallback
+	if ( bvh.nodes.empty() || bvh.order.size() != nTris )
+		return nullptr;
+	std::vector<HlodVkBvhNode> vkNodes( bvh.nodes.size() );
+	for ( size_t i = 0; i < bvh.nodes.size(); i++ ) {
+		const BvhNode & n = bvh.nodes[i];
+		HlodVkBvhNode & gn = vkNodes[i];
+		gn.bmin[0] = n.bmin[0]; gn.bmin[1] = n.bmin[1]; gn.bmin[2] = n.bmin[2];
+		gn.bmax[0] = n.bmax[0]; gn.bmax[1] = n.bmax[1]; gn.bmax[2] = n.bmax[2];
+		if ( n.count > 0 ) {
+			gn.leftOrFirst = int32_t( n.first );
+			gn.countOrNegR = int32_t( n.count );
+		} else {
+			gn.leftOrFirst = int32_t( n.left );
+			gn.countOrNegR = -int32_t( n.right );
+		}
+	}
+	std::vector<HlodVkBvhTri> vkTris( nTris );
+	for ( size_t i = 0; i < nTris; i++ ) {
+		const SrcTri & tr = bvh.tris[size_t( bvh.order[i] )];
+		HlodVkBvhTri & gt = vkTris[i];
+		gt.p0[0] = tr.p[0][0]; gt.p0[1] = tr.p[0][1]; gt.p0[2] = tr.p[0][2];
+		gt.clusterId = int32_t( tr.clusterId );
+		const Vector3 e1 = tr.p[1] - tr.p[0];
+		const Vector3 e2 = tr.p[2] - tr.p[0];
+		gt.e1[0] = e1[0]; gt.e1[1] = e1[1]; gt.e1[2] = e1[2];
+		gt.category = int32_t( tr.category );
+		gt.e2[0] = e2[0]; gt.e2[1] = e2[1]; gt.e2[2] = e2[2];
+		gt.pad = 0;
+	}
+	return hlodVkCreateScene( nullptr, nullptr, int( nTris ),
+		vkNodes.data(), int( vkNodes.size() ), vkTris.data(), int( vkTris.size() ) );
+}
+
 static void computeVertexExteriorAo( ShellMesh & m, const TriBvh & srcBvh, float & outAvgAo, qint64 & outMs,
-	const std::vector<int> * vertSelfCluster = nullptr )
+	const std::vector<int> * vertSelfCluster = nullptr,
+	HlodVkScene * vkScene = nullptr, bool * outUsedVk = nullptr )
 {
 	QElapsedTimer tAo;
 	tAo.start();
@@ -3877,6 +4239,24 @@ static void computeVertexExteriorAo( ShellMesh & m, const TriBvh & srcBvh, float
 		outAvgAo = 1.0f;
 		outMs = tAo.elapsed();
 		return;
+	}
+	if ( vkScene ) {
+		std::vector<HlodVkVertIn> vIn( nv );
+		for ( size_t v = 0; v < nv; v++ ) {
+			HlodVkVertIn & vi = vIn[v];
+			vi.p[0] = m.pos[v][0]; vi.p[1] = m.pos[v][1]; vi.p[2] = m.pos[v][2];
+			vi.pad0 = 0.0f;
+			vi.n[0] = m.nrm[v][0]; vi.n[1] = m.nrm[v][1]; vi.n[2] = m.nrm[v][2];
+			vi.onlyClusterId = ( vertSelfCluster && v < vertSelfCluster->size() ) ? int32_t( (*vertSelfCluster)[v] ) : -1;
+		}
+		if ( hlodVkVertexAo( vkScene, vIn.data(), int( nv ), m.ao.data() ) ) {
+			double sum = 0.0;
+			for ( size_t v = 0; v < nv; v++ ) sum += double( m.ao[v] );
+			outAvgAo = float( sum / double( nv ) );
+			outMs = tAo.elapsed();
+			if ( outUsedVk ) *outUsedVk = true;
+			return;
+		}
 	}
 	// 16 deterministic cosine-weighted Fibonacci hemisphere rays in tangent space
 	constexpr int kRays = 16;
@@ -5832,7 +6212,10 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	quint64 * outIsoHits = nullptr,
 	quint64 * outBlendPx = nullptr,
 	quint64 * outSkewClamped = nullptr,
-	const std::vector<quint8> * clusterIsSharedProto = nullptr )
+	const std::vector<quint8> * clusterIsSharedProto = nullptr,
+	HlodVkScene * vkScene = nullptr,
+	bool * outUsedVkBent = nullptr,
+	qint64 * outSsaaMs = nullptr )
 {
 	const float outerOffset = voxelSize * 2.25f;
 	const float inwardMaxT = voxelSize * 4.25f;
@@ -5910,6 +6293,15 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	std::atomic<qint64> lightNsTotal{ 0 }, bentNsTotal{ 0 };
 	const bool evalLights = ( outEmis && chunkLights && !chunkLights->empty() );
 	const bool evalBent = ( emitPbrm && outBentX && outBentY && outRmaos );
+	const bool useVkBent = ( vkScene != nullptr && evalBent );
+	std::vector<int> vkTexSlot;
+	std::vector<std::vector<HlodVkTexelIn>> bandVkIn;
+	std::vector<std::vector<quint32>> bandVkPix;
+	if ( useVkBent ) {
+		vkTexSlot.assign( nPix, -1 );
+		bandVkIn.resize( nThreads );
+		bandVkPix.resize( nThreads );
+	}
 	// Wave 142A: 24-ray Fibonacci golden-angle cosine-weighted hemisphere directions in local tangent space
 	float hemiDirs[24][3];
 	for ( int k = 0; k < 24; k++ ) {
@@ -5921,7 +6313,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		hemiDirs[k][2] = std::sqrt( std::max( 0.0f, 1.0f - r2 ) );
 	}
 
-	auto bandWorker = [&]( int yStart, int yEnd ) {
+	auto bandWorker = [&]( unsigned int bandId, int yStart, int yEnd ) {
 		quint64 localCov = 0, localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0;
 		double localBentAoSum = 0.0;
 		qint64 localLightMs = 0, localBentNs = 0;
@@ -6283,7 +6675,33 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						&& size_t( triClForBake ) < clusterIsSharedProto->size()
 						&& (*clusterIsSharedProto)[size_t( triClForBake )] != 0 );
 					float finalAo = accAo * invH;
-					if ( evalBent ) {
+					if ( evalBent && useVkBent ) {
+						// Wave 149A: Queue covered texel for batched Vulkan 1.2 + RT-core 24-ray bent normal / AO / lights!
+						texGeomN[idx * 3 + 0] = qint8( qBound( -127, int( std::lround( Nren[0] * 127.0f ) ), 127 ) );
+						texGeomN[idx * 3 + 1] = qint8( qBound( -127, int( std::lround( Nren[1] * 127.0f ) ), 127 ) );
+						texGeomN[idx * 3 + 2] = qint8( qBound( -127, int( std::lround( Nren[2] * 127.0f ) ), 127 ) );
+						HlodVkTexelIn tin{};
+						tin.pc[0] = Pc[0]; tin.pc[1] = Pc[1]; tin.pc[2] = Pc[2];
+						tin.wantCl = int32_t( triClForBake );
+						tin.nc[0] = Nc[0]; tin.nc[1] = Nc[1]; tin.nc[2] = Nc[2];
+						tin.pxPy = ( uint32_t( px ) & 0xFFFFu ) | ( uint32_t( py ) << 16u );
+						tin.bren[0] = Bren[0]; tin.bren[1] = Bren[1]; tin.bren[2] = Bren[2];
+						tin.isSharedP = isSharedP ? 1 : 0;
+						tin.tren[0] = Tren[0]; tin.tren[1] = Tren[1]; tin.tren[2] = Tren[2];
+						tin.srcAo = finalAo;
+						tin.alb[0] = accR * invH; tin.alb[1] = accG * invH; tin.alb[2] = accBl * invH;
+						tin.pad = 0.0f;
+						auto & myIn = bandVkIn[bandId];
+						auto & myPix = bandVkPix[bandId];
+						const int slot = vkTexSlot[idx];
+						if ( slot < 0 ) {
+							vkTexSlot[idx] = int( myIn.size() );
+							myIn.push_back( tin );
+							myPix.push_back( quint32( idx ) );
+						} else {
+							myIn[size_t( slot )] = tin; // Exact last-triangle-wins match with CPU!
+						}
+					} else if ( evalBent ) {
 						// Wave 142A + 148: 24-ray R2-jittered Fibonacci cosine-weighted hemisphere with smooth
 						// distance-falloff AO & bent normal (strictly self-cluster rays for shared-UV prototypes!).
 						QElapsedTimer tRay;
@@ -6337,7 +6755,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						float eBf = accEb * invH;
 						// Wave 138 + 148: Per-covered-texel exterior LIGH evaluation (skipped on shared-UV prototypes
 						// so a streetlamp next to instance #0 never bakes onto instance #7 in an open lot!).
-						if ( evalLights && !isSharedP ) {
+						if ( evalLights && !isSharedP && !useVkBent ) {
 							const float albR = accR * invH, albG = accG * invH, albB = accBl * invH;
 							float lR = 0.0f, lG = 0.0f, lB = 0.0f;
 							for ( const HlodBakeLight & L : *chunkLights ) {
@@ -6401,11 +6819,180 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	for ( unsigned int i = 0; i < nThreads; i++ ) {
 		const int y0 = int( ( size_t( atlasH ) * i ) / nThreads );
 		const int y1 = int( ( size_t( atlasH ) * ( i + 1 ) ) / nThreads );
-		workers.emplace_back( bandWorker, y0, y1 );
+		workers.emplace_back( bandWorker, i, y0, y1 );
 	}
 	for ( auto & w : workers ) w.join();
 	const qint64 bakeWallMs = tBake.elapsed();
+	if ( outSsaaMs ) *outSsaaMs = bakeWallMs;
 	( void ) lightNsTotal;
+
+	// Wave 149A: Execute batched Vulkan 1.2 + Hardware RT 24-ray bent normal + AO + chunkLights shadow rays!
+	qint64 vkBentMs = 0;
+	bool usedVkBent = false;
+	if ( useVkBent ) {
+		std::vector<int>().swap( vkTexSlot );
+		size_t totalVk = 0;
+		for ( const auto & v : bandVkIn ) totalVk += v.size();
+		std::vector<HlodVkTexelIn> allIn;
+		std::vector<quint32> allPix;
+		allIn.reserve( totalVk );
+		allPix.reserve( totalVk );
+		for ( unsigned int i = 0; i < nThreads; i++ ) {
+			allIn.insert( allIn.end(), bandVkIn[i].begin(), bandVkIn[i].end() );
+			allPix.insert( allPix.end(), bandVkPix[i].begin(), bandVkPix[i].end() );
+			std::vector<HlodVkTexelIn>().swap( bandVkIn[i] );
+			std::vector<quint32>().swap( bandVkPix[i] );
+		}
+		if ( !allIn.empty() ) {
+			std::vector<HlodVkLight> vkLights;
+			if ( evalLights ) {
+				vkLights.reserve( chunkLights->size() );
+				for ( const HlodBakeLight & L : *chunkLights )
+					vkLights.push_back( HlodVkLight{ L.x, L.y, L.z, L.radius, L.r, L.g, L.b, L.intensity } );
+			}
+			std::vector<HlodVkTexelOut> allOut( allIn.size() );
+			QElapsedTimer tVk;
+			tVk.start();
+			if ( hlodVkBakeBentAoAndLights( vkScene, allIn.data(), int( allIn.size() ),
+				vkLights.empty() ? nullptr : vkLights.data(), int( vkLights.size() ), allOut.data() ) )
+			{
+				usedVkBent = true;
+				vkBentMs = tVk.elapsed();
+				double aoSum = 0.0;
+				quint64 litAdded = 0;
+				for ( size_t k = 0; k < allIn.size(); k++ ) {
+					const size_t idx = size_t( allPix[k] );
+					const HlodVkTexelIn & tin = allIn[k];
+					const HlodVkTexelOut & to = allOut[k];
+					(*outBentX)[idx] = quint8( qBound( 0, int( to.bentX * 255.0f + 0.5f ), 255 ) );
+					(*outBentY)[idx] = quint8( qBound( 0, int( to.bentY * 255.0f + 0.5f ), 255 ) );
+					const float finalAo = qBound( 0.15f, tin.srcAo * ( 0.15f + 0.85f * to.aoMacro ), 1.0f );
+					const quint8 rB = quint8( qBound( 0, int( finalAo * 255.0f + 0.5f ), 255 ) );
+					(*outRmaos)[idx] = ( (*outRmaos)[idx] & 0xFFFFFF00U ) | quint32( rB );
+					aoSum += double( finalAo );
+					if ( outEmis && evalLights && tin.isSharedP == 0 && to.litFlag > 0.5f ) {
+						const quint32 ep = (*outEmis)[idx];
+						const float eRf = std::min( 1.0f, float( ( ep >> 16 ) & 0xFF ) * ( 1.0f / 255.0f ) + to.lightR );
+						const float eGf = std::min( 1.0f, float( ( ep >> 8 ) & 0xFF ) * ( 1.0f / 255.0f ) + to.lightG );
+						const float eBf = std::min( 1.0f, float( ep & 0xFF ) * ( 1.0f / 255.0f ) + to.lightB );
+						const quint8 eR = quint8( qBound( 0, int( eRf * 255.0f + 0.5f ), 255 ) );
+						const quint8 eG = quint8( qBound( 0, int( eGf * 255.0f + 0.5f ), 255 ) );
+						const quint8 eB = quint8( qBound( 0, int( eBf * 255.0f + 0.5f ), 255 ) );
+						if ( eR > 2 || eG > 2 || eB > 2 )
+							anyEmis.store( true, std::memory_order_relaxed );
+						(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+						litAdded++;
+					}
+				}
+				bentPxCount.store( quint64( allIn.size() ), std::memory_order_relaxed );
+				bentAoFixedSum.store( quint64( aoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
+				litPxCount.fetch_add( litAdded, std::memory_order_relaxed );
+			} else {
+				// Graceful CPU fallback if Vulkan dispatch fails
+				QElapsedTimer tFb;
+				tFb.start();
+				const unsigned int fbThreads = std::max( 1u, std::min<unsigned int>( nThreads, unsigned( allIn.size() ) ) );
+				std::vector<std::thread> fbW;
+				fbW.reserve( fbThreads );
+				auto fbWorker = [&]( size_t k0, size_t k1 ) {
+					double locAo = 0.0;
+					quint64 locLit = 0;
+					for ( size_t k = k0; k < k1; k++ ) {
+						const size_t idx = size_t( allPix[k] );
+						const HlodVkTexelIn & tin = allIn[k];
+						const Vector3 Pc( tin.pc[0], tin.pc[1], tin.pc[2] );
+						Vector3 Nc( tin.nc[0], tin.nc[1], tin.nc[2] );
+						if ( Nc.length() > 1e-6f ) Nc.normalize(); else Nc = Vector3( 0, 0, 1 );
+						const Vector3 Bren( tin.bren[0], tin.bren[1], tin.bren[2] );
+						const Vector3 Tren( tin.tren[0], tin.tren[1], tin.tren[2] );
+						Vector3 Bc = Bren - Nc * Vector3::dotproduct( Bren, Nc );
+						if ( Bc.length() > 1e-6f ) Bc.normalize();
+						else {
+							const Vector3 up = ( std::fabs( Nc[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+							Bc = Vector3::crossproduct( up, Nc ); Bc.normalize();
+						}
+						Vector3 Tc = Tren - Nc * Vector3::dotproduct( Tren, Nc ) - Bc * Vector3::dotproduct( Tren, Bc );
+						if ( Tc.length() > 1e-6f ) Tc.normalize();
+						else { Tc = Vector3::crossproduct( Nc, Bc ); Tc.normalize(); }
+						const uint32_t px = tin.pxPy & 0xFFFFu, py = tin.pxPy >> 16u;
+						const float jitAng = std::fmod( float( px ) * 0.754877666f + float( py ) * 0.569840291f, 1.0f ) * 6.2831853f;
+						const float cJ = std::cos( jitAng ), sJ = std::sin( jitAng );
+						const Vector3 Tj = Tc * cJ + Bc * sJ;
+						const Vector3 Bj = Bc * cJ - Tc * sJ;
+						const Vector3 rayO = Pc + Nc * 4.0f;
+						const int onlyCl = ( tin.isSharedP != 0 ) ? int( tin.wantCl ) : -1;
+						Vector3 bentSum( 0, 0, 0 );
+						float visSum = 0.0f;
+						for ( int rk = 0; rk < 24; rk++ ) {
+							const Vector3 rayDir = Tj * hemiDirs[rk][0] + Bj * hemiDirs[rk][1] + Nc * hemiDirs[rk][2];
+							float hitD = 512.0f, occ = 0.0f;
+							if ( bvh.intersectClosestDist( rayO, rayDir, 0.0f, 512.0f, hitD, onlyCl ) )
+								occ = std::pow( std::max( 0.0f, 1.0f - hitD * ( 1.0f / 512.0f ) ), 1.5f );
+							const float vis = 1.0f - occ;
+							bentSum = bentSum + rayDir * vis;
+							visSum += vis;
+						}
+						Vector3 Nren = Vector3::crossproduct( Bren, Tren );
+						if ( Nren.length() > 1e-6f ) Nren.normalize(); else Nren = Nc;
+						const float bLen = bentSum.length();
+						const Vector3 bentWorld = ( bLen > 1e-6f ) ? ( bentSum * ( 1.0f / bLen ) ) : Nren;
+						const float aoMacro = visSum * ( 1.0f / 24.0f );
+						const float finalAo = qBound( 0.15f, tin.srcAo * ( 0.15f + 0.85f * aoMacro ), 1.0f );
+						const float bx = qBound( 0.0f, Vector3::dotproduct( bentWorld, Bren ) * 0.5f + 0.5f, 1.0f );
+						const float by = qBound( 0.0f, Vector3::dotproduct( bentWorld, Tren ) * 0.5f + 0.5f, 1.0f );
+						(*outBentX)[idx] = quint8( qBound( 0, int( bx * 255.0f + 0.5f ), 255 ) );
+						(*outBentY)[idx] = quint8( qBound( 0, int( by * 255.0f + 0.5f ), 255 ) );
+						const quint8 rB = quint8( qBound( 0, int( finalAo * 255.0f + 0.5f ), 255 ) );
+						(*outRmaos)[idx] = ( (*outRmaos)[idx] & 0xFFFFFF00U ) | quint32( rB );
+						locAo += double( finalAo );
+						if ( outEmis && evalLights && tin.isSharedP == 0 ) {
+							float lR = 0.0f, lG = 0.0f, lB = 0.0f;
+							for ( const HlodBakeLight & L : *chunkLights ) {
+								const float dx = L.x - Pc[0], dy = L.y - Pc[1], dz = L.z - Pc[2];
+								const float d2 = dx * dx + dy * dy + dz * dz;
+								if ( d2 >= L.radius * L.radius || d2 < 1.0f ) continue;
+								const float d = std::sqrt( d2 );
+								const Vector3 toL( dx / d, dy / d, dz / d );
+								const float ndotl = Vector3::dotproduct( Nc, toL );
+								if ( ndotl <= 0.05f ) continue;
+								if ( d > 12.0f && bvh.intersectAnyHit( rayO, toL, 0.0f, d - 8.0f ) ) continue;
+								const float u = d / L.radius;
+								const float f = 1.0f - u * u;
+								const float att = f * f * ndotl * std::min( L.intensity, 2.0f ) * 0.85f;
+								lR += tin.alb[0] * L.r * att;
+								lG += tin.alb[1] * L.g * att;
+								lB += tin.alb[2] * L.b * att;
+							}
+							if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
+								const quint32 ep = (*outEmis)[idx];
+								const float eRf = std::min( 1.0f, float( ( ep >> 16 ) & 0xFF ) * ( 1.0f / 255.0f ) + lR );
+								const float eGf = std::min( 1.0f, float( ( ep >> 8 ) & 0xFF ) * ( 1.0f / 255.0f ) + lG );
+								const float eBf = std::min( 1.0f, float( ep & 0xFF ) * ( 1.0f / 255.0f ) + lB );
+								const quint8 eR = quint8( qBound( 0, int( eRf * 255.0f + 0.5f ), 255 ) );
+								const quint8 eG = quint8( qBound( 0, int( eGf * 255.0f + 0.5f ), 255 ) );
+								const quint8 eB = quint8( qBound( 0, int( eBf * 255.0f + 0.5f ), 255 ) );
+								if ( eR > 2 || eG > 2 || eB > 2 ) anyEmis.store( true, std::memory_order_relaxed );
+								(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+								locLit++;
+							}
+						}
+					}
+					bentAoFixedSum.fetch_add( quint64( locAo * 1000.0 + 0.5 ), std::memory_order_relaxed );
+					litPxCount.fetch_add( locLit, std::memory_order_relaxed );
+				};
+				const size_t step = ( allIn.size() + fbThreads - 1 ) / fbThreads;
+				for ( unsigned int ti = 0; ti < fbThreads; ti++ ) {
+					const size_t k0 = size_t( ti ) * step;
+					const size_t k1 = std::min( allIn.size(), k0 + step );
+					if ( k0 < k1 ) fbW.emplace_back( fbWorker, k0, k1 );
+				}
+				for ( auto & th : fbW ) th.join();
+				bentPxCount.store( quint64( allIn.size() ), std::memory_order_relaxed );
+				vkBentMs = tFb.elapsed();
+			}
+		}
+	}
+	if ( outUsedVkBent ) *outUsedVkBent = usedVkBent;
 
 	const quint64 cc = covCount.load();
 	outHitPct = cc > 0 ? float( double( hitCount.load() ) * 100.0 / double( cc ) ) : 0.0f;
@@ -6415,11 +7002,13 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	if ( outBidir ) *outBidir = bidirCount.load( std::memory_order_relaxed );
 	if ( outBakeOnlyHits ) *outBakeOnlyHits = bakeOnlyHitCount.load( std::memory_order_relaxed );
 	if ( outLitPx ) *outLitPx = litPxCount.load( std::memory_order_relaxed );
-	if ( outLightMs ) *outLightMs = evalLights ? bakeWallMs : 0;
+	if ( outLightMs ) *outLightMs = evalLights ? ( usedVkBent ? vkBentMs : bakeWallMs ) : 0;
 	const quint64 bPx = bentPxCount.load( std::memory_order_relaxed );
 	if ( outBentPx ) *outBentPx = bPx;
 	if ( outAvgBentAo ) *outAvgBentAo = ( bPx > 0 ) ? float( double( bentAoFixedSum.load( std::memory_order_relaxed ) ) / ( 1000.0 * double( bPx ) ) ) : 1.0f;
-	if ( outBentMs ) *outBentMs = evalBent ? ( bentNsTotal.load( std::memory_order_relaxed ) / ( 1000000LL * std::max<qint64>( 1, qint64( nThreads ) ) ) ) : 0;
+	if ( outBentMs ) *outBentMs = evalBent
+		? ( useVkBent ? vkBentMs : ( bentNsTotal.load( std::memory_order_relaxed ) / ( 1000000LL * std::max<qint64>( 1, qint64( nThreads ) ) ) ) )
+		: 0;
 	if ( outMetalPx ) *outMetalPx = metalPxCount.load( std::memory_order_relaxed );
 	if ( outIsoHits ) *outIsoHits = isoHitCount.load( std::memory_order_relaxed );
 	if ( outBlendPx ) *outBlendPx = blendPxCount.load( std::memory_order_relaxed );
@@ -7371,7 +7960,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const std::vector<HlodBakeLight> & chunkLights,
 	float waterZ,
 	const HlodWorldDensityCtx * worldDensity,
-	const std::vector<HlodProtoGroup> * protoGroups )
+	const std::vector<HlodProtoGroup> * protoGroups,
+	HlodRawSource * rawSource )
 {
 	QElapsedTimer timer;
 	timer.start();
@@ -7391,7 +7981,14 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	quint32 hdrVer = 0, usrVer = 0, bsVer = 0;
 	Vector3 chunkOrigin( 0, 0, 0 );
 	int sidecarPbrmCount = 0;
-	if ( !loadSourceNif( btoPath, assets, materials, bvh, hdrVer, usrVer, bsVer, errOut, &chunkOrigin, &sidecarPbrmCount ) )
+	QElapsedTimer tLoad;
+	tLoad.start();
+	const bool usedRawHandoff = ( rawSource != nullptr );
+	const bool loadedOk = usedRawHandoff
+		? loadSourceFromRaw( *rawSource, assets, materials, bvh, hdrVer, usrVer, bsVer, errOut, &chunkOrigin, &sidecarPbrmCount )
+		: loadSourceNif( btoPath, assets, materials, bvh, hdrVer, usrVer, bsVer, errOut, &chunkOrigin, &sidecarPbrmCount );
+	const qint64 loadMs = tLoad.elapsed();
+	if ( !loadedOk )
 		return false;
 	const size_t inTris = bvh.tris.size();
 	if ( inTris == 0 ) {
@@ -8052,7 +8649,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	std::vector<ClusterOut> clusterOuts( ranked.size() );
 	const int closeRadius = ( tier == 8 ) ? 1 : 0;
 	const float baseDevMult = ( tier == 8 ) ? 0.65f : ( tier == 16 ) ? 0.85f : 1.20f;
-	const unsigned int maxWorkerCap = ( inTris > 2000000ULL ) ? 4U : 6U;
+	const unsigned int maxWorkerCap = ( inTris > 4000000ULL ) ? 8U : 12U;
 	const unsigned int nClusterWorkers = std::max( 1U, std::min<unsigned int>( maxWorkerCap,
 		std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( std::max<size_t>( 1, ranked.size() ) ) ) ) );
 
@@ -8315,11 +8912,22 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Wave 131: capture continuous smooth pre-crease cage normals before unwrap & crease splitting!
 	combined.cageNrm = combined.nrm;
 
-	// Wave 120 + 148: Per-vertex short-range exterior AO on pre-unwrap welded vertices
+	// Wave 149A: Build headless Vulkan 1.2 + Hardware RT scene ONCE per chunk (reused by Vertex AO + 24-ray Bent Normals/Lights!)
+	qint64 vkSceneMs = 0;
+	std::unique_ptr<HlodVkScene, decltype( &hlodVkDestroyScene )> vkScene( nullptr, &hlodVkDestroyScene );
+	if ( hlodVkAvailable() ) {
+		QElapsedTimer tVkSc;
+		tVkSc.start();
+		vkScene.reset( buildHlodVkScene( bvh ) );
+		vkSceneMs = tVkSc.elapsed();
+	}
+
+	// Wave 120 + 148 + 149A: Per-vertex short-range exterior AO on pre-unwrap welded vertices
 	// (strictly self-cluster rays for Wave 148 shared-UV prototypes so instance #0's shadows never leak!).
 	float aoAvg = 1.0f;
 	qint64 aoMs = 0;
-	computeVertexExteriorAo( combined, bvh, aoAvg, aoMs, &vertSelfCluster );
+	bool usedVkAo = false;
+	computeVertexExteriorAo( combined, bvh, aoAvg, aoMs, &vertSelfCluster, vkScene.get(), &usedVkAo );
 	std::vector<int>().swap( vertSelfCluster );
 
 	// Wave 147: Global-Context World-Normalized Adaptive Square & 2:1 Non-Square Po2 Atlas Sizing!
@@ -8416,7 +9024,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	float hitPct = 0.0f, avgBentAo = 1.0f;
 	bool hasEmis = false;
 	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0;
-	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0;
+	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0, bakeSsaaMs = 0;
+	bool usedVkBent = false;
 	const bool wantEmis = emitPbrm || !chunkLights.empty();
 	bakePbrAtlas( combined, bvh, materials, atlasW, atlasH, baseVox, texelWorldSize, bsVer >= 155U,
 		diffPx, nrmX, nrmY, specPx, fo76LPx, fo76RPx, hitPct,
@@ -8426,7 +9035,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		emitPbrm ? &bentX : nullptr, emitPbrm ? &bentY : nullptr,
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
 		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
-		&clusterIsSharedProto );
+		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs );
+	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier == 8 ) ? 1.15f : 1.22f );
 
@@ -8549,8 +9159,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const QString sPath = atlasBaseOut + QStringLiteral( "_s.dds" );
 	const QString rmaosPath = atlasBaseOut + QStringLiteral( "_rmaos.dds" );
 	const bool useBc7BaseColor = ( tier == 8 && emitPbrm );
+	qint64 bc7TotalMs = 0;
+	bool usedVkBc7 = false;
 	if ( useBc7BaseColor ) {
-		if ( !writeDdsBc7( dPath, atlasW, atlasH, diffPx, &covMask, Bc7Kind::BaseColorSrgb ) ) {
+		if ( !writeDdsBc7( dPath, atlasW, atlasH, diffPx, &covMask, Bc7Kind::BaseColorSrgb, &bc7TotalMs, &usedVkBc7 ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( dPath );
 			return false;
 		}
@@ -8570,7 +9182,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				| ( quint32( nrmY[i] ) << 8 )
 				| quint32( bentX[i] );
 		}
-		if ( !writeDdsBc7( nPath, atlasW, atlasH, normRgba, &covMask, Bc7Kind::NormalBent ) ) {
+		if ( !writeDdsBc7( nPath, atlasW, atlasH, normRgba, &covMask, Bc7Kind::NormalBent, &bc7TotalMs, &usedVkBc7 ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
 			return false;
 		}
@@ -8626,7 +9238,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	if ( emitPbrm ) {
 		// Wave 146: True BC7_UNORM (DXGI 98, 1.0 B/px) for _rmaos.dds eliminates BC3 5:6:5 RGB
 		// Roughness/Metallic/AO channel crosstalk at identical VRAM!
-		if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba ) ) {
+		if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7 ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( rmaosPath );
 			return false;
 		}
@@ -8716,6 +9328,17 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( visStats.xatlasRectTiles )
 			.arg( protoActiveGroups ).arg( protoTotalInsts ).arg( protoStampedInsts ).arg( protoStampedTris )
 			.arg( protoSavedUvPct, 0, 'f', 1 );
+		*reportOut += QString( " w149_perf(vk=%1 rt=%2 bc7_vk=%3 bc7_ms=%4 ao_vk=%5 bent_vk=%6 vk_scene_ms=%7 raw_handoff=%8 load_ms=%9 bake_ssaa_ms=%10)" )
+			.arg( hlodVkAvailable() ? 1 : 0 )
+			.arg( hlodVkHasRt() ? 1 : 0 )
+			.arg( usedVkBc7 ? 1 : 0 )
+			.arg( bc7TotalMs )
+			.arg( usedVkAo ? 1 : 0 )
+			.arg( usedVkBent ? 1 : 0 )
+			.arg( vkSceneMs )
+			.arg( usedRawHandoff ? 1 : 0 )
+			.arg( loadMs )
+			.arg( bakeSsaaMs );
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )

@@ -56,6 +56,42 @@ struct HlodProtoGroup
 	std::vector<HlodProtoInstance> instances; //!< instances[0] is the canonical placement emitted in pre-remesh BTO
 };
 
+/*! Wave 149B: Direct in-memory pre-remesh geometry bucket (bypasses throwaway NifModel DOM + fp16 BTO round-trip). */
+struct HlodRawBucket
+{
+	std::vector<float> pos;      //!< 3 floats/vert, world-space fp32 (already scaled by dim + chunkOrigin)
+	std::vector<float> nrm;      //!< 3 floats/vert, unit world normal
+	std::vector<float> tan;      //!< 3 floats/vert, FO4 Tangent (dP/dv)
+	std::vector<float> uv;       //!< 2 floats/vert
+	std::vector<quint8> col;     //!< optional 4 bytes/vert RGBA (empty if !hasVCol)
+	std::vector<quint32> idx;    //!< 3 indices/tri (32-bit, zero 65535-vert cap!)
+	QString tex0, tex1, tex7, matName, g2pTex, glowTex;
+	QString category;            //!< "", "arch", "rock", "prop", "bakeonly"
+	quint64 xespKey = 0;         //!< (enableParent << 1) | enableOpposite
+	int protoId = -1;            //!< >= 0 for Wave 148 canonical prototype
+	float smoothness = 0.5f;
+	float specMult = 1.0f;
+	float g2pScale = 1.0f;
+	float emitColor[3] = { 0.0f, 0.0f, 0.0f };
+	float emitMult = 0.0f;
+	bool g2pFlag = false;
+	bool ownEmit = false;
+	bool glowFlag = false;
+	bool hasAlpha = false;
+	bool isOpeningDecal = false;
+	bool hasVCol = false;
+};
+
+struct HlodRawSource
+{
+	float chunkOrigin[3] = { 0.0f, 0.0f, 0.0f };
+	int dim = 8;
+	quint32 headerVer = 0x14020007U;
+	quint32 userVer = 12U;
+	quint32 bsVer = 130U;
+	std::vector<HlodRawBucket> buckets;
+};
+
 /*! Options for the Wave 80 FO76-parity watertight outer-shell HLOD remesher
  *  and multi-threaded 3D BVH PBR atlas baker (`NifSkope -no-gui hlod-remesh`). */
 struct HlodRemeshOptions
@@ -95,7 +131,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const std::vector<HlodBakeLight> & chunkLights = {},
 	float waterZ = -1e30f,
 	const HlodWorldDensityCtx * worldDensity = nullptr,
-	const std::vector<HlodProtoGroup> * protoGroups = nullptr );
+	const std::vector<HlodProtoGroup> * protoGroups = nullptr,
+	HlodRawSource * rawSource = nullptr );
 
 /*! CLI entry point for `NifSkope -no-gui hlod-remesh ...`. */
 int hlodRemeshCli( const QStringList & args );

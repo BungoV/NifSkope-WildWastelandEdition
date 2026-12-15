@@ -4142,12 +4142,50 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		opts.hlodNearMinRadius = gLgHlodNearMinRadius;
 		opts.dataRoot = dataRoot.isEmpty()
 			? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot;
-		NifModel nif;
 		QString manifest;
 		const bool willRemeshSingle = ( opts.hlodFromNear && opts.dim >= 8 && !outFile.isEmpty() );
 		std::vector<HlodProtoGroup> chunkProtoGroups;
+		if ( willRemeshSingle ) {
+			// Wave 149B: Direct in-memory geometry handoff for single-chunk CLI too!
+			HlodRawSource rawSource;
+			if ( !lodgenBuildObjectChunk( nullptr, world, chunkX, chunkY, opts, &manifest, &error,
+				&chunkProtoGroups, &rawSource ) ) {
+				err() << "error: " << error << Qt::endl;
+				return 1;
+			}
+			out() << "object chunk (" << chunkX << "," << chunkY << ") dim " << opts.dim
+				  << ": " << rawSource.buckets.size() << " raw buckets — " << error << Qt::endl;
+			QDir().mkpath( QFileInfo( outFile ).absolutePath() );
+			{
+				QFile mf( outFile + QStringLiteral( ".manifest.txt" ) );
+				if ( mf.open( QIODevice::WriteOnly | QIODevice::Text ) )
+					mf.write( manifest.toUtf8() );
+			}
+			const QFileInfo bfi( outFile );
+			const QString stem = bfi.completeBaseName();
+			const QString normBto = QDir::cleanPath( bfi.absoluteFilePath() );
+			const int mIdx = normBto.indexOf( QLatin1String( "/meshes/" ), 0, Qt::CaseInsensitive );
+			const QString atlasBaseOut = ( mIdx >= 0 )
+				? ( normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem )
+				: ( bfi.absolutePath() + QStringLiteral( "/textures/lod/" ) + stem );
+			const HlodWorldDensityCtx wdCtx = lodgenQueryWorldDensity( world, file,
+				worldspace ? worldspace : 0x3CU, opts.dim, chunkX, chunkY );
+			QString remeshRep, remeshErr;
+			if ( hlodRemeshChunkFromBto( outFile, atlasBaseOut, opts.dataRoot, QStringList(),
+				opts.dim, &remeshRep, &remeshErr, {}, opts.hlodPbrm, {}, -1e30f,
+				wdCtx.valid ? &wdCtx : nullptr,
+				chunkProtoGroups.empty() ? nullptr : &chunkProtoGroups,
+				&rawSource ) )
+			{
+				out() << "  " << remeshRep << Qt::endl;
+			} else {
+				err() << "warning: hlod-chunk-remesh skipped (" << remeshErr << ")" << Qt::endl;
+			}
+			return 0;
+		}
+		NifModel nif;
 		if ( !lodgenBuildObjectChunk( &nif, world, chunkX, chunkY, opts, &manifest, &error,
-			willRemeshSingle ? &chunkProtoGroups : nullptr ) ) {
+			nullptr, nullptr ) ) {
 			err() << "error: " << error << Qt::endl;
 			return 1;
 		}
@@ -4164,28 +4202,6 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		}
 		if ( !saveNif( nif, outFile ) )
 			return 1;
-		if ( opts.hlodFromNear && opts.dim >= 8 && !outFile.isEmpty() ) {
-			nif.clear();
-			const QFileInfo bfi( outFile );
-			const QString stem = bfi.completeBaseName();
-			const QString normBto = QDir::cleanPath( bfi.absoluteFilePath() );
-			const int mIdx = normBto.indexOf( QLatin1String( "/meshes/" ), 0, Qt::CaseInsensitive );
-			const QString atlasBaseOut = ( mIdx >= 0 )
-				? ( normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem )
-				: ( bfi.absolutePath() + QStringLiteral( "/textures/lod/" ) + stem );
-			const HlodWorldDensityCtx wdCtx = lodgenQueryWorldDensity( world, file,
-				worldspace ? worldspace : 0x3CU, opts.dim, chunkX, chunkY );
-			QString remeshRep, remeshErr;
-			if ( hlodRemeshChunkFromBto( outFile, atlasBaseOut, opts.dataRoot, QStringList(),
-				opts.dim, &remeshRep, &remeshErr, {}, opts.hlodPbrm, {}, -1e30f,
-				wdCtx.valid ? &wdCtx : nullptr,
-				chunkProtoGroups.empty() ? nullptr : &chunkProtoGroups ) )
-			{
-				out() << "  " << remeshRep << Qt::endl;
-			} else {
-				err() << "warning: hlod-chunk-remesh skipped (" << remeshErr << "); keeping raw BTO" << Qt::endl;
-			}
-		}
 		return 0;
 	}
 	if ( !gLgTerrainPreview.isEmpty() ) {

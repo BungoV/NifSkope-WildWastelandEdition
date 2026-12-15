@@ -1505,3 +1505,6 @@ std::string census( const char * who, const Scene & s )
 
 // lane RTXGI1: the DDGI volume's GPU run reuses this file's device, buffers and scene build (src/features/gi/rtddgi/rtddgi_gpu.h)
 #include "features/gi/rtddgi/rtddgi_vk.inc"
+
+// Wave 149A: headless Vulkan 1.2 + VK_KHR_ray_query HLOD baker (src/features/far-lod/hlod_vk.h)
+#include "features/far-lod/hlod_vk.inc"

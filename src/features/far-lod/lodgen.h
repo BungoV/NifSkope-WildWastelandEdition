@@ -21,6 +21,7 @@ BSD License - see nifskope.h
 class NifModel;
 class EsmWorld;
 struct HlodProtoGroup;
+struct HlodRawSource;
 
 // THE RESOURCE STACK:
 // An ordered list of entries, each a FOLDER (its loose files, and the archives sitting in it) or an ARCHIVE
@@ -466,7 +467,8 @@ bool lodgenModelExtent( const QString & dataRoot, const QString & meshPath,
 bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	int chunkX, int chunkY, const LodgenObjectOptions & opts,
 	QString * manifestOut, QString * error,
-	std::vector<HlodProtoGroup> * protoGroupsOut = nullptr );
+	std::vector<HlodProtoGroup> * protoGroupsOut = nullptr,
+	HlodRawSource * rawOut = nullptr );
 
 //! Rung 3: bake a chunk's terrain textures from the LAND splat — evaluate the CK paint (per-quadrant LTEX
 //! palette + 17x17 opacities) with the source landscape textures world-tiled, plus a model-space normal map
