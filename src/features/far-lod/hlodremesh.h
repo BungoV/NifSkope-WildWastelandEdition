@@ -1,0 +1,67 @@
+/***** BEGIN LICENSE BLOCK *****
+
+BSD License - see nifskope.h
+
+***** END LICENCE BLOCK *****/
+
+#ifndef HLODREMESH_H
+#define HLODREMESH_H
+
+#include <QString>
+#include <QStringList>
+
+#include <functional>
+#include <vector>
+
+/*! Wave 138: Exterior LIGH placement passed to hlodRemeshChunkFromBto for quarter-res _e.dds lightmapping. */
+struct HlodBakeLight
+{
+	float x = 0.0f, y = 0.0f, z = 0.0f;
+	float radius = 0.0f;
+	float r = 1.0f, g = 1.0f, b = 1.0f; // normalized [0, 1]
+	float intensity = 1.0f;
+};
+
+/*! Options for the Wave 80 FO76-parity watertight outer-shell HLOD remesher
+ *  and multi-threaded 3D BVH PBR atlas baker (`NifSkope -no-gui hlod-remesh`). */
+struct HlodRemeshOptions
+{
+	QString inputNif;           //!< Source near-geometry NIF (FO4 bs_ver=130 or FO76 bs_ver=155)
+	QString outputNif;          //!< Output single-shape HLOD NIF
+	QString atlasBase;          //!< Output DDS path prefix (writes _d.dds, _n.dds, _s.dds [+ _l.dds, _r.dds for FO76])
+	QString dataRoot;           //!< Loose Data folder for textures/materials lookup
+	QStringList resources;      //!< Additional BA2 archives or Data directories (searched in order)
+	int tier = 8;               //!< HLOD tier: 8, 16, or 32
+	int targetTris = 0;         //!< Override QEM target triangle count (0 = tier default: 10k/2.2k/800)
+	int atlasW = 0;             //!< Override atlas width (0 = tier default: 1024/512/512)
+	int atlasH = 0;             //!< Override atlas height (0 = tier default: 1024/512/256)
+	float voxelSize = 0.0f;     //!< Override voxel size in world units (0 = tier default: 24/48/96u)
+	QString uvMode = QStringLiteral( "xatlas" ); //!< "xatlas" (conformal charts, tris <= 120k, square atlas) or "cardinal"
+	bool emitPbrm = false;      //!< Wave 123: emit full .pbrm v6 + _rmaos.dds (+ optional _e.dds) alongside _d/_n/_s
+};
+
+/*! Run the 5-stage watertight outer-shell HLOD remesher + PBR atlas baker:
+ *  1. Sparse voxelization + exterior 6-connected BFS + 2x2 checkerboard repair + greeble suppression
+ *  2. Hermite Dual Contouring with regularized 3x3 QEF sharp-corner solver
+ *  3. Bilateral wall plane-snap + manifold Garland-Heckbert plane-quadric QEM simplification
+ *  4. 6-cardinal planar UV unwrap + skyline shelf atlas packer
+ *  5. Multi-threaded 3D BVH CastFromOutside 2x2 SSAA PBR atlas transfer + 24-pass dilation + DDS export */
+bool hlodRemeshNif( const HlodRemeshOptions & opts, QString * report, QString * error );
+
+/*! Per-cluster constant-voxel-size watertight HLOD chunk remesher for FO4 `.BTO` chunks (dim >= 8).
+ *  Partitions chunk geometry into spatial building clusters (<= 300 voxels per cluster, constant
+ *  24u/48u/96u world voxels at LOD8/16/32), runs Hermite QEF + Manifold QEM per cluster, then
+ *  packs 1 combined FO4 PBR atlas (`<atlasBaseOut>_d/_n/_s.dds`) and overwrites `btoPath` as
+ *  a single watertight `BSTriShape` `.BTO` preserving exact chunk-local `(Translation, Scale=dim)`. */
+bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseOut,
+	const QString & dataRoot, const QStringList & resources, int dim,
+	QString * reportOut, QString * errOut,
+	const std::function<bool( float, float, float & )> & terrainZFn = {},
+	bool emitPbrm = false,
+	const std::vector<HlodBakeLight> & chunkLights = {},
+	float waterZ = -1e30f );
+
+/*! CLI entry point for `NifSkope -no-gui hlod-remesh ...`. */
+int hlodRemeshCli( const QStringList & args );
+
+#endif

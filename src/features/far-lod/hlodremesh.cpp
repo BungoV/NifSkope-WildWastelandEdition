@@ -1,0 +1,8445 @@
+/***** BEGIN LICENSE BLOCK *****
+
+BSD License - see nifskope.h
+
+***** END LICENCE BLOCK *****/
+
+#include "hlodremesh.h"
+#include "lodgenbc7.h"
+#include "xatlas/xatlas.h"
+
+#include "ba2file.hpp"
+#include "ddstxt16.hpp"
+#include "data/niftypes.h"
+#include "io/material.h"
+#include "io/pbrmfile.h"
+#include "meshoptimizer/src/meshoptimizer.h"
+#include "model/nifmodel.h"
+
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSet>
+#include <QTextStream>
+#include <QVector>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <queue>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+static inline bool isFiniteVec3( const Vector3 & v )
+{
+	return std::isfinite( v[0] ) && std::isfinite( v[1] ) && std::isfinite( v[2] );
+}
+
+// ============================================================================
+// 1. Minimal Resource Stack (Loose DataRoot + BA2 Archives)
+// ============================================================================
+struct AssetStack
+{
+	QStringList dirs;
+	std::vector<std::unique_ptr<BA2File>> ba2s;
+	QHash<QString, std::shared_ptr<DDSTexture16>> texCache;
+
+	void init( const QString & dataRoot, const QStringList & resources )
+	{
+		auto addPath = [&]( const QString & p ) {
+			if ( p.isEmpty() )
+				return;
+			QFileInfo fi( p );
+			if ( fi.isDir() ) {
+				dirs.append( QDir::cleanPath( p ) );
+				QDir d( p );
+				const QStringList archives = d.entryList( QStringList() << QStringLiteral( "*.ba2" ), QDir::Files, QDir::Name );
+				for ( const QString & a : archives ) {
+					const QString lo = a.toLower();
+					if ( lo.contains( QLatin1String( "texture" ) ) || lo.contains( QLatin1String( "material" ) )
+						|| lo.contains( QLatin1String( "misc" ) ) ) {
+						try {
+							const QByteArray u8 = d.filePath( a ).toUtf8();
+							ba2s.push_back( std::make_unique<BA2File>( u8.constData() ) );
+						} catch ( ... ) {
+						}
+					}
+				}
+			} else if ( fi.isFile() && p.endsWith( QLatin1String( ".ba2" ), Qt::CaseInsensitive ) ) {
+				try {
+					const QByteArray u8 = p.toUtf8();
+					ba2s.push_back( std::make_unique<BA2File>( u8.constData() ) );
+				} catch ( ... ) {
+				}
+			}
+		};
+		for ( const QString & r : resources )
+			addPath( r );
+		if ( !dataRoot.isEmpty() )
+			addPath( dataRoot );
+	}
+
+	static QString normalizeRel( QString p, const char * prefix, const char * ext )
+	{
+		p = p.trimmed();
+		p.replace( QChar( '\\' ), QChar( '/' ) );
+		while ( p.startsWith( QChar( '/' ) ) )
+			p.remove( 0, 1 );
+		if ( p.startsWith( QLatin1String( "data/" ), Qt::CaseInsensitive ) )
+			p.remove( 0, 5 );
+		const QString pref = QString::fromLatin1( prefix ) + QChar( '/' );
+		if ( !p.isEmpty() && !p.startsWith( pref, Qt::CaseInsensitive ) )
+			p.prepend( pref );
+		if ( ext && *ext && !p.endsWith( QLatin1String( ext ), Qt::CaseInsensitive ) )
+			p.append( QLatin1String( ext ) );
+		return p;
+	}
+
+	bool readFile( const QString & relPath, const char * prefix, const char * ext, QByteArray & out ) const
+	{
+		if ( relPath.trimmed().isEmpty() )
+			return false;
+		const QString rel = normalizeRel( relPath, prefix, ext );
+		for ( const QString & dir : dirs ) {
+			const QString full = dir + QChar( '/' ) + rel;
+			QFile f( full );
+			if ( f.exists() && f.open( QIODevice::ReadOnly ) ) {
+				out = f.readAll();
+				return !out.isEmpty();
+			}
+		}
+		const QByteArray key = rel.toLower().toUtf8();
+		const std::string_view sv( key.constData(), size_t( key.size() ) );
+		for ( const auto & ba2 : ba2s ) {
+			if ( !ba2 )
+				continue;
+			if ( ba2->findFile( sv ) ) {
+				try {
+					BA2File::UCharArray buf;
+					ba2->extractFile( buf, sv );
+					if ( buf.size > 0 ) {
+						out = QByteArray( reinterpret_cast<const char *>( buf.data ), int( buf.size ) );
+						return true;
+					}
+				} catch ( ... ) {
+				}
+			}
+		}
+		return false;
+	}
+
+	// Pass noSRGBExpand=true for diffuse/palette textures so BC1_UNORM_SRGB output never double-darkens!
+	// Cap non-palette textures at <= 256px via DDS mipOffset (64x RAM cut: 40 GB -> < 600 MB in Boston!).
+	std::shared_ptr<DDSTexture16> loadTexture( const QString & texPath, bool noSRGBExpand, bool isPalette = false )
+	{
+		if ( texPath.trimmed().isEmpty() )
+			return {};
+		const QString rel = normalizeRel( texPath, "textures", ".dds" ).toLower();
+		const QString key = rel
+			+ ( noSRGBExpand ? QStringLiteral( "|raw" ) : QStringLiteral( "|lin" ) )
+			+ ( isPalette ? QStringLiteral( "|pal" ) : QString() );
+		auto it = texCache.constFind( key );
+		if ( it != texCache.constEnd() )
+			return it.value();
+		QByteArray bytes;
+		std::shared_ptr<DDSTexture16> tex;
+		if ( readFile( rel, "textures", ".dds", bytes ) && bytes.size() > 128 ) {
+			int mipOffset = 0;
+			const auto * raw = reinterpret_cast<const unsigned char *>( bytes.constData() );
+			if ( !isPalette && std::memcmp( raw, "DDS ", 4 ) == 0 ) {
+				auto le32 = [&]( int off ) -> quint32 {
+					return quint32( raw[off] ) | ( quint32( raw[off + 1] ) << 8 )
+						| ( quint32( raw[off + 2] ) << 16 ) | ( quint32( raw[off + 3] ) << 24 );
+				};
+				const quint32 h = le32( 12 );
+				const quint32 w = le32( 16 );
+				const quint32 mipCount = std::max<quint32>( 1U, le32( 28 ) );
+				quint32 dim = std::max( w, h );
+				while ( dim > 256U && mipOffset + 1 < int( mipCount ) ) {
+					dim >>= 1;
+					mipOffset++;
+				}
+			}
+			try {
+				tex = std::make_shared<DDSTexture16>(
+					raw, size_t( bytes.size() ), mipOffset, noSRGBExpand );
+			} catch ( ... ) {
+				tex.reset();
+			}
+		}
+		texCache.insert( key, tex );
+		return tex;
+	}
+};
+
+// ============================================================================
+// 2. Source Scene Representation + 3D Median-Split BVH
+// ============================================================================
+struct SrcMaterial
+{
+	std::shared_ptr<DDSTexture16> diff;
+	std::shared_ptr<DDSTexture16> nrm;
+	std::shared_ptr<DDSTexture16> spec; // FO4 _s.dds or FO76 _l.dds
+	std::shared_ptr<DDSTexture16> refl; // FO76 _r.dds (optional)
+	std::shared_ptr<DDSTexture16> g2p;
+	std::shared_ptr<DDSTexture16> rmaos; // Wave 123: source .pbrm RMAOS (optional)
+	std::shared_ptr<DDSTexture16> glow;  // Wave 123: source emissive/glow map (optional)
+	// Wave 145B: Deferred texture paths so NifModel is freed BEFORE decoding DDSTexture16s (cuts Boston peak RAM ~3x!)
+	QString tex0Path, tex1Path, texSpecPath, texReflPath, g2pTexPath, texRmaosPath, texGlowPath;
+	bool texLoaded = false;
+	bool g2pFlag = false;
+	float g2pScale = 1.0f;
+	float smoothness = 0.5f;
+	float specMult = 1.0f;
+	bool isFo76Lighting = false;
+	bool isPbrm = false;
+	bool isLegacyMetal = false; // Wave 142B: conservative legacy .BGSM -> metallic heuristic
+	bool isDecal = false;
+	bool isAlphaTest = false; // Wave 137: alpha-cutout pass-through for obj-bakeonly buntings/fire escapes!
+	bool ownEmit = false;
+	Vector3 emitColor = Vector3( 0, 0, 0 );
+	float emitMult = 0.0f;
+	float roughConst = 0.82f;
+	float metalConst = 0.0f;
+	float aoConst = 1.0f;
+	float specWConst = 1.0f;
+	bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+};
+
+struct SrcTri
+{
+	Vector3 p[3];
+	Vector3 n[3];
+	Vector3 b[3]; // dP/du (Bitangent in FO4/FO76 convention, multiplied by normalMap.r)
+	Vector3 t[3]; // dP/dv (Tangent in FO4/FO76 convention, multiplied by normalMap.g)
+	Vector2 uv[3];
+	Vector3 col[3];
+	bool useVCol = false;
+	int matId = 0;
+	int clusterId = -1;  // Wave 145B: source cluster ID for Marmoset Match-by-Name ray isolation
+	quint8 category = 0; // Wave 116+137: 0=Arch, 1=Rock, 2=Prop, 3=BakeOnly (projection-only, never voxelized!)
+	quint64 xespKey = 0; // Wave 135: 0=static, else (parentFormId << 1) | opposite
+	Vector3 bmin, bmax, centroid;
+};
+
+struct BvhNode
+{
+	Vector3 bmin, bmax;
+	int left = -1;
+	int right = -1;
+	int first = 0;
+	int count = 0;
+};
+
+struct TriBvh
+{
+	std::vector<SrcTri> tris;
+	std::vector<int> order;
+	std::vector<BvhNode> nodes;
+
+	static inline float boxDistSq( const Vector3 & p, const Vector3 & bmin, const Vector3 & bmax )
+	{
+		float d2 = 0.0f;
+		for ( int k = 0; k < 3; k++ ) {
+			if ( p[k] < bmin[k] ) { const float d = bmin[k] - p[k]; d2 += d * d; }
+			else if ( p[k] > bmax[k] ) { const float d = p[k] - bmax[k]; d2 += d * d; }
+		}
+		return d2;
+	}
+
+	static inline bool rayBox( const Vector3 & o, const Vector3 & invD, float tMin, float tMax,
+		const Vector3 & bmin, const Vector3 & bmax )
+	{
+		for ( int k = 0; k < 3; k++ ) {
+			const float t0 = ( bmin[k] - o[k] ) * invD[k];
+			const float t1 = ( bmax[k] - o[k] ) * invD[k];
+			const float lo = std::min( t0, t1 );
+			const float hi = std::max( t0, t1 );
+			tMin = std::max( tMin, lo );
+			tMax = std::min( tMax, hi );
+			if ( tMax < tMin )
+				return false;
+		}
+		return true;
+	}
+
+	static inline bool rayTri( const Vector3 & o, const Vector3 & d, float maxT, const SrcTri & tr,
+		float & outT, float & outU, float & outV )
+	{
+		const Vector3 e1 = tr.p[1] - tr.p[0];
+		const Vector3 e2 = tr.p[2] - tr.p[0];
+		const Vector3 h = Vector3::crossproduct( d, e2 );
+		const float a = Vector3::dotproduct( e1, h );
+		if ( std::fabs( a ) < 1e-7f )
+			return false;
+		const float f = 1.0f / a;
+		const Vector3 s = o - tr.p[0];
+		const float u = f * Vector3::dotproduct( s, h );
+		if ( u < -1e-4f || u > 1.0001f )
+			return false;
+		const Vector3 q = Vector3::crossproduct( s, e1 );
+		const float v = f * Vector3::dotproduct( d, q );
+		if ( v < -1e-4f || u + v > 1.0001f )
+			return false;
+		const float t = f * Vector3::dotproduct( e2, q );
+		if ( t < 0.0f || t > maxT )
+			return false;
+		outT = t;
+		outU = qBound( 0.0f, u, 1.0f );
+		outV = qBound( 0.0f, v, 1.0f - outU );
+		return true;
+	}
+
+	static inline Vector3 closestPointOnTri( const Vector3 & p, const SrcTri & tr, float & outU, float & outV )
+	{
+		const Vector3 a = tr.p[0], b = tr.p[1], c = tr.p[2];
+		const Vector3 ab = b - a, ac = c - a, ap = p - a;
+		const float d1 = Vector3::dotproduct( ab, ap );
+		const float d2 = Vector3::dotproduct( ac, ap );
+		if ( d1 <= 0.0f && d2 <= 0.0f ) { outU = 0.0f; outV = 0.0f; return a; }
+
+		const Vector3 bp = p - b;
+		const float d3 = Vector3::dotproduct( ab, bp );
+		const float d4 = Vector3::dotproduct( ac, bp );
+		if ( d3 >= 0.0f && d4 <= d3 ) { outU = 1.0f; outV = 0.0f; return b; }
+
+		const float vc = d1 * d4 - d3 * d2;
+		if ( vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f ) {
+			const float den = d1 - d3;
+			const float v = ( std::fabs( den ) > 1e-12f ) ? qBound( 0.0f, d1 / den, 1.0f ) : 0.0f;
+			outU = v; outV = 0.0f;
+			return a + ab * v;
+		}
+
+		const Vector3 cp = p - c;
+		const float d5 = Vector3::dotproduct( ab, cp );
+		const float d6 = Vector3::dotproduct( ac, cp );
+		if ( d6 >= 0.0f && d5 <= d6 ) { outU = 0.0f; outV = 1.0f; return c; }
+
+		const float vb = d5 * d2 - d1 * d6;
+		if ( vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f ) {
+			const float den = d2 - d6;
+			const float w = ( std::fabs( den ) > 1e-12f ) ? qBound( 0.0f, d2 / den, 1.0f ) : 0.0f;
+			outU = 0.0f; outV = w;
+			return a + ac * w;
+		}
+
+		const float va = d3 * d6 - d5 * d4;
+		if ( va <= 0.0f && ( d4 - d3 ) >= 0.0f && ( d5 - d6 ) >= 0.0f ) {
+			const float den = ( d4 - d3 ) + ( d5 - d6 );
+			const float w = ( std::fabs( den ) > 1e-12f ) ? qBound( 0.0f, ( d4 - d3 ) / den, 1.0f ) : 0.0f;
+			outU = 1.0f - w; outV = w;
+			return b + ( c - b ) * w;
+		}
+
+		const float sum = va + vb + vc;
+		if ( std::fabs( sum ) <= 1e-12f ) {
+			outU = 0.0f; outV = 0.0f;
+			return a;
+		}
+		const float denom = 1.0f / sum;
+		const float v = qBound( 0.0f, vb * denom, 1.0f );
+		const float w = qBound( 0.0f, vc * denom, 1.0f - v );
+		outU = v; outV = w;
+		return a + ab * v + ac * w;
+	}
+
+	int buildNode( int first, int count )
+	{
+		const int idx = int( nodes.size() );
+		nodes.push_back( BvhNode{} );
+		Vector3 lo( 3.4e38f, 3.4e38f, 3.4e38f );
+		Vector3 hi( -3.4e38f, -3.4e38f, -3.4e38f );
+		Vector3 clo( 3.4e38f, 3.4e38f, 3.4e38f );
+		Vector3 chi( -3.4e38f, -3.4e38f, -3.4e38f );
+		for ( int i = 0; i < count; i++ ) {
+			const SrcTri & tr = tris[size_t( order[size_t( first + i )] )];
+			for ( int k = 0; k < 3; k++ ) {
+				lo[k] = std::min( lo[k], tr.bmin[k] );
+				hi[k] = std::max( hi[k], tr.bmax[k] );
+				clo[k] = std::min( clo[k], tr.centroid[k] );
+				chi[k] = std::max( chi[k], tr.centroid[k] );
+			}
+		}
+		nodes[size_t( idx )].bmin = lo;
+		nodes[size_t( idx )].bmax = hi;
+		if ( count <= 6 ) {
+			nodes[size_t( idx )].first = first;
+			nodes[size_t( idx )].count = count;
+			return idx;
+		}
+		const Vector3 ext = chi - clo;
+		int axis = 0;
+		if ( ext[1] > ext[axis] ) axis = 1;
+		if ( ext[2] > ext[axis] ) axis = 2;
+		const int mid = first + count / 2;
+		std::nth_element( order.begin() + first, order.begin() + mid, order.begin() + first + count,
+			[&]( int a, int b ) { return tris[size_t( a )].centroid[axis] < tris[size_t( b )].centroid[axis]; } );
+		const int l = buildNode( first, mid - first );
+		const int r = buildNode( mid, first + count - mid );
+		nodes[size_t( idx )].left = l;
+		nodes[size_t( idx )].right = r;
+		return idx;
+	}
+
+	void build()
+	{
+		order.resize( tris.size() );
+		std::iota( order.begin(), order.end(), 0 );
+		nodes.clear();
+		nodes.reserve( tris.size() * 2 );
+		if ( !tris.empty() )
+			buildNode( 0, int( tris.size() ) );
+	}
+
+	bool intersectRay( const Vector3 & o, const Vector3 & d, float maxT,
+		int & outTri, float & outT, float & outU, float & outV ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		const Vector3 invD(
+			std::fabs( d[0] ) > 1e-12f ? ( 1.0f / d[0] ) : 1e12f,
+			std::fabs( d[1] ) > 1e-12f ? ( 1.0f / d[1] ) : 1e12f,
+			std::fabs( d[2] ) > 1e-12f ? ( 1.0f / d[2] ) : 1e12f );
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		bool hit = false;
+		float bestT = maxT;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			if ( !rayBox( o, invD, 0.0f, bestT, n.bmin, n.bmax ) )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					float t, u, v;
+					if ( rayTri( o, d, bestT, tris[size_t( ti )], t, u, v ) ) {
+						bestT = t;
+						outTri = ti;
+						outT = t;
+						outU = u;
+						outV = v;
+						hit = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+		return hit;
+	}
+
+	// Simplygon-style CastFromOutside inward raycast: starts at inflated outer cage
+	// (P + shellN * outerOffset) and shoots strictly inward along -shellN for t in [0, maxT].
+	// Returns the FIRST (smallest t >= 0) front-facing hit (dot(shellN, srcFaceN) > 0.20),
+	// falling back to the first any-facing inward hit only if no front-facing hit exists.
+	bool intersectRayCastFromOutside( const Vector3 & P, const Vector3 & shellN,
+		float outerOffset, float maxT, int & outTri, float & outU, float & outV,
+		const std::vector<SrcMaterial> * mats = nullptr, bool * outDecalPrio = nullptr,
+		bool outward = false, bool * outBakeOnlyHit = nullptr,
+		int wantCluster = -1, quint64 wantXesp = 0ULL, bool * outIsoHit = nullptr,
+		int * outBlendTri = nullptr, float * outBlendU = nullptr, float * outBlendV = nullptr,
+		float * outBlendAlpha = nullptr ) const
+	{
+		if ( outDecalPrio ) *outDecalPrio = false;
+		if ( outBakeOnlyHit ) *outBakeOnlyHit = false;
+		if ( outIsoHit ) *outIsoHit = false;
+		if ( outBlendTri ) *outBlendTri = -1;
+		if ( outBlendAlpha ) *outBlendAlpha = 0.0f;
+		if ( nodes.empty() )
+			return false;
+		const Vector3 o = outward ? ( P - shellN * outerOffset ) : ( P + shellN * outerOffset );
+		const Vector3 d = outward ? shellN : ( shellN * -1.0f );
+		const Vector3 invD(
+			std::fabs( d[0] ) > 1e-12f ? ( 1.0f / d[0] ) : 1e12f,
+			std::fabs( d[1] ) > 1e-12f ? ( 1.0f / d[1] ) : 1e12f,
+			std::fabs( d[2] ) > 1e-12f ? ( 1.0f / d[2] ) : 1e12f );
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		bool hasFront = false, hasIsoFront = false, hasDecal = false, hasBakeOnly = false, hasAny = false;
+		float bestFrontT = maxT, bestIsoFrontT = maxT, bestDecalT = maxT, bestBakeOnlyT = maxT, bestAnyT = maxT;
+		int fTri = -1, ifTri = -1, dTri = -1, bTri = -1, aTri = -1;
+		float fU = 0, fV = 0, ifU = 0, ifV = 0, dU = 0, dV = 0, bU = 0, bV = 0, aU = 0, aV = 0;
+		int blTri = -1; float blU = 0, blV = 0, blA = 0, bestBlT = maxT;
+		constexpr float kDecalBand = 2.5f;
+		constexpr float kBakeOnlyFrontBand = 40.0f;  // Wave 146: projecting exterior buntings/banners/fire-escapes/signs in front of wall
+		constexpr float kBakeOnlyBehindBand = 12.0f; // Wave 146: recessed boards behind shell without leaking interior rooms
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			const float refFrontT = hasIsoFront ? bestIsoFrontT : bestFrontT;
+			const float extraT = mats ? ( outward ? kBakeOnlyFrontBand : kBakeOnlyBehindBand ) : 0.0f;
+			const float curMaxT = ( hasFront || hasIsoFront ) ? std::min( maxT, refFrontT + extraT ) : maxT;
+			if ( !rayBox( o, invD, 0.0f, curMaxT, n.bmin, n.bmax ) )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					const SrcTri & tr = tris[size_t( ti )];
+					float t, u, v;
+					if ( !rayTri( o, d, curMaxT, tr, t, u, v ) )
+						continue;
+					// Wave 137 + 145B: Alpha-cutout pass-through + Porter-Duff translucent overlay capture
+					if ( mats && tr.matId >= 0 && size_t( tr.matId ) < mats->size() ) {
+						const SrcMaterial & sm = (*mats)[size_t( tr.matId )];
+						if ( ( tr.category == 3 || sm.isDecal ) && sm.isAlphaTest && sm.diff ) {
+							const float hw0 = std::max( 0.0f, 1.0f - u - v );
+							const float su = tr.uv[0][0] * hw0 + tr.uv[1][0] * u + tr.uv[2][0] * v;
+							const float sv = tr.uv[0][1] * hw0 + tr.uv[1][1] * u + tr.uv[2][1] * v;
+							const float alpha = sm.diff->getPixelT( su, sv, 0.0f )[3];
+							if ( alpha <= 0.05f )
+								continue;
+							if ( alpha < 0.95f && outBlendTri ) {
+								if ( t < bestBlT ) {
+									bestBlT = t; blTri = ti; blU = u; blV = v; blA = alpha;
+								}
+								continue;
+							}
+							if ( tr.category == 3 && alpha < 0.5f )
+								continue;
+						}
+					}
+					Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
+					const float fl = fn.length();
+					const float ndot = ( fl > 1e-8f ) ? ( Vector3::dotproduct( shellN, fn ) / fl ) : 0.0f;
+					if ( ndot > 0.20f || ( tr.category == 3 && std::fabs( ndot ) > 0.20f ) ) {
+						if ( tr.category == 3 ) {
+							if ( t < bestBakeOnlyT ) {
+								bestBakeOnlyT = t;
+								bTri = ti; bU = u; bV = v;
+								hasBakeOnly = true;
+							}
+						} else {
+							const bool isDec = ( mats && tr.matId >= 0 && size_t( tr.matId ) < mats->size()
+								&& (*mats)[size_t( tr.matId )].isDecal );
+							if ( isDec && t < bestDecalT ) {
+								bestDecalT = t;
+								dTri = ti; dU = u; dV = v;
+								hasDecal = true;
+							}
+							const bool isoMatch = ( wantCluster >= 0 && tr.clusterId == wantCluster && tr.xespKey == wantXesp );
+							if ( isoMatch && t < bestIsoFrontT ) {
+								bestIsoFrontT = t;
+								ifTri = ti; ifU = u; ifV = v;
+								hasIsoFront = true;
+							}
+							if ( t < bestFrontT ) {
+								bestFrontT = t;
+								fTri = ti; fU = u; fV = v;
+								hasFront = true;
+							}
+						}
+					}
+					if ( !hasFront && !hasIsoFront && t < bestAnyT ) {
+						bestAnyT = t;
+						aTri = ti; aU = u; aV = v;
+						hasAny = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+		const bool useIso = hasIsoFront;
+		const float effFrontT = useIso ? bestIsoFrontT : bestFrontT;
+		const bool anyFront = hasIsoFront || hasFront;
+		if ( outBlendTri && blTri >= 0 && ( !anyFront || bestBlT <= effFrontT + kDecalBand ) ) {
+			*outBlendTri = blTri;
+			if ( outBlendU ) *outBlendU = blU;
+			if ( outBlendV ) *outBlendV = blV;
+			if ( outBlendAlpha ) *outBlendAlpha = blA;
+		}
+		// Wave 139 + 146: BakeOnly (category == 3: buntings, fire escapes, signs, plywood boards) gets asymmetric
+		// exterior reach (+40u in front of wall for protruding balcony buntings/awnings, -12u behind shell for recessed
+		// window boards without leaking interior rooms), while standard isDecal stays at +/-2.5u!
+		const float bakeFrontDelta = outward ? ( bestBakeOnlyT - effFrontT ) : ( effFrontT - bestBakeOnlyT );
+		if ( hasBakeOnly && ( !anyFront || ( bakeFrontDelta >= -kBakeOnlyBehindBand && bakeFrontDelta <= kBakeOnlyFrontBand ) ) ) {
+			if ( outDecalPrio && anyFront )
+				*outDecalPrio = true;
+			if ( outBakeOnlyHit )
+				*outBakeOnlyHit = true;
+			outTri = bTri; outU = bU; outV = bV;
+			return true;
+		}
+		// Wave 131: Marmoset Decal Priority — prefer Decal within +/-2.5u of wall!
+		if ( hasDecal && ( !anyFront || bestDecalT <= effFrontT + kDecalBand ) ) {
+			if ( outDecalPrio && anyFront && dTri != ( useIso ? ifTri : fTri ) && bestDecalT >= effFrontT - kDecalBand )
+				*outDecalPrio = true;
+			outTri = dTri; outU = dU; outV = dV;
+			return true;
+		}
+		if ( useIso ) {
+			if ( outIsoHit ) *outIsoHit = true;
+			outTri = ifTri; outU = ifU; outV = ifV;
+			return true;
+		}
+		if ( hasFront ) {
+			outTri = fTri; outU = fU; outV = fV;
+			return true;
+		}
+		if ( hasAny ) { outTri = aTri; outU = aU; outV = aV; return true; }
+		return false;
+	}
+
+	// Wave 120: Zero-allocation early-out occlusion raycast for hemisphere visibility & exterior AO.
+	bool intersectAnyHit( const Vector3 & o, const Vector3 & d, float tMin, float tMax ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		const Vector3 invD(
+			std::fabs( d[0] ) > 1e-12f ? ( 1.0f / d[0] ) : 1e12f,
+			std::fabs( d[1] ) > 1e-12f ? ( 1.0f / d[1] ) : 1e12f,
+			std::fabs( d[2] ) > 1e-12f ? ( 1.0f / d[2] ) : 1e12f );
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			if ( !rayBox( o, invD, tMin, tMax, n.bmin, n.bmax ) )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const SrcTri & tr = tris[size_t( order[size_t( n.first + i )] )];
+					float t, u, v;
+					if ( rayTri( o, d, tMax, tr, t, u, v ) && t >= tMin )
+						return true;
+				}
+			} else if ( sp + 2 <= 64 ) {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+		return false;
+	}
+
+	// Wave 142A: Closest-hit distance query (<= tMax) for smooth distance-falloff AO & bent normals.
+	bool intersectClosestDist( const Vector3 & o, const Vector3 & d, float tMin, float tMax, float & outDist ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		const Vector3 invD(
+			std::fabs( d[0] ) > 1e-12f ? ( 1.0f / d[0] ) : 1e12f,
+			std::fabs( d[1] ) > 1e-12f ? ( 1.0f / d[1] ) : 1e12f,
+			std::fabs( d[2] ) > 1e-12f ? ( 1.0f / d[2] ) : 1e12f );
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		float bestT = tMax;
+		bool hit = false;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			if ( !rayBox( o, invD, tMin, bestT, n.bmin, n.bmax ) )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const SrcTri & tr = tris[size_t( order[size_t( n.first + i )] )];
+					float t, u, v;
+					if ( rayTri( o, d, bestT, tr, t, u, v ) && t >= tMin && t < bestT ) {
+						bestT = t;
+						hit = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+		if ( hit ) outDist = bestT;
+		return hit;
+	}
+
+	// Hermite edge raycast for Dual Contouring: shoots from air toward solid along dir,
+	// returning the first hit point and outward-oriented unit face normal.
+	bool intersectHermiteEdge( const Vector3 & o, const Vector3 & d, const Vector3 & outwardDir,
+		float maxT, Vector3 & outPt, Vector3 & outNrm ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		const Vector3 invD(
+			std::fabs( d[0] ) > 1e-12f ? ( 1.0f / d[0] ) : 1e12f,
+			std::fabs( d[1] ) > 1e-12f ? ( 1.0f / d[1] ) : 1e12f,
+			std::fabs( d[2] ) > 1e-12f ? ( 1.0f / d[2] ) : 1e12f );
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		bool hasOut = false, hasAny = false;
+		float bestOutT = maxT, bestAnyT = maxT;
+		Vector3 oN( 0, 0, 1 ), aN( 0, 0, 1 );
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			const float curMaxT = hasOut ? bestOutT : maxT;
+			if ( !rayBox( o, invD, 0.0f, curMaxT, n.bmin, n.bmax ) )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					const SrcTri & tr = tris[size_t( ti )];
+					float t, u, v;
+					if ( !rayTri( o, d, curMaxT, tr, t, u, v ) )
+						continue;
+					Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
+					const float fl = fn.length();
+					if ( fl <= 1e-8f )
+						continue;
+					fn *= ( 1.0f / fl );
+					const float ndot = Vector3::dotproduct( fn, outwardDir );
+					if ( ndot > 0.05f ) {
+						if ( t < bestOutT ) {
+							bestOutT = t;
+							oN = fn;
+							hasOut = true;
+						}
+					} else if ( !hasOut && t < bestAnyT ) {
+						bestAnyT = t;
+						aN = ( ndot < 0.0f ) ? ( fn * -1.0f ) : fn;
+						hasAny = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+		if ( hasOut ) { outPt = o + d * bestOutT; outNrm = oN; return true; }
+		if ( hasAny ) { outPt = o + d * bestAnyT; outNrm = aN; return true; }
+		return false;
+	}
+
+	// Normal-aligned nearest-triangle fallback: prefers triangles with dot(shellN, srcFaceN) > 0.25
+	// so rays never grab dark undersides or interior beams behind thin exterior walls.
+	bool nearestTriangleFrontBiased( const Vector3 & p, const Vector3 & shellN, float maxDist,
+		int & outTri, float & outU, float & outV ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		const float maxD2 = maxDist * maxDist;
+		float bestFrontD2 = maxD2, bestAnyD2 = maxD2;
+		bool hasFront = false, hasAny = false;
+		int fTri = -1, aTri = -1;
+		float fU = 0, fV = 0, aU = 0, aV = 0;
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			const float pruneD2 = hasFront ? bestFrontD2 : bestAnyD2;
+			if ( boxDistSq( p, n.bmin, n.bmax ) > pruneD2 )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					const SrcTri & tr = tris[size_t( ti )];
+					float u = 0.0f, v = 0.0f;
+					const Vector3 cp = closestPointOnTri( p, tr, u, v );
+					const Vector3 diff = cp - p;
+					const float d2 = Vector3::dotproduct( diff, diff );
+					if ( d2 >= maxD2 )
+						continue;
+					Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
+					const float fl = fn.length();
+					const float ndot = ( fl > 1e-8f ) ? ( Vector3::dotproduct( shellN, fn ) / fl ) : 0.0f;
+					if ( ndot > 0.25f && d2 < bestFrontD2 ) {
+						bestFrontD2 = d2; fTri = ti; fU = u; fV = v; hasFront = true;
+					}
+					if ( d2 < bestAnyD2 ) {
+						bestAnyD2 = d2; aTri = ti; aU = u; aV = v; hasAny = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				const float dl = boxDistSq( p, nodes[size_t( n.left )].bmin, nodes[size_t( n.left )].bmax );
+				const float dr = boxDistSq( p, nodes[size_t( n.right )].bmin, nodes[size_t( n.right )].bmax );
+				if ( dl < dr ) {
+					if ( dr <= pruneD2 ) stack[sp++] = n.right;
+					if ( dl <= pruneD2 ) stack[sp++] = n.left;
+				} else {
+					if ( dl <= pruneD2 ) stack[sp++] = n.left;
+					if ( dr <= pruneD2 ) stack[sp++] = n.right;
+				}
+			}
+		}
+		if ( hasFront ) { outTri = fTri; outU = fU; outV = fV; return true; }
+		if ( hasAny ) { outTri = aTri; outU = aU; outV = aV; return true; }
+		return false;
+	}
+
+	bool nearestTriangle( const Vector3 & p, float maxDist,
+		int & outTri, Vector3 & outPt, float & outU, float & outV, float & outDistSq ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		float bestD2 = maxDist * maxDist;
+		bool found = false;
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			if ( boxDistSq( p, n.bmin, n.bmax ) > bestD2 )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					float u = 0.0f, v = 0.0f;
+					const Vector3 cp = closestPointOnTri( p, tris[size_t( ti )], u, v );
+					const Vector3 diff = cp - p;
+					const float d2 = Vector3::dotproduct( diff, diff );
+					if ( d2 < bestD2 ) {
+						bestD2 = d2;
+						outTri = ti;
+						outPt = cp;
+						outU = u;
+						outV = v;
+						found = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				const float dl = boxDistSq( p, nodes[size_t( n.left )].bmin, nodes[size_t( n.left )].bmax );
+				const float dr = boxDistSq( p, nodes[size_t( n.right )].bmin, nodes[size_t( n.right )].bmax );
+				if ( dl < dr ) {
+					if ( dr <= bestD2 ) stack[sp++] = n.right;
+					if ( dl <= bestD2 ) stack[sp++] = n.left;
+				} else {
+					if ( dl <= bestD2 ) stack[sp++] = n.left;
+					if ( dr <= bestD2 ) stack[sp++] = n.right;
+				}
+			}
+		}
+		outDistSq = bestD2;
+		return found;
+	}
+
+	// Wave 121: visit every triangle whose closest point lies within maxDist of p.
+	template <typename Fn>
+	void forEachTriWithin( const Vector3 & p, float maxDist, Fn && fn ) const
+	{
+		if ( nodes.empty() )
+			return;
+		const float r2 = maxDist * maxDist;
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			if ( boxDistSq( p, n.bmin, n.bmax ) > r2 )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					const SrcTri & tr = tris[size_t( ti )];
+					if ( boxDistSq( p, tr.bmin, tr.bmax ) > r2 )
+						continue;
+					float u = 0.0f, v = 0.0f;
+					const Vector3 diff = closestPointOnTri( p, tr, u, v ) - p;
+					if ( Vector3::dotproduct( diff, diff ) <= r2 )
+						fn( ti );
+				}
+			} else if ( sp + 2 <= 64 ) {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+	}
+};
+
+// ============================================================================
+// 3. Minimal DDS Writers (BC1 / BC5_UNORM / BC5_SNORM with Full Mip Chains)
+// ============================================================================
+static inline void putU32( std::vector<quint8> & out, quint32 v )
+{
+	out.push_back( quint8( v & 0xFF ) );
+	out.push_back( quint8( ( v >> 8 ) & 0xFF ) );
+	out.push_back( quint8( ( v >> 16 ) & 0xFF ) );
+	out.push_back( quint8( ( v >> 24 ) & 0xFF ) );
+}
+
+static inline quint16 pack565( int r, int g, int b )
+{
+	return quint16( ( ( qBound( 0, r, 255 ) >> 3 ) << 11 )
+		| ( ( qBound( 0, g, 255 ) >> 2 ) << 5 )
+		| ( qBound( 0, b, 255 ) >> 3 ) );
+}
+
+static void encodeBc1Block( const quint32 px[16], quint8 out[8] )
+{
+	int minR = 255, minG = 255, minB = 255;
+	int maxR = 0, maxG = 0, maxB = 0;
+	for ( int i = 0; i < 16; i++ ) {
+		const int r = int( ( px[i] >> 16 ) & 0xFF );
+		const int g = int( ( px[i] >> 8 ) & 0xFF );
+		const int b = int( px[i] & 0xFF );
+		minR = std::min( minR, r ); maxR = std::max( maxR, r );
+		minG = std::min( minG, g ); maxG = std::max( maxG, g );
+		minB = std::min( minB, b ); maxB = std::max( maxB, b );
+	}
+	const int insetR = ( maxR - minR ) >> 4;
+	const int insetG = ( maxG - minG ) >> 4;
+	const int insetB = ( maxB - minB ) >> 4;
+	minR = std::min( 255, minR + insetR ); maxR = std::max( 0, maxR - insetR );
+	minG = std::min( 255, minG + insetG ); maxG = std::max( 0, maxG - insetG );
+	minB = std::min( 255, minB + insetB ); maxB = std::max( 0, maxB - insetB );
+
+	quint16 c0 = pack565( maxR, maxG, maxB );
+	quint16 c1 = pack565( minR, minG, minB );
+	if ( c0 < c1 ) std::swap( c0, c1 );
+	auto expand = []( quint16 c, int rgb[3] ) {
+		const int r = ( c >> 11 ) & 31, g = ( c >> 5 ) & 63, b = c & 31;
+		rgb[0] = ( r << 3 ) | ( r >> 2 );
+		rgb[1] = ( g << 2 ) | ( g >> 4 );
+		rgb[2] = ( b << 3 ) | ( b >> 2 );
+	};
+	int pal[4][3];
+	expand( c0, pal[0] );
+	expand( c1, pal[1] );
+	if ( c0 == c1 ) {
+		for ( int k = 0; k < 3; k++ ) { pal[2][k] = pal[0][k]; pal[3][k] = pal[0][k]; }
+	} else {
+		for ( int k = 0; k < 3; k++ ) {
+			pal[2][k] = ( 2 * pal[0][k] + pal[1][k] + 1 ) / 3;
+			pal[3][k] = ( pal[0][k] + 2 * pal[1][k] + 1 ) / 3;
+		}
+	}
+	quint32 bits = 0;
+	for ( int i = 0; i < 16; i++ ) {
+		const int r = int( ( px[i] >> 16 ) & 0xFF );
+		const int g = int( ( px[i] >> 8 ) & 0xFF );
+		const int b = int( px[i] & 0xFF );
+		int best = 0, bestD = INT_MAX;
+		for ( int k = 0; k < 4; k++ ) {
+			const int dr = r - pal[k][0], dg = g - pal[k][1], db = b - pal[k][2];
+			const int d = dr * dr + dg * dg + db * db;
+			if ( d < bestD ) { bestD = d; best = k; }
+		}
+		bits |= quint32( best ) << ( 2 * i );
+	}
+	out[0] = quint8( c0 & 0xFF ); out[1] = quint8( c0 >> 8 );
+	out[2] = quint8( c1 & 0xFF ); out[3] = quint8( c1 >> 8 );
+	out[4] = quint8( bits & 0xFF ); out[5] = quint8( ( bits >> 8 ) & 0xFF );
+	out[6] = quint8( ( bits >> 16 ) & 0xFF ); out[7] = quint8( ( bits >> 24 ) & 0xFF );
+}
+
+static void encodeBc4BlockUnorm( const quint8 px[16], quint8 out[8] )
+{
+	quint8 lo = 255, hi = 0;
+	for ( int i = 0; i < 16; i++ ) {
+		lo = std::min( lo, px[i] );
+		hi = std::max( hi, px[i] );
+	}
+	out[0] = hi;
+	out[1] = lo;
+	quint8 pal[8];
+	pal[0] = hi;
+	pal[1] = lo;
+	if ( hi > lo ) {
+		for ( int k = 0; k < 6; k++ )
+			pal[2 + k] = quint8( ( ( 6 - k ) * int( hi ) + ( 1 + k ) * int( lo ) + 3 ) / 7 );
+	} else {
+		for ( int k = 0; k < 6; k++ )
+			pal[2 + k] = hi;
+	}
+	quint64 bits = 0;
+	for ( int i = 0; i < 16; i++ ) {
+		int best = 0, bestD = 9999;
+		for ( int k = 0; k < 8; k++ ) {
+			const int d = std::abs( int( px[i] ) - int( pal[k] ) );
+			if ( d < bestD ) { bestD = d; best = k; }
+		}
+		bits |= quint64( best ) << ( 3 * i );
+	}
+	for ( int k = 0; k < 6; k++ )
+		out[2 + k] = quint8( ( bits >> ( 8 * k ) ) & 0xFF );
+}
+
+static void encodeBc4BlockSnorm( const qint8 px[16], quint8 out[8] )
+{
+	int lo = 127, hi = -127;
+	for ( int i = 0; i < 16; i++ ) {
+		const int v = qBound( -127, int( px[i] ), 127 );
+		lo = std::min( lo, v );
+		hi = std::max( hi, v );
+	}
+	out[0] = quint8( qint8( hi ) );
+	out[1] = quint8( qint8( lo ) );
+	int pal[8];
+	pal[0] = hi;
+	pal[1] = lo;
+	if ( hi > lo ) {
+		for ( int k = 0; k < 6; k++ ) {
+			const int num = ( 6 - k ) * hi + ( 1 + k ) * lo;
+			pal[2 + k] = ( num >= 0 ) ? ( ( num + 3 ) / 7 ) : ( ( num - 3 ) / 7 );
+		}
+	} else {
+		for ( int k = 0; k < 6; k++ )
+			pal[2 + k] = hi;
+	}
+	quint64 bits = 0;
+	for ( int i = 0; i < 16; i++ ) {
+		const int v = qBound( -127, int( px[i] ), 127 );
+		int best = 0, bestD = 9999;
+		for ( int k = 0; k < 8; k++ ) {
+			const int d = std::abs( v - pal[k] );
+			if ( d < bestD ) { bestD = d; best = k; }
+		}
+		bits |= quint64( best ) << ( 3 * i );
+	}
+	for ( int k = 0; k < 6; k++ )
+		out[2 + k] = quint8( ( bits >> ( 8 * k ) ) & 0xFF );
+}
+
+static bool writeDdsDx10( const QString & path, int w, int h, quint32 dxgiFmt, int blockBytes,
+	const std::vector<std::vector<quint8>> & mipData )
+{
+	QFileInfo fi( path );
+	QDir().mkpath( fi.absolutePath() );
+	QFile f( path );
+	if ( !f.open( QIODevice::WriteOnly ) )
+		return false;
+	std::vector<quint8> hdr;
+	hdr.reserve( 148 );
+	hdr.push_back( 'D' ); hdr.push_back( 'D' ); hdr.push_back( 'S' ); hdr.push_back( ' ' );
+	putU32( hdr, 124 );
+	putU32( hdr, 0x000A1007U );
+	putU32( hdr, quint32( h ) );
+	putU32( hdr, quint32( w ) );
+	putU32( hdr, quint32( std::max( 1, ( w + 3 ) / 4 ) * std::max( 1, ( h + 3 ) / 4 ) * blockBytes ) );
+	putU32( hdr, 0 );
+	putU32( hdr, quint32( mipData.size() ) );
+	for ( int i = 0; i < 11; i++ ) putU32( hdr, 0 );
+	putU32( hdr, 32 );
+	putU32( hdr, 4 );
+	hdr.push_back( 'D' ); hdr.push_back( 'X' ); hdr.push_back( '1' ); hdr.push_back( '0' );
+	for ( int i = 0; i < 5; i++ ) putU32( hdr, 0 );
+	putU32( hdr, 0x00401008U );
+	for ( int i = 0; i < 4; i++ ) putU32( hdr, 0 );
+	putU32( hdr, dxgiFmt );
+	putU32( hdr, 3 );
+	putU32( hdr, 0 );
+	putU32( hdr, 1 );
+	putU32( hdr, 0 );
+	if ( f.write( reinterpret_cast<const char *>( hdr.data() ), qint64( hdr.size() ) ) != qint64( hdr.size() ) )
+		return false;
+	for ( const auto & m : mipData ) {
+		if ( f.write( reinterpret_cast<const char *>( m.data() ), qint64( m.size() ) ) != qint64( m.size() ) )
+			return false;
+	}
+	return true;
+}
+
+// Wave 123 + 145B: Chart-aware coverage-masked mipmap downsampling (with optional linear-space sRGB filtering
+// so distant _d.dds / _e.dds mips never darken!) + 3-pass gutter dilation per mip level.
+static void downsampleArgbMasked( const std::vector<quint32> & src, const std::vector<quint8> * srcCov,
+	int cw, int ch, std::vector<quint32> & dst, std::vector<quint8> & dstCov, int nw, int nh, bool srgb = false )
+{
+	static const std::array<float, 256> kSrgbToLin = []() {
+		std::array<float, 256> lut{};
+		for ( int i = 0; i < 256; i++ ) {
+			const float c = float( i ) * ( 1.0f / 255.0f );
+			lut[size_t( i )] = ( c <= 0.04045f ) ? ( c / 12.92f ) : std::pow( ( c + 0.055f ) / 1.055f, 2.4f );
+		}
+		return lut;
+	}();
+	auto linToSrgbByte = []( float v ) -> quint32 {
+		v = qBound( 0.0f, v, 1.0f );
+		const float s = ( v <= 0.0031308f ) ? ( v * 12.92f ) : ( 1.055f * std::pow( v, 1.0f / 2.4f ) - 0.055f );
+		return quint32( qBound( 0, int( s * 255.0f + 0.5f ), 255 ) );
+	};
+	dst.resize( static_cast<size_t>( nw ) * static_cast<size_t>( nh ) );
+	dstCov.assign( static_cast<size_t>( nw ) * static_cast<size_t>( nh ), 0 );
+	const bool useMask = ( srcCov != nullptr && srcCov->size() == static_cast<size_t>( cw ) * static_cast<size_t>( ch ) );
+	for ( int y = 0; y < nh; y++ ) {
+		for ( int x = 0; x < nw; x++ ) {
+			int r = 0, g = 0, b = 0, a = 0, n = 0;
+			int rAll = 0, gAll = 0, bAll = 0, aAll = 0;
+			float lr = 0.0f, lg = 0.0f, lb = 0.0f, lrAll = 0.0f, lgAll = 0.0f, lbAll = 0.0f;
+			for ( int dy = 0; dy < 2; dy++ ) {
+				const int sy = std::min( ch - 1, y * 2 + dy );
+				for ( int dx = 0; dx < 2; dx++ ) {
+					const int sx = std::min( cw - 1, x * 2 + dx );
+					const size_t si = size_t( sy ) * size_t( cw ) + size_t( sx );
+					const quint32 p = src[si];
+					const int pa = int( ( p >> 24 ) & 0xFF );
+					const int pr = int( ( p >> 16 ) & 0xFF );
+					const int pg = int( ( p >> 8 ) & 0xFF );
+					const int pb = int( p & 0xFF );
+					aAll += pa;
+					if ( srgb ) {
+						lrAll += kSrgbToLin[size_t( pr )]; lgAll += kSrgbToLin[size_t( pg )]; lbAll += kSrgbToLin[size_t( pb )];
+					} else {
+						rAll += pr; gAll += pg; bAll += pb;
+					}
+					if ( !useMask || (*srcCov)[si] ) {
+						a += pa;
+						if ( srgb ) {
+							lr += kSrgbToLin[size_t( pr )]; lg += kSrgbToLin[size_t( pg )]; lb += kSrgbToLin[size_t( pb )];
+						} else {
+							r += pr; g += pg; b += pb;
+						}
+						n++;
+					}
+				}
+			}
+			const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
+			if ( n > 0 ) {
+				if ( srgb ) {
+					const float invN = 1.0f / float( n );
+					dst[di] = ( quint32( ( a + n / 2 ) / n ) << 24 )
+						| ( linToSrgbByte( lr * invN ) << 16 )
+						| ( linToSrgbByte( lg * invN ) << 8 )
+						| linToSrgbByte( lb * invN );
+				} else {
+					dst[di] = ( quint32( ( a + n / 2 ) / n ) << 24 )
+						| ( quint32( ( r + n / 2 ) / n ) << 16 )
+						| ( quint32( ( g + n / 2 ) / n ) << 8 )
+						| quint32( ( b + n / 2 ) / n );
+				}
+				dstCov[di] = 1;
+			} else {
+				if ( srgb ) {
+					dst[di] = ( quint32( ( aAll + 2 ) / 4 ) << 24 )
+						| ( linToSrgbByte( lrAll * 0.25f ) << 16 )
+						| ( linToSrgbByte( lgAll * 0.25f ) << 8 )
+						| linToSrgbByte( lbAll * 0.25f );
+				} else {
+					dst[di] = ( quint32( ( aAll + 2 ) / 4 ) << 24 )
+						| ( quint32( ( rAll + 2 ) / 4 ) << 16 )
+						| ( quint32( ( gAll + 2 ) / 4 ) << 8 )
+						| quint32( ( bAll + 2 ) / 4 );
+				}
+			}
+		}
+	}
+	if ( useMask && nw > 1 && nh > 1 ) {
+		std::vector<quint8> filled = dstCov;
+		for ( int pass = 0; pass < 3; pass++ ) {
+			std::vector<quint8> nextFilled = filled;
+			bool any = false;
+			for ( int y = 0; y < nh; y++ ) {
+				for ( int x = 0; x < nw; x++ ) {
+					const size_t i = size_t( y ) * size_t( nw ) + size_t( x );
+					if ( filled[i] ) continue;
+					int a = 0, r = 0, g = 0, b = 0, n = 0;
+					const int offs[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+					for ( const auto & o : offs ) {
+						const int sx = x + o[0], sy = y + o[1];
+						if ( sx < 0 || sx >= nw || sy < 0 || sy >= nh ) continue;
+						const size_t j = size_t( sy ) * size_t( nw ) + size_t( sx );
+						if ( !filled[j] ) continue;
+						const quint32 p = dst[j];
+						a += int( ( p >> 24 ) & 0xFF ); r += int( ( p >> 16 ) & 0xFF );
+						g += int( ( p >> 8 ) & 0xFF ); b += int( p & 0xFF ); n++;
+					}
+					if ( n > 0 ) {
+						dst[i] = ( quint32( ( a + n / 2 ) / n ) << 24 )
+							| ( quint32( ( r + n / 2 ) / n ) << 16 )
+							| ( quint32( ( g + n / 2 ) / n ) << 8 )
+							| quint32( ( b + n / 2 ) / n );
+						nextFilled[i] = 1;
+						any = true;
+					}
+				}
+			}
+			filled.swap( nextFilled );
+			if ( !any ) break;
+		}
+	}
+}
+
+static bool writeDdsBc1( const QString & path, int w, int h, const std::vector<quint32> & argb, bool srgb,
+	const std::vector<quint8> * covered = nullptr )
+{
+	std::vector<std::vector<quint8>> mips;
+	std::vector<quint32> cur = argb;
+	std::vector<quint8> curCov;
+	if ( covered && covered->size() == argb.size() ) curCov = *covered;
+	int cw = w, ch = h;
+	while ( true ) {
+		const int bw = std::max( 1, ( cw + 3 ) / 4 );
+		const int bh = std::max( 1, ( ch + 3 ) / 4 );
+		std::vector<quint8> blk( static_cast<size_t>( bw ) * static_cast<size_t>( bh ) * 8 );
+		for ( int by = 0; by < bh; by++ ) {
+			for ( int bx = 0; bx < bw; bx++ ) {
+				quint32 tile[16];
+				for ( int dy = 0; dy < 4; dy++ ) {
+					const int sy = std::min( ch - 1, by * 4 + dy );
+					for ( int dx = 0; dx < 4; dx++ ) {
+						const int sx = std::min( cw - 1, bx * 4 + dx );
+						tile[dy * 4 + dx] = cur[size_t( sy ) * size_t( cw ) + size_t( sx )];
+					}
+				}
+				encodeBc1Block( tile, blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 8 );
+			}
+		}
+		mips.push_back( std::move( blk ) );
+		if ( cw <= 1 && ch <= 1 )
+			break;
+		const int nw = std::max( 1, cw / 2 );
+		const int nh = std::max( 1, ch / 2 );
+		std::vector<quint32> next;
+		std::vector<quint8> nextCov;
+		downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh, srgb );
+		cur.swap( next );
+		if ( !curCov.empty() ) curCov.swap( nextCov );
+		cw = nw; ch = nh;
+	}
+	return writeDdsDx10( path, w, h, srgb ? 72U : 71U, 8, mips );
+}
+
+// Wave 123: BC3_UNORM (DXT5) encoder for packed RGBA RMAOS maps (8B BC4 alpha + 8B BC1 RGB)
+[[maybe_unused]] static bool writeDdsBc3( const QString & path, int w, int h, const std::vector<quint32> & argb,
+	const std::vector<quint8> * covered = nullptr )
+{
+	std::vector<std::vector<quint8>> mips;
+	std::vector<quint32> cur = argb;
+	std::vector<quint8> curCov;
+	if ( covered && covered->size() == argb.size() ) curCov = *covered;
+	int cw = w, ch = h;
+	while ( true ) {
+		const int bw = std::max( 1, ( cw + 3 ) / 4 );
+		const int bh = std::max( 1, ( ch + 3 ) / 4 );
+		std::vector<quint8> blk( static_cast<size_t>( bw ) * static_cast<size_t>( bh ) * 16 );
+		for ( int by = 0; by < bh; by++ ) {
+			for ( int bx = 0; bx < bw; bx++ ) {
+				quint32 tile[16];
+				quint8 alpha[16];
+				for ( int dy = 0; dy < 4; dy++ ) {
+					const int sy = std::min( ch - 1, by * 4 + dy );
+					for ( int dx = 0; dx < 4; dx++ ) {
+						const int sx = std::min( cw - 1, bx * 4 + dx );
+						const quint32 p = cur[size_t( sy ) * size_t( cw ) + size_t( sx )];
+						tile[dy * 4 + dx] = p;
+						alpha[dy * 4 + dx] = quint8( ( p >> 24 ) & 0xFF );
+					}
+				}
+				quint8 * dst = blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 16;
+				encodeBc4BlockUnorm( alpha, dst );
+				encodeBc1Block( tile, dst + 8 );
+			}
+		}
+		mips.push_back( std::move( blk ) );
+		if ( cw <= 1 && ch <= 1 )
+			break;
+		const int nw = std::max( 1, cw / 2 );
+		const int nh = std::max( 1, ch / 2 );
+		std::vector<quint32> next;
+		std::vector<quint8> nextCov;
+		downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh );
+		cur.swap( next );
+		if ( !curCov.empty() ) curCov.swap( nextCov );
+		cw = nw; ch = nh;
+	}
+	return writeDdsDx10( path, w, h, 77U, 16, mips ); // DXGI_FORMAT_BC3_UNORM (77)
+}
+
+// Wave 141A + 145B + 146: Multi-threaded deterministic BC7_UNORM / BC7_UNORM_SRGB (DXGI 98 / 99, 1.0 B/px)
+// for unified .pbrm v6 _n.dds (NormalBent), dense LOD8 _d.dds (BaseColorSrgb), and _rmaos.dds (LinearRgba)!
+enum class Bc7Kind { NormalBent, BaseColorSrgb, LinearRgba };
+
+static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<quint32> & argb,
+	const std::vector<quint8> * covered = nullptr, Bc7Kind kind = Bc7Kind::NormalBent )
+{
+	const bool srgb = ( kind == Bc7Kind::BaseColorSrgb );
+	const bool renormDisk = ( kind == Bc7Kind::NormalBent );
+	std::vector<std::vector<quint8>> mips;
+	std::vector<quint32> cur = argb;
+	std::vector<quint8> curCov;
+	if ( covered && covered->size() == argb.size() ) curCov = *covered;
+	int cw = w, ch = h;
+	static constexpr int kNormWt[4] = { 2, 2, 1, 1 };
+	static constexpr int kColorWt[4] = { 2, 3, 1, 2 };
+	static constexpr int kLinearWt[4] = { 2, 2, 2, 1 };
+	const int * wt = ( kind == Bc7Kind::BaseColorSrgb ) ? kColorWt
+		: ( kind == Bc7Kind::LinearRgba ) ? kLinearWt : kNormWt;
+	const unsigned int nThreads = std::max( 1U, std::min( 8U, std::thread::hardware_concurrency() ) );
+	while ( true ) {
+		const int bw = std::max( 1, ( cw + 3 ) / 4 );
+		const int bh = std::max( 1, ( ch + 3 ) / 4 );
+		std::vector<quint8> blk( static_cast<size_t>( bw ) * static_cast<size_t>( bh ) * 16 );
+		auto encBand = [&]( int by0, int by1 ) {
+			for ( int by = by0; by < by1; by++ ) {
+				for ( int bx = 0; bx < bw; bx++ ) {
+					uint8_t tile[16][4];
+					for ( int dy = 0; dy < 4; dy++ ) {
+						const int sy = std::min( ch - 1, by * 4 + dy );
+						for ( int dx = 0; dx < 4; dx++ ) {
+							const int sx = std::min( cw - 1, bx * 4 + dx );
+							const quint32 p = cur[size_t( sy ) * size_t( cw ) + size_t( sx )];
+							tile[dy * 4 + dx][0] = uint8_t( ( p >> 16 ) & 0xFF );
+							tile[dy * 4 + dx][1] = uint8_t( ( p >> 8 ) & 0xFF );
+							tile[dy * 4 + dx][2] = uint8_t( p & 0xFF );
+							tile[dy * 4 + dx][3] = uint8_t( ( p >> 24 ) & 0xFF );
+						}
+					}
+					LodgenBc7::encodeBlock( tile, wt, blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 16 );
+				}
+			}
+		};
+		if ( nThreads <= 1U || bh < 16 ) {
+			encBand( 0, bh );
+		} else {
+			std::vector<std::thread> workers;
+			const unsigned int nt = std::min<unsigned int>( nThreads, unsigned( bh ) );
+			workers.reserve( nt );
+			for ( unsigned int i = 0; i < nt; i++ ) {
+				const int by0 = int( ( size_t( bh ) * i ) / nt );
+				const int by1 = int( ( size_t( bh ) * ( i + 1 ) ) / nt );
+				workers.emplace_back( encBand, by0, by1 );
+			}
+			for ( auto & th : workers ) th.join();
+		}
+		mips.push_back( std::move( blk ) );
+		if ( cw <= 1 && ch <= 1 )
+			break;
+		const int nw = std::max( 1, cw / 2 );
+		const int nh = std::max( 1, ch / 2 );
+		std::vector<quint32> next;
+		std::vector<quint8> nextCov;
+		downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh, srgb );
+		if ( renormDisk ) {
+			// Wave 142C: Clamp/renormalize both RG (normal) and BA (bent normal) inside unit disk at every mip!
+			auto clampDiskPair = []( quint8 & c0, quint8 & c1 ) {
+				float x = float( c0 ) * ( 2.0f / 255.0f ) - 1.0f;
+				float y = float( c1 ) * ( 2.0f / 255.0f ) - 1.0f;
+				const float l2 = x * x + y * y;
+				if ( l2 > 0.99f ) {
+					const float inv = std::sqrt( 0.99f / l2 );
+					x *= inv; y *= inv;
+					c0 = quint8( qBound( 0, int( ( x * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+					c1 = quint8( qBound( 0, int( ( y * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+				}
+			};
+			for ( quint32 & p : next ) {
+				quint8 r = quint8( ( p >> 16 ) & 0xFF );
+				quint8 g = quint8( ( p >> 8 ) & 0xFF );
+				quint8 b = quint8( p & 0xFF );
+				quint8 a = quint8( ( p >> 24 ) & 0xFF );
+				clampDiskPair( r, g );
+				clampDiskPair( b, a );
+				p = ( quint32( a ) << 24 ) | ( quint32( r ) << 16 ) | ( quint32( g ) << 8 ) | quint32( b );
+			}
+		}
+		cur.swap( next );
+		if ( !curCov.empty() ) curCov.swap( nextCov );
+		cw = nw; ch = nh;
+	}
+	return writeDdsDx10( path, w, h, srgb ? 99U : 98U, 16, mips ); // DXGI_FORMAT_BC7_UNORM_SRGB (99) / BC7_UNORM (98)
+}
+
+static bool writeDdsBc5( const QString & path, int w, int h,
+	const std::vector<quint8> & chR, const std::vector<quint8> & chG, bool snorm,
+	const std::vector<quint8> * covered = nullptr )
+{
+	std::vector<std::vector<quint8>> mips;
+	std::vector<quint8> curR = chR, curG = chG;
+	std::vector<quint8> curCov;
+	if ( covered && covered->size() == chR.size() ) curCov = *covered;
+	int cw = w, ch = h;
+	while ( true ) {
+		const int bw = std::max( 1, ( cw + 3 ) / 4 );
+		const int bh = std::max( 1, ( ch + 3 ) / 4 );
+		std::vector<quint8> blk( static_cast<size_t>( bw ) * static_cast<size_t>( bh ) * 16 );
+		for ( int by = 0; by < bh; by++ ) {
+			for ( int bx = 0; bx < bw; bx++ ) {
+				quint8 * dst = blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 16;
+				if ( snorm ) {
+					qint8 tr[16], tg[16];
+					for ( int dy = 0; dy < 4; dy++ ) {
+						const int sy = std::min( ch - 1, by * 4 + dy );
+						for ( int dx = 0; dx < 4; dx++ ) {
+							const int sx = std::min( cw - 1, bx * 4 + dx );
+							const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
+							const float fx = float( curR[idx] ) * ( 2.0f / 255.0f ) - 1.0f;
+							const float fy = float( curG[idx] ) * ( 2.0f / 255.0f ) - 1.0f;
+							tr[dy * 4 + dx] = qint8( qBound( -127, int( std::lround( fx * 127.0f ) ), 127 ) );
+							tg[dy * 4 + dx] = qint8( qBound( -127, int( std::lround( fy * 127.0f ) ), 127 ) );
+						}
+					}
+					encodeBc4BlockSnorm( tr, dst );
+					encodeBc4BlockSnorm( tg, dst + 8 );
+				} else {
+					quint8 tr[16], tg[16];
+					for ( int dy = 0; dy < 4; dy++ ) {
+						const int sy = std::min( ch - 1, by * 4 + dy );
+						for ( int dx = 0; dx < 4; dx++ ) {
+							const int sx = std::min( cw - 1, bx * 4 + dx );
+							const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
+							tr[dy * 4 + dx] = curR[idx];
+							tg[dy * 4 + dx] = curG[idx];
+						}
+					}
+					encodeBc4BlockUnorm( tr, dst );
+					encodeBc4BlockUnorm( tg, dst + 8 );
+				}
+			}
+		}
+		mips.push_back( std::move( blk ) );
+		if ( cw <= 1 && ch <= 1 )
+			break;
+		const int nw = std::max( 1, cw / 2 );
+		const int nh = std::max( 1, ch / 2 );
+		std::vector<quint8> nR( static_cast<size_t>( nw ) * static_cast<size_t>( nh ) );
+		std::vector<quint8> nG( static_cast<size_t>( nw ) * static_cast<size_t>( nh ) );
+		std::vector<quint8> nextCov( static_cast<size_t>( nw ) * static_cast<size_t>( nh ), 0 );
+		const bool useMask = !curCov.empty();
+		for ( int y = 0; y < nh; y++ ) {
+			for ( int x = 0; x < nw; x++ ) {
+				int sr = 0, sg = 0, n = 0, srAll = 0, sgAll = 0;
+				for ( int dy = 0; dy < 2; dy++ ) {
+					const int sy = std::min( ch - 1, y * 2 + dy );
+					for ( int dx = 0; dx < 2; dx++ ) {
+						const int sx = std::min( cw - 1, x * 2 + dx );
+						const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
+						srAll += curR[idx]; sgAll += curG[idx];
+						if ( !useMask || curCov[idx] ) { sr += curR[idx]; sg += curG[idx]; n++; }
+					}
+				}
+				const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
+				if ( n > 0 ) {
+					nR[di] = quint8( ( sr + n / 2 ) / n );
+					nG[di] = quint8( ( sg + n / 2 ) / n );
+					nextCov[di] = 1;
+				} else {
+					nR[di] = quint8( ( srAll + 2 ) / 4 );
+					nG[di] = quint8( ( sgAll + 2 ) / 4 );
+				}
+			}
+		}
+		if ( useMask && nw > 1 && nh > 1 ) {
+			std::vector<quint8> filled = nextCov;
+			for ( int pass = 0; pass < 3; pass++ ) {
+				std::vector<quint8> nf = filled;
+				bool any = false;
+				for ( int y = 0; y < nh; y++ ) {
+					for ( int x = 0; x < nw; x++ ) {
+						const size_t i = size_t( y ) * size_t( nw ) + size_t( x );
+						if ( filled[i] ) continue;
+						int sr = 0, sg = 0, n = 0;
+						const int offs[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+						for ( const auto & o : offs ) {
+							const int sx = x + o[0], sy = y + o[1];
+							if ( sx < 0 || sx >= nw || sy < 0 || sy >= nh ) continue;
+							const size_t j = size_t( sy ) * size_t( nw ) + size_t( sx );
+							if ( !filled[j] ) continue;
+							sr += nR[j]; sg += nG[j]; n++;
+						}
+						if ( n > 0 ) {
+							nR[i] = quint8( ( sr + n / 2 ) / n );
+							nG[i] = quint8( ( sg + n / 2 ) / n );
+							nf[i] = 1; any = true;
+						}
+					}
+				}
+				filled.swap( nf );
+				if ( !any ) break;
+			}
+		}
+		curR.swap( nR ); curG.swap( nG );
+		if ( useMask ) curCov.swap( nextCov );
+		cw = nw; ch = nh;
+	}
+	return writeDdsDx10( path, w, h, snorm ? 84U : 83U, 16, mips ); // BC5_SNORM (84) / BC5_UNORM (83)
+}
+
+// ============================================================================
+// 4. NIF World-Transform Loader (FO4 bs_ver=130 & FO76 bs_ver=155)
+// ============================================================================
+static Transform worldTransformOf( const NifModel & nif, int block )
+{
+	std::vector<int> chain;
+	int cur = block;
+	for ( int guard = 0; cur >= 0 && guard < 64; guard++ ) {
+		chain.push_back( cur );
+		cur = nif.getParent( cur );
+	}
+	Transform xf;
+	for ( int i = int( chain.size() ) - 1; i >= 0; i-- ) {
+		const QModelIndex idx = nif.getBlockIndex( chain[size_t( i )] );
+		if ( !idx.isValid() )
+			continue;
+		const QModelIndex iT = nif.getIndex( idx, "Translation" );
+		const QModelIndex iR = nif.getIndex( idx, "Rotation" );
+		const QModelIndex iS = nif.getIndex( idx, "Scale" );
+		if ( !iT.isValid() && !iR.isValid() && !iS.isValid() )
+			continue;
+		Transform loc;
+		if ( iT.isValid() ) loc.translation = nif.get<Vector3>( iT );
+		if ( iR.isValid() ) loc.rotation = nif.get<Matrix>( iR );
+		if ( iS.isValid() ) loc.scale = nif.get<float>( iS );
+		xf = xf * loc;
+	}
+	return xf;
+}
+
+static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
+	std::vector<SrcMaterial> & materials, TriBvh & bvh,
+	quint32 & outHeaderVer, quint32 & outUserVer, quint32 & outBsVer, QString * error,
+	Vector3 * outFirstShapeOrigin = nullptr, int * outSidecarPbrm = nullptr )
+{
+	if ( outSidecarPbrm ) *outSidecarPbrm = 0;
+	NifModel nif;
+	if ( !nif.loadFromFile( nifPath ) ) {
+		if ( error ) *error = QString( "failed to load input NIF: %1" ).arg( nifPath );
+		return false;
+	}
+	outHeaderVer = nif.getVersionNumber();
+	outUserVer = nif.getUserVersion();
+	outBsVer = nif.getBSVersion();
+	bool capturedOrigin = false;
+
+	QHash<QString, int> matMap;
+	struct MatDesc {
+		QString tex0, tex1, texSpecOrL, texRefl, g2pTex, texRmaos, texGlow;
+		bool g2pFlag = false, isFo76L = false, isPbrm = false, isLegacyMetal = false, isDecal = false, isAlphaTest = false, ownEmit = false;
+		float g2pScale = 1.0f, smooth = 0.5f, specMult = 1.0f;
+		Vector3 emitColor = Vector3( 0, 0, 0 );
+		float emitMult = 0.0f;
+		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
+		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+	};
+	auto getOrAddMat = [&]( const MatDesc & md ) -> int {
+		const QString key = md.tex0.toLower() + QChar( '|' ) + md.tex1.toLower() + QChar( '|' )
+			+ md.texSpecOrL.toLower() + QChar( '|' ) + md.texRefl.toLower()
+			+ QChar( '|' ) + ( md.g2pFlag ? md.g2pTex.toLower() : QString() )
+			+ QChar( '|' ) + md.texRmaos.toLower() + QChar( '|' ) + md.texGlow.toLower()
+			+ QString( "|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10" )
+				.arg( md.g2pFlag ? 1 : 0 ).arg( double( md.g2pScale ), 0, 'f', 3 )
+				.arg( double( md.smooth ), 0, 'f', 2 ).arg( md.isFo76L ? 1 : 0 )
+				.arg( md.isPbrm ? 1 : 0 ).arg( md.isLegacyMetal ? 1 : 0 )
+				.arg( md.isDecal ? 1 : 0 ).arg( md.isAlphaTest ? 1 : 0 )
+				.arg( md.ownEmit ? 1 : 0 ).arg( double( md.emitMult ), 0, 'f', 2 );
+		auto it = matMap.constFind( key );
+		if ( it != matMap.constEnd() )
+			return it.value();
+		SrcMaterial m;
+		// Wave 145B: Store paths only during loadSourceNif so NifModel is freed BEFORE DDSTexture16 decoding!
+		m.tex0Path = md.tex0;
+		m.tex1Path = md.tex1;
+		m.texSpecPath = md.texSpecOrL;
+		m.texReflPath = md.texRefl;
+		m.texRmaosPath = md.texRmaos;
+		m.texGlowPath = md.texGlow;
+		m.g2pFlag = md.g2pFlag;
+		m.g2pScale = md.g2pScale;
+		if ( md.g2pFlag && !md.g2pTex.isEmpty() )
+			m.g2pTexPath = md.g2pTex;
+		m.smoothness = qBound( 0.05f, md.smooth, 1.0f );
+		m.specMult = qBound( 0.0f, md.specMult, 2.0f );
+		m.isFo76Lighting = md.isFo76L;
+		m.isPbrm = md.isPbrm;
+		m.isLegacyMetal = md.isLegacyMetal;
+		m.isDecal = md.isDecal;
+		m.isAlphaTest = md.isAlphaTest;
+		m.ownEmit = md.ownEmit;
+		m.emitColor = md.emitColor;
+		m.emitMult = md.emitMult;
+		m.roughConst = md.roughConst;
+		m.metalConst = md.metalConst;
+		m.aoConst = md.aoConst;
+		m.specWConst = md.specWConst;
+		m.ovRough = md.ovRough;
+		m.ovMetal = md.ovMetal;
+		m.ovAo = md.ovAo;
+		m.ovSpecW = md.ovSpecW;
+		const int id = int( materials.size() );
+		materials.push_back( std::move( m ) );
+		matMap.insert( key, id );
+		return id;
+	};
+
+	// FO76 BSShaderCRC32 constants for non-BGSM Shader Property Data
+	constexpr quint32 kCrcGreyscaleToPalette = 0x3D62E764U; // Greyscale_To_PaletteColor
+	constexpr quint32 kCrcVertexColors = 0x8F8A3D58U;       // Vertex_Colors
+
+	const int nb = nif.getBlockCount();
+	for ( int b = 0; b < nb; b++ ) {
+		const QModelIndex iShape = nif.getBlockIndex( b );
+		if ( !nif.isNiBlock( iShape, "BSTriShape" ) && !nif.isNiBlock( iShape, "BSSubIndexTriShape" )
+			&& !nif.isNiBlock( iShape, "BSMeshLODTriShape" ) )
+			continue;
+		if ( ( nif.get<quint32>( iShape, "Flags" ) & 1U ) != 0 )
+			continue;
+		const QString shapeNameLo = nif.get<QString>( iShape, "Name" ).toLower();
+		const quint8 shapeCat = shapeNameLo.contains( QLatin1String( "-bakeonly" ) ) ? 3
+			: shapeNameLo.contains( QLatin1String( "-rock" ) ) ? 1
+			: shapeNameLo.contains( QLatin1String( "-prop" ) ) ? 2 : 0;
+		const bool shapeHasAlpha = shapeNameLo.contains( QLatin1String( "-at" ) )
+			|| nif.getBlockIndex( nif.getLink( iShape, "Alpha Property" ) ).isValid();
+		quint64 shapeXespKey = 0;
+		{
+			const int xPos = shapeNameLo.indexOf( QLatin1String( "|xesp_" ) );
+			if ( xPos >= 0 ) {
+				const QString tail = shapeNameLo.mid( xPos + 6 );
+				const int uPos = tail.indexOf( QChar( '_' ) );
+				if ( uPos > 0 ) {
+					bool okId = false, okOpp = false;
+					const quint32 parentId = tail.left( uPos ).toUInt( &okId, 16 );
+					const int opp = tail.mid( uPos + 1, 1 ).toInt( &okOpp );
+					if ( okId && parentId != 0 )
+						shapeXespKey = ( quint64( parentId ) << 1 ) | quint64( ( okOpp && opp != 0 ) ? 1ULL : 0ULL );
+				}
+			}
+		}
+		const int shLink = nif.getLink( iShape, "Shader Property" );
+		const QModelIndex iShader = nif.getBlockIndex( shLink );
+		if ( !iShader.isValid() || !nif.isNiBlock( iShader, "BSLightingShaderProperty" ) )
+			continue;
+
+		QString matPath = nif.get<QString>( iShader, "Name" ).trimmed();
+		QString tex0, tex1, tex2, tex3, texSpec, texFo76Refl, texFo76Light, texRmaos;
+		bool g2pFlag = false;
+		bool useVCol = false;
+		bool ownEmit = false;
+		bool isPbrmMat = false;
+		float g2pScale = 1.0f;
+		float smooth = 0.5f;
+		float specMult = 1.0f;
+		Vector3 emitColor( 0, 0, 0 );
+		float emitMult = 0.0f;
+		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
+		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+
+		const QModelIndex iSPData = ( outBsVer >= 155U ) ? nif.getIndex( iShader, "Shader Property Data" ) : QModelIndex();
+		const QModelIndex iPropRoot = iSPData.isValid() ? iSPData : iShader;
+
+		if ( outBsVer >= 155U && iSPData.isValid() ) {
+			const auto sf1Arr = nif.getArray<quint32>( iSPData, "SF1" );
+			const auto sf2Arr = nif.getArray<quint32>( iSPData, "SF2" );
+			for ( quint32 crc : sf1Arr ) {
+				if ( crc == kCrcGreyscaleToPalette ) g2pFlag = true;
+			}
+			for ( quint32 crc : sf2Arr ) {
+				if ( crc == kCrcVertexColors ) useVCol = true;
+			}
+		} else {
+			const quint32 sf1 = nif.get<quint32>( iShader, "Shader Flags 1" );
+			g2pFlag = ( sf1 & ( 1U << 4 ) ) != 0;
+			ownEmit = ( sf1 & ( 1U << 22 ) ) != 0;
+			useVCol = ( nif.get<quint32>( iShader, "Shader Flags 2" ) & 0x20U ) != 0;
+			if ( ownEmit ) {
+				const Color3 ec = nif.get<Color3>( iShader, "Emissive Color" );
+				emitColor = Vector3( ec.red(), ec.green(), ec.blue() );
+				emitMult = nif.get<float>( iShader, "Emissive Multiple" );
+				if ( !std::isfinite( emitMult ) || emitMult < 0.0f ) emitMult = 0.0f;
+			}
+		}
+		g2pScale = nif.get<float>( iPropRoot, "Grayscale to Palette Scale" );
+		if ( !std::isfinite( g2pScale ) || g2pScale < 0.0f ) g2pScale = 1.0f;
+		smooth = nif.get<float>( iPropRoot, "Smoothness" );
+		if ( !std::isfinite( smooth ) || smooth <= 0.0f ) smooth = 0.5f;
+		specMult = nif.get<float>( iPropRoot, "Specular Strength" );
+		if ( !std::isfinite( specMult ) || specMult <= 0.0f ) specMult = 1.0f;
+
+		const QModelIndex iTexSet = nif.getBlockIndex( nif.getLink( iPropRoot, "Texture Set" ) );
+		if ( iTexSet.isValid() ) {
+			const QModelIndex iArr = nif.getIndex( iTexSet, "Textures" );
+			const int nt = iArr.isValid() ? nif.rowCount( iArr ) : 0;
+			if ( nt > 0 ) tex0 = nif.get<QString>( nif.index( 0, 0, iArr ) );
+			if ( nt > 1 ) tex1 = nif.get<QString>( nif.index( 1, 0, iArr ) );
+			if ( nt > 2 ) tex2 = nif.get<QString>( nif.index( 2, 0, iArr ) );
+			if ( nt > 3 ) tex3 = nif.get<QString>( nif.index( 3, 0, iArr ) );
+			if ( nt > 7 ) texSpec = nif.get<QString>( nif.index( 7, 0, iArr ) );
+			if ( outBsVer >= 155U ) {
+				if ( nt > 9 ) texFo76Refl = nif.get<QString>( nif.index( 9, 0, iArr ) );
+				if ( nt > 10 ) texFo76Light = nif.get<QString>( nif.index( 10, 0, iArr ) );
+			}
+		}
+
+		bool skipMat = false;
+		bool matIsDecal = false;
+		if ( iShader.isValid() && nif.blockInherits( iShader, "BSLightingShaderProperty" ) ) {
+			const quint32 sf1Dec = nif.get<quint32>( iShader, "Shader Flags 1" );
+			if ( ( sf1Dec & ( ( 1U << 26 ) | ( 1U << 27 ) ) ) != 0 )
+				matIsDecal = true;
+		}
+		auto applyPbrmMat = [&]( const PbrmMaterial & pm ) {
+			isPbrmMat = true;
+			if ( pm.baseColor.enabled && pm.baseColor.pathValid ) tex0 = pm.baseColor.lookupPath;
+			if ( pm.normal.enabled && pm.normal.pathValid ) tex1 = pm.normal.lookupPath;
+			if ( pm.rmaos.enabled && pm.rmaos.pathValid ) texRmaos = pm.rmaos.lookupPath;
+			if ( pm.emissive.enabled && pm.emissive.pathValid ) {
+				tex2 = pm.emissive.lookupPath;
+				ownEmit = true;
+				emitColor = Vector3( pm.emissiveRGB[0], pm.emissiveRGB[1], pm.emissiveRGB[2] );
+				emitMult = std::max( 0.0f, pm.emissiveIntensity );
+			}
+			roughConst = pm.roughness; ovRough = pm.overrideRoughness;
+			metalConst = pm.metallic;  ovMetal = pm.overrideMetallic;
+			aoConst = pm.ao;           ovAo = pm.overrideAo;
+			specWConst = pm.specularWeight; ovSpecW = pm.overrideSpecularWeight;
+		};
+		if ( matPath.endsWith( QLatin1String( ".pbrm" ), Qt::CaseInsensitive ) ) {
+			QByteArray pbytes;
+			if ( assets.readFile( matPath, "materials", ".pbrm", pbytes ) ) {
+				const PbrmMaterial pm = pbrmParse( pbytes );
+				if ( pm.ok && !pm.unsupported )
+					applyPbrmMat( pm );
+			}
+		} else if ( matPath.endsWith( QLatin1String( ".bgsm" ), Qt::CaseInsensitive ) ) {
+			// Wave 141A: Sidecar .pbrm discovery — prefer modded sidecar .pbrm over vanilla .bgsm
+			// so modded OpenPBR buildings and vanilla BGSM buildings mix onto 1 unified .pbrm v6 chunk atlas!
+			bool loadedSidecar = false;
+			const QString sidecarPath = matPath.left( matPath.size() - 5 ) + QStringLiteral( ".pbrm" );
+			QByteArray pbytes;
+			if ( assets.readFile( sidecarPath, "materials", ".pbrm", pbytes ) ) {
+				const PbrmMaterial pm = pbrmParse( pbytes );
+				if ( pm.ok && !pm.unsupported ) {
+					applyPbrmMat( pm );
+					loadedSidecar = true;
+					if ( outSidecarPbrm ) (*outSidecarPbrm)++;
+				}
+			}
+			QByteArray mbytes;
+			if ( !loadedSidecar && assets.readFile( matPath, "materials", ".bgsm", mbytes ) ) {
+				ShaderMaterial sm( mbytes );
+				if ( sm.isValid() ) {
+					const QString matLo = matPath.toLower();
+					const bool isOpeningDecal = ( shapeCat == 3 )
+						|| matLo.contains( QLatin1String( "window" ) )
+						|| matLo.contains( QLatin1String( "door" ) )
+						|| matLo.contains( QLatin1String( "shutter" ) )
+						|| matLo.contains( QLatin1String( "glass" ) );
+					// Wave 129+132: keep architectural window/door decal BGSMs (e.g. WindowFrameDecal01.BGSM)
+					// so Museum of Freedom & townhouse windows bake cleanly into LOD8/LOD16 atlases!
+					matIsDecal = matIsDecal || sm.hasDecal();
+					if ( sm.hasAlphaBlend() || ( sm.hasDecal() && !isOpeningDecal ) )
+						skipMat = true;
+					// ShaderMaterial::textures() slot order:
+					// [0]=diffuse, [1]=normal, [2]=FO4 specular (_s), [3]=greyscale (_g),
+					// [6]=FO76 reflectivity (_r), [7]=FO76 lighting (_l)
+					const QStringList & t = sm.textures();
+					if ( t.size() > 0 && !t[0].isEmpty() ) tex0 = t[0];
+					if ( t.size() > 1 && !t[1].isEmpty() ) tex1 = t[1];
+					if ( t.size() > 2 && !t[2].isEmpty() ) texSpec = t[2];
+					if ( t.size() > 3 && !t[3].isEmpty() ) tex3 = t[3];
+					if ( outBsVer >= 155U ) {
+						if ( t.size() > 6 && !t[6].isEmpty() ) texFo76Refl = t[6];
+						if ( t.size() > 7 && !t[7].isEmpty() ) texFo76Light = t[7];
+					}
+					g2pFlag = sm.hasGrayscaleToPaletteColor();
+					g2pScale = sm.grayscaleToPaletteScale();
+					smooth = sm.smoothness();
+					specMult = sm.specularStrength();
+				}
+			}
+		}
+		if ( skipMat || tex0.trimmed().isEmpty() )
+			continue;
+		const bool isFo76L = ( outBsVer >= 155U && !texFo76Light.isEmpty() );
+		bool isLegacyMetal = false;
+		if ( !isPbrmMat ) {
+			const QString mp = ( matPath + QChar( ' ' ) + tex0 ).toLower();
+			const bool nonMetal = mp.contains( QLatin1String( "brick" ) ) || mp.contains( QLatin1String( "wood" ) )
+				|| mp.contains( QLatin1String( "concrete" ) ) || mp.contains( QLatin1String( "plaster" ) )
+				|| mp.contains( QLatin1String( "stone" ) ) || mp.contains( QLatin1String( "dirt" ) )
+				|| mp.contains( QLatin1String( "asphalt" ) ) || mp.contains( QLatin1String( "glass" ) );
+			if ( !nonMetal ) {
+				isLegacyMetal = mp.contains( QLatin1String( "metal" ) ) || mp.contains( QLatin1String( "steel" ) )
+					|| mp.contains( QLatin1String( "wroughtiron" ) ) || mp.contains( QLatin1String( "castiron" ) )
+					|| mp.contains( QLatin1String( "_iron" ) ) || mp.contains( QLatin1String( "chrome" ) )
+					|| mp.contains( QLatin1String( "vertibird" ) ) || mp.contains( QLatin1String( "aluminum" ) )
+					|| mp.contains( QLatin1String( "corrugated" ) ) || mp.contains( QLatin1String( "tinroof" ) )
+					|| mp.contains( QLatin1String( "tincan" ) ) || mp.contains( QLatin1String( "sheetmetal" ) )
+					|| mp.contains( QLatin1String( "industrial" ) ) || mp.contains( QLatin1String( "generator" ) )
+					|| mp.contains( QLatin1String( "pipe" ) ) || mp.contains( QLatin1String( "tank" ) )
+					|| mp.contains( QLatin1String( "machinery" ) );
+			}
+		}
+		MatDesc md;
+		md.tex0 = tex0; md.tex1 = tex1;
+		md.texSpecOrL = isFo76L ? texFo76Light : texSpec;
+		md.texRefl = texFo76Refl; md.g2pTex = tex3;
+		md.texRmaos = texRmaos; md.texGlow = ownEmit ? tex2 : QString();
+		md.g2pFlag = g2pFlag; md.g2pScale = g2pScale;
+		md.smooth = smooth; md.specMult = specMult;
+		md.isFo76L = isFo76L; md.isPbrm = isPbrmMat; md.isLegacyMetal = isLegacyMetal; md.isDecal = matIsDecal || ( shapeCat == 3 );
+		md.isAlphaTest = shapeHasAlpha;
+		md.ownEmit = ownEmit; md.emitColor = emitColor; md.emitMult = emitMult;
+		md.roughConst = roughConst; md.metalConst = metalConst;
+		md.aoConst = aoConst; md.specWConst = specWConst;
+		md.ovRough = ovRough; md.ovMetal = ovMetal; md.ovAo = ovAo; md.ovSpecW = ovSpecW;
+		const int matId = getOrAddMat( md );
+
+		const QModelIndex iVD = nif.getIndex( iShape, "Vertex Data" );
+		const int nv = int( nif.get<quint32>( iShape, "Num Vertices" ) );
+		if ( nv < 3 || !iVD.isValid() )
+			continue;
+		const QVector<Triangle> tris = nif.getArray<Triangle>( nif.getIndex( iShape, "Triangles" ) );
+		if ( tris.isEmpty() )
+			continue;
+
+		const BSVertexDesc vdesc = nif.get<BSVertexDesc>( iShape, "Vertex Desc" );
+		const bool fullPrec = ( ( vdesc.Value() >> 44 ) & 0x400 ) != 0;
+		const QModelIndex row0 = nif.index( 0, 0, iVD );
+		const bool hasUv = nif.getIndex( row0, "UV" ).isValid();
+		const bool hasNrm = nif.getIndex( row0, "Normal" ).isValid();
+		const bool hasTan = nif.getIndex( row0, "Tangent" ).isValid();
+		const bool hasBitX = nif.getIndex( row0, "Bitangent X" ).isValid();
+		const bool hasCol = nif.getIndex( row0, "Vertex Colors" ).isValid();
+		const Transform xf = worldTransformOf( nif, b );
+		if ( outFirstShapeOrigin && !capturedOrigin ) {
+			const QModelIndex iT = nif.getIndex( iShape, "Translation" );
+			if ( iT.isValid() ) {
+				*outFirstShapeOrigin = nif.get<Vector3>( iT );
+				capturedOrigin = true;
+			}
+		}
+
+		std::vector<Vector3> pos( static_cast<size_t>( nv ) );
+		std::vector<Vector3> nrm( static_cast<size_t>( nv ), Vector3( 0, 0, 1 ) );
+		std::vector<Vector3> bitan( static_cast<size_t>( nv ), Vector3( 1, 0, 0 ) ); // dP/du
+		std::vector<Vector3> tang( static_cast<size_t>( nv ), Vector3( 0, 1, 0 ) );  // dP/dv
+		std::vector<Vector2> uv( static_cast<size_t>( nv ), Vector2( 0, 0 ) );
+		std::vector<Vector3> col( static_cast<size_t>( nv ), Vector3( 1, 1, 1 ) );
+
+		for ( int v = 0; v < nv; v++ ) {
+			const QModelIndex row = nif.index( v, 0, iVD );
+			const Vector3 lp = fullPrec ? nif.get<Vector3>( row, "Vertex" ) : Vector3( nif.get<HalfVector3>( row, "Vertex" ) );
+			pos[size_t( v )] = xf * lp;
+			if ( hasUv ) uv[size_t( v )] = Vector2( nif.get<HalfVector2>( row, "UV" ) );
+			if ( hasNrm ) {
+				Vector3 wn = xf.rotation * Vector3( nif.get<ByteVector3>( row, "Normal" ) );
+				if ( wn.length() > 1e-6f ) wn.normalize(); else wn = Vector3( 0, 0, 1 );
+				nrm[size_t( v )] = wn;
+			}
+			if ( hasTan ) {
+				Vector3 wt = xf.rotation * Vector3( nif.get<ByteVector3>( row, "Tangent" ) );
+				if ( wt.length() > 1e-6f ) wt.normalize();
+				tang[size_t( v )] = wt;
+			}
+			if ( hasBitX ) {
+				Vector3 wb = xf.rotation * Vector3( nif.get<float>( row, "Bitangent X" ),
+					nif.get<float>( row, "Bitangent Y" ), nif.get<float>( row, "Bitangent Z" ) );
+				if ( wb.length() > 1e-6f ) wb.normalize();
+				bitan[size_t( v )] = wb;
+			} else if ( hasTan ) {
+				bitan[size_t( v )] = Vector3::crossproduct( tang[size_t( v )], nrm[size_t( v )] );
+				if ( bitan[size_t( v )].length() > 1e-6f ) bitan[size_t( v )].normalize();
+			}
+			if ( hasCol && useVCol ) {
+				const Color4 c = Color4( nif.get<ByteColor4>( row, "Vertex Colors" ) );
+				col[size_t( v )] = Vector3( c.red(), c.green(), c.blue() );
+			}
+		}
+
+		for ( const Triangle & t : tris ) {
+			const int c0 = t.v1(), c1 = t.v2(), c2 = t.v3();
+			if ( c0 >= nv || c1 >= nv || c2 >= nv )
+				continue;
+			const Vector3 & p0 = pos[size_t( c0 )];
+			const Vector3 & p1 = pos[size_t( c1 )];
+			const Vector3 & p2 = pos[size_t( c2 )];
+			if ( !isFiniteVec3( p0 ) || !isFiniteVec3( p1 ) || !isFiniteVec3( p2 ) )
+				continue;
+			const Vector3 crossE = Vector3::crossproduct( p1 - p0, p2 - p0 );
+			if ( Vector3::dotproduct( crossE, crossE ) <= 1e-10f )
+				continue; // Drop zero-area / degenerate source triangles
+			SrcTri st;
+			st.p[0] = p0; st.p[1] = p1; st.p[2] = p2;
+			st.n[0] = nrm[size_t( c0 )]; st.n[1] = nrm[size_t( c1 )]; st.n[2] = nrm[size_t( c2 )];
+			st.b[0] = bitan[size_t( c0 )]; st.b[1] = bitan[size_t( c1 )]; st.b[2] = bitan[size_t( c2 )];
+			st.t[0] = tang[size_t( c0 )]; st.t[1] = tang[size_t( c1 )]; st.t[2] = tang[size_t( c2 )];
+			st.uv[0] = uv[size_t( c0 )]; st.uv[1] = uv[size_t( c1 )]; st.uv[2] = uv[size_t( c2 )];
+			st.col[0] = col[size_t( c0 )]; st.col[1] = col[size_t( c1 )]; st.col[2] = col[size_t( c2 )];
+			st.useVCol = hasCol && useVCol;
+			st.matId = matId;
+			st.category = shapeCat;
+			st.xespKey = shapeXespKey;
+			for ( int k = 0; k < 3; k++ ) {
+				st.bmin[k] = std::min( p0[k], std::min( p1[k], p2[k] ) );
+				st.bmax[k] = std::max( p0[k], std::max( p1[k], p2[k] ) );
+				st.centroid[k] = ( p0[k] + p1[k] + p2[k] ) * ( 1.0f / 3.0f );
+			}
+			bvh.tris.push_back( st );
+		}
+	}
+	if ( bvh.tris.empty() ) {
+		if ( error ) *error = QStringLiteral( "no solid textured triangles found in input NIF" );
+		return false;
+	}
+	bvh.build();
+	return true;
+}
+
+// ============================================================================
+// 5. Stage 1 & 2: Voxelization + Exterior 6-Connected BFS + Surface Nets
+// ============================================================================
+struct ShellMesh
+{
+	std::vector<Vector3> pos;
+	std::vector<Vector3> nrm;
+	std::vector<Vector3> bitan; // dP/du -> written to Bitangent X/Y/Z (normalMap.r)
+	std::vector<Vector3> tang;  // dP/dv -> written to Tangent (normalMap.g)
+	std::vector<Vector2> uv;
+	std::vector<float> ao; // Wave 120: per-vertex short-range exterior AO in [0.68, 1.0]
+	std::vector<Vector3> cageNrm; // Wave 131: continuous smooth pre-crease cage normals for CastFromOutside!
+	std::vector<unsigned int> idx;
+};
+
+static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
+	int & outNx, int & outNy, int & outNz, ShellMesh & shell, QString * error,
+	int maxGridAxis = 376, int closeRadius = 0,
+	bool enableRayFill = false,
+	const std::function<bool( float, float, float & )> * terrainZFn = nullptr,
+	float skirtMargin = 0.0f,
+	quint64 * rayFilledOut = nullptr,
+	quint64 * skirtCappedOut = nullptr,
+	quint64 * skirtOverhangSkippedOut = nullptr,
+	unsigned int maxThreads = 0,
+	float waterZ = -1e30f,
+	quint64 * skirtWaterSkippedOut = nullptr )
+{
+	Vector3 bmin( 3.4e38f, 3.4e38f, 3.4e38f );
+	Vector3 bmax( -3.4e38f, -3.4e38f, -3.4e38f );
+	for ( const SrcTri & tr : bvh.tris ) {
+		for ( int k = 0; k < 3; k++ ) {
+			bmin[k] = std::min( bmin[k], tr.bmin[k] );
+			bmax[k] = std::max( bmax[k], tr.bmax[k] );
+		}
+	}
+	const Vector3 span = bmax - bmin;
+	if ( !isFiniteVec3( span ) || !std::isfinite( voxelSize ) || voxelSize <= 0.0f ) {
+		if ( error ) *error = QStringLiteral( "non-finite source bounds or voxelSize" );
+		return false;
+	}
+	const float maxSpan = std::max( span[0], std::max( span[1], span[2] ) );
+	if ( !( maxSpan > 1e-3f ) ) {
+		if ( error ) *error = QStringLiteral( "degenerate zero-span source geometry" );
+		return false;
+	}
+	const float minVoxForCap = maxSpan / float( std::max( 32, maxGridAxis ) );
+	if ( voxelSize < minVoxForCap )
+		voxelSize = minVoxForCap;
+
+	const int cr = std::max( 0, closeRadius );
+	const int pad = cr + 2;
+	const int nx = std::max( 8, int( std::ceil( span[0] / voxelSize ) ) + 2 * pad + 1 );
+	const int ny = std::max( 8, int( std::ceil( span[1] / voxelSize ) ) + 2 * pad + 1 );
+	const int nz = std::max( 8, int( std::ceil( span[2] / voxelSize ) ) + 2 * pad + 1 );
+	outNx = nx; outNy = ny; outNz = nz;
+	const Vector3 origin = bmin - Vector3( voxelSize * float( pad ), voxelSize * float( pad ), voxelSize * float( pad ) );
+
+	const size_t totalVox = size_t( nx ) * size_t( ny ) * size_t( nz );
+	std::vector<quint8> grid( totalVox, 0 );
+	auto vid = [&]( int x, int y, int z ) -> size_t {
+		return ( size_t( z ) * size_t( ny ) + size_t( y ) ) * size_t( nx ) + size_t( x );
+	};
+
+	// Uncapped conservative triangle voxelization (step <= 0.5*voxelSize) so large tris never leak BFS!
+	const float invV = 1.0f / voxelSize;
+	const int maxSteps = std::max( nx, std::max( ny, nz ) ) * 2;
+	for ( const SrcTri & tr : bvh.tris ) {
+		const Vector3 e1 = tr.p[1] - tr.p[0];
+		const Vector3 e2 = tr.p[2] - tr.p[0];
+		const float l1 = e1.length() * invV;
+		const float l2 = e2.length() * invV;
+		const float l3 = ( tr.p[2] - tr.p[1] ).length() * invV;
+		const int steps = std::max( 1, std::min( maxSteps, int( std::ceil( std::max( l1, std::max( l2, l3 ) ) * 2.0f ) ) ) );
+		const float invS = 1.0f / float( steps );
+		for ( int i = 0; i <= steps; i++ ) {
+			const float u = float( i ) * invS;
+			for ( int j = 0; j <= steps - i; j++ ) {
+				const float v = float( j ) * invS;
+				const Vector3 p = tr.p[0] + e1 * u + e2 * v;
+				const int vx = qBound( 1, int( std::floor( ( p[0] - origin[0] ) * invV ) ), nx - 2 );
+				const int vy = qBound( 1, int( std::floor( ( p[1] - origin[1] ) * invV ) ), ny - 2 );
+				const int vz = qBound( 1, int( std::floor( ( p[2] - origin[2] ) * invV ) ), nz - 2 );
+				grid[vid( vx, vy, vz )] = 1;
+			}
+		}
+	}
+
+	// Save original surface voxels so Stage 1c NEVER erases real wall/window/step voxels!
+	const std::vector<quint8> origSurf = grid;
+
+	// Wave 116C Stage 1a: 6-Direction Ray-Enclosure Solid Interior Fill (O(totalVox) prefix scan).
+	// Any voxel with solid above (+Z) AND solid in >= 3 of the 4 horizontal rays (+/-X, +/-Y) — or
+	// all 4 horizontal rays — is strictly interior! Seals wide open doorways, broken windows, and
+	// open building bottoms without bridging exterior porches or alleys.
+	if ( enableRayFill ) {
+		std::vector<quint8> rayMask( totalVox, 0 );
+		// bit 0: +Z, bit 1: -X, bit 2: +X, bit 3: -Y, bit 4: +Y
+		for ( int y = 1; y < ny - 1; y++ ) {
+			for ( int x = 1; x < nx - 1; x++ ) {
+				bool seen = false;
+				for ( int z = nz - 2; z >= 1; z-- ) {
+					const size_t idx = vid( x, y, z );
+					if ( grid[idx] ) seen = true;
+					else if ( seen ) rayMask[idx] |= 1U;
+				}
+			}
+		}
+		for ( int z = 1; z < nz - 1; z++ ) {
+			for ( int y = 1; y < ny - 1; y++ ) {
+				const size_t rowBase = ( size_t( z ) * size_t( ny ) + size_t( y ) ) * size_t( nx );
+				bool seen = false;
+				for ( int x = 1; x < nx - 1; x++ ) {
+					const size_t idx = rowBase + size_t( x );
+					if ( grid[idx] ) seen = true;
+					else if ( seen ) rayMask[idx] |= 2U;
+				}
+				seen = false;
+				for ( int x = nx - 2; x >= 1; x-- ) {
+					const size_t idx = rowBase + size_t( x );
+					if ( grid[idx] ) seen = true;
+					else if ( seen ) rayMask[idx] |= 4U;
+				}
+			}
+		}
+		for ( int z = 1; z < nz - 1; z++ ) {
+			for ( int x = 1; x < nx - 1; x++ ) {
+				bool seen = false;
+				for ( int y = 1; y < ny - 1; y++ ) {
+					const size_t idx = vid( x, y, z );
+					if ( grid[idx] ) seen = true;
+					else if ( seen ) rayMask[idx] |= 8U;
+				}
+				seen = false;
+				for ( int y = ny - 2; y >= 1; y-- ) {
+					const size_t idx = vid( x, y, z );
+					if ( grid[idx] ) seen = true;
+					else if ( seen ) rayMask[idx] |= 16U;
+				}
+			}
+		}
+		quint64 filled = 0;
+		for ( size_t i = 0; i < totalVox; i++ ) {
+			if ( grid[i] ) continue;
+			const quint8 m = rayMask[i];
+			const int h = int( ( m >> 1 ) & 1U ) + int( ( m >> 2 ) & 1U )
+				+ int( ( m >> 3 ) & 1U ) + int( ( m >> 4 ) & 1U );
+			if ( ( ( m & 1U ) && h >= 3 ) || h == 4 ) {
+				grid[i] = 1;
+				filled++;
+			}
+		}
+		if ( rayFilledOut ) *rayFilledOut += filled;
+	}
+
+	// Wave 116C + Wave 119: Terrain Foundation Skirt Seal (seals open building bottoms down to
+	// terrainZ - skirtMargin ONLY for columns near ground level: worldMinZ <= tz + 256u, so
+	// cantilevered skyscraper overhangs like Mass Fusion & elevated highways NEVER extrude skirts!)
+	if ( terrainZFn && *terrainZFn ) {
+		quint64 capped = 0, skippedOverhang = 0, skippedWater = 0;
+		for ( int y = 1; y < ny - 1; y++ ) {
+			const float wy = origin[1] + ( float( y ) + 0.5f ) * voxelSize;
+			for ( int x = 1; x < nx - 1; x++ ) {
+				int minZ = nz;
+				for ( int z = 1; z < nz - 1; z++ ) {
+					if ( grid[vid( x, y, z )] ) { minZ = z; break; }
+				}
+				if ( minZ >= nz ) continue;
+				const float wx = origin[0] + ( float( x ) + 0.5f ) * voxelSize;
+				float tz = 0.0f;
+				if ( (*terrainZFn)( wx, wy, tz ) ) {
+					// Wave 145B: Skip foundation skirts over water (Charles River / ocean piers & bridges!)
+					if ( waterZ > -1e20f && tz < waterZ - 16.0f ) {
+						skippedWater++;
+						continue;
+					}
+					const float worldMinZ = origin[2] + ( float( minZ ) + 0.5f ) * voxelSize;
+					if ( worldMinZ <= tz + 256.0f ) {
+						const float floorWorld = ( waterZ > -1e20f ) ? std::max( tz - skirtMargin, waterZ ) : ( tz - skirtMargin );
+						const int zFloor = qBound( 1, int( std::floor( ( floorWorld - origin[2] ) * invV ) ), nz - 2 );
+						if ( zFloor < minZ ) {
+							for ( int z = zFloor; z < minZ; z++ )
+								grid[vid( x, y, z )] = 1;
+							capped++;
+						}
+					} else {
+						skippedOverhang++;
+					}
+				}
+			}
+		}
+		if ( skirtCappedOut ) *skirtCappedOut += capped;
+		if ( skirtOverhangSkippedOut ) *skirtOverhangSkippedOut += skippedOverhang;
+		if ( skirtWaterSkippedOut ) *skirtWaterSkippedOut += skippedWater;
+	}
+
+	// Exterior 6-connected BFS from padded outer boundary -> seals all interior rooms watertight!
+	std::vector<quint32> q;
+	q.reserve( totalVox / 4 );
+	auto enqueueAir = [&]( int x, int y, int z ) {
+		const size_t idx = vid( x, y, z );
+		if ( grid[idx] == 0 ) {
+			grid[idx] = 2;
+			q.push_back( quint32( idx ) );
+		}
+	};
+	for ( int z = 0; z < nz; z++ ) {
+		for ( int y = 0; y < ny; y++ ) { enqueueAir( 0, y, z ); enqueueAir( nx - 1, y, z ); }
+		for ( int x = 0; x < nx; x++ ) { enqueueAir( x, 0, z ); enqueueAir( x, ny - 1, z ); }
+	}
+	for ( int y = 0; y < ny; y++ )
+		for ( int x = 0; x < nx; x++ ) { enqueueAir( x, y, 0 ); enqueueAir( x, y, nz - 1 ); }
+
+	const size_t strideY = size_t( nx );
+	const size_t strideZ = size_t( nx ) * size_t( ny );
+	for ( size_t head = 0; head < q.size(); head++ ) {
+		const size_t idx = q[head];
+		const int x = int( idx % strideY );
+		const int y = int( ( idx / strideY ) % size_t( ny ) );
+		const int z = int( idx / strideZ );
+		if ( x > 0 && grid[idx - 1] == 0 ) { grid[idx - 1] = 2; q.push_back( quint32( idx - 1 ) ); }
+		if ( x + 1 < nx && grid[idx + 1] == 0 ) { grid[idx + 1] = 2; q.push_back( quint32( idx + 1 ) ); }
+		if ( y > 0 && grid[idx - strideY] == 0 ) { grid[idx - strideY] = 2; q.push_back( quint32( idx - strideY ) ); }
+		if ( y + 1 < ny && grid[idx + strideY] == 0 ) { grid[idx + strideY] = 2; q.push_back( quint32( idx + strideY ) ); }
+		if ( z > 0 && grid[idx - strideZ] == 0 ) { grid[idx - strideZ] = 2; q.push_back( quint32( idx - strideZ ) ); }
+		if ( z + 1 < nz && grid[idx + strideZ] == 0 ) { grid[idx + strideZ] = 2; q.push_back( quint32( idx + strideZ ) ); }
+	}
+
+	// Stage 1b: Optional per-cluster cr-voxel morphological close (Simplygon HoleFilling:
+	// dilate cr voxels -> exterior BFS -> erode cr voxels) seals broken windows & open doorways
+	// (<= 2*cr voxels wide) into a 100% solid watertight building volume without bridging alleys!
+	// pad = cr + 2 guarantees all cr dilations stay strictly inside [2..n-3] with zero OOB.
+	if ( cr > 0 ) {
+		std::vector<quint8> cur( totalVox, 0 );
+		std::vector<quint8> tmp( totalVox, 0 );
+		for ( size_t i = 0; i < totalVox; i++ )
+			cur[i] = ( grid[i] != 2 ) ? 1 : 0;
+		for ( int pass = 0; pass < cr; pass++ ) {
+			std::fill( tmp.begin(), tmp.end(), 0 );
+			for ( int z = 1; z < nz - 1; z++ ) {
+				for ( int y = 1; y < ny - 1; y++ ) {
+					const size_t rowBase = ( size_t( z ) * size_t( ny ) + size_t( y ) ) * size_t( nx );
+					for ( int x = 1; x < nx - 1; x++ ) {
+						const size_t idx = rowBase + size_t( x );
+						if ( cur[idx] || cur[idx - 1] || cur[idx + 1]
+							|| cur[idx - strideY] || cur[idx + strideY]
+							|| cur[idx - strideZ] || cur[idx + strideZ] )
+						{
+							tmp[idx] = 1;
+						}
+					}
+				}
+			}
+			cur.swap( tmp );
+		}
+		q.clear();
+		auto enqueueDilAir = [&]( int x, int y, int z ) {
+			const size_t idx = vid( x, y, z );
+			if ( cur[idx] == 0 ) {
+				cur[idx] = 2;
+				q.push_back( quint32( idx ) );
+			}
+		};
+		for ( int z = 0; z < nz; z++ ) {
+			for ( int y = 0; y < ny; y++ ) { enqueueDilAir( 0, y, z ); enqueueDilAir( nx - 1, y, z ); }
+			for ( int x = 0; x < nx; x++ ) { enqueueDilAir( x, 0, z ); enqueueDilAir( x, ny - 1, z ); }
+		}
+		for ( int y = 0; y < ny; y++ )
+			for ( int x = 0; x < nx; x++ ) { enqueueDilAir( x, y, 0 ); enqueueDilAir( x, y, nz - 1 ); }
+		for ( size_t head = 0; head < q.size(); head++ ) {
+			const size_t idx = q[head];
+			const int x = int( idx % strideY );
+			const int y = int( ( idx / strideY ) % size_t( ny ) );
+			const int z = int( idx / strideZ );
+			if ( x > 0 && cur[idx - 1] == 0 ) { cur[idx - 1] = 2; q.push_back( quint32( idx - 1 ) ); }
+			if ( x + 1 < nx && cur[idx + 1] == 0 ) { cur[idx + 1] = 2; q.push_back( quint32( idx + 1 ) ); }
+			if ( y > 0 && cur[idx - strideY] == 0 ) { cur[idx - strideY] = 2; q.push_back( quint32( idx - strideY ) ); }
+			if ( y + 1 < ny && cur[idx + strideY] == 0 ) { cur[idx + strideY] = 2; q.push_back( quint32( idx + strideY ) ); }
+			if ( z > 0 && cur[idx - strideZ] == 0 ) { cur[idx - strideZ] = 2; q.push_back( quint32( idx - strideZ ) ); }
+			if ( z + 1 < nz && cur[idx + strideZ] == 0 ) { cur[idx + strideZ] = 2; q.push_back( quint32( idx + strideZ ) ); }
+		}
+		for ( size_t i = 0; i < totalVox; i++ )
+			cur[i] = ( cur[i] != 2 ) ? 1 : 0;
+		for ( int pass = 0; pass < cr; pass++ ) {
+			std::fill( tmp.begin(), tmp.end(), 0 );
+			for ( int z = 1; z < nz - 1; z++ ) {
+				for ( int y = 1; y < ny - 1; y++ ) {
+					const size_t rowBase = ( size_t( z ) * size_t( ny ) + size_t( y ) ) * size_t( nx );
+					for ( int x = 1; x < nx - 1; x++ ) {
+						const size_t idx = rowBase + size_t( x );
+						if ( cur[idx] && cur[idx - 1] && cur[idx + 1]
+							&& cur[idx - strideY] && cur[idx + strideY]
+							&& cur[idx - strideZ] && cur[idx + strideZ] )
+						{
+							tmp[idx] = 1;
+						}
+					}
+				}
+			}
+			cur.swap( tmp );
+		}
+		for ( size_t i = 0; i < totalVox; i++ )
+			grid[i] = cur[i] ? 1 : 2;
+	}
+
+	// Stage 1c: 1-pass thin-greeble suppression on dilated-only voxels (NEVER erase origSurf wall/window/step voxels!)
+	std::vector<quint8> solid( totalVox, 0 );
+	for ( int z = 1; z < nz - 1; z++ ) {
+		for ( int y = 1; y < ny - 1; y++ ) {
+			const size_t rowBase = ( size_t( z ) * size_t( ny ) + size_t( y ) ) * size_t( nx );
+			for ( int x = 1; x < nx - 1; x++ ) {
+				const size_t idx = rowBase + size_t( x );
+				if ( origSurf[idx] ) {
+					solid[idx] = 1;
+					continue;
+				}
+				if ( grid[idx] == 2 )
+					continue;
+				const int n6 = int( grid[idx - 1] != 2 ) + int( grid[idx + 1] != 2 )
+					+ int( grid[idx - strideY] != 2 ) + int( grid[idx + strideY] != 2 )
+					+ int( grid[idx - strideZ] != 2 ) + int( grid[idx + strideZ] != 2 );
+				if ( n6 > 2 )
+					solid[idx] = 1;
+			}
+		}
+	}
+
+	// Stage 1c: Pre-QEM voxel checkerboard repair (4 passes) so no 2x2 face has diagonally-opposite
+	// solid voxels that would cause Dual Contouring to emit 4-way non-manifold quad edges.
+	auto n6Solid = [&]( size_t idx ) -> int {
+		return int( solid[idx - 1] ) + int( solid[idx + 1] )
+			+ int( solid[idx - strideY] ) + int( solid[idx + strideY] )
+			+ int( solid[idx - strideZ] ) + int( solid[idx + strideZ] );
+	};
+	for ( int pass = 0; pass < 4; pass++ ) {
+		bool fixedAny = false;
+		// XY faces (constant z)
+		for ( int z = 1; z < nz - 1; z++ ) {
+			for ( int y = 1; y < ny - 2; y++ ) {
+				for ( int x = 1; x < nx - 2; x++ ) {
+					const size_t i00 = vid( x, y, z );
+					const size_t i10 = i00 + 1;
+					const size_t i01 = i00 + strideY;
+					const size_t i11 = i01 + 1;
+					const quint8 s00 = solid[i00], s10 = solid[i10], s01 = solid[i01], s11 = solid[i11];
+					if ( s00 == s11 && s10 == s01 && s00 != s10 ) {
+						const size_t a = s00 ? i10 : i00;
+						const size_t b = s00 ? i01 : i11;
+						solid[n6Solid( a ) >= n6Solid( b ) ? a : b] = 1;
+						fixedAny = true;
+					}
+				}
+			}
+		}
+		// XZ faces (constant y)
+		for ( int z = 1; z < nz - 2; z++ ) {
+			for ( int y = 1; y < ny - 1; y++ ) {
+				for ( int x = 1; x < nx - 2; x++ ) {
+					const size_t i00 = vid( x, y, z );
+					const size_t i10 = i00 + 1;
+					const size_t i01 = i00 + strideZ;
+					const size_t i11 = i01 + 1;
+					const quint8 s00 = solid[i00], s10 = solid[i10], s01 = solid[i01], s11 = solid[i11];
+					if ( s00 == s11 && s10 == s01 && s00 != s10 ) {
+						const size_t a = s00 ? i10 : i00;
+						const size_t b = s00 ? i01 : i11;
+						solid[n6Solid( a ) >= n6Solid( b ) ? a : b] = 1;
+						fixedAny = true;
+					}
+				}
+			}
+		}
+		// YZ faces (constant x)
+		for ( int z = 1; z < nz - 2; z++ ) {
+			for ( int y = 1; y < ny - 2; y++ ) {
+				for ( int x = 1; x < nx - 1; x++ ) {
+					const size_t i00 = vid( x, y, z );
+					const size_t i10 = i00 + strideY;
+					const size_t i01 = i00 + strideZ;
+					const size_t i11 = i01 + strideY;
+					const quint8 s00 = solid[i00], s10 = solid[i10], s01 = solid[i01], s11 = solid[i11];
+					if ( s00 == s11 && s10 == s01 && s00 != s10 ) {
+						const size_t a = s00 ? i10 : i00;
+						const size_t b = s00 ? i01 : i11;
+						solid[n6Solid( a ) >= n6Solid( b ) ? a : b] = 1;
+						fixedAny = true;
+					}
+				}
+			}
+		}
+		if ( !fixedAny )
+			break;
+	}
+
+	auto isSolid = [&]( int x, int y, int z ) -> bool { return solid[vid( x, y, z )] != 0; };
+
+	// Stage 2: Hermite Dual Contouring with regularized 3x3 QEF sharp-corner solver
+	struct ActiveCell { int x, y, z, mask; };
+	std::vector<ActiveCell> activeCells;
+	std::vector<int> cellVert( totalVox, -1 );
+	shell.pos.clear();
+	shell.idx.clear();
+	for ( int z = 0; z < nz - 1; z++ ) {
+		for ( int y = 0; y < ny - 1; y++ ) {
+			for ( int x = 0; x < nx - 1; x++ ) {
+				int mask = 0;
+				for ( int c = 0; c < 8; c++ ) {
+					if ( isSolid( x + ( c & 1 ), y + ( ( c >> 1 ) & 1 ), z + ( ( c >> 2 ) & 1 ) ) )
+						mask |= ( 1 << c );
+				}
+				if ( mask == 0 || mask == 255 )
+					continue;
+				cellVert[vid( x, y, z )] = int( activeCells.size() );
+				activeCells.push_back( { x, y, z, mask } );
+			}
+		}
+	}
+
+	const size_t nv = activeCells.size();
+	shell.pos.resize( nv );
+	const unsigned int hwThreads = std::max( 1u, std::thread::hardware_concurrency() );
+	const unsigned int nThreads = ( maxThreads > 0 ) ? std::min( hwThreads, maxThreads ) : hwThreads;
+	std::vector<std::thread> workers;
+	for ( unsigned int t = 0; t < nThreads; t++ ) {
+		const size_t a = nv * t / nThreads;
+		const size_t b = nv * ( t + 1 ) / nThreads;
+		workers.emplace_back( [&, a, b]() {
+			static const int kEdges[12][2] = {
+				{0,1},{2,3},{4,5},{6,7}, {0,2},{1,3},{4,6},{5,7}, {0,4},{1,5},{2,6},{3,7}
+			};
+			constexpr float kLambda = 0.02f;
+			for ( size_t ci = a; ci < b; ci++ ) {
+				const ActiveCell & ac = activeCells[ci];
+				const Vector3 cellMin(
+					origin[0] + ( float( ac.x ) + 0.5f ) * voxelSize,
+					origin[1] + ( float( ac.y ) + 0.5f ) * voxelSize,
+					origin[2] + ( float( ac.z ) + 0.5f ) * voxelSize );
+				const Vector3 cellMax(
+					cellMin[0] + voxelSize, cellMin[1] + voxelSize, cellMin[2] + voxelSize );
+
+				Vector3 pts[12], nrms[12];
+				int nH = 0;
+				Vector3 massPt( 0, 0, 0 );
+				for ( int e = 0; e < 12; e++ ) {
+					const int ca = kEdges[e][0], cb = kEdges[e][1];
+					const bool sa = ( ( ac.mask >> ca ) & 1 ) != 0;
+					const bool sb = ( ( ac.mask >> cb ) & 1 ) != 0;
+					if ( sa == sb )
+						continue;
+					const Vector3 pA(
+						cellMin[0] + float( ca & 1 ) * voxelSize,
+						cellMin[1] + float( ( ca >> 1 ) & 1 ) * voxelSize,
+						cellMin[2] + float( ( ca >> 2 ) & 1 ) * voxelSize );
+					const Vector3 pB(
+						cellMin[0] + float( cb & 1 ) * voxelSize,
+						cellMin[1] + float( ( cb >> 1 ) & 1 ) * voxelSize,
+						cellMin[2] + float( ( cb >> 2 ) & 1 ) * voxelSize );
+					const Vector3 & solidPt = sa ? pA : pB;
+					const Vector3 & airPt = sa ? pB : pA;
+					const Vector3 edgeDirToAir = ( airPt - solidPt ) * invV;
+					const Vector3 edgeMid = ( pA + pB ) * 0.5f;
+
+					Vector3 hp = edgeMid, hn = edgeDirToAir;
+					const Vector3 rayO = airPt + edgeDirToAir * ( 0.25f * voxelSize );
+					const Vector3 rayD = edgeDirToAir * -1.0f;
+					if ( !bvh.intersectHermiteEdge( rayO, rayD, edgeDirToAir, 1.5f * voxelSize, hp, hn ) ) {
+						int ti = -1; Vector3 cp; float u = 0, v = 0, d2 = 0;
+						if ( bvh.nearestTriangle( edgeMid, voxelSize * 1.25f, ti, cp, u, v, d2 ) && ti >= 0 ) {
+							const SrcTri & tr = bvh.tris[size_t( ti )];
+							Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
+							const float fl = fn.length();
+							if ( fl > 1e-8f ) {
+								fn *= ( 1.0f / fl );
+								if ( Vector3::dotproduct( fn, edgeDirToAir ) < 0.0f )
+									fn *= -1.0f;
+								hp = cp;
+								hn = fn;
+							}
+						}
+					}
+					// Snap near-cardinal architectural normals (within ~8 deg: |c| > 0.99) to exact axes
+					// so vertical walls & horizontal roofs solve dead-flat in the Hermite QEF!
+					if ( std::fabs( hn[0] ) > 0.99f )
+						hn = Vector3( hn[0] > 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f );
+					else if ( std::fabs( hn[1] ) > 0.99f )
+						hn = Vector3( 0.0f, hn[1] > 0.0f ? 1.0f : -1.0f, 0.0f );
+					else if ( std::fabs( hn[2] ) > 0.99f )
+						hn = Vector3( 0.0f, 0.0f, hn[2] > 0.0f ? 1.0f : -1.0f );
+
+					pts[nH] = hp;
+					nrms[nH] = hn;
+					massPt += hp;
+					nH++;
+				}
+
+				if ( nH == 0 ) {
+					shell.pos[ci] = ( cellMin + cellMax ) * 0.5f;
+					continue;
+				}
+				massPt *= ( 1.0f / float( nH ) );
+
+				// Regularized 3x3 symmetric QEF around mass-point m: (sum n_i n_i^T + lambda*I) dx = sum n_i * dot(n_i, p_i - m)
+				float a00 = kLambda, a01 = 0.0f, a02 = 0.0f;
+				float a11 = kLambda, a12 = 0.0f, a22 = kLambda;
+				float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+				for ( int k = 0; k < nH; k++ ) {
+					const float nxk = nrms[k][0], nyk = nrms[k][1], nzk = nrms[k][2];
+					const float rhs = nxk * ( pts[k][0] - massPt[0] )
+						+ nyk * ( pts[k][1] - massPt[1] )
+						+ nzk * ( pts[k][2] - massPt[2] );
+					a00 += nxk * nxk; a01 += nxk * nyk; a02 += nxk * nzk;
+					a11 += nyk * nyk; a12 += nyk * nzk; a22 += nzk * nzk;
+					b0 += nxk * rhs;  b1 += nyk * rhs;  b2 += nzk * rhs;
+				}
+
+				const float c00 = a11 * a22 - a12 * a12;
+				const float c01 = a02 * a12 - a01 * a22;
+				const float c02 = a01 * a12 - a02 * a11;
+				const float c11 = a00 * a22 - a02 * a02;
+				const float c12 = a01 * a02 - a00 * a12;
+				const float c22 = a00 * a11 - a01 * a01;
+				const float det = a00 * c00 + a01 * c01 + a02 * c02;
+
+				Vector3 vp = massPt;
+				if ( std::fabs( det ) > 1e-6f ) {
+					const float invDet = 1.0f / det;
+					const Vector3 cand(
+						massPt[0] + ( c00 * b0 + c01 * b1 + c02 * b2 ) * invDet,
+						massPt[1] + ( c01 * b0 + c11 * b1 + c12 * b2 ) * invDet,
+						massPt[2] + ( c02 * b0 + c12 * b1 + c22 * b2 ) * invDet );
+					if ( isFiniteVec3( cand ) )
+						vp = cand;
+				}
+				vp[0] = qBound( cellMin[0], vp[0], cellMax[0] );
+				vp[1] = qBound( cellMin[1], vp[1], cellMax[1] );
+				vp[2] = qBound( cellMin[2], vp[2], cellMax[2] );
+				shell.pos[ci] = vp;
+			}
+		} );
+	}
+	for ( auto & w : workers ) w.join();
+
+	auto emitQuad = [&]( int v0, int v1, int v2, int v3, bool flip ) {
+		if ( v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 )
+			return;
+		if ( !flip ) {
+			shell.idx.push_back( unsigned( v0 ) ); shell.idx.push_back( unsigned( v1 ) ); shell.idx.push_back( unsigned( v2 ) );
+			shell.idx.push_back( unsigned( v0 ) ); shell.idx.push_back( unsigned( v2 ) ); shell.idx.push_back( unsigned( v3 ) );
+		} else {
+			shell.idx.push_back( unsigned( v0 ) ); shell.idx.push_back( unsigned( v2 ) ); shell.idx.push_back( unsigned( v1 ) );
+			shell.idx.push_back( unsigned( v0 ) ); shell.idx.push_back( unsigned( v3 ) ); shell.idx.push_back( unsigned( v2 ) );
+		}
+	};
+
+	for ( int z = 1; z < nz - 1; z++ ) {
+		for ( int y = 1; y < ny - 1; y++ ) {
+			for ( int x = 1; x < nx - 1; x++ ) {
+				const bool s0 = isSolid( x, y, z );
+				if ( x + 1 < nx - 1 ) {
+					const bool s1 = isSolid( x + 1, y, z );
+					if ( s0 != s1 )
+						emitQuad( cellVert[vid( x, y - 1, z - 1 )], cellVert[vid( x, y, z - 1 )],
+							cellVert[vid( x, y, z )], cellVert[vid( x, y - 1, z )], !s0 );
+				}
+				if ( y + 1 < ny - 1 ) {
+					const bool s1 = isSolid( x, y + 1, z );
+					if ( s0 != s1 )
+						emitQuad( cellVert[vid( x - 1, y, z - 1 )], cellVert[vid( x - 1, y, z )],
+							cellVert[vid( x, y, z )], cellVert[vid( x, y, z - 1 )], !s0 );
+				}
+				if ( z + 1 < nz - 1 ) {
+					const bool s1 = isSolid( x, y, z + 1 );
+					if ( s0 != s1 )
+						emitQuad( cellVert[vid( x - 1, y - 1, z )], cellVert[vid( x, y - 1, z )],
+							cellVert[vid( x, y, z )], cellVert[vid( x - 1, y, z )], !s0 );
+				}
+			}
+		}
+	}
+	return true;
+}
+
+// Compute normals + FO4/FO76 BTN basis: bitan = dP/du (normalMap.r), tang = dP/dv (normalMap.g)
+static void computeNormalsAndBtn( ShellMesh & m )
+{
+	const size_t nv = m.pos.size();
+	m.nrm.assign( nv, Vector3( 0, 0, 0 ) );
+	for ( size_t i = 0; i + 2 < m.idx.size(); i += 3 ) {
+		const unsigned int i0 = m.idx[i], i1 = m.idx[i + 1], i2 = m.idx[i + 2];
+		const Vector3 fn = Vector3::crossproduct( m.pos[i1] - m.pos[i0], m.pos[i2] - m.pos[i0] );
+		m.nrm[i0] += fn; m.nrm[i1] += fn; m.nrm[i2] += fn;
+	}
+	for ( size_t v = 0; v < nv; v++ ) {
+		if ( m.nrm[v].length() > 1e-8f ) m.nrm[v].normalize();
+		else m.nrm[v] = Vector3( 0, 0, 1 );
+	}
+	m.bitan.assign( nv, Vector3( 1, 0, 0 ) );
+	m.tang.assign( nv, Vector3( 0, 1, 0 ) );
+	if ( m.uv.size() == nv ) {
+		std::vector<Vector3> accU( nv, Vector3( 0, 0, 0 ) );
+		std::vector<Vector3> accV( nv, Vector3( 0, 0, 0 ) );
+		for ( size_t i = 0; i + 2 < m.idx.size(); i += 3 ) {
+			const unsigned int i0 = m.idx[i], i1 = m.idx[i + 1], i2 = m.idx[i + 2];
+			const Vector3 e1 = m.pos[i1] - m.pos[i0], e2 = m.pos[i2] - m.pos[i0];
+			const float du1 = m.uv[i1][0] - m.uv[i0][0], dv1 = m.uv[i1][1] - m.uv[i0][1];
+			const float du2 = m.uv[i2][0] - m.uv[i0][0], dv2 = m.uv[i2][1] - m.uv[i0][1];
+			const float det = du1 * dv2 - du2 * dv1;
+			if ( std::fabs( det ) > 1e-10f ) {
+				const float triArea = Vector3::crossproduct( e1, e2 ).length();
+				const float w = triArea / det;
+				const Vector3 dPdu = ( e1 * dv2 - e2 * dv1 ) * w;
+				const Vector3 dPdv = ( e2 * du1 - e1 * du2 ) * w;
+				accU[i0] += dPdu; accU[i1] += dPdu; accU[i2] += dPdu;
+				accV[i0] += dPdv; accV[i1] += dPdv; accV[i2] += dPdv;
+			}
+		}
+		for ( size_t v = 0; v < nv; v++ ) {
+			const Vector3 & n = m.nrm[v];
+			Vector3 bu = accU[v] - n * Vector3::dotproduct( accU[v], n );
+			if ( bu.length() > 1e-6f ) {
+				bu.normalize();
+			} else {
+				const Vector3 up = ( std::fabs( n[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+				bu = Vector3::crossproduct( up, n );
+				bu.normalize();
+			}
+			Vector3 tv = accV[v] - n * Vector3::dotproduct( accV[v], n ) - bu * Vector3::dotproduct( accV[v], bu );
+			if ( tv.length() > 1e-6f ) {
+				tv.normalize();
+			} else {
+				tv = Vector3::crossproduct( n, bu );
+				tv.normalize();
+			}
+			m.bitan[v] = bu; // dP/du -> Bitangent X/Y/Z
+			m.tang[v] = tv;  // dP/dv -> Tangent
+		}
+	}
+}
+
+// ============================================================================
+// 6. Stage 3: Feature-Preserving Bilateral Plane-Snap + Manifold Garland-Heckbert QEM
+// ============================================================================
+static int countNonManifoldEdges( const ShellMesh & m )
+{
+	const size_t nt = m.idx.size() / 3;
+	std::vector<quint64> edges;
+	edges.reserve( nt * 3 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const unsigned int v[3] = { m.idx[t * 3], m.idx[t * 3 + 1], m.idx[t * 3 + 2] };
+		for ( int k = 0; k < 3; k++ ) {
+			const unsigned int a = std::min( v[k], v[( k + 1 ) % 3] );
+			const unsigned int b = std::max( v[k], v[( k + 1 ) % 3] );
+			edges.push_back( ( quint64( a ) << 32 ) | quint64( b ) );
+		}
+	}
+	std::sort( edges.begin(), edges.end() );
+	int nm = 0;
+	for ( size_t i = 0; i < edges.size(); ) {
+		size_t j = i + 1;
+		while ( j < edges.size() && edges[j] == edges[i] ) j++;
+		if ( j - i > 2 )
+			nm++;
+		i = j;
+	}
+	return nm;
+}
+
+static void bilateralPlaneSnapWalls( ShellMesh & m, int passes, float voxelSize )
+{
+	const size_t nv = m.pos.size();
+	const size_t nt = m.idx.size() / 3;
+	if ( nv == 0 || nt == 0 )
+		return;
+	const float maxStep = voxelSize * 0.35f;
+	std::vector<Vector3> fN( nt ), fC( nt );
+	std::vector<float> fA( nt );
+	std::vector<Vector3> sumN( nv ), sumP( nv );
+	std::vector<float> sumA( nv ), minDot( nv );
+	for ( int pass = 0; pass < passes; pass++ ) {
+		std::fill( sumN.begin(), sumN.end(), Vector3( 0, 0, 0 ) );
+		std::fill( sumP.begin(), sumP.end(), Vector3( 0, 0, 0 ) );
+		std::fill( sumA.begin(), sumA.end(), 0.0f );
+		std::fill( minDot.begin(), minDot.end(), 1.0f );
+		for ( size_t t = 0; t < nt; t++ ) {
+			const unsigned int i0 = m.idx[t * 3], i1 = m.idx[t * 3 + 1], i2 = m.idx[t * 3 + 2];
+			const Vector3 & p0 = m.pos[i0], & p1 = m.pos[i1], & p2 = m.pos[i2];
+			Vector3 cr = Vector3::crossproduct( p1 - p0, p2 - p0 );
+			const float len = cr.length();
+			const float area = 0.5f * len;
+			fA[t] = area;
+			fC[t] = ( p0 + p1 + p2 ) * ( 1.0f / 3.0f );
+			if ( len > 1e-8f ) {
+				fN[t] = cr * ( 1.0f / len );
+				const Vector3 wn = fN[t] * area;
+				const Vector3 wp = fC[t] * area;
+				sumN[i0] += wn; sumN[i1] += wn; sumN[i2] += wn;
+				sumP[i0] += wp; sumP[i1] += wp; sumP[i2] += wp;
+				sumA[i0] += area; sumA[i1] += area; sumA[i2] += area;
+			} else {
+				fN[t] = Vector3( 0, 0, 0 );
+			}
+		}
+		for ( size_t v = 0; v < nv; v++ ) {
+			const float nl = sumN[v].length();
+			if ( nl > 1e-8f ) sumN[v] *= ( 1.0f / nl );
+			if ( sumA[v] > 1e-8f ) sumP[v] *= ( 1.0f / sumA[v] );
+		}
+		for ( size_t t = 0; t < nt; t++ ) {
+			if ( fA[t] <= 1e-8f )
+				continue;
+			const unsigned int i0 = m.idx[t * 3], i1 = m.idx[t * 3 + 1], i2 = m.idx[t * 3 + 2];
+			minDot[i0] = std::min( minDot[i0], Vector3::dotproduct( fN[t], sumN[i0] ) );
+			minDot[i1] = std::min( minDot[i1], Vector3::dotproduct( fN[t], sumN[i1] ) );
+			minDot[i2] = std::min( minDot[i2], Vector3::dotproduct( fN[t], sumN[i2] ) );
+		}
+		for ( size_t v = 0; v < nv; v++ ) {
+			// Only snap vertices strictly interior to flat walls/roofs (minDot > 0.85);
+			// lock every 90-deg corner & architectural crease vertex, clamping step <= 0.35 * voxelSize!
+			if ( sumA[v] > 1e-8f && minDot[v] > 0.85f ) {
+				const float d = Vector3::dotproduct( m.pos[v] - sumP[v], sumN[v] );
+				const float step = qBound( -maxStep, 0.5f * d, maxStep );
+				m.pos[v] -= sumN[v] * step;
+			}
+		}
+	}
+}
+
+struct SourceSnapStats
+{
+	quint64 snapped = 0;
+	quint64 p1 = 0;
+	quint64 p2 = 0;
+	quint64 p3 = 0;
+	quint64 rejFlip = 0;
+	double sumDisp = 0.0;
+	qint64 elapsedMs = 0;
+};
+
+// Wave 124: Post-QEM Exact Source-Plane Vertex Projection & Sharp-Crease Snapping.
+// Eliminates residual voxel-grid quantization wobble on angled walls, pitched roofs, dormers,
+// and 90-deg architectural corners/spires by solving a local regularized 3x3 QEF over distinct-normal
+// source planes within 0.75 * voxelSize, followed by a sequential anti-flip / area-preservation gate.
+static void projectShellToSourcePlanes( ShellMesh & m, const TriBvh & bvh, float voxelSize, SourceSnapStats * stats,
+	unsigned int maxThreads = 0 )
+{
+	const size_t nv = m.pos.size();
+	const size_t nt = m.idx.size() / 3;
+	if ( nv == 0 || nt == 0 || bvh.nodes.empty() || voxelSize <= 0.0f )
+		return;
+	QElapsedTimer tmr;
+	tmr.start();
+
+	// Build vertex-to-incident-tris CSR adjacency and area-weighted outward unit vertex normals
+	std::vector<quint32> vDeg( nv, 0 );
+	std::vector<Vector3> vN( nv, Vector3( 0, 0, 0 ) );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const unsigned int i0 = m.idx[t * 3], i1 = m.idx[t * 3 + 1], i2 = m.idx[t * 3 + 2];
+		if ( i0 >= nv || i1 >= nv || i2 >= nv )
+			continue;
+		vDeg[i0]++; vDeg[i1]++; vDeg[i2]++;
+		const Vector3 cr = Vector3::crossproduct( m.pos[i1] - m.pos[i0], m.pos[i2] - m.pos[i0] );
+		vN[i0] += cr; vN[i1] += cr; vN[i2] += cr;
+	}
+	std::vector<quint32> vOff( nv + 1, 0 );
+	for ( size_t v = 0; v < nv; v++ ) {
+		vOff[v + 1] = vOff[v] + vDeg[v];
+		const float nl = vN[v].length();
+		vN[v] = ( nl > 1e-8f ) ? ( vN[v] * ( 1.0f / nl ) ) : Vector3( 0, 0, 0 );
+	}
+	std::vector<quint32> vTris( vOff[nv], 0 );
+	std::fill( vDeg.begin(), vDeg.end(), 0 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const unsigned int i0 = m.idx[t * 3], i1 = m.idx[t * 3 + 1], i2 = m.idx[t * 3 + 2];
+		if ( i0 >= nv || i1 >= nv || i2 >= nv )
+			continue;
+		vTris[vOff[i0] + vDeg[i0]++] = quint32( t );
+		vTris[vOff[i1] + vDeg[i1]++] = quint32( t );
+		vTris[vOff[i2] + vDeg[i2]++] = quint32( t );
+	}
+
+	const float rSearch = 0.75f * voxelSize;
+	const float rSearch2 = rSearch * rSearch;
+	const float maxDisp = 0.60f * voxelSize;
+	const float shallowGuard = 0.75f * voxelSize;
+	const float minStep = 1e-3f * voxelSize;
+	const float sigma = 0.40f * voxelSize;
+	const float invTwoSig2 = 1.0f / std::max( 1e-6f, 2.0f * sigma * sigma );
+	const float maxTriArea = voxelSize * voxelSize;
+
+	std::vector<Vector3> candDx( nv, Vector3( 0, 0, 0 ) );
+	std::vector<quint8> candPlanes( nv, 0 );
+
+	auto computeRange = [&]( size_t vBegin, size_t vEnd ) {
+		struct PlaneBucket {
+			double nx = 0.0, ny = 0.0, nz = 0.0;
+			double nd = 0.0;
+			double w = 0.0;
+			float bestD2 = 3.4e38f;
+		};
+		for ( size_t v = vBegin; v < vEnd; v++ ) {
+			const Vector3 & vn = vN[v];
+			if ( vn.length() < 0.5f )
+				continue;
+			const Vector3 & p = m.pos[v];
+			PlaneBucket buckets[4];
+			int nB = 0;
+			int visited = 0;
+			bvh.forEachTriWithin( p, rSearch, [&]( int ti ) {
+				if ( visited >= 64 )
+					return;
+				const SrcTri & tr = bvh.tris[size_t( ti )];
+				const Vector3 cr = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
+				const float fl = cr.length();
+				if ( fl < 1e-6f )
+					return;
+				const Vector3 fn = cr * ( 1.0f / fl );
+				// Front-facing filter: never snap an exterior facade vertex onto an interior backface
+				if ( Vector3::dotproduct( fn, vn ) <= 0.20f )
+					return;
+				float u = 0.0f, w = 0.0f;
+				const Vector3 cp = TriBvh::closestPointOnTri( p, tr, u, w );
+				const Vector3 diff = cp - p;
+				const float d2 = Vector3::dotproduct( diff, diff );
+				if ( d2 > rSearch2 )
+					return;
+				visited++;
+				const double wt = double( std::exp( -d2 * invTwoSig2 ) ) * double( std::min( 0.5f * fl, maxTriArea ) );
+				if ( wt <= 1e-12 )
+					return;
+				const double planeD = double( fn[0] ) * double( diff[0] )
+					+ double( fn[1] ) * double( diff[1] )
+					+ double( fn[2] ) * double( diff[2] );
+				int target = -1;
+				for ( int bi = 0; bi < nB; bi++ ) {
+					const double bl = std::sqrt( buckets[bi].nx * buckets[bi].nx
+						+ buckets[bi].ny * buckets[bi].ny + buckets[bi].nz * buckets[bi].nz );
+					if ( bl > 1e-12 ) {
+						const double dp = ( buckets[bi].nx * double( fn[0] )
+							+ buckets[bi].ny * double( fn[1] )
+							+ buckets[bi].nz * double( fn[2] ) ) / bl;
+						if ( dp > 0.96 ) {
+							target = bi;
+							break;
+						}
+					}
+				}
+				if ( target >= 0 ) {
+					PlaneBucket & b = buckets[target];
+					b.nx += wt * double( fn[0] );
+					b.ny += wt * double( fn[1] );
+					b.nz += wt * double( fn[2] );
+					b.nd += wt * planeD;
+					b.w += wt;
+					if ( d2 < b.bestD2 ) b.bestD2 = d2;
+				} else if ( nB < 4 ) {
+					PlaneBucket & b = buckets[nB++];
+					b.nx = wt * double( fn[0] );
+					b.ny = wt * double( fn[1] );
+					b.nz = wt * double( fn[2] );
+					b.nd = wt * planeD;
+					b.w = wt;
+					b.bestD2 = d2;
+				} else {
+					int worst = 0;
+					for ( int bi = 1; bi < 4; bi++ )
+						if ( buckets[bi].w < buckets[worst].w ) worst = bi;
+					if ( wt > buckets[worst].w ) {
+						PlaneBucket & b = buckets[worst];
+						b.nx = wt * double( fn[0] );
+						b.ny = wt * double( fn[1] );
+						b.nz = wt * double( fn[2] );
+						b.nd = wt * planeD;
+						b.w = wt;
+						b.bestD2 = d2;
+					}
+				}
+			} );
+			if ( nB == 0 )
+				continue;
+
+			// Normalize distinct-normal buckets & build equal-weight regularized 3x3 QEF in local dx = x - p
+			double pNx[4], pNy[4], pNz[4], pD[4];
+			int nValid = 0;
+			int bestIdx = 0;
+			float bestD2 = 3.4e38f;
+			for ( int bi = 0; bi < nB; bi++ ) {
+				const PlaneBucket & b = buckets[bi];
+				if ( b.w <= 1e-12 )
+					continue;
+				const double nl = std::sqrt( b.nx * b.nx + b.ny * b.ny + b.nz * b.nz );
+				if ( nl <= 1e-12 )
+					continue;
+				pNx[nValid] = b.nx / nl;
+				pNy[nValid] = b.ny / nl;
+				pNz[nValid] = b.nz / nl;
+				pD[nValid] = b.nd / b.w;
+				if ( b.bestD2 < bestD2 ) {
+					bestD2 = b.bestD2;
+					bestIdx = nValid;
+				}
+				nValid++;
+			}
+			if ( nValid == 0 )
+				continue;
+
+			static constexpr double kLambda = 0.01;
+			double a00 = kLambda, a01 = 0.0, a02 = 0.0;
+			double a11 = kLambda, a12 = 0.0, a22 = kLambda;
+			double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+			for ( int k = 0; k < nValid; k++ ) {
+				const double nx = pNx[k], ny = pNy[k], nz = pNz[k], dk = pD[k];
+				a00 += nx * nx; a01 += nx * ny; a02 += nx * nz;
+				a11 += ny * ny; a12 += ny * nz; a22 += nz * nz;
+				b0 += nx * dk;  b1 += ny * dk;  b2 += nz * dk;
+			}
+			const double c00 = a11 * a22 - a12 * a12;
+			const double c01 = a02 * a12 - a01 * a22;
+			const double c02 = a01 * a12 - a02 * a11;
+			const double c11 = a00 * a22 - a02 * a02;
+			const double c12 = a01 * a02 - a00 * a12;
+			const double c22 = a00 * a11 - a01 * a01;
+			const double det = a00 * c00 + a01 * c01 + a02 * c02;
+
+			double dx0 = 0.0, dx1 = 0.0, dx2 = 0.0;
+			bool okSolve = false;
+			int usedPlanes = std::min( nValid, 3 );
+			if ( std::fabs( det ) > 1e-12 ) {
+				const double invDet = 1.0 / det;
+				dx0 = ( c00 * b0 + c01 * b1 + c02 * b2 ) * invDet;
+				dx1 = ( c01 * b0 + c11 * b1 + c12 * b2 ) * invDet;
+				dx2 = ( c02 * b0 + c12 * b1 + c22 * b2 ) * invDet;
+				const double dLen = std::sqrt( dx0 * dx0 + dx1 * dx1 + dx2 * dx2 );
+				if ( std::isfinite( dLen ) && dLen <= double( shallowGuard ) )
+					okSolve = true;
+			}
+			if ( !okSolve ) {
+				// Shallow-angle intersection fallback: project purely onto the closest single source plane
+				dx0 = pNx[bestIdx] * pD[bestIdx];
+				dx1 = pNy[bestIdx] * pD[bestIdx];
+				dx2 = pNz[bestIdx] * pD[bestIdx];
+				usedPlanes = 1;
+			}
+			const double dLen = std::sqrt( dx0 * dx0 + dx1 * dx1 + dx2 * dx2 );
+			if ( !std::isfinite( dLen ) || dLen < double( minStep ) )
+				continue;
+			if ( dLen > double( maxDisp ) ) {
+				const double sc = double( maxDisp ) / dLen;
+				dx0 *= sc; dx1 *= sc; dx2 *= sc;
+			}
+			candDx[v] = Vector3( float( dx0 ), float( dx1 ), float( dx2 ) );
+			candPlanes[v] = quint8( usedPlanes );
+		}
+	};
+
+	const unsigned int autoThreads = ( nv >= 512 )
+		? std::max( 1U, std::min( 8U, std::thread::hardware_concurrency() ) )
+		: 1U;
+	const unsigned int nThreads = ( maxThreads > 0 ) ? std::min( autoThreads, maxThreads ) : autoThreads;
+	if ( nThreads <= 1U ) {
+		computeRange( 0, nv );
+	} else {
+		std::vector<std::thread> workers;
+		workers.reserve( nThreads );
+		const size_t chunk = ( nv + nThreads - 1 ) / nThreads;
+		for ( unsigned int t = 0; t < nThreads; t++ ) {
+			const size_t b = size_t( t ) * chunk;
+			const size_t e = std::min( nv, b + chunk );
+			if ( b < e )
+				workers.emplace_back( computeRange, b, e );
+		}
+		for ( auto & w : workers ) w.join();
+	}
+
+	// Phase 2: Sequential anti-flip & area-preservation accept (guarantees zero flipped or collapsed tris!)
+	for ( size_t v = 0; v < nv; v++ ) {
+		if ( candPlanes[v] == 0 )
+			continue;
+		const Vector3 pOld = m.pos[v];
+		const Vector3 pNew = pOld + candDx[v];
+		bool reject = false;
+		for ( quint32 oi = vOff[v]; oi < vOff[v + 1]; oi++ ) {
+			const quint32 t = vTris[oi];
+			const unsigned int i0 = m.idx[size_t( t ) * 3];
+			const unsigned int i1 = m.idx[size_t( t ) * 3 + 1];
+			const unsigned int i2 = m.idx[size_t( t ) * 3 + 2];
+			const Vector3 & o0 = m.pos[i0];
+			const Vector3 & o1 = m.pos[i1];
+			const Vector3 & o2 = m.pos[i2];
+			const Vector3 crOld = Vector3::crossproduct( o1 - o0, o2 - o0 );
+			const float lenOld = crOld.length();
+			const Vector3 & n0 = ( i0 == v ) ? pNew : o0;
+			const Vector3 & n1 = ( i1 == v ) ? pNew : o1;
+			const Vector3 & n2 = ( i2 == v ) ? pNew : o2;
+			const Vector3 crNew = Vector3::crossproduct( n1 - n0, n2 - n0 );
+			const float lenNew = crNew.length();
+			if ( lenNew < 2e-4f || ( lenOld > 1e-6f && ( lenNew < 0.15f * lenOld
+				|| Vector3::dotproduct( crOld, crNew ) < 0.70f * lenOld * lenNew ) ) )
+			{
+				reject = true;
+				break;
+			}
+		}
+		if ( reject ) {
+			if ( stats ) stats->rejFlip++;
+		} else {
+			m.pos[v] = pNew;
+			if ( stats ) {
+				stats->snapped++;
+				if ( candPlanes[v] == 1 ) stats->p1++;
+				else if ( candPlanes[v] == 2 ) stats->p2++;
+				else stats->p3++;
+				stats->sumDisp += double( candDx[v].length() );
+			}
+		}
+	}
+	if ( stats )
+		stats->elapsedMs += tmr.elapsed();
+}
+
+struct SymQuadric
+{
+	double q[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	double areaW = 0.0;
+
+	void addPlane( double nx, double ny, double nz, double d, double w )
+	{
+		q[0] += w * nx * nx; q[1] += w * nx * ny; q[2] += w * nx * nz; q[3] += w * nx * d;
+		q[4] += w * ny * ny; q[5] += w * ny * nz; q[6] += w * ny * d;
+		q[7] += w * nz * nz; q[8] += w * nz * d;
+		q[9] += w * d * d;
+		areaW += w;
+	}
+
+	SymQuadric operator+( const SymQuadric & o ) const
+	{
+		SymQuadric r;
+		for ( int i = 0; i < 10; i++ ) r.q[i] = q[i] + o.q[i];
+		r.areaW = areaW + o.areaW;
+		return r;
+	}
+
+	double eval( double x, double y, double z ) const
+	{
+		return q[0] * x * x + 2.0 * q[1] * x * y + 2.0 * q[2] * x * z + 2.0 * q[3] * x
+			+ q[4] * y * y + 2.0 * q[5] * y * z + 2.0 * q[6] * y
+			+ q[7] * z * z + 2.0 * q[8] * z + q[9];
+	}
+
+	bool solveOptimal( double & ox, double & oy, double & oz ) const
+	{
+		const double a00 = q[0], a01 = q[1], a02 = q[2];
+		const double a11 = q[4], a12 = q[5], a22 = q[7];
+		const double c00 = a11 * a22 - a12 * a12;
+		const double c01 = a02 * a12 - a01 * a22;
+		const double c02 = a01 * a12 - a02 * a11;
+		const double c11 = a00 * a22 - a02 * a02;
+		const double c12 = a01 * a02 - a00 * a12;
+		const double c22 = a00 * a11 - a01 * a01;
+		const double det = a00 * c00 + a01 * c01 + a02 * c02;
+		const double trace = std::fabs( a00 ) + std::fabs( a11 ) + std::fabs( a22 );
+		if ( std::fabs( det ) <= 1e-3 * ( trace * trace * trace + 1e-12 ) )
+			return false;
+		const double invDet = -1.0 / det;
+		ox = ( c00 * q[3] + c01 * q[6] + c02 * q[8] ) * invDet;
+		oy = ( c01 * q[3] + c11 * q[6] + c12 * q[8] ) * invDet;
+		oz = ( c02 * q[3] + c12 * q[6] + c22 * q[8] ) * invDet;
+		return std::isfinite( ox ) && std::isfinite( oy ) && std::isfinite( oz );
+	}
+};
+
+struct QemGateStats
+{
+	quint64 accepted = 0;
+	quint64 rejLink = 0;
+	quint64 rejBnd = 0;
+	quint64 rejMergedDeg = 0;
+	quint64 rejMaxErr = 0;
+	quint64 rejFlip = 0;
+};
+
+static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxelSize = 24.0f,
+	float maxErrorWorld = 0.0f, QemGateStats * statsOut = nullptr,
+	const std::function<bool( float, float, float & )> * terrainZFn = nullptr )
+{
+	const size_t nv = m.pos.size();
+	const size_t nt = m.idx.size() / 3;
+	const size_t targetCount = size_t( std::max( 4, targetTris ) );
+	if ( nt <= targetCount || nv == 0 ) {
+		computeNormalsAndBtn( m );
+		return;
+	}
+
+	// Shift to local double coordinates around centroid for full 53-bit QEF precision at large world coords
+	double cx = 0.0, cy = 0.0, cz = 0.0;
+	for ( size_t v = 0; v < nv; v++ ) {
+		cx += double( m.pos[v][0] );
+		cy += double( m.pos[v][1] );
+		cz += double( m.pos[v][2] );
+	}
+	cx /= double( nv ); cy /= double( nv ); cz /= double( nv );
+
+	struct QVert {
+		double x = 0, y = 0, z = 0;
+		SymQuadric Q;
+		std::vector<int> tris;
+		int stamp = 0;
+		bool alive = true;
+	};
+	struct QTri {
+		int v[3] = { 0, 0, 0 };
+		bool alive = true;
+	};
+
+	std::vector<QVert> verts( nv );
+	std::vector<quint8> vGroundZone( nv, 0 ); // Wave 124B: 1 = above-ground (>= tz - 8u), 2 = deep skirt (< tz - 24u)
+	for ( size_t v = 0; v < nv; v++ ) {
+		verts[v].x = double( m.pos[v][0] ) - cx;
+		verts[v].y = double( m.pos[v][1] ) - cy;
+		verts[v].z = double( m.pos[v][2] ) - cz;
+		verts[v].tris.reserve( 8 );
+		if ( terrainZFn && *terrainZFn ) {
+			float tz = 0.0f;
+			if ( (*terrainZFn)( m.pos[v][0], m.pos[v][1], tz ) ) {
+				if ( m.pos[v][2] >= tz - 8.0f ) vGroundZone[v] = 1;
+				else if ( m.pos[v][2] < tz - 24.0f ) vGroundZone[v] = 2;
+			}
+		}
+	}
+
+	std::vector<QTri> tris( nt );
+	struct TriNrmD { double nx = 0, ny = 0, nz = 0; bool ok = false; };
+	std::vector<TriNrmD> initN( nt );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const int i0 = int( m.idx[t * 3] );
+		const int i1 = int( m.idx[t * 3 + 1] );
+		const int i2 = int( m.idx[t * 3 + 2] );
+		tris[t].v[0] = i0; tris[t].v[1] = i1; tris[t].v[2] = i2;
+		if ( i0 == i1 || i1 == i2 || i2 == i0 ) {
+			tris[t].alive = false;
+			continue;
+		}
+		verts[size_t( i0 )].tris.push_back( int( t ) );
+		verts[size_t( i1 )].tris.push_back( int( t ) );
+		verts[size_t( i2 )].tris.push_back( int( t ) );
+
+		const QVert & p0 = verts[size_t( i0 )], & p1 = verts[size_t( i1 )], & p2 = verts[size_t( i2 )];
+		const double e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
+		const double e2x = p2.x - p0.x, e2y = p2.y - p0.y, e2z = p2.z - p0.z;
+		const double nx = e1y * e2z - e1z * e2y;
+		const double ny = e1z * e2x - e1x * e2z;
+		const double nz = e1x * e2y - e1y * e2x;
+		const double len = std::sqrt( nx * nx + ny * ny + nz * nz );
+		if ( len > 1e-12 ) {
+			const double invL = 1.0 / len;
+			const double unx = nx * invL, uny = ny * invL, unz = nz * invL;
+			const double d = -( unx * p0.x + uny * p0.y + unz * p0.z );
+			const double area = 0.5 * len;
+			initN[t] = { unx, uny, unz, true };
+			verts[size_t( i0 )].Q.addPlane( unx, uny, unz, d, area );
+			verts[size_t( i1 )].Q.addPlane( unx, uny, unz, d, area );
+			verts[size_t( i2 )].Q.addPlane( unx, uny, unz, d, area );
+		}
+	}
+
+	// Build unique undirected edges & add strong crease/boundary constraint quadrics (> 45-deg corners)
+	struct EdgeInit { quint64 key; int tri; bool operator<( const EdgeInit & o ) const { return key < o.key; } };
+	std::vector<EdgeInit> eList;
+	eList.reserve( nt * 3 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		if ( !tris[t].alive ) continue;
+		for ( int k = 0; k < 3; k++ ) {
+			const int a = std::min( tris[t].v[k], tris[t].v[( k + 1 ) % 3] );
+			const int b = std::max( tris[t].v[k], tris[t].v[( k + 1 ) % 3] );
+			eList.push_back( { ( quint64( unsigned( a ) ) << 32 ) | quint64( unsigned( b ) ), int( t ) } );
+		}
+	}
+	std::sort( eList.begin(), eList.end() );
+
+	std::vector<std::pair<int, int>> uniqueEdges;
+	uniqueEdges.reserve( eList.size() / 2 );
+	for ( size_t i = 0; i < eList.size(); ) {
+		size_t j = i + 1;
+		while ( j < eList.size() && eList[j].key == eList[i].key ) j++;
+		const int a = int( eList[i].key >> 32 );
+		const int b = int( eList[i].key & 0xFFFFFFFFULL );
+		uniqueEdges.push_back( { a, b } );
+		const size_t deg = j - i;
+		const QVert & pa = verts[size_t( a )], & pb = verts[size_t( b )];
+		const double ex = pb.x - pa.x, ey = pb.y - pa.y, ez = pb.z - pa.z;
+		const double eLen = std::sqrt( ex * ex + ey * ey + ez * ez );
+		if ( eLen > 1e-10 ) {
+			const double dex = ex / eLen, dey = ey / eLen, dez = ez / eLen;
+			const int t0 = eList[i].tri;
+			if ( deg == 1 && initN[size_t( t0 )].ok ) {
+				const TriNrmD & n0 = initN[size_t( t0 )];
+				double cxn = dey * n0.nz - dez * n0.ny;
+				double cyn = dez * n0.nx - dex * n0.nz;
+				double czn = dex * n0.ny - dey * n0.nx;
+				const double cl = std::sqrt( cxn * cxn + cyn * cyn + czn * czn );
+				if ( cl > 1e-10 ) {
+					cxn /= cl; cyn /= cl; czn /= cl;
+					const double dc = -( cxn * pa.x + cyn * pa.y + czn * pa.z );
+					const double w = 2.0 * eLen;
+					verts[size_t( a )].Q.addPlane( cxn, cyn, czn, dc, w );
+					verts[size_t( b )].Q.addPlane( cxn, cyn, czn, dc, w );
+				}
+			} else if ( deg == 2 ) {
+				const int t1 = eList[i + 1].tri;
+				if ( initN[size_t( t0 )].ok && initN[size_t( t1 )].ok ) {
+					const TriNrmD & n0 = initN[size_t( t0 )], & n1 = initN[size_t( t1 )];
+					const double dd = n0.nx * n1.nx + n0.ny * n1.ny + n0.nz * n1.nz;
+					if ( dd < 0.50 ) { // > 60 deg architectural corner / ledge (Wave 117: avoid inflating rmsErr on 45-deg DC staircase bevels!)
+						double ax = n0.nx + n1.nx, ay = n0.ny + n1.ny, az = n0.nz + n1.nz;
+						double al = std::sqrt( ax * ax + ay * ay + az * az );
+						if ( al < 1e-6 ) { ax = n0.nx; ay = n0.ny; az = n0.nz; al = 1.0; }
+						ax /= al; ay /= al; az /= al;
+						double cxn = dey * az - dez * ay;
+						double cyn = dez * ax - dex * az;
+						double czn = dex * ay - dey * ax;
+						const double cl = std::sqrt( cxn * cxn + cyn * cyn + czn * czn );
+						if ( cl > 1e-10 ) {
+							cxn /= cl; cyn /= cl; czn /= cl;
+							const double dc = -( cxn * pa.x + cyn * pa.y + czn * pa.z );
+							const double w = 0.75 * eLen;
+							verts[size_t( a )].Q.addPlane( cxn, cyn, czn, dc, w );
+							verts[size_t( b )].Q.addPlane( cxn, cyn, czn, dc, w );
+						}
+					}
+				}
+			}
+		}
+		i = j;
+	}
+
+	auto isBoundaryVert = [&]( int v ) -> bool {
+		// Check if any incident edge of v has only 1 alive triangle
+		const auto & vtris = verts[size_t( v )].tris;
+		int nbBuf[64], cntBuf[64];
+		int nNb = 0;
+		for ( int ti : vtris ) {
+			if ( !tris[size_t( ti )].alive ) continue;
+			for ( int k = 0; k < 3; k++ ) {
+				const int w = tris[size_t( ti )].v[k];
+				if ( w == v ) continue;
+				int found = -1;
+				for ( int j = 0; j < nNb; j++ ) { if ( nbBuf[j] == w ) { found = j; break; } }
+				if ( found >= 0 ) cntBuf[found]++;
+				else if ( nNb < 64 ) { nbBuf[nNb] = w; cntBuf[nNb] = 1; nNb++; }
+			}
+		}
+		for ( int j = 0; j < nNb; j++ ) {
+			if ( cntBuf[j] == 1 ) return true;
+		}
+		return false;
+	};
+
+	struct CollapseCand {
+		double cost;
+		int u, v, sU, sV;
+		double px, py, pz;
+		bool operator>( const CollapseCand & o ) const { return cost > o.cost; }
+	};
+
+	auto evalCollapse = [&]( int u, int v, double minFlipDot, CollapseCand & out ) -> bool {
+		if ( u == v || !verts[size_t( u )].alive || !verts[size_t( v )].alive )
+			return false;
+		// 1. Collect alive triangles incident to edge (u, v) and 1-ring neighbors of u and v
+		int edgeTriCount = 0;
+		std::vector<int> nbU, nbV;
+		nbU.reserve( 16 );
+		nbV.reserve( 16 );
+		for ( int ti : verts[size_t( u )].tris ) {
+			if ( !tris[size_t( ti )].alive ) continue;
+			const QTri & tr = tris[size_t( ti )];
+			bool hasV = ( tr.v[0] == v || tr.v[1] == v || tr.v[2] == v );
+			if ( hasV ) edgeTriCount++;
+			for ( int k = 0; k < 3; k++ ) {
+				const int w = tr.v[k];
+				if ( w != u && w != v && std::find( nbU.begin(), nbU.end(), w ) == nbU.end() )
+					nbU.push_back( w );
+			}
+		}
+		if ( edgeTriCount == 0 || edgeTriCount > 2 )
+			return false;
+		// Wave 124B: never collapse an above-ground wall vertex into a deep underground skirt vertex
+		// (prevents QEM from stretching buried foundation skirts diagonally up onto facades or into streets!)
+		if ( ( vGroundZone[size_t( u )] == 1 && vGroundZone[size_t( v )] == 2 )
+			|| ( vGroundZone[size_t( u )] == 2 && vGroundZone[size_t( v )] == 1 ) )
+		{
+			if ( statsOut ) statsOut->rejBnd++;
+			return false;
+		}
+		for ( int ti : verts[size_t( v )].tris ) {
+			if ( !tris[size_t( ti )].alive ) continue;
+			const QTri & tr = tris[size_t( ti )];
+			for ( int k = 0; k < 3; k++ ) {
+				const int w = tr.v[k];
+				if ( w != u && w != v && std::find( nbV.begin(), nbV.end(), w ) == nbV.end() )
+					nbV.push_back( w );
+			}
+		}
+		// 2. Strict Manifold Link Condition: |lk(u) intersect lk(v)| == edgeTriCount
+		//    AND resulting merged edge degree (u, w) <= 2 for every common neighbor w!
+		int common = 0;
+		int commonVerts[4];
+		for ( int w : nbU ) {
+			if ( std::find( nbV.begin(), nbV.end(), w ) != nbV.end() ) {
+				if ( common < 4 ) commonVerts[common] = w;
+				common++;
+			}
+		}
+		if ( common != edgeTriCount ) {
+			if ( statsOut ) statsOut->rejLink++;
+			return false;
+		}
+		if ( edgeTriCount == 2 && isBoundaryVert( u ) && isBoundaryVert( v ) ) {
+			if ( statsOut ) statsOut->rejBnd++;
+			return false;
+		}
+		for ( int ci = 0; ci < common; ci++ ) {
+			const int w = commonVerts[ci];
+			int mergedDeg = 0;
+			for ( int ti : verts[size_t( u )].tris ) {
+				if ( !tris[size_t( ti )].alive ) continue;
+				const QTri & tr = tris[size_t( ti )];
+				if ( tr.v[0] == v || tr.v[1] == v || tr.v[2] == v ) continue;
+				if ( tr.v[0] == w || tr.v[1] == w || tr.v[2] == w ) mergedDeg++;
+			}
+			for ( int ti : verts[size_t( v )].tris ) {
+				if ( !tris[size_t( ti )].alive ) continue;
+				const QTri & tr = tris[size_t( ti )];
+				if ( tr.v[0] == u || tr.v[1] == u || tr.v[2] == u ) continue;
+				if ( tr.v[0] == w || tr.v[1] == w || tr.v[2] == w ) mergedDeg++;
+			}
+			if ( mergedDeg > 2 ) {
+				if ( statsOut ) statsOut->rejMergedDeg++;
+				return false;
+			}
+		}
+
+		// 3 & 4. Evaluate ALL candidate placements {opt, vu, vv, mid} sorted by ascending QEF error,
+		//        picking the lowest-error placement that passes BOTH maxErrorWorld AND checkRing!
+		//        (Wave 104 fix: previously only tested the single lowest-error point, discarding 50% of
+		//        coplanar wall-to-corner edges when the reverse half-edge u->v or midpoint was 0-error & valid!)
+		const QVert & vu = verts[size_t( u )], & vv = verts[size_t( v )];
+		const SymQuadric Qsum = vu.Q + vv.Q;
+		const double ex = vv.x - vu.x, ey = vv.y - vu.y, ez = vv.z - vu.z;
+		const double eLenSq = ex * ex + ey * ey + ez * ez;
+		const double mx = 0.5 * ( vu.x + vv.x ), my = 0.5 * ( vu.y + vv.y ), mz = 0.5 * ( vu.z + vv.z );
+
+		struct CandPt { double x, y, z, err; };
+		CandPt cands[4];
+		int nCand = 0;
+		const double errU = std::max( 0.0, Qsum.eval( vu.x, vu.y, vu.z ) );
+		const double errV = std::max( 0.0, Qsum.eval( vv.x, vv.y, vv.z ) );
+		const double errM = std::max( 0.0, Qsum.eval( mx, my, mz ) );
+		cands[nCand++] = { vu.x, vu.y, vu.z, errU };
+		cands[nCand++] = { vv.x, vv.y, vv.z, errV };
+		cands[nCand++] = { mx, my, mz, errM };
+		double ox = 0, oy = 0, oz = 0;
+		if ( Qsum.solveOptimal( ox, oy, oz ) ) {
+			const double dx = ox - mx, dy = oy - my, dz = oz - mz;
+			if ( dx * dx + dy * dy + dz * dz <= 0.5625 * ( eLenSq + 1e-6 ) ) {
+				const double errO = std::max( 0.0, Qsum.eval( ox, oy, oz ) );
+				if ( errO < 0.95 * std::min( errU, errV ) )
+					cands[nCand++] = { ox, oy, oz, errO };
+			}
+		}
+		for ( int i = 1; i < nCand; i++ ) {
+			const CandPt key = cands[i];
+			int j = i - 1;
+			while ( j >= 0 && cands[j].err > key.err ) {
+				cands[j + 1] = cands[j];
+				j--;
+			}
+			cands[j + 1] = key;
+		}
+
+		const double microBevelLen = 1.25 * double( voxelSize ) * double( voxelSize );
+		auto checkRing = [&]( int owner, int other, double px, double py, double pz, double & ioMaxAR ) -> bool {
+			for ( int ti : verts[size_t( owner )].tris ) {
+				if ( !tris[size_t( ti )].alive ) continue;
+				const QTri & tr = tris[size_t( ti )];
+				if ( tr.v[0] == other || tr.v[1] == other || tr.v[2] == other )
+					continue;
+				double oxp[3], oyp[3], ozp[3], nxp[3], nyp[3], nzp[3];
+				for ( int k = 0; k < 3; k++ ) {
+					const QVert & vk = verts[size_t( tr.v[k] )];
+					oxp[k] = vk.x; oyp[k] = vk.y; ozp[k] = vk.z;
+					if ( tr.v[k] == owner ) {
+						nxp[k] = px; nyp[k] = py; nzp[k] = pz;
+					} else {
+						nxp[k] = vk.x; nyp[k] = vk.y; nzp[k] = vk.z;
+					}
+				}
+				const double oe1x = oxp[1] - oxp[0], oe1y = oyp[1] - oyp[0], oe1z = ozp[1] - ozp[0];
+				const double oe2x = oxp[2] - oxp[0], oe2y = oyp[2] - oyp[0], oe2z = ozp[2] - ozp[0];
+				const double onx = oe1y * oe2z - oe1z * oe2y;
+				const double ony = oe1z * oe2x - oe1x * oe2z;
+				const double onz = oe1x * oe2y - oe1y * oe2x;
+				const double oLen = std::sqrt( onx * onx + ony * ony + onz * onz );
+
+				const double ne1x = nxp[1] - nxp[0], ne1y = nyp[1] - nyp[0], ne1z = nzp[1] - nzp[0];
+				const double ne2x = nxp[2] - nxp[0], ne2y = nyp[2] - nyp[0], ne2z = nzp[2] - nzp[0];
+				const double nnx = ne1y * ne2z - ne1z * ne2y;
+				const double nny = ne1z * ne2x - ne1x * ne2z;
+				const double nnz = ne1x * ne2y - ne1y * ne2x;
+				const double nLen = std::sqrt( nnx * nnx + nny * nny + nnz * nnz );
+				if ( nLen <= 1e-10 )
+					return false;
+				if ( oLen > 1e-2 ) {
+					const double ndot = ( onx * nnx + ony * nny + onz * nnz ) / ( oLen * nLen );
+					// Keep strict minFlipDot on real wall/roof tris; allow -0.35 on tiny 1-voxel DC bevel tris
+					const double effMinDot = ( oLen < microBevelLen ) ? std::min( minFlipDot, -0.35 ) : minFlipDot;
+					if ( ndot <= effMinDot )
+						return false;
+				}
+				const double ne3x = nxp[2] - nxp[1], ne3y = nyp[2] - nyp[1], ne3z = nzp[2] - nzp[1];
+				const double l1 = ne1x * ne1x + ne1y * ne1y + ne1z * ne1z;
+				const double l2 = ne2x * ne2x + ne2y * ne2y + ne2z * ne2z;
+				const double l3 = ne3x * ne3x + ne3y * ne3y + ne3z * ne3z;
+				const double maxL2 = std::max( l1, std::max( l2, l3 ) );
+				const double ar = maxL2 / ( nLen + 1e-10 );
+				if ( ar > ioMaxAR ) ioMaxAR = ar;
+			}
+			return true;
+		};
+
+		bool accepted = false;
+		bool anyBelowMaxErr = false;
+		double bestX = mx, bestY = my, bestZ = mz, bestErr = 0.0, maxAR = 1.0;
+		const double invAreaW = 1.0 / std::max( 1e-6, Qsum.areaW );
+		for ( int ci = 0; ci < nCand; ci++ ) {
+			if ( maxErrorWorld > 0.0f ) {
+				const double rmsErr = std::sqrt( cands[ci].err * invAreaW );
+				if ( rmsErr > double( maxErrorWorld ) )
+					break; // sorted ascending -> all remaining exceed maxErrorWorld
+			}
+			anyBelowMaxErr = true;
+			double candAR = 1.0;
+			if ( checkRing( u, v, cands[ci].x, cands[ci].y, cands[ci].z, candAR )
+				&& checkRing( v, u, cands[ci].x, cands[ci].y, cands[ci].z, candAR ) )
+			{
+				bestX = cands[ci].x; bestY = cands[ci].y; bestZ = cands[ci].z;
+				bestErr = cands[ci].err; maxAR = candAR;
+				accepted = true;
+				break;
+			}
+		}
+		if ( !accepted ) {
+			if ( statsOut ) {
+				if ( !anyBelowMaxErr ) statsOut->rejMaxErr++;
+				else statsOut->rejFlip++;
+			}
+			return false;
+		}
+
+		out.cost = ( bestErr + 1e-9 * eLenSq ) * ( 1.0 + 2.0 * std::min( maxAR, 20.0 ) );
+		out.u = u; out.v = v;
+		out.sU = vu.stamp; out.sV = vv.stamp;
+		out.px = bestX; out.py = bestY; out.pz = bestZ;
+		return true;
+	};
+
+	size_t liveTris = 0;
+	for ( const QTri & tr : tris ) if ( tr.alive ) liveTris++;
+
+	const double flipPasses[4] = { 0.20, 0.05, 0.05, -0.25 };
+	using CandHeap = std::priority_queue<CollapseCand, std::vector<CollapseCand>, std::greater<CollapseCand>>;
+	auto compactHeap = [&]( CandHeap & hp ) {
+		std::vector<CollapseCand> kept;
+		kept.reserve( std::min<size_t>( hp.size(), liveTris * 4 + 1024 ) );
+		while ( !hp.empty() ) {
+			const CollapseCand c = hp.top();
+			hp.pop();
+			if ( verts[size_t( c.u )].alive && verts[size_t( c.v )].alive
+				&& verts[size_t( c.u )].stamp == c.sU && verts[size_t( c.v )].stamp == c.sV )
+			{
+				kept.push_back( c );
+			}
+		}
+		hp = CandHeap( std::greater<CollapseCand>(), std::move( kept ) );
+	};
+
+	for ( int pIdx = 0; pIdx < 4 && liveTris > targetCount; pIdx++ ) {
+		if ( pIdx == 3 && liveTris <= targetCount * 125 / 100 )
+			break;
+		const size_t trisBeforePass = liveTris;
+		const double minFlipDot = flipPasses[pIdx];
+		CandHeap heap;
+		if ( pIdx == 0 ) {
+			for ( const auto & e : uniqueEdges ) {
+				CollapseCand c;
+				if ( evalCollapse( e.first, e.second, minFlipDot, c ) )
+					heap.push( c );
+			}
+		} else {
+			for ( size_t t = 0; t < nt; t++ ) {
+				if ( !tris[t].alive ) continue;
+				for ( int k = 0; k < 3; k++ ) {
+					const int a = tris[t].v[k], b = tris[t].v[( k + 1 ) % 3];
+					if ( a < b ) {
+						CollapseCand c;
+						if ( evalCollapse( a, b, minFlipDot, c ) )
+							heap.push( c );
+					}
+				}
+			}
+		}
+
+		while ( !heap.empty() && liveTris > targetCount ) {
+			if ( heap.size() > std::max<size_t>( 65536, liveTris * 10 ) )
+				compactHeap( heap );
+			if ( heap.empty() )
+				break;
+			const CollapseCand top = heap.top();
+			heap.pop();
+			const int u = top.u, v = top.v;
+			if ( !verts[size_t( u )].alive || !verts[size_t( v )].alive )
+				continue;
+			if ( verts[size_t( u )].stamp != top.sU || verts[size_t( v )].stamp != top.sV )
+				continue;
+			// Re-verify link condition & flip guard at pop time (lazy heap update if 2-ring changed cost)
+			CollapseCand fresh;
+			if ( !evalCollapse( u, v, minFlipDot, fresh ) )
+				continue;
+			if ( fresh.cost > top.cost * 1.25 + 1e-6 ) {
+				heap.push( fresh );
+				continue;
+			}
+
+			// Perform collapse (u, v) -> u
+			if ( statsOut ) statsOut->accepted++;
+			verts[size_t( u )].x = fresh.px;
+			verts[size_t( u )].y = fresh.py;
+			verts[size_t( u )].z = fresh.pz;
+			verts[size_t( u )].Q = verts[size_t( u )].Q + verts[size_t( v )].Q;
+			if ( vGroundZone[size_t( u )] == 0 )
+				vGroundZone[size_t( u )] = vGroundZone[size_t( v )];
+			verts[size_t( u )].stamp++;
+			verts[size_t( v )].alive = false;
+
+			for ( int ti : verts[size_t( v )].tris ) {
+				if ( !tris[size_t( ti )].alive ) continue;
+				QTri & tr = tris[size_t( ti )];
+				if ( tr.v[0] == u || tr.v[1] == u || tr.v[2] == u ) {
+					tr.alive = false;
+					liveTris--;
+				} else {
+					for ( int k = 0; k < 3; k++ ) {
+						if ( tr.v[k] == v ) tr.v[k] = u;
+					}
+					verts[size_t( u )].tris.push_back( ti );
+				}
+			}
+			verts[size_t( v )].tris.clear();
+
+			// Compact dead tris in verts[u].tris & collect unique 1-ring neighbors to re-score
+			auto & ut = verts[size_t( u )].tris;
+			size_t wOut = 0;
+			std::vector<int> ringNb;
+			ringNb.reserve( 16 );
+			for ( size_t k = 0; k < ut.size(); k++ ) {
+				const int ti = ut[k];
+				if ( !tris[size_t( ti )].alive ) continue;
+				ut[wOut++] = ti;
+				for ( int j = 0; j < 3; j++ ) {
+					const int w = tris[size_t( ti )].v[j];
+					if ( w != u && verts[size_t( w )].alive
+						&& std::find( ringNb.begin(), ringNb.end(), w ) == ringNb.end() )
+					{
+						ringNb.push_back( w );
+					}
+				}
+			}
+			ut.resize( wOut );
+
+			for ( int w : ringNb ) {
+				CollapseCand nc;
+				if ( evalCollapse( u, w, minFlipDot, nc ) )
+					heap.push( nc );
+			}
+		}
+		if ( pIdx == 1 && ( trisBeforePass - liveTris ) * 20 < trisBeforePass )
+			pIdx++; // Skip second 0.05 sweep if first 0.05 sweep removed < 5% of tris
+	}
+
+	// Emit compacted surviving mesh back into world coordinates
+	std::vector<unsigned int> dst;
+	dst.reserve( liveTris * 3 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		if ( !tris[t].alive ) continue;
+		const int i0 = tris[t].v[0], i1 = tris[t].v[1], i2 = tris[t].v[2];
+		if ( i0 == i1 || i1 == i2 || i2 == i0 ) continue;
+		dst.push_back( unsigned( i0 ) );
+		dst.push_back( unsigned( i1 ) );
+		dst.push_back( unsigned( i2 ) );
+	}
+	if ( dst.size() < 3 ) {
+		computeNormalsAndBtn( m );
+		return;
+	}
+	meshopt_optimizeVertexCache( dst.data(), dst.data(), dst.size(), nv );
+	std::vector<unsigned int> remap( nv );
+	const size_t uniqV = meshopt_optimizeVertexFetchRemap( remap.data(), dst.data(), dst.size(), nv );
+	std::vector<Vector3> newPos( uniqV );
+	for ( size_t v = 0; v < nv; v++ ) {
+		if ( remap[v] != ~0u && remap[v] < uniqV ) {
+			newPos[remap[v]] = Vector3(
+				float( verts[v].x + cx ),
+				float( verts[v].y + cy ),
+				float( verts[v].z + cz ) );
+		}
+	}
+	for ( unsigned int & idx : dst )
+		idx = remap[idx];
+
+	// Strictly low-error ABSOLUTE meshopt_simplify (0.55 * voxelSize, LockBorder) ONLY when
+	// error-driven stopping is disabled (maxErrorWorld <= 0) and manifold QEM stalled > 2x over target.
+	// When maxErrorWorld > 0 (Simplygon MaxDeviation mode), skip fallback so qem_nm == 0 is guaranteed!
+	const size_t targetIdx = targetCount * 3;
+	if ( maxErrorWorld <= 0.0f && dst.size() > targetIdx * 2 && !newPos.empty() ) {
+		const size_t curNv = newPos.size();
+		std::vector<float> posF( curNv * 3 );
+		for ( size_t v = 0; v < curNv; v++ ) {
+			posF[v * 3] = float( double( newPos[v][0] ) - cx );
+			posF[v * 3 + 1] = float( double( newPos[v][1] ) - cy );
+			posF[v * 3 + 2] = float( double( newPos[v][2] ) - cz );
+		}
+		const float absErr = std::max( 1.0f, voxelSize * 0.55f );
+		std::vector<unsigned int> fb( dst.size() );
+		float fbErr = 0.0f;
+		const size_t fbCnt = meshopt_simplify( fb.data(), dst.data(), dst.size(),
+			posF.data(), curNv, 12, targetIdx, absErr,
+			meshopt_SimplifyLockBorder | meshopt_SimplifyErrorAbsolute, &fbErr );
+		if ( fbCnt >= 3 && ( fbCnt % 3 ) == 0 && fbCnt < dst.size() ) {
+			fb.resize( fbCnt );
+			meshopt_optimizeVertexCache( fb.data(), fb.data(), fb.size(), curNv );
+			std::vector<unsigned int> fbRemap( curNv );
+			const size_t fbUniq = meshopt_optimizeVertexFetchRemap( fbRemap.data(), fb.data(), fb.size(), curNv );
+			std::vector<Vector3> fbPos( fbUniq );
+			for ( size_t v = 0; v < curNv; v++ ) {
+				if ( fbRemap[v] != ~0u && fbRemap[v] < fbUniq )
+					fbPos[fbRemap[v]] = newPos[v];
+			}
+			for ( unsigned int & idx : fb )
+				idx = fbRemap[idx];
+			newPos.swap( fbPos );
+			dst.swap( fb );
+		}
+	}
+
+	m.pos.swap( newPos );
+	m.idx.swap( dst );
+	computeNormalsAndBtn( m );
+}
+
+// Wave 121F: Manifold Coplanar Edge-Flip Retriangulation.
+// Flips interior manifold edges (edgeDeg == 2) shared by two nearly-coplanar triangles (dot > 0.990, < 8 deg)
+// forming a strictly convex quad whenever flipping (a,b) -> (c,d) strictly improves worst triangle quality
+// (>= 15%) AND edge (c,d) does not already exist (strictly preserving qem_nm == 0 and consistent winding).
+static quint64 coplanarEdgeFlip( ShellMesh & m, int maxIters = 2 )
+{
+	const size_t nt = m.idx.size() / 3;
+	if ( nt < 2 || m.pos.empty() )
+		return 0;
+	auto edgeKey = []( unsigned int a, unsigned int b ) -> quint64 {
+		return ( quint64( std::min( a, b ) ) << 32 ) | quint64( std::max( a, b ) );
+	};
+	auto triQual = [&]( unsigned int i0, unsigned int i1, unsigned int i2 ) -> float {
+		const Vector3 & p0 = m.pos[i0], & p1 = m.pos[i1], & p2 = m.pos[i2];
+		const Vector3 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+		const float l2 = Vector3::dotproduct( e0, e0 ) + Vector3::dotproduct( e1, e1 ) + Vector3::dotproduct( e2, e2 );
+		if ( l2 <= 1e-12f ) return 0.0f;
+		const float area2 = Vector3::crossproduct( e0, p2 - p0 ).length();
+		return area2 / l2;
+	};
+	quint64 totalFlips = 0;
+	for ( int iter = 0; iter < maxIters; iter++ ) {
+		struct EEntry { quint64 key; unsigned int a, b; int tri; };
+		std::vector<EEntry> edges;
+		edges.reserve( nt * 3 );
+		QSet<quint64> edgeSet;
+		edgeSet.reserve( int( nt * 2 ) );
+		for ( size_t t = 0; t < nt; t++ ) {
+			const unsigned int v[3] = { m.idx[t * 3], m.idx[t * 3 + 1], m.idx[t * 3 + 2] };
+			for ( int k = 0; k < 3; k++ ) {
+				const unsigned int a = v[k], b = v[( k + 1 ) % 3];
+				const quint64 ek = edgeKey( a, b );
+				edges.push_back( { ek, a, b, int( t ) } );
+				edgeSet.insert( ek );
+			}
+		}
+		std::sort( edges.begin(), edges.end(), []( const EEntry & x, const EEntry & y ) { return x.key < y.key; } );
+		std::vector<quint8> triTouched( nt, 0 );
+		quint64 iterFlips = 0;
+		for ( size_t i = 0; i < edges.size(); ) {
+			size_t j = i + 1;
+			while ( j < edges.size() && edges[j].key == edges[i].key ) j++;
+			if ( j - i == 2 ) {
+				const int tA = edges[i].tri, tB = edges[i + 1].tri;
+				if ( tA != tB && !triTouched[size_t( tA )] && !triTouched[size_t( tB )] ) {
+					const unsigned int a = edges[i].a, b = edges[i].b;
+					// Require opposite directed edge (b, a) in tB for consistent manifold winding
+					if ( edges[i + 1].a == b && edges[i + 1].b == a ) {
+						unsigned int c = a, d = a;
+						for ( int k = 0; k < 3; k++ ) {
+							const unsigned int vA = m.idx[size_t( tA ) * 3 + size_t( k )];
+							if ( vA != a && vA != b ) c = vA;
+							const unsigned int vB = m.idx[size_t( tB ) * 3 + size_t( k )];
+							if ( vB != a && vB != b ) d = vB;
+						}
+						if ( c != a && c != b && d != a && d != b && c != d ) {
+							const quint64 cdKey = edgeKey( c, d );
+							if ( !edgeSet.contains( cdKey ) ) {
+								const Vector3 & pa = m.pos[a], & pb = m.pos[b], & pc = m.pos[c], & pd = m.pos[d];
+								Vector3 nA = Vector3::crossproduct( pb - pa, pc - pa );
+								Vector3 nB = Vector3::crossproduct( pa - pb, pd - pb );
+								const float lA = nA.length(), lB = nB.length();
+								if ( lA > 1e-6f && lB > 1e-6f ) {
+									nA *= ( 1.0f / lA ); nB *= ( 1.0f / lB );
+									if ( Vector3::dotproduct( nA, nB ) > 0.990f ) {
+										Vector3 nAvg = nA + nB;
+										nAvg.normalize();
+										Vector3 n1 = Vector3::crossproduct( pd - pa, pc - pa );
+										Vector3 n2 = Vector3::crossproduct( pc - pb, pd - pb );
+										const float l1 = n1.length(), l2 = n2.length();
+										if ( l1 > 1e-6f && l2 > 1e-6f ) {
+											n1 *= ( 1.0f / l1 ); n2 *= ( 1.0f / l2 );
+											if ( Vector3::dotproduct( n1, nAvg ) > 0.985f && Vector3::dotproduct( n2, nAvg ) > 0.985f ) {
+												const float oldMinQ = std::min( triQual( a, b, c ), triQual( b, a, d ) );
+												const float newMinQ = std::min( triQual( a, d, c ), triQual( b, c, d ) );
+												if ( newMinQ > oldMinQ * 1.15f + 1e-4f ) {
+													m.idx[size_t( tA ) * 3 + 0] = a;
+													m.idx[size_t( tA ) * 3 + 1] = d;
+													m.idx[size_t( tA ) * 3 + 2] = c;
+													m.idx[size_t( tB ) * 3 + 0] = b;
+													m.idx[size_t( tB ) * 3 + 1] = c;
+													m.idx[size_t( tB ) * 3 + 2] = d;
+													edgeSet.remove( edges[i].key );
+													edgeSet.insert( cdKey );
+													triTouched[size_t( tA )] = 1;
+													triTouched[size_t( tB )] = 1;
+													iterFlips++;
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			i = j;
+		}
+		totalFlips += iterFlips;
+		if ( iterFlips == 0 )
+			break;
+	}
+	if ( totalFlips > 0 )
+		computeNormalsAndBtn( m );
+	return totalFlips;
+}
+
+// Wave 90/95: split vertices across >40-deg creases so area-weighted normals never average across
+// sharp ridges / 90-deg corners (shared by the cardinal and xatlas UV paths).
+static void splitCreaseVertices( ShellMesh & m )
+{
+	const size_t curNv = m.pos.size();
+	const size_t curNt = m.idx.size() / 3;
+	const bool hasAo = ( m.ao.size() == curNv );
+	const bool hasCageNrm = ( m.cageNrm.size() == curNv );
+	std::vector<Vector3> fN( curNt );
+	std::vector<std::vector<int>> vTris( curNv );
+	for ( size_t t = 0; t < curNt; t++ ) {
+		const unsigned int i0 = m.idx[t * 3], i1 = m.idx[t * 3 + 1], i2 = m.idx[t * 3 + 2];
+		Vector3 fn = Vector3::crossproduct( m.pos[i1] - m.pos[i0], m.pos[i2] - m.pos[i0] );
+		const float fl = fn.length();
+		if ( fl > 1e-8f ) fn *= ( 1.0f / fl ); else fn = Vector3( 0, 0, 1 );
+		fN[t] = fn;
+		vTris[i0].push_back( int( t ) );
+		vTris[i1].push_back( int( t ) );
+		vTris[i2].push_back( int( t ) );
+	}
+	constexpr float kCosCrease = 0.766f; // ~40 deg
+	for ( size_t v = 0; v < curNv; v++ ) {
+		const auto & vt = vTris[v];
+		const size_t deg = vt.size();
+		if ( deg <= 1 ) continue;
+		std::vector<int> grp( deg, -1 );
+		int nGrp = 0;
+		for ( size_t i = 0; i < deg; i++ ) {
+			if ( grp[i] >= 0 ) continue;
+			const int g = nGrp++;
+			grp[i] = g;
+			std::vector<size_t> qg = { i };
+			for ( size_t h = 0; h < qg.size(); h++ ) {
+				const Vector3 & na = fN[size_t( vt[qg[h]] )];
+				for ( size_t j = 0; j < deg; j++ ) {
+					if ( grp[j] < 0 && Vector3::dotproduct( na, fN[size_t( vt[j] )] ) >= kCosCrease ) {
+						grp[j] = g;
+						qg.push_back( j );
+					}
+				}
+			}
+		}
+		if ( nGrp <= 1 ) continue;
+		std::vector<unsigned int> newIdxForGrp( static_cast<size_t>( nGrp ), static_cast<unsigned int>( v ) );
+		for ( int g = 1; g < nGrp; g++ ) {
+			newIdxForGrp[size_t( g )] = unsigned( m.pos.size() );
+			m.pos.push_back( m.pos[v] );
+			m.uv.push_back( m.uv[v] );
+			if ( hasAo ) m.ao.push_back( m.ao[v] );
+			if ( hasCageNrm ) m.cageNrm.push_back( m.cageNrm[v] );
+		}
+		for ( size_t i = 0; i < deg; i++ ) {
+			if ( grp[i] == 0 ) continue;
+			const size_t t = size_t( vt[i] );
+			for ( int k = 0; k < 3; k++ ) {
+				if ( m.idx[t * 3 + size_t( k )] == unsigned( v ) )
+					m.idx[t * 3 + size_t( k )] = newIdxForGrp[size_t( grp[i] )];
+			}
+		}
+	}
+}
+
+// ============================================================================
+// 7a. Wave 95: jpcy/xatlas conformal chart generation + block-aligned atlas packing
+// ============================================================================
+static bool unwrapAndPackXatlas( ShellMesh & m, int atlasW, int atlasH,
+	int & outCharts, float & outFillPct, float & outTexelWorldSize, QString * error )
+{
+	const size_t nt = m.idx.size() / 3;
+	if ( nt == 0 || m.pos.empty() ) {
+		if ( error ) *error = QStringLiteral( "xatlas: empty mesh" );
+		return false;
+	}
+	if ( atlasW != atlasH ) {
+		if ( error ) *error = QStringLiteral( "xatlas: non-square atlas unsupported" );
+		return false;
+	}
+	std::vector<float> posF( m.pos.size() * 3 );
+	for ( size_t v = 0; v < m.pos.size(); v++ ) {
+		posF[v * 3] = m.pos[v][0];
+		posF[v * 3 + 1] = m.pos[v][1];
+		posF[v * 3 + 2] = m.pos[v][2];
+	}
+	std::vector<float> nrmF;
+	if ( m.nrm.size() == m.pos.size() ) {
+		nrmF.resize( m.nrm.size() * 3 );
+		for ( size_t v = 0; v < m.nrm.size(); v++ ) {
+			nrmF[v * 3] = m.nrm[v][0];
+			nrmF[v * 3 + 1] = m.nrm[v][1];
+			nrmF[v * 3 + 2] = m.nrm[v][2];
+		}
+	}
+
+	xatlas::Atlas * atlas = xatlas::Create();
+	if ( !atlas ) {
+		if ( error ) *error = QStringLiteral( "xatlas: Create failed" );
+		return false;
+	}
+	struct AtlasGuard { xatlas::Atlas * a; ~AtlasGuard() { xatlas::Destroy( a ); } } guard{ atlas };
+
+	xatlas::MeshDecl decl;
+	decl.vertexPositionData = posF.data();
+	decl.vertexPositionStride = sizeof( float ) * 3;
+	decl.vertexCount = uint32_t( m.pos.size() );
+	if ( !nrmF.empty() ) {
+		decl.vertexNormalData = nrmF.data();
+		decl.vertexNormalStride = sizeof( float ) * 3;
+	}
+	decl.indexData = m.idx.data();
+	decl.indexCount = uint32_t( m.idx.size() );
+	decl.indexFormat = xatlas::IndexFormat::UInt32;
+	if ( xatlas::AddMesh( atlas, decl ) != xatlas::AddMeshError::Success ) {
+		if ( error ) *error = QStringLiteral( "xatlas: AddMesh failed" );
+		return false;
+	}
+	xatlas::AddMeshJoin( atlas );
+
+	xatlas::ChartOptions co;
+	co.normalDeviationWeight = 1.0f;
+	co.normalSeamWeight = 1.0f;
+	xatlas::ComputeCharts( atlas, co );
+
+	xatlas::PackOptions po;
+	po.resolution = uint32_t( atlasW );
+	po.padding = 2;
+	po.bilinear = true;
+	po.blockAlign = true;
+	po.createImage = false;
+	xatlas::PackCharts( atlas, po );
+
+	if ( atlas->atlasCount != 1 || atlas->meshCount != 1 || atlas->width == 0 || atlas->height == 0 ) {
+		if ( error ) *error = QString( "xatlas: needs %1 sub-atlases at %2px" ).arg( atlas->atlasCount ).arg( atlasW );
+		return false;
+	}
+	const xatlas::Mesh & xm = atlas->meshes[0];
+	if ( xm.indexCount < 3 || xm.vertexCount == 0 ) {
+		if ( error ) *error = QStringLiteral( "xatlas: empty output mesh" );
+		return false;
+	}
+	const float invW = 1.0f / float( atlas->width );
+	const float invH = 1.0f / float( atlas->height );
+	const bool hasAo = ( m.ao.size() == m.pos.size() );
+	const bool hasCageNrm = ( m.cageNrm.size() == m.pos.size() );
+	std::vector<Vector3> outPos( xm.vertexCount );
+	std::vector<Vector2> outUv( xm.vertexCount );
+	std::vector<float> outAo;
+	std::vector<Vector3> outCageNrm;
+	if ( hasAo ) outAo.resize( xm.vertexCount, 1.0f );
+	if ( hasCageNrm ) outCageNrm.resize( xm.vertexCount, Vector3( 0, 0, 1 ) );
+	for ( uint32_t v = 0; v < xm.vertexCount; v++ ) {
+		const xatlas::Vertex & xv = xm.vertexArray[v];
+		if ( xv.xref >= m.pos.size() ) {
+			if ( error ) *error = QStringLiteral( "xatlas: xref out of range" );
+			return false;
+		}
+		outPos[v] = m.pos[xv.xref];
+		outUv[v] = Vector2( qBound( 0.0f, xv.uv[0] * invW, 1.0f ), qBound( 0.0f, xv.uv[1] * invH, 1.0f ) );
+		if ( hasAo ) outAo[v] = m.ao[xv.xref];
+		if ( hasCageNrm ) outCageNrm[v] = m.cageNrm[xv.xref];
+	}
+	std::vector<unsigned int> outIdx( xm.indexArray, xm.indexArray + xm.indexCount );
+	for ( unsigned int ix : outIdx ) {
+		if ( ix >= xm.vertexCount ) {
+			if ( error ) *error = QStringLiteral( "xatlas: index out of range" );
+			return false;
+		}
+	}
+	outCharts = int( atlas->chartCount );
+	outFillPct = ( atlas->utilization ) ? ( atlas->utilization[0] * 100.0f ) : 0.0f;
+	outTexelWorldSize = ( atlas->texelsPerUnit > 1e-6f ) ? ( 1.0f / atlas->texelsPerUnit ) : 16.0f;
+	m.pos.swap( outPos );
+	m.uv.swap( outUv );
+	if ( hasAo ) m.ao.swap( outAo );
+	if ( hasCageNrm ) m.cageNrm.swap( outCageNrm );
+	m.idx.swap( outIdx );
+	m.nrm.clear();
+	splitCreaseVertices( m );
+	computeNormalsAndBtn( m );
+	return true;
+}
+
+// ============================================================================
+// 7. Stage 4: 6-Cardinal Planar UV Charts + Small-Chart Merging + Shelf Packer
+// ============================================================================
+struct VisStats
+{
+	int occludedCharts = 0;
+	float avgVis = 1.0f;
+	qint64 elapsedMs = 0;
+	int rawCharts = 0;
+	int mergedCharts = 0;
+	int superMerges = 0;
+	int qtreeTiles = 0;
+	int qtreeRectTiles = 0;
+	float qtreeFillPct = 0.0f;
+	int qtreeUpgrades = 0;
+	float obbSavedPct = 0.0f;
+	int xatlasTiles = 0;
+	int xatlasCharts = 0;
+	int xatlasSliced = 0;
+	int xatlasUpright = 0;
+	int tileCapClamped = 0;
+	qint64 xatlasMs = 0;
+};
+
+static void computeVertexExteriorAo( ShellMesh & m, const TriBvh & srcBvh, float & outAvgAo, qint64 & outMs )
+{
+	QElapsedTimer tAo;
+	tAo.start();
+	const size_t nv = m.pos.size();
+	m.ao.assign( nv, 1.0f );
+	if ( nv == 0 || srcBvh.nodes.empty() || m.nrm.size() != nv ) {
+		outAvgAo = 1.0f;
+		outMs = tAo.elapsed();
+		return;
+	}
+	// 16 deterministic cosine-weighted Fibonacci hemisphere rays in tangent space
+	constexpr int kRays = 16;
+	Vector3 hemiDirs[kRays];
+	constexpr float kGolden = 2.39996323f; // pi * (3 - sqrt(5))
+	for ( int i = 0; i < kRays; i++ ) {
+		const float u = ( float( i ) + 0.5f ) / float( kRays );
+		const float r = std::sqrt( u );
+		const float theta = float( i ) * kGolden;
+		const float z = std::sqrt( std::max( 0.0f, 1.0f - u ) );
+		hemiDirs[i] = Vector3( r * std::cos( theta ), r * std::sin( theta ), z );
+	}
+	const unsigned int nThreads = std::max( 1u, std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( nv ) ) );
+	std::vector<double> partialSum( nThreads, 0.0 );
+	auto worker = [&]( unsigned int tid, size_t v0, size_t v1 ) {
+		double sum = 0.0;
+		for ( size_t v = v0; v < v1; v++ ) {
+			const Vector3 & P = m.pos[v];
+			Vector3 N = m.nrm[v];
+			if ( N.length() > 1e-6f ) N.normalize();
+			else N = Vector3( 0, 0, 1 );
+			const Vector3 up = ( std::fabs( N[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+			Vector3 T = Vector3::crossproduct( up, N );
+			if ( T.length() > 1e-6f ) T.normalize(); else T = Vector3( 1, 0, 0 );
+			Vector3 B = Vector3::crossproduct( N, T );
+			const Vector3 origin = P + N * 6.0f;
+			int hits = 0;
+			for ( int r = 0; r < kRays; r++ ) {
+				const Vector3 & hd = hemiDirs[r];
+				const Vector3 dir = T * hd[0] + B * hd[1] + N * hd[2];
+				if ( srcBvh.intersectAnyHit( origin, dir, 2.0f, 160.0f ) )
+					hits++;
+			}
+			const float ao = 0.68f + 0.32f * ( 1.0f - float( hits ) / float( kRays ) );
+			m.ao[v] = ao;
+			sum += double( ao );
+		}
+		partialSum[tid] = sum;
+	};
+	if ( nThreads <= 1 ) {
+		worker( 0, 0, nv );
+	} else {
+		std::vector<std::thread> threads;
+		threads.reserve( nThreads );
+		const size_t chunk = ( nv + nThreads - 1 ) / nThreads;
+		for ( unsigned int t = 0; t < nThreads; t++ ) {
+			const size_t v0 = size_t( t ) * chunk;
+			const size_t v1 = std::min( nv, v0 + chunk );
+			if ( v0 < v1 )
+				threads.emplace_back( worker, t, v0, v1 );
+		}
+		for ( auto & th : threads )
+			th.join();
+	}
+	double totalAo = 0.0;
+	for ( double s : partialSum ) totalAo += s;
+	outAvgAo = float( totalAo / double( nv ) );
+	outMs = tAo.elapsed();
+}
+
+static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
+	int & outCharts, float & outFillPct, float & outTexelWorldSize, QString * error,
+	const std::vector<int> * triClusterId = nullptr,
+	const std::function<bool( float, float, float & )> * terrainZFn = nullptr,
+	VisStats * visStatsOut = nullptr,
+	const std::vector<quint8> * activeClusterCats = nullptr,
+	float baseVox = 24.0f,
+	std::vector<quint64> * ioTriXesp = nullptr,
+	std::vector<int> * ioTriSrcCluster = nullptr )
+{
+	const size_t nt = m.idx.size() / 3;
+	if ( nt == 0 ) { outCharts = 0; outFillPct = 0.0f; outTexelWorldSize = 16.0f; return true; }
+	const bool useClusterFacades = ( triClusterId != nullptr && triClusterId->size() == nt );
+
+	// 6 cardinal projection axes (+/-X, +/-Y, +/-Z) for clean architectural walls & roofs
+	static const Vector3 kDirs[6] = {
+		{ 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }
+	};
+	std::vector<int> triDir( nt, 0 );
+	std::vector<Vector3> triNrm( nt );
+	std::vector<float> triArea( nt, 0.0f );
+	double totalMeshArea = 0.0;
+	for ( size_t t = 0; t < nt; t++ ) {
+		const Vector3 & p0 = m.pos[m.idx[t * 3]];
+		const Vector3 & p1 = m.pos[m.idx[t * 3 + 1]];
+		const Vector3 & p2 = m.pos[m.idx[t * 3 + 2]];
+		Vector3 fn = Vector3::crossproduct( p1 - p0, p2 - p0 );
+		const float fl = fn.length();
+		triArea[t] = 0.5f * fl;
+		totalMeshArea += double( triArea[t] );
+		if ( fl > 1e-8f ) fn *= ( 1.0f / fl );
+		else fn = Vector3( 0, 0, 1 );
+		triNrm[t] = fn;
+		int best = 0; float bestD = -2.0f;
+		for ( int d = 0; d < 6; d++ ) {
+			const float dd = Vector3::dotproduct( fn, kDirs[d] );
+			if ( dd > bestD ) { bestD = dd; best = d; }
+		}
+		// Wave 124B: route ONLY true -Z underside bottom-caps (dir == 5) to sharedUnderside.
+		// Vertical wall/skirt triangles (dir 0..3) stay in their owning facade chart with Z clamped
+		// to terrainZ so exposed foundation skirts seamlessly continue the wall's bottom brick/stone row!
+		// Wave 122 Lever A: non-Arch (Rock/Prop) clusters project all non-underside faces onto
+		// 1 seamless +Z top-down chart (5 charts/cluster -> 1, zero seams on boulders/rubble!).
+		if ( useClusterFacades && best != 5 && activeClusterCats ) {
+			const int cid = (*triClusterId)[t];
+			if ( cid >= 0 && size_t( cid ) < activeClusterCats->size()
+				&& (*activeClusterCats)[size_t( cid )] != 0 )
+			{
+				best = 4;
+			}
+		}
+		triDir[t] = best;
+	}
+
+	struct EdgeRef { quint64 key; int tri; bool operator<( const EdgeRef & o ) const { return key < o.key; } };
+	std::vector<EdgeRef> edges;
+	edges.reserve( nt * 3 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const unsigned int v[3] = { m.idx[t * 3], m.idx[t * 3 + 1], m.idx[t * 3 + 2] };
+		for ( int e = 0; e < 3; e++ ) {
+			const unsigned int a = std::min( v[e], v[( e + 1 ) % 3] );
+			const unsigned int b = std::max( v[e], v[( e + 1 ) % 3] );
+			edges.push_back( { ( quint64( a ) << 32 ) | quint64( b ), int( t ) } );
+		}
+	}
+	std::sort( edges.begin(), edges.end() );
+	std::vector<int> parent( nt );
+	std::iota( parent.begin(), parent.end(), 0 );
+	auto findR = [&]( int x ) {
+		while ( parent[size_t( x )] != x ) { parent[size_t( x )] = parent[size_t( parent[size_t( x )] )]; x = parent[size_t( x )]; }
+		return x;
+	};
+	std::vector<std::pair<int, int>> triAdj;
+	triAdj.reserve( nt * 3 );
+	for ( size_t i = 0; i < edges.size(); ) {
+		size_t j = i + 1;
+		while ( j < edges.size() && edges[j].key == edges[i].key ) j++;
+		for ( size_t a = i; a < j; a++ ) {
+			for ( size_t b = a + 1; b < j; b++ ) {
+				const int t0 = edges[a].tri, t1 = edges[b].tri;
+				triAdj.push_back( { t0, t1 } );
+				if ( triDir[size_t( t0 )] == triDir[size_t( t1 )] ) {
+					const int r0 = findR( t0 ), r1 = findR( t1 );
+					if ( r0 != r1 ) parent[size_t( r1 )] = r0;
+				}
+			}
+		}
+		i = j;
+	}
+
+	// Build initial charts & iteratively merge small charts into best normal-aligned neighbor
+	struct Chart {
+		std::vector<int> tris;
+		Vector3 sumN = Vector3( 0, 0, 0 );
+		double area = 0.0;
+		bool alive = true;
+		int dir = 0;
+		int clusterId = 0;
+		Vector3 axisU, axisV;
+		float uMin = 3.4e38f, vMin = 3.4e38f, uMax = -3.4e38f, vMax = -3.4e38f;
+		float wWorld = 1.0f, hWorld = 1.0f;
+		float packWeight = 1.0f;
+		bool fixedTiny = false;
+		bool rot90 = false;
+		float cosR = 1.0f, sinR = 0.0f;
+		int px = 0, py = 0, pw = 2, ph = 2;
+	};
+	QHash<int, int> rootToChart;
+	std::vector<Chart> rawCharts;
+	std::vector<int> triChart( nt, 0 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const int r = findR( int( t ) );
+		auto it = rootToChart.constFind( r );
+		int cid = -1;
+		if ( it == rootToChart.constEnd() ) {
+			cid = int( rawCharts.size() );
+			rootToChart.insert( r, cid );
+			Chart nc;
+			nc.dir = triDir[t];
+			nc.clusterId = useClusterFacades ? (*triClusterId)[t] : 0;
+			rawCharts.push_back( std::move( nc ) );
+		} else {
+			cid = it.value();
+		}
+		triChart[t] = cid;
+		Chart & ch = rawCharts[size_t( cid )];
+		ch.tris.push_back( int( t ) );
+		ch.sumN += triNrm[t] * triArea[t];
+		ch.area += double( triArea[t] );
+	}
+
+	// Wave 124B: clamp below-terrain Z of vertical facade verts (dir 0..3) to terrainZ during UV projection
+	// so foundation skirts neither stretch facade charts downward nor turn flat grey!
+	auto projPos = [&]( const Vector3 & p, int dir ) -> Vector3 {
+		if ( dir >= 0 && dir <= 3 && terrainZFn && *terrainZFn ) {
+			float tz = 0.0f;
+			if ( (*terrainZFn)( p[0], p[1], tz ) && p[2] < tz )
+				return Vector3( p[0], p[1], tz );
+		}
+		return p;
+	};
+
+	std::vector<Chart> charts;
+	if ( useClusterFacades ) {
+		// Wave 89: Per-Cluster 6-Cardinal Orthographic Facade Charts!
+		// Group sub-components by (clusterId, dir6) and merge non-overlapping 2D projected bboxes
+		// into 1..4 clean orthographic facade layers -> ~50x fewer charts & 6x-10x sharper facades!
+		QHash<quint64, std::vector<int>> buckets;
+		for ( size_t c = 0; c < rawCharts.size(); c++ ) {
+			const quint64 bk = ( quint64( unsigned( rawCharts[c].clusterId ) ) << 3 ) | quint64( rawCharts[c].dir & 7 );
+			buckets[bk].push_back( int( c ) );
+		}
+		charts.reserve( size_t( buckets.size() ) + 1 );
+		Chart sharedUnderside;
+		sharedUnderside.axisU = Vector3( 1, 0, 0 );
+		sharedUnderside.axisV = Vector3( 0, 1, 0 );
+		sharedUnderside.dir = 5;
+		sharedUnderside.packWeight = 0.0f;
+		sharedUnderside.fixedTiny = true;
+		for ( auto bit = buckets.constBegin(); bit != buckets.constEnd(); ++bit ) {
+			const auto & subIds = bit.value();
+			if ( subIds.empty() )
+				continue;
+			const int dir = rawCharts[size_t( subIds[0] )].dir;
+			if ( dir == 5 ) {
+				// Wave 119: collapse ALL -Z undersides & buried foundation skirts into ONE shared 8x8px chart!
+				for ( int cid : subIds ) {
+					const Chart & src = rawCharts[size_t( cid )];
+					for ( int t : src.tris ) {
+						sharedUnderside.tris.push_back( t );
+						for ( int k = 0; k < 3; k++ ) {
+							const Vector3 & p = m.pos[m.idx[size_t( t ) * 3 + size_t( k )]];
+							sharedUnderside.uMin = std::min( sharedUnderside.uMin, p[0] );
+							sharedUnderside.uMax = std::max( sharedUnderside.uMax, p[0] );
+							sharedUnderside.vMin = std::min( sharedUnderside.vMin, p[1] );
+							sharedUnderside.vMax = std::max( sharedUnderside.vMax, p[1] );
+						}
+					}
+				}
+				continue;
+			}
+			const Vector3 & dirN = kDirs[dir];
+			const Vector3 up = ( std::fabs( dirN[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 0, 1, 0 );
+			Vector3 axU = Vector3::crossproduct( up, dirN );
+			if ( axU.length() > 1e-6f ) axU.normalize(); else axU = Vector3( 1, 0, 0 );
+			Vector3 axV = Vector3::crossproduct( dirN, axU );
+			axV.normalize();
+
+			struct SubBox { int cid; float u0, u1, v0, v1, area2d; };
+			std::vector<SubBox> sboxes;
+			sboxes.reserve( subIds.size() );
+			for ( int cid : subIds ) {
+				float u0 = 3.4e38f, u1 = -3.4e38f, v0 = 3.4e38f, v1 = -3.4e38f;
+				for ( int t : rawCharts[size_t( cid )].tris ) {
+					for ( int k = 0; k < 3; k++ ) {
+						const Vector3 p = projPos( m.pos[m.idx[size_t( t ) * 3 + size_t( k )]], dir );
+						const float u = Vector3::dotproduct( p, axU );
+						const float v = Vector3::dotproduct( p, axV );
+						u0 = std::min( u0, u ); u1 = std::max( u1, u );
+						v0 = std::min( v0, v ); v1 = std::max( v1, v );
+					}
+				}
+				sboxes.push_back( { cid, u0, u1, v0, v1, std::max( 0.0f, u1 - u0 ) * std::max( 0.0f, v1 - v0 ) } );
+			}
+			std::sort( sboxes.begin(), sboxes.end(), []( const SubBox & a, const SubBox & b ) {
+				return a.area2d > b.area2d;
+			} );
+
+			struct FacadeLayer {
+				std::vector<SubBox> placed;
+				Chart ch;
+			};
+			// Wave 122 Lever A: default maxLayers = 1 per (clusterId, dir); allow a 2nd layer only on
+			// huge landmarks (area > 8000 * baseVox^2) with >= 35% overlapping sub-box!
+			double bucketArea = 0.0;
+			for ( const SubBox & sb : sboxes )
+				bucketArea += double( sb.area2d );
+			const bool isHugeLandmark = ( bucketArea > 8000.0 * double( baseVox ) * double( baseVox ) );
+			const size_t maxLayers = isHugeLandmark ? 2 : 1;
+			std::vector<FacadeLayer> layers;
+			for ( const SubBox & sb : sboxes ) {
+				int dstLayer = -1;
+				for ( int li = 0; li < int( layers.size() ); li++ ) {
+					bool overlap = false;
+					for ( const SubBox & ex : layers[size_t( li )].placed ) {
+						if ( sb.u0 < ex.u1 - 1e-3f && sb.u1 > ex.u0 + 1e-3f
+							&& sb.v0 < ex.v1 - 1e-3f && sb.v1 > ex.v0 + 1e-3f )
+						{
+							overlap = true;
+							break;
+						}
+					}
+					if ( !overlap ) { dstLayer = li; break; }
+				}
+				if ( dstLayer < 0 ) {
+					if ( layers.size() == 1 && !layers[0].placed.empty()
+						&& sb.area2d < 0.35f * layers[0].placed[0].area2d )
+					{
+						dstLayer = 0; // Wave 122: fold <35% overlapping trim/dormers into main facade layer
+					} else if ( layers.size() < maxLayers ) {
+						dstLayer = int( layers.size() );
+						FacadeLayer fl;
+						fl.ch.axisU = axU; fl.ch.axisV = axV; fl.ch.dir = dir;
+						fl.ch.packWeight = 1.0f;
+						layers.push_back( std::move( fl ) );
+					} else {
+						dstLayer = int( layers.size() ) - 1;
+					}
+				}
+				FacadeLayer & fl = layers[size_t( dstLayer )];
+				fl.placed.push_back( sb );
+				const Chart & src = rawCharts[size_t( sb.cid )];
+				fl.ch.tris.insert( fl.ch.tris.end(), src.tris.begin(), src.tris.end() );
+				fl.ch.uMin = std::min( fl.ch.uMin, sb.u0 ); fl.ch.uMax = std::max( fl.ch.uMax, sb.u1 );
+				fl.ch.vMin = std::min( fl.ch.vMin, sb.v0 ); fl.ch.vMax = std::max( fl.ch.vMax, sb.v1 );
+			}
+			for ( FacadeLayer & fl : layers ) {
+				if ( fl.ch.tris.empty() ) continue;
+				fl.ch.wWorld = std::max( 1.0f, fl.ch.uMax - fl.ch.uMin );
+				fl.ch.hWorld = std::max( 1.0f, fl.ch.vMax - fl.ch.vMin );
+				charts.push_back( std::move( fl.ch ) );
+			}
+		}
+		if ( !sharedUnderside.tris.empty() ) {
+			sharedUnderside.wWorld = std::max( 1.0f, sharedUnderside.uMax - sharedUnderside.uMin );
+			sharedUnderside.hWorld = std::max( 1.0f, sharedUnderside.vMax - sharedUnderside.vMin );
+			charts.push_back( std::move( sharedUnderside ) );
+		}
+	} else {
+		const double smallAreaThresh = totalMeshArea * 0.004;
+		std::vector<int> cParent( rawCharts.size() );
+		std::iota( cParent.begin(), cParent.end(), 0 );
+		auto findC = [&]( int c ) {
+			while ( cParent[size_t( c )] != c ) { cParent[size_t( c )] = cParent[size_t( cParent[size_t( c )] )]; c = cParent[size_t( c )]; }
+			return c;
+		};
+		for ( int iter = 0; iter < 6; iter++ ) {
+			std::vector<std::vector<int>> neighbors( rawCharts.size() );
+			for ( const auto & e : triAdj ) {
+				const int ca = findC( triChart[size_t( e.first )] );
+				const int cb = findC( triChart[size_t( e.second )] );
+				if ( ca != cb ) {
+					neighbors[size_t( ca )].push_back( cb );
+					neighbors[size_t( cb )].push_back( ca );
+				}
+			}
+			bool mergedAny = false;
+			for ( size_t c = 0; c < rawCharts.size(); c++ ) {
+				if ( findC( int( c ) ) != int( c ) || !rawCharts[c].alive )
+					continue;
+				const size_t nTris = rawCharts[c].tris.size();
+				if ( nTris >= 24 && rawCharts[c].area >= smallAreaThresh )
+					continue;
+				Vector3 nA = rawCharts[c].sumN;
+				if ( nA.length() > 1e-8f ) nA.normalize(); else nA = Vector3( 0, 0, 1 );
+				// Strict planar merge: dot > 0.65 (<= 49 deg) for normal merges, and NEVER merge across
+				// >= 60 deg edges (dot <= 0.50) even for tiny slivers so walls never fold onto roofs!
+				const float minDot = ( nTris <= 4 ) ? 0.50f : 0.65f;
+				int bestNb = -1;
+				float bestDot = minDot;
+				for ( int rawNb : neighbors[c] ) {
+					const int nb = findC( rawNb );
+					if ( nb == int( c ) || !rawCharts[size_t( nb )].alive )
+						continue;
+					Vector3 nB = rawCharts[size_t( nb )].sumN;
+					if ( nB.length() > 1e-8f ) nB.normalize(); else nB = Vector3( 0, 0, 1 );
+					const float dd = Vector3::dotproduct( nA, nB );
+					if ( dd > bestDot ) {
+						bestDot = dd;
+						bestNb = nb;
+					}
+				}
+				if ( bestNb >= 0 ) {
+					Chart & dst = rawCharts[size_t( bestNb )];
+					Chart & src = rawCharts[c];
+					dst.tris.insert( dst.tris.end(), src.tris.begin(), src.tris.end() );
+					dst.sumN += src.sumN;
+					dst.area += src.area;
+					src.tris.clear();
+					src.alive = false;
+					cParent[c] = bestNb;
+					mergedAny = true;
+				}
+			}
+			if ( !mergedAny )
+				break;
+		}
+
+		charts.reserve( rawCharts.size() );
+		for ( Chart & ch : rawCharts ) {
+			if ( !ch.alive || ch.tris.empty() )
+				continue;
+			Vector3 avgN = ch.sumN;
+			if ( avgN.length() > 1e-8f ) avgN.normalize();
+			else avgN = Vector3( 0, 0, 1 );
+			const Vector3 up = ( std::fabs( avgN[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 0, 1, 0 );
+			ch.axisU = Vector3::crossproduct( up, avgN );
+			if ( ch.axisU.length() > 1e-6f ) ch.axisU.normalize(); else ch.axisU = Vector3( 1, 0, 0 );
+			ch.axisV = Vector3::crossproduct( avgN, ch.axisU );
+			ch.axisV.normalize();
+			for ( int t : ch.tris ) {
+				for ( int k = 0; k < 3; k++ ) {
+					const Vector3 & p = m.pos[m.idx[size_t( t ) * 3 + size_t( k )]];
+					const float u = Vector3::dotproduct( p, ch.axisU );
+					const float v = Vector3::dotproduct( p, ch.axisV );
+					ch.uMin = std::min( ch.uMin, u ); ch.uMax = std::max( ch.uMax, u );
+					ch.vMin = std::min( ch.vMin, v ); ch.vMax = std::max( ch.vMax, v );
+				}
+			}
+			ch.wWorld = std::max( 1.0f, ch.uMax - ch.uMin );
+			ch.hWorld = std::max( 1.0f, ch.vMax - ch.vMin );
+			charts.push_back( std::move( ch ) );
+		}
+	}
+
+	// Wave 120: Hemisphere Ray-Visibility Scoring + Visibility-Weighted UV Texel Allocation!
+	// Build a fast BVH over the post-QEM outer shell and fire 16 Fibonacci hemisphere rays from up to
+	// 6 representative triangle centroids per chart: occluded non-roof charts collapse to 8x8px, and
+	// visible landmarks get 1.5x-2.5x more brick/window texels than tight alleys!
+	if ( useClusterFacades && !charts.empty() ) {
+		QElapsedTimer tVis;
+		tVis.start();
+		TriBvh shellBvh;
+		shellBvh.tris.reserve( nt );
+		for ( size_t t = 0; t < nt; t++ ) {
+			SrcTri st;
+			st.p[0] = m.pos[m.idx[t * 3]];
+			st.p[1] = m.pos[m.idx[t * 3 + 1]];
+			st.p[2] = m.pos[m.idx[t * 3 + 2]];
+			for ( int k = 0; k < 3; k++ ) {
+				st.bmin[k] = std::min( st.p[0][k], std::min( st.p[1][k], st.p[2][k] ) );
+				st.bmax[k] = std::max( st.p[0][k], std::max( st.p[1][k], st.p[2][k] ) );
+				st.centroid[k] = ( st.p[0][k] + st.p[1][k] + st.p[2][k] ) * ( 1.0f / 3.0f );
+			}
+			shellBvh.tris.push_back( st );
+		}
+		shellBvh.build();
+
+		constexpr int kVisRays = 16;
+		Vector3 visHemi[kVisRays];
+		constexpr float kGolden = 2.39996323f;
+		for ( int i = 0; i < kVisRays; i++ ) {
+			const float z = 0.15f + 0.85f * ( float( i ) + 0.5f ) / float( kVisRays );
+			const float r = std::sqrt( std::max( 0.0f, 1.0f - z * z ) );
+			const float theta = float( i ) * kGolden;
+			visHemi[i] = Vector3( r * std::cos( theta ), r * std::sin( theta ), z );
+		}
+
+		const size_t nCharts = charts.size();
+		const unsigned int nThreads = std::max( 1u, std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( nCharts ) ) );
+		std::vector<double> sumVis( nThreads, 0.0 );
+		std::vector<int> cntVis( nThreads, 0 ), occVis( nThreads, 0 );
+		auto visWorker = [&]( unsigned int tid, size_t c0, size_t c1 ) {
+			double sv = 0.0;
+			int cv = 0, oc = 0;
+			for ( size_t ci = c0; ci < c1; ci++ ) {
+				Chart & ch = charts[ci];
+				if ( ch.fixedTiny || ch.tris.empty() )
+					continue;
+				const Vector3 & dirN = kDirs[qBound( 0, ch.dir, 5 )];
+				const Vector3 & axU = ch.axisU;
+				const Vector3 & axV = ch.axisV;
+				const size_t nct = ch.tris.size();
+				const size_t maxProbes = std::min<size_t>( 6, nct );
+				int openRays = 0, totalRays = 0;
+				for ( size_t pIdx = 0; pIdx < maxProbes; pIdx++ ) {
+					const int ti = ch.tris[( pIdx * nct ) / maxProbes];
+					const SrcTri & st = shellBvh.tris[size_t( ti )];
+					const Vector3 & fn = triNrm[size_t( ti )];
+					const Vector3 o = st.centroid + fn * 8.0f;
+					for ( int r = 0; r < kVisRays; r++ ) {
+						const Vector3 & hd = visHemi[r];
+						const Vector3 d = axU * hd[0] + axV * hd[1] + dirN * hd[2];
+						totalRays++;
+						if ( !shellBvh.intersectAnyHit( o, d, 4.0f, 8192.0f ) )
+							openRays++;
+					}
+				}
+				const float visScore = ( totalRays > 0 ) ? ( float( openRays ) / float( totalRays ) ) : 1.0f;
+				sv += double( visScore );
+				cv++;
+				if ( visScore <= 0.0f && ch.dir != 4 ) {
+					ch.fixedTiny = true;
+					ch.packWeight = 0.0f;
+					oc++;
+				} else {
+					const float areaW = qBound( 0.15f, 0.15f + 0.85f * std::sqrt( visScore ), 1.0f );
+					ch.packWeight = std::sqrt( areaW );
+				}
+			}
+			sumVis[tid] = sv;
+			cntVis[tid] = cv;
+			occVis[tid] = oc;
+		};
+		if ( nThreads <= 1 ) {
+			visWorker( 0, 0, nCharts );
+		} else {
+			std::vector<std::thread> threads;
+			threads.reserve( nThreads );
+			const size_t chunk = ( nCharts + nThreads - 1 ) / nThreads;
+			for ( unsigned int t = 0; t < nThreads; t++ ) {
+				const size_t c0 = size_t( t ) * chunk;
+				const size_t c1 = std::min( nCharts, c0 + chunk );
+				if ( c0 < c1 )
+					threads.emplace_back( visWorker, t, c0, c1 );
+			}
+			for ( auto & th : threads )
+				th.join();
+		}
+		if ( visStatsOut ) {
+			double sv = 0.0;
+			int cv = 0, oc = 0;
+			for ( unsigned int t = 0; t < nThreads; t++ ) { sv += sumVis[t]; cv += cntVis[t]; oc += occVis[t]; }
+			visStatsOut->occludedCharts = oc;
+			visStatsOut->avgVis = ( cv > 0 ) ? float( sv / double( cv ) ) : 1.0f;
+			visStatsOut->elapsedMs = tVis.elapsed();
+		}
+
+		// Wave 124C: Give Arch buildings 2.36x UV area priority over low-frequency Rock/Prop charts
+		// (scale non-Arch packWeight by 0.65x before super-chart merging so Arch & Rock never merge across weights!)
+		if ( activeClusterCats && triClusterId ) {
+			for ( Chart & ch : charts ) {
+				if ( ch.fixedTiny || ch.tris.empty() )
+					continue;
+				const int cid = (*triClusterId)[size_t( ch.tris[0] )];
+				if ( cid >= 0 && size_t( cid ) < activeClusterCats->size()
+					&& (*activeClusterCats)[size_t( cid )] != 0 )
+				{
+					ch.packWeight *= 0.65f;
+				}
+			}
+		}
+
+		// Wave 122 Lever B: Greedy Tight-BBox Same-Direction Super-Chart Merging (non-Po2 shelf-pack fallback only;
+		// Wave 125 Po2 Quadtree packing keeps all 1..5 faces of each building together in its own Po2 tile!).
+		const bool usePo2Qtree = ( atlasW >= 64 && atlasH >= 64 && atlasW >= atlasH
+			&& ( atlasW & ( atlasW - 1 ) ) == 0 && ( atlasH & ( atlasH - 1 ) ) == 0 && triClusterId != nullptr );
+		const int rawChartCount = int( charts.size() );
+		int superMerges = 0;
+		if ( !usePo2Qtree ) {
+		std::vector<int> dirBuckets[5];
+		for ( size_t ci = 0; ci < charts.size(); ci++ ) {
+			const Chart & ch = charts[ci];
+			if ( ch.alive && !ch.fixedTiny && ch.dir >= 0 && ch.dir < 5 && !ch.tris.empty() )
+				dirBuckets[ch.dir].push_back( int( ci ) );
+		}
+		constexpr float kMaxSuperSpan = 12288.0f; // <= 3 cells so super-charts stay packable
+		for ( int d = 0; d < 5; d++ ) {
+			auto & ids = dirBuckets[d];
+			std::sort( ids.begin(), ids.end(), [&]( int a, int b ) {
+				return ( charts[size_t( a )].wWorld * charts[size_t( a )].hWorld )
+					> ( charts[size_t( b )].wWorld * charts[size_t( b )].hWorld );
+			} );
+			for ( int pass = 0; pass < 3; pass++ ) {
+				bool anyPass = false;
+				for ( size_t i = 0; i < ids.size(); i++ ) {
+					Chart & a = charts[size_t( ids[i] )];
+					if ( !a.alive ) continue;
+					for ( size_t j = i + 1; j < ids.size(); j++ ) {
+						Chart & b = charts[size_t( ids[j] )];
+						if ( !b.alive ) continue;
+						const float pwLo = std::min( a.packWeight, b.packWeight );
+						const float pwHi = std::max( a.packWeight, b.packWeight );
+						if ( pwHi > pwLo * 1.25f + 1e-4f )
+							continue;
+						// Strict 2D disjointness -> zero UV overlap guaranteed!
+						const bool disjoint = ( a.uMax <= b.uMin - 1e-3f ) || ( b.uMax <= a.uMin - 1e-3f )
+							|| ( a.vMax <= b.vMin - 1e-3f ) || ( b.vMax <= a.vMin - 1e-3f );
+						if ( !disjoint )
+							continue;
+						const float u0 = std::min( a.uMin, b.uMin ), u1 = std::max( a.uMax, b.uMax );
+						const float v0 = std::min( a.vMin, b.vMin ), v1 = std::max( a.vMax, b.vMax );
+						const float mw = u1 - u0, mh = v1 - v0;
+						if ( mw > kMaxSuperSpan || mh > kMaxSuperSpan )
+							continue;
+						const float mergedArea = mw * mh;
+						const float sumArea = a.wWorld * a.hWorld + b.wWorld * b.hWorld;
+						if ( mergedArea <= 1.25f * sumArea ) {
+							a.tris.insert( a.tris.end(), b.tris.begin(), b.tris.end() );
+							a.uMin = u0; a.uMax = u1; a.vMin = v0; a.vMax = v1;
+							a.wWorld = std::max( 1.0f, mw );
+							a.hWorld = std::max( 1.0f, mh );
+							a.packWeight = pwHi;
+							b.tris.clear();
+							b.alive = false;
+							superMerges++;
+							anyPass = true;
+						}
+					}
+				}
+				if ( !anyPass )
+					break;
+			}
+		}
+		if ( superMerges > 0 ) {
+			std::vector<Chart> compacted;
+			compacted.reserve( charts.size() - size_t( superMerges ) );
+			for ( Chart & ch : charts ) {
+				if ( ch.alive && !ch.tris.empty() )
+					compacted.push_back( std::move( ch ) );
+			}
+			charts.swap( compacted );
+		}
+		}
+		if ( visStatsOut ) {
+			visStatsOut->rawCharts = rawChartCount;
+			visStatsOut->mergedCharts = int( charts.size() );
+			visStatsOut->superMerges = superMerges;
+		}
+	}
+
+	// Wave 125C: Minimum-Area 2D OBB Chart Rotation (18 angles: 0..85 deg in 5-deg steps).
+	// Collapses diagonal bridges, curved overpasses, and 45-deg rotated buildings/roofs from 80%-empty
+	// axis-aligned boxes into razor-tight strips (vertical walls dir 0..3 only rotate if saving >= 20% area!).
+	{
+		float cosT[18], sinT[18];
+		for ( int k = 0; k < 18; k++ ) {
+			const float ang = float( k ) * ( 3.14159265359f / 36.0f );
+			cosT[k] = std::cos( ang );
+			sinT[k] = std::sin( ang );
+		}
+		std::vector<std::pair<float, float>> pts;
+		double sumBefore = 0.0, sumAfter = 0.0;
+		for ( Chart & ch : charts ) {
+			if ( ch.fixedTiny || ch.tris.empty() )
+				continue;
+			pts.clear();
+			pts.reserve( ch.tris.size() * 3 );
+			for ( int t : ch.tris ) {
+				for ( int c = 0; c < 3; c++ ) {
+					const Vector3 pp = projPos( m.pos[m.idx[size_t( t ) * 3 + size_t( c )]], ch.dir );
+					pts.emplace_back( Vector3::dotproduct( pp, ch.axisU ), Vector3::dotproduct( pp, ch.axisV ) );
+				}
+			}
+			float u0Min = 3.4e38f, u0Max = -3.4e38f, v0Min = 3.4e38f, v0Max = -3.4e38f;
+			for ( const auto & pt : pts ) {
+				u0Min = std::min( u0Min, pt.first );  u0Max = std::max( u0Max, pt.first );
+				v0Min = std::min( v0Min, pt.second ); v0Max = std::max( v0Max, pt.second );
+			}
+			const double area0 = double( std::max( 1.0f, u0Max - u0Min ) ) * double( std::max( 1.0f, v0Max - v0Min ) );
+			double bestArea = area0;
+			int bestK = 0;
+			float bUMin = u0Min, bUMax = u0Max, bVMin = v0Min, bVMax = v0Max;
+			for ( int k = 1; k < 18; k++ ) {
+				const float c = cosT[k], s = sinT[k];
+				float rUMin = 3.4e38f, rUMax = -3.4e38f, rVMin = 3.4e38f, rVMax = -3.4e38f;
+				for ( const auto & pt : pts ) {
+					const float ru = pt.first * c - pt.second * s;
+					const float rv = pt.first * s + pt.second * c;
+					rUMin = std::min( rUMin, ru ); rUMax = std::max( rUMax, ru );
+					rVMin = std::min( rVMin, rv ); rVMax = std::max( rVMax, rv );
+				}
+				const double aK = double( std::max( 1.0f, rUMax - rUMin ) ) * double( std::max( 1.0f, rVMax - rVMin ) );
+				if ( aK < bestArea ) {
+					bestArea = aK;
+					bestK = k;
+					bUMin = rUMin; bUMax = rUMax; bVMin = rVMin; bVMax = rVMax;
+				}
+			}
+			const double minKeepRatio = ( ch.dir >= 0 && ch.dir <= 3 ) ? 0.80 : 0.98;
+			sumBefore += area0;
+			if ( bestK > 0 && bestArea < area0 * minKeepRatio ) {
+				ch.cosR = cosT[bestK];
+				ch.sinR = sinT[bestK];
+				ch.uMin = bUMin; ch.uMax = bUMax;
+				ch.vMin = bVMin; ch.vMax = bVMax;
+				ch.wWorld = std::max( 1.0f, bUMax - bUMin );
+				ch.hWorld = std::max( 1.0f, bVMax - bVMin );
+				sumAfter += bestArea;
+			} else {
+				ch.cosR = 1.0f; ch.sinR = 0.0f;
+				ch.uMin = u0Min; ch.uMax = u0Max;
+				ch.vMin = v0Min; ch.vMax = v0Max;
+				ch.wWorld = std::max( 1.0f, u0Max - u0Min );
+				ch.hWorld = std::max( 1.0f, v0Max - v0Min );
+				sumAfter += area0;
+			}
+		}
+		if ( visStatsOut && sumBefore > 1.0 )
+			visStatsOut->obbSavedPct = float( std::max( 0.0, ( 1.0 - sumAfter / sumBefore ) * 100.0 ) );
+	}
+
+	std::vector<int> order( charts.size() );
+	std::iota( order.begin(), order.end(), 0 );
+	std::sort( order.begin(), order.end(), [&]( int a, int b ) {
+		return charts[size_t( a )].hWorld * charts[size_t( a )].packWeight
+			> charts[size_t( b )].hWorld * charts[size_t( b )].packWeight;
+	} );
+
+	double totalWorldArea = 0.0;
+	for ( const Chart & ch : charts ) {
+		if ( !ch.fixedTiny )
+			totalWorldArea += double( ch.wWorld * ch.packWeight ) * double( ch.hWorld * ch.packWeight );
+	}
+
+	bool packed = false;
+	float finalScale = 0.05f;
+
+	// Wave 127: Per-tile parallel xatlas conformal silhouette results (packed inside Po2 Quadtree tiles!)
+	struct TileXatlasResult {
+		bool ok = false;
+		int chartCount = 0;
+		quint64 xespKey = 0;
+		int srcCluster = -1;
+		double usedPix = 0.0;
+		std::vector<unsigned int> srcVert;
+		std::vector<Vector2> uv;
+		std::vector<unsigned int> idx;
+	};
+	std::vector<TileXatlasResult> tileXa;
+	std::vector<quint8> chartHandledByXa( charts.size(), 0 );
+	int xaTileCount = 0, xaChartCount = 0, xaSliced = 0;
+	qint64 xaMs = 0;
+
+	// Wave 125B: Per-Building Power-of-Two Quadtree Tile Packer (1:1 + 2:1 Po2 tiles + Shared Po2 Clutter Buckets
+	// + Intra-Tile MaxRects BSSF with 90-deg Rotation)!
+	// Arch buildings each get an atomic 1:1 or 2:1 Po2 tile; tiny Rock/Prop clusters share 1..4 Po2 Clutter Buckets
+	// so real textured atlas_fill stays >= 82-90% with 100% BC-block/mip-aligned outer tile boundaries!
+	const bool atlasPo2 = ( atlasW >= 64 && atlasH >= 64 && atlasW >= atlasH
+		&& ( atlasW & ( atlasW - 1 ) ) == 0 && ( atlasH & ( atlasH - 1 ) ) == 0 );
+	if ( useClusterFacades && triClusterId && atlasPo2 && !charts.empty() ) {
+		struct BuildingTile {
+			std::vector<int> chartIds;
+			double needArea = 1.0;
+			double worldArea = 1.0;
+			double surfArea = 0.0; // Wave 133: true 3D triangle surface area (prevents thin strips grabbing 512 tiles!)
+			bool isArch = true;
+			bool fixedTiny = false;
+			bool rect2x1 = false; // 2:1 horizontal Po2 tile (tileW = 2*tileH) for wide/tall buildings
+			int tileW = 16, tileH = 16;
+			int tx = 0, ty = 0;
+		};
+		QHash<int, int> cidToTile;
+		std::vector<BuildingTile> tiles;
+		std::vector<int> clutterCharts;
+		double totalChunkSurfArea = 0.0;
+		tiles.reserve( charts.size() );
+		for ( size_t ci = 0; ci < charts.size(); ci++ ) {
+			const Chart & ch = charts[ci];
+			if ( ch.tris.empty() )
+				continue;
+			if ( ch.fixedTiny ) {
+				BuildingTile bt;
+				bt.chartIds.push_back( int( ci ) );
+				bt.fixedTiny = true;
+				bt.isArch = false;
+				bt.tileW = 16; bt.tileH = 16;
+				tiles.push_back( std::move( bt ) );
+				continue;
+			}
+			const int cid = (*triClusterId)[size_t( ch.tris[0] )];
+			const bool isArch = ( !activeClusterCats || cid < 0 || size_t( cid ) >= activeClusterCats->size()
+				|| (*activeClusterCats)[size_t( cid )] == 0 );
+			const double wa = double( ch.wWorld ) * double( ch.hWorld );
+			double sa = 0.0;
+			for ( int t : ch.tris )
+				sa += double( triArea[size_t( t )] );
+			totalChunkSurfArea += sa;
+			// Wave 133: Size Arch xatlas tiles from true 3D surface area (capped by bbox) so a thin diagonal
+			// strip with a huge 2D AABB never inflates its demand into a 512x512 mostly-empty tile!
+			const double effArea = isArch ? std::max( 1.0, std::min( wa, sa * 1.25 ) ) : wa;
+			const double na = effArea * double( ch.packWeight ) * double( ch.packWeight ) / 0.88;
+			if ( !isArch ) {
+				// Group all Rock/Prop charts into shared Po2 Clutter Buckets (packed tightly via MaxRects!)
+				clutterCharts.push_back( int( ci ) );
+				continue;
+			}
+			auto it = cidToTile.constFind( cid );
+			int tid = -1;
+			if ( it == cidToTile.constEnd() ) {
+				tid = int( tiles.size() );
+				cidToTile.insert( cid, tid );
+				BuildingTile bt;
+				bt.isArch = true;
+				bt.needArea = 0.0;
+				bt.worldArea = 0.0;
+				bt.surfArea = 0.0;
+				tiles.push_back( std::move( bt ) );
+			} else {
+				tid = it.value();
+			}
+			BuildingTile & bt = tiles[size_t( tid )];
+			bt.chartIds.push_back( int( ci ) );
+			bt.worldArea += wa;
+			bt.surfArea += sa;
+			bt.needArea += na;
+		}
+		// Split non-Arch clutter charts into 1..4 balanced Po2 Clutter Buckets (sorted descending by area)
+		if ( !clutterCharts.empty() ) {
+			std::sort( clutterCharts.begin(), clutterCharts.end(), [&]( int a, int b ) {
+				return ( charts[size_t( a )].wWorld * charts[size_t( a )].hWorld )
+					> ( charts[size_t( b )].wWorld * charts[size_t( b )].hWorld );
+			} );
+			const int nBuckets = qBound( 1, int( ( clutterCharts.size() + 47 ) / 48 ), 4 );
+			std::vector<BuildingTile> cBuckets( static_cast<size_t>( nBuckets ) );
+			for ( auto & cb : cBuckets ) { cb.isArch = false; cb.needArea = 0.0; cb.worldArea = 0.0; cb.surfArea = 0.0; }
+			for ( int ci : clutterCharts ) {
+				int bestB = 0;
+				for ( int b = 1; b < nBuckets; b++ )
+					if ( cBuckets[size_t( b )].needArea < cBuckets[size_t( bestB )].needArea ) bestB = b;
+				const Chart & ch = charts[size_t( ci )];
+				const double wa = double( ch.wWorld ) * double( ch.hWorld );
+				double sa = 0.0;
+				for ( int t : ch.tris )
+					sa += double( triArea[size_t( t )] );
+				cBuckets[size_t( bestB )].chartIds.push_back( ci );
+				cBuckets[size_t( bestB )].worldArea += wa;
+				cBuckets[size_t( bestB )].surfArea += sa;
+				cBuckets[size_t( bestB )].needArea += wa * double( ch.packWeight ) * double( ch.packWeight ) / 0.88;
+			}
+			for ( auto & cb : cBuckets )
+				if ( !cb.chartIds.empty() )
+					tiles.push_back( std::move( cb ) );
+		}
+
+		// Wave 127: Keep Po2 tiles 1:1 square so per-tile xatlas packs conformal silhouettes wall-to-wall
+		// at 100% uniform texel density (only single-chart ultra-long strips >= 2.5:1 use 2:1 Po2 tiles).
+		for ( BuildingTile & bt : tiles ) {
+			if ( bt.fixedTiny || !bt.isArch || bt.chartIds.size() != 1 )
+				continue;
+			const Chart & ch = charts[size_t( bt.chartIds[0] )];
+			const double lo = double( std::min( ch.wWorld, ch.hWorld ) );
+			const double hi = double( std::max( ch.wWorld, ch.hWorld ) );
+			if ( hi / std::max( 1.0, lo ) >= 2.5 )
+				bt.rect2x1 = true;
+		}
+
+		const quint64 atlasArea = quint64( atlasW ) * quint64( atlasH );
+		const int minTile = ( tiles.size() > 384 || quint64( tiles.size() ) * 256ULL > atlasArea / 2 ) ? 8 : 16;
+		const int maxTile = std::max( minTile, std::min( 512, std::min( atlasW, atlasH ) / 2 ) );
+		if ( !tiles.empty() && quint64( tiles.size() ) * quint64( minTile ) * quint64( minTile ) <= atlasArea ) {
+			auto quantizeTile = [&]( const BuildingTile & bt, double scale, int & outW, int & outH ) {
+				if ( bt.fixedTiny ) { outW = minTile; outH = minTile; return; }
+				const double rawArea = std::max( 1.0, bt.needArea ) * scale * scale;
+				if ( bt.rect2x1 && minTile * 2 <= maxTile ) {
+					// 2:1 Po2 tile has area 2 * h^2
+					int h = minTile;
+					while ( h * 4 <= maxTile && rawArea >= 2.0 * double( h ) * double( h ) * 2.0 )
+						h *= 2;
+					outW = h * 2;
+					outH = h;
+				} else {
+					// Wave 143: Smooth 2x sibling-merged Po2 tile steps (2:1 or 1:2) when ideal area
+					// sits between 1.3x and 2.5x of a square Po2 tier (avoids coarse 4x jumps!).
+					int s = minTile;
+					while ( s * 2 <= maxTile && rawArea >= double( s ) * double( s ) * 2.5 )
+						s *= 2;
+					if ( s * 2 <= maxTile && rawArea >= double( s ) * double( s ) * 1.3 ) {
+						double sumW = 0.0, sumH = 0.0;
+						for ( int cid : bt.chartIds ) {
+							sumW += double( charts[size_t( cid )].wWorld );
+							sumH += double( charts[size_t( cid )].hWorld );
+						}
+						if ( sumH > sumW * 1.15 ) {
+							outW = s;
+							outH = s * 2;
+						} else {
+							outW = s * 2;
+							outH = s;
+						}
+					} else {
+						outW = s;
+						outH = s;
+					}
+				}
+			};
+			double sumNeed = 0.0;
+			for ( const BuildingTile & bt : tiles )
+				if ( !bt.fixedTiny ) sumNeed += std::max( 1.0, bt.needArea );
+
+			auto evalScale = [&]( double scale ) -> quint64 {
+				quint64 used = 0;
+				for ( const BuildingTile & bt : tiles ) {
+					int w = 0, h = 0;
+					quantizeTile( bt, scale, w, h );
+					used += quint64( w ) * quint64( h );
+				}
+				return used;
+			};
+			double hiS = std::sqrt( double( atlasArea ) / std::max( 1.0, sumNeed ) ) * 4.0;
+			double loS = 1e-6;
+			for ( int it = 0; it < 24; it++ ) {
+				const double mid = 0.5 * ( loS + hiS );
+				if ( evalScale( mid ) <= atlasArea ) loS = mid;
+				else hiS = mid;
+			}
+			quint64 usedArea = 0;
+			int tileCapClamped = 0;
+			auto maxAllowedTileArea = [&]( const BuildingTile & bt ) -> quint64 {
+				if ( bt.fixedTiny || totalChunkSurfArea <= 1.0 )
+					return quint64( maxTile ) * quint64( maxTile );
+				const double surfFrac = bt.surfArea / totalChunkSurfArea;
+				return std::max<quint64>( quint64( minTile ) * quint64( minTile ),
+					quint64( std::ceil( surfFrac * double( atlasArea ) * 2.5 ) ) );
+			};
+			for ( BuildingTile & bt : tiles ) {
+				quantizeTile( bt, loS, bt.tileW, bt.tileH );
+				const quint64 capA = maxAllowedTileArea( bt );
+				bool didClamp = false;
+				while ( !bt.fixedTiny && quint64( bt.tileW ) * quint64( bt.tileH ) > capA
+					&& std::min( bt.tileW, bt.tileH ) > minTile )
+				{
+					bt.tileW = std::max( minTile, bt.tileW / 2 );
+					bt.tileH = std::max( minTile, bt.tileH / 2 );
+					didClamp = true;
+				}
+				if ( didClamp ) tileCapClamped++;
+				usedArea += quint64( bt.tileW ) * quint64( bt.tileH );
+			}
+
+			// Greedy Landmark Auto-Upgrade Pass: fill leftover Po2 budget (1:1 -> 2:1 or 2:1 -> 2x2) for highest-deficit Arch tiles
+			int upgrades = 0;
+			while ( usedArea < atlasArea ) {
+				int bestTi = -1;
+				double bestScore = -1.0;
+				int bestNextW = 0, bestNextH = 0;
+				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
+					const BuildingTile & bt = tiles[ti];
+					if ( bt.fixedTiny )
+						continue;
+					int nw = bt.tileW, nh = bt.tileH;
+					if ( bt.tileW == bt.tileH ) {
+						// Wave 127B: Keep Arch xatlas tiles 1:1 square on upgrade (2x2) so square xatlas
+						// output never wastes 50% of a 2:1 tile; non-Arch MaxRects clutter buckets may use 2:1!
+						if ( !bt.isArch && bt.tileW * 2 <= maxTile
+							&& usedArea + quint64( bt.tileW ) * quint64( bt.tileH ) <= atlasArea
+							&& bt.chartIds.size() > 1 )
+						{
+							nw = bt.tileW * 2; nh = bt.tileH;
+						} else if ( bt.tileW * 2 <= maxTile ) {
+							nw = bt.tileW * 2; nh = bt.tileH * 2;
+						} else {
+							continue;
+						}
+					} else {
+						// Upgrade 2:1 or 1:2 -> square (2s x 2s) (+1x area)
+						const int bigSide = std::max( bt.tileW, bt.tileH );
+						if ( bigSide <= maxTile ) {
+							nw = bigSide; nh = bigSide;
+						} else {
+							continue;
+						}
+					}
+					const quint64 curA = quint64( bt.tileW ) * quint64( bt.tileH );
+					const quint64 nextA = quint64( nw ) * quint64( nh );
+					if ( nextA <= curA || usedArea + ( nextA - curA ) > atlasArea || nextA > maxAllowedTileArea( bt ) )
+						continue;
+					const double deficit = ( std::max( 1.0, bt.needArea ) * loS * loS ) / double( curA );
+					const double score = deficit * ( bt.isArch ? 2.0 : 0.75 );
+					if ( score > bestScore ) {
+						bestScore = score;
+						bestTi = int( ti );
+						bestNextW = nw;
+						bestNextH = nh;
+					}
+				}
+				if ( bestTi < 0 )
+					break;
+				BuildingTile & bt = tiles[size_t( bestTi )];
+				usedArea += quint64( bestNextW ) * quint64( bestNextH ) - quint64( bt.tileW ) * quint64( bt.tileH );
+				bt.tileW = bestNextW;
+				bt.tileH = bestNextH;
+				upgrades++;
+			}
+
+			// Exact Descending Po2 Quadtree Allocation (1:1 squares + canonical 2:1 horizontal sibling pairs -> 0% fragmentation!)
+			std::vector<int> tOrder( tiles.size() );
+			std::iota( tOrder.begin(), tOrder.end(), 0 );
+			std::sort( tOrder.begin(), tOrder.end(), [&]( int a, int b ) {
+				const int bigA = std::max( tiles[size_t( a )].tileW, tiles[size_t( a )].tileH );
+				const int bigB = std::max( tiles[size_t( b )].tileW, tiles[size_t( b )].tileH );
+				if ( bigA != bigB ) return bigA > bigB;
+				const int areaA = tiles[size_t( a )].tileW * tiles[size_t( a )].tileH;
+				const int areaB = tiles[size_t( b )].tileW * tiles[size_t( b )].tileH;
+				if ( areaA != areaB ) return areaA > areaB;
+				return tiles[size_t( a )].needArea > tiles[size_t( b )].needArea;
+			} );
+
+			struct QtNode {
+				int x = 0, y = 0, size = 0;
+				bool full = false;
+				int child[4] = { -1, -1, -1, -1 };
+			};
+			std::vector<QtNode> qnodes;
+			qnodes.reserve( tiles.size() * 4 + 16 );
+			const int rootSize = std::min( atlasW, atlasH );
+			std::vector<int> roots;
+			for ( int ry = 0; ry < atlasH; ry += rootSize ) {
+				for ( int rx = 0; rx < atlasW; rx += rootSize ) {
+					roots.push_back( int( qnodes.size() ) );
+					qnodes.push_back( { rx, ry, rootSize, false, { -1, -1, -1, -1 } } );
+				}
+			}
+			auto ensureSubdiv = [&]( int ni ) {
+				if ( qnodes[size_t( ni )].child[0] != -1 )
+					return;
+				const int hs = qnodes[size_t( ni )].size / 2;
+				const int bx = qnodes[size_t( ni )].x;
+				const int by = qnodes[size_t( ni )].y;
+				const int c0 = int( qnodes.size() );
+				qnodes.push_back( { bx,      by,      hs, false, { -1, -1, -1, -1 } } );
+				qnodes.push_back( { bx + hs, by,      hs, false, { -1, -1, -1, -1 } } );
+				qnodes.push_back( { bx,      by + hs, hs, false, { -1, -1, -1, -1 } } );
+				qnodes.push_back( { bx + hs, by + hs, hs, false, { -1, -1, -1, -1 } } );
+				for ( int k = 0; k < 4; k++ ) qnodes[size_t( ni )].child[k] = c0 + k;
+			};
+			auto updateFull = [&]( int ni ) {
+				qnodes[size_t( ni )].full = qnodes[size_t( qnodes[size_t( ni )].child[0] )].full
+					&& qnodes[size_t( qnodes[size_t( ni )].child[1] )].full
+					&& qnodes[size_t( qnodes[size_t( ni )].child[2] )].full
+					&& qnodes[size_t( qnodes[size_t( ni )].child[3] )].full;
+			};
+			std::function<bool( int, int, int, int &, int & )> qtAlloc = [&]( int ni, int reqW, int reqH, int & ox, int & oy ) -> bool {
+				const int big = std::max( reqW, reqH );
+				if ( qnodes[size_t( ni )].full || qnodes[size_t( ni )].size < big )
+					return false;
+				if ( reqW == reqH && qnodes[size_t( ni )].size == reqW ) {
+					if ( qnodes[size_t( ni )].child[0] != -1 )
+						return false;
+					qnodes[size_t( ni )].full = true;
+					ox = qnodes[size_t( ni )].x;
+					oy = qnodes[size_t( ni )].y;
+					return true;
+				}
+				if ( reqW == 2 * reqH && qnodes[size_t( ni )].size == reqW ) {
+					ensureSubdiv( ni );
+					static constexpr int kPairs[2][2] = { { 0, 1 }, { 2, 3 } };
+					for ( int p = 0; p < 2; p++ ) {
+						const int cA = qnodes[size_t( ni )].child[kPairs[p][0]];
+						const int cB = qnodes[size_t( ni )].child[kPairs[p][1]];
+						if ( !qnodes[size_t( cA )].full && qnodes[size_t( cA )].child[0] == -1
+							&& !qnodes[size_t( cB )].full && qnodes[size_t( cB )].child[0] == -1 )
+						{
+							qnodes[size_t( cA )].full = true;
+							qnodes[size_t( cB )].full = true;
+							ox = qnodes[size_t( cA )].x;
+							oy = qnodes[size_t( cA )].y;
+							updateFull( ni );
+							return true;
+						}
+					}
+					return false;
+				}
+				if ( reqH == 2 * reqW && qnodes[size_t( ni )].size == reqH ) {
+					ensureSubdiv( ni );
+					static constexpr int kVPairs[2][2] = { { 0, 2 }, { 1, 3 } };
+					for ( int p = 0; p < 2; p++ ) {
+						const int cA = qnodes[size_t( ni )].child[kVPairs[p][0]];
+						const int cB = qnodes[size_t( ni )].child[kVPairs[p][1]];
+						if ( !qnodes[size_t( cA )].full && qnodes[size_t( cA )].child[0] == -1
+							&& !qnodes[size_t( cB )].full && qnodes[size_t( cB )].child[0] == -1 )
+						{
+							qnodes[size_t( cA )].full = true;
+							qnodes[size_t( cB )].full = true;
+							ox = qnodes[size_t( cA )].x;
+							oy = qnodes[size_t( cA )].y;
+							updateFull( ni );
+							return true;
+						}
+					}
+					return false;
+				}
+				ensureSubdiv( ni );
+				for ( int k = 0; k < 4; k++ ) {
+					const int ci = qnodes[size_t( ni )].child[k];
+					if ( qtAlloc( ci, reqW, reqH, ox, oy ) ) {
+						updateFull( ni );
+						return true;
+					}
+				}
+				return false;
+			};
+
+			bool qtOk = true;
+			for ( int ti : tOrder ) {
+				BuildingTile & bt = tiles[size_t( ti )];
+				bool placed = false;
+				for ( int r : roots ) {
+					if ( qtAlloc( r, bt.tileW, bt.tileH, bt.tx, bt.ty ) ) {
+						placed = true;
+						break;
+					}
+				}
+				if ( !placed ) {
+					qtOk = false;
+					break;
+				}
+			}
+
+			if ( qtOk ) {
+				// Wave 127: Per-Tile Parallel xatlas Conformal Silhouette Packing inside each >= 32x32 Po2 tile!
+				QElapsedTimer tXa;
+				tXa.start();
+				tileXa.resize( tiles.size() );
+				const float invAtlasW = 1.0f / float( atlasW );
+				const float invAtlasH = 1.0f / float( atlasH );
+				std::atomic<size_t> nextTile{ 0 };
+				std::atomic<int> xaSlicedAtomic{ 0 };
+				std::atomic<int> xaUprightAtomic{ 0 };
+				auto xaWorker = [&]() {
+					while ( true ) {
+						const size_t ti = nextTile.fetch_add( 1 );
+						if ( ti >= tiles.size() )
+							break;
+						const BuildingTile & bt = tiles[ti];
+						// Wave 127B + 143: Run xatlas on square Arch building tiles >= 32x32; keep shared Rock/Prop
+						// Clutter Buckets (!bt.isArch) AND rectangular 2:1 / 1:2 tiles (bt.tileW != bt.tileH) on
+						// OBB MaxRects BSSF so rectangular tiles fill the full 2:1 / 1:2 area without square-box waste!
+						if ( bt.fixedTiny || !bt.isArch || bt.tileW != bt.tileH || bt.tileW < 32 || bt.tileH < 32 )
+							continue;
+						size_t nTileTris = 0;
+						for ( int cid : bt.chartIds )
+							nTileTris += charts[size_t( cid )].tris.size();
+						if ( nTileTris < 4 )
+							continue;
+
+						const int sMin = std::min( bt.tileW, bt.tileH );
+						const int margin = ( sMin >= 32 ) ? 2 : 1;
+						const int innerW = std::max( 4, bt.tileW - 2 * margin );
+						const int innerH = std::max( 4, bt.tileH - 2 * margin );
+
+						// Wave 130: Mid-strip 3D PCA slicing for ultra-long >= 3.5:1 bridges/highways before xatlas!
+						// Splits elongated strips into K=2..6 stacked segments so xatlas packs them wall-to-wall
+						// instead of wasting 85% of a 512x512 tile on one thin diagonal ribbon.
+						int nSlices = 1;
+						Vector3 sliceAxis( 1, 0, 0 );
+						float sliceMin = 0.0f, sliceSpan = 1.0f;
+						if ( nTileTris >= 16 ) {
+							double mx = 0.0, my = 0.0, mz = 0.0;
+							size_t nV = 0;
+							for ( int cid : bt.chartIds ) {
+								for ( int t : charts[size_t( cid )].tris ) {
+									for ( int k = 0; k < 3; k++ ) {
+										const Vector3 & p = m.pos[m.idx[size_t( t ) * 3 + size_t( k )]];
+										mx += double( p[0] ); my += double( p[1] ); mz += double( p[2] );
+										nV++;
+									}
+								}
+							}
+							if ( nV > 0 ) {
+								mx /= double( nV ); my /= double( nV ); mz /= double( nV );
+								double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
+								for ( int cid : bt.chartIds ) {
+									for ( int t : charts[size_t( cid )].tris ) {
+										for ( int k = 0; k < 3; k++ ) {
+											const Vector3 & p = m.pos[m.idx[size_t( t ) * 3 + size_t( k )]];
+											const double dx = double( p[0] ) - mx;
+											const double dy = double( p[1] ) - my;
+											const double dz = double( p[2] ) - mz;
+											c00 += dx * dx; c01 += dx * dy; c02 += dx * dz;
+											c11 += dy * dy; c12 += dy * dz; c22 += dz * dz;
+										}
+									}
+								}
+								auto mulC = [&]( const Vector3 & v ) -> Vector3 {
+									return Vector3(
+										float( c00 * v[0] + c01 * v[1] + c02 * v[2] ),
+										float( c01 * v[0] + c11 * v[1] + c12 * v[2] ),
+										float( c02 * v[0] + c12 * v[1] + c22 * v[2] ) );
+								};
+								Vector3 e0( 1.0f, 0.37f, 0.13f );
+								e0.normalize();
+								for ( int it = 0; it < 12; it++ ) {
+									Vector3 nxt = mulC( e0 );
+									if ( nxt.length() > 1e-6f ) { nxt.normalize(); e0 = nxt; }
+									else break;
+								}
+								Vector3 e1 = ( std::fabs( e0[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+								e1 = e1 - e0 * Vector3::dotproduct( e1, e0 );
+								e1.normalize();
+								for ( int it = 0; it < 12; it++ ) {
+									Vector3 nxt = mulC( e1 );
+									nxt = nxt - e0 * Vector3::dotproduct( nxt, e0 );
+									if ( nxt.length() > 1e-6f ) { nxt.normalize(); e1 = nxt; }
+									else break;
+								}
+								Vector3 e2 = Vector3::crossproduct( e0, e1 );
+								if ( e2.length() > 1e-6f ) e2.normalize();
+								float mn0 = 3.4e38f, mx0 = -3.4e38f;
+								float mn1 = 3.4e38f, mx1 = -3.4e38f;
+								float mn2 = 3.4e38f, mx2 = -3.4e38f;
+								for ( int cid : bt.chartIds ) {
+									for ( int t : charts[size_t( cid )].tris ) {
+										for ( int k = 0; k < 3; k++ ) {
+											const Vector3 & p = m.pos[m.idx[size_t( t ) * 3 + size_t( k )]];
+											const float d0 = Vector3::dotproduct( p, e0 );
+											const float d1 = Vector3::dotproduct( p, e1 );
+											const float d2 = Vector3::dotproduct( p, e2 );
+											mn0 = std::min( mn0, d0 ); mx0 = std::max( mx0, d0 );
+											mn1 = std::min( mn1, d1 ); mx1 = std::max( mx1, d1 );
+											mn2 = std::min( mn2, d2 ); mx2 = std::max( mx2, d2 );
+										}
+									}
+								}
+								const float sp0 = mx0 - mn0;
+								const float spSec = std::max( mx1 - mn1, mx2 - mn2 );
+								const float ratio = sp0 / std::max( spSec, 1.0f );
+								if ( ratio >= 3.5f ) {
+									nSlices = qBound( 2, int( std::round( ratio ) ), 6 );
+									sliceAxis = e0;
+									sliceMin = mn0;
+									sliceSpan = std::max( 1.0f, sp0 );
+									xaSlicedAtomic.fetch_add( 1, std::memory_order_relaxed );
+								}
+							}
+						}
+
+						QHash<quint64, uint32_t> g2l;
+						std::vector<unsigned int> l2g;
+						std::vector<float> lPos;
+						std::vector<uint32_t> lIdx;
+						lIdx.reserve( nTileTris * 3 );
+						for ( int cid : bt.chartIds ) {
+							for ( int t : charts[size_t( cid )].tris ) {
+								int sId = 0;
+								if ( nSlices > 1 ) {
+									const Vector3 tc = ( m.pos[m.idx[size_t( t ) * 3]]
+										+ m.pos[m.idx[size_t( t ) * 3 + 1]]
+										+ m.pos[m.idx[size_t( t ) * 3 + 2]] ) * ( 1.0f / 3.0f );
+									const float frac = ( Vector3::dotproduct( tc, sliceAxis ) - sliceMin ) / sliceSpan;
+									sId = qBound( 0, int( frac * float( nSlices ) ), nSlices - 1 );
+								}
+								for ( int k = 0; k < 3; k++ ) {
+									const unsigned int gv = m.idx[size_t( t ) * 3 + size_t( k )];
+									const quint64 vKey = ( quint64( unsigned( sId ) ) << 32 ) | quint64( gv );
+									auto it = g2l.constFind( vKey );
+									uint32_t lv = 0;
+									if ( it == g2l.constEnd() ) {
+										lv = uint32_t( l2g.size() );
+										g2l.insert( vKey, lv );
+										l2g.push_back( gv );
+										const Vector3 & p = m.pos[gv];
+										lPos.push_back( p[0] ); lPos.push_back( p[1] ); lPos.push_back( p[2] );
+									} else {
+										lv = it.value();
+									}
+									lIdx.push_back( lv );
+								}
+							}
+						}
+						if ( l2g.size() < 3 || lIdx.size() < 12 )
+							continue;
+
+						xatlas::Atlas * xa = xatlas::Create();
+						if ( !xa )
+							continue;
+						struct XaGuard { xatlas::Atlas * a; ~XaGuard() { xatlas::Destroy( a ); } } guard{ xa };
+
+						xatlas::MeshDecl decl;
+						decl.vertexPositionData = lPos.data();
+						decl.vertexPositionStride = sizeof( float ) * 3;
+						decl.vertexCount = uint32_t( l2g.size() );
+						// Wave 127C: omit smoothed vertexNormalData so xatlas uses exact geometric face normals
+						// (avoids shattering Boston QEM facades on interpolated-normal seams!)
+						decl.indexData = lIdx.data();
+						decl.indexCount = uint32_t( lIdx.size() );
+						decl.indexFormat = xatlas::IndexFormat::UInt32;
+						if ( xatlas::AddMesh( xa, decl ) != xatlas::AddMeshError::Success )
+							continue;
+						xatlas::AddMeshJoin( xa );
+
+						// Wave 127C + 145B: Merge QEM facade quads into FO76-clean islands (maxCost=96,
+						// low normalDeviationWeight=0.5 & straightnessWeight=0.25, maxBoundaryLength=0 since
+						// nSlices PCA slicing already handles >3.5:1 strips!).
+						xatlas::ChartOptions co;
+						co.maxIterations = 4;
+						co.normalDeviationWeight = 0.5f;
+						co.roundnessWeight = 0.005f;
+						co.straightnessWeight = 0.25f;
+						co.normalSeamWeight = 0.0f;
+						co.maxCost = 96.0f;
+						co.maxBoundaryLength = 0.0f;
+						xatlas::ComputeCharts( xa, co );
+
+						xatlas::PackOptions po;
+						po.resolution = uint32_t( std::min( innerW, innerH ) );
+						po.padding = 2; // Wave 128: >= 2px padding on all xatlas tiles so bilinear never samples black!
+						po.bilinear = true;
+						po.blockAlign = true;
+						po.bruteForce = false;
+						po.createImage = false;
+						po.rotateChartsToAxis = true;
+						po.rotateCharts = false; // Wave 127C: keep brick courses & window frames axis-aligned!
+						xatlas::PackCharts( xa, po );
+
+						if ( xa->atlasCount != 1 || xa->meshCount != 1 || xa->width == 0 || xa->height == 0 )
+							continue;
+						const xatlas::Mesh & xm = xa->meshes[0];
+						if ( xm.vertexCount == 0 || xm.indexCount < 3 )
+							continue;
+
+						const float uw = float( xa->width );
+						const float uh = float( xa->height );
+						const float sc = std::min( float( innerW ) / uw, float( innerH ) / uh );
+						const float ox = float( bt.tx + margin ) + 0.5f * ( float( innerW ) - uw * sc );
+						const float oy = float( bt.ty + margin ) + 0.5f * ( float( innerH ) - uh * sc );
+
+						TileXatlasResult res;
+						res.srcVert.resize( xm.vertexCount );
+						res.uv.resize( xm.vertexCount );
+						bool valid = true;
+						for ( uint32_t v = 0; v < xm.vertexCount; v++ ) {
+							const xatlas::Vertex & xv = xm.vertexArray[v];
+							if ( xv.xref >= l2g.size() || !std::isfinite( xv.uv[0] ) || !std::isfinite( xv.uv[1] ) ) {
+								valid = false;
+								break;
+							}
+							res.srcVert[v] = l2g[xv.xref];
+							res.uv[v] = Vector2( xv.uv[0], xv.uv[1] );
+						}
+						if ( !valid )
+							continue;
+						res.idx.assign( xm.indexArray, xm.indexArray + xm.indexCount );
+						for ( unsigned int ix : res.idx ) {
+							if ( ix >= xm.vertexCount ) {
+								valid = false;
+								break;
+							}
+						}
+						if ( !valid )
+							continue;
+						// Wave 145B: Gravity-Up World-Aligned Facade Charts — snap vertical charts (avg |Nz| < 0.6)
+						// inside their packed UV bbox (180-deg flip always safe; 90/270-deg on near-square bboxes)
+						// so bricks & windows always stand upright (+V aligned with world +Z)!
+						for ( uint32_t ci = 0; ci < xm.chartCount; ci++ ) {
+							const xatlas::Chart & xc = xm.chartArray[ci];
+							if ( xc.faceCount == 0 ) continue;
+							double sumArea = 0.0, sumAbsNz = 0.0, sumDzDu = 0.0, sumDzDv = 0.0;
+							float uMn = 1e30f, uMx = -1e30f, vMn = 1e30f, vMx = -1e30f;
+							for ( uint32_t fi = 0; fi < xc.faceCount; fi++ ) {
+								const uint32_t f = xc.faceArray[fi];
+								if ( size_t( f ) * 3 + 2 >= res.idx.size() ) continue;
+								const uint32_t lv0 = res.idx[size_t( f ) * 3], lv1 = res.idx[size_t( f ) * 3 + 1], lv2 = res.idx[size_t( f ) * 3 + 2];
+								const Vector3 & p0 = m.pos[res.srcVert[lv0]], & p1 = m.pos[res.srcVert[lv1]], & p2 = m.pos[res.srcVert[lv2]];
+								const Vector2 & uv0 = res.uv[lv0], & uv1 = res.uv[lv1], & uv2 = res.uv[lv2];
+								uMn = std::min( uMn, std::min( uv0[0], std::min( uv1[0], uv2[0] ) ) );
+								uMx = std::max( uMx, std::max( uv0[0], std::max( uv1[0], uv2[0] ) ) );
+								vMn = std::min( vMn, std::min( uv0[1], std::min( uv1[1], uv2[1] ) ) );
+								vMx = std::max( vMx, std::max( uv0[1], std::max( uv1[1], uv2[1] ) ) );
+								const Vector3 fn = Vector3::crossproduct( p1 - p0, p2 - p0 );
+								const double area = double( fn.length() );
+								if ( area < 1e-6 ) continue;
+								sumArea += area;
+								sumAbsNz += area * double( std::fabs( fn[2] ) / float( area ) );
+								const float du1 = uv1[0] - uv0[0], dv1 = uv1[1] - uv0[1];
+								const float du2 = uv2[0] - uv0[0], dv2 = uv2[1] - uv0[1];
+								const float det = du1 * dv2 - du2 * dv1;
+								if ( std::fabs( det ) > 1e-8f ) {
+									const float dz1 = p1[2] - p0[2], dz2 = p2[2] - p0[2];
+									sumDzDu += area * double( ( dz1 * dv2 - dz2 * dv1 ) / det );
+									sumDzDv += area * double( ( dz2 * du1 - dz1 * du2 ) / det );
+								}
+							}
+							if ( sumArea < 1e-4 || ( sumAbsNz / sumArea ) >= 0.60 ) continue;
+							const float cw = uMx - uMn, ch = vMx - vMn;
+							if ( cw < 1e-4f || ch < 1e-4f ) continue;
+							const float aspect = cw / ch;
+							int rotMode = 0; // 0=keep, 1=180deg, 2=90deg CCW, 3=90deg CW
+							if ( std::fabs( sumDzDu ) > std::fabs( sumDzDv ) * 1.15 && aspect >= 0.85f && aspect <= 1.18f ) {
+								rotMode = ( sumDzDu > 0.0 ) ? 2 : 3;
+							} else if ( sumDzDv < 0.0 ) {
+								rotMode = 1;
+							}
+							if ( rotMode == 0 ) continue;
+							const float uc = 0.5f * ( uMn + uMx ), vc = 0.5f * ( vMn + vMx );
+							std::vector<quint8> moved( xm.vertexCount, 0 );
+							for ( uint32_t fi = 0; fi < xc.faceCount; fi++ ) {
+								const uint32_t f = xc.faceArray[fi];
+								if ( size_t( f ) * 3 + 2 >= res.idx.size() ) continue;
+								for ( int k = 0; k < 3; k++ ) {
+									const uint32_t lv = res.idx[size_t( f ) * 3 + size_t( k )];
+									if ( moved[lv] ) continue;
+									moved[lv] = 1;
+									const float dx = res.uv[lv][0] - uc, dy = res.uv[lv][1] - vc;
+									if ( rotMode == 1 ) res.uv[lv] = Vector2( uc - dx, vc - dy );
+									else if ( rotMode == 2 ) res.uv[lv] = Vector2( qBound( uMn, uc - dy, uMx ), qBound( vMn, vc + dx, vMx ) );
+									else res.uv[lv] = Vector2( qBound( uMn, uc + dy, uMx ), qBound( vMn, vc - dx, vMx ) );
+								}
+							}
+							xaUprightAtomic.fetch_add( 1, std::memory_order_relaxed );
+						}
+						for ( uint32_t v = 0; v < xm.vertexCount; v++ ) {
+							const float u = qBound( 0.0f, ( ox + res.uv[v][0] * sc ) * invAtlasW, 1.0f );
+							const float vCoord = qBound( 0.0f, ( oy + res.uv[v][1] * sc ) * invAtlasH, 1.0f );
+							res.uv[v] = Vector2( u, vCoord );
+						}
+						const double util = ( xa->utilization && xa->utilization[0] > 0.0f )
+							? double( xa->utilization[0] ) : 0.70;
+						res.usedPix = util * double( uw ) * double( uh ) * double( sc ) * double( sc );
+						// Wave 127B: If xatlas fill < 25% of this tile (e.g. ultra-long strip), fall back to OBB MaxRects!
+						if ( res.usedPix < 0.25 * double( innerW ) * double( innerH ) )
+							continue;
+						res.chartCount = int( xa->chartCount );
+						if ( ioTriXesp && ioTriXesp->size() == nt && !bt.chartIds.empty()
+							&& !charts[size_t( bt.chartIds[0] )].tris.empty() )
+						{
+							res.xespKey = (*ioTriXesp)[size_t( charts[size_t( bt.chartIds[0] )].tris[0] )];
+						}
+						if ( ioTriSrcCluster && ioTriSrcCluster->size() == nt && !bt.chartIds.empty()
+							&& !charts[size_t( bt.chartIds[0] )].tris.empty() )
+						{
+							res.srcCluster = (*ioTriSrcCluster)[size_t( charts[size_t( bt.chartIds[0] )].tris[0] )];
+						}
+						res.ok = true;
+						tileXa[ti] = std::move( res );
+					}
+				};
+				const unsigned int nXaThreads = std::max( 1U, std::min( 8U, std::thread::hardware_concurrency() ) );
+				if ( nXaThreads <= 1U || tiles.size() < 4 ) {
+					xaWorker();
+				} else {
+					std::vector<std::thread> workers;
+					workers.reserve( nXaThreads );
+					for ( unsigned int t = 0; t < nXaThreads; t++ )
+						workers.emplace_back( xaWorker );
+					for ( auto & w : workers ) w.join();
+				}
+				xaMs = tXa.elapsed();
+				xaSliced = xaSlicedAtomic.load( std::memory_order_relaxed );
+				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
+					if ( tileXa[ti].ok ) {
+						xaTileCount++;
+						xaChartCount += tileXa[ti].chartCount;
+						for ( int cid : tiles[ti].chartIds )
+							chartHandledByXa[size_t( cid )] = 1;
+					}
+				}
+
+				// Intra-tile MaxRects Best-Short-Side-Fit (BSSF) fallback for tiny (< 32x32), fixedTiny, or xatlas-fallback tiles!
+				struct FreeRect { int x, y, w, h; };
+				double sumPixArea = 0.0, sumWArea = 0.0;
+				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
+					BuildingTile & bt = tiles[ti];
+					const int sMin = std::min( bt.tileW, bt.tileH );
+					if ( tileXa[ti].ok ) {
+						if ( bt.isArch ) {
+							const int margin = ( sMin >= 32 ) ? 2 : 1;
+							sumPixArea += double( std::max( 4, bt.tileW - 2 * margin ) ) * double( std::max( 4, bt.tileH - 2 * margin ) );
+							sumWArea += bt.worldArea;
+						}
+						continue;
+					}
+					if ( bt.fixedTiny ) {
+						for ( int cid : bt.chartIds ) {
+							Chart & ch = charts[size_t( cid )];
+							ch.px = bt.tx + 2; ch.py = bt.ty + 2;
+							ch.pw = std::max( 2, bt.tileW - 4 ); ch.ph = std::max( 2, bt.tileH - 4 );
+							ch.rot90 = false;
+						}
+						continue;
+					}
+					const int margin = ( sMin >= 32 ) ? 2 : ( sMin >= 16 ) ? 1 : 0;
+					const int innerW = std::max( 4, bt.tileW - 2 * margin );
+					const int innerH = std::max( 4, bt.tileH - 2 * margin );
+					const int inGut = ( sMin >= 64 ) ? 1 : 0;
+					const int minChPx = ( sMin >= 16 ) ? 2 : 1;
+					// Sort charts descending by max(w, h) for optimal MaxRects packing
+					std::sort( bt.chartIds.begin(), bt.chartIds.end(), [&]( int a, int b ) {
+						const float ma = std::max( charts[size_t( a )].wWorld, charts[size_t( a )].hWorld );
+						const float mb = std::max( charts[size_t( b )].wWorld, charts[size_t( b )].hWorld );
+						if ( ma != mb ) return ma > mb;
+						return ( charts[size_t( a )].wWorld * charts[size_t( a )].hWorld )
+							> ( charts[size_t( b )].wWorld * charts[size_t( b )].hWorld );
+					} );
+					auto tryLocalMaxRects = [&]( float lScale ) -> bool {
+						std::vector<FreeRect> freeR;
+						freeR.reserve( 32 );
+						freeR.push_back( { 0, 0, innerW, innerH } );
+						for ( int cid : bt.chartIds ) {
+							Chart & ch = charts[size_t( cid )];
+							const int w0 = std::max( minChPx, int( std::ceil( ch.wWorld * lScale ) ) );
+							const int h0 = std::max( minChPx, int( std::ceil( ch.hWorld * lScale ) ) );
+							int bestIdx = -1;
+							int bestShort = 1 << 30, bestLong = 1 << 30;
+							int bestW = w0, bestH = h0;
+							bool bestRot = false;
+							for ( size_t fi = 0; fi < freeR.size(); fi++ ) {
+								const FreeRect & fr = freeR[fi];
+								// Unrotated
+								if ( w0 <= fr.w && h0 <= fr.h ) {
+									const int ss = std::min( fr.w - w0, fr.h - h0 );
+									const int ls = std::max( fr.w - w0, fr.h - h0 );
+									if ( ss < bestShort || ( ss == bestShort && ls < bestLong ) ) {
+										bestIdx = int( fi ); bestShort = ss; bestLong = ls;
+										bestW = w0; bestH = h0; bestRot = false;
+									}
+								}
+								// 90-deg rotated
+								if ( h0 <= fr.w && w0 <= fr.h ) {
+									const int ss = std::min( fr.w - h0, fr.h - w0 );
+									const int ls = std::max( fr.w - h0, fr.h - w0 );
+									if ( ss < bestShort || ( ss == bestShort && ls < bestLong ) ) {
+										bestIdx = int( fi ); bestShort = ss; bestLong = ls;
+										bestW = h0; bestH = w0; bestRot = true;
+									}
+								}
+							}
+							if ( bestIdx < 0 )
+								return false;
+							const int px = freeR[size_t( bestIdx )].x;
+							const int py = freeR[size_t( bestIdx )].y;
+							ch.px = bt.tx + margin + px;
+							ch.py = bt.ty + margin + py;
+							ch.pw = bestW;
+							ch.ph = bestH;
+							ch.rot90 = bestRot;
+
+							const int ux0 = px, uy0 = py;
+							const int ux1 = std::min( innerW, px + bestW + inGut );
+							const int uy1 = std::min( innerH, py + bestH + inGut );
+							std::vector<FreeRect> nextR;
+							nextR.reserve( freeR.size() + 4 );
+							for ( const FreeRect & fr : freeR ) {
+								if ( ux1 <= fr.x || ux0 >= fr.x + fr.w || uy1 <= fr.y || uy0 >= fr.y + fr.h ) {
+									nextR.push_back( fr );
+									continue;
+								}
+								if ( ux0 > fr.x )
+									nextR.push_back( { fr.x, fr.y, ux0 - fr.x, fr.h } );
+								if ( ux1 < fr.x + fr.w )
+									nextR.push_back( { ux1, fr.y, fr.x + fr.w - ux1, fr.h } );
+								if ( uy0 > fr.y )
+									nextR.push_back( { fr.x, fr.y, fr.w, uy0 - fr.y } );
+								if ( uy1 < fr.y + fr.h )
+									nextR.push_back( { fr.x, uy1, fr.w, fr.y + fr.h - uy1 } );
+							}
+							// Prune contained free rects
+							freeR.clear();
+							for ( size_t i = 0; i < nextR.size(); i++ ) {
+								const FreeRect & a = nextR[i];
+								if ( a.w < minChPx || a.h < minChPx )
+									continue;
+								bool sub = false;
+								for ( size_t j = 0; j < nextR.size(); j++ ) {
+									if ( i == j ) continue;
+									const FreeRect & b = nextR[j];
+									if ( a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h ) {
+										if ( a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h || i > j ) {
+											sub = true;
+											break;
+										}
+									}
+								}
+								if ( !sub )
+									freeR.push_back( a );
+							}
+						}
+						return true;
+					};
+					float lHi = float( std::sqrt( double( innerW ) * double( innerH ) / std::max( 1.0, bt.worldArea ) ) ) * 2.0f;
+					float lLo = lHi * 0.01f;
+					while ( !tryLocalMaxRects( lLo ) && lLo > 1e-7f )
+						lLo *= 0.5f;
+					if ( tryLocalMaxRects( lLo ) ) {
+						for ( int it = 0; it < 16; it++ ) {
+							const float lMid = 0.5f * ( lLo + lHi );
+							if ( tryLocalMaxRects( lMid ) ) lLo = lMid;
+							else lHi = lMid;
+						}
+						tryLocalMaxRects( lLo );
+						if ( bt.isArch ) {
+							sumPixArea += double( innerW ) * double( innerH );
+							sumWArea += bt.worldArea;
+						}
+					} else {
+						qtOk = false;
+						break;
+					}
+				}
+				if ( qtOk ) {
+					packed = true;
+					finalScale = ( sumWArea > 1.0 ) ? float( std::sqrt( sumPixArea / sumWArea ) ) : float( loS );
+					if ( visStatsOut ) {
+						int rectCnt = 0;
+						for ( const BuildingTile & bt : tiles )
+							if ( bt.tileW != bt.tileH ) rectCnt++;
+						visStatsOut->qtreeTiles = int( tiles.size() );
+						visStatsOut->qtreeRectTiles = rectCnt;
+						visStatsOut->qtreeFillPct = float( double( usedArea ) * 100.0 / double( atlasArea ) );
+						visStatsOut->qtreeUpgrades = upgrades;
+						visStatsOut->xatlasTiles = xaTileCount;
+						visStatsOut->xatlasCharts = xaChartCount;
+						visStatsOut->xatlasSliced = xaSliced;
+						visStatsOut->xatlasUpright = xaUprightAtomic.load( std::memory_order_relaxed );
+						visStatsOut->tileCapClamped = tileCapClamped;
+						visStatsOut->xatlasMs = xaMs;
+					}
+				} else {
+					std::fill( chartHandledByXa.begin(), chartHandledByXa.end(), 0 );
+					tileXa.clear();
+					xaTileCount = 0;
+					xaChartCount = 0;
+				}
+			}
+		}
+	}
+
+	const int gutters[2] = { 2, 1 };
+	for ( int gIdx = 0; gIdx < 2 && !packed; gIdx++ ) {
+		const int gutter = gutters[gIdx];
+		auto tryPack = [&]( float scale ) -> bool {
+			int curX = gutter, curY = gutter, rowH = 0;
+			for ( int cid : order ) {
+				Chart & ch = charts[size_t( cid )];
+				const int pw = ch.fixedTiny ? 8 : std::max( 2, int( std::ceil( ch.wWorld * ch.packWeight * scale ) ) );
+				const int ph = ch.fixedTiny ? 8 : std::max( 2, int( std::ceil( ch.hWorld * ch.packWeight * scale ) ) );
+				if ( pw + 2 * gutter > atlasW || ph + 2 * gutter > atlasH )
+					return false;
+				if ( curX + pw + gutter > atlasW ) {
+					curX = gutter;
+					curY += rowH + gutter;
+					rowH = 0;
+				}
+				if ( curY + ph + gutter > atlasH )
+					return false;
+				ch.px = curX; ch.py = curY; ch.pw = pw; ch.ph = ph; ch.rot90 = false;
+				curX += pw + gutter;
+				rowH = std::max( rowH, ph );
+			}
+			return true;
+		};
+		float hiScale = float( std::sqrt( double( atlasW ) * double( atlasH ) / std::max( 1.0, totalWorldArea ) ) ) * 1.5f;
+		float loScale = hiScale * 0.01f;
+		while ( !tryPack( loScale ) && loScale > 1e-7f )
+			loScale *= 0.5f;
+		if ( !tryPack( loScale ) )
+			continue;
+		for ( int it = 0; it < 18; it++ ) {
+			const float mid = 0.5f * ( loScale + hiScale );
+			if ( tryPack( mid ) ) loScale = mid;
+			else hiScale = mid;
+		}
+		packed = tryPack( loScale );
+		if ( packed ) finalScale = loScale;
+	}
+	if ( !packed ) {
+		if ( error ) *error = QString( "failed to pack %1 UV charts into %2x%3 atlas" )
+			.arg( charts.size() ).arg( atlasW ).arg( atlasH );
+		return false;
+	}
+	outTexelWorldSize = ( finalScale > 1e-5f ) ? ( 1.0f / finalScale ) : 16.0f;
+
+	const bool hasAo = ( m.ao.size() == m.pos.size() );
+	const bool hasCageNrm = ( m.cageNrm.size() == m.pos.size() );
+	std::vector<Vector3> outPos, outNrm, outCageNrm;
+	std::vector<Vector2> outUv;
+	std::vector<float> outAo;
+	std::vector<unsigned int> outIdx;
+	const bool trackXesp = ( ioTriXesp && ioTriXesp->size() == nt );
+	const bool trackSrcCluster = ( ioTriSrcCluster && ioTriSrcCluster->size() == nt );
+	std::vector<quint64> outTriXesp;
+	std::vector<int> outTriSrcCluster;
+	if ( trackXesp ) outTriXesp.reserve( nt );
+	if ( trackSrcCluster ) outTriSrcCluster.reserve( nt );
+	outIdx.reserve( m.idx.size() );
+	double packedPix = 0.0;
+	int emittedCharts = 0;
+	for ( size_t ti = 0; ti < tileXa.size(); ti++ ) {
+		const TileXatlasResult & res = tileXa[ti];
+		if ( !res.ok )
+			continue;
+		const unsigned int baseV = unsigned( outPos.size() );
+		const size_t nvLocal = res.srcVert.size();
+		for ( size_t v = 0; v < nvLocal; v++ ) {
+			const unsigned int gv = res.srcVert[v];
+			outPos.push_back( m.pos[gv] );
+			outNrm.push_back( m.nrm[gv] );
+			if ( hasAo ) outAo.push_back( m.ao[gv] );
+			if ( hasCageNrm ) outCageNrm.push_back( m.cageNrm[gv] );
+			outUv.push_back( res.uv[v] );
+		}
+		for ( unsigned int ix : res.idx )
+			outIdx.push_back( baseV + ix );
+		const size_t nXaTris = res.idx.size() / 3;
+		if ( trackXesp ) {
+			for ( size_t t = 0; t < nXaTris; t++ )
+				outTriXesp.push_back( res.xespKey );
+		}
+		if ( trackSrcCluster ) {
+			for ( size_t t = 0; t < nXaTris; t++ )
+				outTriSrcCluster.push_back( res.srcCluster );
+		}
+		packedPix += res.usedPix;
+		emittedCharts += res.chartCount;
+	}
+	for ( size_t ci = 0; ci < charts.size(); ci++ ) {
+		if ( ci < chartHandledByXa.size() && chartHandledByXa[ci] )
+			continue;
+		const Chart & ch = charts[ci];
+		emittedCharts++;
+		packedPix += double( ch.pw ) * double( ch.ph );
+		QHash<unsigned int, unsigned int> localMap;
+		const float invW = 1.0f / float( atlasW );
+		const float invH = 1.0f / float( atlasH );
+		for ( int t : ch.tris ) {
+			if ( trackXesp )
+				outTriXesp.push_back( (*ioTriXesp)[size_t( t )] );
+			if ( trackSrcCluster )
+				outTriSrcCluster.push_back( (*ioTriSrcCluster)[size_t( t )] );
+			for ( int k = 0; k < 3; k++ ) {
+				const unsigned int ov = m.idx[size_t( t ) * 3 + size_t( k )];
+				auto it = localMap.constFind( ov );
+				if ( it == localMap.constEnd() ) {
+					const unsigned int nv = unsigned( outPos.size() );
+					localMap.insert( ov, nv );
+					const Vector3 & p = m.pos[ov];
+					outPos.push_back( p );
+					outNrm.push_back( m.nrm[ov] );
+					if ( hasAo ) outAo.push_back( m.ao[ov] );
+					if ( hasCageNrm ) outCageNrm.push_back( m.cageNrm[ov] );
+					const Vector3 pp = projPos( p, ch.dir );
+					const float pu = Vector3::dotproduct( pp, ch.axisU );
+					const float pv = Vector3::dotproduct( pp, ch.axisV );
+					const float ru = pu * ch.cosR - pv * ch.sinR;
+					const float rv = pu * ch.sinR + pv * ch.cosR;
+					const float uLocal = qBound( 0.0f, ( ru - ch.uMin ) / ch.wWorld, 1.0f );
+					const float vLocal = qBound( 0.0f, ( rv - ch.vMin ) / ch.hWorld, 1.0f );
+					const float su = ch.rot90 ? vLocal : uLocal;
+					const float sv = ch.rot90 ? uLocal : vLocal;
+					const float u = qBound( 0.0f, ( float( ch.px ) + su * float( ch.pw ) ) * invW, 1.0f );
+					const float v = qBound( 0.0f, ( float( ch.py ) + sv * float( ch.ph ) ) * invH, 1.0f );
+					outUv.push_back( Vector2( u, v ) );
+					outIdx.push_back( nv );
+				} else {
+					outIdx.push_back( it.value() );
+				}
+			}
+		}
+	}
+	m.pos.swap( outPos );
+	m.nrm.swap( outNrm );
+	m.uv.swap( outUv );
+	if ( hasAo ) m.ao.swap( outAo );
+	if ( hasCageNrm ) m.cageNrm.swap( outCageNrm );
+	if ( trackXesp ) ioTriXesp->swap( outTriXesp );
+	if ( trackSrcCluster ) ioTriSrcCluster->swap( outTriSrcCluster );
+	m.idx.swap( outIdx );
+
+	splitCreaseVertices( m );
+
+	computeNormalsAndBtn( m );
+	outCharts = emittedCharts;
+	outFillPct = float( std::min( 100.0, packedPix * 100.0 / double( size_t( atlasW ) * size_t( atlasH ) ) ) );
+	return true;
+}
+
+// Wave 95: auto UV mode. xatlas conformal charts when tris <= 120k (and square atlas), else (or on any
+// xatlas failure) the fast per-cluster 6-cardinal facade packer.
+static bool unwrapAndPackAuto( ShellMesh & m, int atlasW, int atlasH,
+	int & outCharts, float & outFillPct, float & outTexelWorldSize, QString * error,
+	const std::vector<int> * triClusterId, bool preferXatlas, size_t maxVerts = 65535 * 4,
+	bool * usedXatlas = nullptr,
+	const std::function<bool( float, float, float & )> * terrainZFn = nullptr,
+	VisStats * visStatsOut = nullptr,
+	const std::vector<quint8> * activeClusterCats = nullptr,
+	float baseVox = 24.0f,
+	std::vector<quint64> * ioTriXesp = nullptr,
+	std::vector<int> * ioTriSrcCluster = nullptr )
+{
+	if ( usedXatlas ) *usedXatlas = false;
+	if ( preferXatlas && m.idx.size() / 3 <= 120000 ) {
+		ShellMesh backup = m;
+		QString xerr;
+		if ( unwrapAndPackXatlas( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, &xerr )
+			&& m.pos.size() <= maxVerts )
+		{
+			if ( usedXatlas ) *usedXatlas = true;
+			return true;
+		}
+		m = std::move( backup );
+	}
+	return unwrapAndPackPlanarCharts( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, error, triClusterId, terrainZFn, visStatsOut, activeClusterCats, baseVox, ioTriXesp, ioTriSrcCluster );
+}
+
+// Wave 145B: Deferred DDSTexture16 hydration & immediate post-bake release (cuts Boston peak RAM ~3x!)
+static void hydrateMaterialTextures( std::vector<SrcMaterial> & materials, AssetStack & assets )
+{
+	for ( SrcMaterial & m : materials ) {
+		if ( m.texLoaded ) continue;
+		m.diff = assets.loadTexture( m.tex0Path, true );
+		m.nrm = assets.loadTexture( m.tex1Path, false );
+		m.spec = assets.loadTexture( m.texSpecPath, false );
+		if ( !m.texReflPath.isEmpty() ) m.refl = assets.loadTexture( m.texReflPath, true );
+		if ( !m.texRmaosPath.isEmpty() ) m.rmaos = assets.loadTexture( m.texRmaosPath, false );
+		if ( !m.texGlowPath.isEmpty() ) m.glow = assets.loadTexture( m.texGlowPath, true );
+		if ( m.g2pFlag && !m.g2pTexPath.isEmpty() ) m.g2p = assets.loadTexture( m.g2pTexPath, true, true );
+		m.texLoaded = true;
+	}
+}
+
+static void releaseMaterialTextures( std::vector<SrcMaterial> & materials, AssetStack & assets )
+{
+	for ( SrcMaterial & m : materials ) {
+		m.diff.reset(); m.nrm.reset(); m.spec.reset();
+		m.refl.reset(); m.g2p.reset(); m.rmaos.reset(); m.glow.reset();
+		m.texLoaded = false;
+	}
+	assets.texCache.clear();
+}
+
+// ============================================================================
+// 8. Stage 5: Row-Band Race-Free Multi-Threaded 3D BVH PBR Atlas Baker
+// ============================================================================
+static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std::vector<SrcMaterial> & mats,
+	int atlasW, int atlasH, float voxelSize, float texelWorldSize, bool isFo76,
+	std::vector<quint32> & outDiff, std::vector<quint8> & outNrmX, std::vector<quint8> & outNrmY,
+	std::vector<quint32> & outSpec, std::vector<quint32> & outFo76L, std::vector<quint32> & outFo76R,
+	float & outHitPct,
+	bool emitPbrm = false,
+	std::vector<quint32> * outRmaos = nullptr,
+	std::vector<quint32> * outEmis = nullptr,
+	bool * outHasEmis = nullptr,
+	std::vector<quint8> * outCovered = nullptr,
+	quint64 * outDecalPrio = nullptr,
+	quint64 * outBidir = nullptr,
+	quint64 * outBakeOnlyHits = nullptr,
+	const std::vector<HlodBakeLight> * chunkLights = nullptr,
+	quint64 * outLitPx = nullptr,
+	qint64 * outLightMs = nullptr,
+	std::vector<quint8> * outBentX = nullptr,
+	std::vector<quint8> * outBentY = nullptr,
+	quint64 * outBentPx = nullptr,
+	float * outAvgBentAo = nullptr,
+	qint64 * outBentMs = nullptr,
+	qint64 * outDenoiseMs = nullptr,
+	quint64 * outMetalPx = nullptr,
+	const std::vector<int> * triSrcCluster = nullptr,
+	const std::vector<quint64> * triXesp = nullptr,
+	quint64 * outIsoHits = nullptr,
+	quint64 * outBlendPx = nullptr,
+	quint64 * outSkewClamped = nullptr )
+{
+	const float outerOffset = voxelSize * 2.25f;
+	const float inwardMaxT = voxelSize * 4.25f;
+	// Source textures are pre-capped at <= 256px (already mip 2-3 of 1K/2K and pre-filtered), so sample
+	// their base level: an extra blur on top of the mip skip only washes out brick/window contrast.
+	const float sampleMip = 0.0f;
+	( void ) texelWorldSize;
+	const size_t nPix = size_t( atlasW ) * size_t( atlasH );
+	outDiff.assign( nPix, 0x00808080U );
+	outNrmX.assign( nPix, 128 );
+	outNrmY.assign( nPix, 128 );
+	if ( outBentX ) outBentX->assign( nPix, 128 );
+	if ( outBentY ) outBentY->assign( nPix, 128 );
+	outSpec.assign( nPix, 0xFF1F2E00U ); // Matte FO4 default (spec=0.12, smooth=0.18, B=0)
+	outFo76L.assign( nPix, 0xFF00E070U );
+	outFo76R.assign( nPix, 0xFF3C3C3CU );
+	if ( outRmaos ) outRmaos->assign( nPix, 0xFFD100FFU ); // A=specW(1.0), R=rough(0.82), G=metal(0.0), B=ao(1.0)
+	if ( outEmis ) outEmis->assign( nPix, 0xFF000000U );
+	if ( outHasEmis ) *outHasEmis = false;
+	std::atomic<bool> anyEmis{ false };
+	std::vector<quint8> covered( nPix, 0 );
+
+	// Precompute UV bounding boxes for every shell triangle + connected UV-chart IDs (Wave 142A/C)
+	const size_t nt = shell.idx.size() / 3;
+	const size_t nShellVerts = shell.pos.size();
+	std::vector<int> vParent( nShellVerts );
+	std::iota( vParent.begin(), vParent.end(), 0 );
+	auto findV = [&]( int x ) {
+		while ( vParent[size_t( x )] != x ) {
+			vParent[size_t( x )] = vParent[size_t( vParent[size_t( x )] )];
+			x = vParent[size_t( x )];
+		}
+		return x;
+	};
+	auto uniteV = [&]( int a, int b ) {
+		a = findV( a ); b = findV( b );
+		if ( a != b ) vParent[size_t( b )] = a;
+	};
+	for ( size_t t = 0; t < nt; t++ ) {
+		const int i0 = int( shell.idx[t * 3] ), i1 = int( shell.idx[t * 3 + 1] ), i2 = int( shell.idx[t * 3 + 2] );
+		uniteV( i0, i1 ); uniteV( i1, i2 );
+	}
+	std::vector<int> triChartId( nt, 0 );
+	for ( size_t t = 0; t < nt; t++ )
+		triChartId[t] = findV( int( shell.idx[t * 3] ) );
+	std::vector<int> texChartId( nPix, -1 );
+	std::vector<qint8> texGeomN;
+	if ( emitPbrm && outBentX && outBentY && outRmaos )
+		texGeomN.assign( nPix * 3, 0 );
+	struct TriUvBox { int minX, maxX, minY, maxY; float x0, y0, x1, y1, x2, y2, invA; bool valid; };
+	std::vector<TriUvBox> boxes( nt );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const unsigned int i0 = shell.idx[t * 3], i1 = shell.idx[t * 3 + 1], i2 = shell.idx[t * 3 + 2];
+		const Vector2 & uv0 = shell.uv[i0], & uv1 = shell.uv[i1], & uv2 = shell.uv[i2];
+		TriUvBox & b = boxes[t];
+		b.x0 = uv0[0] * float( atlasW ); b.y0 = uv0[1] * float( atlasH );
+		b.x1 = uv1[0] * float( atlasW ); b.y1 = uv1[1] * float( atlasH );
+		b.x2 = uv2[0] * float( atlasW ); b.y2 = uv2[1] * float( atlasH );
+		const float area = ( b.x1 - b.x0 ) * ( b.y2 - b.y0 ) - ( b.y1 - b.y0 ) * ( b.x2 - b.x0 );
+		b.valid = std::fabs( area ) >= 1e-6f;
+		b.invA = b.valid ? ( 1.0f / area ) : 0.0f;
+		b.minX = qBound( 0, int( std::floor( std::min( b.x0, std::min( b.x1, b.x2 ) ) ) ) - 1, atlasW - 1 );
+		b.maxX = qBound( 0, int( std::ceil( std::max( b.x0, std::max( b.x1, b.x2 ) ) ) ) + 1, atlasW - 1 );
+		b.minY = qBound( 0, int( std::floor( std::min( b.y0, std::min( b.y1, b.y2 ) ) ) ) - 1, atlasH - 1 );
+		b.maxY = qBound( 0, int( std::ceil( std::max( b.y0, std::max( b.y1, b.y2 ) ) ) ) + 1, atlasH - 1 );
+	}
+
+	// Partition output image into disjoint horizontal row bands [yStart, yEnd) -> ZERO data races!
+	const unsigned int nThreads = std::max( 1u, std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( atlasH ) ) );
+	const bool hasCageNrm = ( shell.cageNrm.size() == shell.pos.size() );
+	const bool hasTriSrcCluster = ( triSrcCluster && triSrcCluster->size() == nt );
+	const bool hasTriXesp = ( triXesp && triXesp->size() == nt );
+	std::atomic<quint64> hitCount{ 0 }, covCount{ 0 }, decalPrioCount{ 0 }, bidirCount{ 0 }, bakeOnlyHitCount{ 0 }, litPxCount{ 0 }, bentPxCount{ 0 }, metalPxCount{ 0 }, isoHitCount{ 0 }, blendPxCount{ 0 }, skewClampCount{ 0 };
+	std::atomic<quint64> bentAoFixedSum{ 0 };
+	std::atomic<qint64> lightNsTotal{ 0 }, bentNsTotal{ 0 };
+	const bool evalLights = ( outEmis && chunkLights && !chunkLights->empty() );
+	const bool evalBent = ( emitPbrm && outBentX && outBentY && outRmaos );
+	// Wave 142A: 24-ray Fibonacci golden-angle cosine-weighted hemisphere directions in local tangent space
+	float hemiDirs[24][3];
+	for ( int k = 0; k < 24; k++ ) {
+		const float r2 = ( float( k ) + 0.5f ) * ( 1.0f / 24.0f );
+		const float r = std::sqrt( r2 );
+		const float phi = float( k ) * 2.39996323f;
+		hemiDirs[k][0] = r * std::cos( phi );
+		hemiDirs[k][1] = r * std::sin( phi );
+		hemiDirs[k][2] = std::sqrt( std::max( 0.0f, 1.0f - r2 ) );
+	}
+
+	auto bandWorker = [&]( int yStart, int yEnd ) {
+		quint64 localCov = 0, localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0;
+		double localBentAoSum = 0.0;
+		qint64 localLightMs = 0, localBentNs = 0;
+		for ( size_t t = 0; t < nt; t++ ) {
+			const TriUvBox & b = boxes[t];
+			if ( b.maxY < yStart || b.minY >= yEnd )
+				continue;
+			const unsigned int i0 = shell.idx[t * 3], i1 = shell.idx[t * 3 + 1], i2 = shell.idx[t * 3 + 2];
+			const int py0 = std::max( b.minY, yStart );
+			const int py1 = std::min( b.maxY, yEnd - 1 );
+			// Wave 128: Conservative centroid texel stamp for sub-texel xatlas parapet/cornice strips
+			// so a <1px tall island can never miss all texel centers and bake pure black (0,0,0)!
+			const int cPx = qBound( 0, int( std::floor( ( b.x0 + b.x1 + b.x2 ) * ( 1.0f / 3.0f ) ) ), atlasW - 1 );
+			const int cPy = qBound( 0, int( std::floor( ( b.y0 + b.y1 + b.y2 ) * ( 1.0f / 3.0f ) ) ), atlasH - 1 );
+
+			for ( int py = py0; py <= py1; py++ ) {
+				const float fyC = float( py ) + 0.5f;
+				for ( int px = b.minX; px <= b.maxX; px++ ) {
+					const float fxC = float( px ) + 0.5f;
+					bool inside = false;
+					if ( b.valid ) {
+						const float wc0 = ( ( b.x1 - fxC ) * ( b.y2 - fyC ) - ( b.y1 - fyC ) * ( b.x2 - fxC ) ) * b.invA;
+						const float wc1 = ( ( b.x2 - fxC ) * ( b.y0 - fyC ) - ( b.y2 - fyC ) * ( b.x0 - fxC ) ) * b.invA;
+						const float wc2 = 1.0f - wc0 - wc1;
+						inside = ( wc0 >= -0.05f && wc1 >= -0.05f && wc2 >= -0.05f );
+					}
+					const size_t idx = size_t( py ) * size_t( atlasW ) + size_t( px );
+					const bool centroidStamp = ( !inside && px == cPx && py == cPy && !covered[idx] );
+					if ( !inside && !centroidStamp )
+						continue;
+
+					localCov++;
+
+					// Wave 131: Rotated-Grid 8x N-rooks stratified SSAA (sharp thin mullions, brick mortar & lettering)
+					static const float kSub[8][2] = {
+						{ 0.0625f, 0.4375f }, { 0.1875f, 0.8125f }, { 0.3125f, 0.1875f }, { 0.4375f, 0.5625f },
+						{ 0.5625f, 0.9375f }, { 0.6875f, 0.3125f }, { 0.8125f, 0.6875f }, { 0.9375f, 0.0625f }
+					};
+					struct SubSample {
+						float r, g, bl, nx, ny, nz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
+						bool ok = false;
+					};
+					SubSample subs[8];
+					float maxSubLuma = 0.0f;
+
+					for ( int sIdx = 0; sIdx < 8; sIdx++ ) {
+						float w0 = 1.0f / 3.0f, w1 = 1.0f / 3.0f, w2 = 1.0f / 3.0f;
+						if ( b.valid ) {
+							const float fx = float( px ) + kSub[sIdx][0];
+							const float fy = float( py ) + kSub[sIdx][1];
+							w0 = ( ( b.x1 - fx ) * ( b.y2 - fy ) - ( b.y1 - fy ) * ( b.x2 - fx ) ) * b.invA;
+							w1 = ( ( b.x2 - fx ) * ( b.y0 - fy ) - ( b.y2 - fy ) * ( b.x0 - fx ) ) * b.invA;
+							w0 = qBound( 0.0f, w0, 1.0f );
+							w1 = qBound( 0.0f, w1, 1.0f - w0 );
+							w2 = std::max( 0.0f, 1.0f - w0 - w1 );
+						}
+
+						const Vector3 P = shell.pos[i0] * w0 + shell.pos[i1] * w1 + shell.pos[i2] * w2;
+						Vector3 N = shell.nrm[i0] * w0 + shell.nrm[i1] * w1 + shell.nrm[i2] * w2;
+						if ( N.length() > 1e-6f ) N.normalize(); else N = Vector3( 0, 0, 1 );
+						Vector3 B = shell.bitan[i0] * w0 + shell.bitan[i1] * w1 + shell.bitan[i2] * w2;
+						B = B - N * Vector3::dotproduct( B, N );
+						if ( B.length() > 1e-6f ) B.normalize();
+						else {
+							const Vector3 up = ( std::fabs( N[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+							B = Vector3::crossproduct( up, N ); B.normalize();
+						}
+						Vector3 T = shell.tang[i0] * w0 + shell.tang[i1] * w1 + shell.tang[i2] * w2;
+						T = T - N * Vector3::dotproduct( T, N ) - B * Vector3::dotproduct( T, B );
+						if ( T.length() > 1e-6f ) T.normalize();
+						else { T = Vector3::crossproduct( N, B ); T.normalize(); }
+
+						Vector3 cageN = hasCageNrm
+							? ( shell.cageNrm[i0] * w0 + shell.cageNrm[i1] * w1 + shell.cageNrm[i2] * w2 )
+							: N;
+						if ( cageN.length() > 1e-6f ) cageN.normalize(); else cageN = N;
+
+						// Wave 146: Marmoset Auto Anti-Skew — clamp welded cageN within 18 deg of flat face normal N
+						// near sharp 90-deg building corners so windows/frames/signs stop warping diagonally while
+						// preserving smooth watertight bevel rays!
+						Vector3 rayN = cageN;
+						constexpr float kMaxSkewCos = 0.9510565f; // cos(18 deg)
+						constexpr float kMaxSkewSin = 0.3090170f; // sin(18 deg)
+						const float dotNC = Vector3::dotproduct( N, cageN );
+						if ( dotNC < kMaxSkewCos ) {
+							Vector3 tang = cageN - N * dotNC;
+							const float tl = tang.length();
+							if ( tl > 1e-6f ) {
+								rayN = N * kMaxSkewCos + tang * ( kMaxSkewSin / tl );
+								rayN.normalize();
+							} else {
+								rayN = N;
+							}
+							localSkewClamped++;
+						}
+
+						int hitTri = -1;
+						float hu = 0.0f, hv = 0.0f;
+						bool usedDecalPrio = false;
+						bool usedBakeOnly = false;
+						bool usedIso = false;
+						int blendTri = -1;
+						float blendU = 0.0f, blendV = 0.0f, blendA = 0.0f;
+						const int wantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
+						const quint64 wantXk = hasTriXesp ? (*triXesp)[t] : 0ULL;
+						// Wave 131 + 137 + 145B + 146: Cast along anti-skewed rayN with Marmoset Match-by-Name
+						// cross-cluster & XESP isolation, +40u/-12u BakeOnly / +/-2.5u Decal priority, Porter-Duff
+						// translucent overlay capture, short outward bidirectional fallback, then nearest fallback!
+						bool got = bvh.intersectRayCastFromOutside( P, rayN, outerOffset, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
+						if ( !got ) {
+							got = bvh.intersectRayCastFromOutside( P, rayN, 4.0f, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, true, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
+							if ( got )
+								localBidir++;
+						}
+						if ( usedDecalPrio )
+							localDecalPrio++;
+						if ( usedBakeOnly )
+							localBakeOnlyHits++;
+						if ( usedIso )
+							localIsoHits++;
+						if ( !got )
+							got = bvh.nearestTriangleFrontBiased( P, rayN, inwardMaxT, hitTri, hu, hv );
+						if ( !got || hitTri < 0 )
+							continue;
+
+						const SrcTri & st = bvh.tris[size_t( hitTri )];
+						const SrcMaterial & sm = mats[size_t( st.matId )];
+						const float hw0 = std::max( 0.0f, 1.0f - hu - hv );
+						const float su = st.uv[0][0] * hw0 + st.uv[1][0] * hu + st.uv[2][0] * hv;
+						const float sv = st.uv[0][1] * hw0 + st.uv[1][1] * hu + st.uv[2][1] * hv;
+
+						float r = 0.5f, g = 0.5f, bl = 0.5f;
+						const Vector3 vc = st.useVCol ? ( st.col[0] * hw0 + st.col[1] * hu + st.col[2] * hv ) : Vector3( 1, 1, 1 );
+						if ( sm.diff ) {
+							const FloatVector4 c = sm.diff->getPixelT( su, sv, sampleMip );
+							r = c[0]; g = c[1]; bl = c[2];
+							if ( sm.g2pFlag && sm.g2p ) {
+								// res/shaders/fo4_default.frag:808 AND renderer.cpp:2745: sample GreyscaleMap with
+								// CLAMP_S_CLAMP_T (getPixelBC, NOT wrapping getPixelT which wrapped palV=1.0 -> 0.0!).
+								const float gs = qBound( 0.0f, g, 1.0f );
+								const float palV = qBound( 0.0f, st.useVCol ? ( sm.g2pScale * vc[0] ) : sm.g2pScale, 1.0f );
+								const FloatVector4 pc = sm.g2p->getPixelBC( gs, palV, 0 );
+								r = pc[0]; g = pc[1]; bl = pc[2];
+							} else if ( st.useVCol ) {
+								r *= vc[0]; g *= vc[1]; bl *= vc[2];
+							}
+						} else if ( st.useVCol ) {
+							r *= vc[0]; g *= vc[1]; bl *= vc[2];
+						}
+						float vertAo = 1.0f;
+						if ( shell.ao.size() == shell.pos.size() ) {
+							vertAo = shell.ao[i0] * w0 + shell.ao[i1] * w1 + shell.ao[i2] * w2;
+							if ( !emitPbrm ) {
+								// Legacy FO4 _d/_n/_s: bake subtle exterior AO into albedo; .pbrm keeps BaseColor clean
+								// and writes dedicated AO into RMAOS.B so real-time RTXGI/GTAO never double-darkens!
+								r *= vertAo; g *= vertAo; bl *= vertAo;
+							}
+						}
+
+						Vector3 srcN = st.n[0] * hw0 + st.n[1] * hu + st.n[2] * hv;
+						if ( srcN.length() > 1e-6f ) srcN.normalize(); else srcN = N;
+						if ( sm.nrm ) {
+							const FloatVector4 nc = sm.nrm->getPixelT( su, sv, sampleMip );
+							const unsigned char fmt = sm.nrm->getDXGIFormat();
+							const bool isSnorm = ( fmt == 0x54 || fmt == 0x33 );
+							const float nx = isSnorm ? qBound( -1.0f, nc[0], 1.0f ) : ( nc[0] * 2.0f - 1.0f );
+							const float ny = isSnorm ? qBound( -1.0f, nc[1], 1.0f ) : ( nc[1] * 2.0f - 1.0f );
+							const float nz = std::sqrt( std::max( 0.0f, 1.0f - nx * nx - ny * ny ) );
+							Vector3 srcB = st.b[0] * hw0 + st.b[1] * hu + st.b[2] * hv;
+							srcB = srcB - srcN * Vector3::dotproduct( srcB, srcN );
+							if ( srcB.length() > 1e-6f ) {
+								srcB.normalize();
+								Vector3 srcT = st.t[0] * hw0 + st.t[1] * hu + st.t[2] * hv;
+								srcT = srcT - srcN * Vector3::dotproduct( srcT, srcN ) - srcB * Vector3::dotproduct( srcT, srcB );
+								if ( srcT.length() > 1e-6f ) srcT.normalize();
+								else { srcT = Vector3::crossproduct( srcN, srcB ); srcT.normalize(); }
+								srcN = srcB * nx + srcT * ny + srcN * nz;
+								srcN.normalize();
+							}
+						}
+						// Damp tangent-space normal perturbation smoothly toward flat (0,0,1) on steep grazing hits
+						// (dot(shellN, worldSrcN) < 0.35) so PBR lighting never produces dark edge smudges.
+						const float rawDotN = Vector3::dotproduct( srcN, N );
+						const float nrmFade = qBound( 0.0f, rawDotN / 0.35f, 1.0f );
+						const float outBx = qBound( -1.0f, Vector3::dotproduct( srcN, B ) * nrmFade, 1.0f );
+						const float outTy = qBound( -1.0f, Vector3::dotproduct( srcN, T ) * nrmFade, 1.0f );
+						const float outNz = std::sqrt( std::max( 0.01f, 1.0f - outBx * outBx - outTy * outTy ) );
+
+						float rough = isFo76 ? qBound( 0.05f, 1.0f - sm.smoothness * 0.8f, 0.98f ) : 0.82f;
+						float ao = 1.0f, metal = 0.0f, specW = 1.0f;
+						float spec = isFo76 ? qBound( 0.0f, 0.5f * sm.specMult, 1.0f ) : 0.12f;
+						float rr = 0.24f, rg = 0.24f, rb = 0.24f;
+						if ( sm.isPbrm ) {
+							rough = sm.roughConst; metal = sm.metalConst; ao = sm.aoConst; specW = sm.specWConst;
+							if ( sm.rmaos ) {
+								const FloatVector4 rc = sm.rmaos->getPixelT( su, sv, sampleMip );
+								if ( !sm.ovRough ) rough = qBound( 0.05f, rc[0], 0.98f );
+								if ( !sm.ovMetal ) metal = qBound( 0.0f, rc[1], 1.0f );
+								if ( !sm.ovAo )    ao    = qBound( 0.0f, rc[2], 1.0f );
+								if ( !sm.ovSpecW ) specW = qBound( 0.0f, rc[3], 1.0f );
+							}
+							spec = qBound( 0.0f, specW * 0.5f, 1.0f );
+						} else if ( sm.spec ) {
+							const FloatVector4 sc = sm.spec->getPixelT( su, sv, sampleMip );
+							if ( sm.isFo76Lighting ) {
+								rough = sc[0]; ao = sc[1]; metal = sc[2];
+							} else {
+								spec = qBound( 0.0f, sc[0] * sm.specMult, 1.0f );
+								rough = qBound( 0.05f, 1.0f - sc[1] * sm.smoothness, 0.98f );
+								if ( emitPbrm && sm.isLegacyMetal && spec > 0.35f )
+									metal = qBound( 0.0f, ( spec - 0.30f ) * 1.4f, 0.90f );
+								else if ( spec > 0.65f && rough < 0.45f )
+									metal = qBound( 0.0f, ( spec - 0.65f ) * 2.2f, 0.85f );
+								specW = qBound( 0.15f, spec * 1.25f, 1.0f );
+							}
+						}
+						ao = qBound( 0.0f, ao * vertAo, 1.0f );
+						float er = 0.0f, eg = 0.0f, eb = 0.0f;
+						if ( sm.ownEmit && sm.emitMult > 1e-4f ) {
+							float gr = 1.0f, gg = 1.0f, gb = 1.0f;
+							if ( sm.glow ) {
+								const FloatVector4 gc = sm.glow->getPixelT( su, sv, sampleMip );
+								gr = gc[0]; gg = gc[1]; gb = gc[2];
+							}
+							er = qBound( 0.0f, gr * sm.emitColor[0] * sm.emitMult, 1.0f );
+							eg = qBound( 0.0f, gg * sm.emitColor[1] * sm.emitMult, 1.0f );
+							eb = qBound( 0.0f, gb * sm.emitColor[2] * sm.emitMult, 1.0f );
+						}
+						if ( sm.refl ) {
+							const FloatVector4 rc = sm.refl->getPixelT( su, sv, sampleMip );
+							rr = rc[0]; rg = rc[1]; rb = rc[2];
+						}
+						// Wave 145B: Porter-Duff 'over' alpha compositing for semi-transparent decals/buntings
+						if ( blendTri >= 0 && blendA > 0.05f && size_t( blendTri ) < bvh.tris.size() ) {
+							const SrcTri & btr = bvh.tris[size_t( blendTri )];
+							if ( btr.matId >= 0 && size_t( btr.matId ) < mats.size() && mats[size_t( btr.matId )].diff ) {
+								const float bw0 = std::max( 0.0f, 1.0f - blendU - blendV );
+								const float bsu = btr.uv[0][0] * bw0 + btr.uv[1][0] * blendU + btr.uv[2][0] * blendV;
+								const float bsv = btr.uv[0][1] * bw0 + btr.uv[1][1] * blendU + btr.uv[2][1] * blendV;
+								const FloatVector4 bc = mats[size_t( btr.matId )].diff->getPixelT( bsu, bsv, sampleMip );
+								const float oa = qBound( 0.0f, blendA, 1.0f );
+								r = r * ( 1.0f - oa ) + bc[0] * oa;
+								g = g * ( 1.0f - oa ) + bc[1] * oa;
+								bl = bl * ( 1.0f - oa ) + bc[2] * oa;
+								localBlendPx++;
+							}
+						}
+						const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+						subs[sIdx] = { r, g, bl, outBx, outTy, outNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, true };
+						maxSubLuma = std::max( maxSubLuma, luma );
+					}
+
+					float accR = 0, accG = 0, accBl = 0;
+					float accNx = 0, accNy = 0, accNz = 0;
+					float accSpec = 0, accRough = 0, accAo = 0, accMetal = 0, accSpecW = 0;
+					float accEr = 0, accEg = 0, accEb = 0;
+					float accRr = 0, accRg = 0, accRb = 0;
+					int subHits = 0;
+					for ( int sIdx = 0; sIdx < 8; sIdx++ ) {
+						if ( !subs[sIdx].ok )
+							continue;
+						// Reject near-black grazing/seam outliers when neighbor sub-samples are bright
+						if ( maxSubLuma > 0.12f && subs[sIdx].luma < 0.04f )
+							continue;
+						accR += subs[sIdx].r; accG += subs[sIdx].g; accBl += subs[sIdx].bl;
+						accNx += subs[sIdx].nx; accNy += subs[sIdx].ny; accNz += subs[sIdx].nz;
+						accSpec += subs[sIdx].spec; accRough += subs[sIdx].rough;
+						accAo += subs[sIdx].ao; accMetal += subs[sIdx].metal; accSpecW += subs[sIdx].specW;
+						accEr += subs[sIdx].er; accEg += subs[sIdx].eg; accEb += subs[sIdx].eb;
+						accRr += subs[sIdx].rr; accRg += subs[sIdx].rg; accRb += subs[sIdx].rb;
+						subHits++;
+					}
+
+					if ( subHits == 0 )
+						continue;
+					localHit++;
+					const float invH = 1.0f / float( subHits );
+					outDiff[idx] = 0xFF000000U
+						| ( quint32( qBound( 0, int( accR * invH * 255.0f + 0.5f ), 255 ) ) << 16 )
+						| ( quint32( qBound( 0, int( accG * invH * 255.0f + 0.5f ), 255 ) ) << 8 )
+						| quint32( qBound( 0, int( accBl * invH * 255.0f + 0.5f ), 255 ) );
+
+					const float nLen = std::sqrt( accNx * accNx + accNy * accNy + accNz * accNz );
+					const float fNx = ( nLen > 1e-6f ) ? ( accNx / nLen ) : 0.0f;
+					const float fNy = ( nLen > 1e-6f ) ? ( accNy / nLen ) : 0.0f;
+					outNrmX[idx] = quint8( qBound( 0, int( ( fNx * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+					outNrmY[idx] = quint8( qBound( 0, int( ( fNy * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+
+					// Wave 123: Toksvig normal-variance-to-roughness pre-filtering (both legacy _s and .pbrm _rmaos!)
+					// Prevents fake plastic sheen on distant brick/concrete walls as normal variance averages out.
+					const float avgNLen = qBound( 0.05f, nLen * invH, 1.0f );
+					const float toksvigVar = qBound( 0.0f, ( 1.0f - avgNLen ) / avgNLen, 1.0f );
+					const float baseR = accRough * invH;
+					const float effRough = std::sqrt( qBound( 0.0f, baseR * baseR + 0.5f * toksvigVar, 1.0f ) );
+
+					const quint8 sR = quint8( qBound( 0, int( accSpec * invH * 255.0f + 0.5f ), 255 ) );
+					const quint8 sG = quint8( qBound( 0, int( ( 1.0f - effRough ) * 255.0f + 0.5f ), 255 ) );
+					outSpec[idx] = 0xFF000000U | ( quint32( sR ) << 16 ) | ( quint32( sG ) << 8 );
+					outFo76L[idx] = 0xFF000000U
+						| ( quint32( qBound( 0, int( effRough * 255.0f + 0.5f ), 255 ) ) << 16 )
+						| ( quint32( qBound( 0, int( accAo * invH * 255.0f + 0.5f ), 255 ) ) << 8 )
+						| quint32( qBound( 0, int( accMetal * invH * 255.0f + 0.5f ), 255 ) );
+					outFo76R[idx] = 0xFF000000U
+						| ( quint32( qBound( 0, int( accRr * invH * 255.0f + 0.5f ), 255 ) ) << 16 )
+						| ( quint32( qBound( 0, int( accRg * invH * 255.0f + 0.5f ), 255 ) ) << 8 )
+						| quint32( qBound( 0, int( accRb * invH * 255.0f + 0.5f ), 255 ) );
+					// Wave 138 + 141A + 145B: Texel-center position & tangent bases.
+					// #983 fix: use welded cageNrm (Nc) ONLY for rayO/hemisphere sampling, and project bentWorld
+					// onto (B_ren, T_ren) Gram-Schmidt orthogonalized against RENDERED shell.nrm (N_ren) so 90-deg
+					// building corners have 0 deg bent-normal rotation relative to deferred_prepass.hlsl:2565!
+					Vector3 Pc( 0, 0, 0 ), Nc( 0, 0, 1 ), Tc( 1, 0, 0 ), Bc( 0, 1, 0 );
+					Vector3 Nren( 0, 0, 1 ), Bren( 1, 0, 0 ), Tren( 0, 1, 0 );
+					if ( evalLights || evalBent ) {
+						float cw0 = 1.0f / 3.0f, cw1 = 1.0f / 3.0f, cw2 = 1.0f / 3.0f;
+						if ( b.valid ) {
+							cw0 = ( ( b.x1 - fxC ) * ( b.y2 - fyC ) - ( b.y1 - fyC ) * ( b.x2 - fxC ) ) * b.invA;
+							cw1 = ( ( b.x2 - fxC ) * ( b.y0 - fyC ) - ( b.y2 - fyC ) * ( b.x0 - fxC ) ) * b.invA;
+							cw0 = qBound( 0.0f, cw0, 1.0f );
+							cw1 = qBound( 0.0f, cw1, 1.0f - cw0 );
+							cw2 = std::max( 0.0f, 1.0f - cw0 - cw1 );
+						}
+						Pc = shell.pos[i0] * cw0 + shell.pos[i1] * cw1 + shell.pos[i2] * cw2;
+						Nren = shell.nrm[i0] * cw0 + shell.nrm[i1] * cw1 + shell.nrm[i2] * cw2;
+						if ( Nren.length() > 1e-6f ) Nren.normalize(); else Nren = Vector3( 0, 0, 1 );
+						Nc = hasCageNrm
+							? ( shell.cageNrm[i0] * cw0 + shell.cageNrm[i1] * cw1 + shell.cageNrm[i2] * cw2 )
+							: Nren;
+						if ( Nc.length() > 1e-6f ) Nc.normalize(); else Nc = Nren;
+						if ( evalBent ) {
+							// Hemisphere sampling frame around cage normal Nc
+							Bc = shell.bitan[i0] * cw0 + shell.bitan[i1] * cw1 + shell.bitan[i2] * cw2;
+							Bc = Bc - Nc * Vector3::dotproduct( Bc, Nc );
+							if ( Bc.length() > 1e-6f ) Bc.normalize();
+							else {
+								const Vector3 up = ( std::fabs( Nc[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+								Bc = Vector3::crossproduct( up, Nc ); Bc.normalize();
+							}
+							Tc = shell.tang[i0] * cw0 + shell.tang[i1] * cw1 + shell.tang[i2] * cw2;
+							Tc = Tc - Nc * Vector3::dotproduct( Tc, Nc ) - Bc * Vector3::dotproduct( Tc, Bc );
+							if ( Tc.length() > 1e-6f ) Tc.normalize();
+							else { Tc = Vector3::crossproduct( Nc, Bc ); Tc.normalize(); }
+							// Rendered tangent frame around shell.nrm Nren (exact shader decode frame!)
+							Bren = shell.bitan[i0] * cw0 + shell.bitan[i1] * cw1 + shell.bitan[i2] * cw2;
+							Bren = Bren - Nren * Vector3::dotproduct( Bren, Nren );
+							if ( Bren.length() > 1e-6f ) Bren.normalize();
+							else {
+								const Vector3 up = ( std::fabs( Nren[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+								Bren = Vector3::crossproduct( up, Nren ); Bren.normalize();
+							}
+							Tren = shell.tang[i0] * cw0 + shell.tang[i1] * cw1 + shell.tang[i2] * cw2;
+							Tren = Tren - Nren * Vector3::dotproduct( Tren, Nren ) - Bren * Vector3::dotproduct( Tren, Bren );
+							if ( Tren.length() > 1e-6f ) Tren.normalize();
+							else { Tren = Vector3::crossproduct( Nren, Bren ); Tren.normalize(); }
+						}
+					}
+
+					float finalAo = accAo * invH;
+					if ( evalBent ) {
+						// Wave 142A: 24-ray R2-jittered Fibonacci cosine-weighted hemisphere with smooth
+						// distance-falloff AO & bent normal (soft 0.15 AO floor).
+						QElapsedTimer tRay;
+						tRay.start();
+						const Vector3 rayO = Pc + Nc * 4.0f;
+						const float jitFrac = std::fmod( float( px ) * 0.754877666f + float( py ) * 0.569840291f, 1.0f );
+						const float jitAng = jitFrac * 6.2831853f;
+						const float cJ = std::cos( jitAng ), sJ = std::sin( jitAng );
+						const Vector3 Tj = Tc * cJ + Bc * sJ;
+						const Vector3 Bj = Bc * cJ - Tc * sJ;
+						Vector3 bentSum( 0.0f, 0.0f, 0.0f );
+						float visSum = 0.0f;
+						for ( int rk = 0; rk < 24; rk++ ) {
+							const Vector3 rayDir = Tj * hemiDirs[rk][0] + Bj * hemiDirs[rk][1] + Nc * hemiDirs[rk][2];
+							float hitD = 512.0f;
+							float occ = 0.0f;
+							if ( bvh.intersectClosestDist( rayO, rayDir, 0.0f, 512.0f, hitD ) )
+								occ = std::pow( std::max( 0.0f, 1.0f - hitD * ( 1.0f / 512.0f ) ), 1.5f );
+							const float vis = 1.0f - occ;
+							bentSum = bentSum + rayDir * vis;
+							visSum += vis;
+						}
+						const float bLen = bentSum.length();
+						const Vector3 bentWorld = ( bLen > 1e-6f ) ? ( bentSum * ( 1.0f / bLen ) ) : Nren;
+						const float aoMacro = visSum * ( 1.0f / 24.0f );
+						finalAo = qBound( 0.15f, finalAo * ( 0.15f + 0.85f * aoMacro ), 1.0f );
+						const float bx = qBound( 0.0f, Vector3::dotproduct( bentWorld, Bren ) * 0.5f + 0.5f, 1.0f );
+						const float by = qBound( 0.0f, Vector3::dotproduct( bentWorld, Tren ) * 0.5f + 0.5f, 1.0f );
+						(*outBentX)[idx] = quint8( qBound( 0, int( bx * 255.0f + 0.5f ), 255 ) );
+						(*outBentY)[idx] = quint8( qBound( 0, int( by * 255.0f + 0.5f ), 255 ) );
+						texGeomN[idx * 3 + 0] = qint8( qBound( -127, int( std::lround( Nren[0] * 127.0f ) ), 127 ) );
+						texGeomN[idx * 3 + 1] = qint8( qBound( -127, int( std::lround( Nren[1] * 127.0f ) ), 127 ) );
+						texGeomN[idx * 3 + 2] = qint8( qBound( -127, int( std::lround( Nren[2] * 127.0f ) ), 127 ) );
+						localBentPx++;
+						localBentAoSum += double( finalAo );
+						localBentNs += tRay.nsecsElapsed();
+					}
+
+					if ( outRmaos ) {
+						const quint8 rR = quint8( qBound( 0, int( effRough * 255.0f + 0.5f ), 255 ) );
+						const quint8 rG = quint8( qBound( 0, int( accMetal * invH * 255.0f + 0.5f ), 255 ) );
+						const quint8 rB = quint8( qBound( 0, int( finalAo * 255.0f + 0.5f ), 255 ) );
+						const quint8 rA = quint8( qBound( 0, int( accSpecW * invH * 255.0f + 0.5f ), 255 ) );
+						if ( rG > 12 ) localMetalPx++;
+						(*outRmaos)[idx] = ( quint32( rA ) << 24 ) | ( quint32( rR ) << 16 ) | ( quint32( rG ) << 8 ) | quint32( rB );
+					}
+					if ( outEmis ) {
+						float eRf = accEr * invH;
+						float eGf = accEg * invH;
+						float eBf = accEb * invH;
+						// Wave 138: Per-covered-texel exterior LIGH evaluation with TriBvh shadow ray visibility
+						if ( evalLights ) {
+							const float albR = accR * invH, albG = accG * invH, albB = accBl * invH;
+							float lR = 0.0f, lG = 0.0f, lB = 0.0f;
+							for ( const HlodBakeLight & L : *chunkLights ) {
+								const float dx = L.x - Pc[0], dy = L.y - Pc[1], dz = L.z - Pc[2];
+								const float d2 = dx * dx + dy * dy + dz * dz;
+								if ( d2 >= L.radius * L.radius || d2 < 1.0f )
+									continue;
+								const float d = std::sqrt( d2 );
+								const float invD = 1.0f / d;
+								const Vector3 toL( dx * invD, dy * invD, dz * invD );
+								const float ndotl = Vector3::dotproduct( Nc, toL );
+								if ( ndotl <= 0.05f )
+									continue;
+								if ( d > 12.0f && bvh.intersectAnyHit( Pc + Nc * 4.0f, toL, 0.0f, d - 8.0f ) )
+									continue;
+								const float u = d / L.radius;
+								const float f = 1.0f - u * u;
+								const float att = f * f * ndotl * std::min( L.intensity, 2.0f ) * 0.85f;
+								lR += albR * L.r * att;
+								lG += albG * L.g * att;
+								lB += albB * L.b * att;
+							}
+							if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
+								eRf = std::min( 1.0f, eRf + lR );
+								eGf = std::min( 1.0f, eGf + lG );
+								eBf = std::min( 1.0f, eBf + lB );
+								localLitPx++;
+							}
+						}
+						const quint8 eR = quint8( qBound( 0, int( eRf * 255.0f + 0.5f ), 255 ) );
+						const quint8 eG = quint8( qBound( 0, int( eGf * 255.0f + 0.5f ), 255 ) );
+						const quint8 eB = quint8( qBound( 0, int( eBf * 255.0f + 0.5f ), 255 ) );
+						if ( eR > 2 || eG > 2 || eB > 2 )
+							anyEmis.store( true, std::memory_order_relaxed );
+						(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+					}
+					covered[idx] = 1;
+					texChartId[idx] = triChartId[t];
+				}
+			}
+		}
+		covCount.fetch_add( localCov, std::memory_order_relaxed );
+		hitCount.fetch_add( localHit, std::memory_order_relaxed );
+		decalPrioCount.fetch_add( localDecalPrio, std::memory_order_relaxed );
+		bidirCount.fetch_add( localBidir, std::memory_order_relaxed );
+		bakeOnlyHitCount.fetch_add( localBakeOnlyHits, std::memory_order_relaxed );
+		litPxCount.fetch_add( localLitPx, std::memory_order_relaxed );
+		bentPxCount.fetch_add( localBentPx, std::memory_order_relaxed );
+		metalPxCount.fetch_add( localMetalPx, std::memory_order_relaxed );
+		isoHitCount.fetch_add( localIsoHits, std::memory_order_relaxed );
+		blendPxCount.fetch_add( localBlendPx, std::memory_order_relaxed );
+		skewClampCount.fetch_add( localSkewClamped, std::memory_order_relaxed );
+		bentAoFixedSum.fetch_add( quint64( localBentAoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
+		bentNsTotal.fetch_add( localBentNs, std::memory_order_relaxed );
+		( void ) localLightMs;
+	};
+
+	QElapsedTimer tBake;
+	tBake.start();
+	std::vector<std::thread> workers;
+	for ( unsigned int i = 0; i < nThreads; i++ ) {
+		const int y0 = int( ( size_t( atlasH ) * i ) / nThreads );
+		const int y1 = int( ( size_t( atlasH ) * ( i + 1 ) ) / nThreads );
+		workers.emplace_back( bandWorker, y0, y1 );
+	}
+	for ( auto & w : workers ) w.join();
+	const qint64 bakeWallMs = tBake.elapsed();
+	( void ) lightNsTotal;
+
+	const quint64 cc = covCount.load();
+	outHitPct = cc > 0 ? float( double( hitCount.load() ) * 100.0 / double( cc ) ) : 0.0f;
+	if ( outHasEmis ) *outHasEmis = anyEmis.load( std::memory_order_relaxed );
+	if ( outCovered ) *outCovered = covered;
+	if ( outDecalPrio ) *outDecalPrio = decalPrioCount.load( std::memory_order_relaxed );
+	if ( outBidir ) *outBidir = bidirCount.load( std::memory_order_relaxed );
+	if ( outBakeOnlyHits ) *outBakeOnlyHits = bakeOnlyHitCount.load( std::memory_order_relaxed );
+	if ( outLitPx ) *outLitPx = litPxCount.load( std::memory_order_relaxed );
+	if ( outLightMs ) *outLightMs = evalLights ? bakeWallMs : 0;
+	const quint64 bPx = bentPxCount.load( std::memory_order_relaxed );
+	if ( outBentPx ) *outBentPx = bPx;
+	if ( outAvgBentAo ) *outAvgBentAo = ( bPx > 0 ) ? float( double( bentAoFixedSum.load( std::memory_order_relaxed ) ) / ( 1000.0 * double( bPx ) ) ) : 1.0f;
+	if ( outBentMs ) *outBentMs = evalBent ? ( bentNsTotal.load( std::memory_order_relaxed ) / ( 1000000LL * std::max<qint64>( 1, qint64( nThreads ) ) ) ) : 0;
+	if ( outMetalPx ) *outMetalPx = metalPxCount.load( std::memory_order_relaxed );
+	if ( outIsoHits ) *outIsoHits = isoHitCount.load( std::memory_order_relaxed );
+	if ( outBlendPx ) *outBlendPx = blendPxCount.load( std::memory_order_relaxed );
+	if ( outSkewClamped ) *outSkewClamped = skewClampCount.load( std::memory_order_relaxed );
+
+	// Wave 142A: 3x3 chart-aware bilateral denoise on bent normal (BA) + AO (_RMAOS.b) BEFORE dilation!
+	qint64 denoiseMs = 0;
+	if ( evalBent ) {
+		QElapsedTimer tDen;
+		tDen.start();
+		std::vector<quint8> dBx = *outBentX;
+		std::vector<quint8> dBy = *outBentY;
+		std::vector<quint32> dRmaos = *outRmaos;
+		static constexpr float kGauss[3][3] = { { 1.0f, 2.0f, 1.0f }, { 2.0f, 4.0f, 2.0f }, { 1.0f, 2.0f, 1.0f } };
+		for ( int y = 0; y < atlasH; y++ ) {
+			for ( int x = 0; x < atlasW; x++ ) {
+				const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
+				if ( !covered[i] ) continue;
+				const int cid = texChartId[i];
+				const float nx0 = float( texGeomN[i * 3 + 0] ) * ( 1.0f / 127.0f );
+				const float ny0 = float( texGeomN[i * 3 + 1] ) * ( 1.0f / 127.0f );
+				const float nz0 = float( texGeomN[i * 3 + 2] ) * ( 1.0f / 127.0f );
+				float wSum = 0.0f, bxSum = 0.0f, bySum = 0.0f, aoSum = 0.0f;
+				for ( int dy = -1; dy <= 1; dy++ ) {
+					const int sy = y + dy;
+					if ( sy < 0 || sy >= atlasH ) continue;
+					for ( int dx = -1; dx <= 1; dx++ ) {
+						const int sx = x + dx;
+						if ( sx < 0 || sx >= atlasW ) continue;
+						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+						if ( !covered[j] || texChartId[j] != cid ) continue;
+						const float nd = nx0 * float( texGeomN[j * 3 + 0] )
+							+ ny0 * float( texGeomN[j * 3 + 1] )
+							+ nz0 * float( texGeomN[j * 3 + 2] );
+						if ( nd < 0.85f * 127.0f ) continue;
+						const float w = kGauss[dy + 1][dx + 1];
+						wSum += w;
+						bxSum += w * float( (*outBentX)[j] );
+						bySum += w * float( (*outBentY)[j] );
+						aoSum += w * float( (*outRmaos)[j] & 0xFF );
+					}
+				}
+				if ( wSum > 0.0f ) {
+					const float invW = 1.0f / wSum;
+					dBx[i] = quint8( qBound( 0, int( bxSum * invW + 0.5f ), 255 ) );
+					dBy[i] = quint8( qBound( 0, int( bySum * invW + 0.5f ), 255 ) );
+					const quint32 aoB = quint32( qBound( 0, int( aoSum * invW + 0.5f ), 255 ) );
+					dRmaos[i] = ( (*outRmaos)[i] & 0xFFFFFF00U ) | aoB;
+				}
+			}
+		}
+		outBentX->swap( dBx );
+		outBentY->swap( dBy );
+		outRmaos->swap( dRmaos );
+		denoiseMs = tDen.elapsed();
+	}
+	if ( outDenoiseMs ) *outDenoiseMs = denoiseMs;
+
+	// 24-pass full-bleed multi-channel dilation (Wave 142C: strict chartId-locked normals & bent normals!)
+	quint64 accR = 0, accG = 0, accB = 0, accN = 0;
+	for ( size_t i = 0; i < nPix; i++ ) {
+		if ( covered[i] ) {
+			accR += ( outDiff[i] >> 16 ) & 0xFF;
+			accG += ( outDiff[i] >> 8 ) & 0xFF;
+			accB += outDiff[i] & 0xFF;
+			accN++;
+		}
+	}
+	const quint32 avgDiff = accN ? ( 0xFF000000U | ( quint32( accR / accN ) << 16 )
+		| ( quint32( accG / accN ) << 8 ) | quint32( accB / accN ) ) : 0xFF808080U;
+
+	std::vector<quint8> filled = covered;
+	std::vector<int> dilChart = texChartId;
+	for ( int pass = 0; pass < 24; pass++ ) {
+		bool changed = false;
+		std::vector<quint8> nextFilled = filled;
+		std::vector<int> nextChart = dilChart;
+		for ( int y = 0; y < atlasH; y++ ) {
+			for ( int x = 0; x < atlasW; x++ ) {
+				const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
+				if ( filled[i] ) continue;
+				// Pick dominant chartId among filled 3x3 neighbors so normals NEVER mix across chart seams!
+				int domCid = -1;
+				int bestCidW = 0;
+				int nbCids[9];
+				int nbCnt = 0;
+				for ( int dy = -1; dy <= 1; dy++ ) {
+					const int sy = y + dy;
+					if ( sy < 0 || sy >= atlasH ) continue;
+					for ( int dx = -1; dx <= 1; dx++ ) {
+						const int sx = x + dx;
+						if ( sx < 0 || sx >= atlasW ) continue;
+						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+						if ( !filled[j] ) continue;
+						nbCids[nbCnt++] = dilChart[j];
+					}
+				}
+				if ( nbCnt == 0 ) continue;
+				for ( int a = 0; a < nbCnt; a++ ) {
+					int cW = 0;
+					for ( int b = 0; b < nbCnt; b++ )
+						if ( nbCids[b] == nbCids[a] ) cW++;
+					if ( cW > bestCidW ) { bestCidW = cW; domCid = nbCids[a]; }
+				}
+				quint32 dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sr = 0, sg = 0;
+				quint32 lr = 0, lg = 0, lb = 0, rr = 0, rg = 0, rb = 0;
+				quint32 mr = 0, mg = 0, mb = 0, ma = 0, er = 0, eg = 0, eb = 0, n = 0;
+				for ( int dy = -1; dy <= 1; dy++ ) {
+					const int sy = y + dy;
+					if ( sy < 0 || sy >= atlasH ) continue;
+					for ( int dx = -1; dx <= 1; dx++ ) {
+						const int sx = x + dx;
+						if ( sx < 0 || sx >= atlasW ) continue;
+						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+						// Wave 146: Strict chartId-locked multi-channel gutter dilation (Marmoset/Simplygon Padding)
+						// prevents cross-chart albedo/metallic/roughness/emissive mipmap bleeding across seams!
+						if ( !filled[j] || dilChart[j] != domCid ) continue;
+						dr += ( outDiff[j] >> 16 ) & 0xFF; dg += ( outDiff[j] >> 8 ) & 0xFF; db += outDiff[j] & 0xFF;
+						nx += outNrmX[j]; ny += outNrmY[j];
+						if ( outBentX && outBentY ) { bnx += (*outBentX)[j]; bny += (*outBentY)[j]; }
+						sr += ( outSpec[j] >> 16 ) & 0xFF; sg += ( outSpec[j] >> 8 ) & 0xFF;
+						lr += ( outFo76L[j] >> 16 ) & 0xFF; lg += ( outFo76L[j] >> 8 ) & 0xFF; lb += outFo76L[j] & 0xFF;
+						rr += ( outFo76R[j] >> 16 ) & 0xFF; rg += ( outFo76R[j] >> 8 ) & 0xFF; rb += outFo76R[j] & 0xFF;
+						if ( outRmaos ) {
+							const quint32 mp = (*outRmaos)[j];
+							ma += ( mp >> 24 ) & 0xFF; mr += ( mp >> 16 ) & 0xFF; mg += ( mp >> 8 ) & 0xFF; mb += mp & 0xFF;
+						}
+						if ( outEmis ) {
+							const quint32 ep = (*outEmis)[j];
+							er += ( ep >> 16 ) & 0xFF; eg += ( ep >> 8 ) & 0xFF; eb += ep & 0xFF;
+						}
+						n++;
+					}
+				}
+				if ( n > 0 ) {
+					outDiff[i] = 0xFF000000U | ( ( dr / n ) << 16 ) | ( ( dg / n ) << 8 ) | ( db / n );
+					outNrmX[i] = quint8( nx / n ); outNrmY[i] = quint8( ny / n );
+					if ( outBentX && outBentY ) { (*outBentX)[i] = quint8( bnx / n ); (*outBentY)[i] = quint8( bny / n ); }
+					outSpec[i] = 0xFF000000U | ( ( sr / n ) << 16 ) | ( ( sg / n ) << 8 ) | 0x80U;
+					outFo76L[i] = 0xFF000000U | ( ( lr / n ) << 16 ) | ( ( lg / n ) << 8 ) | ( lb / n );
+					outFo76R[i] = 0xFF000000U | ( ( rr / n ) << 16 ) | ( ( rg / n ) << 8 ) | ( rb / n );
+					if ( outRmaos )
+						(*outRmaos)[i] = ( ( ma / n ) << 24 ) | ( ( mr / n ) << 16 ) | ( ( mg / n ) << 8 ) | ( mb / n );
+					if ( outEmis )
+						(*outEmis)[i] = 0xFF000000U | ( ( er / n ) << 16 ) | ( ( eg / n ) << 8 ) | ( eb / n );
+					nextFilled[i] = 1;
+					nextChart[i] = domCid;
+					changed = true;
+				}
+			}
+		}
+		filled.swap( nextFilled );
+		dilChart.swap( nextChart );
+		if ( !changed ) break;
+	}
+	for ( size_t i = 0; i < nPix; i++ ) {
+		if ( !filled[i] )
+			outDiff[i] = avgDiff;
+	}
+}
+
+// Wave 100: Mild luma-preserving minification chroma restore before BC1 export.
+// Compensates for brick+mortar optical averaging without shifting Rec.709 luma or tinting greys/whites.
+static void applyChromaPreserve( std::vector<quint32> & diffPx, float satBoost )
+{
+	if ( satBoost <= 1.001f )
+		return;
+	for ( quint32 & p : diffPx ) {
+		const float r = float( ( p >> 16 ) & 0xFF ) * ( 1.0f / 255.0f );
+		const float g = float( ( p >> 8 ) & 0xFF ) * ( 1.0f / 255.0f );
+		const float b = float( p & 0xFF ) * ( 1.0f / 255.0f );
+		const float mx = std::max( r, std::max( g, b ) );
+		const float mn = std::min( r, std::min( g, b ) );
+		const float sat = ( mx > 1e-4f ) ? ( ( mx - mn ) / mx ) : 0.0f;
+		if ( sat <= 0.03f )
+			continue; // Keep pure greys/whites (e.g. Concord Church) 100% neutral
+		const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+		const float nr = qBound( 0.0f, y + ( r - y ) * satBoost, 1.0f );
+		const float ng = qBound( 0.0f, y + ( g - y ) * satBoost, 1.0f );
+		const float nb = qBound( 0.0f, y + ( b - y ) * satBoost, 1.0f );
+		p = ( p & 0xFF000000U )
+			| ( quint32( qBound( 0, int( nr * 255.0f + 0.5f ), 255 ) ) << 16 )
+			| ( quint32( qBound( 0, int( ng * 255.0f + 0.5f ), 255 ) ) << 8 )
+			| quint32( qBound( 0, int( nb * 255.0f + 0.5f ), 255 ) );
+	}
+}
+
+// ============================================================================
+// 9. Emit Single Clean BSTriShape NIF (FO4 bs_ver=130 or FO76 bs_ver=155)
+// ============================================================================
+// Wave 123: Write an exact .pbrm v6 binary-envelope + JSON material file and round-trip validate it
+// via pbrmParse() (matching both NifSkope pbrmfile.cpp and Fusion Shaders PBRM.cpp!).
+static bool writePbrmV6( const QString & outPath, const QString & texBase, const QString & texNorm,
+	const QString & texRmaos, const QString & texEmis, bool hasEmis, bool & outValid )
+{
+	outValid = false;
+	auto makeSlot = []( bool enabled, const QString & path, const QJsonObject & vals ) {
+		QJsonObject o;
+		o.insert( QStringLiteral( "enabled" ), enabled );
+		o.insert( QStringLiteral( "path" ), path );
+		o.insert( QStringLiteral( "values" ), vals );
+		return o;
+	};
+	QJsonObject vBase;
+	vBase.insert( QStringLiteral( "base_color_override" ), false );
+	vBase.insert( QStringLiteral( "geometry_opacity_override" ), true );
+	vBase.insert( QStringLiteral( "geometry_opacity" ), 1.0 );
+
+	QJsonObject vNorm;
+	vNorm.insert( QStringLiteral( "geometry_normal_override" ), false );
+	vNorm.insert( QStringLiteral( "geometry_normal_strength" ), 1.0 );
+
+	QJsonObject vRmaos;
+	vRmaos.insert( QStringLiteral( "specular_roughness_override" ), false );
+	vRmaos.insert( QStringLiteral( "base_metalness_override" ), false );
+	vRmaos.insert( QStringLiteral( "ambient_occlusion_override" ), false );
+	vRmaos.insert( QStringLiteral( "rmaos_alpha_carries" ), QStringLiteral( "Specular Weight" ) );
+	vRmaos.insert( QStringLiteral( "specular_weight_override" ), false );
+
+	QJsonObject vEmis;
+	vEmis.insert( QStringLiteral( "emission_color_override" ), !hasEmis );
+	vEmis.insert( QStringLiteral( "emission_luminance" ), hasEmis ? 100.0 : 0.0 );
+	vEmis.insert( QStringLiteral( "emission_mask_override" ), true );
+	vEmis.insert( QStringLiteral( "emission_mask" ), 1.0 );
+
+	QJsonObject uv;
+	uv.insert( QStringLiteral( "primaryBaseColor" ), makeSlot( true, texBase, vBase ) );
+	uv.insert( QStringLiteral( "primaryNormal" ), makeSlot( true, texNorm, vNorm ) );
+	uv.insert( QStringLiteral( "primaryRmaos" ), makeSlot( true, texRmaos, vRmaos ) );
+	uv.insert( QStringLiteral( "primaryEmissive" ), makeSlot( hasEmis, hasEmis ? texEmis : QString(), vEmis ) );
+
+	QJsonObject root;
+	root.insert( QStringLiteral( "schema" ), QStringLiteral( "FO4.PBRM.Material" ) );
+	root.insert( QStringLiteral( "schemaVersion" ), 6 );
+	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
+	root.insert( QStringLiteral( "hlodBentNormalInNormalBA" ), true );
+	root.insert( QStringLiteral( "primaryUv" ), uv );
+
+	const QByteArray json = QJsonDocument( root ).toJson( QJsonDocument::Compact );
+	QByteArray bytes;
+	bytes.reserve( 12 + json.size() );
+	bytes.append( "PBRM", 4 );
+	const quint32 ver = 6U;
+	const quint32 len = quint32( json.size() );
+	char hdr[8];
+	hdr[0] = char( ver & 0xFF ); hdr[1] = char( ( ver >> 8 ) & 0xFF );
+	hdr[2] = char( ( ver >> 16 ) & 0xFF ); hdr[3] = char( ( ver >> 24 ) & 0xFF );
+	hdr[4] = char( len & 0xFF ); hdr[5] = char( ( len >> 8 ) & 0xFF );
+	hdr[6] = char( ( len >> 16 ) & 0xFF ); hdr[7] = char( ( len >> 24 ) & 0xFF );
+	bytes.append( hdr, 8 );
+	bytes.append( json );
+
+	const PbrmMaterial check = pbrmParse( bytes );
+	outValid = check.ok && !check.unsupported;
+	QFileInfo fi( outPath );
+	QDir().mkpath( fi.absolutePath() );
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly ) )
+		return false;
+	return f.write( bytes ) == bytes.size();
+}
+
+static bool writeShellNif( const QString & outPath, const ShellMesh & m,
+	quint32 headerVer, quint32 userVer, quint32 bsVer,
+	const QString & texD, const QString & texN, const QString & texS,
+	const QString & texL, const QString & texR, QString * error,
+	const Vector3 & chunkOrigin = Vector3( 0, 0, 0 ), float shapeScale = 1.0f,
+	const QString & pbrmMatRef = QString(),
+	const std::vector<quint64> * triXespKeys = nullptr,
+	int * outXespGroups = nullptr, quint64 * outXespTris = nullptr, int * outXespShapes = nullptr,
+	const QString & texE = QString() )
+{
+	if ( m.idx.size() < 3 || m.pos.empty() ) {
+		if ( error ) *error = QStringLiteral( "empty shell mesh" );
+		return false;
+	}
+	const bool isBto = ( shapeScale > 1.001f );
+	const float invScale = isBto ? ( 1.0f / shapeScale ) : 1.0f;
+	NifModel nif;
+	const quint32 useHdr = headerVer ? headerVer : 0x14020007U;
+	const quint32 useUser = userVer ? userVer : 12U;
+	const quint32 useBs = ( bsVer == 155U || bsVer == 130U ) ? bsVer : 130U;
+	if ( !nif.createNew( useHdr, useUser, useBs ) ) {
+		if ( error ) *error = QStringLiteral( "failed to create output NIF document" );
+		return false;
+	}
+	nif.holdUpdates( true );
+	QModelIndex iRoot = nif.insertNiBlock( QStringLiteral( "NiNode" ) );
+	nif.set<QString>( iRoot, "Name", isBto ? QStringLiteral( "obj" ) : QStringLiteral( "HlodRoot" ) );
+	nif.set<quint32>( iRoot, "Flags", 14 );
+	nif.set<float>( iRoot, "Scale", 1.0f );
+
+	BSVertexDesc desc;
+	desc.SetFlag( VertexFlags::VF_VERTEX );
+	desc.SetFlag( VertexFlags::VF_UV );
+	desc.SetFlag( VertexFlags::VF_NORMAL );
+	desc.SetFlag( VertexFlags::VF_TANGENT );
+	desc.SetFlag( VertexFlags::VF_FULLPREC );
+	desc.ResetAttributeOffsets( useBs );
+
+	// Partition triangles into 1..N BSTriShape batches each with <= 60,000 unique vertices
+	// sharing the SAME single baked chunk PBR atlas (matches Bethesda's multi-shape .BTO layout!).
+	// Wave 135: Partition by xespKey first (0 = static first, then sorted XESP quest-state keys) so
+	// Fusion Shaders / .lodo can toggle quest-state drawables independently while sharing 1 atlas!
+	constexpr size_t kMaxVertsPerShape = 60000;
+	struct ShapeBatch {
+		std::vector<unsigned int> srcVerts;
+		QVector<Triangle> tris;
+		quint64 xespKey = 0;
+		int subIndex = 0;
+		int groupBatchCount = 1;
+	};
+	std::vector<ShapeBatch> batches;
+	std::vector<int> vRemap( m.pos.size(), -1 );
+	const size_t totalTris = m.idx.size() / 3;
+	const bool hasXesp = ( triXespKeys && triXespKeys->size() == totalTris );
+	std::map<quint64, std::vector<size_t>> xespGroups;
+	for ( size_t t = 0; t < totalTris; t++ ) {
+		const quint64 xk = hasXesp ? (*triXespKeys)[t] : 0ULL;
+		xespGroups[xk].push_back( t );
+	}
+	int xespGroupCnt = 0, xespShapeCnt = 0;
+	quint64 xespTriCnt = 0;
+	for ( const auto & kv : xespGroups ) {
+		const quint64 xk = kv.first;
+		const auto & tList = kv.second;
+		if ( xk != 0ULL ) {
+			xespGroupCnt++;
+			xespTriCnt += quint64( tList.size() );
+		}
+		const size_t grpStart = batches.size();
+		auto flushBatch = [&]( ShapeBatch & cur ) {
+			for ( unsigned int sv : cur.srcVerts )
+				vRemap[sv] = -1;
+			if ( !cur.tris.isEmpty() ) {
+				cur.xespKey = xk;
+				batches.push_back( std::move( cur ) );
+			}
+			cur = ShapeBatch{};
+		};
+		ShapeBatch curBatch;
+		for ( size_t t : tList ) {
+			const unsigned int i0 = m.idx[t * 3], i1 = m.idx[t * 3 + 1], i2 = m.idx[t * 3 + 2];
+			size_t addNew = ( vRemap[i0] < 0 ? 1 : 0 ) + ( vRemap[i1] < 0 ? 1 : 0 ) + ( vRemap[i2] < 0 ? 1 : 0 );
+			if ( curBatch.srcVerts.size() + addNew > kMaxVertsPerShape && !curBatch.tris.isEmpty() )
+				flushBatch( curBatch );
+			auto mapV = [&]( unsigned int sv ) -> quint16 {
+				if ( vRemap[sv] < 0 ) {
+					vRemap[sv] = int( curBatch.srcVerts.size() );
+					curBatch.srcVerts.push_back( sv );
+				}
+				return quint16( vRemap[sv] );
+			};
+			const quint16 a = mapV( i0 ), b = mapV( i1 ), c = mapV( i2 );
+			curBatch.tris.append( Triangle( a, b, c ) );
+		}
+		flushBatch( curBatch );
+		const int grpCount = int( batches.size() - grpStart );
+		for ( size_t bi = grpStart; bi < batches.size(); bi++ ) {
+			batches[bi].subIndex = int( bi - grpStart );
+			batches[bi].groupBatchCount = grpCount;
+		}
+		if ( xk != 0ULL )
+			xespShapeCnt += grpCount;
+	}
+	if ( outXespGroups ) *outXespGroups = xespGroupCnt;
+	if ( outXespTris ) *outXespTris = xespTriCnt;
+	if ( outXespShapes ) *outXespShapes = xespShapeCnt;
+
+	Vector3 allMin( 3.4e38f, 3.4e38f, 3.4e38f ), allMax( -3.4e38f, -3.4e38f, -3.4e38f );
+	std::vector<int> shapeBlocks;
+	shapeBlocks.reserve( batches.size() );
+	for ( size_t bi = 0; bi < batches.size(); bi++ ) {
+		ShapeBatch & sb = batches[bi];
+		// Wave 123: meshoptimizer GPU post-transform vertex-cache + sequential vertex-fetch optimization
+		// (remaps sb.srcVerts & sb.tris in lockstep so pos/uv/nrm/tang/bitan stay 100% locked!).
+		if ( !sb.tris.isEmpty() && !sb.srcVerts.empty() ) {
+			const size_t nIdx = size_t( sb.tris.size() ) * 3;
+			const size_t nV = sb.srcVerts.size();
+			std::vector<unsigned int> optIdx( nIdx );
+			for ( int t = 0; t < sb.tris.size(); t++ ) {
+				optIdx[size_t( t ) * 3 + 0] = sb.tris[t].v1();
+				optIdx[size_t( t ) * 3 + 1] = sb.tris[t].v2();
+				optIdx[size_t( t ) * 3 + 2] = sb.tris[t].v3();
+			}
+			meshopt_optimizeVertexCache( optIdx.data(), optIdx.data(), nIdx, nV );
+			std::vector<unsigned int> remap( nV );
+			const size_t uniqV = meshopt_optimizeVertexFetchRemap( remap.data(), optIdx.data(), nIdx, nV );
+			if ( uniqV > 0 && uniqV <= nV ) {
+				std::vector<unsigned int> newSrcVerts( uniqV );
+				for ( size_t v = 0; v < nV; v++ ) {
+					if ( remap[v] != ~0u && remap[v] < uniqV )
+						newSrcVerts[remap[v]] = sb.srcVerts[v];
+				}
+				sb.srcVerts.swap( newSrcVerts );
+				for ( int t = 0; t < sb.tris.size(); t++ ) {
+					sb.tris[t] = Triangle(
+						quint16( remap[optIdx[size_t( t ) * 3 + 0]] ),
+						quint16( remap[optIdx[size_t( t ) * 3 + 1]] ),
+						quint16( remap[optIdx[size_t( t ) * 3 + 2]] ) );
+				}
+			}
+		}
+		QModelIndex iShape = nif.insertNiBlock( QStringLiteral( "BSTriShape" ) );
+		QString sName;
+		if ( sb.xespKey != 0ULL ) {
+			const QString baseTag = QString( "xesp_%1_%2" )
+				.arg( quint32( sb.xespKey >> 1 ), 8, 16, QChar( '0' ) )
+				.arg( int( sb.xespKey & 1ULL ) );
+			sName = ( sb.groupBatchCount == 1 ) ? baseTag : QString( "%1_%2" ).arg( baseTag ).arg( sb.subIndex );
+		} else {
+			sName = isBto
+				? ( sb.groupBatchCount == 1 ? QStringLiteral( "obj" ) : QString( "obj_%1" ).arg( sb.subIndex ) )
+				: ( sb.groupBatchCount == 1 ? QStringLiteral( "RemeshedShape_NotAlphaTested_Merged" )
+					: QString( "RemeshedShape_%1" ).arg( sb.subIndex ) );
+		}
+		nif.set<QString>( iShape, "Name", sName );
+		nif.set<quint32>( iShape, "Flags", 14 );
+		if ( isBto )
+			nif.set<Vector3>( iShape, "Translation", chunkOrigin );
+		nif.set<float>( iShape, "Scale", shapeScale );
+
+		const quint32 nv = quint32( sb.srcVerts.size() );
+		const quint32 nt = quint32( sb.tris.size() );
+		nif.set<BSVertexDesc>( iShape, "Vertex Desc", desc );
+		nif.set<quint32>( iShape, "Num Vertices", nv );
+		nif.set<quint32>( iShape, "Num Triangles", nt );
+		nif.set<quint32>( iShape, "Data Size", nv * quint32( desc.GetVertexSize() ) + nt * 6U );
+
+		nif.setState( BaseModel::Processing );
+		QModelIndex iVD = nif.getIndex( iShape, "Vertex Data" );
+		nif.updateArraySize( iVD );
+		Vector3 bmin( 3.4e38f, 3.4e38f, 3.4e38f ), bmax( -3.4e38f, -3.4e38f, -3.4e38f );
+		for ( quint32 v = 0; v < nv; v++ ) {
+			const unsigned int sv = sb.srcVerts[v];
+			const QModelIndex row = nif.index( int( v ), 0, iVD );
+			const Vector3 p = isBto ? ( ( m.pos[sv] - chunkOrigin ) * invScale ) : m.pos[sv];
+			for ( int k = 0; k < 3; k++ ) {
+				bmin[k] = std::min( bmin[k], p[k] ); bmax[k] = std::max( bmax[k], p[k] );
+				allMin[k] = std::min( allMin[k], p[k] ); allMax[k] = std::max( allMax[k], p[k] );
+			}
+			const Vector3 & n = m.nrm[sv];
+			const Vector3 & bu = m.bitan[sv]; // dP/du -> Bitangent X/Y/Z (normalMap.r)
+			const Vector3 & tv = m.tang[sv];  // dP/dv -> Tangent (normalMap.g)
+			nif.set<Vector3>( row, "Vertex", p );
+			nif.set<HalfVector2>( row, "UV", HalfVector2( m.uv[sv] ) );
+			nif.set<ByteVector3>( row, "Normal", ByteVector3( n ) );
+			nif.set<ByteVector3>( row, "Tangent", ByteVector3( tv ) );
+			nif.set<float>( row, "Bitangent X", bu[0] );
+			nif.set<float>( row, "Bitangent Y", bu[1] );
+			nif.set<float>( row, "Bitangent Z", bu[2] );
+		}
+		QModelIndex iTris = nif.getIndex( iShape, "Triangles" );
+		nif.updateArraySize( iTris );
+		nif.setArray<Triangle>( iTris, sb.tris );
+		const Vector3 bc = ( bmin + bmax ) * 0.5f;
+		const float br = ( bmax - bc ).length();
+		const QModelIndex iBound = nif.getIndex( iShape, "Bounding Sphere" );
+		if ( iBound.isValid() ) {
+			nif.set<Vector3>( iBound, "Center", bc );
+			nif.set<float>( iBound, "Radius", br );
+		}
+		if ( useBs >= 155U ) {
+			const QModelIndex iBBox = nif.getIndex( iShape, "Bounding Box" );
+			if ( iBBox.isValid() ) {
+				nif.set<Vector3>( iBBox, "Center", bc );
+				nif.set<Vector3>( iBBox, "Dimensions", ( bmax - bmin ) * 0.5f );
+			}
+		}
+		nif.restoreState();
+
+		QModelIndex iShader = nif.insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
+		QModelIndex iTexSet = nif.insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
+		if ( useBs >= 155U ) {
+			const QModelIndex iSPData = nif.getIndex( iShader, "Shader Property Data" );
+			if ( iSPData.isValid() ) {
+				nif.set<quint32>( iSPData, "Shader Type", 0 );
+				nif.set<quint32>( iSPData, "Num SF1", 1 );
+				nif.set<quint32>( iSPData, "Num SF2", 2 );
+				QModelIndex iSf1 = nif.getIndex( iSPData, "SF1" );
+				QModelIndex iSf2 = nif.getIndex( iSPData, "SF2" );
+				nif.updateArraySize( iSf1 );
+				nif.updateArraySize( iSf2 );
+				nif.set<quint32>( nif.index( 0, 0, iSf1 ), 1740048692U ); // ZBUFFER_TEST
+				nif.set<quint32>( nif.index( 0, 0, iSf2 ), 3166356979U ); // ZBUFFER_WRITE
+				nif.set<quint32>( nif.index( 1, 0, iSf2 ), 731263983U );  // PBR
+				nif.setLink( iSPData, "Texture Set", nif.getBlockNumber( iTexSet ) );
+				nif.set<float>( iSPData, "Smoothness", 1.0f );
+				nif.set<float>( iSPData, "Specular Strength", 1.0f );
+			}
+			nif.set<uint>( iTexSet, "Num Textures", 11 );
+			nif.updateArraySize( iTexSet, "Textures" );
+			QModelIndex iArr = nif.getIndex( iTexSet, "Textures" );
+			nif.set<QString>( nif.index( 0, 0, iArr ), texD );
+			nif.set<QString>( nif.index( 1, 0, iArr ), texN );
+			nif.set<QString>( nif.index( 9, 0, iArr ), texR );
+			nif.set<QString>( nif.index( 10, 0, iArr ), texL );
+		} else {
+			if ( !pbrmMatRef.isEmpty() )
+				nif.set<QString>( iShader, "Name", pbrmMatRef );
+			nif.set<quint32>( iShader, "Shader Type", texE.isEmpty() ? 0U : 2U ); // 2 = ST_GlowShader (multiplies Own_Emit by Textures[2] _e.dds)
+			quint32 sf1 = 0x80000201U; // Specular | Cast_Shadows | ZBuffer_Test
+			quint32 sf2 = 1U;          // ZBuffer_Write
+			if ( !texE.isEmpty() ) {
+				sf1 |= ( 1U << 22 );   // SLSF1_Own_Emit
+				sf2 |= ( 1U << 6 );    // SLSF2_Glow_Map (glproperty.cpp:2086)
+			}
+			nif.set<quint32>( iShader, "Shader Flags 1", sf1 );
+			nif.set<quint32>( iShader, "Shader Flags 2", sf2 );
+			nif.setLink( iShader, "Texture Set", nif.getBlockNumber( iTexSet ) );
+			nif.set<float>( iShader, "Smoothness", 0.25f );             // Matte painted wood/brick/roofs (no chrome glare!)
+			nif.set<float>( iShader, "Specular Strength", 0.25f );
+			if ( !texE.isEmpty() ) {
+				nif.set<Color3>( iShader, "Emissive Color", Color3( 1.0f, 1.0f, 1.0f ) );
+				nif.set<float>( iShader, "Emissive Multiple", 1.0f );
+			}
+			nif.set<uint>( iTexSet, "Num Textures", 10 );
+			nif.updateArraySize( iTexSet, "Textures" );
+			QModelIndex iArr = nif.getIndex( iTexSet, "Textures" );
+			nif.set<QString>( nif.index( 0, 0, iArr ), texD );
+			nif.set<QString>( nif.index( 1, 0, iArr ), texN );
+			if ( !texE.isEmpty() )
+				nif.set<QString>( nif.index( 2, 0, iArr ), texE );
+			nif.set<QString>( nif.index( 7, 0, iArr ), texS );
+		}
+		nif.setLink( iShape, "Shader Property", nif.getBlockNumber( iShader ) );
+		shapeBlocks.push_back( nif.getBlockNumber( iShape ) );
+	}
+
+	if ( isBto ) {
+		const Vector3 allBc = ( allMin + allMax ) * 0.5f;
+		QModelIndex iBoundNode = nif.insertNiBlock( QStringLiteral( "BSMultiBoundNode" ) );
+		nif.set<quint32>( iBoundNode, "Flags", 14 );
+		nif.set<float>( iBoundNode, "Scale", 1.0f );
+		nif.set<quint32>( iBoundNode, "Culling Mode", 1 );
+		QModelIndex iMb = nif.insertNiBlock( QStringLiteral( "BSMultiBound" ) );
+		QModelIndex iAabb = nif.insertNiBlock( QStringLiteral( "BSMultiBoundAABB" ) );
+		nif.set<Vector3>( iAabb, "Position", allBc * shapeScale );
+		nif.set<Vector3>( iAabb, "Extent", ( allMax - allMin ) * ( 0.5f * shapeScale ) );
+		nif.setLink( iMb, "Data", nif.getBlockNumber( iAabb ) );
+		nif.setLink( iBoundNode, "Multi Bound", nif.getBlockNumber( iMb ) );
+
+		QModelIndex iBnCh = nif.getIndex( iBoundNode, "Children" );
+		nif.set<quint32>( iBoundNode, "Num Children", quint32( shapeBlocks.size() ) );
+		nif.updateArraySize( iBnCh );
+		for ( size_t bi = 0; bi < shapeBlocks.size(); bi++ )
+			nif.setLink( nif.index( int( bi ), 0, iBnCh ), shapeBlocks[bi] );
+
+		QModelIndex iCh = nif.getIndex( iRoot, "Children" );
+		nif.set<quint32>( iRoot, "Num Children", 1 );
+		nif.updateArraySize( iCh );
+		nif.setLink( nif.index( 0, 0, iCh ), nif.getBlockNumber( iBoundNode ) );
+	} else {
+		QModelIndex iCh = nif.getIndex( iRoot, "Children" );
+		nif.set<quint32>( iRoot, "Num Children", quint32( shapeBlocks.size() ) );
+		nif.updateArraySize( iCh );
+		for ( size_t bi = 0; bi < shapeBlocks.size(); bi++ )
+			nif.setLink( nif.index( int( bi ), 0, iCh ), shapeBlocks[bi] );
+	}
+
+	nif.holdUpdates( false );
+	nif.updateModel();
+	QFileInfo fi( outPath );
+	QDir().mkpath( fi.absolutePath() );
+	if ( !nif.saveToFile( outPath ) ) {
+		if ( error ) *error = QString( "failed to write output NIF: %1" ).arg( outPath );
+		return false;
+	}
+	return true;
+}
+
+} // namespace
+
+bool hlodRemeshNif( const HlodRemeshOptions & opts, QString * report, QString * error )
+{
+	QElapsedTimer timer;
+	timer.start();
+	if ( opts.inputNif.isEmpty() || opts.outputNif.isEmpty() || opts.atlasBase.isEmpty() ) {
+		if ( error ) *error = QStringLiteral( "inputNif, outputNif, and atlasBase are required" );
+		return false;
+	}
+	const int tier = ( opts.tier == 16 || opts.tier == 32 ) ? opts.tier : 8;
+	int targetTris = opts.targetTris > 0 ? opts.targetTris : ( tier == 8 ? 10000 : tier == 16 ? 2200 : 800 );
+	const int atlasW = opts.atlasW > 0 ? opts.atlasW : ( tier == 8 ? 1024 : 512 );
+	const int atlasH = opts.atlasH > 0 ? opts.atlasH : ( tier == 8 ? 1024 : tier == 16 ? 512 : 256 );
+	float voxelSize = opts.voxelSize > 0.0f ? opts.voxelSize : ( tier == 8 ? 24.0f : tier == 16 ? 48.0f : 96.0f );
+	const bool preferXatlas = !opts.uvMode.startsWith( QLatin1String( "card" ), Qt::CaseInsensitive );
+
+	AssetStack assets;
+	assets.init( opts.dataRoot, opts.resources );
+
+	std::vector<SrcMaterial> materials;
+	TriBvh bvh;
+	quint32 hdrVer = 0, usrVer = 0, bsVer = 0;
+	if ( !loadSourceNif( opts.inputNif, assets, materials, bvh, hdrVer, usrVer, bsVer, error ) )
+		return false;
+	const size_t inTris = bvh.tris.size();
+
+	// Stage 1 & 2: Voxelization + Exterior 6-Connected BFS + Surface Nets + Nearest-Source Snap
+	int nx = 0, ny = 0, nz = 0;
+	ShellMesh shell;
+	if ( !extractWatertightSurfaceNets( bvh, voxelSize, nx, ny, nz, shell, error ) )
+		return false;
+	const size_t shellTris = shell.idx.size() / 3;
+	if ( shellTris == 0 ) {
+		if ( error ) *error = QStringLiteral( "Surface Nets produced 0 triangles" );
+		return false;
+	}
+
+	// Stage 3 & 4: Bilateral Plane-Snap + Manifold Garland-Heckbert QEM + Checked UV Unwrap
+	const int rawNonManif = countNonManifoldEdges( shell );
+	bilateralPlaneSnapWalls( shell, 2, voxelSize );
+	ShellMesh working = shell;
+	simplifyShellManifoldQem( working, targetTris, voxelSize );
+	int qemNonManif = countNonManifoldEdges( working );
+	int chartCount = 0;
+	float fillPct = 0.0f;
+	float texelWorldSize = 16.0f;
+	if ( !unwrapAndPackAuto( working, atlasW, atlasH, chartCount, fillPct, texelWorldSize, error, nullptr, preferXatlas, 65535 ) )
+		return false;
+	if ( working.pos.size() > 65535 ) {
+		targetTris = std::max( 200, std::min( targetTris / 2, 18000 ) );
+		working = shell;
+		simplifyShellManifoldQem( working, targetTris, voxelSize );
+		qemNonManif = countNonManifoldEdges( working );
+		if ( !unwrapAndPackAuto( working, atlasW, atlasH, chartCount, fillPct, texelWorldSize, error, nullptr, false ) )
+			return false;
+		if ( working.pos.size() > 65535 ) {
+			if ( error ) *error = QString( "UV-split shell has %1 vertices (> 65535 limit); pass smaller --target-tris" )
+				.arg( working.pos.size() );
+			return false;
+		}
+	}
+	shell = std::move( working );
+	const size_t qemTris = shell.idx.size() / 3;
+
+	// Measure true post-QEM triangle surface deviation (centroids + edge midpoints -> source BVH, in meters)
+	std::vector<float> devs;
+	devs.reserve( qemTris * 4 );
+	for ( size_t t = 0; t < qemTris; t++ ) {
+		const Vector3 & p0 = shell.pos[shell.idx[t * 3]];
+		const Vector3 & p1 = shell.pos[shell.idx[t * 3 + 1]];
+		const Vector3 & p2 = shell.pos[shell.idx[t * 3 + 2]];
+		const Vector3 pts[4] = {
+			( p0 + p1 + p2 ) * ( 1.0f / 3.0f ),
+			( p0 + p1 ) * 0.5f,
+			( p1 + p2 ) * 0.5f,
+			( p2 + p0 ) * 0.5f
+		};
+		for ( const Vector3 & p : pts ) {
+			int ti = -1; Vector3 cp; float u = 0, v = 0, d2 = 0;
+			if ( bvh.nearestTriangle( p, voxelSize * 16.0f, ti, cp, u, v, d2 ) )
+				devs.push_back( std::sqrt( d2 ) / 70.0f );
+		}
+	}
+	float medDevM = 0.0f, p95DevM = 0.0f;
+	if ( !devs.empty() ) {
+		std::sort( devs.begin(), devs.end() );
+		medDevM = devs[devs.size() / 2];
+		p95DevM = devs[std::min( devs.size() - 1, devs.size() * 95 / 100 )];
+	}
+
+	// Stage 5: Row-Band Race-Free 2x2 SSAA CastFromOutside Multi-Threaded 3D BVH PBR Atlas Baker + 24-Pass Dilation
+	std::vector<quint32> diffPx, specPx, fo76LPx, fo76RPx;
+	std::vector<quint8> nrmX, nrmY;
+	float hitPct = 0.0f;
+	hydrateMaterialTextures( materials, assets );
+	bakePbrAtlas( shell, bvh, materials, atlasW, atlasH, voxelSize, texelWorldSize, bsVer >= 155U,
+		diffPx, nrmX, nrmY, specPx, fo76LPx, fo76RPx, hitPct );
+	releaseMaterialTextures( materials, assets );
+	applyChromaPreserve( diffPx, ( tier == 8 ) ? 1.15f : 1.22f );
+
+	const QString dPath = opts.atlasBase + QStringLiteral( "_d.dds" );
+	const QString nPath = opts.atlasBase + QStringLiteral( "_n.dds" );
+	const QString sPath = opts.atlasBase + QStringLiteral( "_s.dds" );
+	const QString lPath = opts.atlasBase + QStringLiteral( "_l.dds" );
+	const QString rPath = opts.atlasBase + QStringLiteral( "_r.dds" );
+	if ( !writeDdsBc1( dPath, atlasW, atlasH, diffPx, true ) ) {
+		if ( error ) *error = QString( "failed to write %1" ).arg( dPath );
+		return false;
+	}
+	if ( !writeDdsBc5( nPath, atlasW, atlasH, nrmX, nrmY, bsVer >= 155U ) ) {
+		if ( error ) *error = QString( "failed to write %1" ).arg( nPath );
+		return false;
+	}
+	if ( !writeDdsBc1( sPath, atlasW, atlasH, specPx, false ) ) {
+		if ( error ) *error = QString( "failed to write %1" ).arg( sPath );
+		return false;
+	}
+	if ( bsVer >= 155U ) {
+		if ( !writeDdsBc1( lPath, atlasW, atlasH, fo76LPx, false ) ) {
+			if ( error ) *error = QString( "failed to write %1" ).arg( lPath );
+			return false;
+		}
+		if ( !writeDdsBc1( rPath, atlasW, atlasH, fo76RPx, true ) ) {
+			if ( error ) *error = QString( "failed to write %1" ).arg( rPath );
+			return false;
+		}
+	}
+
+	auto nifTexRef = []( const QString & absPath ) -> QString {
+		QString norm = QDir::cleanPath( absPath );
+		const int idx = norm.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
+		if ( idx >= 0 ) {
+			norm = norm.mid( idx + 1 );
+		} else {
+			fprintf( stderr, "hlod-remesh: warning: '%s' has no '/textures/' segment; emitting 'textures\\%s'\n",
+				absPath.toLocal8Bit().constData(), QFileInfo( norm ).fileName().toLocal8Bit().constData() );
+			norm = QStringLiteral( "textures/" ) + QFileInfo( norm ).fileName();
+		}
+		norm.replace( QChar( '/' ), QChar( '\\' ) );
+		return norm;
+	};
+	if ( !writeShellNif( opts.outputNif, shell, hdrVer, usrVer, bsVer,
+		nifTexRef( dPath ), nifTexRef( nPath ), nifTexRef( sPath ),
+		nifTexRef( lPath ), nifTexRef( rPath ), error ) )
+		return false;
+
+	const double elapsedS = double( timer.elapsed() ) * 0.001;
+	if ( report ) {
+		*report = QString( "hlod-remesh: tier=%1 in_tris=%2 voxel_grid=%3x%4x%5 (vox=%6u) "
+			"shell_tris=%7 qem_tris=%8 verts=%9 raw_nm=%10 qem_nm=%11 charts=%12 atlas=%13x%14 atlas_fill=%15% texels_hit=%16% "
+			"median_dev=%17m p95_dev=%18m elapsed=%19s" )
+			.arg( tier ).arg( inTris ).arg( nx ).arg( ny ).arg( nz ).arg( double( voxelSize ), 0, 'f', 1 )
+			.arg( shellTris ).arg( qemTris ).arg( shell.pos.size() ).arg( rawNonManif ).arg( qemNonManif ).arg( chartCount ).arg( atlasW ).arg( atlasH )
+			.arg( double( fillPct ), 0, 'f', 1 ).arg( double( hitPct ), 0, 'f', 1 )
+			.arg( double( medDevM ), 0, 'f', 2 ).arg( double( p95DevM ), 0, 'f', 2 )
+			.arg( elapsedS, 0, 'f', 2 );
+	}
+	return true;
+}
+
+// ============================================================================
+// Wave 121 Stage A: planar-region retriangulation PROBE (telemetry only; WW_HLOD_W121_PROBE=1).
+// Region-grows near-planar patches on the post-QEM cluster shell, classifies vertices
+// (interior / collinear 2-region boundary = removable; corners, 3+ regions, open edges = kept)
+// and estimates the triangle count of an ideal per-region retriangulation:
+//   tris(region) = K_kept + 2 * (loops - 1) - 2.
+// It never modifies the mesh.
+// ============================================================================
+struct PlanarProbeStats
+{
+	quint64 tris[3] = { 0, 0, 0 };
+	quint64 est[6][3] = {}; // [cosIdx*3 + tolIdx][cat]
+	quint64 regions[6] = {};
+	quint64 openEdges = 0;
+	qint64 ms = 0;
+};
+
+static void probePlanarRetri( const ShellMesh & m, float maxDev, int cat, PlanarProbeStats & st )
+{
+	QElapsedTimer tm;
+	tm.start();
+	const size_t nt = m.idx.size() / 3;
+	if ( nt == 0 )
+		return;
+	const int c = std::min( std::max( cat, 0 ), 2 );
+	st.tris[c] += nt;
+
+	std::vector<Vector3> fn( nt ), fc( nt );
+	std::vector<float> fa( nt );
+	for ( size_t t = 0; t < nt; t++ ) {
+		const Vector3 & p0 = m.pos[m.idx[t * 3]], & p1 = m.pos[m.idx[t * 3 + 1]], & p2 = m.pos[m.idx[t * 3 + 2]];
+		Vector3 n = Vector3::crossproduct( p1 - p0, p2 - p0 );
+		const float l = n.length();
+		fa[t] = 0.5f * l;
+		fn[t] = ( l > 1e-8f ) ? n * ( 1.0f / l ) : Vector3( 0, 0, 1 );
+		fc[t] = ( p0 + p1 + p2 ) * ( 1.0f / 3.0f );
+	}
+
+	// Edge adjacency (manifold pairs only; open and non-manifold edges stay -1)
+	struct EK { quint64 key; int slot; bool operator<( const EK & o ) const { return key < o.key; } };
+	std::vector<EK> ek;
+	ek.reserve( nt * 3 );
+	for ( size_t t = 0; t < nt; t++ ) {
+		for ( int k = 0; k < 3; k++ ) {
+			const unsigned int a = m.idx[t * 3 + size_t( k )], b = m.idx[t * 3 + size_t( ( k + 1 ) % 3 )];
+			ek.push_back( { ( quint64( std::min( a, b ) ) << 32 ) | quint64( std::max( a, b ) ), int( t * 3 ) + k } );
+		}
+	}
+	std::sort( ek.begin(), ek.end() );
+	std::vector<int> adj( nt * 3, -1 );
+	std::vector<char> vOpen( m.pos.size(), 0 );
+	for ( size_t i = 0; i < ek.size(); ) {
+		size_t j = i + 1;
+		while ( j < ek.size() && ek[j].key == ek[i].key ) j++;
+		if ( j - i == 2 ) {
+			adj[size_t( ek[i].slot )] = ek[i + 1].slot / 3;
+			adj[size_t( ek[i + 1].slot )] = ek[i].slot / 3;
+		} else {
+			if ( j - i == 1 ) st.openEdges++;
+			vOpen[size_t( ek[i].key >> 32 )] = 1;
+			vOpen[size_t( ek[i].key & 0xFFFFFFFFULL )] = 1;
+		}
+		i = j;
+	}
+
+	std::vector<int> order( nt );
+	std::iota( order.begin(), order.end(), 0 );
+	std::sort( order.begin(), order.end(), [&]( int a, int b ) { return fa[size_t( a )] > fa[size_t( b )]; } );
+
+	static const float kTolMul[3] = { 0.25f, 0.5f, 1.0f };
+	static const float kCos[2] = { 0.906f, 0.0f }; // 25 deg facet test, or plane-deviation only
+	for ( int vi = 0; vi < 6; vi++ ) {
+		const int ti = vi % 3;
+		const float cosMax = kCos[vi / 3];
+		const float tol = std::max( 0.5f, maxDev * kTolMul[ti] );
+		std::vector<int> reg( nt, -1 );
+		int nReg = 0;
+		std::vector<int> queue;
+		for ( int seed : order ) {
+			if ( reg[size_t( seed )] >= 0 )
+				continue;
+			const int rid = nReg++;
+			reg[size_t( seed )] = rid;
+			Vector3 sumN = fn[size_t( seed )] * std::max( fa[size_t( seed )], 1e-6f );
+			Vector3 sumC = fc[size_t( seed )] * std::max( fa[size_t( seed )], 1e-6f );
+			float sumA = std::max( fa[size_t( seed )], 1e-6f );
+			Vector3 pn = fn[size_t( seed )], pc = fc[size_t( seed )];
+			queue.clear();
+			queue.push_back( seed );
+			for ( size_t qi = 0; qi < queue.size(); qi++ ) {
+				const int t = queue[qi];
+				for ( int k = 0; k < 3; k++ ) {
+					const int u = adj[size_t( t ) * 3 + size_t( k )];
+					if ( u < 0 || reg[size_t( u )] >= 0 )
+						continue;
+					if ( Vector3::dotproduct( fn[size_t( u )], pn ) < cosMax )
+						continue;
+					bool ok = true;
+					for ( int q = 0; q < 3 && ok; q++ ) {
+						const Vector3 & p = m.pos[m.idx[size_t( u ) * 3 + size_t( q )]];
+						if ( std::fabs( Vector3::dotproduct( p - pc, pn ) ) > tol ) ok = false;
+					}
+					if ( !ok )
+						continue;
+					reg[size_t( u )] = rid;
+					queue.push_back( u );
+					const float w = std::max( fa[size_t( u )], 1e-6f );
+					sumN += fn[size_t( u )] * w;
+					sumC += fc[size_t( u )] * w;
+					sumA += w;
+					const float nl = sumN.length();
+					if ( nl > 1e-8f ) pn = sumN * ( 1.0f / nl );
+					pc = sumC * ( 1.0f / sumA );
+				}
+			}
+		}
+		st.regions[vi] += quint64( nReg );
+
+		// Distinct regions per vertex
+		std::vector<quint64> vr;
+		vr.reserve( nt * 3 );
+		for ( size_t t = 0; t < nt; t++ )
+			for ( int k = 0; k < 3; k++ )
+				vr.push_back( ( quint64( m.idx[t * 3 + size_t( k )] ) << 32 ) | quint64( unsigned( reg[t] ) ) );
+		std::sort( vr.begin(), vr.end() );
+		vr.erase( std::unique( vr.begin(), vr.end() ), vr.end() );
+		std::vector<quint8> vRegCnt( m.pos.size(), 0 );
+		for ( quint64 x : vr ) {
+			quint8 & cnt = vRegCnt[size_t( x >> 32 )];
+			if ( cnt < 255 ) cnt++;
+		}
+
+		// Region-boundary edges: (region, a, b) and per-vertex boundary neighbours
+		struct BE { int r; unsigned int a, b; };
+		std::vector<BE> be;
+		std::vector<quint64> vNb;
+		for ( size_t t = 0; t < nt; t++ ) {
+			for ( int k = 0; k < 3; k++ ) {
+				const int u = adj[t * 3 + size_t( k )];
+				if ( u >= 0 && reg[size_t( u )] == reg[t] )
+					continue;
+				const unsigned int a = m.idx[t * 3 + size_t( k )], b = m.idx[t * 3 + size_t( ( k + 1 ) % 3 )];
+				be.push_back( { reg[t], a, b } );
+				vNb.push_back( ( quint64( a ) << 32 ) | quint64( b ) );
+				vNb.push_back( ( quint64( b ) << 32 ) | quint64( a ) );
+			}
+		}
+		std::sort( vNb.begin(), vNb.end() );
+		vNb.erase( std::unique( vNb.begin(), vNb.end() ), vNb.end() );
+
+		// Kept / removable classification
+		std::vector<char> kept( m.pos.size(), 1 );
+		for ( size_t v = 0; v < m.pos.size(); v++ ) {
+			if ( vOpen[v] || vRegCnt[v] == 0 ) continue;
+			if ( vRegCnt[v] == 1 ) { kept[v] = 0; continue; }
+			if ( vRegCnt[v] != 2 ) continue;
+			auto lo = std::lower_bound( vNb.begin(), vNb.end(), quint64( v ) << 32 );
+			auto hi = std::lower_bound( vNb.begin(), vNb.end(), ( quint64( v ) + 1 ) << 32 );
+			if ( hi - lo != 2 ) continue;
+			const Vector3 & pa = m.pos[size_t( *lo & 0xFFFFFFFFULL )];
+			const Vector3 & pb = m.pos[size_t( *( lo + 1 ) & 0xFFFFFFFFULL )];
+			const Vector3 ab = pb - pa;
+			const float abl = ab.length();
+			if ( abl < 1e-6f ) continue;
+			const float dLine = Vector3::crossproduct( m.pos[v] - pa, ab ).length() / abl;
+			const float along = Vector3::dotproduct( m.pos[v] - pa, ab ) / ( abl * abl );
+			if ( dLine <= tol && along > 0.0f && along < 1.0f ) kept[v] = 0;
+		}
+
+		// Per-region estimate from kept boundary vertices and boundary loops
+		std::vector<int> regTris( size_t( nReg ), 0 );
+		for ( size_t t = 0; t < nt; t++ ) regTris[size_t( reg[t] )]++;
+		std::vector<char> regHasBnd( size_t( nReg ), 0 );
+		std::sort( be.begin(), be.end(), []( const BE & x, const BE & y ) { return x.r < y.r; } );
+		quint64 estSum = 0;
+		std::vector<unsigned int> lv;
+		std::vector<int> par;
+		for ( size_t i = 0; i < be.size(); ) {
+			size_t j = i;
+			while ( j < be.size() && be[j].r == be[i].r ) j++;
+			regHasBnd[size_t( be[i].r )] = 1;
+			lv.clear();
+			for ( size_t e = i; e < j; e++ ) { lv.push_back( be[e].a ); lv.push_back( be[e].b ); }
+			std::sort( lv.begin(), lv.end() );
+			lv.erase( std::unique( lv.begin(), lv.end() ), lv.end() );
+			par.resize( lv.size() );
+			std::iota( par.begin(), par.end(), 0 );
+			auto fr = [&]( int x ) { while ( par[size_t( x )] != x ) { par[size_t( x )] = par[size_t( par[size_t( x )] )]; x = par[size_t( x )]; } return x; };
+			for ( size_t e = i; e < j; e++ ) {
+				const int ia = int( std::lower_bound( lv.begin(), lv.end(), be[e].a ) - lv.begin() );
+				const int ib = int( std::lower_bound( lv.begin(), lv.end(), be[e].b ) - lv.begin() );
+				const int ra = fr( ia ), rb = fr( ib );
+				if ( ra != rb ) par[size_t( rb )] = ra;
+			}
+			int loops = 0, K = 0;
+			for ( size_t q = 0; q < lv.size(); q++ ) {
+				if ( fr( int( q ) ) == int( q ) ) loops++;
+				if ( kept[lv[q]] ) K++;
+			}
+			K = std::max( K, 3 * loops );
+			const int est = std::max( 1, K + 2 * ( loops - 1 ) - 2 );
+			estSum += quint64( std::min( est, regTris[size_t( be[i].r )] ) );
+			i = j;
+		}
+		for ( int r = 0; r < nReg; r++ )
+			if ( !regHasBnd[size_t( r )] ) estSum += quint64( regTris[size_t( r )] );
+		st.est[vi][c] += estSum;
+	}
+	st.ms += tm.elapsed();
+}
+
+bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseOut,
+	const QString & dataRoot, const QStringList & resources, int dim,
+	QString * reportOut, QString * errOut,
+	const std::function<bool( float, float, float & )> & terrainZFn,
+	bool emitPbrm,
+	const std::vector<HlodBakeLight> & chunkLights,
+	float waterZ )
+{
+	QElapsedTimer timer;
+	timer.start();
+	if ( btoPath.isEmpty() || atlasBaseOut.isEmpty() ) {
+		if ( errOut ) *errOut = QStringLiteral( "btoPath and atlasBaseOut are required" );
+		return false;
+	}
+	const int tier = ( dim >= 32 ) ? 32 : ( dim >= 16 ) ? 16 : 8;
+	// Wave 132: Shift LOD8/LOD16/LOD32 up one quality notch (18/26/48u; maxGridAxis=228 caps per-cluster RAM!)
+	const float baseVox = ( tier == 8 ) ? 18.0f : ( tier == 16 ) ? 26.0f : 48.0f;
+
+	AssetStack assets;
+	assets.init( dataRoot, resources );
+
+	std::vector<SrcMaterial> materials;
+	TriBvh bvh;
+	quint32 hdrVer = 0, usrVer = 0, bsVer = 0;
+	Vector3 chunkOrigin( 0, 0, 0 );
+	int sidecarPbrmCount = 0;
+	if ( !loadSourceNif( btoPath, assets, materials, bvh, hdrVer, usrVer, bsVer, errOut, &chunkOrigin, &sidecarPbrmCount ) )
+		return false;
+	const size_t inTris = bvh.tris.size();
+	if ( inTris == 0 ) {
+		if ( errOut ) *errOut = QStringLiteral( "no source triangles in BTO" );
+		return false;
+	}
+
+	// Wave 115: Atomic Whole-Object Cohesive Clustering (ZERO mid-building planar slices!)
+	// Step 1: Weld triangles sharing a 2.0u-quantized vertex into indivisible atomic mesh components.
+	auto packCell = []( int gx, int gy, int gz ) -> quint64 {
+		const quint64 ux = quint64( qint64( gx ) + 1048576LL ) & 0x1FFFFFULL;
+		const quint64 uy = quint64( qint64( gy ) + 1048576LL ) & 0x1FFFFFULL;
+		const quint64 uz = quint64( qint64( gz ) + 1048576LL ) & 0x1FFFFFULL;
+		return ( ux << 42 ) | ( uy << 21 ) | uz;
+	};
+	std::vector<int> triUf( inTris );
+	std::iota( triUf.begin(), triUf.end(), 0 );
+	// Wave 121: one sample per unique welded vertex (per category) for the triangle-distance linkage below
+	struct LinkSample { int tri, corner; };
+	std::vector<LinkSample> linkSamples;
+	linkSamples.reserve( inTris );
+	auto findTri = [&]( int x ) {
+		while ( triUf[size_t( x )] != x ) { triUf[size_t( x )] = triUf[size_t( triUf[size_t( x )] )]; x = triUf[size_t( x )]; }
+		return x;
+	};
+	auto uniteTri = [&]( int a, int b ) {
+		const int r0 = findTri( a ), r1 = findTri( b );
+		if ( r0 != r1 ) triUf[size_t( r1 )] = r0;
+	};
+	quint64 bakeOnlySrcTris = 0;
+	{
+		// Wave 135 + 137: Weld strictly within identical (category, xespKey); skip category==3 (obj-bakeonly)!
+		QHash<quint64, int> vertFirstTri[3];
+		QHash<quint64, QHash<quint64, int>> xespVertFirstTri[3];
+		constexpr float kInvWeld = 0.5f; // 2.0u vertex weld tolerance (per category: Arch/Rock/Prop never weld!)
+		for ( size_t t = 0; t < inTris; t++ ) {
+			const SrcTri & tr = bvh.tris[t];
+			if ( tr.category == 3 ) {
+				bakeOnlySrcTris++;
+				continue;
+			}
+			const int catIdx = std::min<int>( tr.category, 2 );
+			auto & vMap = ( tr.xespKey == 0ULL ) ? vertFirstTri[catIdx] : xespVertFirstTri[catIdx][tr.xespKey];
+			for ( int k = 0; k < 3; k++ ) {
+				const quint64 vk = packCell(
+					int( std::floor( tr.p[k][0] * kInvWeld ) ),
+					int( std::floor( tr.p[k][1] * kInvWeld ) ),
+					int( std::floor( tr.p[k][2] * kInvWeld ) ) );
+				auto it = vMap.constFind( vk );
+				if ( it == vMap.constEnd() ) {
+					vMap.insert( vk, int( t ) );
+					linkSamples.push_back( { int( t ), k } );
+				} else
+					uniteTri( int( t ), it.value() );
+			}
+		}
+	}
+
+	struct AtomicComp {
+		std::vector<int> tris;
+		Vector3 bmin = Vector3( 3.4e38f, 3.4e38f, 3.4e38f );
+		Vector3 bmax = Vector3( -3.4e38f, -3.4e38f, -3.4e38f );
+		Vector3 centroid = Vector3( 0, 0, 0 );
+		quint8 category = 0;
+		quint64 xespKey = 0;
+	};
+	std::vector<AtomicComp> comps;
+	{
+		QHash<int, int> rootToComp;
+		for ( size_t t = 0; t < inTris; t++ ) {
+			if ( bvh.tris[t].category == 3 )
+				continue; // Wave 137: obj-bakeonly stays in bake BVH only (0 voxel clusters, 0 tris!)
+			const int r = findTri( int( t ) );
+			auto it = rootToComp.constFind( r );
+			int cid = -1;
+			if ( it == rootToComp.constEnd() ) {
+				cid = int( comps.size() );
+				rootToComp.insert( r, cid );
+				comps.emplace_back();
+				comps.back().category = bvh.tris[t].category;
+				comps.back().xespKey = bvh.tris[t].xespKey;
+			} else {
+				cid = it.value();
+			}
+			AtomicComp & ac = comps[size_t( cid )];
+			ac.tris.push_back( int( t ) );
+			const SrcTri & tr = bvh.tris[t];
+			for ( int k = 0; k < 3; k++ ) {
+				ac.bmin[k] = std::min( ac.bmin[k], tr.bmin[k] );
+				ac.bmax[k] = std::max( ac.bmax[k], tr.bmax[k] );
+			}
+		}
+		for ( AtomicComp & ac : comps )
+			ac.centroid = ( ac.bmin + ac.bmax ) * 0.5f;
+	}
+	std::vector<int>().swap( triUf );
+
+	// Wave 121: low flat Arch pieces (sidewalks, curbs, plazas, steps: <= 96u tall) never link two buildings.
+	// Their AABB runs along a whole street and chained the Concord museum + church + block into one cluster.
+	// They are re-filed as Props so Phase B absorbs one-owner pieces and keeps multi-owner ones as free
+	// ground shells (never dropped). OFF by default: on Concord it re-filed 20k pieces and did NOT separate
+	// the museum from the church (the cut comes from the span splitter, see clusterDiag). WW_HLOD_W121_GROUNDLINK=1 turns it on.
+	const bool w121GroundSplit = qEnvironmentVariableIntValue( "WW_HLOD_W121_GROUNDLINK" ) != 0;
+	std::vector<quint8> isGroundComp( comps.size(), 0 );
+	int groundComps = 0;
+	if ( w121GroundSplit ) {
+		for ( size_t ci = 0; ci < comps.size(); ci++ ) {
+			AtomicComp & ac = comps[ci];
+			if ( ac.category == 0 && ( ac.bmax[2] - ac.bmin[2] ) <= 96.0f ) {
+				ac.category = 2;
+				isGroundComp[ci] = 1;
+				groundComps++;
+			}
+		}
+	}
+
+	// Step 2: Group touching atomic components into cohesive building IDs using tight 12u (0.17m)
+	// 3D AABB intersection tolerance (welds modular walls/roofs/spires of one building, never bridges streets!).
+	// Wave 126: at LOD16/32, allow Arch-Arch city-block merging up to 1.0*baseVox (48u/96u) so adjacent
+	// row-houses & rooftop penthouses merge into cohesive blocks instead of hitting cluster caps!
+	const float expandU = 12.0f;
+	const float archExpandU = ( tier <= 8 ) ? 12.0f : ( tier == 16 ) ? 48.0f : 96.0f;
+	const float cellH = ( tier == 8 ) ? 48.0f : ( tier == 16 ) ? 64.0f : 128.0f;
+	const float invCell = 1.0f / cellH;
+	const size_t nComps = comps.size();
+	std::vector<int> compUf( nComps );
+	std::iota( compUf.begin(), compUf.end(), 0 );
+	auto findComp = [&]( int x ) {
+		while ( compUf[size_t( x )] != x ) { compUf[size_t( x )] = compUf[size_t( compUf[size_t( x )] )]; x = compUf[size_t( x )]; }
+		return x;
+	};
+	auto uniteComp = [&]( int a, int b ) {
+		const int r0 = findComp( a ), r1 = findComp( b );
+		if ( r0 != r1 ) compUf[size_t( r1 )] = r0;
+	};
+	auto aabbOverlap = [&]( int a, int b ) -> bool {
+		const AtomicComp & ca = comps[size_t( a )];
+		const AtomicComp & cb = comps[size_t( b )];
+		const float exp = ( ca.category == 0 && cb.category == 0 ) ? archExpandU : expandU;
+		return ( ca.bmin[0] - exp <= cb.bmax[0] + exp ) && ( cb.bmin[0] - exp <= ca.bmax[0] + exp )
+			&& ( ca.bmin[1] - exp <= cb.bmax[1] + exp ) && ( cb.bmin[1] - exp <= ca.bmax[1] + exp )
+			&& ( ca.bmin[2] - exp <= cb.bmax[2] + exp ) && ( cb.bmin[2] - exp <= ca.bmax[2] + exp );
+	};
+	// Wave 121: TRIANGLE-distance linkage. Two atomic components touch only when a welded vertex of one lies
+	// within expandU of a TRIANGLE of the other (global BVH query). The 12u AABB test alone chained diagonal
+	// fences/debris/walls across a whole town (Concord: one group cut 4x by the span splitter, museum split in
+	// half, back half + church in one cluster). The grid below stays as the candidate list; linked() decides.
+	// WW_HLOD_W121_TRILINK=0 restores the pure-AABB grouping.
+	const bool w121TriLink = !qEnvironmentVariableIsSet( "WW_HLOD_W121_TRILINK" )
+		|| qEnvironmentVariableIntValue( "WW_HLOD_W121_TRILINK" ) != 0;
+	QSet<quint64> touchPairs;
+	qint64 triLinkMs = 0;
+	qsizetype touchPairCount = 0;
+	if ( w121TriLink ) {
+		QElapsedTimer tl;
+		tl.start();
+		std::vector<int> triComp( inTris, -1 );
+		for ( size_t ci = 0; ci < nComps; ci++ )
+			for ( int t : comps[ci].tris )
+				triComp[size_t( t )] = int( ci );
+		const unsigned int nThreads = std::max( 1u, std::thread::hardware_concurrency() );
+		std::vector<std::vector<quint64>> perThread( nThreads );
+		std::vector<std::thread> workers;
+		const size_t nS = linkSamples.size();
+		for ( unsigned int th = 0; th < nThreads; th++ ) {
+			workers.emplace_back( [&, th]() {
+				auto & out = perThread[th];
+				int seen[16];
+				const size_t a = nS * th / nThreads, b = nS * ( th + 1 ) / nThreads;
+				for ( size_t s = a; s < b; s++ ) {
+					const LinkSample & ls = linkSamples[s];
+					const int ca = triComp[size_t( ls.tri )];
+					const bool caArch = ( ca >= 0 && comps[size_t( ca )].category == 0 );
+					const float qRad = caArch ? archExpandU : expandU;
+					const float exp2 = expandU * expandU;
+					const Vector3 & sp = bvh.tris[size_t( ls.tri )].p[ls.corner];
+					int nSeen = 0;
+					bvh.forEachTriWithin( sp, qRad, [&]( int u ) {
+						const int cb = triComp[size_t( u )];
+						if ( cb == ca || cb < 0 ) return;
+						if ( !caArch || comps[size_t( cb )].category != 0 ) {
+							if ( qRad > expandU ) {
+								float cu = 0.0f, cv = 0.0f;
+								const Vector3 df = TriBvh::closestPointOnTri( sp, bvh.tris[size_t( u )], cu, cv ) - sp;
+								if ( Vector3::dotproduct( df, df ) > exp2 ) return;
+							}
+						}
+						for ( int q = 0; q < nSeen; q++ ) if ( seen[q] == cb ) return;
+						if ( nSeen < 16 ) seen[nSeen++] = cb;
+						const quint64 lo = quint64( unsigned( std::min( ca, cb ) ) ), hi = quint64( unsigned( std::max( ca, cb ) ) );
+						out.push_back( ( lo << 32 ) | hi );
+					} );
+				}
+				std::sort( out.begin(), out.end() );
+				out.erase( std::unique( out.begin(), out.end() ), out.end() );
+			} );
+		}
+		for ( auto & w : workers ) w.join();
+		size_t total = 0;
+		for ( auto & v : perThread ) total += v.size();
+		touchPairs.reserve( qsizetype( total ) );
+		for ( auto & v : perThread )
+			for ( quint64 k : v ) touchPairs.insert( k );
+		triLinkMs = tl.elapsed();
+		touchPairCount = touchPairs.size();
+	}
+	std::vector<LinkSample>().swap( linkSamples );
+	auto linked = [&]( int a, int b ) -> bool {
+		if ( !aabbOverlap( a, b ) ) return false;
+		if ( !w121TriLink ) return true;
+		const quint64 lo = quint64( unsigned( std::min( a, b ) ) ), hi = quint64( unsigned( std::max( a, b ) ) );
+		return touchPairs.contains( ( lo << 32 ) | hi );
+	};
+	int propAbsorbed = 0, propBridgeSkipped = 0;
+	// Wave 121: a Prop touching >= 2 Arch buildings (wreck, fence, banner wedged between them) is DROPPED
+	// at chunk tiers instead of becoming its own shell: that shell fills the gap and visually welds the two
+	// buildings (Concord: Museum of Freedom + church). WW_HLOD_W121_DROPBRIDGE=0 keeps the W120 behaviour.
+	const bool w121DropBridge = !qEnvironmentVariableIsSet( "WW_HLOD_W121_DROPBRIDGE" )
+		|| qEnvironmentVariableIntValue( "WW_HLOD_W121_DROPBRIDGE" ) != 0;
+	std::vector<quint8> dropComp( nComps, 0 );
+	int propBridgeDropped = 0;
+	{
+		QHash<quint64, std::vector<int>> compGrid;
+		std::vector<int> largeComps;
+		for ( size_t ci = 0; ci < nComps; ci++ ) {
+			const AtomicComp & ac = comps[ci];
+			const float cExp = ( ac.category == 0 ) ? archExpandU : expandU;
+			const int gx0 = int( std::floor( ( ac.bmin[0] - cExp ) * invCell ) );
+			const int gx1 = int( std::floor( ( ac.bmax[0] + cExp ) * invCell ) );
+			const int gy0 = int( std::floor( ( ac.bmin[1] - cExp ) * invCell ) );
+			const int gy1 = int( std::floor( ( ac.bmax[1] + cExp ) * invCell ) );
+			const int gz0 = int( std::floor( ( ac.bmin[2] - cExp ) * invCell ) );
+			const int gz1 = int( std::floor( ( ac.bmax[2] + cExp ) * invCell ) );
+			const qint64 nCells = qint64( gx1 - gx0 + 1 ) * qint64( gy1 - gy0 + 1 ) * qint64( gz1 - gz0 + 1 );
+			if ( nCells <= 4096 ) {
+				for ( int gz = gz0; gz <= gz1; gz++ )
+					for ( int gy = gy0; gy <= gy1; gy++ )
+						for ( int gx = gx0; gx <= gx1; gx++ )
+							compGrid[packCell( gx, gy, gz )].push_back( int( ci ) );
+			} else {
+				largeComps.push_back( int( ci ) );
+			}
+		}
+		// Wave 116B Phase A: Build Arch (cat==0) and Rock (cat==1) clusters strictly within same category
+		// so a Prop or Rock can NEVER bridge two separate Arch buildings!
+		for ( auto it = compGrid.constBegin(); it != compGrid.constEnd(); ++it ) {
+			const auto & bucket = it.value();
+			const size_t nb = bucket.size();
+			if ( nb < 2 ) continue;
+			for ( size_t i = 0; i < nb; i++ ) {
+				const int a = bucket[i];
+				const quint8 ca = comps[size_t( a )].category;
+				if ( ca == 2 ) continue;
+				for ( size_t j = i + 1; j < nb; j++ ) {
+					const int b = bucket[j];
+					if ( ca == comps[size_t( b )].category
+						&& comps[size_t( a )].xespKey == comps[size_t( b )].xespKey
+						&& findComp( a ) != findComp( b ) && linked( a, b ) )
+						uniteComp( a, b );
+				}
+			}
+		}
+		for ( int lc : largeComps ) {
+			const quint8 cl = comps[size_t( lc )].category;
+			if ( cl == 2 ) continue;
+			for ( size_t ci = 0; ci < nComps; ci++ ) {
+				if ( lc != int( ci ) && cl == comps[ci].category
+					&& comps[size_t( lc )].xespKey == comps[ci].xespKey
+					&& findComp( lc ) != findComp( int( ci ) ) && linked( lc, int( ci ) ) )
+					uniteComp( lc, int( ci ) );
+			}
+		}
+
+		// Wave 116B Phase B: Single-Owner Prop Absorption!
+		// A Prop touching EXACTLY ONE finalized Arch cluster (shutters, drainpipes, awnings, rooftop AC)
+		// is absorbed into that Arch building; a Prop touching >= 2 Arch clusters (bridging fence/banner/pole)
+		// is NEVER allowed to bridge them and stays a free Prop!
+		std::vector<int> propArchOwner( nComps, -1 );
+		std::vector<quint8> propMultiArch( nComps, 0 );
+		auto notePropArchTouch = [&]( int pIdx, int aIdx ) {
+			if ( propMultiArch[size_t( pIdx )] ) return;
+			const int rArch = findComp( aIdx );
+			if ( propArchOwner[size_t( pIdx )] < 0 ) propArchOwner[size_t( pIdx )] = rArch;
+			else if ( propArchOwner[size_t( pIdx )] != rArch ) propMultiArch[size_t( pIdx )] = 1;
+		};
+		for ( auto it = compGrid.constBegin(); it != compGrid.constEnd(); ++it ) {
+			const auto & bucket = it.value();
+			const size_t nb = bucket.size();
+			if ( nb < 2 ) continue;
+			for ( size_t i = 0; i < nb; i++ ) {
+				const int a = bucket[i];
+				const quint8 ca = comps[size_t( a )].category;
+				if ( ca == 1 ) continue;
+				for ( size_t j = i + 1; j < nb; j++ ) {
+					const int b = bucket[j];
+					const quint8 cb = comps[size_t( b )].category;
+					if ( ca == 2 && cb == 0 && !propMultiArch[size_t( a )] && linked( a, b ) )
+						notePropArchTouch( a, b );
+					else if ( ca == 0 && cb == 2 && !propMultiArch[size_t( b )] && linked( a, b ) )
+						notePropArchTouch( b, a );
+				}
+			}
+		}
+		for ( int lc : largeComps ) {
+			const quint8 cl = comps[size_t( lc )].category;
+			if ( cl == 0 ) {
+				for ( size_t ci = 0; ci < nComps; ci++ ) {
+					if ( comps[ci].category == 2 && !propMultiArch[ci] && linked( lc, int( ci ) ) )
+						notePropArchTouch( int( ci ), lc );
+				}
+			} else if ( cl == 2 ) {
+				for ( size_t ci = 0; ci < nComps; ci++ ) {
+					if ( comps[ci].category == 0 && !propMultiArch[size_t( lc )] && linked( lc, int( ci ) ) )
+						notePropArchTouch( lc, int( ci ) );
+				}
+			}
+		}
+		// Wave 130: Keep SetDressing (cat == 2) DECOUPLED from Architecture (cat == 0) voxel shells!
+		// Arch buildings remain 100% pure Architecture (never warped/bloated by attached vents/ducts/cars),
+		// large SetDressing landmarks (Vertibird, generators, water towers, billboards) form standalone Prop
+		// clusters in Phase C, while bridging multi-Arch props still drop cleanly via w121DropBridge!
+		std::vector<quint8> isAbsorbedProp( nComps, 0 );
+		for ( size_t ci = 0; ci < nComps; ci++ ) {
+			if ( comps[ci].category != 2 ) continue;
+			if ( propMultiArch[ci] ) {
+				propBridgeSkipped++;
+				if ( w121DropBridge && !isGroundComp[ci] ) {
+					dropComp[ci] = 1;
+					propBridgeDropped++;
+				}
+			}
+		}
+
+		// Phase C: Group remaining free-standing (unabsorbed) Props with each other only.
+		for ( auto it = compGrid.constBegin(); it != compGrid.constEnd(); ++it ) {
+			const auto & bucket = it.value();
+			const size_t nb = bucket.size();
+			if ( nb < 2 ) continue;
+			for ( size_t i = 0; i < nb; i++ ) {
+				const int a = bucket[i];
+				if ( comps[size_t( a )].category != 2 || isAbsorbedProp[size_t( a )] || dropComp[size_t( a )] ) continue;
+				for ( size_t j = i + 1; j < nb; j++ ) {
+					const int b = bucket[j];
+					if ( comps[size_t( b )].category == 2 && !isAbsorbedProp[size_t( b )] && !dropComp[size_t( b )]
+						&& comps[size_t( a )].xespKey == comps[size_t( b )].xespKey
+						&& findComp( a ) != findComp( b ) && linked( a, b ) )
+						uniteComp( a, b );
+				}
+			}
+		}
+		for ( int lc : largeComps ) {
+			if ( comps[size_t( lc )].category != 2 || isAbsorbedProp[size_t( lc )] || dropComp[size_t( lc )] ) continue;
+			for ( size_t ci = 0; ci < nComps; ci++ ) {
+				if ( lc != int( ci ) && comps[ci].category == 2 && !isAbsorbedProp[ci] && !dropComp[ci]
+					&& comps[size_t( lc )].xespKey == comps[ci].xespKey
+					&& findComp( lc ) != findComp( int( ci ) ) && linked( lc, int( ci ) ) )
+					uniteComp( lc, int( ci ) );
+			}
+		}
+	}
+
+	std::vector<std::vector<int>> rawGroups;
+	{
+		QHash<int, int> rootToGrp;
+		for ( size_t ci = 0; ci < nComps; ci++ ) {
+			if ( dropComp[ci] )
+				continue;
+			const int r = findComp( int( ci ) );
+			auto it = rootToGrp.constFind( r );
+			int gid = -1;
+			if ( it == rootToGrp.constEnd() ) {
+				gid = int( rawGroups.size() );
+				rootToGrp.insert( r, gid );
+				rawGroups.emplace_back();
+			} else {
+				gid = it.value();
+			}
+			rawGroups[size_t( gid )].push_back( int( ci ) );
+		}
+	}
+	std::vector<int>().swap( compUf );
+	QSet<quint64>().swap( touchPairs );
+
+	// Step 3: Whole-component partitioning (NEVER slice an atomic component mid-triangle!).
+	// If a dense downtown row-house block exceeds maxClusterSpan, partition WHOLE atomic components
+	// by comp.centroid[axis] along the lowest-density street/alley valley!
+	const float maxClusterSpan = baseVox * 220.0f;
+	std::vector<std::vector<int>> clusters;
+	std::vector<quint8> clusterCats;
+	std::vector<quint64> clusterXesp;
+	struct ClusterDiag { int nComps, bigTris, bigId, depth; };
+	std::vector<ClusterDiag> clusterDiag; // WW_HLOD_CLUSTER_DUMP only
+	std::function<void( std::vector<int> &&, int )> splitCompGroup = [&]( std::vector<int> && cids, int depth ) {
+		if ( cids.empty() )
+			return;
+		size_t totalTris = 0;
+		Vector3 mn( 3.4e38f, 3.4e38f, 3.4e38f ), mx( -3.4e38f, -3.4e38f, -3.4e38f );
+		for ( int ci : cids ) {
+			const AtomicComp & ac = comps[size_t( ci )];
+			totalTris += ac.tris.size();
+			for ( int k = 0; k < 3; k++ ) {
+				mn[k] = std::min( mn[k], ac.bmin[k] );
+				mx[k] = std::max( mx[k], ac.bmax[k] );
+			}
+		}
+		if ( totalTris < 4 )
+			return;
+		const Vector3 sp = mx - mn;
+		const float maxSp = std::max( sp[0], std::max( sp[1], sp[2] ) );
+		quint8 grpCat = 2;
+		for ( int ci : cids )
+			grpCat = std::min( grpCat, comps[size_t( ci )].category );
+		if ( maxSp < baseVox * ( grpCat == 0 ? 2.0f : 3.0f ) )
+			return; // Wave 126: keep >=2-voxel Arch rooftops/penthouses; skip <3-voxel scatter clutter!
+		if ( maxSp <= maxClusterSpan || depth >= 8 || cids.size() <= 1 ) {
+			std::vector<int> tids;
+			tids.reserve( totalTris );
+			quint8 gCat = 2;
+			for ( int ci : cids ) {
+				const auto & ct = comps[size_t( ci )].tris;
+				tids.insert( tids.end(), ct.begin(), ct.end() );
+				gCat = std::min( gCat, comps[size_t( ci )].category );
+			}
+			clusters.push_back( std::move( tids ) );
+			clusterCats.push_back( gCat );
+			clusterXesp.push_back( comps[size_t( cids[0] )].xespKey );
+			{
+				size_t big = 0;
+				int bigId = -1;
+				for ( int ci : cids )
+					if ( comps[size_t( ci )].tris.size() > big ) { big = comps[size_t( ci )].tris.size(); bigId = ci; }
+				clusterDiag.push_back( { int( cids.size() ), int( big ), bigId, depth } );
+			}
+			return;
+		}
+		int axis = 0;
+		if ( sp[1] > sp[axis] ) axis = 1;
+		if ( sp[2] > sp[axis] ) axis = 2;
+		constexpr int kBins = 32;
+		size_t hist[kBins] = {};
+		const float lo = mn[axis], spanA = std::max( 1e-3f, sp[axis] );
+		for ( int ci : cids ) {
+			const int bi = qBound( 0, int( ( comps[size_t( ci )].centroid[axis] - lo ) / spanA * float( kBins ) ), kBins - 1 );
+			hist[bi] += comps[size_t( ci )].tris.size();
+		}
+		int bestBin = kBins / 2;
+		size_t bestCnt = hist[bestBin];
+		for ( int b = kBins / 5; b < kBins - kBins / 5; b++ ) {
+			if ( hist[b] < bestCnt ) { bestCnt = hist[b]; bestBin = b; }
+		}
+		const float splitVal = lo + ( float( bestBin ) + 0.5f ) / float( kBins ) * spanA;
+		std::vector<int> left, right;
+		left.reserve( cids.size() / 2 );
+		right.reserve( cids.size() / 2 );
+		for ( int ci : cids ) {
+			if ( comps[size_t( ci )].centroid[axis] < splitVal ) left.push_back( ci );
+			else right.push_back( ci );
+		}
+		if ( left.empty() || right.empty() ) {
+			const size_t mid = cids.size() / 2;
+			std::nth_element( cids.begin(), cids.begin() + ptrdiff_t( mid ), cids.end(), [&]( int a, int b ) {
+				return comps[size_t( a )].centroid[axis] < comps[size_t( b )].centroid[axis];
+			} );
+			left.assign( cids.begin(), cids.begin() + ptrdiff_t( mid ) );
+			right.assign( cids.begin() + ptrdiff_t( mid ), cids.end() );
+		}
+		splitCompGroup( std::move( left ), depth + 1 );
+		splitCompGroup( std::move( right ), depth + 1 );
+	};
+	for ( auto & rg : rawGroups )
+		splitCompGroup( std::move( rg ), 0 );
+	// Wave 121 diagnostic: WW_HLOD_CLUSTER_DUMP=<file> appends one line per cluster (pre-ranking):
+	// "dim idx cat tris minx miny minz maxx maxy maxz" in world units.
+	if ( qEnvironmentVariableIsSet( "WW_HLOD_CLUSTER_DUMP" ) ) {
+		QFile df( qEnvironmentVariable( "WW_HLOD_CLUSTER_DUMP" ) );
+		if ( df.open( QIODevice::Append | QIODevice::Text ) ) {
+			QTextStream ds( &df );
+			for ( size_t c = 0; c < clusters.size(); c++ ) {
+				Vector3 mn( 3.4e38f, 3.4e38f, 3.4e38f ), mx( -3.4e38f, -3.4e38f, -3.4e38f );
+				for ( int ti : clusters[c] ) {
+					const SrcTri & tr = bvh.tris[size_t( ti )];
+					for ( int k = 0; k < 3; k++ ) {
+						mn[k] = std::min( mn[k], tr.bmin[k] );
+						mx[k] = std::max( mx[k], tr.bmax[k] );
+					}
+				}
+				ds << dim << ' ' << c << ' ' << int( clusterCats[c] ) << ' ' << clusters[c].size()
+					<< ' ' << mn[0] << ' ' << mn[1] << ' ' << mn[2] << ' ' << mx[0] << ' ' << mx[1] << ' ' << mx[2];
+				const ClusterDiag & cd = clusterDiag[c];
+				const AtomicComp & bc = comps[size_t( cd.bigId )];
+				ds << ' ' << cd.nComps << ' ' << cd.bigTris << ' ' << cd.depth
+					<< ' ' << bc.bmin[0] << ' ' << bc.bmin[1] << ' ' << bc.bmin[2]
+					<< ' ' << bc.bmax[0] << ' ' << bc.bmax[1] << ' ' << bc.bmax[2] << '\n';
+			}
+			// Dropped bridge props as cat 9 (idx = atomic component id)
+			for ( size_t ci = 0; ci < nComps; ci++ ) {
+				if ( !dropComp[ci] ) continue;
+				const AtomicComp & ac = comps[ci];
+				ds << dim << ' ' << ci << " 9 " << ac.tris.size()
+					<< ' ' << ac.bmin[0] << ' ' << ac.bmin[1] << ' ' << ac.bmin[2]
+					<< ' ' << ac.bmax[0] << ' ' << ac.bmax[1] << ' ' << ac.bmax[2] << '\n';
+			}
+		}
+	}
+	// Release component scaffolding immediately (peak-RAM cut on 6M-tri Boston chunks)
+	std::vector<std::vector<int>>().swap( rawGroups );
+	std::vector<AtomicComp>().swap( comps );
+
+	// Filter tiny non-building scatter clutter (rocks/shrubs) so real buildings get large, crisp
+	// facade tiles in the atlas. Wave 126 + 136: raise LOD8 cap to 512 (512/768/1024) and rank Hero Props
+	// (cat == 2 with maxExtent >= 256u: crashed Vertibird, cranes, generators, billboards) in Tier 0 alongside
+	// Arch by 3D surface area so hero landmarks are never evicted!
+	const double minClusterArea = 64.0 * double( baseVox ) * double( baseVox );
+	const double minArchArea = ( tier <= 8 ) ? minClusterArea : ( 32.0 * double( baseVox ) * double( baseVox ) );
+	const size_t maxClusters = ( tier == 8 ) ? 512 : ( tier == 16 ) ? 768 : 1024;
+	struct RankedCluster { size_t idx; double area; quint8 cat; bool isHero; };
+	std::vector<RankedCluster> ranked;
+	ranked.reserve( clusters.size() );
+	for ( size_t c = 0; c < clusters.size(); c++ ) {
+		double a = 0.0;
+		Vector3 mn( 3.4e38f, 3.4e38f, 3.4e38f ), mx( -3.4e38f, -3.4e38f, -3.4e38f );
+		for ( int ti : clusters[c] ) {
+			const SrcTri & tr = bvh.tris[size_t( ti )];
+			a += 0.5 * double( Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] ).length() );
+			for ( int k = 0; k < 3; k++ ) {
+				mn[k] = std::min( mn[k], tr.bmin[k] );
+				mx[k] = std::max( mx[k], tr.bmax[k] );
+			}
+		}
+		const float maxExt = std::max( mx[0] - mn[0], std::max( mx[1] - mn[1], mx[2] - mn[2] ) );
+		const quint8 cat = clusterCats[c];
+		const bool isHero = ( cat == 0 ) || ( cat == 2 && maxExt >= 350.0f );
+		const double minA = ( cat == 0 ) ? minArchArea : minClusterArea;
+		if ( a >= minA )
+			ranked.push_back( { c, a, cat, isHero } );
+	}
+	if ( ranked.empty() ) {
+		if ( errOut ) *errOut = QStringLiteral( "no building clusters above minimum area in BTO" );
+		return false;
+	}
+	std::sort( ranked.begin(), ranked.end(), []( const RankedCluster & a, const RankedCluster & b ) {
+		if ( a.isHero != b.isHero ) return a.isHero; // Wave 136: Arch + Hero Props (>=256u) ranked in Tier 0!
+		return a.area > b.area;
+	} );
+	int droppedCap[3] = { 0, 0, 0 };
+	if ( ranked.size() > maxClusters ) {
+		for ( size_t i = maxClusters; i < ranked.size(); i++ )
+			droppedCap[std::min<int>( ranked[i].cat, 2 )]++;
+		ranked.resize( maxClusters );
+	}
+	int heroPropsKept = 0;
+	for ( const RankedCluster & rc : ranked )
+		if ( rc.cat == 2 && rc.isHero ) heroPropsKept++;
+
+	// Stage 1-3 per cluster (<= 128^3 grid cap, freed per iteration) -> combine into 1 watertight chunk ShellMesh
+	ShellMesh combined;
+	std::vector<int> triClusterIds;
+	std::vector<int> triSrcClusterIds;
+	std::vector<quint64> triXespKeys;
+	std::vector<quint8> activeClusterCats;
+	QemGateStats qemStats;
+	size_t totalShellTris = 0;
+	quint64 totalPass1Tris = 0, totalEdgeFlips = 0;
+	quint64 totalRayFilledVox = 0;
+	quint64 totalSkirtCapped = 0, totalSkirtOverhangSkipped = 0, totalSkirtWaterSkipped = 0;
+	int totalRawNm = 0, totalQemNm = 0;
+	int activeClusters = 0;
+	int catClusters[3] = { 0, 0, 0 }; // Wave 116: arch, rock, prop cluster counts
+	const float skirtMargin = ( tier == 8 ) ? 48.0f : ( tier == 16 ) ? 80.0f : 160.0f;
+	const auto * pTerrainZ = terrainZFn ? &terrainZFn : nullptr;
+	const bool w121Probe = qEnvironmentVariableIntValue( "WW_HLOD_W121_PROBE" ) != 0;
+	PlanarProbeStats w121Stats;
+	SourceSnapStats w124SnapStats;
+	const bool w121CatBudget = !qEnvironmentVariableIsSet( "WW_HLOD_W121_CATBUDGET" )
+		|| qEnvironmentVariableIntValue( "WW_HLOD_W121_CATBUDGET" ) != 0;
+	// Wave 121 probe: WW_HLOD_W121_DEVSCALE scales the QEM MaxDeviation budget (unset/invalid = 1.0, stock)
+	float w121DevScale = 1.0f;
+	{
+		bool okScale = false;
+		const float s = qEnvironmentVariable( "WW_HLOD_W121_DEVSCALE" ).toFloat( &okScale );
+		if ( okScale && s > 0.1f && s < 10.0f )
+			w121DevScale = s;
+	}
+	// Wave 134: Discard unranked clusters immediately & run per-cluster SurfaceNets + QEM Pass 1/2 + eflip + w124_snap
+	// in parallel across <= 6 worker threads (1 inner thread per worker -> zero oversubscription, 3-4x faster Boston!)
+	std::vector<std::vector<int>> rankedTris( ranked.size() );
+	std::vector<quint8> rankedCats( ranked.size(), 0 );
+	std::vector<quint64> rankedXesp( ranked.size(), 0ULL );
+	for ( size_t i = 0; i < ranked.size(); i++ ) {
+		rankedTris[i] = std::move( clusters[ranked[i].idx] );
+		rankedCats[i] = clusterCats[ranked[i].idx];
+		rankedXesp[i] = clusterXesp[ranked[i].idx];
+		for ( int ti : rankedTris[i] )
+			bvh.tris[size_t( ti )].clusterId = int( i );
+	}
+	std::vector<std::vector<int>>().swap( clusters );
+	std::vector<quint8>().swap( clusterCats );
+	std::vector<quint64>().swap( clusterXesp );
+
+	struct ClusterOut {
+		ShellMesh shell;
+		QemGateStats qem;
+		SourceSnapStats snap;
+		quint64 shellTris = 0, pass1Tris = 0, edgeFlips = 0;
+		quint64 rayFilledVox = 0, skirtCapped = 0, skirtOverhangSkipped = 0, skirtWaterSkipped = 0;
+		quint64 directInTris = 0, directOutTris = 0;
+		int rawNm = 0, qemNm = 0;
+		quint8 cat = 0;
+		bool directHero = false;
+		bool valid = false;
+	};
+	std::vector<ClusterOut> clusterOuts( ranked.size() );
+	const int closeRadius = ( tier == 8 ) ? 1 : 0;
+	const float baseDevMult = ( tier == 8 ) ? 0.65f : ( tier == 16 ) ? 0.85f : 1.20f;
+	const unsigned int maxWorkerCap = ( inTris > 2000000ULL ) ? 4U : 6U;
+	const unsigned int nClusterWorkers = std::max( 1U, std::min<unsigned int>( maxWorkerCap,
+		std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( std::max<size_t>( 1, ranked.size() ) ) ) ) );
+
+	QElapsedTimer tPcQem;
+	tPcQem.start();
+	std::atomic<size_t> nextClusterIdx{ 0 };
+	auto clusterWorker = [&]() {
+		while ( true ) {
+			const size_t ri = nextClusterIdx.fetch_add( 1 );
+			if ( ri >= ranked.size() )
+				break;
+			std::vector<int> cTris = std::move( rankedTris[ri] );
+			ClusterOut & co = clusterOuts[ri];
+			co.cat = rankedCats[ri];
+
+			// Wave 139: Direct meshopt_simplify for standalone Hero Props (cat == 2, maxExt >= 350u):
+			// skips SurfaceNets voxelization & bilateralPlaneSnapWalls to preserve thin silhouettes
+			// (Vertibird tail boom/fins, Plutonium Well cylinder, cranes, billboards) on the shared atlas!
+			if ( co.cat == 2 && ranked[ri].isHero ) {
+				struct WeldKey {
+					qint64 x, y, z;
+					bool operator==( const WeldKey & o ) const { return x == o.x && y == o.y && z == o.z; }
+				};
+				struct WeldHash {
+					size_t operator()( const WeldKey & k ) const {
+						const quint64 h = quint64( k.x ) * 73856093ULL
+							^ quint64( k.y ) * 19349663ULL
+							^ quint64( k.z ) * 83492791ULL;
+						return size_t( h ^ ( h >> 33 ) );
+					}
+				};
+				std::unordered_map<WeldKey, unsigned int, WeldHash> weldMap;
+				weldMap.reserve( cTris.size() * 2 );
+				std::vector<double> sumX, sumY, sumZ;
+				std::vector<unsigned int> cntV;
+				sumX.reserve( cTris.size() );
+				sumY.reserve( cTris.size() );
+				sumZ.reserve( cTris.size() );
+				cntV.reserve( cTris.size() );
+				auto getWelded = [&]( const Vector3 & p ) -> unsigned int {
+					const WeldKey wk{
+						qint64( std::llround( double( p[0] ) * 2.0 ) ),
+						qint64( std::llround( double( p[1] ) * 2.0 ) ),
+						qint64( std::llround( double( p[2] ) * 2.0 ) )
+					};
+					auto it = weldMap.find( wk );
+					if ( it != weldMap.end() ) {
+						const unsigned int vi = it->second;
+						sumX[vi] += double( p[0] );
+						sumY[vi] += double( p[1] );
+						sumZ[vi] += double( p[2] );
+						cntV[vi]++;
+						return vi;
+					}
+					const unsigned int vi = unsigned( cntV.size() );
+					weldMap.emplace( wk, vi );
+					sumX.push_back( double( p[0] ) );
+					sumY.push_back( double( p[1] ) );
+					sumZ.push_back( double( p[2] ) );
+					cntV.push_back( 1U );
+					return vi;
+				};
+				std::vector<unsigned int> rawIdx;
+				rawIdx.reserve( cTris.size() * 3 );
+				for ( int ti : cTris ) {
+					const SrcTri & tr = bvh.tris[size_t( ti )];
+					const unsigned int i0 = getWelded( tr.p[0] );
+					const unsigned int i1 = getWelded( tr.p[1] );
+					const unsigned int i2 = getWelded( tr.p[2] );
+					if ( i0 == i1 || i1 == i2 || i2 == i0 )
+						continue;
+					rawIdx.push_back( i0 );
+					rawIdx.push_back( i1 );
+					rawIdx.push_back( i2 );
+				}
+				std::vector<int>().swap( cTris );
+				if ( rawIdx.size() < 3 || cntV.empty() )
+					continue;
+				const size_t nv = cntV.size();
+				std::vector<Vector3> weldPos( nv );
+				double cx = 0.0, cy = 0.0, cz = 0.0;
+				for ( size_t v = 0; v < nv; v++ ) {
+					const double inv = 1.0 / double( cntV[v] );
+					weldPos[v] = Vector3( float( sumX[v] * inv ), float( sumY[v] * inv ), float( sumZ[v] * inv ) );
+					cx += double( weldPos[v][0] );
+					cy += double( weldPos[v][1] );
+					cz += double( weldPos[v][2] );
+				}
+				cx /= double( nv ); cy /= double( nv ); cz /= double( nv );
+				std::vector<float> posF( nv * 3 );
+				for ( size_t v = 0; v < nv; v++ ) {
+					posF[v * 3] = float( double( weldPos[v][0] ) - cx );
+					posF[v * 3 + 1] = float( double( weldPos[v][1] ) - cy );
+					posF[v * 3 + 2] = float( double( weldPos[v][2] ) - cz );
+				}
+				const size_t origIdx = rawIdx.size();
+				const double keepFrac = ( tier == 8 ) ? 0.25 : 0.12;
+				const size_t targetIdx = std::min( origIdx, std::max<size_t>( 36, ( size_t( double( origIdx ) * keepFrac ) / 3 ) * 3 ) );
+				const float targetErr = ( tier == 8 ) ? 0.015f : 0.03f;
+				std::vector<unsigned int> simpIdx( origIdx );
+				const size_t outCnt = meshopt_simplify( simpIdx.data(), rawIdx.data(), origIdx,
+					posF.data(), nv, 12, targetIdx, targetErr, 0, nullptr );
+				if ( outCnt >= 3 && ( outCnt % 3 ) == 0 ) {
+					simpIdx.resize( outCnt );
+				} else {
+					simpIdx.swap( rawIdx );
+				}
+				meshopt_optimizeVertexCache( simpIdx.data(), simpIdx.data(), simpIdx.size(), nv );
+				std::vector<unsigned int> remap( nv );
+				const size_t uniqV = meshopt_optimizeVertexFetchRemap( remap.data(), simpIdx.data(), simpIdx.size(), nv );
+				if ( uniqV < 3 || simpIdx.size() < 3 )
+					continue;
+				co.shell.pos.resize( uniqV );
+				for ( size_t v = 0; v < nv; v++ ) {
+					if ( remap[v] != ~0u && remap[v] < uniqV )
+						co.shell.pos[remap[v]] = weldPos[v];
+				}
+				co.shell.idx.resize( simpIdx.size() );
+				for ( size_t k = 0; k < simpIdx.size(); k++ )
+					co.shell.idx[k] = remap[simpIdx[k]];
+				co.directHero = true;
+				co.directInTris = origIdx / 3;
+				co.directOutTris = co.shell.idx.size() / 3;
+				co.shellTris = co.directOutTris;
+				co.pass1Tris = co.directOutTris;
+				co.rawNm = 0;
+				co.qemNm = 0;
+				co.valid = true;
+				continue;
+			}
+
+			TriBvh localBvh;
+			localBvh.tris.reserve( cTris.size() );
+			for ( int ti : cTris )
+				localBvh.tris.push_back( bvh.tris[size_t( ti )] );
+			std::vector<int>().swap( cTris );
+			localBvh.build();
+
+			float cVox = baseVox;
+			int nx = 0, ny = 0, nz = 0;
+			QString cErr;
+			// Wave 139: Terrain foundation skirts belong on Arch (cat == 0) only, never on rooftop Props/Rocks!
+			const auto * cTerrainZ = ( co.cat == 0 ) ? pTerrainZ : nullptr;
+			if ( !extractWatertightSurfaceNets( localBvh, cVox, nx, ny, nz, co.shell, &cErr, 228, closeRadius,
+				true, cTerrainZ, skirtMargin, &co.rayFilledVox, &co.skirtCapped, &co.skirtOverhangSkipped, 1U, waterZ, &co.skirtWaterSkipped ) )
+				continue;
+			if ( co.shell.idx.size() < 3 )
+				continue;
+			co.shellTris = co.shell.idx.size() / 3;
+			co.rawNm = countNonManifoldEdges( co.shell );
+
+			bilateralPlaneSnapWalls( co.shell, 2, cVox );
+			const float catDevMult = ( co.cat == 0 ) ? 1.0f
+				: !w121CatBudget ? 1.35f
+				: ( co.cat == 1 ) ? 4.0f : 2.7f;
+			const float maxDevWorld = baseDevMult * catDevMult * cVox * w121DevScale;
+			simplifyShellManifoldQem( co.shell, 12, cVox, maxDevWorld, &co.qem, cTerrainZ );
+			co.pass1Tris = co.shell.idx.size() / 3;
+			co.edgeFlips += coplanarEdgeFlip( co.shell, 2 );
+			simplifyShellManifoldQem( co.shell, 12, cVox, maxDevWorld, &co.qem, cTerrainZ );
+			co.edgeFlips += coplanarEdgeFlip( co.shell, 2 );
+			if ( co.cat == 0 )
+				projectShellToSourcePlanes( co.shell, localBvh, cVox, &co.snap, 1U );
+			co.qemNm = countNonManifoldEdges( co.shell );
+			co.valid = true;
+		}
+	};
+	if ( nClusterWorkers <= 1U ) {
+		clusterWorker();
+	} else {
+		std::vector<std::thread> cWorkers;
+		cWorkers.reserve( nClusterWorkers );
+		for ( unsigned int w = 0; w < nClusterWorkers; w++ )
+			cWorkers.emplace_back( clusterWorker );
+		for ( auto & w : cWorkers ) w.join();
+	}
+	const qint64 pcQemMs = tPcQem.elapsed();
+
+	// Deterministic merge in exact ranked order -> bit-identical cluster IDs & topology!
+	int directHeroClusters = 0;
+	quint64 directHeroInTris = 0, directHeroOutTris = 0;
+	for ( size_t ri = 0; ri < clusterOuts.size(); ri++ ) {
+		ClusterOut & co = clusterOuts[ri];
+		if ( !co.valid || co.shell.idx.size() < 3 )
+			continue;
+		if ( co.directHero ) {
+			directHeroClusters++;
+			directHeroInTris += co.directInTris;
+			directHeroOutTris += co.directOutTris;
+		}
+		totalShellTris += size_t( co.shellTris );
+		totalPass1Tris += co.pass1Tris;
+		totalEdgeFlips += co.edgeFlips;
+		totalRayFilledVox += co.rayFilledVox;
+		totalSkirtCapped += co.skirtCapped;
+		totalSkirtOverhangSkipped += co.skirtOverhangSkipped;
+		totalSkirtWaterSkipped += co.skirtWaterSkipped;
+		totalRawNm += co.rawNm;
+		totalQemNm += co.qemNm;
+		qemStats.accepted += co.qem.accepted;
+		qemStats.rejLink += co.qem.rejLink;
+		qemStats.rejBnd += co.qem.rejBnd;
+		qemStats.rejMergedDeg += co.qem.rejMergedDeg;
+		qemStats.rejMaxErr += co.qem.rejMaxErr;
+		qemStats.rejFlip += co.qem.rejFlip;
+		w124SnapStats.snapped += co.snap.snapped;
+		w124SnapStats.p1 += co.snap.p1;
+		w124SnapStats.p2 += co.snap.p2;
+		w124SnapStats.p3 += co.snap.p3;
+		w124SnapStats.rejFlip += co.snap.rejFlip;
+		w124SnapStats.sumDisp += co.snap.sumDisp;
+		w124SnapStats.elapsedMs += co.snap.elapsedMs;
+		if ( w121Probe ) {
+			const float catDevMult = ( co.cat == 0 ) ? 1.0f
+				: !w121CatBudget ? 1.35f
+				: ( co.cat == 1 ) ? 4.0f : 2.7f;
+			probePlanarRetri( co.shell, baseDevMult * catDevMult * baseVox * w121DevScale, int( co.cat ), w121Stats );
+		}
+
+		const unsigned int baseV = unsigned( combined.pos.size() );
+		combined.pos.insert( combined.pos.end(), co.shell.pos.begin(), co.shell.pos.end() );
+		for ( unsigned int idx : co.shell.idx )
+			combined.idx.push_back( baseV + idx );
+		const size_t cOutTris = co.shell.idx.size() / 3;
+		const quint64 cXesp = rankedXesp[ri];
+		for ( size_t t = 0; t < cOutTris; t++ ) {
+			triClusterIds.push_back( activeClusters );
+			triSrcClusterIds.push_back( int( ri ) );
+			triXespKeys.push_back( cXesp );
+		}
+		catClusters[std::min<int>( co.cat, 2 )]++;
+		activeClusterCats.push_back( co.cat );
+		activeClusters++;
+		co.shell = ShellMesh{};
+	}
+	std::vector<ClusterOut>().swap( clusterOuts );
+	if ( combined.idx.size() < 3 ) {
+		if ( errOut ) *errOut = QStringLiteral( "chunk remesher produced 0 triangles across all clusters" );
+		return false;
+	}
+	computeNormalsAndBtn( combined );
+	// Wave 131: capture continuous smooth pre-crease cage normals before unwrap & crease splitting!
+	combined.cageNrm = combined.nrm;
+
+	// Wave 120: Per-vertex short-range exterior AO on pre-unwrap welded vertices (zero UV-seam AO splits!)
+	float aoAvg = 1.0f;
+	qint64 aoMs = 0;
+	computeVertexExteriorAo( combined, bvh, aoAvg, aoMs );
+
+	// Wave 133 + 140: FO76 Adaptive Per-Chunk Smooth 2x-Step Po2 Atlas Ladder
+	// (2048x2048, 2048x1024, 1024x1024, 1024x512, 512x512, 512x256) driven by tier, world area, and Arch count!
+	double totalWorldArea = 0.0;
+	for ( size_t t = 0; t + 2 < combined.idx.size(); t += 3 ) {
+		const Vector3 & p0 = combined.pos[combined.idx[t]];
+		const Vector3 & p1 = combined.pos[combined.idx[t + 1]];
+		const Vector3 & p2 = combined.pos[combined.idx[t + 2]];
+		totalWorldArea += 0.5 * double( Vector3::crossproduct( p1 - p0, p2 - p0 ).length() );
+	}
+	int atlasW = 512, atlasH = 512;
+	if ( tier == 8 ) {
+		if ( totalWorldArea >= 1.5e9 || catClusters[0] >= 250 ) { atlasW = 2048; atlasH = 2048; }
+		else if ( totalWorldArea >= 4.0e8 || catClusters[0] >= 90 ) { atlasW = 2048; atlasH = 1024; }
+		else if ( totalWorldArea >= 1.0e8 || catClusters[0] >= 30 ) { atlasW = 1024; atlasH = 1024; }
+		else if ( totalWorldArea >= 2.0e7 ) { atlasW = 1024; atlasH = 512; }
+		else { atlasW = 512; atlasH = 512; }
+	} else if ( tier == 16 ) {
+		if ( totalWorldArea >= 4.5e9 || catClusters[0] >= 700 ) { atlasW = 2048; atlasH = 1024; }
+		else if ( totalWorldArea >= 1.0e9 || catClusters[0] >= 150 ) { atlasW = 1024; atlasH = 1024; }
+		else if ( totalWorldArea >= 2.5e8 || catClusters[0] >= 40 ) { atlasW = 1024; atlasH = 512; }
+		else { atlasW = 512; atlasH = 512; }
+	} else {
+		if ( catClusters[0] >= 400 ) { atlasW = 1024; atlasH = 512; }
+		else if ( catClusters[0] >= 100 ) { atlasW = 512; atlasH = 512; }
+		else { atlasW = 512; atlasH = 256; }
+	}
+
+	// Stage 4: Per-Cluster 6-Cardinal Orthographic Facade Charts into 1 FO4 chunk PBR atlas
+	// (writeShellNif automatically splits >60,000 verts across 1..N BSTriShapes sharing this 1 atlas!)
+	int chartCount = 0;
+	float fillPct = 0.0f;
+	float texelWorldSize = 16.0f;
+	VisStats visStats;
+	// Wave 121: always keep the per-cluster facade charts in the chunk path (below 120k tris unwrapAndPackAuto
+	// would switch to xatlas: Concord LOD8 1.8k -> 12k charts, texels_hit -8 pts). CATBUDGET=0 restores W120.
+	const bool w121Facades = w121CatBudget || qEnvironmentVariableIntValue( "WW_HLOD_W121_FACADES" ) != 0;
+	if ( !unwrapAndPackAuto( combined, atlasW, atlasH, chartCount, fillPct, texelWorldSize, errOut, &triClusterIds, !w121Facades, 65535 * 4, nullptr, pTerrainZ, &visStats, &activeClusterCats, baseVox, &triXespKeys, &triSrcClusterIds ) )
+		return false;
+	const size_t qemTris = combined.idx.size() / 3;
+
+	// Stage 5: Marmoset-grade CastFromOutside 8x rotated-grid SSAA PBR atlas bake + 24-pass dilation + masked mipmaps
+	// Wave 145B: Hydrate source DDSTexture16s ONLY here (after NifModel & voxel grids are freed!) and release right after bake!
+	hydrateMaterialTextures( materials, assets );
+	std::vector<quint32> diffPx, specPx, fo76LPx, fo76RPx, rmaosPx, emisPx;
+	std::vector<quint8> nrmX, nrmY, bentX, bentY, covMask;
+	float hitPct = 0.0f, avgBentAo = 1.0f;
+	bool hasEmis = false;
+	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0;
+	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0;
+	const bool wantEmis = emitPbrm || !chunkLights.empty();
+	bakePbrAtlas( combined, bvh, materials, atlasW, atlasH, baseVox, texelWorldSize, bsVer >= 155U,
+		diffPx, nrmX, nrmY, specPx, fo76LPx, fo76RPx, hitPct,
+		emitPbrm, emitPbrm ? &rmaosPx : nullptr, wantEmis ? &emisPx : nullptr,
+		wantEmis ? &hasEmis : nullptr, &covMask, &bakeDecalPrio, &bakeBidir, &bakeOnlyHits,
+		chunkLights.empty() ? nullptr : &chunkLights, &bakeLitPx, &bakeLightMs,
+		emitPbrm ? &bentX : nullptr, emitPbrm ? &bentY : nullptr,
+		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
+		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped );
+	releaseMaterialTextures( materials, assets );
+	applyChromaPreserve( diffPx, ( tier == 8 ) ? 1.15f : 1.22f );
+
+	const QString dPath = atlasBaseOut + QStringLiteral( "_d.dds" );
+	const QString nPath = atlasBaseOut + QStringLiteral( "_n.dds" );
+	const QString sPath = atlasBaseOut + QStringLiteral( "_s.dds" );
+	const QString rmaosPath = atlasBaseOut + QStringLiteral( "_rmaos.dds" );
+	const bool useBc7BaseColor = ( tier == 8 && emitPbrm );
+	if ( useBc7BaseColor ) {
+		if ( !writeDdsBc7( dPath, atlasW, atlasH, diffPx, &covMask, Bc7Kind::BaseColorSrgb ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( dPath );
+			return false;
+		}
+	} else {
+		if ( !writeDdsBc1( dPath, atlasW, atlasH, diffPx, true, &covMask ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( dPath );
+			return false;
+		}
+	}
+	if ( emitPbrm ) {
+		// Wave 141A: Unified .pbrm v6 BC7 _n.dds carrying RG (Tangent Normal) + BA (Ray-Traced Bent Normal)
+		const size_t nPix = size_t( atlasW ) * size_t( atlasH );
+		std::vector<quint32> normRgba( nPix );
+		for ( size_t i = 0; i < nPix; i++ ) {
+			normRgba[i] = ( quint32( bentY[i] ) << 24 )
+				| ( quint32( nrmX[i] ) << 16 )
+				| ( quint32( nrmY[i] ) << 8 )
+				| quint32( bentX[i] );
+		}
+		if ( !writeDdsBc7( nPath, atlasW, atlasH, normRgba, &covMask, Bc7Kind::NormalBent ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
+			return false;
+		}
+	} else {
+		if ( !writeDdsBc5( nPath, atlasW, atlasH, nrmX, nrmY, bsVer >= 155U, &covMask ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
+			return false;
+		}
+		if ( !writeDdsBc1( sPath, atlasW, atlasH, specPx, false, &covMask ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( sPath );
+			return false;
+		}
+	}
+
+	auto nifTexRef = []( const QString & absPath ) -> QString {
+		QString norm = QDir::cleanPath( absPath );
+		const int idx = norm.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
+		if ( idx >= 0 )
+			norm = norm.mid( idx + 1 );
+		else
+			norm = QStringLiteral( "textures/lod/" ) + QFileInfo( norm ).fileName();
+		norm.replace( QChar( '/' ), QChar( '\\' ) );
+		return norm;
+	};
+
+	// Wave 138: Quarter-res BC1 _e.dds lightmap/emissive export (omitted = 0 bytes when hasEmis == false!)
+	const QString emisPath = atlasBaseOut + QStringLiteral( "_e.dds" );
+	int emisW = 0, emisH = 0;
+	if ( hasEmis && !emisPx.empty() ) {
+		emisW = atlasW;
+		emisH = atlasH;
+		std::vector<quint32> eCur = emisPx;
+		std::vector<quint8> cCur = covMask;
+		for ( int ds = 0; ds < 2 && std::min( emisW, emisH ) >= 256; ds++ ) {
+			std::vector<quint32> eNext;
+			std::vector<quint8> cNext;
+			const int nw = std::max( 1, emisW / 2 );
+			const int nh = std::max( 1, emisH / 2 );
+			downsampleArgbMasked( eCur, &cCur, emisW, emisH, eNext, cNext, nw, nh, true );
+			eCur.swap( eNext );
+			cCur.swap( cNext );
+			emisW = nw;
+			emisH = nh;
+		}
+		if ( !writeDdsBc1( emisPath, emisW, emisH, eCur, true, &cCur ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( emisPath );
+			return false;
+		}
+	}
+
+	QString pbrmMatRef;
+	bool pbrmValid = false;
+	if ( emitPbrm ) {
+		// Wave 146: True BC7_UNORM (DXGI 98, 1.0 B/px) for _rmaos.dds eliminates BC3 5:6:5 RGB
+		// Roughness/Metallic/AO channel crosstalk at identical VRAM!
+		if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( rmaosPath );
+			return false;
+		}
+		const QString normA = QDir::cleanPath( atlasBaseOut );
+		const int tIdx = normA.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
+		const QString stemName = QFileInfo( normA ).fileName();
+		const QString pbrmOutPath = ( tIdx >= 0 )
+			? ( normA.left( tIdx ) + QStringLiteral( "/materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) )
+			: ( QFileInfo( normA ).absolutePath() + QStringLiteral( "/../materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) );
+		if ( !writePbrmV6( pbrmOutPath, nifTexRef( dPath ), nifTexRef( nPath ), nifTexRef( rmaosPath ),
+			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid ) )
+		{
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( pbrmOutPath );
+			return false;
+		}
+		pbrmMatRef = QStringLiteral( "Materials\\LOD\\" ) + stemName + QStringLiteral( ".pbrm" );
+	}
+
+	int xespGroupsOut = 0, xespShapesOut = 0;
+	quint64 xespTrisOut = 0;
+	if ( !writeShellNif( btoPath, combined, hdrVer, usrVer, bsVer ? bsVer : 130U,
+		nifTexRef( dPath ), nifTexRef( nPath ), emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath ),
+		QString(), QString(), errOut,
+		chunkOrigin, float( std::max( 1, dim ) ), pbrmMatRef, &triXespKeys,
+		&xespGroupsOut, &xespTrisOut, &xespShapesOut, hasEmis ? nifTexRef( emisPath ) : QString() ) )
+		return false;
+
+	const double elapsedS = double( timer.elapsed() ) * 0.001;
+	if ( reportOut ) {
+		*reportOut = QString( "hlod-chunk-remesh: dim=%1 clusters=%2 cat_clusters(arch=%3 rock=%4 prop=%5) "
+			"prop_absorb(ok=%6 bridge=%7) ray_filled_vox=%8 skirt(cap=%9 skip=%10) "
+			"vis(occ=%11 avg=%12 %13ms) ao(avg=%14 %15ms) in_tris=%16 shell_tris=%17 qem_tris=%18 verts=%19 "
+			"raw_nm=%20 qem_nm=%21 charts=%22 atlas=%23x%24 atlas_fill=%25% texels_hit=%26% "
+			"qem_gates(acc=%27 link=%28 bnd=%29 mdeg=%30 err=%31 flip=%32) elapsed=%33s" )
+			.arg( dim ).arg( activeClusters ).arg( catClusters[0] ).arg( catClusters[1] ).arg( catClusters[2] )
+			.arg( propAbsorbed ).arg( propBridgeSkipped ).arg( totalRayFilledVox )
+			.arg( totalSkirtCapped ).arg( totalSkirtOverhangSkipped )
+			.arg( visStats.occludedCharts ).arg( double( visStats.avgVis ), 0, 'f', 2 ).arg( visStats.elapsedMs )
+			.arg( double( aoAvg ), 0, 'f', 2 ).arg( aoMs )
+			.arg( inTris ).arg( totalShellTris ).arg( qemTris ).arg( combined.pos.size() )
+			.arg( totalRawNm ).arg( totalQemNm ).arg( chartCount ).arg( atlasW ).arg( atlasH )
+			.arg( double( fillPct ), 0, 'f', 1 ).arg( double( hitPct ), 0, 'f', 1 )
+			.arg( qemStats.accepted ).arg( qemStats.rejLink ).arg( qemStats.rejBnd )
+			.arg( qemStats.rejMergedDeg ).arg( qemStats.rejMaxErr ).arg( qemStats.rejFlip )
+			.arg( elapsedS, 0, 'f', 2 );
+		*reportOut += QString( " w121(catbudget=%1 facades=%2 bridge_dropped=%3 ground_comps=%4 trilink=%5 pairs=%6 %7ms) eflip(flips=%8 pass1=%9 pass2=%10) w122_charts(raw=%11 merged=%12 super_merges=%13)" )
+			.arg( w121CatBudget ? 1 : 0 ).arg( w121Facades ? 1 : 0 ).arg( propBridgeDropped ).arg( groundComps )
+			.arg( w121TriLink ? 1 : 0 ).arg( touchPairCount ).arg( triLinkMs )
+			.arg( totalEdgeFlips ).arg( totalPass1Tris ).arg( qemTris )
+			.arg( visStats.rawCharts ).arg( visStats.mergedCharts ).arg( visStats.superMerges );
+		const double w124AvgU = ( w124SnapStats.snapped > 0 )
+			? ( w124SnapStats.sumDisp / double( w124SnapStats.snapped ) ) : 0.0;
+		*reportOut += QString( " w124_snap(snapped=%1 p1=%2 p2=%3 p3=%4 rej_flip=%5 avg_u=%6 %7ms)" )
+			.arg( w124SnapStats.snapped ).arg( w124SnapStats.p1 ).arg( w124SnapStats.p2 ).arg( w124SnapStats.p3 )
+			.arg( w124SnapStats.rejFlip ).arg( w124AvgU, 0, 'f', 2 ).arg( w124SnapStats.elapsedMs );
+		if ( visStats.qtreeTiles > 0 )
+			*reportOut += QString( " w125_qtree(tiles=%1 qfill=%2% upg=%3 obb_saved=%4%)" )
+				.arg( visStats.qtreeTiles ).arg( double( visStats.qtreeFillPct ), 0, 'f', 1 )
+				.arg( visStats.qtreeUpgrades ).arg( double( visStats.obbSavedPct ), 0, 'f', 1 );
+		if ( visStats.xatlasTiles > 0 )
+			*reportOut += QString( " w127_xatlas(tiles=%1 charts=%2 sliced=%3 %4ms)" )
+				.arg( visStats.xatlasTiles ).arg( visStats.xatlasCharts ).arg( visStats.xatlasSliced ).arg( visStats.xatlasMs );
+		*reportOut += QString( " w131_bake(cage=%1 ssaa=8 decal_prio=%2 bidir=%3)" )
+			.arg( combined.cageNrm.size() == combined.pos.size() ? 1 : 0 )
+			.arg( bakeDecalPrio ).arg( bakeBidir );
+		*reportOut += QString( " w133_atlas(res=%1x%2 area=%3M arch=%4 dim=%5) w133_tilecap(clamped=%6) w134_pcqem(raw=%7 p1=%8 ms=%9 threads=%10) w135_xesp(groups=%11 tris=%12 shapes=%13) hero_props=%14 w137_bakeonly(src_tris=%15 hits=%16) w138_ligh(lights=%17 lit_px=%18 emis=%19x%20 %21ms)" )
+			.arg( atlasW ).arg( atlasH ).arg( totalWorldArea * 1e-6, 0, 'f', 1 )
+			.arg( catClusters[0] ).arg( dim ).arg( visStats.tileCapClamped )
+			.arg( totalShellTris ).arg( totalPass1Tris ).arg( pcQemMs ).arg( nClusterWorkers )
+			.arg( xespGroupsOut ).arg( xespTrisOut ).arg( xespShapesOut ).arg( heroPropsKept )
+			.arg( bakeOnlySrcTris ).arg( bakeOnlyHits )
+			.arg( chunkLights.size() ).arg( bakeLitPx ).arg( emisW ).arg( emisH ).arg( bakeLightMs );
+		*reportOut += QString( " w139_heroprop_direct(clusters=%1 in_tris=%2 out_tris=%3) w141_pbrm(sidecar=%4 bent_px=%5 avg_ao=%6 %7ms) w142_polish(rays=24 denoise_ms=%8 metal_px=%9) w143_rect_tiles(rect2to1=%10) w145_b(iso_hits=%11 blend_px=%12 water_skip=%13 bc7_bc=%14 upright=%15) w146(skew_clamp=%16 bc7_rmaos=%17 chart_dil=1 bake_front=40)" )
+			.arg( directHeroClusters ).arg( directHeroInTris ).arg( directHeroOutTris )
+			.arg( sidecarPbrmCount ).arg( bakeBentPx ).arg( double( avgBentAo ), 0, 'f', 2 ).arg( bakeBentMs )
+			.arg( bakeDenoiseMs ).arg( bakeMetalPx ).arg( visStats.qtreeRectTiles )
+			.arg( bakeIsoHits ).arg( bakeBlendPx ).arg( totalSkirtWaterSkipped ).arg( useBc7BaseColor ? 1 : 0 ).arg( visStats.xatlasUpright )
+			.arg( bakeSkewClamped ).arg( emitPbrm ? 1 : 0 );
+		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
+			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
+		if ( emitPbrm )
+			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2)" ).arg( hasEmis ? 1 : 0 ).arg( pbrmValid ? 1 : 0 );
+		if ( w121Probe ) {
+			auto trip = [&]( const quint64 * v ) { return QString( "%1/%2/%3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
+			*reportOut += QString( " w121_probe(open=%1 tris(a/r/p)=%2 est25=%3 est50=%4 est100=%5 regions=%6/%7/%8 dev_only(est25=%9 est50=%10 est100=%11 regions=%12/%13/%14) %15ms)" )
+				.arg( w121Stats.openEdges ).arg( trip( w121Stats.tris ) )
+				.arg( trip( w121Stats.est[0] ) ).arg( trip( w121Stats.est[1] ) ).arg( trip( w121Stats.est[2] ) )
+				.arg( w121Stats.regions[0] ).arg( w121Stats.regions[1] ).arg( w121Stats.regions[2] )
+				.arg( trip( w121Stats.est[3] ) ).arg( trip( w121Stats.est[4] ) ).arg( trip( w121Stats.est[5] ) )
+				.arg( w121Stats.regions[3] ).arg( w121Stats.regions[4] ).arg( w121Stats.regions[5] )
+				.arg( w121Stats.ms );
+		}
+	}
+	return true;
+}
+
+int hlodRemeshCli( const QStringList & args )
+{
+	QTextStream out( stdout );
+	QTextStream err( stderr );
+	HlodRemeshOptions opts;
+	QStringList pos;
+	auto needVal = [&]( int & idx, const QString & flag, QString & dst ) -> bool {
+		if ( idx + 1 >= args.size() ) {
+			err << "error: missing value after " << flag << Qt::endl;
+			return false;
+		}
+		dst = args[++idx];
+		return true;
+	};
+	for ( int i = 0; i < args.size(); i++ ) {
+		const QString & t = args[i];
+		QString sv;
+		if ( t == QLatin1String( "--tier" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			bool ok = false;
+			const int v = sv.toInt( &ok );
+			if ( !ok || ( v != 8 && v != 16 && v != 32 ) ) {
+				err << "error: --tier must be 8, 16, or 32, not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			opts.tier = v;
+		} else if ( t == QLatin1String( "--atlas-out" ) ) {
+			if ( !needVal( i, t, opts.atlasBase ) ) return 2;
+		} else if ( t == QLatin1String( "--data-root" ) ) {
+			if ( !needVal( i, t, opts.dataRoot ) ) return 2;
+		} else if ( t == QLatin1String( "--resource" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			opts.resources.append( sv );
+		} else if ( t == QLatin1String( "--target-tris" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			bool ok = false;
+			const int v = sv.toInt( &ok );
+			if ( !ok || v <= 0 ) {
+				err << "error: --target-tris must be > 0, not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			opts.targetTris = v;
+		} else if ( t == QLatin1String( "--atlas-w" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			bool ok = false;
+			const int v = sv.toInt( &ok );
+			if ( !ok || v < 16 || v > 8192 || ( v % 4 ) != 0 ) {
+				err << "error: --atlas-w must be a multiple of 4 in [16, 8192], not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			opts.atlasW = v;
+		} else if ( t == QLatin1String( "--atlas-h" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			bool ok = false;
+			const int v = sv.toInt( &ok );
+			if ( !ok || v < 16 || v > 8192 || ( v % 4 ) != 0 ) {
+				err << "error: --atlas-h must be a multiple of 4 in [16, 8192], not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			opts.atlasH = v;
+		} else if ( t == QLatin1String( "--uv-mode" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			if ( sv != QLatin1String( "xatlas" ) && sv != QLatin1String( "cardinal" ) ) {
+				err << "error: --uv-mode must be xatlas or cardinal, not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			opts.uvMode = sv;
+		} else if ( t == QLatin1String( "--voxel-size" ) ) {
+			if ( !needVal( i, t, sv ) ) return 2;
+			bool ok = false;
+			const float v = sv.toFloat( &ok );
+			if ( !ok || !std::isfinite( v ) || v <= 0.0f ) {
+				err << "error: --voxel-size must be finite > 0, not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			opts.voxelSize = v;
+		} else if ( t == QLatin1String( "--hlod-pbrm" ) || t == QLatin1String( "--pbrm" ) ) {
+			opts.emitPbrm = true;
+		} else if ( t.startsWith( QLatin1String( "--" ) ) ) {
+			err << "error: unknown flag '" << t << "'" << Qt::endl;
+			return 2;
+		} else {
+			pos.append( t );
+		}
+	}
+	if ( pos.size() < 2 || opts.atlasBase.isEmpty() ) {
+		err << "usage: NifSkope -no-gui hlod-remesh <in.nif> <out.nif> --tier 8|16|32 --atlas-out <base> "
+			<< "[--data-root <dir>] [--resource <ba2>] [--target-tris N] [--atlas-w W] [--atlas-h H] [--voxel-size U]" << Qt::endl;
+		return 2;
+	}
+	opts.inputNif = pos[0];
+	opts.outputNif = pos[1];
+	QString rep, error;
+	if ( !hlodRemeshNif( opts, &rep, &error ) ) {
+		err << "error: " << error << Qt::endl;
+		return 1;
+	}
+	out << rep << Qt::endl;
+	return 0;
+}

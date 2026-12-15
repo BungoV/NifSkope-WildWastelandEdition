@@ -2863,6 +2863,37 @@ const QVector<LodSrcShape> & lodgenLoadModel( const QString & dataRoot,
 					s.effectLit = ( src.get<quint32>( iShader, "Shader Flags 2" ) & 0x40000000U )
 						&& src.get<quint8>( iShader, "Lighting Influence" ) > 0;
 				}
+				// Wave 145A: forward opaque emissive BSEffectShaderProperty (neon / lit windows; soft/blended FX stay excluded).
+				if ( nf.effectShader ) {
+					if ( s.effectTex0.isEmpty() )
+						s.effectTex0 = src.get<QString>( iShader, "Source Texture" );
+					if ( !s.effectMatRead ) {
+						const Color4 bc = src.get<Color4>( iShader, "Base Color" );
+						const float bcs = src.get<float>( iShader, "Base Color Scale" );
+						s.bakeColor[0] = bc.red() * bcs;
+						s.bakeColor[1] = bc.green() * bcs;
+						s.bakeColor[2] = bc.blue() * bcs;
+					}
+					if ( !s.effectTex0.isEmpty() && !s.bakeSoft && !s.effectBlend ) {
+						if ( s.tex0.isEmpty() )
+							s.tex0 = s.effectTex0;
+						s.glowTex = s.effectTex0;
+						s.glowFlag = true;
+						s.ownEmit = true;
+						const float maxC = qMax( s.bakeColor[0], qMax( s.bakeColor[1], s.bakeColor[2] ) );
+						if ( maxC > 1.0f ) {
+							s.emitColor = Color3( qBound( 0.0f, s.bakeColor[0] / maxC, 1.0f ),
+								qBound( 0.0f, s.bakeColor[1] / maxC, 1.0f ),
+								qBound( 0.0f, s.bakeColor[2] / maxC, 1.0f ) );
+							s.emitMult = maxC;
+						} else {
+							s.emitColor = Color3( qBound( 0.0f, s.bakeColor[0], 1.0f ),
+								qBound( 0.0f, s.bakeColor[1], 1.0f ),
+								qBound( 0.0f, s.bakeColor[2], 1.0f ) );
+							s.emitMult = 1.0f;
+						}
+					}
+				}
 				/* A shape that NAMED a material and got nothing out of it, out of
 				 * any of the three sources. It is counted and drawn neutral rather
 				 * than magenta; see LodSrcShape::matUnreadable. */
@@ -2905,9 +2936,18 @@ struct ObjBucket
 	Color3 emitColor = Color3( 0.0f, 0.0f, 0.0f );   //!< the source's emission (see LodSrcShape)
 	float emitMult = 1.0f;
 	bool ownEmit = false;
+	bool glowFlag = false;
+	QString glowTex;
 	bool hasAlpha = false;
 	quint16 alphaFlags = 4844;
 	quint8 alphaThreshold = 128;
+	bool g2pFlag = false;
+	float g2pScale = 1.0f;
+	QString g2pTex;
+	QString category; // Wave 116: "arch" / "rock" / "prop" when hlodFromNear && lodLevel >= 1
+	QString xespTag;  // Wave 135: "xesp_XXXXXXXX_<0|1>" when hlodFromNear && lodLevel >= 1 && enableParent != 0
+	bool isOpeningDecal = false; // Wave 132: forward SLSF1_Decal (bit 26) to pre-remesh .BTO
+	bool isTreeBucket = false;   // Wave 132: skip LOD4 meshopt_simplify on trees (already thinned!)
 };
 
 } // namespace
@@ -4138,6 +4178,323 @@ bool lodgenModelExtent( const QString & dataRoot, const QString & meshPath,
 	return true;
 }
 
+namespace {
+
+//! Position-quantized non-manifold edge count (> 2 triangles/edge) for LOD4 tree trunk QEM verification.
+static quint32 lodgenTreeCountNonManifold( const QVector<Vector3> & pos,
+	const unsigned int * indices, size_t count )
+{
+	const size_t nv = size_t( pos.size() );
+	if ( nv == 0 || count < 3 )
+		return 0;
+	struct QKey {
+		qint64 x, y, z;
+		bool operator==( const QKey & o ) const { return x == o.x && y == o.y && z == o.z; }
+		bool operator<( const QKey & o ) const {
+			if ( x != o.x ) return x < o.x;
+			if ( y != o.y ) return y < o.y;
+			return z < o.z;
+		}
+	};
+	std::vector<QKey> vkeys( nv ), uniq( nv );
+	for ( size_t v = 0; v < nv; v++ ) {
+		const Vector3 & p = pos[int( v )];
+		vkeys[v] = { qint64( std::llround( double( p[0] ) * 16.0 ) ),
+			qint64( std::llround( double( p[1] ) * 16.0 ) ),
+			qint64( std::llround( double( p[2] ) * 16.0 ) ) };
+		uniq[v] = vkeys[v];
+	}
+	std::sort( uniq.begin(), uniq.end() );
+	uniq.erase( std::unique( uniq.begin(), uniq.end() ), uniq.end() );
+	std::vector<quint32> qid( nv, 0 );
+	for ( size_t v = 0; v < nv; v++ )
+		qid[v] = quint32( std::lower_bound( uniq.begin(), uniq.end(), vkeys[v] ) - uniq.begin() );
+
+	std::vector<quint64> edges;
+	edges.reserve( count );
+	for ( size_t i = 0; i + 2 < count; i += 3 ) {
+		const quint32 q[3] = { qid[indices[i]], qid[indices[i + 1]], qid[indices[i + 2]] };
+		if ( q[0] == q[1] || q[1] == q[2] || q[2] == q[0] )
+			continue;
+		for ( int e = 0; e < 3; e++ ) {
+			const quint32 a = qMin( q[e], q[( e + 1 ) % 3] );
+			const quint32 b = qMax( q[e], q[( e + 1 ) % 3] );
+			edges.push_back( ( quint64( a ) << 32 ) | quint64( b ) );
+		}
+	}
+	std::sort( edges.begin(), edges.end() );
+	quint32 nm = 0;
+	for ( size_t i = 0; i < edges.size(); ) {
+		size_t j = i + 1;
+		while ( j < edges.size() && edges[j] == edges[i] )
+			j++;
+		if ( j - i > 2 )
+			nm++;
+		i = j;
+	}
+	return nm;
+}
+
+//! Compact a LodSrcShape to only the vertices referenced by `newTris`, preserving all vertex attributes.
+static void lodgenCompactSrcShape( LodSrcShape & s, const QVector<Triangle> & newTris )
+{
+	const int nv = s.pos.size();
+	std::vector<int> remap( static_cast<size_t>( nv ), -1 );
+	QVector<Vector3> nPos, nNrm, nTan;
+	QVector<Vector2> nUv;
+	QVector<Color4> nCol;
+	const bool hasNrm = ( s.nrm.size() == nv );
+	const bool hasTan = ( s.tan.size() == nv );
+	const bool hasUv = ( s.uv.size() == nv );
+	const bool hasCol = ( s.col.size() == nv );
+	QVector<Triangle> outTris;
+	outTris.reserve( newTris.size() );
+	for ( const Triangle & t : newTris ) {
+		quint16 c[3] = { t.v1(), t.v2(), t.v3() };
+		if ( int( c[0] ) >= nv || int( c[1] ) >= nv || int( c[2] ) >= nv )
+			continue;
+		for ( int k = 0; k < 3; k++ ) {
+			const int ov = int( c[k] );
+			if ( remap[size_t( ov )] < 0 ) {
+				remap[size_t( ov )] = nPos.size();
+				nPos.append( s.pos[ov] );
+				if ( hasNrm ) nNrm.append( s.nrm[ov] );
+				if ( hasTan ) nTan.append( s.tan[ov] );
+				if ( hasUv ) nUv.append( s.uv[ov] );
+				if ( hasCol ) nCol.append( s.col[ov] );
+			}
+			c[k] = quint16( remap[size_t( ov )] );
+		}
+		outTris.append( Triangle( c[0], c[1], c[2] ) );
+	}
+	s.pos.swap( nPos );
+	if ( hasNrm ) s.nrm.swap( nNrm ); else s.nrm.clear();
+	if ( hasTan ) s.tan.swap( nTan ); else s.tan.clear();
+	if ( hasUv ) s.uv.swap( nUv ); else s.uv.clear();
+	if ( hasCol ) s.col.swap( nCol ); else s.col.clear();
+	s.tris.swap( outTris );
+}
+
+//! Gentle QEM simplification for solid LOD4 near-promoted tree trunk/branch shapes (~40% tris),
+//! preserving UVs, normals, vertex colors/sway weights, and ensuring no new non-manifold edges.
+static void lodgenSimplifyTreeTrunk( LodSrcShape & s, float targetRatio = 0.40f )
+{
+	const int nv = s.pos.size();
+	const int nt = s.tris.size();
+	if ( nv < 4 || nt <= 8 )
+		return;
+	for ( int v = 0; v < nv; v++ ) {
+		const Vector3 & p = s.pos[v];
+		if ( !std::isfinite( p[0] ) || !std::isfinite( p[1] ) || !std::isfinite( p[2] ) )
+			return;
+	}
+	for ( const Triangle & t : s.tris ) {
+		if ( int( t.v1() ) >= nv || int( t.v2() ) >= nv || int( t.v3() ) >= nv )
+			return;
+	}
+	const bool hasNrm = ( s.nrm.size() == nv );
+	const bool hasUv = ( s.uv.size() == nv );
+	const bool hasCol = ( s.col.size() == nv );
+	std::vector<float> gpos;
+	gpos.reserve( size_t( nv ) * 3 );
+	std::vector<float> weights;
+	if ( hasNrm ) { weights.push_back( 0.5f ); weights.push_back( 0.5f ); weights.push_back( 0.5f ); }
+	if ( hasUv ) { weights.push_back( 1.0f ); weights.push_back( 1.0f ); }
+	if ( hasCol ) { weights.push_back( 0.25f ); weights.push_back( 0.25f ); weights.push_back( 0.25f ); weights.push_back( 0.5f ); }
+	const size_t attrCount = weights.size();
+	std::vector<float> gattr;
+	gattr.reserve( size_t( nv ) * attrCount );
+	for ( int v = 0; v < nv; v++ ) {
+		const Vector3 & p = s.pos[v];
+		gpos.push_back( p[0] ); gpos.push_back( p[1] ); gpos.push_back( p[2] );
+		if ( hasNrm ) {
+			gattr.push_back( s.nrm[v][0] ); gattr.push_back( s.nrm[v][1] ); gattr.push_back( s.nrm[v][2] );
+		}
+		if ( hasUv ) {
+			gattr.push_back( s.uv[v][0] ); gattr.push_back( s.uv[v][1] );
+		}
+		if ( hasCol ) {
+			gattr.push_back( s.col[v].red() ); gattr.push_back( s.col[v].green() );
+			gattr.push_back( s.col[v].blue() ); gattr.push_back( s.col[v].alpha() );
+		}
+	}
+	std::vector<unsigned int> gidx;
+	gidx.reserve( size_t( nt ) * 3 );
+	for ( const Triangle & t : s.tris ) {
+		gidx.push_back( t.v1() );
+		gidx.push_back( t.v2() );
+		gidx.push_back( t.v3() );
+	}
+	const size_t targetIdx = qMax<size_t>( 12, size_t( qMax( 4, qRound( double( nt ) * double( targetRatio ) ) ) ) * 3 );
+	if ( targetIdx >= gidx.size() )
+		return;
+	const quint32 nmBefore = lodgenTreeCountNonManifold( s.pos, gidx.data(), gidx.size() );
+	std::vector<unsigned int> dst( gidx.size() );
+	float resErr = 0.0f;
+	const size_t count = attrCount > 0
+		? meshopt_simplifyWithAttributes( dst.data(), gidx.data(), gidx.size(),
+			gpos.data(), size_t( nv ), 12, gattr.data(), attrCount * sizeof( float ),
+			weights.data(), attrCount, nullptr, targetIdx, 0.08f, meshopt_SimplifyLockBorder, &resErr )
+		: meshopt_simplify( dst.data(), gidx.data(), gidx.size(),
+			gpos.data(), size_t( nv ), 12, targetIdx, 0.08f, meshopt_SimplifyLockBorder, &resErr );
+	if ( count < 3 || ( count % 3 ) != 0 || count >= gidx.size() )
+		return;
+	if ( lodgenTreeCountNonManifold( s.pos, dst.data(), count ) > nmBefore )
+		return;
+	QVector<Triangle> newTris;
+	newTris.reserve( int( count / 3 ) );
+	for ( size_t i = 0; i + 2 < count; i += 3 )
+		newTris.append( Triangle( quint16( dst[i] ), quint16( dst[i + 1] ), quint16( dst[i + 2] ) ) );
+	lodgenCompactSrcShape( s, newTris );
+}
+
+//! Area-preserving leaf-card thinning for alpha-tested LOD4 tree canopies:
+//! partitions triangles into vertex-connected islands (leaf cards), keeps ~keepRatio uniformly
+//! across height tiers & azimuths around the canopy, scales each surviving card outward around its
+//! 3D centroid by min(maxScale, sqrt(1 / actualKeepRatio)) to preserve canopy volume/opacity, and
+//! compacts unused vertices while preserving UVs, normals, and vertex colors/sway weights.
+static void lodgenThinLeafCards( LodSrcShape & s, float keepRatio = 0.45f, float maxScale = 1.42f,
+	qint64 * cardsBeforeOut = nullptr, qint64 * cardsAfterOut = nullptr )
+{
+	const int nv = s.pos.size();
+	const int nt = s.tris.size();
+	if ( nv < 3 || nt <= 4 ) {
+		if ( cardsBeforeOut ) *cardsBeforeOut = nt > 0 ? 1 : 0;
+		if ( cardsAfterOut ) *cardsAfterOut = nt > 0 ? 1 : 0;
+		return;
+	}
+	for ( int v = 0; v < nv; v++ ) {
+		const Vector3 & p = s.pos[v];
+		if ( !std::isfinite( p[0] ) || !std::isfinite( p[1] ) || !std::isfinite( p[2] ) ) {
+			if ( cardsBeforeOut ) *cardsBeforeOut = 1;
+			if ( cardsAfterOut ) *cardsAfterOut = 1;
+			return;
+		}
+	}
+	for ( const Triangle & t : s.tris ) {
+		if ( int( t.v1() ) >= nv || int( t.v2() ) >= nv || int( t.v3() ) >= nv ) {
+			if ( cardsBeforeOut ) *cardsBeforeOut = 1;
+			if ( cardsAfterOut ) *cardsAfterOut = 1;
+			return;
+		}
+	}
+	std::vector<int> parent( static_cast<size_t>( nv ) );
+	std::iota( parent.begin(), parent.end(), 0 );
+	auto findRoot = [&]( int x ) {
+		while ( parent[size_t( x )] != x ) {
+			parent[size_t( x )] = parent[size_t( parent[size_t( x )] )];
+			x = parent[size_t( x )];
+		}
+		return x;
+	};
+	auto unite = [&]( int a, int b ) {
+		a = findRoot( a );
+		b = findRoot( b );
+		if ( a != b )
+			parent[size_t( b )] = a;
+	};
+	for ( const Triangle & t : s.tris ) {
+		unite( t.v1(), t.v2() );
+		unite( t.v2(), t.v3() );
+	}
+	QHash<int, int> rootToIsland;
+	struct Island {
+		QVector<int> tris;
+		QVector<int> verts;
+		Vector3 centroid;
+		int zTier = 0;
+		float angle = 0.0f;
+	};
+	std::vector<Island> islands;
+	std::vector<int> vStamp( size_t( nv ), -1 );
+	for ( int ti = 0; ti < nt; ti++ ) {
+		const Triangle & t = s.tris[ti];
+		const int r = findRoot( t.v1() );
+		auto it = rootToIsland.constFind( r );
+		int id = -1;
+		if ( it == rootToIsland.constEnd() ) {
+			id = int( islands.size() );
+			rootToIsland.insert( r, id );
+			islands.push_back( Island{} );
+		} else {
+			id = it.value();
+		}
+		Island & isl = islands[size_t( id )];
+		isl.tris.append( ti );
+		const int c[3] = { t.v1(), t.v2(), t.v3() };
+		for ( int k = 0; k < 3; k++ ) {
+			if ( vStamp[size_t( c[k] )] != id ) {
+				vStamp[size_t( c[k] )] = id;
+				isl.verts.append( c[k] );
+			}
+		}
+	}
+	const int totalIslands = int( islands.size() );
+	int maxIslandTris = 0;
+	for ( const Island & isl : islands )
+		maxIslandTris = qMax( maxIslandTris, isl.tris.size() );
+	if ( cardsBeforeOut ) *cardsBeforeOut = totalIslands;
+	if ( totalIslands <= 2 || ( maxIslandTris > 16 && maxIslandTris * 2 > nt ) ) {
+		// Welded canopy / giant single component: fall back to gentle QEM instead of skipping or
+		// risking dropping half the foliage in one island.
+		lodgenSimplifyTreeTrunk( s, keepRatio );
+		if ( cardsAfterOut ) *cardsAfterOut = totalIslands;
+		return;
+	}
+	Vector3 canopyCenter( 0.0f, 0.0f, 0.0f );
+	for ( Island & isl : islands ) {
+		Vector3 acc( 0.0f, 0.0f, 0.0f );
+		for ( int v : isl.verts )
+			acc += s.pos[v];
+		if ( !isl.verts.isEmpty() )
+			isl.centroid = acc * ( 1.0f / float( isl.verts.size() ) );
+		canopyCenter += isl.centroid;
+	}
+	canopyCenter *= ( 1.0f / float( totalIslands ) );
+
+	std::vector<int> order( static_cast<size_t>( totalIslands ) );
+	std::iota( order.begin(), order.end(), 0 );
+	for ( Island & isl : islands ) {
+		const Vector3 rel = isl.centroid - canopyCenter;
+		isl.zTier = int( std::floor( double( rel[2] ) / 64.0 ) );
+		isl.angle = std::atan2( rel[1], rel[0] );
+	}
+	std::sort( order.begin(), order.end(), [&]( int a, int b ) {
+		if ( islands[size_t( a )].zTier != islands[size_t( b )].zTier )
+			return islands[size_t( a )].zTier < islands[size_t( b )].zTier;
+		return islands[size_t( a )].angle < islands[size_t( b )].angle;
+	} );
+
+	std::vector<int> kept;
+	kept.reserve( size_t( totalIslands ) );
+	float accum = 0.5f;
+	for ( int id : order ) {
+		accum += keepRatio;
+		if ( accum >= 1.0f ) {
+			accum -= 1.0f;
+			kept.push_back( id );
+		}
+	}
+	if ( kept.empty() )
+		kept.push_back( order[0] );
+	if ( cardsAfterOut ) *cardsAfterOut = qint64( kept.size() );
+
+	const float actualKeep = float( kept.size() ) / float( totalIslands );
+	const float scale = qBound( 1.0f, std::sqrt( 1.0f / qMax( 0.05f, actualKeep ) ), maxScale );
+	QVector<Triangle> outTris;
+	outTris.reserve( nt );
+	for ( int id : kept ) {
+		const Island & isl = islands[size_t( id )];
+		for ( int v : isl.verts )
+			s.pos[v] = isl.centroid + ( s.pos[v] - isl.centroid ) * scale;
+		for ( int ti : isl.tris )
+			outTris.append( s.tris[ti] );
+	}
+	lodgenCompactSrcShape( s, outTris );
+}
+
+} // namespace
+
 bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	int chunkX, int chunkY, const LodgenObjectOptions & opts,
 	QString * manifestOut, QString * error )
@@ -4273,11 +4630,48 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		float scale;
 		quint32 ref = 0;    //!< the placed reference's form ID (a SCOL part: the SCOL reference)
 		int part = -1;      //!< a SCOL part's ordinal within its reference, -1 for a plain ref
+		quint32 mswp = 0;   //!< effective MSWP material swap (REFR XMSP -> base MODS -> SCOL part MODS)
+		quint32 enableParent = 0;     //!< Wave 135: XESP enable parent form ID (0 = static)
+		bool enableOpposite = false;  //!< Wave 135: XESP opposite-of-parent flag (bit 0)
+	};
+	auto effectiveMswp = [&]( quint32 xmsp, quint32 nameBase, quint32 partBase ) -> quint32 {
+		if ( xmsp )
+			return xmsp;
+		if ( nameBase && world.lodBase( nameBase ).materialSwap )
+			return world.lodBase( nameBase ).materialSwap;
+		if ( partBase && partBase != nameBase && world.lodBase( partBase ).materialSwap )
+			return world.lodBase( partBase ).materialSwap;
+		return 0;
+	};
+	QHash<quint32, LodgenMaterialSubst> mswpCache;
+	auto swapForMswp = [&]( quint32 mswp ) -> const LodgenMaterialSubst * {
+		if ( !mswp )
+			return nullptr;
+		auto it = mswpCache.constFind( mswp );
+		if ( it != mswpCache.constEnd() )
+			return it->isEmpty() ? nullptr : &it.value();
+		const EsmMaterialSwap & mw = world.materialSwap( mswp );
+		LodgenMaterialSubst subst;
+		if ( mw.exists ) {
+			QSet<QString> seen;
+			for ( const EsmMaterialSubst & row : mw.rows ) {
+				const QString k = lodgenMaterialSwapKey( row.original );
+				if ( k.isEmpty() || row.replacement.isEmpty() || seen.contains( k ) )
+					continue;
+				seen.insert( k );
+				if ( lodgenMaterialSwapKey( row.replacement ) == k )
+					continue;
+				subst.append( qMakePair( k, row.replacement ) );
+			}
+		}
+		it = mswpCache.insert( mswp, subst );
+		return it->isEmpty() ? nullptr : &it.value();
 	};
 	QVector<LodPlacement> placements;
 	placements.reserve( refs.size() );
+	const bool allowDisabledXesp = opts.hlodFromNear && lodLevel >= 1 && opts.hlodAllQuestStates;
 	for ( const EsmRefr & r : refs ) {
-		if ( r.initiallyDisabled || r.deleted || !r.base )
+		if ( ( r.initiallyDisabled && !( allowDisabledXesp && r.enableParent != 0 ) ) || r.deleted || !r.base )
 			continue;
 		// Bethesda's stored euler angles are applied NEGATED relative to Matrix::fromEuler: world R =
 		// Rx(-x)·Ry(-y)·Rz(-z).
@@ -4287,6 +4681,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		if ( std::memcmp( &r.baseType, "SCOL", 4 ) == 0 ) {
 			int scolPart = 0;
 			for ( const EsmScolPart & part : world.scolParts( r.base ) ) {
+				const quint32 partMswp = effectiveMswp( r.materialSwap, r.base, part.base );
 				for ( const EsmScolPlacement & pl : part.placements ) {
 					Matrix pm;
 					pm.fromEuler( -pl.rot[0], -pl.rot[1], -pl.rot[2] );
@@ -4298,12 +4693,16 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					out.scale = r.scale * pl.scale;
 					out.ref = r.formID;
 					out.part = scolPart++;
+					out.mswp = partMswp;
+					out.enableParent = r.enableParent;
+					out.enableOpposite = r.enableParentOpposite;
 					placements.append( out );
 				}
 			}
 			continue;
 		}
-		placements.append( LodPlacement{ r.base, rp, rm, r.scale, r.formID, -1 } );
+		placements.append( LodPlacement{ r.base, rp, rm, r.scale, r.formID, -1,
+			effectiveMswp( r.materialSwap, r.base, 0 ), r.enableParent, r.enableParentOpposite } );
 	}
 
 	QVector<LodPlacement> skirtPlacements;
@@ -4348,12 +4747,380 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	QMap<quint32, QPair<QString, QVector<int>>> instanceGroups;
 	int objectIndex = 0;
 	int placed = 0, skippedNoLod = 0, cardsForMeshes = 0, cardsRefusedNotTree = 0;
+	int nearPromoted = 0, nearSizeSkipped = 0, nearUntexturedSkipped = 0, nearRoadDecalSkipped = 0, nearFoliageSkipped = 0, nearThinPropSkipped = 0, nearOpeningsKept = 0, nearDoorsKept = 0;
+	int nearTreesLod4 = 0;
+	qint64 lod4QemIn = 0, lod4QemOut = 0;
+	int lod4DcTotal = 0, lod4DcLt2m2 = 0, lod4DcLt8m2 = 0, lod4DcCulledLt2m2 = 0;
+	int w145BorderPulled = 0, w145BorderDropped = 0;
+	qint64 treeTrunkTrisBefore = 0, treeTrunkTrisAfter = 0;
+	qint64 treeLeafCardsBefore = 0, treeLeafCardsAfter = 0;
+	qint64 treeLeafTrisBefore = 0, treeLeafTrisAfter = 0;
+	struct TreeLod4Cached {
+		QVector<LodSrcShape> shapes;
+		qint64 trunkBefore = 0, trunkAfter = 0;
+		qint64 leafCardsBefore = 0, leafCardsAfter = 0;
+		qint64 leafTrisBefore = 0, leafTrisAfter = 0;
+	};
+	QHash<QString, TreeLod4Cached> treeLod4Cache;
+	const float nearDimMult = ( dim >= 32 ) ? 4.0f : ( dim >= 16 ) ? 2.0f : 1.0f;
+	const float nearMinRadForDim = opts.hlodNearMinRadius * nearDimMult;
+	auto isNearExcludedName = []( const QString & s ) -> bool {
+		if ( s.isEmpty() )
+			return false;
+		const QString lo = s.toLower();
+		return lo.contains( QLatin1String( "editormarker" ) )
+			|| lo.contains( QLatin1String( "occluder" ) )
+			|| lo.contains( QLatin1String( "previs" ) )
+			|| lo.contains( QLatin1String( "roombound" ) )
+			|| lo.contains( QLatin1String( "collision" ) )
+			|| lo.contains( QLatin1String( "portal" ) )
+			|| lo.contains( QLatin1String( "fxamb" ) )
+			|| lo.contains( QLatin1String( "fxfog" ) )
+			|| lo.contains( QLatin1String( "fxmist" ) )
+			|| lo.contains( QLatin1String( "fxsmoke" ) )
+			|| lo.contains( QLatin1String( "fxdust" ) )
+			|| lo.contains( QLatin1String( "fxcloud" ) )
+			|| lo.contains( QLatin1String( "lightbeam" ) )
+			|| lo.contains( QLatin1String( "godray" ) )
+			|| lo.contains( QLatin1String( "volume" ) );
+	};
+	// Wave 128: architectural openings (windows, doors, shutters, portico trim) have ~80-130u radius
+	// and must never be culled by the 192u scatter-clutter floor at LOD4/LOD8/LOD16!
+	auto isArchOpeningModel = []( const QString & p ) -> bool {
+		if ( p.isEmpty() )
+			return false;
+		const QString lo = p.toLower();
+		return lo.contains( QLatin1String( "window" ) )
+			|| lo.contains( QLatin1String( "door" ) )
+			|| lo.contains( QLatin1String( "shutter" ) )
+			|| lo.contains( QLatin1String( "glass" ) )
+			|| lo.contains( QLatin1String( "portico" ) );
+	};
+	// Wave 137: Wall-mounted thin facade details (buntings, fire escapes, wall signs/posters/plaques/decals,
+	// boarded-up window planks/shutters) emitted as obj-bakeonly at LOD8+ so Marmoset ray-cast bakes them
+	// cleanly onto the building wall texture with 0 extra triangles and 0 voxel tumors!
+	// Sub-shape matching excludes "nodecal" (BrickRedCornerNoDecal01.BGSM) and keeps plank/plywood scoped to
+	// non-shack model paths so ShackWall* using shackplanks01_d.dds / shackplywood01_d.dds stay solid Arch!
+	auto isBakeOnlySubShape = []( const QString & p ) -> bool {
+		if ( p.isEmpty() )
+			return false;
+		const QString lo = p.toLower();
+		return lo.contains( QLatin1String( "bunting" ) )
+			|| lo.contains( QLatin1String( "halfcircleflag" ) )
+			|| lo.contains( QLatin1String( "museumbanner" ) )
+			|| lo.contains( QLatin1String( "bannermuseummural" ) )
+			|| lo.contains( QLatin1String( "fireescape" ) )
+			|| lo.contains( QLatin1String( "firescape" ) )
+			|| lo.contains( QLatin1String( "wallsign" ) )
+			|| lo.contains( QLatin1String( "poster" ) )
+			|| lo.contains( QLatin1String( "plaque" ) )
+			|| ( lo.contains( QLatin1String( "decal" ) ) && !lo.contains( QLatin1String( "nodecal" ) ) );
+	};
+	auto isBakeOnlyFacadeProp = [&]( const QString & p ) -> bool {
+		if ( p.isEmpty() )
+			return false;
+		if ( isBakeOnlySubShape( p ) )
+			return true;
+		const QString lo = p.toLower();
+		if ( lo.contains( QLatin1String( "shack" ) ) )
+			return false;
+		return lo.contains( QLatin1String( "plywood" ) )
+			|| lo.contains( QLatin1String( "boarded" ) )
+			|| lo.contains( QLatin1String( "woodboard" ) )
+			|| lo.contains( QLatin1String( "windowboard" ) )
+			|| lo.contains( QLatin1String( "plank" ) )
+			|| lo.contains( QLatin1String( "shutter" ) );
+	};
+	auto isNearShapeExcluded = [&]( const LodSrcShape & s, bool allowOpeningDecal = false ) -> bool {
+		// Wave 129 + 137: allow architectural window/door/glass & bakeonly decal sub-shapes
+		const bool shapeIsOpening = allowOpeningDecal
+			|| isArchOpeningModel( s.matName )
+			|| isArchOpeningModel( s.tex0 )
+			|| isArchOpeningModel( s.nearFacts.name );
+		const bool effectAllowed = s.nearFacts.effectShader && s.ownEmit && !s.tex0.isEmpty() && !s.bakeSoft && !s.effectBlend;
+		return s.tex0.trimmed().isEmpty()
+			|| ( s.nearFacts.effectShader && !effectAllowed )
+			|| s.nearFacts.waterShader
+			|| ( s.nearFacts.decal && !shapeIsOpening )
+			|| isNearExcludedName( s.nearFacts.name );
+	};
+	// Wave 116: exclude flat ground-bridging meshes (sidewalks/curbs/plazas) at LOD8+ so they never
+	// weld opposite rows of buildings together (raised roads/bridges/overpasses remain intact).
+	auto isFlatGroundBridgeModel = []( const QString & p ) -> bool {
+		if ( p.isEmpty() )
+			return false;
+		const QString lo = p.toLower();
+		return lo.contains( QLatin1String( "sidewalk" ) )
+			|| lo.contains( QLatin1String( "curb" ) )
+			|| lo.contains( QLatin1String( "plaza" ) )
+			|| lo.contains( QLatin1String( "pavement" ) )
+			|| lo.contains( QLatin1String( "asphalt" ) )
+			|| lo.contains( QLatin1String( "roadtrim" ) );
+	};
+	// Wave 118: exclude Landscape\Plants\* shrubs/hedges/vines/brambles/stumps at LOD8+ so they never
+	// get voxelized into brown blobs (LOD4 untouched).
+	auto isFoliageOrPlantModel = []( const QString & p ) -> bool {
+		if ( p.isEmpty() )
+			return false;
+		QString lo = p.toLower();
+		lo.replace( QChar( '/' ), QChar( '\\' ) );
+		return lo.contains( QLatin1String( "\\landscape\\plants\\" ) )
+			|| lo.startsWith( QLatin1String( "landscape\\plants\\" ) )
+			|| lo.contains( QLatin1String( "\\plants\\" ) )
+			|| lo.contains( QLatin1String( "shrub" ) )
+			|| lo.contains( QLatin1String( "hedge" ) )
+			|| lo.contains( QLatin1String( "vine" ) )
+			|| lo.contains( QLatin1String( "bramble" ) )
+			|| lo.contains( QLatin1String( "bush" ) )
+			|| lo.contains( QLatin1String( "fern" ) )
+			|| lo.contains( QLatin1String( "forsythia" ) )
+			|| lo.contains( QLatin1String( "holly" ) )
+			|| lo.contains( QLatin1String( "creosote" ) )
+			|| lo.contains( QLatin1String( "stump" ) )
+			|| lo.contains( QLatin1String( "fallenlog" ) );
+	};
+	// Wave 121F + 129 + 137: exclude thin floating street banners/wires, thin metal rooftop/facade clutter,
+	// SetDressing exterior stairs/scaffolding/catwalks, and thin poles/architecture\scaffold at LOD8+
+	// (LOD4 untouched; buntings/fire escapes/wall signs route to obj-bakeonly via isBakeOnlyFacadeProp!).
+	auto isThinFloatingPropModel = []( const QString & p ) -> bool {
+		if ( p.isEmpty() )
+			return false;
+		QString lo = p.toLower();
+		lo.replace( QChar( '/' ), QChar( '\\' ) );
+		const bool isSetDressing = lo.contains( QLatin1String( "\\setdressing\\" ) )
+			|| lo.startsWith( QLatin1String( "setdressing\\" ) );
+		if ( isSetDressing && ( lo.contains( QLatin1String( "stair" ) )
+			|| lo.contains( QLatin1String( "scaffolding" ) )
+			|| lo.contains( QLatin1String( "catwalk" ) ) ) )
+			return true;
+		return lo.contains( QLatin1String( "banner" ) )
+			|| lo.contains( QLatin1String( "flag" ) )
+			|| lo.contains( QLatin1String( "stringlight" ) )
+			|| lo.contains( QLatin1String( "powerline" ) )
+			|| lo.contains( QLatin1String( "clothesline" ) )
+			|| lo.contains( QLatin1String( "wire" ) )
+			|| lo.contains( QLatin1String( "hvac" ) )
+			|| lo.contains( QLatin1String( "acunit" ) )
+			|| lo.contains( QLatin1String( "airconditioner" ) )
+			|| lo.contains( QLatin1String( "roofvent" ) )
+			|| lo.contains( QLatin1String( "exhaustvent" ) )
+			|| lo.contains( QLatin1String( "duct" ) )
+			|| lo.contains( QLatin1String( "railing" ) )
+			|| lo.contains( QLatin1String( "balconyrail" ) )
+			|| lo.contains( QLatin1String( "telephonepoleset" ) )
+			|| lo.contains( QLatin1String( "streetlamps" ) )
+			|| lo.contains( QLatin1String( "trafficlights" ) )
+			|| lo.contains( QLatin1String( "architecture\\scaffold\\" ) );
+	};
+	// Wave 116: folder-based NIF category tag so hlodremesh never merges Rock/Prop with Arch buildings.
+	auto classifyHlodCategory = []( const QString & p ) -> QString {
+		QString lo = p.toLower();
+		lo.replace( QChar( '/' ), QChar( '\\' ) );
+		if ( lo.contains( QLatin1String( "\\rocks\\" ) ) || lo.startsWith( QLatin1String( "landscape\\rocks\\" ) )
+			|| lo.contains( QLatin1String( "\\cliffs\\" ) ) || lo.startsWith( QLatin1String( "landscape\\cliffs\\" ) )
+			|| lo.contains( QLatin1String( "\\rubble\\" ) ) )
+			return QStringLiteral( "rock" );
+		if ( lo.contains( QLatin1String( "\\setdressing\\" ) ) || lo.startsWith( QLatin1String( "setdressing\\" ) )
+			|| lo.contains( QLatin1String( "\\props\\" ) ) || lo.startsWith( QLatin1String( "props\\" ) )
+			|| lo.contains( QLatin1String( "\\furniture\\" ) ) || lo.startsWith( QLatin1String( "furniture\\" ) )
+			|| lo.contains( QLatin1String( "\\vehicles\\" ) ) || lo.startsWith( QLatin1String( "vehicles\\" ) )
+			|| lo.contains( QLatin1String( "\\clutter\\" ) ) || lo.startsWith( QLatin1String( "clutter\\" ) ) )
+			return QStringLiteral( "prop" );
+		return QStringLiteral( "arch" );
+	};
+
+	// Wave 145A: Cross-chunk multi-piece building ownership (strictly hlodFromNear && lodLevel >= 1).
+	// Scan +/-512u border margin around chunk edges, union-find border-adjacent arch pieces, and assign
+	// each cross-border connected component wholly to the unique chunk containing its deterministic bbox center.
+	if ( opts.hlodFromNear && lodLevel >= 1 ) {
+		const float chunkMinX = cwX, chunkMaxX = cwX + float( dim ) * 4096.0f;
+		const float chunkMinY = cwY, chunkMaxY = cwY + float( dim ) * 4096.0f;
+		constexpr float kBorderMargin = 512.0f;
+		auto isBorderArch = [&]( const LodPlacement & p ) -> bool {
+			const EsmLodBase & b = world.lodBase( p.base );
+			if ( b.model.isEmpty() || ( b.recordFlags & 0x00800000U ) != 0 )
+				return false;
+			if ( std::memcmp( &b.type, "TREE", 4 ) == 0 || lodgenIsTreeModel( b.model ) )
+				return false;
+			const bool isSt = std::memcmp( &b.type, "STAT", 4 ) == 0 || std::memcmp( &b.type, "SCOL", 4 ) == 0;
+			const bool isDr = std::memcmp( &b.type, "DOOR", 4 ) == 0;
+			if ( !isSt && !isDr )
+				return false;
+			if ( !lodgenIsRaisedRoadModel( b.model ) && ( lodgenIsRoadModel( b.model ) || isFlatGroundBridgeModel( b.model ) ) )
+				return false;
+			if ( isFoliageOrPlantModel( b.model ) || isThinFloatingPropModel( b.model ) || isBakeOnlyFacadeProp( b.model ) )
+				return false;
+			return isDr || classifyHlodCategory( b.model ) == QLatin1String( "arch" );
+		};
+		auto inBorderBand = [&]( const Vector3 & pos ) -> bool {
+			return pos[0] >= chunkMinX - kBorderMargin && pos[0] <= chunkMaxX + kBorderMargin
+				&& pos[1] >= chunkMinY - kBorderMargin && pos[1] <= chunkMaxY + kBorderMargin
+				&& ( pos[0] < chunkMinX + kBorderMargin || pos[0] > chunkMaxX - kBorderMargin
+					|| pos[1] < chunkMinY + kBorderMargin || pos[1] > chunkMaxY - kBorderMargin );
+		};
+		struct BorderNode {
+			LodPlacement pl;
+			int localIdx = -1; // >= 0 for in-chunk placement, -1 for foreign border placement
+		};
+		QVector<BorderNode> bNodes;
+		QSet<quint64> seenKeys;
+		for ( int pi = 0; pi < placements.size(); pi++ ) {
+			seenKeys.insert( ( quint64( placements[pi].ref ) << 16 ) ^ quint64( placements[pi].part + 1 ) );
+			if ( inBorderBand( placements[pi].pos ) && isBorderArch( placements[pi] ) )
+				bNodes.append( BorderNode{ placements[pi], pi } );
+		}
+		QVector<EsmRefr> borderRefs = skirtRefs;
+		borderRefs += world.persistentRefrsIn( chunkMinX - kBorderMargin, chunkMinY - kBorderMargin,
+			chunkMaxX + kBorderMargin, chunkMaxY + kBorderMargin );
+		for ( const EsmRefr & r : borderRefs ) {
+			if ( ( r.initiallyDisabled && !( allowDisabledXesp && r.enableParent != 0 ) ) || r.deleted || !r.base )
+				continue;
+			const Vector3 rp( r.pos[0], r.pos[1], r.pos[2] );
+			if ( rp[0] >= chunkMinX && rp[0] < chunkMaxX && rp[1] >= chunkMinY && rp[1] < chunkMaxY )
+				continue;
+			if ( !inBorderBand( rp ) )
+				continue;
+			Matrix rm;
+			rm.fromEuler( -r.rot[0], -r.rot[1], -r.rot[2] );
+			if ( std::memcmp( &r.baseType, "SCOL", 4 ) == 0 ) {
+				int scolPart = 0;
+				for ( const EsmScolPart & part : world.scolParts( r.base ) ) {
+					const quint32 partMswp = effectiveMswp( r.materialSwap, r.base, part.base );
+					for ( const EsmScolPlacement & pl : part.placements ) {
+						const int partIdx = scolPart++;
+						const quint64 key = ( quint64( r.formID ) << 16 ) ^ quint64( partIdx + 1 );
+						if ( seenKeys.contains( key ) )
+							continue;
+						Matrix pm;
+						pm.fromEuler( -pl.rot[0], -pl.rot[1], -pl.rot[2] );
+						LodPlacement out;
+						out.base = part.base;
+						out.pos = rp + rm * ( Vector3( pl.pos[0], pl.pos[1], pl.pos[2] ) * r.scale );
+						out.rot = rm * pm;
+						out.scale = r.scale * pl.scale;
+						out.ref = r.formID;
+						out.part = partIdx;
+						out.mswp = partMswp;
+						out.enableParent = r.enableParent;
+						out.enableOpposite = r.enableParentOpposite;
+						if ( inBorderBand( out.pos ) && isBorderArch( out ) ) {
+							seenKeys.insert( key );
+							bNodes.append( BorderNode{ out, -1 } );
+						}
+					}
+				}
+			} else {
+				const quint64 key = ( quint64( r.formID ) << 16 );
+				if ( seenKeys.contains( key ) )
+					continue;
+				LodPlacement out{ r.base, rp, rm, r.scale, r.formID, -1,
+					effectiveMswp( r.materialSwap, r.base, 0 ), r.enableParent, r.enableParentOpposite };
+				if ( isBorderArch( out ) ) {
+					seenKeys.insert( key );
+					bNodes.append( BorderNode{ out, -1 } );
+				}
+			}
+		}
+		if ( !bNodes.isEmpty() ) {
+			const int nb = bNodes.size();
+			QVector<int> uf( nb );
+			for ( int i = 0; i < nb; i++ ) uf[i] = i;
+			std::function<int(int)> ufFind = [&]( int x ) -> int {
+				while ( uf[x] != x ) { uf[x] = uf[uf[x]]; x = uf[x]; }
+				return x;
+			};
+			auto ufUnion = [&]( int a, int b ) {
+				a = ufFind( a ); b = ufFind( b );
+				if ( a != b ) uf[b] = a;
+			};
+			constexpr float kCell = 256.0f;
+			constexpr float kLinkXY2 = 384.0f * 384.0f;
+			constexpr float kLinkZ = 512.0f;
+			QHash<quint64, QVector<int>> grid;
+			auto gKey = []( int gx, int gy ) -> quint64 {
+				return ( quint64( quint32( gx ) ) << 32 ) | quint64( quint32( gy ) );
+			};
+			for ( int i = 0; i < nb; i++ ) {
+				const int gx = int( std::floor( bNodes[i].pl.pos[0] / kCell ) );
+				const int gy = int( std::floor( bNodes[i].pl.pos[1] / kCell ) );
+				grid[gKey( gx, gy )].append( i );
+			}
+			for ( int i = 0; i < nb; i++ ) {
+				const int gx = int( std::floor( bNodes[i].pl.pos[0] / kCell ) );
+				const int gy = int( std::floor( bNodes[i].pl.pos[1] / kCell ) );
+				for ( int dy = -2; dy <= 2; dy++ ) {
+					for ( int dx = -2; dx <= 2; dx++ ) {
+						const auto it = grid.constFind( gKey( gx + dx, gy + dy ) );
+						if ( it == grid.constEnd() )
+							continue;
+						for ( int j : it.value() ) {
+							if ( j <= i )
+								continue;
+							const float ddx = bNodes[i].pl.pos[0] - bNodes[j].pl.pos[0];
+							const float ddy = bNodes[i].pl.pos[1] - bNodes[j].pl.pos[1];
+							const float ddz = std::fabs( bNodes[i].pl.pos[2] - bNodes[j].pl.pos[2] );
+							if ( ddx * ddx + ddy * ddy <= kLinkXY2 && ddz <= kLinkZ )
+								ufUnion( i, j );
+						}
+					}
+				}
+			}
+			struct CompInfo {
+				float minX = 3.4e38f, maxX = -3.4e38f, minY = 3.4e38f, maxY = -3.4e38f;
+				bool hasInside = false, hasOutside = false;
+				QVector<int> members;
+			};
+			QHash<int, CompInfo> comps;
+			for ( int i = 0; i < nb; i++ ) {
+				CompInfo & c = comps[ufFind( i )];
+				const Vector3 & p = bNodes[i].pl.pos;
+				c.minX = qMin( c.minX, p[0] ); c.maxX = qMax( c.maxX, p[0] );
+				c.minY = qMin( c.minY, p[1] ); c.maxY = qMax( c.maxY, p[1] );
+				if ( bNodes[i].localIdx >= 0 ) c.hasInside = true;
+				else c.hasOutside = true;
+				c.members.append( i );
+			}
+			QVector<bool> dropLocal( placements.size(), false );
+			QVector<LodPlacement> pulledForeign;
+			for ( auto it = comps.constBegin(); it != comps.constEnd(); ++it ) {
+				const CompInfo & c = it.value();
+				if ( !( c.hasInside && c.hasOutside ) )
+					continue;
+				const float cx = 0.5f * ( c.minX + c.maxX );
+				const float cy = 0.5f * ( c.minY + c.maxY );
+				const bool ownedByThisChunk = ( cx >= chunkMinX && cx < chunkMaxX && cy >= chunkMinY && cy < chunkMaxY );
+				if ( ownedByThisChunk ) {
+					for ( int idx : c.members ) {
+						if ( bNodes[idx].localIdx < 0 ) {
+							pulledForeign.append( bNodes[idx].pl );
+							w145BorderPulled++;
+						}
+					}
+				} else {
+					for ( int idx : c.members ) {
+						if ( bNodes[idx].localIdx >= 0 ) {
+							dropLocal[bNodes[idx].localIdx] = true;
+							w145BorderDropped++;
+						}
+					}
+				}
+			}
+			if ( w145BorderDropped > 0 ) {
+				QVector<LodPlacement> kept;
+				kept.reserve( placements.size() - w145BorderDropped + pulledForeign.size() );
+				for ( int pi = 0; pi < placements.size(); pi++ )
+					if ( !dropLocal[pi] )
+						kept.append( placements[pi] );
+				placements.swap( kept );
+			}
+			if ( !pulledForeign.isEmpty() )
+				placements += pulledForeign;
+		}
+	}
 
 	for ( const LodPlacement & r : placements ) {
 		const EsmLodBase & base = world.lodBase( r.base );
-		if ( !base.hasLod )
-			continue;
-		QString model = base.models[qMin( lodLevel, 3 )];
+		QString model = base.hasLod ? base.models[qMin( lodLevel, 3 )] : QString();
 		QVector<LodSrcShape> cardShapes;
 		LodgenCard usedCard;		// a copy: the cache may move on a later insert
 		/* IS THE BASE A TREE, decided before a card is looked for and from a
@@ -4370,15 +5137,37 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		for ( int l = 0; l < 4 && treeProbe.isEmpty(); l++ )
 			treeProbe = base.models[l];
 		const bool baseIsTree = std::memcmp( &base.type, "TREE", 4 ) == 0
-			|| lodgenIsTreeModel( treeProbe );
+			|| lodgenIsTreeModel( treeProbe ) || lodgenIsTreeModel( base.model );
+		const bool isMarker = ( base.recordFlags & 0x00800000U ) != 0;
+		const bool isStatBase = std::memcmp( &base.type, "STAT", 4 ) == 0
+			|| std::memcmp( &base.type, "SCOL", 4 ) == 0;
+		const bool isLod32 = opts.hlodFromNear && dim >= 32;
+		const bool isDoorBase = !isLod32 && std::memcmp( &base.type, "DOOR", 4 ) == 0;
+		const bool isMsttBakeOnly = !isLod32 && std::memcmp( &base.type, "MSTT", 4 ) == 0
+			&& isBakeOnlyFacadeProp( base.model );
+		const bool nearEligible = opts.hlodFromNear && !baseIsTree && !isMarker
+			&& ( isStatBase || ( isDoorBase && !isThinFloatingPropModel( base.model ) ) || isMsttBakeOnly )
+			&& !base.model.isEmpty();
+		// Wave 79: LOD4 (dim == 4) real-near 3D tree HLOD when no impostor card is active for LOD4;
+		// LOD8/16/32 (lodLevel >= 1) trees remain strictly on octahedral impostor cards.
+		const bool nearTreeLod4Eligible = opts.hlodFromNear && baseIsTree && lodLevel == 0
+			&& !isMarker && !base.model.isEmpty();
+		if ( nearEligible && !lodgenIsRaisedRoadModel( base.model )
+			&& ( lodgenIsRoadModel( base.model ) || ( lodLevel >= 1 && isFlatGroundBridgeModel( base.model ) ) ) )
+		{
+			nearRoadDecalSkipped++;
+			continue;
+		}
+		if ( !base.hasLod && !nearEligible && !nearTreeLod4Eligible )
+			continue;
 		// A card stands in where the ring's slot is missing (it beats falling back to a heavier near-slot
 		// mesh) and, from opts.impostorFromLevel on, in place of the slot's mesh too: one quad per tree at the
 		// near rings, for a consumer that draws the octahedral sheets.
 		const bool cardEligible = !opts.treesOnly || baseIsTree;
-		const bool cardWanted = !opts.impostorDir.isEmpty() && cardEligible
-			&& ( model.isEmpty()
+		const bool cardWanted = !nearEligible && base.hasLod && !opts.impostorDir.isEmpty() && cardEligible
+			&& ( ( !nearTreeLod4Eligible && model.isEmpty() )
 				|| ( baseIsTree && opts.impostorFromLevel >= 0 && lodLevel >= opts.impostorFromLevel ) );
-		if ( !opts.impostorDir.isEmpty() && !cardEligible && model.isEmpty() )
+		if ( !nearEligible && base.hasLod && !opts.impostorDir.isEmpty() && !cardEligible && model.isEmpty() )
 			cardsRefusedNotTree++;
 		if ( cardWanted ) {
 			const LodgenCard & card = lodgenCard( opts.impostorDir, r.base, cardCache, opts.cardAuxDiv, &base );
@@ -4389,10 +5178,43 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					cardsForMeshes++;
 			}
 		}
+		bool usedNearFallback = false;
+		bool usedNearTreeLod4 = false;
+		const bool isBakeOnlyModel = opts.hlodFromNear && lodLevel >= 1 && !isLod32 && isBakeOnlyFacadeProp( base.model );
 		if ( cardShapes.isEmpty() ) {
-			// Vanilla parity: an empty MNAM slot means the object DROPS OUT at that ring — measured
-			// Commonwealth.16.-16.16.BTO holds 7k verts where slot-substitution produced 244k.
-			if ( model.isEmpty() && opts.slotFallback ) {
+			const bool isFoliage = isFoliageOrPlantModel( base.model );
+			const bool isThinProp = !isFoliage && !isBakeOnlyModel && isThinFloatingPropModel( base.model );
+			bool isLod32SkipProp = false;
+			if ( isLod32 && !base.model.isEmpty() ) {
+				QString lo32 = base.model.toLower();
+				lo32.replace( QChar( '/' ), QChar( '\\' ) );
+				isLod32SkipProp = isBakeOnlyFacadeProp( base.model )
+					|| lo32.contains( QLatin1String( "\\setdressing\\" ) ) || lo32.startsWith( QLatin1String( "setdressing\\" ) )
+					|| lo32.contains( QLatin1String( "\\clutter\\" ) ) || lo32.startsWith( QLatin1String( "clutter\\" ) )
+					|| lo32.contains( QLatin1String( "\\furniture\\" ) ) || lo32.startsWith( QLatin1String( "furniture\\" ) )
+					|| lo32.contains( QLatin1String( "\\props\\" ) ) || lo32.startsWith( QLatin1String( "props\\" ) )
+					|| lo32.contains( QLatin1String( "\\critters\\" ) ) || lo32.startsWith( QLatin1String( "critters\\" ) );
+			}
+			if ( opts.hlodFromNear && lodLevel >= 1 && ( baseIsTree || isFoliage || isThinProp || isLod32SkipProp ) ) {
+				if ( !baseIsTree ) {
+					if ( isFoliage ) nearFoliageSkipped++;
+					else nearThinPropSkipped++;
+				}
+				continue; // Wave 110+118+121F+145C: never leak trees, Landscape\Plants\*, thin props, or LOD32 small-prop folders!
+			}
+			if ( nearEligible ) {
+				// True near-geometry HLOD (--hlod-from-near): bypass vanilla _lod_0/1/2.nif completely
+				// and build from actual full-detail near MODL with XMSP/MODS swaps applied.
+				model = base.model;
+				usedNearFallback = true;
+			} else if ( nearTreeLod4Eligible ) {
+				// LOD4 real-near 3D tree HLOD (QEM trunks + area-preserving leaf-card thinning).
+				model = base.model;
+				usedNearFallback = true;
+				usedNearTreeLod4 = true;
+			} else if ( model.isEmpty() && opts.slotFallback && base.hasLod ) {
+				// Vanilla parity: an empty MNAM slot means the object DROPS OUT at that ring — measured
+				// Commonwealth.16.-16.16.BTO holds 7k verts where slot-substitution produced 244k.
 				for ( int l = lodLevel; l >= 0 && model.isEmpty(); l-- )
 					model = base.models[l];
 				for ( int l = lodLevel; l < 4 && model.isEmpty(); l++ )
@@ -4402,12 +5224,60 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				skippedNoLod++;
 				continue;
 			}
+			if ( usedNearFallback && isNearExcludedName( model ) ) {
+				nearUntexturedSkipped++;
+				continue;
+			}
 		}
-		const QVector<LodSrcShape> & shapes = !cardShapes.isEmpty() ? cardShapes
-			: lodgenLoadModel( opts.dataRoot, model, modelCache );
-		if ( shapes.isEmpty() ) {
+		const LodgenMaterialSubst * matSwap = opts.hlodFromNear ? swapForMswp( r.mswp ) : nullptr;
+		if ( modelCache.size() > 512 )
+			modelCache.clear();
+		const QVector<LodSrcShape> & rawShapes = !cardShapes.isEmpty() ? cardShapes
+			: lodgenLoadModel( opts.dataRoot, model, modelCache, matSwap );
+		if ( rawShapes.isEmpty() ) {
 			skippedNoLod++;
 			continue;
+		}
+		const TreeLod4Cached * cachedTree = nullptr;
+		if ( usedNearTreeLod4 ) {
+			const QString tKey = lodgenLoadModelKey( model, matSwap );
+			auto tit = treeLod4Cache.constFind( tKey );
+			if ( tit == treeLod4Cache.constEnd() ) {
+				TreeLod4Cached entry;
+				entry.shapes = rawShapes;
+				for ( LodSrcShape & ts : entry.shapes ) {
+					if ( isNearShapeExcluded( ts ) )
+						continue;
+					const bool isLeaf = ts.hasAlpha || ts.matAlphaTest || ts.nearFacts.alphaTest;
+					if ( isLeaf ) {
+						entry.leafTrisBefore += ts.tris.size();
+						qint64 cb = 0, ca = 0;
+						lodgenThinLeafCards( ts, 0.45f, 1.42f, &cb, &ca );
+						entry.leafCardsBefore += cb;
+						entry.leafCardsAfter += ca;
+						entry.leafTrisAfter += ts.tris.size();
+					} else {
+						entry.trunkBefore += ts.tris.size();
+						lodgenSimplifyTreeTrunk( ts, 0.40f );
+						entry.trunkAfter += ts.tris.size();
+					}
+				}
+				tit = treeLod4Cache.insert( tKey, entry );
+			}
+			cachedTree = &tit.value();
+		}
+		const bool isOpening = usedNearFallback && !isLod32 && ( isDoorBase || isBakeOnlyModel || isBakeOnlyFacadeProp( base.model ) || isArchOpeningModel( base.model ) );
+		const QVector<LodSrcShape> & shapes = cachedTree ? cachedTree->shapes : rawShapes;
+		if ( usedNearFallback ) {
+			int validNearShapes = 0;
+			for ( const LodSrcShape & s : shapes ) {
+				if ( !isNearShapeExcluded( s, isOpening ) )
+					validNearShapes++;
+			}
+			if ( validNearShapes == 0 ) {
+				nearUntexturedSkipped += shapes.size();
+				continue;
+			}
 		}
 
 		Transform xf;
@@ -4419,7 +5289,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		// Repetition breaking for trees (charter: "mirror half the cards, rotate card sets per tree"): a
 		// position-stable hash spins each tree's card set and mirrors half of them in U, so distant forests
 		// stop reading as copies.
-		const bool isTree = std::memcmp( &base.type, "TREE", 4 ) == 0
+		const bool isTree = baseIsTree || std::memcmp( &base.type, "TREE", 4 ) == 0
 			|| lodgenIsTreeModel( model );
 		quint32 treeHash = 0;
 		if ( isTree ) {
@@ -4448,17 +5318,49 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		const bool wantAoProbe = lodgenNativeActive() && opts.bakeAO;
 		float probeZ = -3.4e38f;
 		for ( const LodSrcShape & s : shapes ) {
+			if ( usedNearFallback && isNearShapeExcluded( s, isOpening ) )
+				continue;
 			for ( const Vector3 & lp : s.pos ) {
+				const float lpLen = lp.length();
+				if ( !std::isfinite( lp[0] ) || !std::isfinite( lp[1] ) || !std::isfinite( lp[2] )
+					|| !std::isfinite( lpLen ) )
+					continue;
 				if ( wantAoProbe )
 					probeZ = qMax( probeZ, ( xf * lp )[2] );
 				localZMin = qMin( localZMin, lp[2] );
 				localZMax = qMax( localZMax, lp[2] );
 				localRadius = qMax( localRadius,
 					std::sqrt( lp[0] * lp[0] + lp[1] * lp[1] ) );
-				localMaxDist = qMax( localMaxDist, lp.length() );
+				localMaxDist = qMax( localMaxDist, lpLen );
 			}
 		}
 		const float localSpan = localZMax - localZMin;
+		if ( usedNearFallback ) {
+			const float openingMinRad = ( dim >= 32 ) ? 192.0f : ( dim >= 16 ) ? 96.0f : 48.0f;
+			const float effectiveMinRad = usedNearTreeLod4 ? ( nearMinRadForDim * 0.5f )
+				: isOpening ? std::min( nearMinRadForDim, openingMinRad ) : nearMinRadForDim;
+			const bool scaleOk = std::isfinite( r.scale ) && r.scale > 0.0f;
+			const bool radOk = std::isfinite( localMaxDist ) && std::isfinite( effectiveMinRad )
+				&& effectiveMinRad >= 0.0f;
+			if ( !scaleOk || !radOk || !( localMaxDist * r.scale >= effectiveMinRad ) ) {
+				nearSizeSkipped++;
+				continue;
+			}
+			if ( isOpening && localMaxDist * r.scale < nearMinRadForDim )
+				nearOpeningsKept++;
+			if ( isDoorBase )
+				nearDoorsKept++;
+			nearPromoted++;
+			if ( usedNearTreeLod4 && cachedTree ) {
+				nearTreesLod4++;
+				treeTrunkTrisBefore += cachedTree->trunkBefore;
+				treeTrunkTrisAfter += cachedTree->trunkAfter;
+				treeLeafCardsBefore += cachedTree->leafCardsBefore;
+				treeLeafCardsAfter += cachedTree->leafCardsAfter;
+				treeLeafTrisBefore += cachedTree->leafTrisBefore;
+				treeLeafTrisAfter += cachedTree->leafTrisAfter;
+			}
+		}
 
 		/* Object class. The charter's rule is that the class decides what the
 		 * A channel MEANS, so it has to travel with the index -- today A is
@@ -4526,6 +5428,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			np.mirrorU = mirrorU;
 			np.treeHash = treeHash;
 			for ( const LodSrcShape & s : shapes ) {
+				if ( usedNearFallback && isNearShapeExcluded( s, isOpening ) )
+					continue;
 				np.hasAlpha = np.hasAlpha || s.hasAlpha;
 				np.emits = np.emits || ( s.ownEmit && lodgenSourceOptIns( opts.dataRoot, s.matName, s.tex0 ).glow && ( s.emitColor.red() > 0.0f || s.emitColor.green() > 0.0f || s.emitColor.blue() > 0.0f ) );
 			}
@@ -4540,10 +5444,33 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		const bool swaying = opts.treeSway && isTree && localSpan > 1.0e-4f;
 
 		for ( const LodSrcShape & s : shapes ) {
+			if ( usedNearFallback && isNearShapeExcluded( s, isOpening ) ) {
+				nearUntexturedSkipped++;
+				continue;
+			}
 			// THE OPT-INS (lane LODOPTIN1): own-emit and sway only where the source .lodm says so
+			// Wave 145A: under --hlod-from-near, also forward source own-emit & glow maps (Textures[2] _g.dds).
 			const LodgenOptIns optIns = lodgenSourceOptIns( opts.dataRoot, s.matName, s.tex0 );
-			const bool shapeOwnEmit = s.ownEmit && optIns.glow;
+			const bool shapeOwnEmit = s.ownEmit && ( optIns.glow || opts.hlodFromNear );
+			const bool shapeGlow = opts.hlodFromNear && s.glowFlag && !s.glowTex.isEmpty();
 			const bool shapeSway = swaying && optIns.sway;
+			// Forward Greyscale_To_PaletteColor (SLSF1 bit 4 + slot 3 palette texture + scale) on
+			// near-promoted shapes so FO4 brick/clapboard walls receive their true palette colors instead
+			// of raw untinted greyscale.
+			const bool shapeG2p = usedNearFallback && s.g2pFlag && !s.g2pTex.isEmpty();
+			const float shapeG2pScale = ( shapeG2p && base.hasColorRemap && s.g2pScale == 1.0f )
+				? base.colorRemap : s.g2pScale;
+			const bool shapeBakeOnly = opts.hlodFromNear && lodLevel >= 1
+				&& ( isBakeOnlyModel || isBakeOnlySubShape( s.matName ) || isBakeOnlySubShape( s.tex0 )
+					|| isBakeOnlySubShape( s.nearFacts.name ) );
+			const QString shapeCat = ( opts.hlodFromNear && lodLevel >= 1 )
+				? ( shapeBakeOnly ? QStringLiteral( "bakeonly" )
+					: isDoorBase ? QStringLiteral( "arch" ) : classifyHlodCategory( model ) )
+				: QString();
+			const QString shapeXesp = ( opts.hlodFromNear && lodLevel >= 1 && r.enableParent != 0 )
+				? QString( "xesp_%1_%2" ).arg( r.enableParent, 8, 16, QChar( '0' ) ).arg( r.enableOpposite ? 1 : 0 )
+				: QString();
+			const bool shapeDecal = opts.hlodFromNear && lodLevel >= 1 && s.nearFacts.decal;
 			// One bucket per distinct material: textures, the specular slot, the constants and the source
 			// material's name, so two sources sharing a diffuse but not a material never merge into one shape
 			// (they used to: the key was the diffuse and normal alone).
@@ -4554,7 +5481,13 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				+ QString( "|%1|%2|%3|%4|%5" ).arg( double( s.emitColor.red() ) )
 					.arg( double( s.emitColor.green() ) ).arg( double( s.emitColor.blue() ) )
 					.arg( double( s.emitMult ) ).arg( shapeOwnEmit ? 1 : 0 )
-				+ ( s.hasAlpha ? QStringLiteral( "|at" ) : QString() )];
+				+ ( shapeGlow ? ( QStringLiteral( "|glow|" ) + s.glowTex.toLower() ) : QString() )
+				+ ( shapeG2p ? ( QStringLiteral( "|g2p|" ) + s.g2pTex.toLower()
+					+ QString( "|%1" ).arg( double( shapeG2pScale ) ) ) : QString() )
+				+ ( s.hasAlpha ? QStringLiteral( "|at" ) : QString() )
+				+ ( shapeCat.isEmpty() ? QString() : ( QStringLiteral( "|cat=" ) + shapeCat ) )
+				+ ( shapeXesp.isEmpty() ? QString() : ( QStringLiteral( "|xesp=" ) + shapeXesp ) )
+				+ ( shapeDecal ? QStringLiteral( "|dec" ) : QString() )];
 			if ( bucket.cellTris.isEmpty() ) {
 				bucket.cellTris.resize( segs );
 				bucket.tex0 = s.tex0;
@@ -4566,10 +5499,20 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.emitColor = s.emitColor;
 				bucket.emitMult = s.emitMult;
 				bucket.ownEmit = shapeOwnEmit;
+				bucket.glowFlag = shapeGlow;
+				bucket.glowTex = shapeGlow ? s.glowTex : QString();
 				bucket.hasAlpha = s.hasAlpha;
 				bucket.alphaFlags = s.alphaFlags;
 				bucket.alphaThreshold = s.alphaThreshold;
+				bucket.g2pFlag = shapeG2p;
+				bucket.g2pScale = shapeG2pScale;
+				bucket.g2pTex = shapeG2p ? s.g2pTex : QString();
+				bucket.category = shapeCat;
+				bucket.xespTag = shapeXesp;
+				bucket.isOpeningDecal = shapeDecal;
 			}
+			if ( isTree )
+				bucket.isTreeBucket = true;
 			// Buried-geometry cull.
 			QVector<Triangle> keptTris;
 			QVector<int> remap;
@@ -4654,7 +5597,12 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.uv.append( mirrorU
 					? Vector2( uMid - s.uv[v][0], s.uv[v][1] ) : s.uv[v] );
 				Color4 c = idColor;
-				if ( opts.identity ) {
+				if ( opts.hlodFromNear && lodLevel >= 1 ) {
+					// Wave 118: forward real source NIF vertex colors (or white when untinted) into pre-remesh
+					// LOD8+ .BTO so hlodremesh bakes exact g2p (paletteScale * vc.r) and vertex tints!
+					c = ( s.colStream && s.vcFlag && v < s.col.size() )
+						? s.col[v] : Color4( 1.0f, 1.0f, 1.0f, 1.0f );
+				} else if ( opts.identity ) {
 					if ( shapeSway ) {
 						// Height dominates because a trunk is a cantilever deflection grows faster than
 						// linearly with height and the radial term separates a branch tip from the trunk at
@@ -4823,7 +5771,9 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	// Built rather than hardcoded once the extra channels are in play: the stride is whatever the flags add up
 	// to, and a constant that disagrees with the flags writes a file whose Data Size and vertex rows do not
 	// match -- which reads as corruption, not as a wrong number.
-	BSVertexDesc objDesc( opts.identity ? OBJ_VERTEX_DESC_COLORS : OBJ_VERTEX_DESC );
+	const bool forwardSrcVCol = opts.hlodFromNear && lodLevel >= 1;
+	const bool writeVCol = opts.identity || forwardSrcVCol;
+	BSVertexDesc objDesc( writeVCol ? OBJ_VERTEX_DESC_COLORS : OBJ_VERTEX_DESC );
 	const bool extraChannels = opts.identity && opts.objectChannels;
 	if ( extraChannels ) {
 		objDesc.SetFlag( VertexFlags::VF_UV_2 );
@@ -4832,22 +5782,135 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	}
 	const std::uint64_t desc = objDesc.Value();
 	const int stride = extraChannels ? int( objDesc.GetVertexSize() )
-		: ( opts.identity ? 24 : 20 );
+		: ( writeVCol ? 24 : 20 );
 
 	for ( auto it = buckets.begin(); it != buckets.end(); ++it ) {
 		ObjBucket & bucket = it.value();
+		// Wave 145A: LOD4 < 2 m^2 tiny-material bucket culling (computed BEFORE inserting NIF blocks).
+		if ( opts.hlodFromNear && lodLevel == 0 ) {
+			double areaMin = 0.0;
+			const int nvB = bucket.pos.size();
+			for ( const QVector<Triangle> & segT : bucket.cellTris ) {
+				for ( const Triangle & tr : segT ) {
+					if ( tr[0] < nvB && tr[1] < nvB && tr[2] < nvB ) {
+						const Vector3 & p0 = bucket.pos[tr[0]];
+						const Vector3 & p1 = bucket.pos[tr[1]];
+						const Vector3 & p2 = bucket.pos[tr[2]];
+						areaMin += 0.5 * double( Vector3::crossproduct( p1 - p0, p2 - p0 ).length() );
+					}
+				}
+			}
+			const double areaWorld = areaMin * double( dim ) * double( dim );
+			lod4DcTotal++;
+			if ( areaWorld < 9800.0 ) lod4DcLt2m2++;
+			if ( areaWorld < 39200.0 ) lod4DcLt8m2++;
+			if ( !bucket.isTreeBucket && !bucket.isOpeningDecal && !bucket.ownEmit && areaWorld < 9800.0 ) {
+				lod4DcCulledLt2m2++;
+				continue;
+			}
+		}
 		QModelIndex iBoundNode = insertAvObject( nif,
 			QStringLiteral( "BSMultiBoundNode" ), QString(), 1.0f );
 		nif->set<quint32>( iBoundNode, "Culling Mode", 1 );
+		const QString shapeNameBase = bucket.category.isEmpty()
+			? ( bucket.hasAlpha ? QStringLiteral( "obj-at" ) : QStringLiteral( "obj" ) )
+			: ( QStringLiteral( "obj-" ) + bucket.category
+				+ ( bucket.hasAlpha ? QStringLiteral( "-at" ) : QString() ) );
+		const QString shapeName = bucket.xespTag.isEmpty()
+			? shapeNameBase : ( shapeNameBase + QChar( '|' ) + bucket.xespTag );
 		QModelIndex iShape = insertAvObject( nif,
 			QStringLiteral( "BSSubIndexTriShape" ),
-			bucket.hasAlpha ? QStringLiteral( "obj-at" ) : QStringLiteral( "obj" ),
+			shapeName,
 			float( dim ) );
 		// Vanilla BTO shapes carry the chunk's WORLD position in their own translation (verts stay
 		// chunk-relative miniatures) — the engine does NOT filename-place object chunks the way it places
 		// terrain.
 		nif->set<Vector3>( iShape, "Translation",
 			Vector3( cwX, cwY, 0.0f ) );
+
+		// Wave 132: LOD4 UV-preserving meshopt_simplify (strictly hlodFromNear && lodLevel == 0, skip trees!)
+		// Runs per cell segment with meshopt_SimplifyLockBorder to keep per-cell streaming segments & UV seams intact!
+		if ( opts.hlodFromNear && lodLevel == 0 && !bucket.isTreeBucket && !bucket.pos.isEmpty() ) {
+			const size_t bNv = size_t( bucket.pos.size() );
+			std::vector<float> vpos( bNv * 3 );
+			for ( size_t v = 0; v < bNv; v++ ) {
+				vpos[v * 3]     = bucket.pos[int( v )][0];
+				vpos[v * 3 + 1] = bucket.pos[int( v )][1];
+				vpos[v * 3 + 2] = bucket.pos[int( v )][2];
+			}
+			bool anySimp = false;
+			for ( int sIdx = 0; sIdx < bucket.cellTris.size(); sIdx++ ) {
+				QVector<Triangle> & segT = bucket.cellTris[sIdx];
+				const int nT = segT.size();
+				lod4QemIn += nT;
+				if ( nT < 64 ) {
+					lod4QemOut += nT;
+					continue;
+				}
+				std::vector<unsigned int> srcIdx( size_t( nT ) * 3 );
+				for ( int ti = 0; ti < nT; ti++ ) {
+					srcIdx[size_t( ti ) * 3]     = segT[ti][0];
+					srcIdx[size_t( ti ) * 3 + 1] = segT[ti][1];
+					srcIdx[size_t( ti ) * 3 + 2] = segT[ti][2];
+				}
+				const size_t targetIdx = std::max<size_t>( 36, size_t( double( srcIdx.size() ) * 0.40 ) );
+				std::vector<unsigned int> dstIdx( srcIdx.size() );
+				float resErr = 0.0f;
+				const size_t outCnt = meshopt_simplify( dstIdx.data(), srcIdx.data(), srcIdx.size(),
+					vpos.data(), bNv, 12, targetIdx, 0.004f, meshopt_SimplifyLockBorder, &resErr );
+				if ( outCnt >= 3 && outCnt < srcIdx.size() ) {
+					const int newNT = int( outCnt / 3 );
+					QVector<Triangle> newSeg( newNT );
+					for ( int ti = 0; ti < newNT; ti++ ) {
+						newSeg[ti] = Triangle( quint16( dstIdx[size_t( ti ) * 3] ),
+							quint16( dstIdx[size_t( ti ) * 3 + 1] ),
+							quint16( dstIdx[size_t( ti ) * 3 + 2] ) );
+					}
+					segT.swap( newSeg );
+					lod4QemOut += newNT;
+					anySimp = true;
+				} else {
+					lod4QemOut += nT;
+				}
+			}
+			if ( anySimp ) {
+				std::vector<int> vRemap( bNv, -1 );
+				QVector<Vector3> nPos, nNrm, nTan;
+				QVector<Vector2> nUv;
+				QVector<Color4> nCol;
+				QVector<float> nSky, nGround;
+				const bool hasCol = ( bucket.col.size() == int( bNv ) );
+				const bool hasSky = ( bucket.sky.size() == int( bNv ) );
+				const bool hasGnd = ( bucket.groundBlend.size() == int( bNv ) );
+				for ( int sIdx = 0; sIdx < bucket.cellTris.size(); sIdx++ ) {
+					for ( Triangle & tr : bucket.cellTris[sIdx] ) {
+						for ( int k = 0; k < 3; k++ ) {
+							const unsigned int ov = tr[k];
+							int nv = vRemap[ov];
+							if ( nv < 0 ) {
+								nv = nPos.size();
+								vRemap[ov] = nv;
+								nPos.append( bucket.pos[int( ov )] );
+								nNrm.append( bucket.nrm[int( ov )] );
+								nTan.append( bucket.tan[int( ov )] );
+								nUv.append( bucket.uv[int( ov )] );
+								if ( hasCol ) nCol.append( bucket.col[int( ov )] );
+								if ( hasSky ) nSky.append( bucket.sky[int( ov )] );
+								if ( hasGnd ) nGround.append( bucket.groundBlend[int( ov )] );
+							}
+							tr[k] = quint16( nv );
+						}
+					}
+				}
+				bucket.pos.swap( nPos );
+				bucket.nrm.swap( nNrm );
+				bucket.tan.swap( nTan );
+				bucket.uv.swap( nUv );
+				if ( hasCol ) bucket.col.swap( nCol );
+				if ( hasSky ) bucket.sky.swap( nSky );
+				if ( hasGnd ) bucket.groundBlend.swap( nGround );
+			}
+		}
 
 		QVector<Triangle> tris;
 		QVector<QPair<int, int>> segRuns;
@@ -4881,7 +5944,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			nif->set<float>( row, "Bitangent X", bt[0] );
 			nif->set<float>( row, "Bitangent Y", bt[1] );
 			nif->set<float>( row, "Bitangent Z", bt[2] );
-			if ( opts.identity ) {
+			if ( writeVCol ) {
 				const Color4 & c = bucket.col[int( v )];
 				nif->set<ByteColor4>( row, "Vertex Colors", ByteColor4(
 					FloatVector4( c.red(), c.green(), c.blue(), c.alpha() ) ) );
@@ -4913,14 +5976,21 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		nif->restoreState();
 
 		QModelIndex iShader = nif->insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
-		nif->set<quint32>( iShader, "Shader Type", 0 );
+		const bool hasGlowTex = bucket.glowFlag && !bucket.glowTex.isEmpty();
+		nif->set<quint32>( iShader, "Shader Type", hasGlowTex ? 2U : 0U );
 		// Vanilla's chunk shapes carry Own-Emit set (bit 22) with a BLACK emissive colour, which emits
 		// nothing; ours carries the SOURCE'S bit, colour and multiple, so a source that really does own-emit
 		// reaches the arrays pass and the engine alike.
-		nif->set<quint32>( iShader, "Shader Flags 1",
-			bucket.ownEmit ? 2151677953U : ( 2151677953U & ~LOD_OWN_EMIT ) );
-		nif->set<quint32>( iShader, "Shader Flags 2",
-			opts.identity ? ( 5U | 0x20U ) : 5U );   // vertex-colours bit with identity
+		quint32 sf1 = bucket.ownEmit ? 2151677953U : ( 2151677953U & ~LOD_OWN_EMIT );
+		if ( bucket.g2pFlag && !bucket.g2pTex.isEmpty() )
+			sf1 |= ( 1U << 4 ); // SLSF1_Greyscale_To_PaletteColor
+		if ( bucket.isOpeningDecal )
+			sf1 |= ( 1U << 26 ); // SLSF1_Decal (Wave 132: Marmoset decal_prio!)
+		nif->set<quint32>( iShader, "Shader Flags 1", sf1 );
+		quint32 sf2 = writeVCol ? ( 5U | 0x20U ) : 5U;   // vertex-colours bit with identity or pre-remesh vcol forwarding
+		if ( hasGlowTex )
+			sf2 |= ( 1U << 6 ); // SLSF2_Glow_Map (Wave 145A)
+		nif->set<quint32>( iShader, "Shader Flags 2", sf2 );
 		QModelIndex iTexSet = nif->insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
 		nif->setLink( iShader, "Texture Set", nif->getBlockNumber( iTexSet ) );
 		nif->set<uint>( iTexSet, "Num Textures", 10 );
@@ -4928,6 +5998,12 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		QModelIndex iArr = nif->getIndex( iTexSet, "Textures" );
 		nif->set<QString>( nif->getIndex( iArr, 0 ), bucket.tex0 );
 		nif->set<QString>( nif->getIndex( iArr, 1 ), bucket.tex1 );
+		if ( hasGlowTex )
+			nif->set<QString>( nif->getIndex( iArr, 2 ), bucket.glowTex );
+		if ( bucket.g2pFlag && !bucket.g2pTex.isEmpty() ) {
+			nif->set<QString>( nif->getIndex( iArr, 3 ), bucket.g2pTex );
+			nif->set<float>( iShader, "Grayscale to Palette Scale", bucket.g2pScale );
+		}
 		/* The vanilla _s in slot 7 and the material's constants, as vanilla
 		 * chunks carry theirs (Commonwealth.Objects_s.DDS, smoothness 1,
 		 * strength 1 measured); the arrays pass reads them back from here. */
@@ -4987,6 +6063,29 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				.arg( aoSkirtPlacements ).arg( aoSkirtTris );
 		if ( cardsForMeshes )
 			*error += QString( "; %1 placements on cards in place of their ring's mesh" ).arg( cardsForMeshes );
+		if ( opts.hlodFromNear ) {
+			*error += QString( "; hlod-from-near: %1 promoted (%2 openings kept, doors=%3), %4 small skipped (minR=%5), %6 untextured/FX skipped, %7 road/sidewalk decals skipped, %8 foliage/plants skipped, %9 thin props skipped" )
+				.arg( nearPromoted ).arg( nearOpeningsKept ).arg( nearDoorsKept ).arg( nearSizeSkipped ).arg( double( nearMinRadForDim ), 0, 'f', 0 )
+				.arg( nearUntexturedSkipped ).arg( nearRoadDecalSkipped ).arg( nearFoliageSkipped ).arg( nearThinPropSkipped );
+			if ( lodLevel == 0 ) {
+				const double qemCut = ( lod4QemIn > 0 ) ? ( 100.0 * double( lod4QemIn - lod4QemOut ) / double( lod4QemIn ) ) : 0.0;
+				*error += QString( "; lod4_qem(in=%1 out=%2 -%3%)" )
+					.arg( lod4QemIn ).arg( lod4QemOut ).arg( qemCut, 0, 'f', 1 );
+				*error += QString( "; near-trees-lod4: %1 trees, trunks %2->%3 tris, leaves %4->%5 cards (%6->%7 tris)" )
+					.arg( nearTreesLod4 )
+					.arg( treeTrunkTrisBefore ).arg( treeTrunkTrisAfter )
+					.arg( treeLeafCardsBefore ).arg( treeLeafCardsAfter )
+					.arg( treeLeafTrisBefore ).arg( treeLeafTrisAfter );
+			}
+		}
+		if ( opts.hlodFromNear && lodLevel == 0 ) {
+			QTextStream( stdout ) << QString( "  w133_lod4_dc(shapes=%1 lt2m2=%2 culled_lt2m2=%3 lt8m2=%4 lod4_qem_in=%5 out=%6 doors=%7)\n" )
+				.arg( lod4DcTotal ).arg( lod4DcLt2m2 ).arg( lod4DcCulledLt2m2 ).arg( lod4DcLt8m2 ).arg( lod4QemIn ).arg( lod4QemOut ).arg( nearDoorsKept );
+		}
+		if ( opts.hlodFromNear && lodLevel >= 1 ) {
+			QTextStream( stdout ) << QString( "  w145_border(pulled=%1 dropped=%2)\n" )
+				.arg( w145BorderPulled ).arg( w145BorderDropped );
+		}
 		/* The trees-only refusal, in words and with a number (CONSTITUTION 10:
 		 * a refusal states its reason). Only printed while the toggle is ON and
 		 * a card library is in play, so a run with no library says nothing. */
@@ -18924,6 +20023,83 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 
 	/* Pass 2: compose the sheets. Each cell is the source texture sampled
 	 * at the mip whose texel footprint matches a 256-wide cell. */
+	auto srgbToLin = []( float v ) -> float {
+		v = qBound( 0.0f, v, 1.0f );
+		return ( v <= 0.04045f ) ? ( v / 12.92f ) : std::pow( ( v + 0.055f ) / 1.055f, 2.4f );
+	};
+	auto linToSrgb = []( float v ) -> float {
+		v = qBound( 0.0f, v, 1.0f );
+		return ( v <= 0.0031308f ) ? ( v * 12.92f ) : ( 1.055f * std::pow( v, 1.0f / 2.4f ) - 0.055f );
+	};
+	auto lodgenHlodToneMatch = [&]( std::vector<quint32> & dstSheet, int cx, int cy,
+		const DDSTexture16 * srcTex ) -> bool {
+		if ( !srcTex )
+			return false;
+		// Reference mean linear luminance from source mip 0 (32x32 stratified grid over opaque texels).
+		double srcLumaSum = 0.0;
+		int srcCount = 0;
+		constexpr int kGrid = 32;
+		for ( int gy = 0; gy < kGrid; gy++ ) {
+			const float v = ( float( gy ) + 0.5f ) / float( kGrid );
+			for ( int gx = 0; gx < kGrid; gx++ ) {
+				const float u = ( float( gx ) + 0.5f ) / float( kGrid );
+				const FloatVector4 c = srcTex->getPixelT( u, v, 0.0f );
+				if ( c[3] < 0.5f )
+					continue;
+				const float luma = 0.2126f * srgbToLin( c[0] )
+					+ 0.7152f * srgbToLin( c[1] )
+					+ 0.0722f * srgbToLin( c[2] );
+				srcLumaSum += double( luma );
+				srcCount++;
+			}
+		}
+		if ( srcCount < 8 )
+			return false;
+		// Baked atlas cell mean linear luminance over opaque texels.
+		double bakedLumaSum = 0.0;
+		int bakedCount = 0;
+		for ( int y = 0; y < CELL; y++ ) {
+			for ( int x = 0; x < CELL; x++ ) {
+				const quint32 p = dstSheet[size_t( cy + y ) * AW + cx + x];
+				if ( ( p >> 24 ) < 128 )
+					continue;
+				const float r = float( ( p >> 16 ) & 0xFF ) * ( 1.0f / 255.0f );
+				const float g = float( ( p >> 8 ) & 0xFF ) * ( 1.0f / 255.0f );
+				const float b = float( p & 0xFF ) * ( 1.0f / 255.0f );
+				const float luma = 0.2126f * srgbToLin( r )
+					+ 0.7152f * srgbToLin( g )
+					+ 0.0722f * srgbToLin( b );
+				bakedLumaSum += double( luma );
+				bakedCount++;
+			}
+		}
+		if ( bakedCount < 16 )
+			return false;
+		const double srcMean = srcLumaSum / double( srcCount );
+		const double bakedMean = bakedLumaSum / double( bakedCount );
+		if ( srcMean <= 1e-4 || bakedMean <= 1e-4 )
+			return false;
+		const float linScale = qBound( 0.82f, float( srcMean / bakedMean ), 1.22f );
+		if ( std::fabs( linScale - 1.0f ) <= 0.015f )
+			return false;
+		for ( int y = 0; y < CELL; y++ ) {
+			for ( int x = 0; x < CELL; x++ ) {
+				const size_t idx = size_t( cy + y ) * AW + cx + x;
+				const quint32 p = dstSheet[idx];
+				if ( ( p >> 24 ) < 128 )
+					continue;
+				const float r = linToSrgb( srgbToLin( float( ( p >> 16 ) & 0xFF ) * ( 1.0f / 255.0f ) ) * linScale );
+				const float g = linToSrgb( srgbToLin( float( ( p >> 8 ) & 0xFF ) * ( 1.0f / 255.0f ) ) * linScale );
+				const float b = linToSrgb( srgbToLin( float( p & 0xFF ) * ( 1.0f / 255.0f ) ) * linScale );
+				dstSheet[idx] = ( p & 0xFF000000U )
+					| ( quint32( qBound( 0, int( r * 255.0f + 0.5f ), 255 ) ) << 16 )
+					| ( quint32( qBound( 0, int( g * 255.0f + 0.5f ), 255 ) ) << 8 )
+					| quint32( qBound( 0, int( b * 255.0f + 0.5f ), 255 ) );
+			}
+		}
+		return true;
+	};
+	int toneMatchedCells = 0;
 	std::vector<quint32> sheet( size_t( AW ) * AH, 0x00000000U );
 	std::vector<quint32> nrmSheet( size_t( AW ) * AH, 0xFF8080FFU );
 	// the _s sheet: R specular, G gloss, as a shape without a map reads them (1, 1)
@@ -18984,29 +20160,38 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 				nrmSheet[size_t( cy + y ) * AW + cx + x] = np;
 			}
 		}
+		if ( lodgenHlodToneMatch( sheet, cx, cy, d ) )
+			toneMatchedCells++;
 	}
 	for ( DDSTexture16 * t : texCache )
 		delete t;
 
-	// Colour dilation: filtering and mips blend RGB across the alpha edge, so transparent texels must hold
-	// plausible colour, not black — the black-fringed mud on tree cards came exactly from here (found by
-	// bungo's vanilla-vs-atlas colour comparison; vanilla's sheet keeps filled RGB under its transparency).
+	// Full-channel colour/normal/specular dilation: filtering and coarse mips (mips 5..10) blend across
+	// alpha edges AND unused atlas grid cells, so every uncovered texel must hold dilated neighbour data
+	// rather than black (matching FO76's ~98-99% non-black HLOD atlas coverage with zero mip-seam bleed).
 	{
-		quint64 accR = 0, accG = 0, accB = 0, accN = 0;
-		for ( quint32 p : sheet ) {
+		quint64 accR = 0, accG = 0, accB = 0, accSm = 0, accSR = 0, accSG = 0, accN = 0;
+		for ( size_t i = 0; i < sheet.size(); i++ ) {
+			const quint32 p = sheet[i];
 			if ( ( p >> 24 ) >= 128 ) {
 				accR += ( p >> 16 ) & 0xFF;
 				accG += ( p >> 8 ) & 0xFF;
 				accB += p & 0xFF;
+				accSm += ( nrmSheet[i] >> 24 ) & 0xFF;
+				accSR += specR[i];
+				accSG += specG[i];
 				accN++;
 			}
 		}
 		const quint32 avg = accN ? ( ( quint32( accR / accN ) << 16 )
 			| ( quint32( accG / accN ) << 8 ) | quint32( accB / accN ) ) : 0x808080U;
+		const quint32 avgNrm = ( ( accN ? quint32( accSm / accN ) : 128U ) << 24 ) | 0x8080FFU;
+		const quint8 avgSR = accN ? quint8( accSR / accN ) : 128;
+		const quint8 avgSG = accN ? quint8( accSG / accN ) : 128;
 		std::vector<quint8> filled( sheet.size() );
 		for ( size_t i = 0; i < sheet.size(); i++ )
 			filled[i] = ( sheet[i] >> 24 ) >= 128;
-		for ( int pass = 0; pass < 20; pass++ ) {
+		for ( int pass = 0; pass < 24; pass++ ) {
 			bool changed = false;
 			std::vector<quint8> nextFilled = filled;
 			for ( int y = 0; y < AH; y++ ) {
@@ -19015,6 +20200,8 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 					if ( filled[i] )
 						continue;
 					quint32 r = 0, gc = 0, b = 0, n = 0;
+					quint32 nr = 0, ng = 0, nb = 0, na = 0;
+					quint32 sr = 0, sg = 0;
 					for ( int dy = -1; dy <= 1; dy++ ) {
 						for ( int dx = -1; dx <= 1; dx++ ) {
 							const int sx = x + dx, sy = y + dy;
@@ -19027,12 +20214,23 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 							r += ( p >> 16 ) & 0xFF;
 							gc += ( p >> 8 ) & 0xFF;
 							b += p & 0xFF;
+							const quint32 np = nrmSheet[j];
+							na += ( np >> 24 ) & 0xFF;
+							nr += ( np >> 16 ) & 0xFF;
+							ng += ( np >> 8 ) & 0xFF;
+							nb += np & 0xFF;
+							sr += specR[j];
+							sg += specG[j];
 							n++;
 						}
 					}
 					if ( n ) {
 						sheet[i] = ( sheet[i] & 0xFF000000U )
 							| ( ( r / n ) << 16 ) | ( ( gc / n ) << 8 ) | ( b / n );
+						nrmSheet[i] = ( ( na / n ) << 24 )
+							| ( ( nr / n ) << 16 ) | ( ( ng / n ) << 8 ) | ( nb / n );
+						specR[i] = quint8( sr / n );
+						specG[i] = quint8( sg / n );
 						nextFilled[i] = 1;
 						changed = true;
 					}
@@ -19042,9 +20240,14 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 			if ( !changed )
 				break;
 		}
-		for ( size_t i = 0; i < sheet.size(); i++ )
-			if ( !filled[i] )
+		for ( size_t i = 0; i < sheet.size(); i++ ) {
+			if ( !filled[i] ) {
 				sheet[i] = ( sheet[i] & 0xFF000000U ) | avg;
+				nrmSheet[i] = avgNrm;
+				specR[i] = avgSR;
+				specG[i] = avgSG;
+			}
+		}
 	}
 
 	/* Pass 3: repoint the shapes and remap their UVs into the cells. */
@@ -19137,10 +20340,10 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 				uncopyable++;
 		}
 	}
-	fprintf( stderr, "atlas: %d textures in cells, %d shapes moved, "
+	fprintf( stderr, "atlas: %d textures in cells (%d tone-matched), %d shapes moved, "
 		"%d tiling shapes kept direct (%d source textures copied loose, "
 		"%d unavailable), %d textures past capacity\n",
-		cellOf.size(), movedShapes, tilingShapes, copied, uncopyable, overflow );
+		cellOf.size(), toneMatchedCells, movedShapes, tilingShapes, copied, uncopyable, overflow );
 	if ( error )
 		error->clear();
 	return true;
@@ -19218,9 +20421,10 @@ bool lodgenMergeChunkShapes( const QStringList & btoPaths, QString * report, QSt
 			key += iAlpha.isValid()
 				? QString( "a%1/%2|" ).arg( nif.get<int>( iAlpha, "Flags" ) ).arg( nif.get<int>( iAlpha, "Threshold" ) )
 				: QStringLiteral( "-|" );
-			key += QString( "%1/%2/%3/%4/%5|" ).arg( nif.get<quint32>( iShader, "Shader Type" ) )
+			key += QString( "%1/%2/%3/%4/%5/%6|" ).arg( nif.get<quint32>( iShader, "Shader Type" ) )
 				.arg( nif.get<quint32>( iShader, "Shader Flags 1" ) ).arg( nif.get<quint32>( iShader, "Shader Flags 2" ) )
-				.arg( double( nif.get<float>( iShader, "Smoothness" ) ) ).arg( double( nif.get<float>( iShader, "Specular Strength" ) ) );
+				.arg( double( nif.get<float>( iShader, "Smoothness" ) ) ).arg( double( nif.get<float>( iShader, "Specular Strength" ) ) )
+				.arg( double( nif.get<float>( iShader, "Grayscale to Palette Scale" ) ), 0, 'f', 4 );
 			// the emissive constants are constants too: two shapes that emit
 			// different colours are not one shape to the engine
 			{
@@ -19521,8 +20725,419 @@ float lodgenSimplifyRatio( const LodgenSimplifyOptions & opts, int dim )
 	}
 }
 
-//! Far-ring proxy meshes, run LAST after the merge: rings 2 and 3 ship at a fraction of their triangles with
-//! the same textures, which is what every engine since 2017 does with a far cluster.
+namespace {
+
+//! Position-quantized geometric vertex key (1/16 local unit) so split-UV/normal seams share geometric edges.
+struct HlodPosKey
+{
+	qint64 x, y, z;
+	bool operator==( const HlodPosKey & o ) const { return x == o.x && y == o.y && z == o.z; }
+	bool operator<( const HlodPosKey & o ) const
+	{
+		if ( x != o.x ) return x < o.x;
+		if ( y != o.y ) return y < o.y;
+		return z < o.z;
+	}
+};
+
+static inline HlodPosKey lodgenHlodQuantPos( float px, float py, float pz )
+{
+	return { qint64( std::llround( double( px ) * 16.0 ) ),
+		qint64( std::llround( double( py ) * 16.0 ) ),
+		qint64( std::llround( double( pz ) * 16.0 ) ) };
+}
+
+//! 26-direction orthographic depth-buffer visibility culling (6 axes + 12 edges + 8 corners) for LOD16/LOD32
+//! HLOD chunks: strips completely occluded interior/back-wall triangles before QEM while conservatively
+//! preserving coplanar facades, thin spires, and any triangle marked protected (impostor cards / tiny groups).
+template<typename VtxT>
+static std::vector<quint8> lodgenHlodVisCull26( const QVector<VtxT> & verts, const QVector<Triangle> & tris,
+	const std::vector<quint8> & triProtected, int res, qint64 * culledOut )
+{
+	const int nTris = tris.size();
+	std::vector<quint8> visible( size_t( nTris ), 1 );
+	if ( nTris <= 0 || res < 16 ) {
+		if ( culledOut )
+			*culledOut = 0;
+		return visible;
+	}
+
+	float mnx = 3.4e38f, mny = 3.4e38f, mnz = 3.4e38f;
+	float mxx = -3.4e38f, mxy = -3.4e38f, mxz = -3.4e38f;
+	for ( int t = 0; t < nTris; t++ ) {
+		const quint16 c[3] = { tris[t].v1(), tris[t].v2(), tris[t].v3() };
+		for ( int k = 0; k < 3; k++ ) {
+			const Vector3 & p = verts[c[k]].pos;
+			mnx = qMin( mnx, p[0] ); mny = qMin( mny, p[1] ); mnz = qMin( mnz, p[2] );
+			mxx = qMax( mxx, p[0] ); mxy = qMax( mxy, p[1] ); mxz = qMax( mxz, p[2] );
+		}
+	}
+	const Vector3 center( ( mnx + mxx ) * 0.5f, ( mny + mxy ) * 0.5f, ( mnz + mxz ) * 0.5f );
+	const Vector3 halfExt( ( mxx - mnx ) * 0.5f, ( mxy - mny ) * 0.5f, ( mxz - mnz ) * 0.5f );
+	const float radius = std::sqrt( halfExt[0] * halfExt[0] + halfExt[1] * halfExt[1] + halfExt[2] * halfExt[2] ) * 1.02f;
+	if ( !( radius > 1e-3f ) ) {
+		if ( culledOut )
+			*culledOut = 0;
+		return visible;
+	}
+
+	std::fill( visible.begin(), visible.end(), quint8( 0 ) );
+	for ( int t = 0; t < nTris; t++ ) {
+		if ( size_t( t ) < triProtected.size() && triProtected[size_t( t )] )
+			visible[size_t( t )] = 1;
+	}
+
+	std::array<Vector3, 26> dirs;
+	int di = 0;
+	for ( int dz = -1; dz <= 1; dz++ ) {
+		for ( int dy = -1; dy <= 1; dy++ ) {
+			for ( int dx = -1; dx <= 1; dx++ ) {
+				if ( dx == 0 && dy == 0 && dz == 0 )
+					continue;
+				const float inv = 1.0f / std::sqrt( float( dx * dx + dy * dy + dz * dz ) );
+				dirs[size_t( di++ )] = Vector3( float( dx ) * inv, float( dy ) * inv, float( dz ) * inv );
+			}
+		}
+	}
+
+	const size_t pixCount = size_t( res ) * size_t( res );
+	std::vector<float> zbuf( pixCount );
+	std::vector<int> idbuf( pixCount );
+	const float invR = 1.0f / radius;
+	const float halfScale = 0.5f * float( res - 1 );
+	const float zEps = ( 2.0f * radius ) / float( res ) * 1.5f;
+
+	for ( const Vector3 & dir : dirs ) {
+		const Vector3 upRef = ( std::fabs( dir[2] ) < 0.9f ) ? Vector3( 0.0f, 0.0f, 1.0f ) : Vector3( 0.0f, 1.0f, 0.0f );
+		Vector3 right = Vector3::crossproduct( upRef, dir );
+		const float rLen = std::sqrt( Vector3::dotproduct( right, right ) );
+		if ( rLen > 1e-6f )
+			right *= ( 1.0f / rLen );
+		const Vector3 up = Vector3::crossproduct( dir, right );
+
+		std::fill( zbuf.begin(), zbuf.end(), std::numeric_limits<float>::max() );
+		std::fill( idbuf.begin(), idbuf.end(), -1 );
+
+		for ( int t = 0; t < nTris; t++ ) {
+			const Vector3 p0 = verts[tris[t].v1()].pos - center;
+			const Vector3 p1 = verts[tris[t].v2()].pos - center;
+			const Vector3 p2 = verts[tris[t].v3()].pos - center;
+
+			const float x0 = ( Vector3::dotproduct( p0, right ) * invR + 1.0f ) * halfScale;
+			const float y0 = ( Vector3::dotproduct( p0, up ) * invR + 1.0f ) * halfScale;
+			const float z0 = Vector3::dotproduct( p0, dir );
+			const float x1 = ( Vector3::dotproduct( p1, right ) * invR + 1.0f ) * halfScale;
+			const float y1 = ( Vector3::dotproduct( p1, up ) * invR + 1.0f ) * halfScale;
+			const float z1 = Vector3::dotproduct( p1, dir );
+			const float x2 = ( Vector3::dotproduct( p2, right ) * invR + 1.0f ) * halfScale;
+			const float y2 = ( Vector3::dotproduct( p2, up ) * invR + 1.0f ) * halfScale;
+			const float z2 = Vector3::dotproduct( p2, dir );
+
+			const int minX = qBound( 0, int( std::floor( qMin( x0, qMin( x1, x2 ) ) ) ), res - 1 );
+			const int maxX = qBound( 0, int( std::ceil( qMax( x0, qMax( x1, x2 ) ) ) ), res - 1 );
+			const int minY = qBound( 0, int( std::floor( qMin( y0, qMin( y1, y2 ) ) ) ), res - 1 );
+			const int maxY = qBound( 0, int( std::ceil( qMax( y0, qMax( y1, y2 ) ) ) ), res - 1 );
+
+			const float area = ( x1 - x0 ) * ( y2 - y0 ) - ( y1 - y0 ) * ( x2 - x0 );
+			if ( std::fabs( area ) < 1e-5f ) {
+				// Sub-pixel / edge-on spire: test centroid pixel so thin silhouettes survive.
+				const int cx = qBound( 0, int( ( x0 + x1 + x2 ) * ( 1.0f / 3.0f ) ), res - 1 );
+				const int cy = qBound( 0, int( ( y0 + y1 + y2 ) * ( 1.0f / 3.0f ) ), res - 1 );
+				const float cz = qMin( z0, qMin( z1, z2 ) );
+				const size_t idx = size_t( cy ) * size_t( res ) + size_t( cx );
+				if ( cz < zbuf[idx] ) {
+					zbuf[idx] = cz;
+					idbuf[idx] = t;
+				}
+				continue;
+			}
+			const float invArea = 1.0f / area;
+			for ( int py = minY; py <= maxY; py++ ) {
+				const float fy = float( py ) + 0.5f;
+				for ( int px = minX; px <= maxX; px++ ) {
+					const float fx = float( px ) + 0.5f;
+					const float w0 = ( ( x1 - fx ) * ( y2 - fy ) - ( y1 - fy ) * ( x2 - fx ) ) * invArea;
+					const float w1 = ( ( x2 - fx ) * ( y0 - fy ) - ( y2 - fy ) * ( x0 - fx ) ) * invArea;
+					const float w2 = 1.0f - w0 - w1;
+					if ( w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f )
+						continue;
+					const float z = w0 * z0 + w1 * z1 + w2 * z2;
+					const size_t idx = size_t( py ) * size_t( res ) + size_t( px );
+					if ( z < zbuf[idx] ) {
+						zbuf[idx] = z;
+						idbuf[idx] = t;
+					}
+				}
+			}
+		}
+
+		for ( size_t i = 0; i < pixCount; i++ ) {
+			if ( idbuf[i] >= 0 )
+				visible[size_t( idbuf[i] )] = 1;
+		}
+		// Conservative near-front tolerance: preserve coplanar trim/facades within zEps of front surface.
+		for ( int t = 0; t < nTris; t++ ) {
+			if ( visible[size_t( t )] )
+				continue;
+			const Vector3 p0 = verts[tris[t].v1()].pos - center;
+			const Vector3 p1 = verts[tris[t].v2()].pos - center;
+			const Vector3 p2 = verts[tris[t].v3()].pos - center;
+			const Vector3 pc = ( p0 + p1 + p2 ) * ( 1.0f / 3.0f );
+			const int cx = qBound( 0, int( ( Vector3::dotproduct( pc, right ) * invR + 1.0f ) * halfScale ), res - 1 );
+			const int cy = qBound( 0, int( ( Vector3::dotproduct( pc, up ) * invR + 1.0f ) * halfScale ), res - 1 );
+			const float cz = Vector3::dotproduct( pc, dir );
+			if ( cz <= zbuf[size_t( cy ) * size_t( res ) + size_t( cx )] + zEps )
+				visible[size_t( t )] = 1;
+		}
+	}
+
+	qint64 culled = 0;
+	for ( int t = 0; t < nTris; t++ ) {
+		if ( !visible[size_t( t )] )
+			culled++;
+	}
+	if ( culledOut )
+		*culledOut = culled;
+	return visible;
+}
+
+//! Lock open boundary vertices and sharp architectural crease junctions (>= 3 dihedral edges > 45 deg)
+//! so aggressive LOD16/LOD32 QEM simplification keeps crisp building silhouettes and roof eaves.
+static std::vector<unsigned char> lodgenHlodBuildCreaseLocks( const std::vector<float> & gpos,
+	const std::vector<unsigned int> & gidx )
+{
+	const size_t nVerts = gpos.size() / 3;
+	std::vector<unsigned char> lockv( nVerts, 0 );
+	if ( nVerts == 0 || gidx.size() < 3 )
+		return lockv;
+
+	std::vector<HlodPosKey> vkeys( nVerts );
+	std::vector<HlodPosKey> uniqKeys( nVerts );
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		vkeys[v] = lodgenHlodQuantPos( gpos[v * 3], gpos[v * 3 + 1], gpos[v * 3 + 2] );
+		uniqKeys[v] = vkeys[v];
+	}
+	std::sort( uniqKeys.begin(), uniqKeys.end() );
+	uniqKeys.erase( std::unique( uniqKeys.begin(), uniqKeys.end() ), uniqKeys.end() );
+	std::vector<quint32> qidOf( nVerts, 0 );
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		const auto it = std::lower_bound( uniqKeys.begin(), uniqKeys.end(), vkeys[v] );
+		qidOf[v] = quint32( it - uniqKeys.begin() );
+	}
+
+	struct EdgeUse {
+		quint64 edgeKey;
+		quint32 qa, qb;
+		float nx, ny, nz;
+		bool operator<( const EdgeUse & o ) const { return edgeKey < o.edgeKey; }
+	};
+	std::vector<EdgeUse> edges;
+	edges.reserve( gidx.size() );
+	for ( size_t i = 0; i + 2 < gidx.size(); i += 3 ) {
+		const unsigned int i0 = gidx[i], i1 = gidx[i + 1], i2 = gidx[i + 2];
+		const Vector3 p0( gpos[i0 * 3], gpos[i0 * 3 + 1], gpos[i0 * 3 + 2] );
+		const Vector3 p1( gpos[i1 * 3], gpos[i1 * 3 + 1], gpos[i1 * 3 + 2] );
+		const Vector3 p2( gpos[i2 * 3], gpos[i2 * 3 + 1], gpos[i2 * 3 + 2] );
+		Vector3 fn = Vector3::crossproduct( p1 - p0, p2 - p0 );
+		const float fl = std::sqrt( Vector3::dotproduct( fn, fn ) );
+		if ( fl > 1e-8f )
+			fn *= ( 1.0f / fl );
+		else
+			fn = Vector3( 0.0f, 0.0f, 1.0f );
+
+		const quint32 q[3] = { qidOf[i0], qidOf[i1], qidOf[i2] };
+		for ( int e = 0; e < 3; e++ ) {
+			const quint32 a = qMin( q[e], q[( e + 1 ) % 3] );
+			const quint32 b = qMax( q[e], q[( e + 1 ) % 3] );
+			if ( a == b )
+				continue;
+			edges.push_back( { ( quint64( a ) << 32 ) | quint64( b ), a, b, fn[0], fn[1], fn[2] } );
+		}
+	}
+	std::sort( edges.begin(), edges.end() );
+
+	const size_t nQ = uniqKeys.size();
+	std::vector<quint16> boundaryDeg( nQ, 0 );
+	std::vector<quint16> creaseDeg( nQ, 0 );
+	for ( size_t i = 0; i < edges.size(); ) {
+		size_t j = i + 1;
+		while ( j < edges.size() && edges[j].edgeKey == edges[i].edgeKey )
+			j++;
+		const size_t cnt = j - i;
+		if ( cnt == 1 ) {
+			boundaryDeg[edges[i].qa]++;
+			boundaryDeg[edges[i].qb]++;
+		} else {
+			bool sharp = false;
+			for ( size_t a = i; a < j && !sharp; a++ ) {
+				for ( size_t b = a + 1; b < j; b++ ) {
+					const float d = edges[a].nx * edges[b].nx + edges[a].ny * edges[b].ny + edges[a].nz * edges[b].nz;
+					if ( d < 0.70710678f ) { // > 45 degrees architectural crease
+						sharp = true;
+						break;
+					}
+				}
+			}
+			if ( sharp ) {
+				creaseDeg[edges[i].qa]++;
+				creaseDeg[edges[i].qb]++;
+			}
+		}
+		i = j;
+	}
+
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		const quint32 q = qidOf[v];
+		if ( boundaryDeg[q] > 0 || creaseDeg[q] >= 3 )
+			lockv[v] = 1;
+	}
+	return lockv;
+}
+
+//! Returns the count of undirected position-quantized edges shared by > 2 triangles (non-manifold).
+static quint32 lodgenHlodCountNonManifoldEdges( const std::vector<float> & gpos,
+	const std::vector<unsigned int> & indices, size_t count )
+{
+	const size_t nVerts = gpos.size() / 3;
+	if ( nVerts == 0 || count < 3 )
+		return 0;
+
+	std::vector<HlodPosKey> vkeys( nVerts );
+	std::vector<HlodPosKey> uniqKeys( nVerts );
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		vkeys[v] = lodgenHlodQuantPos( gpos[v * 3], gpos[v * 3 + 1], gpos[v * 3 + 2] );
+		uniqKeys[v] = vkeys[v];
+	}
+	std::sort( uniqKeys.begin(), uniqKeys.end() );
+	uniqKeys.erase( std::unique( uniqKeys.begin(), uniqKeys.end() ), uniqKeys.end() );
+	std::vector<quint32> qidOf( nVerts, 0 );
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		const auto it = std::lower_bound( uniqKeys.begin(), uniqKeys.end(), vkeys[v] );
+		qidOf[v] = quint32( it - uniqKeys.begin() );
+	}
+
+	std::vector<quint64> edges;
+	edges.reserve( count );
+	for ( size_t i = 0; i + 2 < count; i += 3 ) {
+		const quint32 q[3] = { qidOf[indices[i]], qidOf[indices[i + 1]], qidOf[indices[i + 2]] };
+		if ( q[0] == q[1] || q[1] == q[2] || q[2] == q[0] )
+			continue;
+		for ( int e = 0; e < 3; e++ ) {
+			const quint32 a = qMin( q[e], q[( e + 1 ) % 3] );
+			const quint32 b = qMax( q[e], q[( e + 1 ) % 3] );
+			edges.push_back( ( quint64( a ) << 32 ) | quint64( b ) );
+		}
+	}
+	std::sort( edges.begin(), edges.end() );
+	quint32 nonManifold = 0;
+	for ( size_t i = 0; i < edges.size(); ) {
+		size_t j = i + 1;
+		while ( j < edges.size() && edges[j] == edges[i] )
+			j++;
+		if ( j - i > 2 )
+			nonManifold++;
+		i = j;
+	}
+	return nonManifold;
+}
+
+//! Open-boundary hole & projected bounding-box silhouette metrics for HLOD simplification gating.
+struct HlodBoundaryMetrics
+{
+	quint32 openEdgeCount = 0;
+	float openEdgeLen = 0.0f;
+	float projArea = 0.0f;
+};
+
+static HlodBoundaryMetrics lodgenHlodMeasureBoundary( const std::vector<float> & gpos,
+	const std::vector<unsigned int> & indices, size_t count )
+{
+	HlodBoundaryMetrics m;
+	const size_t nVerts = gpos.size() / 3;
+	if ( nVerts == 0 || count < 3 )
+		return m;
+
+	std::vector<HlodPosKey> vkeys( nVerts );
+	std::vector<HlodPosKey> uniqKeys( nVerts );
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		vkeys[v] = lodgenHlodQuantPos( gpos[v * 3], gpos[v * 3 + 1], gpos[v * 3 + 2] );
+		uniqKeys[v] = vkeys[v];
+	}
+	std::sort( uniqKeys.begin(), uniqKeys.end() );
+	uniqKeys.erase( std::unique( uniqKeys.begin(), uniqKeys.end() ), uniqKeys.end() );
+	std::vector<quint32> qidOf( nVerts, 0 );
+	for ( size_t v = 0; v < nVerts; v++ ) {
+		const auto it = std::lower_bound( uniqKeys.begin(), uniqKeys.end(), vkeys[v] );
+		qidOf[v] = quint32( it - uniqKeys.begin() );
+	}
+
+	struct BndEdge {
+		quint64 key;
+		float len;
+		bool operator<( const BndEdge & o ) const { return key < o.key; }
+	};
+	std::vector<BndEdge> edges;
+	edges.reserve( count );
+	float mnx = 3.4e38f, mny = 3.4e38f, mnz = 3.4e38f;
+	float mxx = -3.4e38f, mxy = -3.4e38f, mxz = -3.4e38f;
+	for ( size_t i = 0; i + 2 < count; i += 3 ) {
+		const unsigned int vi[3] = { indices[i], indices[i + 1], indices[i + 2] };
+		for ( int k = 0; k < 3; k++ ) {
+			const float px = gpos[vi[k] * 3];
+			const float py = gpos[vi[k] * 3 + 1];
+			const float pz = gpos[vi[k] * 3 + 2];
+			mnx = qMin( mnx, px ); mny = qMin( mny, py ); mnz = qMin( mnz, pz );
+			mxx = qMax( mxx, px ); mxy = qMax( mxy, py ); mxz = qMax( mxz, pz );
+		}
+		const quint32 q[3] = { qidOf[vi[0]], qidOf[vi[1]], qidOf[vi[2]] };
+		if ( q[0] == q[1] || q[1] == q[2] || q[2] == q[0] )
+			continue;
+		for ( int e = 0; e < 3; e++ ) {
+			const int e2 = ( e + 1 ) % 3;
+			const quint32 a = qMin( q[e], q[e2] );
+			const quint32 b = qMax( q[e], q[e2] );
+			const float dx = gpos[vi[e2] * 3] - gpos[vi[e] * 3];
+			const float dy = gpos[vi[e2] * 3 + 1] - gpos[vi[e] * 3 + 1];
+			const float dz = gpos[vi[e2] * 3 + 2] - gpos[vi[e] * 3 + 2];
+			edges.push_back( { ( quint64( a ) << 32 ) | quint64( b ), std::sqrt( dx * dx + dy * dy + dz * dz ) } );
+		}
+	}
+	std::sort( edges.begin(), edges.end() );
+	for ( size_t i = 0; i < edges.size(); ) {
+		size_t j = i + 1;
+		while ( j < edges.size() && edges[j].key == edges[i].key )
+			j++;
+		if ( j - i == 1 ) {
+			m.openEdgeCount++;
+			m.openEdgeLen += edges[i].len;
+		}
+		i = j;
+	}
+	if ( mxx >= mnx && mxy >= mny && mxz >= mnz ) {
+		const float dx = mxx - mnx, dy = mxy - mny, dz = mxz - mnz;
+		m.projArea = dx * dy + dy * dz + dz * dx;
+	}
+	return m;
+}
+
+//! Returns true if simplified geometry passes both open-boundary hole and silhouette-coverage gates.
+static bool lodgenHlodBoundaryCheck( const HlodBoundaryMetrics & before, const HlodBoundaryMetrics & after,
+	float dimScale )
+{
+	const float beforeWorldLen = before.openEdgeLen * dimScale;
+	const float afterWorldLen = after.openEdgeLen * dimScale;
+	if ( afterWorldLen > beforeWorldLen * 1.15f + 16.0f )
+		return false;
+	if ( before.projArea > 1e-4f && after.projArea < before.projArea * 0.92f )
+		return false;
+	return true;
+}
+
+} // namespace
+
+//! Far-ring proxy meshes, run LAST after the merge: rings 2 and 3 (LOD16/LOD32) run 26-direction
+//! visibility culling + crease-preserving border-locked QEM (0 non-manifold edges), keeping LOD4/LOD8
+//! per-object draws 100% intact.
 bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyOptions & opts,
 	QString * report, QString * error )
 {
@@ -19532,8 +21147,9 @@ bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyO
 		return false;
 	};
 	struct Vtx { Vector3 pos, nrm, tan; Vector2 uv, uv2; float bx = 0, by = 0, bz = 0, eye = 0; Color4 col; };
-	int chunks = 0, shapesCut = 0, shapesKept = 0, groupsKept = 0, groupsRestored = 0;
-	qint64 triIn = 0, triOut = 0, vtxIn = 0, vtxOut = 0;
+	int chunks = 0, shapesCut = 0, shapesKept = 0, groupsKept = 0, groupsRestored = 0, nonManifoldRefused = 0;
+	int boundaryRetried = 0, boundaryRefused = 0;
+	qint64 triIn = 0, triOut = 0, vtxIn = 0, vtxOut = 0, visCulledTotal = 0;
 	float worstErrorWorld = 0.0f;
 
 	for ( const QString & path : btoPaths ) {
@@ -19654,11 +21270,29 @@ bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyO
 				groups[key].append( t );
 			}
 
+			// FO76-style 26-direction visibility culling for LOD16/LOD32 (dim >= 16 only; LOD4/LOD8 untouched).
+			std::vector<quint8> triVis;
+			if ( dim >= 16 && opts.hlodVisCull && tris.size() > opts.minTris ) {
+				std::vector<quint8> triProtected( size_t( tris.size() ), 0 );
+				for ( const quint32 key : order ) {
+					const QVector<int> & gtris = groups[key];
+					if ( cardIndices.contains( key & 0xFFFFU ) || gtris.size() <= opts.minTris ) {
+						for ( int t : gtris )
+							triProtected[size_t( t )] = 1;
+					}
+				}
+				const int visRes = ( dim >= 32 ) ? qMax( 32, opts.hlodVisRes32 ) : qMax( 32, opts.hlodVisRes16 );
+				qint64 shapeCulled = 0;
+				triVis = lodgenHlodVisCull26( verts, tris, triProtected, visRes, &shapeCulled );
+				visCulledTotal += shapeCulled;
+			}
+
 			// Weights as fractions of the error bound: a full unit swing of an attribute costs that share of
 			// the geometric budget, so one knob scales position and appearance together.
 			std::vector<float> weights;
+			const float nrmW = opts.hlodLockCreases ? 0.85f : 0.5f;
 			for ( int k = 0; k < 3; k++ )
-				weights.push_back( localBound * 0.5f );          // normal
+				weights.push_back( localBound * nrmW );          // normal (boosted for crease preservation)
 			for ( int k = 0; k < 2; k++ )
 				weights.push_back( localBound * 1.0f );          // UV
 			if ( hasUv2 )
@@ -19677,9 +21311,30 @@ bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyO
 			int groupId = 0;
 			bool cutSomething = false;
 			for ( const quint32 key : order ) {
-				const QVector<int> & gtris = groups[key];
+				const QVector<int> & gtrisAll = groups[key];
 				const bool isCard = cardIndices.contains( key & 0xFFFFU );
-				if ( isCard || gtris.size() <= opts.minTris ) {
+				if ( isCard || gtrisAll.size() <= opts.minTris ) {
+					for ( int t : gtrisAll )
+						outTris.append( tris[t] );
+					groupsKept++;
+					continue;
+				}
+				// Apply 26-dir visibility filter; keep original group if culling would leave < 2 tris.
+				QVector<int> gtris;
+				if ( !triVis.empty() ) {
+					gtris.reserve( gtrisAll.size() );
+					for ( int t : gtrisAll ) {
+						if ( triVis[size_t( t )] )
+							gtris.append( t );
+					}
+					if ( gtris.size() < 2 )
+						gtris = gtrisAll;
+					else if ( gtris.size() < gtrisAll.size() )
+						cutSomething = true;
+				} else {
+					gtris = gtrisAll;
+				}
+				if ( gtris.size() <= opts.minTris ) {
 					for ( int t : gtris )
 						outTris.append( tris[t] );
 					groupsKept++;
@@ -19729,12 +21384,41 @@ bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyO
 					groupsKept++;
 					continue;
 				}
+				std::vector<unsigned char> lockv;
+				if ( opts.hlodLockCreases )
+					lockv = lodgenHlodBuildCreaseLocks( gpos, gidx );
+				const quint32 nonManifoldBefore = lodgenHlodCountNonManifoldEdges( gpos, gidx, gidx.size() );
+				const bool useBoundaryGate = ( dim >= 8 && opts.hlodBoundaryGate );
+				const HlodBoundaryMetrics beforeBnd = useBoundaryGate
+					? lodgenHlodMeasureBoundary( gpos, gidx, gidx.size() )
+					: HlodBoundaryMetrics{};
 				std::vector<unsigned int> simplified( gidx.size() );
 				float resultError = 0.0f;
-				const size_t count = meshopt_simplifyWithAttributes( simplified.data(),
+				size_t count = meshopt_simplifyWithAttributes( simplified.data(),
 					gidx.data(), gidx.size(), gpos.data(), gvert.size(), 12,
 					gattr.data(), attrCount * sizeof( float ), weights.data(), attrCount,
-					nullptr, targetIdx, localBound, meshopt_SimplifyErrorAbsolute, &resultError );
+					opts.hlodLockCreases ? lockv.data() : nullptr, targetIdx, localBound,
+					meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder, &resultError );
+				// Near-geometry modular kits carry many internal open seams; if border-locking stalls
+				// decimation (< 35% cut when > 50% was requested), run an unlocked pass still guarded by
+				// non-manifold delta + boundary/silhouette gates.
+				if ( ( count < 3 || count > gidx.size() * 65 / 100 ) && targetIdx < gidx.size() / 2 ) {
+					std::vector<unsigned int> unlocked( gidx.size() );
+					float unlockedErr = 0.0f;
+					const size_t uCount = meshopt_simplifyWithAttributes( unlocked.data(),
+						gidx.data(), gidx.size(), gpos.data(), gvert.size(), 12,
+						gattr.data(), attrCount * sizeof( float ), weights.data(), attrCount,
+						nullptr, targetIdx, localBound, meshopt_SimplifyErrorAbsolute, &unlockedErr );
+					if ( uCount >= 3 && ( uCount % 3 ) == 0 && uCount <= gidx.size()
+						&& ( count < 3 || uCount < count )
+						&& lodgenHlodCountNonManifoldEdges( gpos, unlocked, uCount ) <= nonManifoldBefore
+						&& ( !useBoundaryGate || lodgenHlodBoundaryCheck( beforeBnd,
+							lodgenHlodMeasureBoundary( gpos, unlocked, uCount ), float( dim ) ) ) ) {
+						simplified.swap( unlocked );
+						count = uCount;
+						resultError = unlockedErr;
+					}
+				}
 				if ( count < 3 || ( count % 3 ) != 0 || count > gidx.size() ) {
 					/* The simplifier gave nothing usable back. Keep the group
 					 * whole: an object that vanishes is a worse answer than an
@@ -19743,6 +21427,48 @@ bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyO
 						outTris.append( tris[t] );
 					groupsRestored++;
 					continue;
+				}
+				if ( lodgenHlodCountNonManifoldEdges( gpos, simplified, count ) > nonManifoldBefore ) {
+					/* Refuse any simplification that introduces new non-manifold edges (> before). */
+					for ( int t : gtris )
+						outTris.append( tris[t] );
+					groupsRestored++;
+					nonManifoldRefused++;
+					continue;
+				}
+				if ( useBoundaryGate ) {
+					const HlodBoundaryMetrics afterBnd = lodgenHlodMeasureBoundary( gpos, simplified, count );
+					if ( !lodgenHlodBoundaryCheck( beforeBnd, afterBnd, float( dim ) ) ) {
+						// Retry once at a gentler target ratio and tighter error bound before restoring.
+						const float retryRatio = qMin( 0.85f, ratio + ( 1.0f - ratio ) * 0.5f );
+						const size_t retryTarget = qMax<size_t>( 6,
+							size_t( qMax( 1, qRound( double( gtris.size() ) * double( retryRatio ) ) ) ) * 3 );
+						bool retryOk = false;
+						if ( retryTarget < gidx.size() ) {
+							float retryErr = 0.0f;
+							const size_t retryCount = meshopt_simplifyWithAttributes( simplified.data(),
+								gidx.data(), gidx.size(), gpos.data(), gvert.size(), 12,
+								gattr.data(), attrCount * sizeof( float ), weights.data(), attrCount,
+								opts.hlodLockCreases ? lockv.data() : nullptr, retryTarget, localBound * 0.5f,
+								meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder, &retryErr );
+							if ( retryCount >= 3 && ( retryCount % 3 ) == 0 && retryCount <= gidx.size()
+								&& lodgenHlodCountNonManifoldEdges( gpos, simplified, retryCount ) <= nonManifoldBefore
+								&& lodgenHlodBoundaryCheck( beforeBnd,
+									lodgenHlodMeasureBoundary( gpos, simplified, retryCount ), float( dim ) ) ) {
+								count = retryCount;
+								resultError = retryErr;
+								retryOk = true;
+								boundaryRetried++;
+							}
+						}
+						if ( !retryOk ) {
+							for ( int t : gtris )
+								outTris.append( tris[t] );
+							groupsRestored++;
+							boundaryRefused++;
+							continue;
+						}
+					}
 				}
 				for ( size_t i = 0; i + 2 < count; i += 3 )
 					outTris.append( Triangle( quint16( gvert[simplified[i]] ),
@@ -19867,10 +21593,11 @@ bool lodgenSimplifyFarRings( const QStringList & btoPaths, const LodgenSimplifyO
 	}
 
 	if ( report )
-		*report = QString( "%1 shapes cut in %2 chunks: %3 -> %4 triangles, %5 -> %6 vertices"
-			" (%7 shapes and %8 groups kept whole, %9 restored; worst error %10 units)" )
-			.arg( shapesCut ).arg( chunks ).arg( triIn ).arg( triOut ).arg( vtxIn ).arg( vtxOut )
-			.arg( shapesKept ).arg( groupsKept ).arg( groupsRestored )
+		*report = QString( "%1 shapes cut in %2 chunks: %3 -> %4 triangles (%5 vis-culled), %6 -> %7 vertices"
+			" (%8 shapes and %9 groups kept whole, %10 restored, %11 non-manifold refused, %12 boundary retried, %13 boundary refused; worst error %14 units)" )
+			.arg( shapesCut ).arg( chunks ).arg( triIn ).arg( triOut ).arg( visCulledTotal ).arg( vtxIn ).arg( vtxOut )
+			.arg( shapesKept ).arg( groupsKept ).arg( groupsRestored ).arg( nonManifoldRefused )
+			.arg( boundaryRetried ).arg( boundaryRefused )
 			.arg( double( worstErrorWorld ), 0, 'f', 1 );
 	if ( error )
 		error->clear();

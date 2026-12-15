@@ -380,6 +380,13 @@ struct LodgenObjectOptions
 	//! Impostor cards are TREES ONLY. ON, the default: only a base the chunk builder's own tree test calls a
 	//! tree may stand on a card.
 	bool treesOnly = true;
+	//! Garden-style near-geometry HLOD promotion (--hlod-from-near): promote non-tree STAT/SCOL
+	//! buildings lacking an MNAM slot (or Has Distant LOD) using near MODL / lower-tier LOD meshes
+	//! with XMSP/MODS material swaps applied, gated by world bounding radius (trees stay on impostors).
+	bool hlodFromNear = false;
+	bool hlodPbrm = false; //!< Wave 123: emit full .pbrm v6 + _rmaos.dds (+ optional _e.dds) for LOD8+ HLOD chunks
+	bool hlodAllQuestStates = false; //!< Wave 145A: also emit initiallyDisabled XESP refs (enableParent != 0) onto shared chunk atlas
+	float hlodNearMinRadius = 192.0f; //!< min world radius at LOD4/8 (2x at LOD16 = 384u, 4x at LOD32 = 768u)
 };
 
 /*! The chunk builder's tree test on a model path: under a `trees` folder, or a
@@ -1076,6 +1083,19 @@ struct LodgenSimplifyOptions
 	                             //!< 0.848 at 128), and 512 and 2048 buy 0.003 more.
 	//! A group of triangles this small keeps every one of them.
 	int minTris = 8;
+	//! FO76-style baked HLOD visibility culling (dim >= 16 only; LOD4/LOD8 untouched):
+	//! 26-direction orthographic depth-buffer pass (6 axes + 12 edges + 8 corners)
+	//! strips hidden interior/occluded triangles before QEM simplification.
+	bool hlodVisCull = true;
+	int hlodVisRes16 = 128;      //!< orthographic visibility buffer resolution at dim 16
+	int hlodVisRes32 = 96;       //!< orthographic visibility buffer resolution at dim 32
+	//! Crease-preserving & border-locked QEM (`meshopt_SimplifyLockBorder` + sharp
+	//! dihedral junction locks) with 0 non-manifold edge verification.
+	bool hlodLockCreases = true;
+	//! Open-boundary hole & silhouette-coverage gate (dim >= 16): retries at a gentler ratio
+	//! or restores the group if open-boundary length grows > 1.15x + 16u world or projected
+	//! bounding-box area shrinks by > 8%.
+	bool hlodBoundaryGate = true;
 };
 
 //! The ratio for one ring; 1 (untouched) for ring 0 and anything unknown.

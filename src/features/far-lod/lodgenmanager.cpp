@@ -911,6 +911,25 @@ public:
 				"On keeps it with a nearer, heavier model: far chunks grow to many times vanilla's\n"
 				"size. Impostor cards are the better answer." ) );
 			f.span( slotFallbackCheck );
+			hlodFromNearCheck = new QCheckBox( tr( "Bake HLOD from near geometry (watertight outer shell + PBR atlas at LOD8+)" ), page );
+			hlodFromNearCheck->setObjectName( QStringLiteral( "LodgenHlodFromNearCheck" ) );
+			hlodFromNearCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/hlodFromNear" ), false ).toBool() );
+			hlodFromNearCheck->setToolTip( tr( "Builds LOD4 from near geometry (with 3D near trees) and remeshes LOD8/16/32\n"
+				"into a watertight Hermite-QEF + manifold-QEM outer shell with a baked PBR atlas\n"
+				"(equivalent to CLI --hlod-from-near)." ) );
+			f.span( hlodFromNearCheck );
+			hlodPbrmCheck = new QCheckBox( tr( "Unified .pbrm v6 HLOD atlases (_BC, _N bent normals, _RMAOS, _E)" ), page );
+			hlodPbrmCheck->setObjectName( QStringLiteral( "LodgenHlodPbrmCheck" ) );
+			hlodPbrmCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/hlodPbrm" ), true ).toBool() );
+			hlodPbrmCheck->setToolTip( tr( "Emits unified .pbrm v6 HLOD materials with BC7 _d/_n(Surface+Bent)/_rmaos and\n"
+				"optional quarter-res _e glow/lightmap (on by default; uncheck for legacy --no-hlod-pbrm)." ) );
+			f.span( hlodPbrmCheck );
+			hlodAllQuestCheck = new QCheckBox( tr( "Include post-quest XESP states (Prydwen, CIT crater, rebuilt Castle)" ), page );
+			hlodAllQuestCheck->setObjectName( QStringLiteral( "LodgenHlodAllQuestCheck" ) );
+			hlodAllQuestCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/hlodAllQuestStates" ), false ).toBool() );
+			hlodAllQuestCheck->setToolTip( tr( "Admits initially-disabled XESP quest-controlled landmarks as separate runtime-toggleable\n"
+				"HLOD drawables on the shared chunk atlas (equivalent to CLI --hlod-all-quest-states)." ) );
+			f.span( hlodAllQuestCheck );
 			/* Far-ring proxies. bungo, 2026-09-06: "Proxy meshes for the far
 			 * rings. Every engine since 2017 replaces far clusters with one
 			 * simplified mesh per cell ... ring 2 and 3 chunks could ship at a
@@ -1079,7 +1098,7 @@ public:
 			f.span( cardCostLabel );
 			objectsSection->body()->setLayout( f.g );
 			objectsSub = { identityCheck, swayCheck, channelsCheck, arraysCheck, aoCheck, aoSkirtSpin, aoSkirtLabel, cullCheck,
-				cullMarginSpin, cullMarginLabel, slotFallbackCheck, atlasCheck, impostorHost, impostorLabel,
+				cullMarginSpin, cullMarginLabel, slotFallbackCheck, hlodFromNearCheck, hlodPbrmCheck, hlodAllQuestCheck, atlasCheck, impostorHost, impostorLabel,
 				treesOnlyCheck, impostorLevelBox, impostorLevelLabel, cardFramesBox, cardFramesLabel,
 				cardResBox, cardResLabel, cardHalfAuxCheck, cardCostLabel,
 				simplifyCheck, simplify8Spin, s8Label,
@@ -1098,6 +1117,9 @@ public:
 				aoSkirtLabel->setEnabled( on && aoCheck->isChecked() );
 				cullMarginSpin->setEnabled( on && cullCheck->isChecked() );
 				cullMarginLabel->setEnabled( on && cullCheck->isChecked() );
+				const bool hlodNear = on && hlodFromNearCheck->isChecked();
+				hlodPbrmCheck->setEnabled( hlodNear );
+				hlodAllQuestCheck->setEnabled( hlodNear );
 				const bool simp = on && simplifyCheck->isChecked();
 				for ( QWidget * w : { (QWidget *) simplify8Spin, (QWidget *) s8Label,
 						(QWidget *) simplify16Spin, (QWidget *) s16Label,
@@ -1110,6 +1132,7 @@ public:
 			connect( identityCheck, &QCheckBox::toggled, this, sync );
 			connect( aoCheck, &QCheckBox::toggled, this, sync );
 			connect( cullCheck, &QCheckBox::toggled, this, sync );
+			connect( hlodFromNearCheck, &QCheckBox::toggled, this, sync );
 			connect( simplifyCheck, &QCheckBox::toggled, this, sync );
 			syncObjectRows = sync;		// the target runs it again after it hides a head
 			sync();
@@ -1695,6 +1718,13 @@ public:
 				tr( "The .lodi carries a box per large object so the runtime can skip what is\n"
 					"behind it. Off, the box table is empty.\n"
 					"Command line: --native-no-occluders" ) );
+			xC( f, "LodgenNativeModeBox", QStringLiteral( "nativeMode" ),
+				tr( "LOD mode" ), 1,
+				{ { tr( "Cell-based" ), 0 }, { tr( "Object-based" ), 1 } },
+				tr( "Object-based (default): connected building clusters with shared cluster bounds\n"
+					"and exact XCRI PreCombined -> .lodi instance lookup (.lodi v14).\n"
+					"Cell-based: legacy chunk/cell-oriented native bake (.lodi v13).\n"
+					"Command line: --lod-mode object | cell" ) );
 			xB( f, "LodgenMergeCheck", QStringLiteral( "merge" ),
 				tr( "Merge the chunk shapes" ), true,
 				tr( "After the chunks are written, the shapes in each are merged down to one per\n"
@@ -1972,6 +2002,7 @@ public:
 			showExtra( "keepBto", cs );
 			showExtra( "nativeLadder", cs );
 			showExtra( "nativeOccluders", cs );
+			showExtra( "nativeMode", cs );
 			showExtra( "merge", !cs );
 			showExtra( "atlasFormat", !cs );
 			if ( chosen ) {
@@ -2831,6 +2862,9 @@ private:
 		s.setValue( QStringLiteral( "LodGeneration/cullBuried" ), cullCheck->isChecked() );
 		s.setValue( QStringLiteral( "LodGeneration/cullMargin" ), cullMarginSpin->value() );
 		s.setValue( QStringLiteral( "LodGeneration/slotFallback" ), slotFallbackCheck->isChecked() );
+		s.setValue( QStringLiteral( "LodGeneration/hlodFromNear" ), hlodFromNearCheck->isChecked() );
+		s.setValue( QStringLiteral( "LodGeneration/hlodPbrm" ), hlodPbrmCheck->isChecked() );
+		s.setValue( QStringLiteral( "LodGeneration/hlodAllQuestStates" ), hlodAllQuestCheck->isChecked() );
 		s.setValue( QStringLiteral( "LodGeneration/simplify" ), simplifyCheck->isChecked() );
 		s.setValue( QStringLiteral( "LodGeneration/simplifyRing8" ), simplify8Spin->value() );
 		s.setValue( QStringLiteral( "LodGeneration/simplifyRing16" ), simplify16Spin->value() );
@@ -3157,10 +3191,13 @@ private:
 				idx.vtBtr = vtTex ? 1 : 0;
 				idx.nativeLadder = xb( "nativeLadder" );
 				idx.nativeOccluders = xb( "nativeOccluders" );
+				idx.objectBased = ( xi( "nativeMode" ) == 1 );
 				for ( auto it = extras.constBegin(); it != extras.constEnd(); ++it ) {
 					const QString & k = it.key();
 					if ( k == QLatin1String( "threads" ) || k == QLatin1String( "chunkThreads" )
-						|| k == QLatin1String( "incremental" ) || qobject_cast<QLineEdit *>( it.value().field ) )
+						|| k == QLatin1String( "incremental" )
+						|| ( k == QLatin1String( "nativeMode" ) && xvar( k ).toInt() == 0 )
+						|| qobject_cast<QLineEdit *>( it.value().field ) )
 						continue;
 					idx.more << QStringLiteral( "panel." ) + k + QChar( '=' ) + xvar( k ).toString();
 				}
@@ -3261,6 +3298,7 @@ private:
 			QDir().mkpath( nativeDir );
 			// The two modules of the pair, from their rows: the ladder is the several-levels-per-mesh library
 			// and the occluders are the .lodi's box table. The ladder defaults OFF, the occluders ON.
+			lodgenNativeObjectBasedOption( xi( "nativeMode" ) == 1 );
 			lodgenNativeBegin( world.get(), nativeDir, lodgenNativeLoadModel, &nativeDataRoot,
 				QString(), xb( "nativeLadder" ), xb( "nativeOccluders" ) );
 			// AGGREGATE RING-3 IMPOSTORS, armed the same way the command line arms them and refusing in the
@@ -3400,6 +3438,9 @@ private:
 		oopts.cullBuried = cullCheck->isChecked();
 		oopts.cullMargin = float( cullMarginSpin->value() );
 		oopts.slotFallback = slotFallbackCheck->isChecked();
+		oopts.hlodFromNear = hlodFromNearCheck->isChecked();
+		oopts.hlodPbrm = hlodFromNearCheck->isChecked() && hlodPbrmCheck->isChecked();
+		oopts.hlodAllQuestStates = hlodFromNearCheck->isChecked() && hlodAllQuestCheck->isChecked();
 		oopts.bakeAO = aoCheck->isChecked();
 		oopts.dataRoot.clear();            // the game's own folders and archives
 		oopts.impostorDir = cardSourceDir();
@@ -3527,7 +3568,7 @@ private:
 				msMeshes += t.elapsed();
 			}
 			if ( !cancelFlag && !writtenBto.isEmpty() && objectPassOn()
-				&& simplifyCheck->isChecked() ) {
+				&& simplifyCheck->isChecked() && !hlodFromNearCheck->isChecked() ) {
 				// the far rings, on the MERGED shapes: one proxy per cluster
 				progress->setFormat( tr( "simplifying the far rings\u2026" ) );
 				QCoreApplication::processEvents();
@@ -3794,6 +3835,9 @@ private:
 	QSpinBox * x0Spin, * y0Spin, * x1Spin, * y1Spin, * trisSpin, * aoSpin, * ovSpin, * shoreDensitySpin;
 	QSpinBox * aoSkirtSpin = nullptr, * cullMarginSpin = nullptr;
 	QCheckBox * swayCheck = nullptr, * channelsCheck = nullptr, * cullCheck = nullptr, * slotFallbackCheck = nullptr;
+	QCheckBox * hlodFromNearCheck = nullptr;
+	QCheckBox * hlodPbrmCheck = nullptr;
+	QCheckBox * hlodAllQuestCheck = nullptr;
 	QCheckBox * simplifyCheck = nullptr;
 	QDoubleSpinBox * simplify8Spin = nullptr, * simplify16Spin = nullptr,
 		* simplify32Spin = nullptr, * simplifyErrorSpin = nullptr;

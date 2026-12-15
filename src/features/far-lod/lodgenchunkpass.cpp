@@ -7,6 +7,7 @@ BSD License - see nifskope.h
 #include "lodgenchunkpass.h"
 
 #include "esmdata.h"
+#include "hlodremesh.h"
 #include "lodgenparallel.h"
 #include "lodbfile.h"
 #include "lodgenlayout.h"
@@ -117,6 +118,7 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 
 	// THE NATIVE ORDERING.
 	LodgenNativeJournal * journal = journalNative ? lodgenNativeJournalBegin() : nullptr;
+	try {
 
 	if ( opts.wantBtr ) {
 		NifModel nif;
@@ -177,17 +179,153 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 			const QString btoDir = opts.btoScratchDir.isEmpty() ? opts.meshDir : opts.btoScratchDir;
 			const QString path = btoDir + QStringLiteral( "/" ) + stem + QStringLiteral( ".BTO" );
 			QByteArray bytes;
+			const bool willRemeshBto = ( object.hlodFromNear && job.dim >= 8 );
 			if ( serialise( nif, bytes ) ) {
 				if ( !opts.previewDir.isEmpty() ) {
 					// BTO shapes self-place: the preview copy IS the document
 					const QString pp = opts.previewDir + QStringLiteral( "/lodgen_preview_" )
 						+ stem + QStringLiteral( "_bto.nif" );
-					if ( writeBytes( pp, bytes, writer ) )
+					if ( writeBytes( pp, bytes, willRemeshBto ? nullptr : writer ) )
 						out.btoPreviewPath = pp;
 				}
-				out.btoSaved = writeBytes( path, bytes, writer );
+				// Wave 146: Synchronous write when hlodRemeshChunkFromBto will immediately read and
+				// overwrite `path` — prevents async LodgenWriter race (failed to load input NIF or
+				// stale raw BTO clobbering the remeshed output on multi-chunk parallel bakes!).
+				out.btoSaved = writeBytes( path, bytes, willRemeshBto ? nullptr : writer );
+				// Wave 94: free raw BTO NifModel DOM & serialized buffer BEFORE hlodRemeshChunkFromBto
+				// loads its own NifModel (saves 10-16 GB peak RAM on dense Boston chunks!).
+				nif.clear();
+				bytes.clear();
+				bytes.squeeze();
 				if ( out.btoSaved ) {
 					out.btoPath = path;
+					// Wave 85: for LOD8/LOD16/LOD32 (dim >= 8) with --hlod-from-near, replace the
+					// multi-shape BTO with a single watertight Hermite-QEF + Manifold-QEM + baked
+					// FO4 PBR atlas BTO (LOD4 stays on original tiling materials + 3D near trees!).
+					if ( object.hlodFromNear && job.dim >= 8 ) {
+						QString atlasBaseOut;
+						const QString normBto = QDir::cleanPath( path );
+						const int mIdx = normBto.indexOf( QLatin1String( "/meshes/" ), 0, Qt::CaseInsensitive );
+						if ( mIdx >= 0 ) {
+							atlasBaseOut = normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem;
+						} else if ( !opts.texDir.isEmpty() ) {
+							const QString normTex = QDir::cleanPath( opts.texDir );
+							const int tIdx = normTex.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
+							atlasBaseOut = ( tIdx >= 0 ? normTex.left( tIdx ) + QStringLiteral( "/textures/lod/" )
+								: normTex + QStringLiteral( "/lod/" ) ) + stem;
+						} else {
+							atlasBaseOut = QFileInfo( path ).absolutePath() + QStringLiteral( "/textures/lod/" ) + stem;
+						}
+						const QString remeshDataRoot = !object.dataRoot.isEmpty() ? object.dataRoot : opts.texDataRoot;
+						// Wave 116C: Build fast chunk LAND heightfield (dim*32+1 samples) so open-bottom buildings
+						// seal down to terrainZ(x,y) - skirtMargin and never leak exterior BFS or float over coarse BTR!
+						const int landN = job.dim * 32 + 1;
+						const float landOx = float( job.cx ) * 4096.0f;
+						const float landOy = float( job.cy ) * 4096.0f;
+						std::vector<float> landHgt( size_t( landN ) * size_t( landN ), 0.0f );
+						std::vector<quint8> landHas( size_t( landN ) * size_t( landN ), 0 );
+						bool anyLand = false;
+						if ( w.world ) {
+							EsmLand land;
+							for ( int lcy = 0; lcy < job.dim; lcy++ ) {
+								for ( int lcx = 0; lcx < job.dim; lcx++ ) {
+									if ( w.world->land( job.cx + lcx, job.cy + lcy, land ) ) {
+										anyLand = true;
+										for ( int row = 0; row < 33; row++ ) {
+											for ( int col = 0; col < 33; col++ ) {
+												const size_t li = size_t( lcy * 32 + row ) * size_t( landN ) + size_t( lcx * 32 + col );
+												landHgt[li] = land.heights[row][col];
+												landHas[li] = 1;
+											}
+										}
+									}
+								}
+							}
+						}
+						std::function<bool( float, float, float & )> terrainZFn;
+						if ( anyLand ) {
+							terrainZFn = [&]( float wx, float wy, float & outZ ) -> bool {
+								const float fx = ( wx - landOx ) * ( 1.0f / 128.0f );
+								const float fy = ( wy - landOy ) * ( 1.0f / 128.0f );
+								if ( !( fx >= 0.0f && fy >= 0.0f && fx <= float( landN - 1 ) && fy <= float( landN - 1 ) ) )
+									return false;
+								const int ix = std::min( landN - 2, std::max( 0, int( fx ) ) );
+								const int iy = std::min( landN - 2, std::max( 0, int( fy ) ) );
+								const size_t i00 = size_t( iy ) * size_t( landN ) + size_t( ix );
+								const size_t i10 = i00 + 1;
+								const size_t i01 = i00 + size_t( landN );
+								const size_t i11 = i01 + 1;
+								if ( !landHas[i00] || !landHas[i10] || !landHas[i01] || !landHas[i11] )
+									return false;
+								const float tx = fx - float( ix );
+								const float ty = fy - float( iy );
+								const float z0 = landHgt[i00] + ( landHgt[i10] - landHgt[i00] ) * tx;
+								const float z1 = landHgt[i01] + ( landHgt[i11] - landHgt[i01] ) * tx;
+								outZ = z0 + ( z1 - z0 ) * ty;
+								return true;
+							};
+						}
+						// Wave 138: Collect static exterior LIGH placements across [cx-1..cx+dim] x [cy-1..cy+dim] (+1-cell margin)
+						std::vector<HlodBakeLight> chunkLights;
+						if ( w.world ) {
+							QSet<quint32> seenLights;
+							auto collectLightRef = [&]( const EsmRefr & r ) {
+								if ( r.deleted || r.initiallyDisabled || !r.base )
+									return;
+								if ( std::memcmp( &r.baseType, "LIGH", 4 ) != 0 )
+									return;
+								if ( r.formID != 0 && seenLights.contains( r.formID ) )
+									return;
+								const EsmLight & L = w.world->light( r.base );
+								if ( !L.exists )
+									return;
+								// Skip Negative (0x10), OffByDefault (0x20), PortalStrict (0x2000)
+								if ( ( L.flags & ( 0x10U | 0x20U | 0x2000U ) ) != 0 )
+									return;
+								const float effRadius = ( r.hasRadius && r.radius > 0.0f ) ? r.radius : float( L.radius );
+								const float effFade = ( r.xligCount >= 2 && r.xlig[1] > 0.0f ) ? r.xlig[1] : L.fade;
+								if ( !std::isfinite( effRadius ) || effRadius < 64.0f
+									|| !std::isfinite( effFade ) || effFade <= 0.05f )
+									return;
+								if ( r.formID != 0 )
+									seenLights.insert( r.formID );
+								chunkLights.push_back( HlodBakeLight{
+									r.pos[0], r.pos[1], r.pos[2], effRadius,
+									float( L.color[0] ) / 255.0f, float( L.color[1] ) / 255.0f, float( L.color[2] ) / 255.0f,
+									effFade
+								} );
+							};
+							for ( int lcy = job.cy - 1; lcy <= job.cy + job.dim; lcy++ ) {
+								for ( int lcx = job.cx - 1; lcx <= job.cx + job.dim; lcx++ ) {
+									const QVector<EsmRefr> crefs = w.world->refrs( lcx, lcy );
+									for ( const EsmRefr & r : crefs )
+										collectLightRef( r );
+								}
+							}
+							const float pMinX = float( job.cx - 1 ) * 4096.0f;
+							const float pMinY = float( job.cy - 1 ) * 4096.0f;
+							const float pMaxX = float( job.cx + job.dim + 1 ) * 4096.0f;
+							const float pMaxY = float( job.cy + job.dim + 1 ) * 4096.0f;
+							const QVector<EsmRefr> prefs = w.world->persistentRefrsIn( pMinX, pMinY, pMaxX, pMaxY );
+							for ( const EsmRefr & r : prefs )
+								collectLightRef( r );
+						}
+						const float chunkWaterZ = w.world ? w.world->defaultWaterHeight() : -1e30f;
+						QString remeshRep, remeshErr;
+						if ( hlodRemeshChunkFromBto( path, atlasBaseOut, remeshDataRoot, QStringList(),
+							job.dim, &remeshRep, &remeshErr, terrainZFn, object.hlodPbrm, chunkLights, chunkWaterZ ) )
+						{
+							fprintf( stdout, "  %s: %s\n", stem.toLocal8Bit().constData(), remeshRep.toLocal8Bit().constData() );
+							fflush( stdout );
+							if ( !out.btoPreviewPath.isEmpty() ) {
+								QFile::remove( out.btoPreviewPath );
+								QFile::copy( path, out.btoPreviewPath );
+							}
+						} else {
+							fprintf( stderr, "warning: %s hlod-chunk-remesh skipped (%s); keeping raw BTO\n",
+								stem.toLocal8Bit().constData(), remeshErr.toLocal8Bit().constData() );
+						}
+					}
 					// THE MANIFEST IS A SIDECAR, not chunk data, and is written whatever the identity flag
 					// says: the texture arrays, the impostor card arrays, the shape merge and the far-ring cut
 					// all read it back, and gating it on identity took them with it.
@@ -199,6 +337,18 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 				}
 			}
 		}
+	}
+	} catch ( const std::exception & e ) {
+		const QString msg = QString::fromUtf8( e.what() );
+		fprintf( stderr, "error: %s runJob exception: %s\n", stem.toLocal8Bit().constData(), e.what() );
+		fflush( stderr );
+		if ( out.btoError.isEmpty() )
+			out.btoError = QStringLiteral( "exception: " ) + msg;
+	} catch ( ... ) {
+		fprintf( stderr, "error: %s runJob unknown exception\n", stem.toLocal8Bit().constData() );
+		fflush( stderr );
+		if ( out.btoError.isEmpty() )
+			out.btoError = QStringLiteral( "unknown exception in runJob" );
 	}
 
 	if ( journal ) {
@@ -795,6 +945,10 @@ QStringList lodgenIdentityDump( const LodgenChunkPassOptions & pass, const Lodge
 	add( "object.impostors", b( !o.impostorDir.isEmpty() ) );
 	add( "object.impostorFromLevel", n( o.impostorFromLevel ) );
 	add( "object.treesOnly", b( o.treesOnly ) );
+	if ( o.hlodFromNear ) {
+		add( "object.hlodFromNear", b( true ) );
+		add( "object.hlodNearMinRadius", f( o.hlodNearMinRadius ) );
+	}
 
 	cover( QStringLiteral( "cover." ), pass.cover );
 
@@ -839,6 +993,10 @@ QStringList lodgenIdentityDump( const LodgenChunkPassOptions & pass, const Lodge
 	add( "simplify.ratio32", f( x.simplify.ratio32 ) );
 	add( "simplify.errorWorld", f( x.simplify.errorWorld ) );
 	add( "simplify.minTris", n( x.simplify.minTris ) );
+	add( "simplify.hlodVisCull", b( x.simplify.hlodVisCull ) );
+	add( "simplify.hlodVisRes16", n( x.simplify.hlodVisRes16 ) );
+	add( "simplify.hlodVisRes32", n( x.simplify.hlodVisRes32 ) );
+	add( "simplify.hlodLockCreases", b( x.simplify.hlodLockCreases ) );
 	add( "vt.finestDim", n( x.vt.finestDim ) );
 	add( "vt.content", n( x.vt.content ) );
 	add( "vt.border", n( x.vt.border ) );
@@ -872,6 +1030,8 @@ QStringList lodgenIdentityDump( const LodgenChunkPassOptions & pass, const Lodge
 	add( "native.aggregateMin", n( x.aggMin ) );
 	add( "native.aggregateTile", n( x.aggTile ) );
 	add( "native.aggregateViews", n( x.aggViews ) );
+	if ( x.objectBased )
+		add( "native.objectBased", b( true ) );
 
 	QStringList more = x.more;
 	more.sort();

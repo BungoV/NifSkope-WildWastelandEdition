@@ -231,6 +231,15 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	}
 	m.shader = canon;
 
+	const QJsonValue bentVal = root.value( QStringLiteral( "hlodBentNormalInNormalBA" ) );
+	if ( !bentVal.isUndefined() && !bentVal.isNull() ) {
+		if ( !bentVal.isBool() ) {
+			m.error = QStringLiteral( "root member 'hlodBentNormalInNormalBA' must be Boolean" );
+			return m;
+		}
+		m.hlodBentNormalInNormalBA = bentVal.toBool();
+	}
+
 	const QJsonObject uv = root.value( QStringLiteral( "primaryUv" ) ).toObject();
 	QJsonObject vBase, vNorm, vRmaos, vEmis;
 	m.baseColor = pbrmSlot( uv, "primaryBaseColor", vBase, m.diagnostics );

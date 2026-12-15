@@ -2225,6 +2225,7 @@ bool Renderer::setupProgramPBRM( const NifModel * nif, Program * prog, Shape * m
 	prog->uni1f( "pbrAo", m.ao );
 	prog->uni1f( "pbrF0", specF0 );
 	prog->uni1f( "pbrNormalStrength", m.normalStrength );
+	prog->uni1b( "hasHlodBentNormalBA", m.hlodBentNormalInNormalBA );
 	prog->uni3f( "pbrEmissiveColor", m.emissiveRGB[0], m.emissiveRGB[1], m.emissiveRGB[2] );
 	prog->uni1f( "pbrEmissiveIntensity", m.emissiveIntensity );
 	// lane PBRR4 (docs s3.2 items 4, 7, 9): emission replace semantics, tint masks, composition

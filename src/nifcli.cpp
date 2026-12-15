@@ -24,6 +24,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/gi/rtddgi.h"		// lane RTXGI1: rtddgi
 #include "features/reflections/reflcensuscli.h"	// lane TOOLS1101: reflcensus
 #include "features/far-lod/farlightmap.h"	// lane FARLIGHTMAP1: farlightmap
+#include "features/far-lod/hlodremesh.h"	// Wave 80: hlod-remesh watertight outer-shell HLOD + PBR atlas baker
 #include "features/gi/proberelight.h"	// lane GPURELIGHT1: gpurelight
 #include "features/gi/probevolumes.h"	// lane VOLFIT1: volumes
 #include "features/gi/probevolcheck.h"	// lane VOLRAY1: volcheck
@@ -2915,6 +2916,13 @@ static QString gLgNearLibrary;
  *  (`--lodp-red N` = the gates' red controls). No plugin is read by any of
  *  the `--lodp*` modes. */
 static bool gLgPatchCharts = false;
+static bool gLgObjectBased = true;
+static QString gLgHlodPlanPath;
+static bool gLgHlodFromNear = false;
+static bool gLgHlodPbrm = false;
+static bool gLgHlodPbrmExplicit = false;
+static bool gLgHlodAllQuestStates = false;
+static float gLgHlodNearMinRadius = 192.0f;
 static QString gLgLodpBake, gLgLodpOut, gLgLodpVerify, gLgLodpFixture;
 static bool gLgLodpCensus = false, gLgLodpRegion = false;
 static int gLgLodpRed = 0, gLgLodpX0 = 0, gLgLodpY0 = 0, gLgLodpX1 = -1, gLgLodpY1 = -1;
@@ -4128,6 +4136,10 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		opts.cardAuxDiv = cardAuxDiv;
 		opts.treesOnly = treesOnly;
 		opts.slotFallback = slotFallback;
+		opts.hlodFromNear = gLgHlodFromNear;
+		opts.hlodPbrm = gLgHlodPbrm;
+		opts.hlodAllQuestStates = gLgHlodAllQuestStates;
+		opts.hlodNearMinRadius = gLgHlodNearMinRadius;
 		opts.dataRoot = dataRoot.isEmpty()
 			? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot;
 		NifModel nif;
@@ -4147,7 +4159,27 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			if ( mf.open( QIODevice::WriteOnly | QIODevice::Text ) )
 				mf.write( manifest.toUtf8() );
 		}
-		return saveNif( nif, outFile ) ? 0 : 1;
+		if ( !saveNif( nif, outFile ) )
+			return 1;
+		if ( opts.hlodFromNear && opts.dim >= 8 && !outFile.isEmpty() ) {
+			nif.clear();
+			const QFileInfo bfi( outFile );
+			const QString stem = bfi.completeBaseName();
+			const QString normBto = QDir::cleanPath( bfi.absoluteFilePath() );
+			const int mIdx = normBto.indexOf( QLatin1String( "/meshes/" ), 0, Qt::CaseInsensitive );
+			const QString atlasBaseOut = ( mIdx >= 0 )
+				? ( normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem )
+				: ( bfi.absolutePath() + QStringLiteral( "/textures/lod/" ) + stem );
+			QString remeshRep, remeshErr;
+			if ( hlodRemeshChunkFromBto( outFile, atlasBaseOut, opts.dataRoot, QStringList(),
+				opts.dim, &remeshRep, &remeshErr, {}, opts.hlodPbrm ) )
+			{
+				out() << "  " << remeshRep << Qt::endl;
+			} else {
+				err() << "warning: hlod-chunk-remesh skipped (" << remeshErr << "); keeping raw BTO" << Qt::endl;
+			}
+		}
+		return 0;
 	}
 	if ( !gLgTerrainPreview.isEmpty() ) {
 		EsmWorld pvWorld;
@@ -4277,6 +4309,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			lodgenNativeLodiV7Option( lodiV7 );
 			lodgenNativeScrappableOption( scrappable );
 			lodgenNativePatchChartsOption( gLgPatchCharts );
+			lodgenNativeObjectBasedOption( gLgObjectBased );
+			lodgenNativeHlodPlanOption( gLgHlodPlanPath );
 			lodgenNativeIdentityJoinOption( identityJoinLegacy, identityJoinGap );
 			lodgenNativeIdentityContactOption( identityJoinContact, occluderBuilding );
 			/* `--native` NAMES A MOD FOLDER from today (lane LAYOUT1,
@@ -4413,6 +4447,10 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			oopts.cardAuxDiv = cardAuxDiv;
 			oopts.treesOnly = treesOnly;
 			oopts.slotFallback = slotFallback;
+			oopts.hlodFromNear = gLgHlodFromNear;
+			oopts.hlodPbrm = gLgHlodPbrm;
+			oopts.hlodAllQuestStates = gLgHlodAllQuestStates;
+			oopts.hlodNearMinRadius = gLgHlodNearMinRadius;
 			oopts.dataRoot = dataRoot.isEmpty()
 				? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot;
 			pass.object = oopts;
@@ -4885,7 +4923,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			else
 				err() << "merge: " << merr << Qt::endl;
 		}
-		if ( simplify.enabled && !writtenBto.isEmpty() ) {
+		if ( simplify.enabled && !writtenBto.isEmpty() && !( gLgHlodFromNear && d >= 8 ) ) {
 			/* After the merge, because the proxy is the MERGED shape: the merge
 			 * has already made one shape per material, which is the cluster a
 			 * far ring wants one simplified mesh of. Ring 0 is never cut. */
@@ -7440,6 +7478,8 @@ int usage()
 	  << "  lodgen ... --native <dir> --lodi-v7\n"
 	  << "  lodgen ... --native <dir> --scrappable  (off by default; .lodi v9 instance bit 6)\n"
 	  << "  lodgen ... --native <dir> --patch-charts  (off by default; .lodo v8 patch-chart stream)\n"
+	  << "  lodgen ... --native <dir> --lod-mode object|cell  (object default: .lodi v14 clusters + PCMB; cell = legacy v13)\n"
+	  << "  lodgen ... --native <dir> --hlod-plan <json>  (object mode: emit merged-cluster HLOD plan JSON)\n"
 	  << "  lodgen --lodp <bake dir> <out dir>      place the .lodp patch sectors from a native bake\n"
 	  << "        [--lodp-census] [--lodp-region X0 Y0 X1 Y1]  measure only / limit to cells\n"
 	  << "  lodgen --lodp-verify <dir>              read every lodp_*.lodp back, every check on\n"
@@ -7623,6 +7663,14 @@ int usage()
 		  << "                                          chunk (-32,16) fill slot 2, so\n"
 		  << "                                          Sanctuary's ring 2 is empty\n"
 		  << "                                          without this or --impostors\n"
+		  << "  lodgen ... --terrain-region ... [--hlod-from-near] [--hlod-near-min-radius U]\n"
+		  << "         [--hlod-pbrm | --no-hlod-pbrm] [--hlod-all-quest-states]\n"
+		  << "                                          promote non-tree STAT/SCOL/DOOR near\n"
+		  << "                                          geometry (with XMSP/MODS swaps)\n"
+		  << "                                          into HLOD chunks, gated by world\n"
+		  << "                                          radius U (default 192u; 2x LOD16).\n"
+		  << "                                          Emits unified .pbrm v6 (_d/_n/_rmaos/_e)\n"
+		  << "                                          by default (--no-hlod-pbrm for legacy)\n"
 		  << "  lodgen ... --terrain-region ... [--atlas [--atlas-bc1]]\n"
 		  << "                                          --atlas-bc1 writes the diffuse\n"
 		  << "                                          sheet as DXT1 with one-bit alpha,\n"
@@ -8210,6 +8258,13 @@ int nifskopeCliMain( const QStringList & args )
 		err().flush();
 		return rc;
 	}
+	if ( cmd == QLatin1String( "hlod-remesh" ) ) {
+		if ( !initModelLayer() ) { err().flush(); return 1; }
+		const int rc = hlodRemeshCli( a );
+		out().flush();
+		err().flush();
+		return rc;
+	}
 	if ( cmd == QLatin1String( "probeplace" ) ) {
 		const int rc = probePlaceCli( a );
 		out().flush();
@@ -8596,6 +8651,7 @@ int nifskopeCliMain( const QStringList & args )
 	/* Far-ring proxies (lodgen.h). --no-simplify turns the pass off; the
 	 * three ratios and the error bound are per ring. Ring 0 is never cut. */
 	LodgenSimplifyOptions lgSimplify;
+	bool lgSimplify8Set = false, lgSimplify16Set = false, lgSimplify32Set = false;
 	QString lgDumpGeometry;
 	bool lgListCandidates = false;
 	// the divisor on an impostor's normal, mask and emissive sheets; 1 = none
@@ -9283,6 +9339,18 @@ int nifskopeCliMain( const QStringList & args )
 		 * of the plugin (src/esmdata.h, EsmScrapIndex). */
 		else if ( t == QLatin1String( "--scrappable" ) ) lgScrappable = true;
 		else if ( t == QLatin1String( "--patch-charts" ) ) gLgPatchCharts = true;
+		else if ( t == QLatin1String( "--lod-mode" ) ) {
+			const QString v = next().toLower();
+			if ( v == QLatin1String( "cell" ) ) {
+				gLgObjectBased = false;
+			} else if ( v == QLatin1String( "object" ) ) {
+				gLgObjectBased = true;
+			} else {
+				err() << "error: --lod-mode takes cell or object, not '" << v << "'" << Qt::endl;
+				return 2;
+			}
+		}
+		else if ( t == QLatin1String( "--hlod-plan" ) ) gLgHlodPlanPath = next();
 		else if ( t == QLatin1String( "--lodp" ) ) { gLgLodpBake = next(); if ( i + 1 < a.size() && !a[i + 1].startsWith( QLatin1String( "--" ) ) ) gLgLodpOut = next(); }
 		else if ( t == QLatin1String( "--lodp-census" ) ) gLgLodpCensus = true;
 		else if ( t == QLatin1String( "--lodp-verify" ) ) gLgLodpVerify = next();
@@ -9489,10 +9557,38 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--no-merge" ) ) lgMerge = false;
 		else if ( t == QLatin1String( "--atlas-bc1" ) ) lgAtlasBc1 = true;
 		else if ( t == QLatin1String( "--slot-fallback" ) ) lgSlotFallback = true;
+		else if ( t == QLatin1String( "--hlod-pbrm" ) ) {
+			gLgHlodPbrm = true;
+			gLgHlodPbrmExplicit = true;
+		}
+		else if ( t == QLatin1String( "--no-hlod-pbrm" ) ) {
+			gLgHlodPbrm = false;
+			gLgHlodPbrmExplicit = true;
+		}
+		else if ( t == QLatin1String( "--hlod-all-quest-states" ) )
+			gLgHlodAllQuestStates = true;
+		else if ( t == QLatin1String( "--hlod-from-near" ) ) {
+			gLgHlodFromNear = true;
+			if ( !gLgHlodPbrmExplicit )
+				gLgHlodPbrm = true;
+			if ( !lgSimplify8Set ) lgSimplify.ratio8 = 0.30f;
+			if ( !lgSimplify16Set ) lgSimplify.ratio16 = 0.12f;
+			if ( !lgSimplify32Set ) lgSimplify.ratio32 = 0.05f;
+		}
+		else if ( t == QLatin1String( "--hlod-near-min-radius" ) ) {
+			const QString sv = next();
+			bool ok = false;
+			const float v = sv.toFloat( &ok );
+			if ( !ok || !std::isfinite( v ) || v < 0.0f ) {
+				err() << "error: --hlod-near-min-radius must be a finite number >= 0, not '" << sv << "'" << Qt::endl;
+				return 2;
+			}
+			gLgHlodNearMinRadius = v;
+		}
 		else if ( t == QLatin1String( "--no-simplify" ) ) lgSimplify.enabled = false;
-		else if ( t == QLatin1String( "--simplify8" ) ) lgSimplify.ratio8 = next().toFloat();
-		else if ( t == QLatin1String( "--simplify16" ) ) lgSimplify.ratio16 = next().toFloat();
-		else if ( t == QLatin1String( "--simplify32" ) ) lgSimplify.ratio32 = next().toFloat();
+		else if ( t == QLatin1String( "--simplify8" ) ) { lgSimplify.ratio8 = next().toFloat(); lgSimplify8Set = true; }
+		else if ( t == QLatin1String( "--simplify16" ) ) { lgSimplify.ratio16 = next().toFloat(); lgSimplify16Set = true; }
+		else if ( t == QLatin1String( "--simplify32" ) ) { lgSimplify.ratio32 = next().toFloat(); lgSimplify32Set = true; }
 		else if ( t == QLatin1String( "--simplify-error" ) ) lgSimplify.errorWorld = next().toFloat();
 		else if ( t == QLatin1String( "--dump-geometry" ) ) lgDumpGeometry = next();
 		else if ( t == QLatin1String( "--list-impostor-candidates" ) ) lgListCandidates = true;

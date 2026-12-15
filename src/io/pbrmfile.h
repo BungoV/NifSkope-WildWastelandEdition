@@ -82,6 +82,8 @@ struct PbrmMaterial
 	bool overrideNormal = true;
 	bool heightInBlue = false;
 	bool curvatureInAlpha = false;
+	//! Unified .pbrm HLOD (Wave 141A/144A): BC7 _n.dds carries Tangent Normal (RG) + Ray-Traced Bent Normal (BA).
+	bool hlodBentNormalInNormalBA = false;
 	float cavitySpecOcclusion = 1.0f;
 	float roughness = 0.5f;
 	bool overrideRoughness = true;

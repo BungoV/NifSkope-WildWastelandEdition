@@ -524,6 +524,7 @@ HEADERS += \
 	src/features/far-lod/lodinative.h \
 	src/features/far-lod/lodtsheets.h \
 	src/features/far-lod/lodgenaggregate.h \
+	src/features/far-lod/hlodremesh.h \
 	src/nativeemit.h \
 	src/nearlib.h \
 	src/features/far-lod/watermark.h \
@@ -548,6 +549,7 @@ HEADERS += \
 	lib/json.hpp \
 	lib/meshlet.h \
 	lib/meshoptimizer/src/meshoptimizer.h \
+	lib/xatlas/xatlas.h \
 	lib/stb_image.h \
 	lib/stb_image_write.h \
 	lib/tiny_gltf.h \
@@ -904,6 +906,7 @@ SOURCES += \
 	src/features/far-lod/lodinative.cpp \
 	src/features/far-lod/lodtsheets.cpp \
 	src/features/far-lod/lodgenaggregate.cpp \
+	src/features/far-lod/hlodremesh.cpp \
 	src/nativeemit.cpp \
 	src/nearlib.cpp \
 	src/features/far-lod/watermark.cpp \
@@ -917,6 +920,7 @@ SOURCES += \
 	src/version.cpp \
 	lib/meshlet.cpp \
 	lib/meshoptimizer/src/clusterizer.cpp \
+	lib/xatlas/xatlas.cpp \
 	lib/meshoptimizer/src/meshletutils.cpp \
 	lib/meshoptimizer/src/simplifier.cpp \
 	lib/meshoptimizer/src/spatialorder.cpp \
