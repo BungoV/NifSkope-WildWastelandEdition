@@ -22,6 +22,21 @@ struct HlodBakeLight
 	float intensity = 1.0f;
 };
 
+/*! Wave 147: Global worldspace OBND density context for world-normalized adaptive Po2 atlas sizing
+ *  (both 1:1 square and 2:1 non-square rungs anchored to the densest & sparsest chunks on the map). */
+struct HlodWorldDensityCtx
+{
+	bool valid = false;
+	int dim = 8;
+	double worldMinArea = 0.0;    //!< Lowest non-trivial chunk weighted OBND area on map (u^2)
+	double worldMedArea = 0.0;    //!< Median non-trivial chunk weighted OBND area on map (u^2)
+	double worldMaxArea = 0.0;    //!< Densest chunk weighted OBND area on map (u^2)
+	double chunkArea = 0.0;       //!< This chunk's weighted OBND area (u^2)
+	int totalNonEmptyChunks = 0;  //!< Count of non-trivial dim x dim chunks across the worldspace
+	int maxChunkX = 0;            //!< Grid X of the densest chunk on the map (diagnostic)
+	int maxChunkY = 0;            //!< Grid Y of the densest chunk on the map (diagnostic)
+};
+
 /*! Options for the Wave 80 FO76-parity watertight outer-shell HLOD remesher
  *  and multi-threaded 3D BVH PBR atlas baker (`NifSkope -no-gui hlod-remesh`). */
 struct HlodRemeshOptions
@@ -59,7 +74,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const std::function<bool( float, float, float & )> & terrainZFn = {},
 	bool emitPbrm = false,
 	const std::vector<HlodBakeLight> & chunkLights = {},
-	float waterZ = -1e30f );
+	float waterZ = -1e30f,
+	const HlodWorldDensityCtx * worldDensity = nullptr );
 
 /*! CLI entry point for `NifSkope -no-gui hlod-remesh ...`. */
 int hlodRemeshCli( const QStringList & args );

@@ -4170,9 +4170,12 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			const QString atlasBaseOut = ( mIdx >= 0 )
 				? ( normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem )
 				: ( bfi.absolutePath() + QStringLiteral( "/textures/lod/" ) + stem );
+			const HlodWorldDensityCtx wdCtx = lodgenQueryWorldDensity( world, file,
+				worldspace ? worldspace : 0x3CU, opts.dim, chunkX, chunkY );
 			QString remeshRep, remeshErr;
 			if ( hlodRemeshChunkFromBto( outFile, atlasBaseOut, opts.dataRoot, QStringList(),
-				opts.dim, &remeshRep, &remeshErr, {}, opts.hlodPbrm ) )
+				opts.dim, &remeshRep, &remeshErr, {}, opts.hlodPbrm, {}, -1e30f,
+				wdCtx.valid ? &wdCtx : nullptr ) )
 			{
 				out() << "  " << remeshRep << Qt::endl;
 			} else {

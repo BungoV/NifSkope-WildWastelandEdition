@@ -25,12 +25,17 @@ BSD License - see nifskope.h
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSaveFile>
 #include <QSet>
 #include <QThread>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -311,9 +316,14 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 								collectLightRef( r );
 						}
 						const float chunkWaterZ = w.world ? w.world->defaultWaterHeight() : -1e30f;
+						HlodWorldDensityCtx wdCtx;
+						if ( w.world )
+							wdCtx = lodgenQueryWorldDensity( *w.world, opts.plugins, opts.worldspace,
+								job.dim, job.cx, job.cy );
 						QString remeshRep, remeshErr;
 						if ( hlodRemeshChunkFromBto( path, atlasBaseOut, remeshDataRoot, QStringList(),
-							job.dim, &remeshRep, &remeshErr, terrainZFn, object.hlodPbrm, chunkLights, chunkWaterZ ) )
+							job.dim, &remeshRep, &remeshErr, terrainZFn, object.hlodPbrm, chunkLights,
+							chunkWaterZ, wdCtx.valid ? &wdCtx : nullptr ) )
 						{
 							fprintf( stdout, "  %s: %s\n", stem.toLocal8Bit().constData(), remeshRep.toLocal8Bit().constData() );
 							fflush( stdout );
@@ -470,6 +480,307 @@ private:
 int lodgenLastPassWorkers() { return g_lastWorkers; }
 int lodgenLastPassJobs() { return g_lastJobs; }
 
+// Wave 147: Global worldspace OBND surface-area density cache (built ONCE per (plugins, worldspace)
+// so every LOD8/16/32 chunk — even a single-chunk bake — has exact [worldMin, worldMed, worldMax] context!).
+namespace
+{
+struct WorldDimDensitySummary
+{
+	bool valid = false;
+	double minArea = 0.0;
+	double medArea = 0.0;
+	double maxArea = 0.0;
+	int nonEmptyChunks = 0;
+	int maxChunkX = 0;
+	int maxChunkY = 0;
+};
+
+struct WorldCellDensityCache
+{
+	bool built = false;
+	int cellCount = 0;
+	qint64 surveyMs = 0;
+	QHash<QPair<int, int>, double> cellArea;
+	QHash<int, WorldDimDensitySummary> dimSummaries;
+};
+
+QMutex g_worldDensityMutex;
+QHash<QString, WorldCellDensityCache> g_worldDensityCache;
+
+int w147FloorDiv( int v, int d )
+{
+	const int q = v / d;
+	const int r = v % d;
+	return ( r != 0 && ( ( r < 0 ) != ( d < 0 ) ) ) ? ( q - 1 ) : q;
+}
+} // namespace
+
+HlodWorldDensityCtx lodgenQueryWorldDensity( const EsmWorld & world, const QString & pluginsKey,
+	quint32 worldspace, int dim, int chunkX, int chunkY )
+{
+	HlodWorldDensityCtx out;
+	if ( dim < 4 )
+		return out;
+	const int tierDim = ( dim >= 32 ) ? 32 : ( dim >= 16 ) ? 16 : ( dim >= 8 ) ? 8 : 4;
+	out.dim = tierDim;
+
+	QMutexLocker lock( &g_worldDensityMutex );
+	const QString wsKey = pluginsKey + QChar( '|' ) + QString::number( worldspace, 16 );
+	WorldCellDensityCache & entry = g_worldDensityCache[wsKey];
+	if ( !entry.built ) {
+		QElapsedTimer tSurvey;
+		tSurvey.start();
+		int minX = 0, minY = 0, maxX = -1, maxY = -1;
+		world.cellBounds( minX, minY, maxX, maxY );
+		if ( minX <= maxX && minY <= maxY ) {
+			minX = std::max( minX, -256 );
+			maxX = std::min( maxX,  256 );
+			minY = std::max( minY, -256 );
+			maxY = std::min( maxY,  256 );
+
+			QHash<quint32, double> baseWeightedArea;
+			auto evalBaseArea = [&]( quint32 baseId, quint32 baseType ) -> double {
+				const bool isStat = ( std::memcmp( &baseType, "STAT", 4 ) == 0 );
+				const bool isScol = ( std::memcmp( &baseType, "SCOL", 4 ) == 0 );
+				const bool isDoor = ( std::memcmp( &baseType, "DOOR", 4 ) == 0 );
+				const bool isOther = !isStat && !isScol && !isDoor
+					&& ( std::memcmp( &baseType, "ACTI", 4 ) == 0
+						|| std::memcmp( &baseType, "MSTT", 4 ) == 0
+						|| std::memcmp( &baseType, "CONT", 4 ) == 0
+						|| std::memcmp( &baseType, "FURN", 4 ) == 0 );
+				if ( !isStat && !isScol && !isDoor && !isOther )
+					return 0.0;
+				auto bit = baseWeightedArea.constFind( baseId );
+				if ( bit != baseWeightedArea.constEnd() )
+					return bit.value();
+
+				const EsmLodBase & lb = world.lodBase( baseId );
+				if ( ( lb.recordFlags & 0x00800000U ) != 0 || lb.waterType != 0 ) {
+					baseWeightedArea.insert( baseId, 0.0 );
+					return 0.0;
+				}
+				QString lo = lb.model.toLower();
+				lo.replace( QChar( '/' ), QChar( '\\' ) );
+				if ( !isScol && lo.isEmpty() ) {
+					baseWeightedArea.insert( baseId, 0.0 );
+					return 0.0;
+				}
+				// Exclude foliage/trees/plants, flat ground bridges, sky/backdrop/vista/water scum, markers,
+				// wires, and thin decals/banners (matches lodgen.cpp HLOD eligibility).
+				const bool excluded = lo.contains( QLatin1String( "\\trees\\" ) )
+					|| lo.contains( QLatin1String( "\\plants\\" ) )
+					|| lo.contains( QLatin1String( "sky\\" ) )
+					|| lo.contains( QLatin1String( "cloud" ) )
+					|| lo.contains( QLatin1String( "shadowoccluder" ) )
+					|| lo.contains( QLatin1String( "marshscum" ) )
+					|| lo.contains( QLatin1String( "\\water\\" ) )
+					|| lo.startsWith( QLatin1String( "water\\" ) )
+					|| lo.contains( QLatin1String( "backdrop" ) )
+					|| lo.contains( QLatin1String( "distantvista" ) )
+					|| lo.contains( QLatin1String( "borderregion" ) )
+					|| lo.contains( QLatin1String( "horizon" ) )
+					|| lo.contains( QLatin1String( "shrub" ) )
+					|| lo.contains( QLatin1String( "bush" ) )
+					|| lo.contains( QLatin1String( "fern" ) )
+					|| lo.contains( QLatin1String( "grass" ) )
+					|| lo.contains( QLatin1String( "hedge" ) )
+					|| lo.contains( QLatin1String( "vine" ) )
+					|| lo.contains( QLatin1String( "bramble" ) )
+					|| lo.contains( QLatin1String( "ivy" ) )
+					|| lo.contains( QLatin1String( "sidewalk" ) )
+					|| lo.contains( QLatin1String( "curb" ) )
+					|| lo.contains( QLatin1String( "plaza" ) )
+					|| lo.contains( QLatin1String( "pavement" ) )
+					|| lo.contains( QLatin1String( "asphalt" ) )
+					|| lo.contains( QLatin1String( "roadtrim" ) )
+					|| lo.contains( QLatin1String( "marker" ) )
+					|| lo.contains( QLatin1String( "wire" ) )
+					|| lo.contains( QLatin1String( "powerline" ) )
+					|| lo.contains( QLatin1String( "cablespline" ) )
+					|| lo.contains( QLatin1String( "bunting" ) )
+					|| lo.contains( QLatin1String( "flagswag" ) )
+					|| lo.contains( QLatin1String( "bannertriangles" ) )
+					|| lo.contains( QLatin1String( "halfcircleflag" ) )
+					|| lo.contains( QLatin1String( "banner" ) )
+					|| ( lo.contains( QLatin1String( "decal" ) ) && !lo.contains( QLatin1String( "nodecal" ) ) );
+				if ( excluded ) {
+					baseWeightedArea.insert( baseId, 0.0 );
+					return 0.0;
+				}
+				float bLo[3] = { 0, 0, 0 }, bHi[3] = { 0, 0, 0 };
+				if ( !world.objectBounds( baseId, bLo, bHi ) ) {
+					baseWeightedArea.insert( baseId, 0.0 );
+					return 0.0;
+				}
+				const double dx = std::max( 0.0, double( bHi[0] ) - double( bLo[0] ) );
+				const double dy = std::max( 0.0, double( bHi[1] ) - double( bLo[1] ) );
+				const double dz = std::max( 0.0, double( bHi[2] ) - double( bLo[2] ) );
+				const double rad = 0.5 * std::sqrt( dx * dx + dy * dy + dz * dz );
+				// Skip tiny clutter (<160u) and giant out-of-bounds sky/mountain backdrop meshes (>10000u rad = >285m)!
+				if ( ( !isDoor && rad < 160.0 ) || rad > 10000.0 ) {
+					baseWeightedArea.insert( baseId, 0.0 );
+					return 0.0;
+				}
+				const double boxArea = 2.0 * ( dx * dy + dy * dz + dz * dx );
+				// Match hlodremesh.cpp's packWeight priority: Arch = 1.0, Rock/Prop = 0.65^2 = 0.4225
+				const bool isRock = lo.contains( QLatin1String( "\\rocks\\" ) )
+					|| lo.contains( QLatin1String( "landscape\\rock" ) )
+					|| lo.contains( QLatin1String( "cliff" ) )
+					|| lo.contains( QLatin1String( "rubble" ) )
+					|| lo.contains( QLatin1String( "boulder" ) )
+					|| lo.contains( QLatin1String( "crater" ) );
+				const bool isArch = !isRock && ( isDoor || isScol
+					|| lo.contains( QLatin1String( "architecture" ) )
+					|| lo.contains( QLatin1String( "interiors" ) )
+					|| lo.contains( QLatin1String( "building" ) )
+					|| lo.contains( QLatin1String( "bridge" ) )
+					|| lo.contains( QLatin1String( "highway" ) )
+					|| lo.contains( QLatin1String( "overpass" ) )
+					|| lo.contains( QLatin1String( "skyway" ) )
+					|| lo.contains( QLatin1String( "industrial" ) )
+					|| lo.contains( QLatin1String( "vault" ) )
+					|| lo.contains( QLatin1String( "shack" ) )
+					|| lo.contains( QLatin1String( "house" ) )
+					|| lo.contains( QLatin1String( "warehouse" ) )
+					|| lo.contains( QLatin1String( "factory" ) )
+					|| lo.contains( QLatin1String( "tower" ) )
+					|| lo.contains( QLatin1String( "monument" ) )
+					|| lo.contains( QLatin1String( "stadium" ) )
+					|| lo.contains( QLatin1String( "castle" ) )
+					|| lo.contains( QLatin1String( "church" ) )
+					|| lo.contains( QLatin1String( "barn" ) )
+					|| lo.contains( QLatin1String( "subway" ) )
+					|| lo.contains( QLatin1String( "monorail" ) )
+					|| lo.contains( QLatin1String( "pier" ) )
+					|| lo.contains( QLatin1String( "ship" ) )
+					|| lo.contains( QLatin1String( "boat" ) )
+					|| lo.contains( QLatin1String( "airship" ) )
+					|| lo.contains( QLatin1String( "prydwen" ) )
+					|| lo.contains( QLatin1String( "dome" ) )
+					|| lo.contains( QLatin1String( "silo" ) )
+					|| lo.contains( QLatin1String( "dam" ) )
+					|| lo.contains( QLatin1String( "fort" ) ) );
+				const double weighted = boxArea * ( isArch ? 1.0 : 0.4225 );
+				baseWeightedArea.insert( baseId, weighted );
+				return weighted;
+			};
+
+			QSet<quint32> seenRefForms;
+			auto accumRef = [&]( const EsmRefr & r, int cellX, int cellY ) {
+				if ( r.deleted || r.initiallyDisabled || !r.base )
+					return;
+				if ( r.formID != 0 ) {
+					if ( seenRefForms.contains( r.formID ) )
+						return;
+					seenRefForms.insert( r.formID );
+				}
+				const double ba = evalBaseArea( r.base, r.baseType );
+				if ( ba <= 0.0 )
+					return;
+				const float sc = ( std::isfinite( r.scale ) && r.scale > 0.0f )
+					? qBound( 0.1f, r.scale, 10.0f ) : 1.0f;
+				entry.cellArea[qMakePair( cellX, cellY )] += ba * double( sc ) * double( sc );
+			};
+
+			for ( int cy = minY; cy <= maxY; cy++ ) {
+				for ( int cx = minX; cx <= maxX; cx++ ) {
+					if ( !world.hasCell( cx, cy ) )
+						continue;
+					entry.cellCount++;
+					const QVector<EsmRefr> crefs = world.refrs( cx, cy );
+					for ( const EsmRefr & r : crefs )
+						accumRef( r, cx, cy );
+				}
+			}
+			const QVector<EsmRefr> prefs = world.persistentRefrsIn(
+				float( minX ) * 4096.0f, float( minY ) * 4096.0f,
+				float( maxX + 1 ) * 4096.0f, float( maxY + 1 ) * 4096.0f );
+			for ( const EsmRefr & r : prefs ) {
+				const int rcx = int( std::floor( double( r.pos[0] ) / 4096.0 ) );
+				const int rcy = int( std::floor( double( r.pos[1] ) / 4096.0 ) );
+				if ( rcx >= minX && rcx <= maxX && rcy >= minY && rcy <= maxY )
+					accumRef( r, rcx, rcy );
+			}
+		}
+		entry.surveyMs = tSurvey.elapsed();
+		entry.built = true;
+	}
+
+	auto sit = entry.dimSummaries.find( tierDim );
+	if ( sit == entry.dimSummaries.end() ) {
+		WorldDimDensitySummary sum;
+		QHash<QPair<int, int>, double> chunkTotals;
+		for ( auto it = entry.cellArea.constBegin(); it != entry.cellArea.constEnd(); ++it ) {
+			const int bx = w147FloorDiv( it.key().first, tierDim ) * tierDim;
+			const int by = w147FloorDiv( it.key().second, tierDim ) * tierDim;
+			chunkTotals[qMakePair( bx, by )] += it.value();
+		}
+		std::vector<double> nonTrivialAreas;
+		std::vector<double> allAreas;
+		nonTrivialAreas.reserve( size_t( chunkTotals.size() ) );
+		allAreas.reserve( size_t( chunkTotals.size() ) );
+		double bestMax = 0.0;
+		int bestX = 0, bestY = 0;
+		for ( auto it = chunkTotals.constBegin(); it != chunkTotals.constEnd(); ++it ) {
+			const double a = it.value();
+			if ( a <= 0.0 )
+				continue;
+			allAreas.push_back( a );
+			if ( a >= 1.0e6 )
+				nonTrivialAreas.push_back( a );
+			if ( a > bestMax ) {
+				bestMax = a;
+				bestX = it.key().first;
+				bestY = it.key().second;
+			}
+		}
+		std::vector<double> & useAreas = nonTrivialAreas.empty() ? allAreas : nonTrivialAreas;
+		if ( !useAreas.empty() ) {
+			std::sort( useAreas.begin(), useAreas.end() );
+			// Use p99 on large maps (>= 20 chunks) so 1-3 out-of-bounds dev/test/backdrop cells (e.g. FO76 (-8,-64))
+			// cannot crush the whole playable map's resolution scale; on Commonwealth (94 chunks), p99 = index 93 = exact max (0,-8)!
+			const size_t maxIdx = ( useAreas.size() >= 20 )
+				? std::min( useAreas.size() - 1, ( useAreas.size() * 99 ) / 100 )
+				: ( useAreas.size() - 1 );
+			const double effMax = useAreas[maxIdx];
+			sum.valid = true;
+			sum.minArea = useAreas.front();
+			sum.medArea = useAreas[useAreas.size() / 2];
+			sum.maxArea = effMax;
+			sum.nonEmptyChunks = int( useAreas.size() );
+			sum.maxChunkX = bestX;
+			sum.maxChunkY = bestY;
+			fprintf( stdout, "lodgen: w147_world_density(dim=%d chunks=%d min=%.1fM med=%.1fM max=%.1fM raw_max=%.1fM max_chunk=(%d,%d) cells=%d ms=%lld)\n",
+				tierDim, sum.nonEmptyChunks, sum.minArea * 1e-6, sum.medArea * 1e-6, sum.maxArea * 1e-6, bestMax * 1e-6,
+				sum.maxChunkX, sum.maxChunkY, entry.cellCount, static_cast<long long>( entry.surveyMs ) );
+			fflush( stdout );
+		}
+		sit = entry.dimSummaries.insert( tierDim, sum );
+	}
+
+	const WorldDimDensitySummary & sum = sit.value();
+	if ( !sum.valid )
+		return out;
+
+	double thisChunkArea = 0.0;
+	for ( int dy = 0; dy < tierDim; dy++ ) {
+		for ( int dx = 0; dx < tierDim; dx++ ) {
+			auto cit = entry.cellArea.constFind( qMakePair( chunkX + dx, chunkY + dy ) );
+			if ( cit != entry.cellArea.constEnd() )
+				thisChunkArea += cit.value();
+		}
+	}
+	out.valid = true;
+	out.worldMinArea = sum.minArea;
+	out.worldMedArea = sum.medArea;
+	out.worldMaxArea = std::max( sum.maxArea, thisChunkArea );
+	out.chunkArea = thisChunkArea;
+	out.totalNonEmptyChunks = sum.nonEmptyChunks;
+	out.maxChunkX = sum.maxChunkX;
+	out.maxChunkY = sum.maxChunkY;
+	return out;
+}
+
 // THE `.BTO` DISPOSITION. Statics because the census line is one shared formatter with no argument list,
 // exactly as the thread counts above it are.
 static QString g_btoWhere;                 // the scratch directory, or empty
@@ -605,6 +916,18 @@ bool lodgenRunChunkPass( const QVector<LodgenChunkJob> & jobs,
 		// EVERY worker gets the WHOLE budget, not a share of it.
 		w->caches = lodgenCreateBakeCaches( opts.texBudgetBytes );
 		workers.push_back( std::move( w ) );
+	}
+
+	// Wave 147: Pre-warm the global worldspace OBND density survey ONCE on the main thread before workers fan out,
+	// so every LOD8/16/32 chunk knows [worldMin, worldMed, worldMax] across the entire map with zero worker contention.
+	if ( opts.wantBto && opts.object.hlodFromNear && !workers.empty() && workers[0]->world ) {
+		QSet<int> hlodDims;
+		for ( const LodgenChunkJob & j : jobs ) {
+			if ( j.dim >= 8 )
+				hlodDims.insert( j.dim );
+		}
+		for ( int d : hlodDims )
+			(void)lodgenQueryWorldDensity( *workers[0]->world, opts.plugins, opts.worldspace, d, 0, 0 );
 	}
 
 	std::vector<LodgenChunkOutcome> results( size_t( jobs.size() ) );

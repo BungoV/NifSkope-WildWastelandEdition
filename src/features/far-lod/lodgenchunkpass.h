@@ -7,6 +7,7 @@ BSD License - see nifskope.h
 #ifndef LODGENCHUNKPASS_H
 #define LODGENCHUNKPASS_H
 
+#include "hlodremesh.h"
 #include "lodgen.h"
 
 #include <QHash>
@@ -95,6 +96,12 @@ bool lodgenRunChunkPass( const QVector<LodgenChunkJob> & jobs,
 	const std::function<bool()> & cancelled,
 	qint64 * msMeshes, qint64 * msTextures, QString * error );
 
+/*! Wave 147: Query cached global worldspace OBND density context for `(pluginsKey, worldspace, dim, chunkX, chunkY)`.
+ *  Scans the worldspace ONCE per `(pluginsKey, worldspace)` (even for single-chunk bakes) so every chunk
+ *  receives exact `[worldMin, worldMed, worldMax]` context across the entire map. Thread-safe. */
+HlodWorldDensityCtx lodgenQueryWorldDensity( const EsmWorld & world, const QString & pluginsKey,
+	quint32 worldspace, int dim, int chunkX, int chunkY );
+
 //! Census: how many workers the last pass actually used, and how many jobs it ran.
 int lodgenLastPassWorkers();
 int lodgenLastPassJobs();
@@ -173,6 +180,7 @@ struct LodgenIdentityExtras
 	QString landmarksDigest;
 	bool aggregate = false;
 	int aggMin = 0, aggTile = 0, aggViews = 0;
+	bool objectBased = true;         //!< v14 `"Object-based"` mode (PCMB + cluster bounds, default ON)
 	QStringList more;           //!< further `key=value` lines a front end owns (sorted before use)
 };
 
