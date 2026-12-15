@@ -687,6 +687,8 @@ public:
 
 	//! The BSEffectShaderProperty the arc draws with, so a bake can reuse it.
 	QModelIndex shaderProperty() const { return QModelIndex( iShaderProp ); }
+	bool isVisible() const { return visible; }
+	QModelIndex shaderPropIndex() const { return QModelIndex( iShaderProp ); }
 };
 
 

@@ -41,6 +41,11 @@
 #include "features/vkframe/objcell_fo4effect_ps.spv.h"
 #include "features/vkframe/objcell_skybox_vs.spv.h"
 #include "features/vkframe/objcell_skybox_ps.spv.h"
+// Wave 150C.2: Single-NIF direct particle (twin 18) & procedural lightning bolt (twin 19)
+#include "features/vkframe/objpfx_direct_vs.spv.h"
+#include "features/vkframe/objpfx_direct_ps.spv.h"
+#include "features/vkframe/bolt_view_vs.spv.h"
+#include "features/vkframe/bolt_view_ps.spv.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -308,6 +313,7 @@ const char * opStage( std::uint32_t s )
 {
 	return s == VK_SHADER_STAGE_VERTEX_BIT ? "the vertex stage" : "the pixel stage";
 }
+void ouProgCacheReset();
 }  // namespace
 
 namespace WwVkPresent
@@ -318,6 +324,31 @@ bool spvReflect( const std::uint32_t * w, std::size_t n, SpvModule & out, std::s
 	if ( !w || n < 5 || w[0] != 0x07230203u ) {
 		why = "not SPIR-V";
 		return false;
+	}
+	// Wave 150C: cache reflected SPIR-V modules (avoids ~3,850 parses/frame of 188K-word modules in Cell View)
+	struct SpvCacheKey
+	{
+		const std::uint32_t * w;
+		std::size_t n;
+		std::uint32_t w0, wm, wl;
+		bool operator<( const SpvCacheKey & o ) const
+		{
+			if ( w != o.w ) return w < o.w;
+			if ( n != o.n ) return n < o.n;
+			if ( w0 != o.w0 ) return w0 < o.w0;
+			if ( wm != o.wm ) return wm < o.wm;
+			return wl < o.wl;
+		}
+	};
+	static std::mutex spvCacheMtx;
+	static std::map<SpvCacheKey, SpvModule> spvCache;
+	const SpvCacheKey spvKey { w, n, w[0], w[n / 2], w[n - 1] };
+	{
+		std::lock_guard<std::mutex> lk( spvCacheMtx );
+		if ( const auto cit = spvCache.find( spvKey ); cit != spvCache.end() ) {
+			out = cit->second;
+			return true;
+		}
 	}
 	struct Ty
 	{
@@ -542,6 +573,11 @@ bool spvReflect( const std::uint32_t * w, std::size_t n, SpvModule & out, std::s
 			return false;
 		}
 		out.binds.push_back( b );
+	}
+	{
+		std::lock_guard<std::mutex> lk( spvCacheMtx );
+		if ( spvCache.size() < 256 )
+			spvCache[spvKey] = out;
 	}
 	return true;
 }
@@ -1008,6 +1044,7 @@ int objBlPoolCount( std::size_t * bytes )
 
 void objBlPipeFree()
 {
+	ouProgCacheReset();
 	Op & O = opS();
 	if ( ( !O.made.empty() || !O.pools.empty() || !O.draws.empty() || !O.stand.empty() || O.zeroTexel.buf || O.fence || O.runFence || O.glDone
 		|| !O.smps.empty() || !O.texTwins.empty() || !O.texRetired.empty() || O.smpDsl || !O.stores.empty() || O.pfxDsl ) && vk().ok ) {
@@ -1226,15 +1263,54 @@ struct OuLocs
 	}
 };
 
-OuLocs ouLocs( WwVkPresent::GlProc gp, unsigned prog )
+struct OuBlockMeta
 {
+	bool ok = false;
+	int bind = -1;
+	std::string err;
+};
+
+struct OuProgCache
+{
+	void * ctx = nullptr;
+	std::map<unsigned, OuLocs> locs;
+	std::map<std::pair<unsigned, std::string>, OuBlockMeta> blocks;
+};
+
+OuProgCache & ouProgCache()
+{
+	static OuProgCache c;
+	void * cur = gl().ctx;
+	if ( c.ctx != cur ) {
+		c.locs.clear();
+		c.blocks.clear();
+		c.ctx = cur;
+	}
+	return c;
+}
+
+void ouProgCacheReset()
+{
+	OuProgCache & c = ouProgCache();
+	c.locs.clear();
+	c.blocks.clear();
+}
+
+const OuLocs & ouLocs( WwVkPresent::GlProc gp, unsigned prog )
+{
+	static const OuLocs kEmpty;
 	using IfaceIv = void( WINAPI * )( unsigned, unsigned, unsigned, int * );
 	using ResIv = void( WINAPI * )( unsigned, unsigned, unsigned, int, const unsigned *, int, int *, int * );
+	if ( ouReg().loc.empty() )
+		return kEmpty;
+	OuProgCache & cache = ouProgCache();
+	if ( const auto it = cache.locs.find( prog ); it != cache.locs.end() )
+		return it->second;
 	OuLocs o;
 	const auto iv = gp ? reinterpret_cast<IfaceIv>( gp( "glGetProgramInterfaceiv" ) ) : nullptr;
 	const auto rv = gp ? reinterpret_cast<ResIv>( gp( "glGetProgramResourceiv" ) ) : nullptr;
-	if ( !iv || !rv || ouReg().loc.empty() )
-		return o;
+	if ( !iv || !rv )
+		return kEmpty;
 	int n = 0, named = 0;
 	iv( prog, 0x92E1u, 0x92F5u, &n );  // UNIFORM, ACTIVE_RESOURCES
 	for ( int i = 0; i < n; i++ ) {
@@ -1262,7 +1338,7 @@ OuLocs ouLocs( WwVkPresent::GlProc gp, unsigned prog )
 		shIv( sh[i], 0x9552u, &spv );  // GL_SPIR_V_BINARY_ARB
 		o.nameless = spv != 0;
 	}
-	return o;
+	return cache.locs.emplace( prog, std::move( o ) ).first->second;
 }
 
 // a SPIR-V-linked program's block by build_spv.py's binding (BLOCKS): its index, or 0xFFFFFFFF
@@ -1302,7 +1378,7 @@ bool objBlLoose( GlProc gp, unsigned prog, const SpvBind & block, std::vector<st
 	OuGl g;
 	if ( !ouGl( gp, g, why ) )
 		return false;
-	const OuLocs al = ouLocs( gp, prog );
+	const OuLocs & al = ouLocs( gp, prog );
 	for ( const SpvMember & m : block.members ) {
 		st.members++;
 		bool viaReg = false;
@@ -1346,6 +1422,7 @@ int objBlLocsLoad( const std::string & file, std::string & why, int red )
 {
 	OuReg & r = ouReg();
 	r.loc.clear();
+	ouProgCacheReset();
 	r.red = red == 1 ? 1 : 0;
 	std::FILE * fp = std::fopen( file.c_str(), "rb" );
 	if ( !fp ) {
@@ -1372,35 +1449,50 @@ bool objBlBlock( GlProc gp, unsigned prog, const SpvBind & block, std::vector<st
 	OuGl g;
 	if ( !ouGl( gp, g, why ) )
 		return false;
-	unsigned idx = g.getUniformBlockIndex( prog, block.name.c_str() );
-	if ( idx == 0xFFFFFFFFu )
-		idx = ouBlockByBinding( gp, prog, block.name );  // linked from SPIR-V: no block names
-	if ( idx == 0xFFFFFFFFu ) {
-		why = "GL's program has no block " + block.name;
-		return false;
-	}
-	int bind = -1, size = 0;
-	g.getActiveUniformBlockiv( prog, idx, 0x8A3Fu, &bind );  // UNIFORM_BLOCK_BINDING
-	g.getActiveUniformBlockiv( prog, idx, 0x8A40u, &size );  // UNIFORM_BLOCK_DATA_SIZE
-	if ( std::uint32_t( size ) < block.bytes ) {
-		why = block.name + ": GL's block is " + std::to_string( size ) + " bytes, the module's " + std::to_string( block.bytes );
-		return false;
-	}
-	// every member GL keeps sits where the module reads it
-	for ( const SpvMember & m : block.members ) {
-		const std::string nm = m.count > 1 ? m.name + "[0]" : m.name;
-		const char * p = nm.c_str();
-		unsigned ui = 0xFFFFFFFFu;
-		g.getUniformIndices( prog, 1, &p, &ui );
-		if ( ui == 0xFFFFFFFFu )
-			continue;
-		int off = -1;
-		g.getActiveUniformsiv( prog, 1, &ui, 0x8A3Bu, &off );  // UNIFORM_OFFSET
-		if ( off != int( m.offset ) ) {
-			why = block.name + "." + m.name + ": GL's offset " + std::to_string( off ) + ", the module's " + std::to_string( m.offset );
-			return false;
+	OuProgCache & cache = ouProgCache();
+	const auto bkey = std::make_pair( prog, block.name );
+	auto bit = cache.blocks.find( bkey );
+	if ( bit == cache.blocks.end() ) {
+		OuBlockMeta meta;
+		unsigned idx = g.getUniformBlockIndex( prog, block.name.c_str() );
+		if ( idx == 0xFFFFFFFFu )
+			idx = ouBlockByBinding( gp, prog, block.name );  // linked from SPIR-V: no block names
+		if ( idx == 0xFFFFFFFFu ) {
+			meta.err = "GL's program has no block " + block.name;
+		} else {
+			int bind = -1, size = 0;
+			g.getActiveUniformBlockiv( prog, idx, 0x8A3Fu, &bind );  // UNIFORM_BLOCK_BINDING
+			g.getActiveUniformBlockiv( prog, idx, 0x8A40u, &size );  // UNIFORM_BLOCK_DATA_SIZE
+			if ( std::uint32_t( size ) < block.bytes ) {
+				meta.err = block.name + ": GL's block is " + std::to_string( size ) + " bytes, the module's " + std::to_string( block.bytes );
+			} else {
+				meta.ok = true;
+				meta.bind = bind;
+				// every member GL keeps sits where the module reads it
+				for ( const SpvMember & m : block.members ) {
+					const std::string nm = m.count > 1 ? m.name + "[0]" : m.name;
+					const char * p = nm.c_str();
+					unsigned ui = 0xFFFFFFFFu;
+					g.getUniformIndices( prog, 1, &p, &ui );
+					if ( ui == 0xFFFFFFFFu )
+						continue;
+					int off = -1;
+					g.getActiveUniformsiv( prog, 1, &ui, 0x8A3Bu, &off );  // UNIFORM_OFFSET
+					if ( off != int( m.offset ) ) {
+						meta.ok = false;
+						meta.err = block.name + "." + m.name + ": GL's offset " + std::to_string( off ) + ", the module's " + std::to_string( m.offset );
+						break;
+					}
+				}
+			}
 		}
+		bit = cache.blocks.emplace( bkey, std::move( meta ) ).first;
 	}
+	if ( !bit->second.ok ) {
+		why = bit->second.err;
+		return false;
+	}
+	const int bind = bit->second.bind;
 	const unsigned at = unsigned( bind + ( red == 1 ? 1 : 0 ) );
 	int buf = 0;
 	long long start = 0, range = 0;
@@ -1432,7 +1524,7 @@ bool objBlTextures( GlProc gp, unsigned prog, const SpvModule & m, std::vector<O
 			images[b.name] = &b;
 	int active = 0;
 	g.getIntegerv( 0x84E0u, &active );  // ACTIVE_TEXTURE
-	const OuLocs al = ouLocs( gp, prog );
+	const OuLocs & al = ouLocs( gp, prog );
 	for ( const SpvBind & b : m.binds ) {
 		if ( b.set != 0 || b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER )
 			continue;
@@ -1614,7 +1706,8 @@ static bool objCopyTwinName( const std::string & n, int twin )
 	// lane VKFLIGHT12: the frame inputs the flight's opaque pass refused ("no twin"): image space (LUT, bloom), aerial perspective,
 	// contact shadows, refraction, the water-info tables, the land LOD arrays (the env cube: objCubeCopyTwin)
 	static const char * const kFrame[] = { "cellIsLut", "cellIsBloom", "atApTex", "ussContactMap", "RefractionSrc", "waterInfoIndex",
-		"waterInfoAtlas", "waterInfoBodies", "LandLodDiff", "LandLodOuter", "LandLodNoise", "LandLodDetail" };
+		"waterInfoAtlas", "waterInfoBodies", "LandLodDiff", "LandLodOuter", "LandLodNoise", "LandLodDetail",
+		"volTile", "volAirRainMap", "cellSsgi", "GreyscaleMap" };
 	for ( const char * k : kFrame )
 		if ( n == k )
 			return true;
@@ -1699,6 +1792,13 @@ bool objBlBindUnits(GlProc gp, unsigned prog, ObjBlDraw & d, ObjBlBindStat & st,
 {
 	const std::uint32_t * words[2] = { d.vs, d.ps };
 	const std::size_t counts[2] = { d.vsWords, d.psWords };
+	// Wave 150C: defer glCopyImageSubData copy-twins until after all bindings are validated so refused draws do 0 copies
+	struct PendingCopy
+	{
+		ObjBlTexUnit u;
+		bool isCube = false;
+	};
+	std::vector<PendingCopy> pendingCopies;
 	for ( int m = 0; m < 2; m++ ) {
 		SpvModule mod;
 		if ( !spvReflect( words[m], counts[m], mod, why ) )
@@ -1775,45 +1875,17 @@ bool objBlBindUnits(GlProc gp, unsigned prog, ObjBlDraw & d, ObjBlBindStat & st,
 				st.twins++;
 				continue;
 			}
-			std::string w;
 			// lane VKWATER3: GL's own frame inputs (only the name table's: a material map stays a refusal) through copy twins
 			if ( !key && d.copyRed != 2 && objCopyTwinName( u.name, d.twin ) ) {
-				key = objCellCopyTwin( gp, u, d.copyRed, w );
-				if ( !key ) {
-					st.misfit++;
-					if ( st.misfitWhy.empty() )
-						st.misfitWhy = u.name + ": " + w;
-					continue;
-				}
-				st.copied++;
-				if ( !sharedFind( key ) ) {  // lane VKFLIGHT12: a BC copy twin (farTwin: 2D or 2D array)
-					const Shared * ft = farTwinFind( key );
-					if ( !ft || u.dim != 1 || bool( u.arrayed ) != ( ft->type == 2 ) ) {
-						st.misfit++;
-						if ( st.misfitWhy.empty() )
-							st.misfitWhy = u.name + ": its BC copy twin is no view of this binding";
-						continue;
-					}
-					d.images.emplace_back( u.binding, key );
-					st.shared++;
-					continue;
-				}
+				pendingCopies.push_back( { u, false } );
+				continue;
 			}
 			// lane VKOBJ5 round 5: the particles' CubeMap (a plain cube) through its plain-cube copy twin; lane VKFLIGHT12: every
 			// twin's CubeMap (the cell's env cube); Wave 150B: pbrm_default StudioCube & IrradianceMap
 			if ( !key && ( d.twin == kObjTwinPfx
 				|| ( ( u.name == "CubeMap" || u.name == "StudioCube" || u.name == "IrradianceMap" ) && d.copyRed != 2 ) )
 				&& u.dim == 3 && !u.arrayed ) {
-				key = objCubeCopyTwin( gp, u, w );
-				if ( !key ) {
-					st.misfit++;
-					if ( st.misfitWhy.empty() )
-						st.misfitWhy = u.name + ": " + w;
-					continue;
-				}
-				st.copied++;
-				d.images.emplace_back( u.binding, key );
-				st.shared++;
+				pendingCopies.push_back( { u, true } );
 				continue;
 			}
 			if ( !key ) {
@@ -1821,6 +1893,7 @@ bool objBlBindUnits(GlProc gp, unsigned prog, ObjBlDraw & d, ObjBlBindStat & st,
 				st.glOwnNames += ( st.glOwnNames.empty() ? "" : "," ) + u.name + ( u.elem ? "[" + std::to_string( u.elem ) + "]" : "" );  // lane VKOBJ5: named in the refusal
 				continue;
 			}
+			std::string w;
 			if ( !objBlSharedFits( key, u.dim, u.arrayed, w ) ) {
 				st.misfit++;
 				if ( st.misfitWhy.empty() )
@@ -1830,6 +1903,53 @@ bool objBlBindUnits(GlProc gp, unsigned prog, ObjBlDraw & d, ObjBlBindStat & st,
 			d.images.emplace_back( u.binding, key );
 			st.shared++;
 		}
+	}
+	if ( st.glOwn > 0 || st.misfit > 0 )
+		return true;
+	for ( const PendingCopy & pc : pendingCopies ) {
+		const ObjBlTexUnit & u = pc.u;
+		std::string w;
+		if ( pc.isCube ) {
+			const std::uintptr_t key = objCubeCopyTwin( gp, u, w );
+			if ( !key ) {
+				st.misfit++;
+				if ( st.misfitWhy.empty() )
+					st.misfitWhy = u.name + ": " + w;
+				break;
+			}
+			st.copied++;
+			d.images.emplace_back( u.binding, key );
+			st.shared++;
+			continue;
+		}
+		const std::uintptr_t key = objCellCopyTwin( gp, u, d.copyRed, w );
+		if ( !key ) {
+			st.misfit++;
+			if ( st.misfitWhy.empty() )
+				st.misfitWhy = u.name + ": " + w;
+			break;
+		}
+		st.copied++;
+		if ( !sharedFind( key ) ) {  // lane VKFLIGHT12: a BC copy twin (farTwin: 2D or 2D array)
+			const Shared * ft = farTwinFind( key );
+			if ( !ft || u.dim != 1 || bool( u.arrayed ) != ( ft->type == 2 ) ) {
+				st.misfit++;
+				if ( st.misfitWhy.empty() )
+					st.misfitWhy = u.name + ": its BC copy twin is no view of this binding";
+				break;
+			}
+			d.images.emplace_back( u.binding, key );
+			st.shared++;
+			continue;
+		}
+		if ( !objBlSharedFits( key, u.dim, u.arrayed, w ) ) {
+			st.misfit++;
+			if ( st.misfitWhy.empty() )
+				st.misfitWhy = u.name + ": " + w;
+			break;
+		}
+		d.images.emplace_back( u.binding, key );
+		st.shared++;
 	}
 	return true;
 }
@@ -3190,6 +3310,8 @@ void objCellVs( int twin, const std::uint32_t *& words, std::size_t & count )
 	case 14: words = vkframe_objcell_ob_vs_spv; count = sizeof( vkframe_objcell_ob_vs_spv ) / 4; return;
 	case 15: words = vkframe_objcell_def_vs_spv; count = sizeof( vkframe_objcell_def_vs_spv ) / 4; return;
 	case 17: words = vkframe_objcell_skybox_vs_spv; count = sizeof( vkframe_objcell_skybox_vs_spv ) / 4; return;
+	case 18: words = vkframe_objpfx_direct_vs_spv; count = sizeof( vkframe_objpfx_direct_vs_spv ) / 4; return;
+	case 19: words = vkframe_bolt_view_vs_spv; count = sizeof( vkframe_bolt_view_vs_spv ) / 4; return;
 	default: words = vkframe_objcell_vs_spv; count = sizeof( vkframe_objcell_vs_spv ) / 4; return;
 	}
 }
@@ -3222,6 +3344,8 @@ void objCellPs( int twin, bool rt, const std::uint32_t *& words, std::size_t & c
 	case 15: words = vkframe_objcell_def_ps_spv; count = sizeof( vkframe_objcell_def_ps_spv ) / 4; return;
 	case 16: words = vkframe_objcell_fo4effect_ps_spv; count = sizeof( vkframe_objcell_fo4effect_ps_spv ) / 4; return;
 	case 17: words = vkframe_objcell_skybox_ps_spv; count = sizeof( vkframe_objcell_skybox_ps_spv ) / 4; return;
+	case 18: words = vkframe_objpfx_direct_ps_spv; count = sizeof( vkframe_objpfx_direct_ps_spv ) / 4; return;
+	case 19: words = vkframe_bolt_view_ps_spv; count = sizeof( vkframe_bolt_view_ps_spv ) / 4; return;
 	default: words = vkframe_objcell_cell_ps_spv; count = sizeof( vkframe_objcell_cell_ps_spv ) / 4; return;
 	}
 }

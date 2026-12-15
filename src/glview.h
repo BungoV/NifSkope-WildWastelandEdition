@@ -38,7 +38,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "model/nifmodel.h"
 #include "cellcambounds.h"	// lane CAMGATE2: WwCamBounds::Keeper, the bounds gate's memo + write-back
 
-#include <QOpenGLWindow> // Inherited
+#include <QWindow> // Inherited (Wave 150C: retired QOpenGLWindow)
+#include <QOpenGLContext>
 #include <QByteArray>
 #include <QHash>
 #include <QPair>
@@ -62,7 +63,7 @@ void wwSetFramerateOverlay( bool on );
 
 
 //! The main [Viewport](@ref viewport_details) class
-class GLView final : public QOpenGLWindow
+class GLView final : public QWindow
 {
 	Q_OBJECT
 
@@ -72,6 +73,12 @@ public:
 	GLView( QWindow * parent );
 	~GLView();
 	QWidget * createWindowContainer( QWidget * parent );
+	QOpenGLContext * context() const { return glCtx; }
+	bool isValid() const { return vkPureMode ? ( handle() != nullptr ) : ( glCtx != nullptr && glCtx->isValid() ); }
+	void makeCurrent();
+	void doneCurrent();
+	qreal devicePixelRatioF() const { return devicePixelRatio(); }
+	bool isPureVulkanMode() const { return vkPureMode; }
 
 	//! One typed parameter of the generalized operator redo panel (Redo Panel
 	//! v2, MODELING_TOOLS_PLAN.md F0.a): floats/ints render as DragSpinBoxes,
@@ -642,8 +649,8 @@ public:
 
 	QModelIndex indexAt( const QPointF & p, bool shiftModifier = false );
 
-	/*! Wave 150B: Vulkan-aware framebuffer capture (uses WwVkPresent::readViewFrame when the Vulkan view is active,
-	 *  falling back to QOpenGLWindow::grabFramebuffer() only when Vulkan readback is unavailable). */
+	/*! Wave 150C: Vulkan-aware framebuffer capture (uses WwVkPresent::readViewFrame when the Vulkan view is active,
+	 *  falling back to an offscreen GL FBO only when Vulkan readback is unavailable). */
 	QImage grabFramebuffer();
 
 	/*! The scene rendered offscreen at 2^shift times the viewport size.
@@ -814,6 +821,7 @@ public slots:
 	void update_GL( [[maybe_unused]] int tmp ) { update(); }
 
 signals:
+	void frameSwapped();
 	void clicked( const QModelIndex & );
 	void paintUpdate();
 	void sceneTimeChanged( float t, float mn, float mx );
@@ -903,12 +911,13 @@ signals:
 
 protected:
 	//! Sets up the OpenGL rendering context, defines display lists, etc.
-	void initializeGL() override final;
+	void initializeGL();
 	//! Sets up the OpenGL viewport, projection, etc.
-	void resizeGL( int width, int height ) override final;
+	void resizeGL( int width, int height );
+	void exposeEvent( QExposeEvent * event ) override final;
 	void resizeEvent( QResizeEvent * event ) override final;
-	//! Renders the OpenGL scene.
-	void paintGL() override final;
+	//! Renders the scene.
+	void paintGL();
 	//! The editor overlays drawn after the frame (src/features/overlays/overlays.cpp).
 	void paintEditorOverlays( const Transform & viewTrans );
 	void glProjection( int x = -1, int y = -1 );
@@ -2169,6 +2178,12 @@ private slots:
 	void modelDestroyed();
 
 private:
+	bool ensureGlInitialized();
+	void paintFrameNow();
+	void paintFallback();
+	QOpenGLContext * glCtx = nullptr;
+	bool glInited = false;
+	bool vkPureMode = false;
 	QStringList draggedNifs;
 };
 
@@ -2177,7 +2192,7 @@ Q_DECLARE_OPERATORS_FOR_FLAGS( GLView::AnimationState )
 inline QOpenGLContext * GLView::pushGLContext()
 {
 	QOpenGLContext *	prvContext = QOpenGLContext::currentContext();
-	if ( context() != prvContext )
+	if ( context() && context() != prvContext )
 		makeCurrent();
 	return prvContext;
 }

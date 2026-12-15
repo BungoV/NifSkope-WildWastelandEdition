@@ -218,6 +218,9 @@ public:
 	bool wwBlendedAsDrawn() const;
 	//! the GPU applies the bone transforms to this shape (the caster pass skins it on the CPU)
 	bool wwGpuSkinned() const { return isSkinned && !transformRigid && !boneTransforms.empty(); }
+	//! Wave 150C: Pure-Vulkan scene bridge accessors (vertex-color flag & bone transforms for GPU skinning)
+	bool wwHasVertexColors() const { return hasVertexColors; }
+	const std::vector<FloatVector4> & wwBoneTransforms() const { return boneTransforms; }
 	//! lane FARDRAW1: the instanced far ring this shape draws, or null
 	const struct CellMeshInst * wwFarInstData() const { return wwFarInst.data(); }
 protected:

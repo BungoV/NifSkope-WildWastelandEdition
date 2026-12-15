@@ -245,6 +245,9 @@ public:
 	bool hasAlphaBlend() const { return alphaBlend; }
 	bool hasAlphaTest() const { return alphaTest; }
 	int alphaTestFunc() const { return alphaFunc; }	// lane TREELEAF1: -1 disabled, 4 >, 6 >= (glProperty's table)
+	GLenum alphaSourceFactor() const { return alphaSrc; }
+	GLenum alphaDestFactor() const { return alphaDst; }
+	bool hasAlphaSort() const { return alphaSort; }
 
 	GLfloat alphaThreshold = 0;
 
@@ -272,6 +275,7 @@ public:
 
 	bool test() const { return depthTest; }
 	bool mask() const { return depthMask; }
+	GLenum depthFunction() const { return depthFunc; }
 
 	static void glProperty( ZBufferProperty * p );
 

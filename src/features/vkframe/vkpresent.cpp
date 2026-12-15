@@ -13,6 +13,7 @@
 #include "features/vkframe/vkpresent.h"
 #include "features/vkframe/vkedovl.h"   // Wave 150B: pure-Vulkan 3D editor overlays (vkedovl.inc)
 #include "features/vkframe/vkpick.h"    // Wave 150B.2: pure-Vulkan R32_UINT picking (vkpick.inc)
+#include "features/vkframe/vkobjmesh.h" // Wave 150C: pure-Vulkan 1.2 direct asset & scene renderer (vkobjmesh.inc)
 #include "features/gi/vkasyncrule.h"  // Wave 150B: unified device async compute family pick (pure header, no Qt/GL)
 #include "features/vkframe/vkobjtex.h"  // lane VKOBJ3: shutdown() lets the cache's BC twins go
 #include "features/vkframe/vkobjpipe.h"  // lane VKOBJ4: shutdown() frees the bl twins' pipelines
@@ -376,7 +377,7 @@ struct Chain
 	VkFormat format = VK_FORMAT_UNDEFINED;
 	VkExtent2D extent {};
 	VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-	bool vsync = false, rebuild = false;
+	bool vsync = false, rebuild = false, native = false;  // Wave 150C: native = pure-Vulkan zero-GL swapchain slots
 	std::vector<VkImage> images;
 	std::vector<VkSemaphore> renderDone;  // one per swapchain image (the present waits it)
 	Slot slot[kSlots];
@@ -412,6 +413,7 @@ struct ViewSlot
 struct View
 {
 	void * glCtx = nullptr;
+	bool native = false;     // Wave 150C: pure-Vulkan device-local view (zero GL_EXT_memory_object / QOpenGLContext)
 	int w = 0, h = 0, samples = 0;
 	GLuint fbo = 0;
 	ViewSlot slot[kViewSlots];
@@ -1362,7 +1364,7 @@ void dropAll( bool glAlive )
 	dropSig( c );
 	if ( v.ok ) {
 		v.vkDeviceWaitIdle( v.dev );
-		dropSlots( glAlive );
+		dropSlots( glAlive && !c.native );
 		dropSwap( false, nullptr );
 		if ( c.surface )
 			v.vkDestroySurfaceKHR( v.inst, c.surface, nullptr );
@@ -1550,6 +1552,64 @@ bool makeSlot( Slot & s, int w, int h, std::string & why )
 		return false;
 	}
 	return exportSem( s.glDone, s.glDoneGl, why ) && exportSem( s.vkDone, s.vkDoneGl, why );
+}
+
+// Wave 150C: pure-Vulkan device-local ring slot (zero GL_EXT_memory_object / GL_EXT_semaphore / GL context)
+bool makeSlotNative( Slot & s, int w, int h, std::string & why )
+{
+	Vk & v = vk();
+	VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ci.imageType = VK_IMAGE_TYPE_2D;
+	ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ci.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+	ci.mipLevels = 1;
+	ci.arrayLayers = 1;
+	ci.samples = VK_SAMPLE_COUNT_1_BIT;
+	ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+		| VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+	if ( v.vkCreateImage( v.dev, &ci, nullptr, &s.img ) != VK_SUCCESS ) {
+		why = "vkCreateImage (native ring image) failed";
+		return false;
+	}
+	VkMemoryRequirements r {};
+	v.vkGetImageMemoryRequirements( v.dev, s.img, &r );
+	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	ai.allocationSize = r.size;
+	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &s.mem ) != VK_SUCCESS
+		|| v.vkBindImageMemory( v.dev, s.img, s.mem, 0 ) != VK_SUCCESS ) {
+		why = "device memory (native ring image) failed";
+		return false;
+	}
+	VkSemaphoreCreateInfo si { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	if ( v.vkCreateSemaphore( v.dev, &si, nullptr, &s.acquired ) != VK_SUCCESS || v.vkCreateFence( v.dev, &fi, nullptr, &s.fence ) != VK_SUCCESS
+		|| v.vkAllocateCommandBuffers( v.dev, &cai, &s.cmd ) != VK_SUCCESS ) {
+		why = "native ring slot semaphore / fence / command buffer failed";
+		return false;
+	}
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	v.vkBeginCommandBuffer( s.cmd, &bi );
+	VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = s.img;
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	v.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+	v.vkEndCommandBuffer( s.cmd );
+	if ( !oneShot( s.cmd, s.fence ) ) {
+		why = "initial layout transition (native ring image) failed";
+		return false;
+	}
+	s.glWaited = true;
+	return true;
 }
 
 // lane VKAIR9: a gate-only red (tests/vkframe/slice3d.cpp), never set by the app: 3D images made without 2D_ARRAY_COMPATIBLE
@@ -1872,11 +1932,13 @@ void dropView( bool glAlive )
 	toneFbsDrop();
 	taaFbsDrop();
 	WwVkPresent::edOvlFree();
+	WwVkPresent::directFbsDrop();
+	const bool glClean = glAlive && !V.native;
 	bool sharedMoved = false;
 	for ( ViewSlot & s : V.slot ) {
 		sharedMoved = shareds().erase( reinterpret_cast<std::uintptr_t>( &s.color ) ) > 0 || sharedMoved;
 		sharedMoved = shareds().erase( reinterpret_cast<std::uintptr_t>( &s.ds ) ) > 0 || sharedMoved;
-		if ( glAlive ) {
+		if ( glClean ) {
 			for ( GLuint * t : { &s.colorTex, &s.dsTex } )
 				if ( *t )
 					g.deleteTextures( 1, t );
@@ -1897,9 +1959,10 @@ void dropView( bool glAlive )
 	}
 	if ( sharedMoved )
 		sharedGen()++;
-	if ( glAlive && V.fbo )
+	if ( glClean && V.fbo )
 		g.deleteFramebuffers( 1, &V.fbo );
 	V.fbo = 0;
+	V.native = false;
 	V.w = V.h = V.samples = 0;
 	V.cur = -1;
 	V.lastSlot = -1;
@@ -1916,11 +1979,12 @@ bool makeView( int w, int h, int samples, std::string & why )
 	const double t0 = nowMs();
 	drain();
 	v.vkDeviceWaitIdle( v.dev );
-	dropView( V.glCtx == g.ctx );
+	dropView( !V.native && V.glCtx == g.ctx );
 	if ( samples > 1 && !g.texStorageMem2DMultisample ) {
 		why = "no glTexStorageMem2DMultisampleEXT";
 		return false;
 	}
+	V.native = false;
 	V.glCtx = g.ctx;
 	for ( ViewSlot & s : V.slot ) {
 		if ( !makeShared( s.color, s.colorMem, s.colorTex, s.colorObj, VK_FORMAT_R8G8B8A8_UNORM, kRgba8, samples, w, h, false, V.mb, why )
@@ -1985,6 +2049,141 @@ bool makeView( int w, int h, int samples, std::string & why )
 		sd.attView = s.dsView;
 		sd.tex = s.dsTex;
 		sd.glCtx = V.glCtx;
+		sd.w = w;
+		sd.h = h;
+		sd.samples = samples;
+		sd.glFmt = kDepth24Stencil8;
+		sd.fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+		shareds()[reinterpret_cast<std::uintptr_t>( &s.ds )] = sd;
+	}
+	sharedGen()++;
+	V.makeMs = nowMs() - t0;
+	V.gen++;
+	return true;
+}
+
+// Wave 150C: pure-Vulkan device-local image (GENERAL layout, zero Win32 export / GL_EXT_memory_object)
+bool makeImageNative( VkImage & img, VkDeviceMemory & mem, VkFormat fmt, int samples, int w, int h, bool depth,
+	double & mb, std::string & why )
+{
+	Vk & v = vk();
+	VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ci.imageType = VK_IMAGE_TYPE_2D;
+	ci.format = fmt;
+	ci.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+	ci.mipLevels = 1;
+	ci.arrayLayers = 1;
+	ci.samples = VkSampleCountFlagBits( samples );
+	ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ci.usage = depth
+		? ( VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+			| VK_IMAGE_USAGE_SAMPLED_BIT )
+		: ( VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+			| VK_IMAGE_USAGE_SAMPLED_BIT | ( samples == 1 ? VkImageUsageFlags( VK_IMAGE_USAGE_STORAGE_BIT ) : VkImageUsageFlags( 0 ) ) );
+	if ( v.vkCreateImage( v.dev, &ci, nullptr, &img ) != VK_SUCCESS ) {
+		why = "vkCreateImage (native view) failed";
+		return false;
+	}
+	VkMemoryRequirements r {};
+	v.vkGetImageMemoryRequirements( v.dev, img, &r );
+	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	ai.allocationSize = r.size;
+	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &mem ) != VK_SUCCESS
+		|| v.vkBindImageMemory( v.dev, img, mem, 0 ) != VK_SUCCESS ) {
+		why = "device memory (native view) failed";
+		return false;
+	}
+	mb += double( r.size ) / ( 1024.0 * 1024.0 );
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) != VK_SUCCESS || v.vkCreateFence( v.dev, &fi, nullptr, &fence ) != VK_SUCCESS ) {
+		if ( fence )
+			v.vkDestroyFence( v.dev, fence, nullptr );
+		if ( cmd )
+			v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+		why = "command buffer / fence (native view) failed";
+		return false;
+	}
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	v.vkBeginCommandBuffer( cmd, &bi );
+	VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = img;
+	b.subresourceRange = { VkImageAspectFlags( depth ? ( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VK_IMAGE_ASPECT_COLOR_BIT ),
+		0, 1, 0, 1 };
+	v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+	v.vkEndCommandBuffer( cmd );
+	const bool ok = oneShot( cmd, fence );
+	v.vkDestroyFence( v.dev, fence, nullptr );
+	v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+	if ( !ok ) {
+		why = "initial layout transition (native view) failed";
+		return false;
+	}
+	return true;
+}
+
+// Wave 150C: pure-Vulkan zero-GL ring of views (device-local RGBA8 + D24S8 + image views, zero GL interop)
+bool makeViewNative( int w, int h, int samples, std::string & why )
+{
+	Vk & v = vk();
+	View & V = view();
+	const double t0 = nowMs();
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	dropView( !V.native && gl().ok && V.glCtx == gl().ctx );
+	V.native = true;
+	V.glCtx = nullptr;
+	V.fbo = 0;
+	for ( ViewSlot & s : V.slot ) {
+		if ( !makeImageNative( s.color, s.colorMem, VK_FORMAT_R8G8B8A8_UNORM, samples, w, h, false, V.mb, why )
+			|| !makeImageNative( s.ds, s.dsMem, VK_FORMAT_D24_UNORM_S8_UINT, samples, w, h, true, V.mb, why ) ) {
+			dropView( false );
+			return false;
+		}
+		s.colorView = imageView( s.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
+		s.dsView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+		s.depthView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
+		if ( !s.colorView || !s.dsView || !s.depthView ) {
+			why = "vkCreateImageView (native view slot) failed";
+			dropView( false );
+			return false;
+		}
+	}
+	V.w = w;
+	V.h = h;
+	V.samples = samples;
+	for ( ViewSlot & s : V.slot ) {
+		Shared sc;
+		sc.borrowed = true;
+		sc.img = s.color;
+		sc.view = s.colorView;
+		sc.attView = VK_NULL_HANDLE;
+		sc.tex = 0;
+		sc.glCtx = nullptr;
+		sc.w = w;
+		sc.h = h;
+		sc.samples = samples;
+		sc.glFmt = kRgba8;
+		sc.fmt = VK_FORMAT_R8G8B8A8_UNORM;
+		shareds()[reinterpret_cast<std::uintptr_t>( &s.color )] = sc;
+
+		Shared sd;
+		sd.borrowed = true;
+		sd.img = s.ds;
+		sd.view = s.depthView;
+		sd.attView = s.dsView;
+		sd.tex = 0;
+		sd.glCtx = nullptr;
 		sd.w = w;
 		sd.h = h;
 		sd.samples = samples;
@@ -4073,11 +4272,12 @@ bool ensure( HWND parent, int w, int h, bool vsync, std::string & why )
 	Chain & c = ch();
 	Gl & g = gl();
 	void * ctx = g.ctx;
-	if ( c.parent && ( c.parent != parent || c.glCtx != ctx || !IsWindow( c.child ) ) )
-		dropAll( c.glCtx == ctx );
+	if ( c.parent && ( c.native || c.parent != parent || c.glCtx != ctx || !IsWindow( c.child ) ) )
+		dropAll( !c.native && c.glCtx == ctx );
 	if ( !c.child ) {
 		c.parent = parent;
 		c.glCtx = ctx;
+		c.native = false;
 		c.child = makeChild( parent, w, h );
 		if ( !c.child ) {
 			why = "the present child window was not made (error " + std::to_string( GetLastError() ) + ")";
@@ -4097,6 +4297,55 @@ bool ensure( HWND parent, int w, int h, bool vsync, std::string & why )
 		dropSlots( true );
 		for ( Slot & s : c.slot )
 			if ( !makeSlot( s, w, h, why ) )
+				return false;
+	}
+	c.w = w;
+	c.h = h;
+	if ( !c.surface ) {
+		VkWin32SurfaceCreateInfoKHR sci { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
+		sci.hinstance = GetModuleHandleW( nullptr );
+		sci.hwnd = c.child;
+		if ( v.vkCreateWin32SurfaceKHR( v.inst, &sci, nullptr, &c.surface ) != VK_SUCCESS ) {
+			why = "vkCreateWin32SurfaceKHR failed";
+			return false;
+		}
+	}
+	if ( !makeSwap( w, h, why ) )
+		return false;
+	c.rebuild = false;
+	return true;
+}
+
+// Wave 150C: pure-Vulkan zero-GL swapchain & ring setup (zero GL context, zero GL_EXT_memory_object / GL_EXT_semaphore)
+bool ensureNative( HWND parent, int w, int h, bool vsync, std::string & why )
+{
+	Vk & v = vk();
+	Chain & c = ch();
+	if ( c.parent && ( !c.native || c.parent != parent || !IsWindow( c.child ) ) )
+		dropAll( !c.native && gl().ok && c.glCtx == gl().ctx );
+	if ( !c.child ) {
+		c.parent = parent;
+		c.glCtx = nullptr;
+		c.native = true;
+		c.child = makeChild( parent, w, h );
+		if ( !c.child ) {
+			why = "the present child window was not made (error " + std::to_string( GetLastError() ) + ")";
+			return false;
+		}
+		c.rebuild = true;
+	}
+	if ( c.w != w || c.h != h || c.vsync != vsync || !c.swap )
+		c.rebuild = true;
+	if ( !c.rebuild )
+		return true;
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	SetWindowPos( c.child, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW );
+	c.vsync = vsync;
+	if ( c.w != w || c.h != h || !c.slot[0].img ) {
+		dropSlots( false );
+		for ( Slot & s : c.slot )
+			if ( !makeSlotNative( s, w, h, why ) )
 				return false;
 	}
 	c.w = w;
@@ -4173,11 +4422,11 @@ void shutdown()
 {
 	tone().deferred = false;  // lane VKPOST2: a deferred pass is dropped with its frame
 	if ( ch().parent || ch().child )
-		dropAll( gl().ok );
-	if ( view().glCtx ) {
+		dropAll( !ch().native && gl().ok );
+	if ( view().glCtx || view().native ) {
 		drain();
 		vk().vkDeviceWaitIdle( vk().dev );
-		dropView( gl().ok && view().glCtx == gl().ctx );
+		dropView( !view().native && gl().ok && view().glCtx == gl().ctx );
 	}
 	// round 11: the tone frame and the crossing's semaphores (GL's names); the pipelines and the LUT stay with the device
 	Tone & T = tone();
@@ -4196,6 +4445,7 @@ void shutdown()
 	objBlPipeFree();  // lane VKOBJ4: the bl twins' pipelines (their layouts name the table's)
 	WwVkPresent::edOvlFree();  // Wave 150B: pure-Vulkan 3D editor overlays
 	WwVkPresent::pickFree();   // Wave 150B.2: pure-Vulkan R32_UINT picking
+	WwVkPresent::directFree(); // Wave 150C: pure-Vulkan direct mesh/tex/scene renderer
 	ddgiFreeAll();  // lane VKFAR3: the DDGI atlas imports (bakert keeps its own buffer)
 	blFree();  // lane VKOBJ2: the bindless table's set and samplers (it holds the shared targets' views)
 	// lane VKSHARE1: the keyed shared targets (their owners see sharedTargetIs false and make GL's own again)
@@ -4247,7 +4497,7 @@ bool viewBegin( int w, int h, int samples, GlProc gp, std::string & why )
 		why = V.failWhy;
 		return false;
 	}
-	if ( V.w != w || V.h != h || V.samples != samples || !V.fbo || V.glCtx != g.ctx ) {
+	if ( V.native || V.w != w || V.h != h || V.samples != samples || !V.fbo || V.glCtx != g.ctx ) {
 		if ( !makeView( w, h, samples, why ) ) {
 			V.failWhy = why;
 			V.failW = w;
@@ -4283,6 +4533,52 @@ bool viewBegin( int w, int h, int samples, GlProc gp, std::string & why )
 	return true;
 }
 
+bool viewBeginNative( int w, int h, int samples, std::string & why )
+{
+	View & V = view();
+	V.cur = -1;
+	if ( w < 1 || h < 1 ) {
+		why = "the window has no area";
+		return false;
+	}
+	samples = std::max( samples, 1 );
+	if ( !makeDevice( why, true ) )
+		return false;
+	if ( !V.failWhy.empty() && V.failW == w && V.failH == h && V.failS == samples ) {
+		why = V.failWhy;
+		return false;
+	}
+	if ( !V.native || V.w != w || V.h != h || V.samples != samples || !V.slot[0].color ) {
+		if ( !makeViewNative( w, h, samples, why ) ) {
+			V.failWhy = why;
+			V.failW = w;
+			V.failH = h;
+			V.failS = samples;
+			return false;
+		}
+		V.failWhy.clear();
+	}
+	const int vs = int( V.frame++ % kViewSlots );
+	ViewSlot & s = V.slot[vs];
+	if ( s.reader >= 0 ) {
+		const double tw = nowMs();
+		waitSlot( s.reader );
+		Vk & v = vk();
+		Slot & p = ch().slot[s.reader];
+		const bool busy = p.pending && p.fence && v.vkGetFenceStatus( v.dev, p.fence ) != VK_SUCCESS;
+		V.busy += busy ? 1 : 0;
+		const bool done = fenceDone( p.fence, busy, "view native", why );
+		V.waitMs += nowMs() - tw;
+		if ( !done )
+			return false;
+		s.reader = -1;
+	}
+	s.resolved = false;
+	V.cur = vs;
+	V.lastSlot = vs;
+	return true;
+}
+
 bool readViewFrame( std::vector<std::uint8_t> & rgbaOut, int & wOut, int & hOut, std::string & why )
 {
 	rgbaOut.clear();
@@ -4301,12 +4597,14 @@ bool readViewFrame( std::vector<std::uint8_t> & rgbaOut, int & wOut, int & hOut,
 	}
 	if ( midFrame ) {
 		toneFlush( nullptr );
-		Gl & g = gl();
-		if ( g.ok && reinterpret_cast<void *>( wglGetCurrentContext() ) == g.ctx ) {
-			if ( g.finish )
-				g.finish();
-			else if ( g.flush )
-				g.flush();
+		if ( !V.native ) {
+			Gl & g = gl();
+			if ( g.ok && reinterpret_cast<void *>( wglGetCurrentContext() ) == g.ctx ) {
+				if ( g.finish )
+					g.finish();
+				else if ( g.flush )
+					g.flush();
+			}
 		}
 	}
 	drain();
@@ -4512,7 +4810,7 @@ ViewStat takeViewStat()
 {
 	View & V = view();
 	ViewStat s;
-	s.on = V.fbo != 0;
+	s.on = V.fbo != 0 || V.native;
 	s.w = V.w;
 	s.h = V.h;
 	s.samples = V.samples;
@@ -4530,11 +4828,11 @@ ViewStat takeViewStat()
 void viewDrop()
 {
 	View & V = view();
-	if ( !V.glCtx )
+	if ( !V.glCtx && !V.native )
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
-	dropView( gl().ok && V.glCtx == gl().ctx );
+	dropView( !V.native && gl().ok && V.glCtx == gl().ctx );
 }
 
 bool toneFrame( int w, int h, int samples, unsigned & color, unsigned & ds, std::string & why )
@@ -5648,6 +5946,86 @@ bool present( void * hwnd, int w, int h, bool vsync, GlProc gp, std::string & wh
 	st.dsa = g.blitNamedFramebuffer != nullptr;
 	st.busy = busy;
 	st.view = vs >= 0;
+	st.mode = modeName( c.mode );
+	st.images = int( c.images.size() );
+	st.w = int( c.extent.width );
+	st.h = int( c.extent.height );
+	return true;
+}
+
+bool presentNative( void * hwnd, int w, int h, bool vsync, std::string & why )
+{
+	const double t0 = nowMs();
+	if ( !hwnd || w < 1 || h < 1 ) {
+		why = "no window or zero size";
+		return false;
+	}
+	if ( !makeDevice( why, true ) )
+		return false;
+	Vk & v = vk();
+	if ( !v.hasSwapchain || !v.vkCreateWin32SurfaceKHR ) {
+		why = "the device lacks swapchain / win32 surface entry points";
+		return false;
+	}
+	if ( !ensureNative( reinterpret_cast<HWND>( hwnd ), w, h, vsync, why ) )
+		return false;
+	Chain & c = ch();
+	const int k = int( c.frame++ % kSlots );
+	Slot & s = c.slot[k];
+	const double tw = nowMs();
+	waitSlot( k );
+	const bool busy = s.pending && v.vkGetFenceStatus( v.dev, s.fence ) != VK_SUCCESS;
+	if ( !fenceDone( s.fence, busy, "present native", why ) )
+		return false;
+	const double waited = nowMs() - tw;
+	View & V = view();
+	const int vs = V.cur >= 0 && V.w == w && V.h == h ? V.cur : -1;
+	V.cur = -1;
+	if ( vs < 0 ) {
+		why = "no active native Vulkan view slot";
+		return false;
+	}
+	ovPresent( k, s.img, true );
+	V.slot[vs].reader = k;
+	V.slot[vs].resolved = false;
+	s.glWaited = true;
+	s.used = true;
+	Stat & st = stat();
+	const bool capture = c.capture != nullptr;
+	st.worker = !capture;
+	if ( st.worker ) {
+		Work j;
+		j.k = k;
+		j.w = w;
+		j.h = h;
+		j.sync = nullptr;
+		j.sem = 0;
+		j.tex = 0;
+		j.cpuWait = true;
+		j.vs = vs;
+		hand( j );
+	} else {
+		drain();
+		bool rebuild = false;
+		Split one;
+		const bool ok = vkPart( k, w, h, vs, why, rebuild, one );
+		if ( rebuild )
+			c.rebuild = true;
+		if ( !ok )
+			return false;
+	}
+	st.ms = nowMs() - t0;
+	st.waitMs = waited;
+	st.stateMs = 0.0;
+	st.blitMs = 0.0;
+	st.glMs = 0.0;
+	st.flushMs = 0.0;
+	st.sigWorker = false;
+	st.sigWait = true;
+	st.sigWhy.clear();
+	st.dsa = false;
+	st.busy = busy;
+	st.view = true;
 	st.mode = modeName( c.mode );
 	st.images = int( c.images.size() );
 	st.w = int( c.extent.width );
@@ -10322,6 +10700,7 @@ bool vkPart( int k, int w, int h, int vs, std::string & why, bool & rebuild, WwV
 	} else if ( vw ) {
 		src = vw->color;  // a single-sample view: the flipped blit reads it as it is
 		b[0].image = src;
+		srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	}
 	b[1] = b[0];
 	b[1].srcAccessMask = 0;
@@ -10450,7 +10829,7 @@ bool vkPart( int k, int w, int h, int vs, std::string & why, bool & rebuild, WwV
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QOpenGLPaintDevice>
-#include <QOpenGLWindow>
+#include <QWindow>
 #include <QDir>
 #include <QSettings>
 #include <QStandardPaths>
@@ -10529,10 +10908,10 @@ QImage & overlayImage()
 	return img;
 }
 
-QImage * overlayTarget( QOpenGLWindow * w, const QSize & size )
+QImage * overlayTarget( QWindow * w, const QSize & size )
 {
 	const int red = wwEnvInt( "WW_VKOVERLAY_RED" );
-	if ( red == 8 ) {
+	if ( red == 8 && !view().native ) {
 		overlayGl( "red WW_VKOVERLAY_RED=8" );
 		return nullptr;
 	}
@@ -10570,15 +10949,23 @@ void painterDone( QPaintDevice * pd )
 		std::uint32_t( red > 0 && red < 8 ? red : 0 ) );
 }
 
-QPaintDevice * painterTarget( QOpenGLWindow * w )
+QPaintDevice * painterTarget( QWindow * w )
 {
 	static std::unique_ptr<ViewPaintDevice> dev;
 	static QOpenGLContext * devCtx = nullptr;
-	if ( !viewFbo() )
-		return w;
-	const QSize size( view().w, view().h );
-	if ( QImage * img = overlayTarget( w, size ) )
-		return img;
+	const bool vkActive = viewFbo() != 0 || ( view().native && view().cur >= 0 );
+	const QSize size = vkActive
+		? QSize( view().w, view().h )
+		: QSize( std::max( int( w->width() * w->devicePixelRatio() + 0.5 ), 1 ),
+			std::max( int( w->height() * w->devicePixelRatio() + 0.5 ), 1 ) );
+	if ( vkActive ) {
+		if ( QImage * img = overlayTarget( w, size ) )
+			return img;
+		if ( view().native )
+			return nullptr;
+	}
+	if ( !QOpenGLContext::currentContext() )
+		return nullptr;
 	if ( !dev || dev->size() != size || devCtx != QOpenGLContext::currentContext() ) {
 		dev = std::make_unique<ViewPaintDevice>( size );
 		devCtx = QOpenGLContext::currentContext();
@@ -10825,7 +11212,7 @@ void precipSay( bool wanted, const char * glWhy )
 	qInfo().noquote() << line;
 }
 
-bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
+bool frame( QWindow * w, const std::function<void()> & paint, QOpenGLContext * glCtx )
 {
 	twinCopyEpoch()++;  // lane VKFLIGHT13: a new frame: the twins copy their GL inputs again
 	static QString said;
@@ -10854,7 +11241,8 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 	const bool on = wanted( off );
 	if ( !on ) {
 		if ( ch().child || viewMade ) {
-			w->makeCurrent();
+			if ( glCtx && glCtx->isValid() )
+				glCtx->makeCurrent( w );
 			shutdown();
 			viewMade = viewLast = false;
 		}
@@ -10865,10 +11253,11 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 	}
 	const qreal dpr = w->devicePixelRatio();
 	const QSize ds( int( w->width() * dpr + 0.5 ), int( w->height() * dpr + 0.5 ) );
-	if ( !w->isExposed() || !w->context() || ds.width() < 1 || ds.height() < 1 ) {
+	if ( !w->isExposed() || ds.width() < 1 || ds.height() < 1 ) {
 		viewLast = false;
 		return false;
 	}
+	const bool nativeMode = ( glCtx == nullptr );
 	const bool renderShot = wwEnvIsSet( "WW_RENDER_SHOT" ) || wwEnvIsSet( "WW_FRAME_SHOTS" );
 	if ( !baseSize.isValid() ) {
 		// Wave 150B: first valid expose goes straight to Vulkan without skipping frame 1 or waiting 500 ms
@@ -10876,44 +11265,66 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 		sizeAt = nowMs() - 1000.0;
 	} else if ( ds != baseSize ) {
 		baseSize = ds;
-		sizeAt = renderShot ? ( nowMs() - 1000.0 ) : nowMs();
-		if ( !renderShot ) {
-			viewLast = false;  // interactive resize: let QOpenGLWindow paint until size settles
+		sizeAt = ( renderShot || nativeMode ) ? ( nowMs() - 1000.0 ) : nowMs();
+		if ( !renderShot && !nativeMode ) {
+			viewLast = false;  // interactive resize: let GL fallback paint until size settles
 			return false;
 		}
 	}
-	w->makeCurrent();
-	/* round 10: the view on Vulkan once an interactive resize has held 500 ms (immediate on first expose & render shots) */
-	QString viewOff;
-	bool viewOn = viewWanted( viewOff );
-	if ( viewOn && !renderShot && nowMs() - sizeAt < 500.0 ) {
-		viewOn = false;
-		viewOff = QStringLiteral( "the size is still moving" );
-	}
-	if ( !viewOn && viewMade && viewOff != QStringLiteral( "the size is still moving" ) ) {
-		viewDrop();
-		viewMade = false;
-	}
-	if ( viewOn ) {
+	if ( nativeMode ) {
+		// Wave 150C: pure-Vulkan zero-GL path (no QOpenGLContext, no GL_EXT_memory_object / GL_EXT_semaphore)
 		std::string vwhy;
-		const int samples = std::max( w->context()->format().samples(), 1 );
-		viewOn = viewBegin( ds.width(), ds.height(), samples, qtProc, vwhy );
-		if ( viewOn )
-			viewMade = true;
-		else
-			viewOff = QStringLiteral( "refused: %1" ).arg( QString::fromStdString( vwhy ) );
-	}
-	if ( !viewOn && viewLast )
-		w->context()->functions()->glBindFramebuffer( GL_FRAMEBUFFER, 0 );
-	viewLast = viewOn;
-	viewWhy = viewOff;
-	paint();
-	std::string why;
-	if ( !present( reinterpret_cast<void *>( w->winId() ), ds.width(), ds.height(), wwVsyncOn(), qtProc, why ) ) {
-		say( QStringLiteral( "failed (%1): GL's SwapBuffers this frame" ).arg( QString::fromStdString( why ) ) );
-		viewRescue();
-		w->context()->swapBuffers( w );
-		return true;
+		const int samples = std::max( w->format().samples(), 1 );
+		if ( !viewBeginNative( ds.width(), ds.height(), samples, vwhy ) ) {
+			say( QStringLiteral( "native view failed (%1)" ).arg( QString::fromStdString( vwhy ) ) );
+			viewLast = false;
+			return false;
+		}
+		viewMade = viewLast = true;
+		viewWhy.clear();
+		paint();
+		std::string why;
+		if ( !presentNative( reinterpret_cast<void *>( w->winId() ), ds.width(), ds.height(), wwVsyncOn(), why ) ) {
+			say( QStringLiteral( "native present failed (%1)" ).arg( QString::fromStdString( why ) ) );
+			return false;
+		}
+	} else {
+		if ( !glCtx->makeCurrent( w ) ) {
+			viewLast = false;
+			return false;
+		}
+		/* round 10: the view on Vulkan once an interactive resize has held 500 ms (immediate on first expose & render shots) */
+		QString viewOff;
+		bool viewOn = viewWanted( viewOff );
+		if ( viewOn && !renderShot && nowMs() - sizeAt < 500.0 ) {
+			viewOn = false;
+			viewOff = QStringLiteral( "the size is still moving" );
+		}
+		if ( !viewOn && viewMade && viewOff != QStringLiteral( "the size is still moving" ) ) {
+			viewDrop();
+			viewMade = false;
+		}
+		if ( viewOn ) {
+			std::string vwhy;
+			const int samples = std::max( glCtx->format().samples(), 1 );
+			viewOn = viewBegin( ds.width(), ds.height(), samples, qtProc, vwhy );
+			if ( viewOn )
+				viewMade = true;
+			else
+				viewOff = QStringLiteral( "refused: %1" ).arg( QString::fromStdString( vwhy ) );
+		}
+		if ( !viewOn && viewLast )
+			glCtx->functions()->glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+		viewLast = viewOn;
+		viewWhy = viewOff;
+		paint();
+		std::string why;
+		if ( !present( reinterpret_cast<void *>( w->winId() ), ds.width(), ds.height(), wwVsyncOn(), qtProc, why ) ) {
+			say( QStringLiteral( "failed (%1): GL's SwapBuffers this frame" ).arg( QString::fromStdString( why ) ) );
+			viewRescue();
+			glCtx->swapBuffers( w );
+			return true;
+		}
 	}
 	routeWord() = last().view ? "vk view" : "vk present";
 	winView += last().view ? 1 : 0;
@@ -11097,3 +11508,4 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 #include "features/vkframe/vkairlamp.inc"  // lane VKAIR16: the air's stage 4, the lamp volume's walk (cellvolair.cpp vaPassInner)
 #include "features/vkframe/vkedovl.inc"    // Wave 150B: pure-Vulkan 3D editor overlays (lines, points, alpha tris)
 #include "features/vkframe/vkpick.inc"     // Wave 150B.2: pure-Vulkan R32_UINT picking (blocks, tris, verts, nodes, Havok)
+#include "features/vkframe/vkobjmesh.inc"  // Wave 150C: pure-Vulkan 1.2 direct asset & scene renderer

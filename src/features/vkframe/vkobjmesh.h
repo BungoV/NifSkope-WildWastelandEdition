@@ -1,0 +1,117 @@
+#pragma once
+
+/* Wave 150C: Pure-Vulkan 1.2 Direct Asset & Scene Renderer (zero OpenGL, zero Win32 interop).
+ * Uploads CPU meshes -> DEVICE_LOCAL VkBuffer, CPU DDS/RGBA/cubemap textures -> DEVICE_LOCAL VkImage,
+ * and renders Single-NIF / .BTO scenes in ONE single command buffer targeting view().slot[view().cur]. */
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace WwVkPresent
+{
+
+struct DirectMeshDesc
+{
+	const float * verts = nullptr;       // float3 (required)
+	const float * norms = nullptr;       // float3 (optional -> 0,0,1)
+	const float * colors = nullptr;      // float4 (optional -> 1,1,1,1)
+	const float * tangents = nullptr;    // float3 (optional -> 1,0,0)
+	const float * bitangents = nullptr;  // float3 (optional -> 0,1,0)
+	const float * uv0 = nullptr;         // float2 (optional -> 0,0)
+	const float * uv1 = nullptr;         // float2 (optional -> 0,0)
+	const float * boneWeights = nullptr; // float4 (optional -> 0,0,0,0)
+	const float * boneIdx = nullptr;     // float4 (optional -> 0,0,0,0)
+	std::size_t vertCount = 0;
+	const std::uint16_t * indices = nullptr;
+	std::size_t indexCount = 0;
+};
+
+struct DirectTexMip
+{
+	const void * data = nullptr;
+	std::size_t bytes = 0;
+	int w = 0;
+	int h = 0;
+};
+
+struct DirectUniformMember
+{
+	std::string name;
+	std::uint32_t offset = 0;
+	std::uint32_t size = 0;
+	std::uint32_t stride = 0;
+	std::uint32_t matStride = 0;
+	std::uint32_t rows = 1;
+	std::uint32_t cols = 1;
+	bool isFloat = true;
+};
+
+struct DirectTexBind
+{
+	std::string name;
+	std::uint64_t handle = 0;
+	std::uint8_t clampMode = 3; // 0=CLAMP_S_CLAMP_T, 1=CLAMP_S_WRAP_T, 2=WRAP_S_CLAMP_T, 3=WRAP_S_WRAP_T, 4=MIRRORED, 5=BORDER
+};
+
+struct DirectDraw
+{
+	int twin = 11;                       // 4 pbrm_default, 11 fo4_default, 12 f76, 13 sk, 14 ob, 15 default, 16 fo4_effect, 17 skybox, 18 particles_direct, 19 boltstrip
+	std::uint64_t meshHandle = 0;
+	std::uint32_t firstIndex = 0;
+	std::uint32_t indexCount = 0;        // 0 = full mesh indexCount
+
+	const void * globalUbo = nullptr;    // b0 GlobalUniforms (bound to both VS b0 and PS b0)
+	std::size_t globalBytes = 0;
+	const void * boneUbo = nullptr;      // skinningUniforms (optional)
+	std::size_t boneBytes = 0;
+	const void * vsLooseUbo = nullptr;   // VS b31 LooseUniforms (optional, packed via directLooseLayout)
+	std::size_t vsLooseBytes = 0;
+	const void * looseUbo = nullptr;     // PS b31 LooseUniforms (optional, packed via directLooseLayout)
+	std::size_t looseBytes = 0;
+
+	std::vector<DirectTexBind> textures; // shader sampler name -> directTexUpload handle + clamp mode
+
+	// Raster & blend state
+	bool twoSided = false;
+	bool depthTest = true;
+	bool depthWrite = true;
+	std::uint32_t depthFunc = 3;         // VkCompareOp (3 = VK_COMPARE_OP_LESS_OR_EQUAL)
+	bool depthBias = false;              // depthBiasConstantFactor = -1.0f, depthBiasSlopeFactor = -1.0f
+	bool blendOn = false;
+	std::uint32_t srcColor = 6;          // VK_BLEND_FACTOR_SRC_ALPHA
+	std::uint32_t dstColor = 7;          // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+	std::uint32_t srcAlpha = 1;          // VK_BLEND_FACTOR_ONE
+	std::uint32_t dstAlpha = 7;          // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+	bool useBlendConst = false;
+	float blendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	bool wireframe = false;
+	bool needsRefractionCopy = false;    // resolve/copy current color target into RefractionSrc before drawing
+};
+
+// Direct CPU -> DEVICE_LOCAL VkBuffer mesh cache (keyed by hash; 0 on failure)
+std::uint64_t directMeshUpload( std::uint64_t hash, const DirectMeshDesc & m, std::string & why );
+// Per-frame transient host-visible ring VB+IB (valid during current directBegin..directEnd; 0 on failure)
+std::uint64_t directMeshTransient( const DirectMeshDesc & m, std::string & why );
+void directMeshFreeAll();
+
+// Direct CPU -> DEVICE_LOCAL VkImage texture/cubemap cache (keyed by hash; 0 on failure)
+// swz[4]: 0=identity, 1=zero, 2=one, 3=R, 4=G, 5=B, 6=A (matches VkComponentSwizzle); nullptr = identity
+std::uint64_t directTexUpload( std::uint64_t hash, std::uint32_t vkFmt, int w, int h, int levels, bool isCube,
+	const DirectTexMip * mips, std::size_t mipCount, const std::uint8_t swz[4], bool skipSrgb, std::string & why );
+void directTexFreeAll();
+
+// Reflect PS (and optionally VS) b31 LooseUniforms layout for a Single-NIF twin (4, 11..17)
+bool directLooseLayout( int twin, std::vector<DirectUniformMember> & psMembers, std::uint32_t & psBytes,
+	std::vector<DirectUniformMember> * vsMembers = nullptr, std::uint32_t * vsBytes = nullptr );
+
+// Single-command-buffer pure-Vulkan scene pass targeting view().slot[view().cur]
+bool directBegin( const float clearRgba[4], std::string & why );
+void directDraw( const DirectDraw & d );
+bool directEnd( std::string & why );
+void directFbsDrop();
+void directFree();
+
+}  // namespace WwVkPresent

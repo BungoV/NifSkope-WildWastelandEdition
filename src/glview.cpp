@@ -39,6 +39,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/vkframe/vkpresent.h"	// lane VKFRAME1 PRESENT FIRST: the frame to the screen through a Vulkan swapchain
 #include "features/vkframe/vkedovl.h"	// Wave 150B.2: pure-Vulkan 3D editor overlays
 #include "features/vkframe/vkpick.h"	// Wave 150B.2: pure-Vulkan R32_UINT picking
+#include "features/vkframe/vkobjmesh.h"	// Wave 150C: pure-Vulkan direct mesh/scene renderer
+#include "features/vkframe/vkdirect_scene.h"	// Wave 150C.2: pure-Vulkan direct Single-NIF / .BTO scene bridge
 #include "features/near/cellbindless.h"	// lane EMPTY240 R3-4: the `near draws:` line's bindless and multi-draw verdict
 #include "features/ao/ao.h"	// lane EMPTY240 R3-4: and the depth prepass's note
 #include "wwflyfix.h"	// FLYFIX1's free-camera rules (their old way is a test twin now)
@@ -343,8 +345,29 @@ static void tlRegisterViewportShortcuts()
 void wwStartupMark( const char * stage );	// main.cpp (lane STARTSPEED1)
 
 GLView::GLView( QWindow * p )
-	: QOpenGLWindow( QOpenGLWindow::NoPartialUpdate, p )
+	: QWindow( p )
 {
+	// Wave 150C: default-ON Pure-Vulkan 1.2 for Single-NIF / .BTO (zero QOpenGLContext, zero GLSL compile).
+	// Opt-out via WW_VK_PURE=0 or WW_VKVIEW=0/red, or when launching directly into a Cell View (.wwcell / WW_CELL_OPEN).
+	bool pureBlocked = ( wwEnv( "WW_VK_PURE" ).trimmed() == "0"
+		|| wwEnv( "WW_VKVIEW" ).trimmed() == "0"
+		|| wwEnvInt( "WW_VKVIEW_RED" ) == 1
+		|| wwEnvInt( "WW_VKPRESENT_RED" ) == 1
+		|| wwEnvIsSet( "WW_CELL_OPEN" ) );
+	if ( !pureBlocked ) {
+		for ( const QString & a : QCoreApplication::arguments() ) {
+			if ( a.endsWith( QLatin1String( ".wwcell" ), Qt::CaseInsensitive )
+				|| a.compare( QLatin1String( "--cell" ), Qt::CaseInsensitive ) == 0 )
+			{
+				pureBlocked = true;
+				break;
+			}
+		}
+	}
+	vkPureMode = !pureBlocked;
+	// Keep OpenGLSurface capability on the native HWND (creates NO QOpenGLContext unless ensureGlInitialized() is called)
+	// so opening a Cell View dynamically inside a Pure-Vulkan window transitions seamlessly without recreating the HWND.
+	setSurfaceType( wwEnvInt( "WW_VK_PURE" ) == 1 ? QSurface::VulkanSurface : QSurface::OpenGLSurface );
 	tlRegisterViewportShortcuts();
 	wwStartupMark( "gl view: window + shortcuts" );	// lane STARTSPEED1: the GL view's sub-stages
 	QSettings settings;
@@ -385,7 +408,8 @@ GLView::GLView( QWindow * p )
 	}
 	fmt.setSamples( msaa );
 
-	GpuDriven::requestContext( fmt );	// lane GPUDRIVEN1: 4.6 core when the driver makes one (WW_GPUDRIVEN=0: 4.2)
+	if ( !vkPureMode )
+		GpuDriven::requestContext( fmt );	// lane GPUDRIVEN1: 4.6 core when the driver makes one (WW_GPUDRIVEN=0: 4.2)
 	wwStartupMark( "gl view: context probe" );
 
 	setFormat( fmt );
@@ -442,13 +466,121 @@ GLView::GLView( QWindow * p )
 
 GLView::~GLView()
 {
-	auto	prvContext = pushGLContext();
+	wwVkDirectSceneClearCache();
+	if ( glCtx && glCtx->isValid() ) {
+		auto	prvContext = pushGLContext();
 
-	flush();
-	delete textures;
-	delete scene;
+		flush();
+		delete textures;
+		delete scene;
 
-	popGLContext( prvContext );
+		popGLContext( prvContext );
+		glCtx->doneCurrent();
+	} else {
+		delete textures;
+		delete scene;
+	}
+	delete glCtx;
+	glCtx = nullptr;
+}
+
+bool GLView::ensureGlInitialized()
+{
+	if ( vkPureMode )
+		return false;
+	if ( !glCtx ) {
+		glCtx = new QOpenGLContext( this );
+		glCtx->setFormat( requestedFormat() );
+		if ( !glCtx->create() ) {
+			delete glCtx;
+			glCtx = nullptr;
+			return false;
+		}
+	}
+	if ( !glInited ) {
+		if ( !handle() )
+			create();
+		if ( !glCtx->makeCurrent( this ) )
+			return false;
+		glInited = true;
+		initializeGL();
+		const double p = devicePixelRatioF();
+		const int pw = std::max( int( p * width() + 0.5 ), 1 );
+		const int ph = std::max( int( p * height() + 0.5 ), 1 );
+		resizeGL( pw, ph );
+	}
+	return true;
+}
+
+void GLView::makeCurrent()
+{
+	if ( vkPureMode )
+		return;
+	if ( !glCtx ) {
+		glCtx = new QOpenGLContext( this );
+		glCtx->setFormat( requestedFormat() );
+		if ( !glCtx->create() ) {
+			delete glCtx;
+			glCtx = nullptr;
+			return;
+		}
+	}
+	if ( !handle() )
+		create();
+	if ( glCtx && glCtx->isValid() )
+		glCtx->makeCurrent( this );
+}
+
+void GLView::doneCurrent()
+{
+	if ( glCtx )
+		glCtx->doneCurrent();
+}
+
+void GLView::paintFallback()
+{
+	if ( !isExposed() || !ensureGlInitialized() || !glCtx || !glCtx->isValid() )
+		return;
+	if ( !glCtx->makeCurrent( this ) )
+		return;
+	paintGL();
+	glCtx->swapBuffers( this );
+	emit frameSwapped();
+}
+
+void GLView::paintFrameNow()
+{
+	if ( !isExposed() || width() < 1 || height() < 1 )
+		return;
+	if ( vkPureMode && scene && scene->nifModel
+		&& ( wwCellLightsFor( scene->nifModel ) || cellCamBoundsIsCell( model ) ) )
+	{
+		// Dynamic transition from Single-NIF Pure-Vulkan to Cell View hybrid Vulkan 1.2 pipeline
+		WwVkPresent::viewDrop();
+		wwVkDirectSceneClearCache();
+		WwVkPresent::directFree();
+		vkPureMode = false;
+	}
+	if ( vkPureMode ) {
+		// Wave 150C: pure-Vulkan zero-GL path (no QOpenGLContext created)
+		if ( WwVkPresent::frame( this, [this]() { paintGL(); }, nullptr ) )
+			emit frameSwapped();
+		return;
+	}
+	if ( !ensureGlInitialized() )
+		return;
+	if ( WwVkPresent::frame( this, [this]() { paintGL(); }, glCtx ) ) {
+		emit frameSwapped();
+		return;
+	}
+	paintFallback();
+}
+
+void GLView::exposeEvent( QExposeEvent * e )
+{
+	QWindow::exposeEvent( e );
+	if ( isExposed() )
+		paintFrameNow();
 }
 
 QWidget * GLView::createWindowContainer( QWidget * parent )
@@ -2981,8 +3113,15 @@ float	GLView::Settings::lineWidthSelect = 5.0f;
 float	GLView::Settings::zoomInScale = 0.95f;
 float	GLView::Settings::zoomOutScale = 1.0f / 0.95f;
 
+static int & wwPureSettingsGen()
+{
+	static int gen = 1;
+	return gen;
+}
+
 void GLView::updateSettings()
 {
+	wwPureSettingsGen()++;
 	QSettings settings;
 	settings.beginGroup( "Settings/Render" );
 
@@ -3113,9 +3252,11 @@ Color4 GLView::clearColor() const
 void GLView::setBackground( const Color4 & c )
 {
 	cfg.background = c;
-	auto prvContext = pushGLContext();
-	glClearColor( c.red(), c.green(), c.blue(), c.alpha() );
-	popGLContext( prvContext );
+	if ( !vkPureMode && isValid() ) {
+		auto prvContext = pushGLContext();
+		glClearColor( c.red(), c.green(), c.blue(), c.alpha() );
+		popGLContext( prvContext );
+	}
 }
 
 
@@ -3210,6 +3351,30 @@ void GLView::updateShaders()
 	scene->updateShaders();
 	popGLContext( prvContext );
 	update();
+}
+
+static Matrix4 wwComputePureProjection( Scene * scene, float axis, float sc, bool persp, double fovDeg,
+	double zoom, float dist, double aspect )
+{
+	BoundSphere bs = scene ? ( scene->view * scene->bounds() ) : BoundSphere();
+	if ( scene && scene->hasOption( Scene::ShowAxes ) )
+		bs |= BoundSphere( scene->view * Vector3(), axis );
+	const float bounds = std::max<float>( bs.radius, 1024.0f * sc );
+	GLdouble nr = std::fabs( bs.center[2] ) - bounds * 1.5;
+	GLdouble fr = std::fabs( bs.center[2] ) + bounds * 1.5;
+	const double asp = ( aspect > 1.0e-6 ) ? aspect : 1.0;
+	if ( persp ) {
+		if ( nr > fr )
+			std::swap( nr, fr );
+		nr = std::max<GLdouble>( nr, sc );
+		fr = std::max<GLdouble>( fr, nr + sc );
+		const GLdouble h2 = std::tan( fovDeg / 360.0 * M_PI ) * nr;
+		const GLdouble w2 = h2 * asp;
+		return Matrix4::fromFrustum( -w2, +w2, -h2, +h2, nr, fr );
+	}
+	const GLdouble h2 = dist / std::max( zoom, 1.0e-6 );
+	const GLdouble w2 = h2 * asp;
+	return Matrix4::fromOrtho( -w2, +w2, -h2, +h2, nr, fr );
 }
 
 void GLView::glProjection( [[maybe_unused]] int x, [[maybe_unused]] int y )
@@ -3861,7 +4026,7 @@ static void wwWallStart( GLView * v )
 	WwWall & w = wwWall();
 	if ( !w.connected ) {
 		w.connected = true;
-		QObject::connect( v, &QOpenGLWindow::frameSwapped, v, []() {
+		QObject::connect( v, &GLView::frameSwapped, v, []() {
 			wwWall().cur.swapAt = wwPaceNowS();
 			WwBetween::swapped();	// lane EMPTY240 R5-3
 		} );
@@ -4154,6 +4319,282 @@ void GLView::paintGL()
 	CellSpeed::Acc speedAcc( "frames painted (paintGL, with first-use uploads)" );
 	CellTexAhead::Frame texAheadFrame;   // a frame that loads no texture ends the read-ahead
 	wwPaintCounter++;
+	if ( vkPureMode && !glCtx ) {
+		// Wave 150C.2: complete zero-GL Pure-Vulkan 1.2 Single-NIF / .BTO paint path
+		struct WwPureFirstFrame {
+			bool first;
+			~WwPureFirstFrame() { if ( first ) wwStartupMark( "first frame" ); }
+		} wwPureFirstFrame{ wwPaintCounter == 1 };
+		QElapsedTimer wwPureClock;
+		wwPureClock.start();
+		updatePending = 0;
+
+		struct PureCleanViewMask {
+			QVector<QPair<Scene *, Scene::SceneOptions>> saved;
+			void add( Scene * s, bool on )
+			{
+				if ( !s )
+					return;
+				s->cleanView = on;
+				if ( !on )
+					return;
+				saved.append( { s, s->options } );
+				s->options = s->options & ~( Scene::ShowAxes | Scene::ShowGrid | Scene::ShowNodes | Scene::ShowCollision
+					| Scene::ShowConstraints | Scene::ShowMarkers );
+			}
+			~PureCleanViewMask() { for ( const auto & p : saved ) p.first->options = p.second; }
+		} pureCleanMask;
+		pureCleanMask.add( scene, cleanView );
+
+		if ( isDisabled || !scene )
+			return;
+
+		if ( doCompile ) [[unlikely]] {
+			if ( doCompile > 1 ) [[unlikely]] {
+				doCompile--;
+				update();
+				return;
+			}
+			isDisabled = true;
+			if ( textures && model )
+				textures->setNifFolder( model->getFolder() );
+			wwVkDirectSceneClearCache();
+			if ( model ) {
+				scene->make( model );
+				scene->transform( Transform(), scene->timeMin() );
+			}
+			axis = ( scene->bounds().radius <= 0 ) ? 1024.0 * scale() : scene->bounds().radius;
+			if ( scene->timeMin() != scene->timeMax() ) {
+				if ( time < scene->timeMin() || time > scene->timeMax() )
+					time = scene->timeMin();
+				emit sequencesUpdated();
+				announceSequenceCycle();
+			} else if ( scene->timeMax() == 0 ) {
+				emit sequencesDisabled( true );
+			}
+			emit sceneTimeChanged( time, scene->timeMin(), scene->timeMax() );
+			isDisabled = false;
+			doCompile = 0;
+			postCompileRepaints = 2;
+			wwFrameShotsArmed = true;
+		}
+
+		if ( doCenter ) {
+			setCenter();
+			doCenter = false;
+		}
+		if ( wwPin.active )
+			wwApplyCameraPinNow();
+
+		Transform viewTrans = viewTransform();
+		if ( gizmoMode != 0 || elemTransform || riggingWeightPaintMode || vertexPaintMode || segmentPaintMode )
+			scene->transformDirty = true;
+		applyWorkspaceSkeleton( viewTrans );
+		wwDoorLiveTick( scene, this );
+		wwCellWorldAnimFrame( scene, time );
+		scene->transform( viewTrans, time );
+
+		const int pw = pixelWidth > 0 ? pixelWidth : std::max( int( devicePixelRatioF() * width() + 0.5 ), 1 );
+		const int ph = pixelHeight > 0 ? pixelHeight : std::max( int( devicePixelRatioF() * height() + 0.5 ), 1 );
+		if ( ph > 0 )
+			aspect = GLdouble( pw ) / GLdouble( ph );
+
+		const bool isPersp = ( perspectiveMode || view == ViewWalk || wwPathActive );
+		const double fovDeg = wwPathActive ? double( wwPathFov ) : double( cfg.fov / Zoom );
+		const Matrix4 proj = wwComputePureProjection( scene, axis, scale(), isPersp, fovDeg, Zoom, Dist, aspect );
+
+		// Populate exact GlobalUniforms (zero GL calls — mirrors NifSkopeOpenGLContext::setViewTransform + paintGL)
+		NifSkopeOpenGLContext::GlobalUniforms globalUbo {};
+		{
+			const float * r = scene->view.rotation.data();
+			globalUbo.viewMatrix[0] = FloatVector4( r[0], r[3], r[6], 0.0f );
+			globalUbo.viewMatrix[1] = FloatVector4( r[1], r[4], r[7], 0.0f );
+			globalUbo.viewMatrix[2] = FloatVector4( r[2], r[5], r[8], 0.0f );
+
+			FloatVector4 m[3];
+			m[0] = FloatVector4::convertVector3( r );
+			m[1] = FloatVector4::convertVector3( r + 3 );
+			m[2] = FloatVector4::convertVector3( r + 6 );
+			if ( int( cfg.upAxis ) == 0 ) {
+				m[0].shuffleValues( 0xC9 );
+				m[1].shuffleValues( 0xC9 );
+				m[2].shuffleValues( 0xC9 );
+			} else if ( int( cfg.upAxis ) == 1 ) {
+				m[0].shuffleValues( 0xD2 );
+				m[1].shuffleValues( 0xD2 );
+				m[2].shuffleValues( 0xD2 );
+			}
+			const float r_c = float( std::cos( envMapRotation * float( 3.1415926536 / 180.0 ) ) );
+			const float r_s = float( std::sin( envMapRotation * float( 3.1415926536 / 180.0 ) ) );
+			m[0] = FloatVector4( m[0][0] * r_c - m[0][1] * r_s, m[0][0] * r_s + m[0][1] * r_c, m[0][2], m[0][3] );
+			m[1] = FloatVector4( m[1][0] * r_c - m[1][1] * r_s, m[1][0] * r_s + m[1][1] * r_c, m[1][2], m[1][3] );
+			m[2] = FloatVector4( m[2][0] * r_c - m[2][1] * r_s, m[2][0] * r_s + m[2][1] * r_c, m[2][2], m[2][3] );
+			globalUbo.envMapRotation[0] = m[0];
+			globalUbo.envMapRotation[1] = m[1];
+			globalUbo.envMapRotation[2] = m[2];
+			std::memcpy( &( globalUbo.projectionMatrix[0][0] ), proj.data(), sizeof( FloatVector4 ) * 4 );
+
+			globalUbo.toneMapScale = toneMapping;
+			globalUbo.brightnessScale = brightnessScale;
+			globalUbo.glowScale = ( scene->hasOption( Scene::DoGlow ) ? glowScale : 0.0f );
+			if ( const WwCellLighting * cl = wwCellLightsFor( scene->nifModel ) )
+				globalUbo.glowScale *= wwPhysSkyOn() ? wwPhysEmitScale() : cl->glowScale;
+
+			FloatVector4 mat_amb( 0.0f );
+			FloatVector4 mat_diff( 0.0f );
+			if ( scene->hasVisMode( Scene::VisSilhouette ) ) {
+				globalUbo.brightnessScale = 0.0f;
+			} else if ( scene->hasOption( Scene::DoLighting ) ) {
+				if ( !frontalLight ) {
+					Matrix lm;
+					lm.fromEuler( deg2rad( declination ), 0.0f, deg2rad( planarAngle ) );
+					FloatVector4 lightDir = FloatVector4::convertVector3( lm.data() + 6 );
+					if ( cfg.upAxis == XAxis )
+						lightDir.shuffleValues( 0xD2 );
+					else if ( cfg.upAxis == YAxis )
+						lightDir.shuffleValues( 0xC9 );
+					globalUbo.lightSourcePosition[0] = globalUbo.viewMatrix[0] * lightDir[0];
+					globalUbo.lightSourcePosition[0] += globalUbo.viewMatrix[1] * lightDir[1];
+					globalUbo.lightSourcePosition[0] += globalUbo.viewMatrix[2] * lightDir[2];
+				} else {
+					globalUbo.lightSourcePosition[0] = FloatVector4( 0.0f, 0.0f, 1.0f, 0.0f );
+				}
+				mat_amb = FloatVector4( ambient );
+				const FloatVector4 a6(  2.22062011f,  0.74144780f,  1.54254896f,  5.04086054f );
+				const FloatVector4 a5( -8.61531450f, -2.99683819f,  1.07328175f, 15.77713878f );
+				const FloatVector4 a4( 14.04554747f,  5.24041808f, -4.19602456f, 17.63027420f );
+				const FloatVector4 a3(-12.84139010f, -5.38996620f, -4.89534064f,  7.70809183f );
+				const FloatVector4 a2(  7.50629512f,  3.76745881f,  0.83151672f,  1.09740388f );
+				const FloatVector4 a1( -2.98006874f, -1.86500227f,  3.00010002f,  1.26401749f );
+				const FloatVector4 a0( 1.0f );
+				FloatVector4 c( lightColor );
+				c = ( ( ( ( ( c * a6 + a5 ) * c + a4 ) * c + a3 ) * c + a2 ) * c + a1 ) * c + a0;
+				c = ( lightColor < 0.0f ? c.shuffleValues( 0x2C ) : c.shuffleValues( 0xF4 ) );
+				mat_diff = c.maxValues( FloatVector4( 0.0f ) ).minValues( FloatVector4( 1.0f ) ) * brightnessL;
+			} else {
+				mat_amb = FloatVector4( 7.0f );
+				mat_diff = FloatVector4( 0.0f );
+			}
+			if ( wwLookdevActive() && scene->hasOption( Scene::DoLighting ) && !scene->hasVisMode( Scene::VisSilhouette ) ) {
+				float ld[3];
+				float dif[4] = { mat_diff[0], mat_diff[1], mat_diff[2], mat_diff[3] };
+				float amb[4] = { mat_amb[0], mat_amb[1], mat_amb[2], mat_amb[3] };
+				wwLookdevLight( ld, dif, amb );
+				globalUbo.lightSourcePosition[0] = globalUbo.viewMatrix[0] * ld[0];
+				globalUbo.lightSourcePosition[0] += globalUbo.viewMatrix[1] * ld[1];
+				globalUbo.lightSourcePosition[0] += globalUbo.viewMatrix[2] * ld[2];
+				mat_diff = FloatVector4( dif[0], dif[1], dif[2], dif[3] );
+				mat_amb = FloatVector4( amb[0], amb[1], amb[2], amb[3] );
+			}
+			globalUbo.lightSourceAmbient = mat_amb;
+			globalUbo.lightSourceDiffuse[0] = mat_diff;
+			globalUbo.glowScaleSRGB = float( std::sqrt( std::max( globalUbo.glowScale, 0.0f ) ) );
+			globalUbo.viewportDimensions[0] = 0;
+			globalUbo.viewportDimensions[1] = 0;
+			globalUbo.viewportDimensions[2] = pw;
+			globalUbo.viewportDimensions[3] = ph;
+			globalUbo.doSkinning = std::int32_t( scene->hasOption( Scene::DoSkinning ) );
+			globalUbo.sceneOptions = std::int32_t( scene->options );
+			struct PureSettingsCache { int gen = 0, cubeMip = 1, steps = 200; float scale = 0.0f, off = 0.5f; };
+			static PureSettingsCache pureSettings;
+			if ( pureSettings.gen != wwPureSettingsGen() ) {
+				QSettings s;
+				pureSettings.cubeMip = std::clamp<int>( s.value( "Settings/Render/General/Cube Map Bgnd", 1 ).toInt(), -1, 6 );
+				pureSettings.steps = std::clamp<int>( s.value( "Settings/Render/General/Sf Parallax Steps", 200 ).toInt(), 16, 512 );
+				pureSettings.scale = s.value( "Settings/Render/General/Sf Parallax Scale", 0.0f ).toFloat();
+				pureSettings.off = s.value( "Settings/Render/General/Sf Parallax Offset", 0.5f ).toFloat();
+				pureSettings.gen = wwPureSettingsGen();
+			}
+			globalUbo.cubeBgndMipLevel = pureSettings.cubeMip;
+			globalUbo.sfParallaxMaxSteps = pureSettings.steps;
+			globalUbo.sfParallaxScale = pureSettings.scale;
+			globalUbo.sfParallaxOffset = pureSettings.off;
+		}
+
+		float clearRgba[4] = { cfg.background.red(), cfg.background.green(), cfg.background.blue(), cfg.background.alpha() };
+		if ( scene->hasVisMode( Scene::VisSilhouette ) )
+			clearRgba[0] = clearRgba[1] = clearRgba[2] = clearRgba[3] = 1.0f;
+
+		std::string pureWhy;
+		if ( !wwVkDirectPaintScene( scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, pureWhy ) && !pureWhy.empty() )
+			std::fprintf( stderr, "vk pure paint: %s\n", pureWhy.c_str() );
+
+		// 2D QPainter HUD onto pure-Vulkan CPU overlay image (vkoverlay.inc, zero GL)
+		WW_SWITCH_STATIC( bool, purePassTimeClean, wwEnvInt( "WW_RENDER_CLEAN" ) == 1 );
+		QString fpsLine;
+		if ( !purePassTimeClean && !scene->selecting && wwFps().on ) {
+			WwFpsMeter & fm = wwFps();
+			if ( !fm.win.isValid() )
+				fm.win.start();
+			fm.frames++;
+			fm.cpuMs += double( wwPureClock.nsecsElapsed() ) * 1.0e-6;
+			const qint64 ms = fm.win.elapsed();
+			if ( ms >= 500 ) {
+				fm.line = QStringLiteral( "%1 fps   %2 ms CPU   vk-pure" )
+					.arg( double( fm.frames ) * 1000.0 / double( ms ), 0, 'f', 1 )
+					.arg( fm.cpuMs / double( fm.frames ), 0, 'f', 2 );
+				fm.frames = 0;
+				fm.cpuMs = 0.0;
+				fm.win.restart();
+			}
+			fpsLine = fm.line.isEmpty() ? QStringLiteral( "-- fps" ) : fm.line;
+		}
+		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || !fpsLine.isEmpty() ) ) {
+			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
+				QPainter painter( painterDevice );
+				if ( !fpsLine.isEmpty() ) {
+					QFont f = painter.font();
+					f.setPointSizeF( 9.5 );
+					f.setBold( true );
+					painter.setFont( f );
+					painter.setPen( QColor( 0, 0, 0, 210 ) );
+					painter.drawText( QPointF( 11, 21 ), fpsLine );
+					painter.setPen( QColor( 235, 240, 200 ) );
+					painter.drawText( QPointF( 10, 20 ), fpsLine );
+				}
+				if ( model && showCursor )
+					drawCursorOverlay( painter );
+				if ( scene->hasOption( Scene::ShowAxes ) && !navGizmoOff )
+					drawNavGizmo( painter );
+				if ( freeCamera && showCrosshair ) {
+					painter.setRenderHint( QPainter::Antialiasing, true );
+					painter.setPen( QPen( QColor( 255, 255, 255, 220 ), 1.6 ) );
+					QPointF c( width() * 0.5, height() * 0.5 );
+					painter.drawLine( c - QPointF( 9, 0 ), c + QPointF( 9, 0 ) );
+					painter.drawLine( c - QPointF( 0, 9 ), c + QPointF( 0, 9 ) );
+				}
+				painter.end();
+				WwVkPresent::painterDone( painterDevice );
+			}
+		}
+
+		// WW_FRAME_SHOTS capture via WwVkPresent::readViewFrame (zero GL)
+		{
+			WW_SWITCH_STATIC( QString, wwShotPrefix, wwEnvStr( "WW_FRAME_SHOTS" ) );
+			WW_SWITCH_STATIC( int, wwShotMax, ( wwEnvIsSet( "WW_FRAME_SHOTS_MAX" )
+				? wwEnvInt( "WW_FRAME_SHOTS_MAX" ) : 16 ) );
+			static int wwPureShotCount = 0;
+			if ( !wwShotPrefix.isEmpty() && wwFrameShotsArmed && wwPureShotCount < wwShotMax ) [[unlikely]] {
+				wwPureShotCount++;
+				std::vector<std::uint8_t> vkRgba;
+				int vw = 0, vh = 0;
+				std::string why;
+				if ( WwVkPresent::readViewFrame( vkRgba, vw, vh, why ) && vw > 0 && vh > 0
+					&& vkRgba.size() >= std::size_t( vw ) * std::size_t( vh ) * 4 ) {
+					QImage( vkRgba.data(), vw, vh, vw * 4, QImage::Format_RGBA8888 )
+						.save( QStringLiteral( "%1%2.png" ).arg( wwShotPrefix )
+							.arg( wwPureShotCount, 3, 10, QLatin1Char( '0' ) ) );
+				}
+			}
+		}
+
+		if ( postCompileRepaints > 0 ) {
+			postCompileRepaints--;
+			QTimer::singleShot( 16, this, [this]() { update(); } );
+		}
+		emit paintUpdate();
+		return;
+	}
 	struct WwFirstFrame {	// lane STARTSPEED1: the start's last mark, when the first paint returns
 		bool first;
 		~WwFirstFrame() { if ( first ) wwStartupMark( "first frame" ); }
@@ -5459,7 +5900,7 @@ void GLView::paintGL()
 void GLView::update()
 {
 	if ( !isExposed() ) {
-		QOpenGLWindow::update();
+		requestUpdate();
 	} else {
 		// work around 5 ms delay to update()
 		if ( !updatePending )
@@ -5478,7 +5919,7 @@ bool GLView::wwPaintNow()
 	/* after the hour-step rows a pumped frame painted nothing (rows ran in 6.5 s instead of 15, the
 	 * TAA note stayed at the first pre-roll frame): a swallowed request leaves updatePending set, so ask Qt itself */
 	updatePending = 0;
-	QOpenGLWindow::update();
+	requestUpdate();
 	static bool lastPainted = true;	// a window that never paints (hidden) waits 2 s once, not every pump
 	QElapsedTimer t;
 	t.start();
@@ -5494,12 +5935,13 @@ void GLView::resizeGL( int width, int height )
 	wwResizeGen++;	// lane EMPTY240 R12-1
 	pixelWidth = width;
 	pixelHeight = height;
+	if ( height > 0 )
+		aspect = GLdouble(width) / GLdouble(height);
 
-	if ( !isValid() )
+	if ( vkPureMode || !isValid() )
 		return;
 	auto	prvContext = pushGLContext();
 
-	aspect = GLdouble(width) / GLdouble(height);
 	if ( !scene->renderer ) [[unlikely]]
 		glViewport( 0, 0, width, height );
 	else
@@ -5513,8 +5955,11 @@ void GLView::resizeGL( int width, int height )
 
 void GLView::resizeEvent( QResizeEvent * e )
 {
+	QWindow::resizeEvent( e );
 	double	p = devicePixelRatioF();
 	resizeGL( int( p * e->size().width() + 0.5 ), int( p * e->size().height() + 0.5 ) );
+	if ( isExposed() )
+		requestUpdate();
 }
 
 void GLView::setFrontalLight( bool frontal )
@@ -5709,7 +6154,7 @@ static int indexAt(
 
 QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 {
-	if ( !(model && isValid() && isVisible() && height() && scene->renderer) )
+	if ( !( model && isValid() && isVisible() && height() && ( scene->renderer || ( vkPureMode && !glCtx ) ) ) )
 		return QModelIndex();
 
 	QList<DrawFunc> df;
@@ -5739,23 +6184,24 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 	} wwRdcPickEnd{ wwRdcPick };
 
 	double	p = devicePixelRatioF();
-	int	wp = pixelWidth;
-	int	hp = pixelHeight;
+	int	wp = pixelWidth > 0 ? pixelWidth : std::max( int( p * width() + 0.5 ), 1 );
+	int	hp = pixelHeight > 0 ? pixelHeight : std::max( int( p * height() + 0.5 ), 1 );
 	QPointF	posScaled( pos );
 	posScaled *= p;
-	scene->renderer->setViewport( 0, 0, wp, hp );
-	glProjection( int( posScaled.x() + 0.5 ), int( posScaled.y() + 0.5 ) );
 
 	int choose = -1, furn = -1;
 	bool vkPicked = false;
-	if ( WwVkPresent::viewFbo() != 0 && !wwRdcPick && scene->renderer && scene->renderer->globalUniforms
-		&& !scene->hasOption( Scene::ShowCollision ) && !scene->hasOption( Scene::ShowMarkers ) ) {
+	if ( vkPureMode && !glCtx ) {
+		// Wave 150C.2: pure-Vulkan zero-GL picking (no pushGLContext / no scene->renderer)
+		if ( hp > 0 )
+			aspect = GLdouble( wp ) / GLdouble( hp );
+		const bool isPersp = ( perspectiveMode || view == ViewWalk || wwPathActive );
+		const double fovDeg = wwPathActive ? double( wwPathFov ) : double( cfg.fov / Zoom );
+		const Matrix4 projMat = wwComputePureProjection( scene, axis, scale(), isPersp, fovDeg, Zoom, Dist, aspect );
 		std::string pickWhy;
 		const int px = int( posScaled.x() + 0.5 );
 		const int py = int( posScaled.y() + 0.5 );
 		if ( WwVkPresent::pickBegin( wp, hp, px, py, pickWhy ) ) {
-			Matrix4 projMat;
-			std::memcpy( const_cast<float *>( projMat.data() ), &( scene->renderer->globalUniforms->projectionMatrix[0][0] ), sizeof( float ) * 16 );
 			const bool selVert = scene->isSelModeVertex();
 			for ( int si = 0; si < scene->shapes.size(); si++ ) {
 				const Shape * sh = scene->shapes[si];
@@ -5803,10 +6249,74 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 			}
 		}
 		if ( !vkPicked && !pickWhy.empty() )
-			std::fprintf( stderr, "vk pick fallback to GL: %s\n", pickWhy.c_str() );
+			std::fprintf( stderr, "vk pure pick failed: %s\n", pickWhy.c_str() );
+	} else {
+		if ( !scene->renderer ) {
+			popGLContext( prvContext );
+			return QModelIndex();
+		}
+		scene->renderer->setViewport( 0, 0, wp, hp );
+		glProjection( int( posScaled.x() + 0.5 ), int( posScaled.y() + 0.5 ) );
+		if ( WwVkPresent::viewFbo() != 0 && !wwRdcPick && scene->renderer && scene->renderer->globalUniforms
+			&& !scene->hasOption( Scene::ShowCollision ) && !scene->hasOption( Scene::ShowMarkers ) ) {
+			std::string pickWhy;
+			const int px = int( posScaled.x() + 0.5 );
+			const int py = int( posScaled.y() + 0.5 );
+			if ( WwVkPresent::pickBegin( wp, hp, px, py, pickWhy ) ) {
+				Matrix4 projMat;
+				std::memcpy( const_cast<float *>( projMat.data() ), &( scene->renderer->globalUniforms->projectionMatrix[0][0] ), sizeof( float ) * 16 );
+				const bool selVert = scene->isSelModeVertex();
+				for ( int si = 0; si < scene->shapes.size(); si++ ) {
+					const Shape * sh = scene->shapes[si];
+					if ( !sh || sh->isHidden() || sh->verts.isEmpty() )
+						continue;
+					const Matrix4 mvp = projMat * sh->viewTrans().toMatrix4();
+					WwVkPresent::PickMesh pm;
+					pm.verts = reinterpret_cast<const float *>( sh->verts.constData() );
+					pm.vertCount = std::size_t( sh->verts.size() );
+					std::memcpy( pm.mvp, mvp.data(), sizeof( float ) * 16 );
+					if ( selVert ) {
+						pm.points = true;
+						pm.triMode = true;
+						pm.pointSize = 6.0f;
+						pm.baseId = ( std::uint32_t( si ) << 16 );
+						WwVkPresent::pickDraw( pm );
+					} else if ( !sh->triangles.isEmpty() ) {
+						pm.idx = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+						pm.indexCount = std::size_t( sh->triangles.size() ) * 3;
+						pm.baseId = std::uint32_t( sh->id() );
+						pm.triMode = shiftModifier;
+						WwVkPresent::pickDraw( pm );
+					}
+				}
+				if ( scene->hasOption( Scene::ShowNodes ) && !selVert ) {
+					for ( const Node * nd : scene->nodes.list() ) {
+						if ( !nd || nd->isHidden() || nd->id() < 0 )
+							continue;
+						const Matrix4 mvp = projMat * nd->viewTrans().toMatrix4();
+						const float zeroPt[3] = { 0.0f, 0.0f, 0.0f };
+						WwVkPresent::PickMesh pm;
+						pm.verts = zeroPt;
+						pm.vertCount = 1;
+						std::memcpy( pm.mvp, mvp.data(), sizeof( float ) * 16 );
+						pm.baseId = std::uint32_t( nd->id() );
+						pm.points = true;
+						pm.pointSize = 8.0f;
+						WwVkPresent::pickDraw( pm );
+					}
+				}
+				std::int32_t vkOut = -1;
+				if ( WwVkPresent::pickFinish( vkOut, pickWhy ) ) {
+					choose = int( vkOut );
+					vkPicked = true;
+				}
+			}
+			if ( !vkPicked && !pickWhy.empty() )
+				std::fprintf( stderr, "vk pick fallback to GL: %s\n", pickWhy.c_str() );
+		}
+		if ( !vkPicked )
+			choose = ::indexAt( model, scene, df, posScaled, /*out*/ furn, shiftModifier );
 	}
-	if ( !vkPicked )
-		choose = ::indexAt( model, scene, df, posScaled, /*out*/ furn, shiftModifier );
 
 	popGLContext( prvContext );
 
@@ -6505,6 +7015,7 @@ void GLView::updateViewpoint()
 
 void GLView::flush()
 {
+	wwVkDirectSceneClearCache();
 	if ( textures )
 		textures->flush();
 }
@@ -6637,6 +7148,7 @@ void GLView::wwCellStreamFlush()
 
 void GLView::setNif( NifModel * nif )
 {
+	wwVkDirectSceneClearCache();
 	if ( model ) {
 		// disconnect( model ) may not work with new Qt5 syntax...
 		// it says the calls need to remain symmetric to the connect() ones.
@@ -21415,6 +21927,7 @@ void GLView::dataChanged( const QModelIndex & idx, const QModelIndex & xdi )
 
 void GLView::modelChanged()
 {
+	wwVkDirectSceneClearCache();
 	invalidateOverlayCaches();
 
 	// keep the pose skeleton in step with the model: bones (and their block
@@ -21959,12 +22472,22 @@ QString GLView::wwFlyRefocusCheck()
 
 QImage GLView::grabFramebuffer()
 {
-	const bool vkWanted = ( WwVkPresent::viewFbo() != 0 )
+	if ( vkPureMode && scene && scene->nifModel
+		&& ( wwCellLightsFor( scene->nifModel ) || cellCamBoundsIsCell( model ) ) )
+	{
+		WwVkPresent::viewDrop();
+		wwVkDirectSceneClearCache();
+		WwVkPresent::directFree();
+		vkPureMode = false;
+	}
+	const bool vkWanted = vkPureMode || ( WwVkPresent::viewFbo() != 0 )
 		|| ( wwEnv( "WW_VKVIEW" ).trimmed() != "0" && wwEnvInt( "WW_VKVIEW_RED" ) != 1 && wwEnvInt( "WW_VKPRESENT_RED" ) != 1 );
 	if ( vkWanted ) {
+		if ( !vkPureMode )
+			ensureGlInitialized();
 		// Wave 150B.2: render synchronously into the Vulkan view first so fresh camera/scene state is captured
 		if ( isValid() && width() > 0 && height() > 0 )
-			WwVkPresent::frame( this, [this]() { paintGL(); } );
+			WwVkPresent::frame( this, [this]() { paintGL(); }, vkPureMode ? nullptr : glCtx );
 		std::vector<std::uint8_t> rgba;
 		int w = 0, h = 0;
 		std::string why;
@@ -21976,7 +22499,30 @@ QImage GLView::grabFramebuffer()
 		if ( !why.empty() )
 			std::fprintf( stderr, "vk view grabFramebuffer fallback to GL: %s\n", why.c_str() );
 	}
-	return QOpenGLWindow::grabFramebuffer();
+	if ( vkPureMode || !ensureGlInitialized() || !glCtx || !glCtx->isValid() )
+		return QImage();
+	const int pw = pixelWidth > 0 ? pixelWidth : std::max( int( devicePixelRatioF() * width() + 0.5 ), 1 );
+	const int ph = pixelHeight > 0 ? pixelHeight : std::max( int( devicePixelRatioF() * height() + 0.5 ), 1 );
+	auto prvContext = pushGLContext();
+	QImage image;
+	try {
+		QOpenGLFramebufferObjectFormat fboFmt;
+		fboFmt.setTextureTarget( GL_TEXTURE_2D );
+		fboFmt.setInternalTextureFormat( GL_RGBA8 );
+		fboFmt.setMipmap( false );
+		fboFmt.setAttachment( QOpenGLFramebufferObject::CombinedDepthStencil );
+		fboFmt.setSamples( glCtx->format().samples() );
+		QOpenGLFramebufferObject fbo( pw, ph, fboFmt );
+		if ( fbo.isValid() && fbo.bind() ) {
+			paintGL();
+			fbo.release();
+			image = fbo.toImage();
+		}
+	} catch ( std::exception & ) {
+		image = QImage();
+	}
+	popGLContext( prvContext );
+	return image;
 }
 
 QImage GLView::grabSupersampled( int shift )
@@ -22461,17 +23007,13 @@ bool GLView::event( QEvent * e )
 		mouseRot = Vector3();
 		break;
 	case QEvent::UpdateRequest:
-		// lane VKFRAME1: painted and presented through a Vulkan flip-model swapchain (not GL's SwapBuffers); false =
-		// WW_VKPRESENT_RED=1, the row off or a new size: QOpenGLWindow's own paint and swap
-		if ( WwVkPresent::frame( this, [this]() { paintGL(); } ) ) {
-			emit frameSwapped();
-			return true;
-		}
-		break;
+		// Wave 150C: Vulkan flip-model swapchain (pure-Vulkan native or GL-interop hybrid), with GL SwapBuffers fallback
+		paintFrameNow();
+		return true;
 	default:
 		break;
 	}
-	return QOpenGLWindow::event( e );
+	return QWindow::event( e );
 }
 
 bool GLView::viewportClaimsKey( int n ) const
@@ -24024,6 +24566,8 @@ void GLView::transformItem( float dx, float dy )
 	dx = dx * 2.0f / float( width() );
 	dy = dy * -2.0f / float( height() );
 	if ( kbd( Key_TranslateXY ) ) {
+		if ( !scene->renderer || !scene->renderer->globalUniforms )
+			return;
 		glProjection( 0, 0 );
 		Matrix4	m( &( scene->renderer->globalUniforms->projectionMatrix[0][0] ) );
 		m = m * scene->view;
@@ -24098,3 +24642,5 @@ const char * GLView::getGLErrorString( int err )
 	}
 	return "Unknown OpenGL Error";
 }
+
+#include "features/vkframe/vkdirect_scene.inc"	// Wave 150C.2: pure-Vulkan direct Single-NIF / .BTO scene bridge

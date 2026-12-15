@@ -166,7 +166,8 @@ void Scene::borrowRenderer( Renderer * shared )
 
 void Scene::updateShaders()
 {
-	renderer->updateShaders();
+	if ( renderer )
+		renderer->updateShaders();
 }
 
 void Scene::updateSettings( QSettings & settings )
@@ -502,9 +503,11 @@ void Scene::draw()
 
 void Scene::drawOverlays()
 {
-	glDisable( GL_CULL_FACE );
-	glDisable( GL_STENCIL_TEST );
-	glDisable( GL_FRAMEBUFFER_SRGB );
+	if ( !vkEdOvlActive ) {
+		glDisable( GL_CULL_FACE );
+		glDisable( GL_STENCIL_TEST );
+		glDisable( GL_FRAMEBUFFER_SRGB );
+	}
 
 	if ( hasOption(ShowNodes) )
 		drawNodes();
@@ -895,10 +898,12 @@ void Scene::drawGrid()
 	if ( !v )
 		return;
 
-	glDisable( GL_FRAMEBUFFER_SRGB );
-	glEnable( GL_DEPTH_TEST );
-	glDepthMask( GL_TRUE );
-	glDepthFunc( GL_LESS );
+	if ( !vkEdOvlActive ) {
+		glDisable( GL_FRAMEBUFFER_SRGB );
+		glEnable( GL_DEPTH_TEST );
+		glDepthMask( GL_TRUE );
+		glDepthFunc( GL_LESS );
+	}
 
 	FloatVector4	c0 = gridColor;
 	FloatVector4	cX( 0.85f, 0.16f, 0.16f, 1.0f );
@@ -959,14 +964,16 @@ void Scene::drawGrid()
 		axisVertical[3] = std::max( axisVertical[3], 0.9f );
 		loadModelViewMatrix( gridTrans );
 
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-		// the decade levels and the axis lines are COPLANAR: with GL_LESS the
-		// first level to write depth suppressed every co-linear line drawn
-		// after it (the strong mid/major levels and the red/green axes were
-		// invisible, leaving only the faint fine level). LEQUAL lets the
-		// intended alpha-over reinforcement and the axes draw on top.
-		glDepthFunc( GL_LEQUAL );
+		if ( !vkEdOvlActive ) {
+			glEnable( GL_BLEND );
+			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			// the decade levels and the axis lines are COPLANAR: with GL_LESS the
+			// first level to write depth suppressed every co-linear line drawn
+			// after it (the strong mid/major levels and the red/green axes were
+			// invisible, leaving only the faint fine level). LEQUAL lets the
+			// intended alpha-over reinforcement and the axes draw on top.
+			glDepthFunc( GL_LEQUAL );
+		}
 
 		// Blender-style decade crossfade: draw three power-of-ten grid levels
 		// whose brightness fades with the sub-decade zoom position. Lines shared
@@ -991,13 +998,15 @@ void Scene::drawGrid()
 			const float cy = std::round( -view.translation[1] / st ) * st;
 			FloatVector4 lc = c0;
 			lc[3] = c0[3] * levelAlpha[lv];
-			glEnable( GL_BLEND );
+			if ( !vkEdOvlActive )
+				glEnable( GL_BLEND );
 			drawGrid( float( nHalf ) * st, nHalf * 2, 1, lc, lc, lc,
 				Vector3( cx, cy, 0.0f ), 0.0f );
 		}
 
 		// Axis lines through the world origin, opaque, over the faded grid.
-		glEnable( GL_BLEND );
+		if ( !vkEdOvlActive )
+			glEnable( GL_BLEND );
 		setGLLineWidth( GLView::Settings::lineWidthGrid );
 		{
 			const float vcx = -view.translation[0];
@@ -1014,8 +1023,10 @@ void Scene::drawGrid()
 				drawLines( ap, 4, acol );
 			}
 		}
-		glDisable( GL_BLEND );
-		glDepthFunc( GL_LESS );	// the grid's LEQUAL must not leak into later passes
+		if ( !vkEdOvlActive ) {
+			glDisable( GL_BLEND );
+			glDepthFunc( GL_LESS );	// the grid's LEQUAL must not leak into later passes
+		}
 		return;
 	}
 

@@ -468,6 +468,8 @@ inline bool isEdOvlXray( const Scene * sc )
 {
 	if ( sc->vkEdOvlXray )
 		return true;
+	if ( !sc->renderer )
+		return false;
 	if ( !glIsEnabled( GL_DEPTH_TEST ) )
 		return true;
 	GLint df = GL_LEQUAL;
@@ -1181,9 +1183,18 @@ void Scene::drawAxesOverlay( const Vector3 & c, float axis, const Vector3 & axes
 
 	setGLLineWidth( GLView::Settings::lineWidthAxes );
 
-	glDisable( GL_DEPTH_TEST );
+	const bool prevXray = vkEdOvlXray;
+	if ( vkEdOvlActive ) {
+		vkEdOvlXray = true;
+	} else {
+		glDisable( GL_DEPTH_TEST );
+	}
 	drawLines( positions, 30, colors );
-	glDisable( GL_BLEND );
+	if ( vkEdOvlActive ) {
+		vkEdOvlXray = prevXray;
+	} else {
+		glDisable( GL_BLEND );
+	}
 
 	popModelViewMatrix();
 }
@@ -1223,7 +1234,7 @@ void Scene::drawGrid( float s /* grid size / 2 */, int lines /* number of lines 
 	Vector3 *	positions = allocateVertexAttr( numVerts, &colors );
 	// TEMP DIAGNOSTIC (WW_GRID_TRACE): why is the startup grid invisible?
 	// Its own variable, like drawGrid's — see the note there.
-	if ( wwEnvIsSet( "WW_GRID_TRACE" ) ) {
+	if ( wwEnvIsSet( "WW_GRID_TRACE" ) && !vkEdOvlActive && renderer ) {
 		QFile f( QCoreApplication::applicationDirPath() + "/ww_perf_test.log" );
 		if ( f.open( QIODevice::Append | QIODevice::Text ) ) {
 			QTextStream ts( &f );
@@ -1296,7 +1307,8 @@ void Scene::drawGrid( float s /* grid size / 2 */, int lines /* number of lines 
 		drawLines( positions, numVerts );
 	}
 
-	glDisable( GL_BLEND );
+	if ( !vkEdOvlActive )
+		glDisable( GL_BLEND );
 }
 
 void Scene::drawCircle( const Vector3 & c, const Vector3 & n, float r, int sd )
@@ -1486,8 +1498,11 @@ void Scene::drawSolidArc( const Vector3 & c, const Vector3 & n, const Vector3 & 
 	m[3] = FloatVector4( c ).blendValues( FloatVector4( 1.0f ), 0x08 );
 	pushAndMultModelViewMatrix( Matrix4( &(m[0][0]) ) );
 
-	bool cull = glIsEnabled( GL_CULL_FACE );
-	glDisable( GL_CULL_FACE );
+	bool cull = false;
+	if ( !vkEdOvlActive ) {
+		cull = glIsEnabled( GL_CULL_FACE );
+		glDisable( GL_CULL_FACE );
+	}
 
 	for ( int j = 0; j <= sd; j++ ) {
 		float f = ( ax - an ) * float(j) / float(sd) + an;
@@ -1499,7 +1514,7 @@ void Scene::drawSolidArc( const Vector3 & c, const Vector3 & n, const Vector3 & 
 	drawTriangles( positions, numVerts, nullptr, true, GL_TRIANGLE_STRIP );
 	popModelViewMatrix();
 
-	if ( cull )
+	if ( !vkEdOvlActive && cull )
 		glEnable( GL_CULL_FACE );
 }
 
@@ -1818,20 +1833,25 @@ void Scene::drawConvexHull( const NifModel * nif, const QModelIndex & iShape, fl
 		shapes[iShape] = shape;
 	}
 
-	glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
-	glDisable( GL_CULL_FACE );
+	if ( !vkEdOvlActive ) {
+		glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+		glDisable( GL_CULL_FACE );
+	}
 
 	drawTriangles( shape.constData(), size_t( shape.size() ), nullptr, solid );
 
-	glEnable( GL_CULL_FACE );
+	if ( !vkEdOvlActive )
+		glEnable( GL_CULL_FACE );
 }
 
 void Scene::drawNiTSS( const NifModel * nif, const QModelIndex & iShape, bool solid )
 {
-	glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
-	glDisable( GL_CULL_FACE );
-	glEnable( GL_PRIMITIVE_RESTART );
-	renderer->fn->glPrimitiveRestartIndex( 0xFFFF );
+	if ( !vkEdOvlActive ) {
+		glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+		glDisable( GL_CULL_FACE );
+		glEnable( GL_PRIMITIVE_RESTART );
+		renderer->fn->glPrimitiveRestartIndex( 0xFFFF );
+	}
 
 	QModelIndex iStrips = nif->getIndex( iShape, "Strips Data" );
 	for ( int r = 0; r < nif->rowCount( iStrips ); r++ ) {
@@ -1888,8 +1908,10 @@ void Scene::drawNiTSS( const NifModel * nif, const QModelIndex & iShape, bool so
 		}
 	}
 
-	glDisable( GL_PRIMITIVE_RESTART );
-	glEnable( GL_CULL_FACE );
+	if ( !vkEdOvlActive ) {
+		glDisable( GL_PRIMITIVE_RESTART );
+		glEnable( GL_CULL_FACE );
+	}
 }
 
 void Scene::drawCMS( const NifModel * nif, const QModelIndex & iShape, bool solid )
@@ -1898,8 +1920,10 @@ void Scene::drawCMS( const NifModel * nif, const QModelIndex & iShape, bool soli
 	if ( !iData.isValid() )
 		return;
 
-	glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
-	glDisable( GL_CULL_FACE );
+	if ( !vkEdOvlActive ) {
+		glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+		glDisable( GL_CULL_FACE );
+	}
 
 	QModelIndex iBigVerts = nif->getIndex( iData, "Big Verts" );
 	QModelIndex iBigTris = nif->getIndex( iData, "Big Tris" );
@@ -2003,7 +2027,8 @@ void Scene::drawCMS( const NifModel * nif, const QModelIndex & iShape, bool soli
 		popModelViewMatrix();
 	}
 
-	glEnable( GL_CULL_FACE );
+	if ( !vkEdOvlActive )
+		glEnable( GL_CULL_FACE );
 }
 
 // Renders text using the font initialized in the primary view class

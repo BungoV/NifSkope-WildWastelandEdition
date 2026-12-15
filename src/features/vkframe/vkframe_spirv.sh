@@ -460,6 +460,14 @@ fxp objpfx_vs pfx_view_vs vs_6_0 "$VS_SHIFT"
 fxp objpfx_cell_ps particles_cell_ps ps_6_0 "$PS_SHIFT"
 # round 5: its RT GI variant (the all-on route's WW_CELL_RTDDGI + RTDDGI_CASCADES + RESTIR, as the fxc _rt lines)
 fxp objpfx_cell_rt_ps particles_cell_ps ps_6_0 "$PS_SHIFT" "-D WW_CELL_RTDDGI=1 -D WW_CELL_RTDDGI_CASCADES=1 -D WW_CELL_RESTIR=1"
+# Wave 150C.2: Single-NIF direct particle quad twin (twin 18, no cell defines)
+fxpd() {
+	"$DXC" -spirv -fspv-target-env=vulkan1.2 -HV 2021 -T "$3" -E main $4 -fspv-preserve-bindings -fvk-use-dx-position-w -Fo "$1.spv" "$(cygpath -m "$ROOT/res/shaders/hlsl/particles/$2.hlsl" 2>/dev/null || echo "$ROOT/res/shaders/hlsl/particles/$2.hlsl")"
+	python -I "$ROOT/tools/spv_header.py" "$1.spv" "vkframe_$1_spv" "$1.spv.h" < /dev/null
+	rm -f "$1.spv"
+}
+fxpd objpfx_direct_vs pfx_direct_vs vs_6_0 "$VS_SHIFT"
+fxpd objpfx_direct_ps particles_ps ps_6_0 "$PS_SHIFT"
 # lane VKOBJ10: taa_objvel.prog (res/shaders/hlsl/post), the TAA inputs' moving-object redraw (taainputs.cpp step 3). The program
 # has no loader defines; its pixel stage reads 1 / gl_FragCoord.w (the soft fade): -fvk-use-dx-position-w; every binding kept
 fxo() {

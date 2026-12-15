@@ -670,9 +670,15 @@ bool edOvlFlush( std::string & why )
 	if ( !onWorker( edOvlWorker, nullptr, w ) )
 		return breakOff( w );
 
-	if ( E.waitGlSem )
+	if ( E.waitGlSem ) {
 		g.waitSemaphore( E.vkDoneGl, 0, nullptr, 2, tex, lay );
-	E.pending = true;
+		E.pending = true;
+	} else {
+		// Pure-Vulkan zero-GL mode: wait synchronously so overlay writes are complete before presentNative / readViewFrame
+		if ( !fenceDone( E.fence, true, "edovl pure", w ) )
+			return breakOff( w );
+		E.pending = false;
+	}
 	return true;
 }
 

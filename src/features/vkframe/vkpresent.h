@@ -71,7 +71,11 @@ std::string fenceMiss( const char * site, int vkResult );
  * frame into it; present() then hands it to the worker, which resolves it on Vulkan into the ring slot (no GL blit).
  * false: why; nothing bound (the caller draws into its back buffer). A ring of 3 views; GL waits a view's last present. */
 bool viewBegin( int w, int h, int samples, GlProc gl, std::string & why );
-//! the FBO the view is drawn into this frame (0: the back buffer)
+//! Wave 150C: pure-Vulkan zero-GL view (device-local RGBA8 + D24S8 ring, zero GL_EXT_memory_object / GL_EXT_semaphore)
+bool viewBeginNative( int w, int h, int samples, std::string & why );
+//! Wave 150C: pure-Vulkan zero-GL swapchain present of the active native view (zero QOpenGLContext / GL interop)
+bool presentNative( void * hwnd, int w, int h, bool vsync, std::string & why );
+//! the FBO the view is drawn into this frame (0: the back buffer or pure-Vulkan native view)
 unsigned viewFbo();
 //! a view drawn but not presented (present() failed early): GL resolves it into the back buffer for GL's swap
 bool viewRescue();
@@ -1562,7 +1566,8 @@ template <class Fn> bool precipTexBufOf( Fn * fn, unsigned prog, const char * sa
 }
 
 #ifndef WW_VKPRESENT_NO_QT
-class QOpenGLWindow;
+class QWindow;
+class QOpenGLContext;
 class QPaintDevice;
 #include <functional>
 #include <iterator>
@@ -1570,16 +1575,16 @@ class QPaintDevice;
 bool wwFogLeakShaderDefine();  // src/features/air/cellvolair.cpp: WW_CELL_FOGLEAK in the cell programs (precipDraw)
 namespace WwVkPresent
 {
-/* round 10: what the view's QPainter draws through: the window (its back buffer) or, while the view is on Vulkan, a
- * paint device that binds the view's FBO */
-QPaintDevice * painterTarget( QOpenGLWindow * w );
+/* round 10: what the view's QPainter draws through: the overlay CPU image (view on Vulkan), or a QOpenGLPaintDevice
+ * binding viewFbo() (0 on the GL fallback route) */
+QPaintDevice * painterTarget( QWindow * w );
 /* lane VKFLIGHT4: after painter.end(): when pd is the overlay image (the view on Vulkan), its ink goes to the present's
  * blend (overlaySet); any other device: nothing */
 void painterDone( QPaintDevice * pd );
-/* GLView::event's UpdateRequest: false = not taken (the red, the row off, a new size: QOpenGLWindow's own paint runs,
- * which also sizes its paint device for QPainter). true = painted (paint()) and on the screen, through the swapchain
- * or, when the present failed, GL's swap; the caller emits frameSwapped. */
-bool frame( QOpenGLWindow * w, const std::function<void()> & paint );
+/* GLView::event's UpdateRequest: false = not taken (the red, the row off, a new size: GL fallback runs).
+ * true = painted (paint()) and on the screen, through the Vulkan swapchain (pure-Vulkan native when glCtx == nullptr,
+ * or GL-interop hybrid when glCtx != nullptr) or GL's swap on failure; the caller emits frameSwapped. */
+bool frame( QWindow * w, const std::function<void()> & paint, QOpenGLContext * glCtx = nullptr );
 //! round 11: the tone map on the present device is wanted this frame (the view on Vulkan, WW_VKVIEW_TONE_RED unset)
 bool toneWanted();
 /* lane VKSHARE1: a pass's targets go on the present device this frame (sharedTarget): the view on Vulkan with its size

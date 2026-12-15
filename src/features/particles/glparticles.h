@@ -84,6 +84,14 @@ public:
 	QModelIndex shaderProperty() const { return QModelIndex( iShaderProp ); }
 	QModelIndex alphaProperty() const { return QModelIndex( iAlphaProp ); }
 
+	const QVector<Vector3> & particleVerts() const { return verts; }
+	const QVector<Color4> & particleColors() const { return colors; }
+	const QVector<float> & particleSizes() const { return sizes; }
+	const QVector<float> & particleAngles() const { return angles; }
+	const QVector<Vector2> & particleUvOffsets() const { return uvOffsets; }
+	Vector2 particleSpriteCell() { return spriteUVCell(); }
+	float particleBaseSize() const { return size; }
+
 protected:
 	//! Flipbook cell size: the UV scale one sprite covers of an atlas sheet.
 	/*! Shared by the draw path and the bake so the two cannot drift — the same
