@@ -2,6 +2,7 @@
 #include "features/sky/atmomath.h"
 #include "features/weather/weatherrecx.h"	// lane WX1: the weather .recx atmosphere block
 #include "features/weather/weatherrecxmath.h"	// SHAFTS1b: hazeFromVisibility for the clear-day aerosol
+#include "features/weather/weatherrecxwire.h"	// lane WEATHERRECX4: atmosphere.multiScattering
 #include "features/clouds/cloudmath.h"	// SHAFTS1b: the WTHR class flags
 #include "gl/lookdevstage.h"	// SHAFTS1b: the Lookdev weather's class
 #include "features/sky/skydisc.h"
@@ -203,6 +204,11 @@ bool apRed( const char * word )
  * atmosphere.visibility (metres, recx/SPEC.md) still wins; every other weather keeps the record's fog. Red
  * WW_CELL_AIR_RED=recordhaze: the record for every weather (today's rule). */
 constexpr float kClearDayVisM = 30000.0f;
+//! lane WEATHERRECX4: atMsOn = atmosphere.multiScattering (1 unset; 0 under the red noms, which wins)
+float msOnOf( bool noMs )
+{
+	return WwRecxWire::multiScatter( noMs ? 0.0f : 1.0f, wwWeatherRecx().multiScattering );
+}
 const char * g_hazeSrc = "record";
 float g_airglow = 1.0f;	// lane WEATHERRECX1: atmosphere.airglow (the hazeType's; 1 = the night floor as before)
 WwNightSky g_night;	// MODULES1 round 10: the one night sky's factor (atmosphere.h)
@@ -510,6 +516,20 @@ bool skyOnVulkan( Renderer * r, NifSkopeOpenGLContext::Program * p, GLuint color
 	return WwVkPresent::skyRun( t, why );
 }
 
+// lane VKFAR2 G2: this frame's sky as it went to Vulkan (on: skyRun took it), for a GL redraw when its held crossing fails
+struct SkyAgain
+{
+	bool on = false;
+	GLint vp[4] = {};
+	GLuint lut[4] = {};  // units 0..3: atTransTex, atSunView, atMoonView, atMsTex (step 3's bindTex)
+};
+
+SkyAgain & skyAgain()
+{
+	static SkyAgain a;
+	return a;
+}
+
 // lane VKSKY1: the route's line, one a 5 s window while the sky is wanted on Vulkan
 void skyVkSay( bool wanted, const char * glWhy )
 {
@@ -539,6 +559,15 @@ void skyVkSay( bool wanted, const char * glWhy )
 		line += QStringLiteral( ", on GL %1 frames (last: %2)" ).arg( st.gl ).arg( QString::fromStdString( st.glWhy ) );
 	if ( st.fails > 0 )
 		line += QStringLiteral( ", %1 refused to GL (last: %2)" ).arg( st.fails ).arg( QString::fromStdString( st.failWhy ) );
+	// lane VKFAR2 G2: the stars and the moon globe in the sky's pass (red WW_VKVIEW_SKYBODY_RED=1: on GL, no crossing held)
+	if ( wwEnvInt( "WW_VKVIEW_SKYBODY_RED" ) == 1 )
+		line += QStringLiteral( "; bodies on GL (red WW_VKVIEW_SKYBODY_RED=1)" );
+	else
+		line += QStringLiteral( "; bodies in its pass: stars %1, moon %2" ).arg( st.stars ).arg( st.moons );
+	if ( st.bodyGl > 0 )
+		line += QStringLiteral( ", %1 bodies refused to GL (last: %2)" ).arg( st.bodyGl ).arg( QString::fromStdString( st.bodyWhy ) );
+	if ( st.flushFails > 0 )
+		line += QStringLiteral( ", %1 held crossings failed or dropped (the sky and bodies redrawn on GL)" ).arg( st.flushFails );
 	said = line;
 	qInfo().noquote() << line;
 }
@@ -653,7 +682,7 @@ bool buildAp( Scene * scene, AtGpu & g, int msN, float camR, const float sunW[3]
 	p->uni3f( "atMoonW", moonW[0], moonW[1], moonW[2] );
 	p->uni1f( "atSunK", sunK );
 	p->uni1f( "atMoonK", moonK );
-	p->uni1f( "atMsOn", noMs ? 0.0f : 1.0f );
+	p->uni1f( "atMsOn", msOnOf( noMs ) );
 	p->uni1f( "atApNoSunT", apRed( "nosunt" ) ? 1.0f : 0.0f );
 	// SKY2B (SKYTINT2): under Weather Tint the haze in front of distant geometry takes the dome's color like the sky
 	p->uni1f( "atTintOn", tint ? 1.0f : 0.0f );
@@ -905,7 +934,7 @@ bool wwAtmoDrawSky( Scene * scene, const WwAtmoInputs & in, QString * line )
 		p->uni2f( "atViewSize", float( vw ), float( vh ) );
 		p->uni1f( "atCamR", camR );
 		p->uni1f( "atLightMu", l[2] );
-		p->uni1f( "atMsOn", noMs ? 0.0f : 1.0f );
+		p->uni1f( "atMsOn", msOnOf( noMs ) );
 		p->uni1f( "atGround", noGround ? 0.0f : 1.0f );
 		bindTex( fn, p, 0, "atTransTex", g.trans.tex );
 		bindTex( fn, p, 1, "atMsTex", g.ms.tex );
@@ -1033,7 +1062,7 @@ bool wwAtmoDrawSky( Scene * scene, const WwAtmoInputs & in, QString * line )
 			bindTex( fn, p, 2, "atMoonView", g.moonView.tex );
 			bindTex( fn, p, 3, "atMsTex", g.ms.tex );
 			p->uni2f( "atMsSize", float( msN ), float( msN ) );
-			p->uni1f( "atMsOn", noMs ? 0.0f : 1.0f );
+			p->uni1f( "atMsOn", msOnOf( noMs ) );
 			p->uni1f( "atGround", noGround ? 0.0f : 1.0f );
 			p->uni1f( "atPerPixel", perPixel ? 1.0f : 0.0f );
 			p->uni2f( "atViewSize", float( vw ), float( vh ) );
@@ -1086,6 +1115,15 @@ bool wwAtmoDrawSky( Scene * scene, const WwAtmoInputs & in, QString * line )
 			}
 			if ( !vkDrew )
 				quad( r );
+			{	// lane VKFAR2 G2: what a failed held crossing redraws on GL (wwAtmoSkyGlAgain)
+				SkyAgain & again = skyAgain();
+				again.on = vkDrew;
+				std::memcpy( again.vp, vp, sizeof( again.vp ) );
+				again.lut[0] = g.trans.tex;
+				again.lut[1] = g.sunView.tex;
+				again.lut[2] = g.moonView.tex;
+				again.lut[3] = g.ms.tex;
+			}
 			r->stopProgram();
 		} else {
 			ok = false;
@@ -1187,6 +1225,42 @@ const WwAtmoFrame & wwAtmoFrame()
 	return g_frame;
 }
 
+bool wwAtmoSkyGlAgain( Renderer * r )
+{
+	SkyAgain & a = skyAgain();
+	if ( !a.on || !r )
+		return false;
+	a.on = false;
+	auto fn = r->fn;
+	auto p = r->useProgram( "atmo_sky.prog" );
+	if ( !p )
+		return false;
+	// step 3's state: no depth, blend, cull, scissor or stencil; the scissor and stencil come back as they were
+	const bool wasScissor = fn->glIsEnabled( GL_SCISSOR_TEST ), wasStencil = fn->glIsEnabled( GL_STENCIL_TEST );
+	fn->glDisable( GL_DEPTH_TEST );
+	fn->glDisable( GL_BLEND );
+	fn->glDisable( GL_CULL_FACE );
+	fn->glDisable( GL_SCISSOR_TEST );
+	fn->glDisable( GL_STENCIL_TEST );
+	fn->glDepthMask( GL_FALSE );
+	glViewport( a.vp[0], a.vp[1], a.vp[2], a.vp[3] );
+	for ( int u = 0; u < 4; u++ ) {
+		fn->glActiveTexture( GLenum( GL_TEXTURE0 + u ) );
+		fn->glBindTexture( GL_TEXTURE_2D, a.lut[u] );
+	}
+	quad( r );
+	r->stopProgram();
+	for ( int u = 3; u >= 0; u-- ) {
+		fn->glActiveTexture( GLenum( GL_TEXTURE0 + u ) );
+		fn->glBindTexture( GL_TEXTURE_2D, 0 );
+	}
+	if ( wasScissor )
+		fn->glEnable( GL_SCISSOR_TEST );
+	if ( wasStencil )
+		fn->glEnable( GL_STENCIL_TEST );
+	return true;
+}
+
 const char * wwAtmoHazeSource()
 {
 	return g_hazeSrc;
@@ -1200,6 +1274,18 @@ unsigned wwAtmoSkyViewTex()
 void wwAtmoTransmittance( float heightKm, float cosZenith, float out[3] )
 {
 	cpuTrans( heightKm, cosZenith, as().haze, red( "noozone" ), out, g_ozone );
+}
+
+float wwAtmoClearZenithTransmittance()
+{
+	static float memo = -1.0f;
+	if ( memo < 0.0f ) {	// the clear-day reference air (kClearDayVisM, the hazek reference above), sea level, ozone x1
+		const float ref[3] = { WwWeatherRecxMath::hazeFromVisibility( kClearDayVisM, kRay[1] + kMieE ), 1.2f, 0.0f };
+		float t[3];
+		cpuTrans( 0.0f, 1.0f, ref, false, t );
+		memo = lum( t );
+	}
+	return memo;
 }
 
 int wwAtmoAp()

@@ -307,6 +307,8 @@ void BSShape::drawShapes( NodeList * secondPass )
 {
 	if ( isHidden() )
 		return;
+	if ( !wwFarInst )	// lane VKFLIGHT18: a far LOD ring flushes in its own draw (its RT / DG twins queue: cellfarinst.cpp)
+		CellFarGround::vkFlushBefore( scene, id() );	// lane VKFAR4: the queued far-ground tiles before any other shape
 
 	// TODO: Only run this if BSXFlags has "EditorMarkers present" flag
 	if ( !scene->hasOption(Scene::ShowMarkers) && name.contains( QLatin1StringView("EditorMarker") ) )
@@ -583,7 +585,12 @@ void BSShape::drawShapes( NodeList * secondPass )
 		GpuDrivenB::learn( this, shader );	// step B: the state this draw runs with
 	static std::vector<std::uint32_t> fadeKeep, fadeBand;	// lane DECALS1
 	static std::vector<float> fadeAlpha;
-	if ( numTriangles > 0 && !hiddenT && !selectionFlags && wwLookOn( WwLook::DecalFade )
+	if ( numTriangles > 0 && !hiddenT && !selectionFlags && wwCellWaterVkDraw( int( numTriangles * 3 ) ) ) {
+		// lane VKWATER3: the water drew on the present device (cellwater.h)
+	} else if ( fgZone && numTriangles > 0 && !hiddenT && CellFarGround::vkDraw( scene, context->getCurrentProgram(), id(),
+		int( numTriangles * 3 ), WwBl::geo.on ? (long long) WwBl::geo.idxOff : 0, WwBl::geo.on ? int( WwBl::geo.baseVertex ) : 0 ) ) {
+		// lane VKFAR3: ring 0's ground drew on the present device (cellfarground.h)
+	} else if ( numTriangles > 0 && !hiddenT && !selectionFlags && wwLookOn( WwLook::DecalFade )
 		&& !wwCellProbePass( scene ) && !wwCellAlbedoProbePass( scene )
 		&& wwCellDecalFadeRanges( scene, this, id(), std::int64_t( numTriangles ), fadeKeep, fadeBand, fadeAlpha ) ) {
 		// lane DECALS1: a decal-flag shape's near placements whole, the fading band one draw each with its alpha
@@ -595,7 +602,12 @@ void BSShape::drawShapes( NodeList * secondPass )
 			fadeCounts.push_back( GLsizei( fadeKeep[k + 1] * 3 ) );
 			fadeOffsets.push_back( (const void *) ( size_t( fadeKeep[k] ) * 6 ) );
 		}
-		if ( !fadeCounts.empty() ) {
+		// lane VKOBJ9: the kept placements on a twin as the cull site tries them (vkCellDraw, then the bl twins)
+		if ( !fadeCounts.empty()
+			&& !WwBl::vkCellDraw( context->getCurrentProgram(), fadeCounts.data(), fadeOffsets.data(), GLsizei( fadeCounts.size() ),
+				size_t( verts.size() ) )
+			&& !WwBl::vkBlDraw( context->getCurrentProgram(), fadeCounts.data(), fadeOffsets.data(), GLsizei( fadeCounts.size() ),
+				size_t( verts.size() ), true ) ) {
 			WwBl::multiDrawElements( context->fn, fadeCounts.data(), fadeOffsets.data(), GLsizei( fadeCounts.size() ),
 				GLenum( context->triMode() ) );
 			PassTime::countDraw( qint64( fadeCounts.size() ) );
@@ -624,15 +636,24 @@ void BSShape::drawShapes( NodeList * secondPass )
 				glEnable( GL_BLEND );
 				glBlendFunc( GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA );
 			}
+			qint64 bandGl = 0;
 			for ( size_t k = 0; k < fadeAlpha.size(); k++ ) {
 				if ( viaAlpha )
 					cur->uni1f_l( la, a0 * fadeAlpha[k] );
 				else
 					context->fn->glBlendColor( 0.0f, 0.0f, 0.0f, fadeAlpha[k] );
-				WwBl::drawElements( context->fn, GLsizei( fadeBand[2 * k + 1] * 3 ), size_t( fadeBand[2 * k] ) * 6,
-					GLenum( context->triMode() ) );
+				/* lane VKOBJ9: a band draw on a non-bindless twin (vkCellDraw reads GL's loose alpha as set above); the constant-alpha
+				 * band is refused there by name (objBlFrameRead: no blend constants). Lane VKOBJ19: then the bl twins (the bl row holds
+				 * no alpha: objBlLoose reads GL's loose alpha per call, so the band's a0 x fade reaches them) */
+				const GLsizei bandCount = GLsizei( fadeBand[2 * k + 1] * 3 );
+				const void * bandOff = (const void *) ( size_t( fadeBand[2 * k] ) * 6 );
+				if ( WwBl::vkCellDraw( cur, &bandCount, &bandOff, 1, size_t( verts.size() ) )
+					|| WwBl::vkBlDraw( cur, &bandCount, &bandOff, 1, size_t( verts.size() ), true ) )
+					continue;
+				WwBl::drawElements( context->fn, bandCount, size_t( fadeBand[2 * k] ) * 6, GLenum( context->triMode() ) );
+				bandGl++;
 			}
-			PassTime::countDraw( qint64( fadeAlpha.size() ) );
+			PassTime::countDraw( bandGl );
 			if ( viaAlpha ) {
 				cur->uni1f_l( la, a0 );
 			} else {
@@ -656,14 +677,24 @@ void BSShape::drawShapes( NodeList * secondPass )
 			cullCounts.push_back( GLsizei( cullRanges[k + 1] * 3 ) );
 			cullOffsets.push_back( (const void *) ( size_t( cullRanges[k] ) * 6 ) );
 		}
-		if ( !cullCounts.empty() && !wwMdiDraw( mdiHint, &cullRanges, numTriangles ) ) {
+		// lane VKWATER3 G4: a fo4_cell / fo4_cellcsm shape on Vulkan (WW_VKOBJ_SHADE, the base variant; `vk objcell:`)
+		if ( !cullCounts.empty() && !wwMdiDraw( mdiHint, &cullRanges, numTriangles )
+			&& !WwBl::vkCellDraw( context->getCurrentProgram(), cullCounts.data(), cullOffsets.data(), GLsizei( cullCounts.size() ),
+				size_t( verts.size() ) )
+			&& !WwBl::vkBlDraw( context->getCurrentProgram(), cullCounts.data(), cullOffsets.data(), GLsizei( cullCounts.size() ),
+				size_t( verts.size() ) ) ) {
+			// lane VKOBJ5: a fo4_cellbl shape outside a run on Vulkan (`vk objskin:` / `vk objalpha:` / `vk objrigid:`; unpooled `vk objown:`)
 			WwBl::multiDrawElements( context->fn, cullCounts.data(), cullOffsets.data(), GLsizei( cullCounts.size() ),
 				GLenum( context->triMode() ) );
 			PassTime::countDraw( qint64( cullCounts.size() ) );	// lane PERF1
 		}
 	} else if ( numTriangles > 0 && !hiddenT ) {
 		// lane WATERLOOK1 step 2: GL_PATCHES under a program with a tessellation stage (the displaced water)
-		if ( !wwMdiDraw( mdiHint, nullptr, numTriangles ) ) {
+		const GLsizei vkCount = GLsizei( numTriangles * 3 );	// lane VKWATER3 G4: the shape's one command
+		const void * vkOff = nullptr;
+		if ( !wwMdiDraw( mdiHint, nullptr, numTriangles )
+			&& ( selectionFlags || ( !WwBl::vkCellDraw( context->getCurrentProgram(), &vkCount, &vkOff, 1, size_t( verts.size() ) )
+				&& !WwBl::vkBlDraw( context->getCurrentProgram(), &vkCount, &vkOff, 1, size_t( verts.size() ) ) ) ) ) {	// lane VKOBJ5: + the bl twins
 			WwBl::drawElements( context->fn, GLsizei( numTriangles * 3 ), 0, GLenum( context->triMode() ) );
 			PassTime::countDraw( 1 );	// lane PERF1
 		}
@@ -673,7 +704,7 @@ void BSShape::drawShapes( NodeList * secondPass )
 			bool hid = ( i < numTriangles ) && hiddenT->contains( int( i ) );
 			if ( hid || i == numTriangles ) {
 				if ( i > runStart )
-					context->fn->glDrawElements( GLenum( context->triMode() ), GLsizei( ( i - runStart ) * 3 ),
+					WwBl::countGl( 1 ), context->fn->glDrawElements( GLenum( context->triMode() ), GLsizei( ( i - runStart ) * 3 ),
 						GL_UNSIGNED_SHORT, (void *) ( size_t( runStart ) * 6 ) );
 				runStart = i + 1;
 			}
@@ -811,7 +842,7 @@ bool BSShape::wwMdiDraw( const void * hint, const std::vector<std::uint32_t> * r
 		joined.push_back( f );
 		wwCellAnimObjNoteDraw( static_cast<const Node *>( f ) );	// lane FIREFX1: a follower draws in its leader's multi-draw
 	}
-	if ( !WwBl::runIssue( context->fn ) )
+	if ( !WwBl::runIssue( context->fn, prog ) )
 		return false;
 	PassTime::countDraw( 1 );
 	// the geometry cache's use stamps, as each follower's own bind would leave them (no vertex array bind)
@@ -1096,7 +1127,7 @@ void BSShape::drawSelection() const
 					continue;
 
 				setGLColor( cols[(unsigned int) i % 7U] );
-				context->fn->glDrawElements( GL_TRIANGLES, GLsizei( subcnt * 3 ),
+				WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( subcnt * 3 ),
 												GL_UNSIGNED_SHORT, (void *) ( suboff * 6 ) );
 			}
 
@@ -1110,7 +1141,7 @@ void BSShape::drawSelection() const
 					cnt = std::min< qsizetype >( cnt, maxTris - off );
 
 					setGLColor( cols[(unsigned int) ( idx.row() + l ) % 7U] );
-					context->fn->glDrawElements( GL_TRIANGLES, GLsizei( cnt * 3 ),
+					WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( cnt * 3 ),
 													GL_UNSIGNED_SHORT, (void *) ( off * 6 ) );
 				}
 			}
@@ -1149,7 +1180,7 @@ void BSShape::drawSelection() const
 			qsizetype	triCnt = part.triangles.size();
 			triCnt = std::min< qsizetype >( triCnt, triangles.size() - k );
 			if ( triCnt > 0 ) {
-				context->fn->glDrawElements( GL_TRIANGLES, GLsizei( triCnt * 3 ),
+				WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( triCnt * 3 ),
 												GL_UNSIGNED_SHORT, (void *) ( k * 6 ) );
 				k = k + triCnt;
 			}

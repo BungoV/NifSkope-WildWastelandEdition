@@ -6,9 +6,14 @@
  *    GENERAL on both sides, GL copies into it), its own key map so sharedTarget's twins and stats stay as they were.
  * 2. texel buffers both APIs see (farTexelBuffer). 3. the cards' descriptor set, reflected from their module (farCardsSet). */
 #include "features/vkframe/farcards_view_ps.spv.h"
+#include "features/vkframe/farcards_view_vs.spv.h"  // lane VKFAR2: impostor_instez_vs, its bindings 0 / 32 / 96 / 97 in the same set
+#include "features/vkframe/farcards_view_rt_ps.spv.h"  // lane VKFLIGHT17: the RT (all-on) and DG twins, t0..t51
+#include "features/vkframe/farcards_view_dg_ps.spv.h"
 namespace
 {
 constexpr GLenum kFcCubeArray = 0x9009, kFcBindingCubeArray = 0x900A, kFcDepth16 = 0x81A5;
+constexpr std::uint32_t kFcSets = 256;  // lane VKFAR2: descriptor sets, one a card set drawn in a pass (more: GL draws the pass)
+constexpr GLenum kFcCube = 0x8513, kFcBindingCube = 0x8514;  // lane VKOBJ5: TEXTURE_CUBE_MAP / its binding
 
 struct FcFormat
 {
@@ -91,15 +96,22 @@ VkDeviceSize fcLayerBytes( const FcFormat & f, int w, int h )
 struct FarCards
 {
 	std::map<std::uintptr_t, Shared> twins;
+	std::map<std::uintptr_t, std::uint64_t> twinGen;  // lane VKFAR4: sharedGen() at each key's last make (a cache of a twin keys on it)
 	std::map<std::uintptr_t, FcBuf> bufs;
 	FcDev d;
-	// 3. the far cards' set (farCardsSet)
-	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
-	VkDescriptorPool pool = VK_NULL_HANDLE;
-	VkDescriptorSet set = VK_NULL_HANDLE;
-	VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
-	VkShaderModule ps = VK_NULL_HANDLE;
-	WwVkPresent::FarSetCounts counts;
+	// 3. the far cards' sets (farCardsSet), one FcVar a twin (lane VKFLIGHT17): 0 the base, 1 RT, 2 DG
+	struct FcVar
+	{
+		VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+		VkDescriptorPool pool = VK_NULL_HANDLE;
+		VkDescriptorSet set = VK_NULL_HANDLE;  // sets[0]
+		std::vector<VkDescriptorSet> sets;     // lane VKFAR2: one a drawn card set (kFcSets)
+		VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+		VkShaderModule ps = VK_NULL_HANDLE;
+		WwVkPresent::FarSetCounts counts;  // the pixel stage's (the vertex stage's 0 / 32 / 96 / 97 join the layout only)
+	};
+	FcVar var[3];
+	VkShaderModule vs = VK_NULL_HANDLE;  // one vertex stage for the three
 	WwVkPresent::FarTwinStat st;
 	int features = -1;  // -1 unread; bit 0 textureCompressionBC, bit 1 imageCubeArray (the device enables what is offered)
 };
@@ -131,19 +143,24 @@ bool fcFeatures( bool bc, bool cubeArray, std::string & why )
 	return true;
 }
 
+/* lane VKOBJ4: set around objTexMake's farTwin (vkobjtex.inc): a new twin gets no layout change of its own (no submit, so
+ * no drain or idle wait either); GL's semaphore signal at the batch's flush hands it over as GENERAL */
+bool fcLayoutByGl = false;
+
 // one image the present device makes and GL imports, sampled only (BC has no attachment use); a cube array is
-// cube-compatible with layers = 6 x cubes. GENERAL from the start, as makeShared's.
+// cube-compatible with layers = 6 x cubes. GENERAL from the start, as makeShared's. Lane VKOBJ5: type 4 a plain cube
+// (6 layers, GL_TEXTURE_CUBE_MAP; the particles' CubeMap)
 bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int h, int layers, int levels, std::string & why )
 {
 	Vk & v = vk();
 	Gl & g = gl();
-	const bool cube = type == 3;
+	const bool cube = type == 3, plainCube = type == 4;
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	if ( f.depth )
 		usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;  // GL's shadow cubes are drawn into: the import wants every use
 	else if ( !f.block )
 		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-	const VkImageCreateFlags flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+	const VkImageCreateFlags flags = cube || plainCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
 	VkImageFormatProperties ip {};
 	if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, f.fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip ) != VK_SUCCESS
 		|| ip.maxExtent.width < std::uint32_t( w ) || ip.maxExtent.height < std::uint32_t( h ) || ip.maxArrayLayers < std::uint32_t( layers )
@@ -194,8 +211,8 @@ bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int 
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
 	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-	bool laid = false;
-	if ( v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS ) {
+	bool laid = fcLayoutByGl;
+	if ( !laid && v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS ) {
 		VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		v.vkBeginCommandBuffer( cmd, &bi );
@@ -225,10 +242,10 @@ bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int 
 		why = "vkGetMemoryWin32HandleKHR (a far-card twin) failed";
 		return false;
 	}
-	const GLenum target = cube ? kFcCubeArray : layers > 1 || type == 2 ? kTexture2DArray : kTexture2D;
+	const GLenum target = plainCube ? kFcCube : cube ? kFcCubeArray : layers > 1 || type == 2 ? kTexture2DArray : kTexture2D;
 	while ( g.getError() != 0 ) {}
 	GLint was = 0;
-	g.getIntegerv( cube ? kFcBindingCubeArray : target == kTexture2DArray ? kTexBinding2DArray : kTexBinding2D, &was );
+	g.getIntegerv( plainCube ? kFcBindingCube : cube ? kFcBindingCubeArray : target == kTexture2DArray ? kTexBinding2DArray : kTexBinding2D, &was );
 	g.createMemoryObjects( 1, &s.obj );
 	const GLint one = 1;
 	g.memoryObjectParameteriv( s.obj, kDedicated, &one );
@@ -237,7 +254,7 @@ bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int 
 	CloseHandle( mh );
 	g.genTextures( 1, &s.tex );
 	g.bindTexture( target, s.tex );
-	if ( target == kTexture2D )
+	if ( target == kTexture2D || plainCube )  // a cube's 6 faces: 2D storage on GL_TEXTURE_CUBE_MAP
 		g.texStorageMem2D( target, levels, glFmt, w, h, s.obj, 0 );
 	else
 		g.texStorageMem3D( target, levels, glFmt, w, h, layers, s.obj, 0 );
@@ -250,7 +267,7 @@ bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int 
 			+ std::to_string( errStorage ) + ")";
 		return false;
 	}
-	s.view = imageView( s.img, cube ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : target == kTexture2DArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+	s.view = imageView( s.img, plainCube ? VK_IMAGE_VIEW_TYPE_CUBE : cube ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : target == kTexture2DArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
 		f.fmt, aspect, std::uint32_t( levels ), std::uint32_t( layers ) );
 	if ( !s.view ) {
 		why = "a far-card twin's image view failed";
@@ -266,12 +283,31 @@ const Shared * farTwinFind( std::uintptr_t key )
 	return it == m.end() ? nullptr : &it->second;
 }
 
-constexpr GLenum kFcTexBuffer = 0x8C2A, kFcBindingTexBuffer = 0x8C2C, kFcRgba32f = 0x8814, kFcRgba32i = 0x8D82, kFcRgba32ui = 0x8D70;
+// lane VKGROUND5: a GL name that is a twin of this context (the far ground's page pools), read in place as farSharedOf's are
+const Shared * farTwinOfTex( unsigned tex )
+{
+	if ( !tex )
+		return nullptr;
+	for ( const auto & s : farCards().twins )
+		if ( s.second.tex == tex && s.second.glCtx == gl().ctx && s.second.view )
+			return &s.second;
+	return nullptr;
+}
+
+constexpr GLenum kFcTexBuffer = 0x8C2A, kFcBindingTexBuffer = 0x8C2C, kFcRgba32f = 0x8814, kFcRgba32i = 0x8D82, kFcRgba32ui = 0x8D70,
+	kFcR32i = 0x8235, kFcRg8 = 0x822B, kFcRg32f = 0x8230;  // lane VKBUF1: RG32F (ReSTIR's ratio, cellRestir)
 
 VkFormat fcTexelFormat( GLenum f )
 {
+	// lane VKFAR2: R32I (the cell lights' cluster) and RG8 (the far objects' AO / sky stream) beside the 16-byte ones
 	return f == kFcRgba32f ? VK_FORMAT_R32G32B32A32_SFLOAT : f == kFcRgba32i ? VK_FORMAT_R32G32B32A32_SINT
-		: f == kFcRgba32ui ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_UNDEFINED;
+		: f == kFcRgba32ui ? VK_FORMAT_R32G32B32A32_UINT : f == kFcR32i ? VK_FORMAT_R32_SINT : f == kFcRg8 ? VK_FORMAT_R8G8_UNORM
+		: f == kFcRg32f ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_UNDEFINED;  // lane VKFAR11: RG32F, the ReSTIR ratio / depth
+}
+
+std::size_t fcTexelBytes( GLenum f )
+{
+	return f == kFcR32i ? 4u : f == kFcRg8 ? 2u : f == kFcRg32f ? 8u : 16u;
 }
 
 bool fcDev( std::string & why )
@@ -342,8 +378,8 @@ bool fcBufMake( FcBuf & b, GLenum glFmt, VkFormat fmt, VkDeviceSize bytes, std::
 		why = "format " + std::to_string( int( fmt ) ) + " is no uniform texel buffer on the present device";
 		return false;
 	}
-	if ( bytes / 16 > d.maxTexels ) {
-		why = std::to_string( bytes / 16 ) + " texels, the device's texel buffers hold " + std::to_string( d.maxTexels );
+	if ( bytes / fcTexelBytes( glFmt ) > d.maxTexels ) {
+		why = std::to_string( bytes / fcTexelBytes( glFmt ) ) + " texels, the device's texel buffers hold " + std::to_string( d.maxTexels );
 		return false;
 	}
 	VkExternalMemoryBufferCreateInfo ext { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
@@ -424,20 +460,20 @@ void fcSetFree()
 {
 	Vk & v = vk();
 	FarCards & C = farCards();
-	if ( C.ps )
-		v.vkDestroyShaderModule( v.dev, C.ps, nullptr );
-	if ( C.pipeLayout )
-		v.vkDestroyPipelineLayout( v.dev, C.pipeLayout, nullptr );
-	if ( C.pool )
-		v.vkDestroyDescriptorPool( v.dev, C.pool, nullptr );  // frees the set
-	if ( C.setLayout )
-		v.vkDestroyDescriptorSetLayout( v.dev, C.setLayout, nullptr );
-	C.ps = VK_NULL_HANDLE;
-	C.pipeLayout = VK_NULL_HANDLE;
-	C.pool = VK_NULL_HANDLE;
-	C.set = VK_NULL_HANDLE;
-	C.setLayout = VK_NULL_HANDLE;
-	C.counts = WwVkPresent::FarSetCounts();
+	if ( C.vs )
+		v.vkDestroyShaderModule( v.dev, C.vs, nullptr );
+	C.vs = VK_NULL_HANDLE;
+	for ( FarCards::FcVar & P : C.var ) {
+		if ( P.ps )
+			v.vkDestroyShaderModule( v.dev, P.ps, nullptr );
+		if ( P.pipeLayout )
+			v.vkDestroyPipelineLayout( v.dev, P.pipeLayout, nullptr );
+		if ( P.pool )
+			v.vkDestroyDescriptorPool( v.dev, P.pool, nullptr );  // frees the sets
+		if ( P.setLayout )
+			v.vkDestroyDescriptorSetLayout( v.dev, P.setLayout, nullptr );
+		P = FarCards::FcVar();
+	}
 }
 }  // namespace
 
@@ -457,9 +493,10 @@ bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned g
 	};
 	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
 		return fail( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.texStorageMem3D && type != 0 )
+	if ( !g.texStorageMem3D && type != 0 && type != 4 )
 		return fail( "no glTexStorageMem3DEXT (a 2D array / cube array twin)" );
-	if ( w < 1 || h < 1 || ( type != 0 && type != 2 && type != 3 ) || ( type == 3 && ( layers < 6 || layers % 6 ) ) )
+	if ( w < 1 || h < 1 || ( type != 0 && type != 2 && type != 3 && type != 4 ) || ( type == 3 && ( layers < 6 || layers % 6 ) )
+		|| ( type == 4 && ( layers != 6 || w != h ) ) )
 		return fail( "a far-card twin of size " + std::to_string( w ) + "x" + std::to_string( h ) + "x" + std::to_string( layers ) + " type "
 			+ std::to_string( type ) );
 	const FcFormat f = fcFormat( GLenum( glFmt ) );
@@ -477,8 +514,10 @@ bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned g
 			return true;
 		}
 	}
-	drain();
-	v.vkDeviceWaitIdle( v.dev );
+	if ( !fcLayoutByGl || it != C.twins.end() ) {
+		drain();
+		v.vkDeviceWaitIdle( v.dev );
+	}
 	if ( it != C.twins.end() ) {
 		C.st.mb -= it->second.mb;
 		sharedFree( it->second, it->second.glCtx == g.ctx );
@@ -502,6 +541,7 @@ bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned g
 	C.st.mb += s.mb;
 	tex = s.tex;
 	C.twins[key] = s;
+	C.twinGen[key] = ++sharedGen();  // lane VKFAR4: what is kept of a twin (fcSheet's copy, the zero cube's clear) keys on it
 	return true;
 }
 
@@ -517,6 +557,13 @@ void farTwinDrop( std::uintptr_t key )
 	C.st.dropped++;
 	sharedFree( it->second, gl().ok && it->second.glCtx == gl().ctx );
 	C.twins.erase( it );
+	sharedGen()++;
+}
+
+bool farTwinIs( std::uintptr_t key, unsigned tex )
+{
+	const Shared * s = farTwinFind( key );
+	return s && tex && s->tex == tex;
 }
 
 // one level of one layer as the present device sees it (the gates compare it with what GL wrote; GL finished first)
@@ -598,7 +645,7 @@ FarTwinStat farTwinStat()
 void farCardsFree( bool glAlive )
 {
 	FarCards & C = farCards();
-	if ( C.twins.empty() && C.bufs.empty() && !C.setLayout && !C.ps )
+	if ( C.twins.empty() && C.bufs.empty() && !C.vs && !C.var[0].setLayout && !C.var[1].setLayout && !C.var[2].setLayout )
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
@@ -629,9 +676,10 @@ bool farTexelBuffer( std::uintptr_t key, unsigned glFmt, std::size_t bytes, unsi
 		return fail( "the present device or GL's entry points are not ready in this context" );
 	const VkFormat fmt = fcTexelFormat( GLenum( glFmt ) );
 	if ( fmt == VK_FORMAT_UNDEFINED )
-		return fail( "GL format " + std::to_string( glFmt ) + " has no far-card texel buffer (RGBA32F / RGBA32I / RGBA32UI)" );
-	if ( bytes < 16 || bytes % 16 )
-		return fail( "a far-card texel buffer of " + std::to_string( bytes ) + " bytes (whole 16-byte texels)" );
+		return fail( "GL format " + std::to_string( glFmt ) + " has no far-card texel buffer (RGBA32F / RGBA32I / RGBA32UI / R32I / RG8 / RG32F)" );
+	const std::size_t tb = fcTexelBytes( GLenum( glFmt ) );
+	if ( bytes < tb || bytes % tb )
+		return fail( "a far-card texel buffer of " + std::to_string( bytes ) + " bytes (whole " + std::to_string( tb ) + "-byte texels)" );
 	if ( !fcDev( why ) )
 		return fail( why );
 	auto it = C.bufs.find( key );
@@ -868,7 +916,7 @@ bool farSetReflect( const std::uint32_t * w, std::size_t n, FarSetCounts & out, 
 	return true;
 }
 
-bool farCardsSet( FarSetCounts & out, std::string & why )
+bool farCardsSet( FarSetCounts & out, std::string & why, int vi )
 {
 	Vk & v = vk();
 	FarCards & C = farCards();
@@ -876,21 +924,66 @@ bool farCardsSet( FarSetCounts & out, std::string & why )
 		why = "no present device";
 		return false;
 	}
-	if ( C.set ) {
-		out = C.counts;
+	if ( vi < 0 || vi > 2 ) {
+		why = "no far-card twin " + std::to_string( vi ) + " (0 base, 1 RT, 2 DG)";
+		return false;
+	}
+	FarCards::FcVar & P = C.var[vi];
+	if ( P.set ) {
+		out = P.counts;
 		return true;
 	}
-	if ( !farSetReflect( vkframe_farcards_view_ps_spv, sizeof( vkframe_farcards_view_ps_spv ) / 4, C.counts, why ) )
+	// lane VKFLIGHT17: the twin's module words (farcards_view_ps FOGLEAK, _rt_ps the all-on key, _dg_ps the DG key)
+	const std::uint32_t * psW = vi == 1 ? vkframe_farcards_view_rt_ps_spv : vi == 2 ? vkframe_farcards_view_dg_ps_spv : vkframe_farcards_view_ps_spv;
+	const std::size_t psBytes = vi == 1 ? sizeof( vkframe_farcards_view_rt_ps_spv ) : vi == 2 ? sizeof( vkframe_farcards_view_dg_ps_spv )
+		: sizeof( vkframe_farcards_view_ps_spv );
+	if ( !farSetReflect( psW, psBytes / 4, P.counts, why ) )
 		return false;
-	if ( C.counts.cubeArrays && !fcFeatures( false, true, why ) )
+	if ( P.counts.cubeArrays && !fcFeatures( false, true, why ) )
 		return false;
+	// lane VKFAR2: the vertex stage (impostor_instez_vs) shares the set: b0 with the pixel stage, its own b31 at 32 and its
+	// texel buffers at 96 / 97, as vkframe_spirv.sh's fxc() places them (read from its module; anything else refuses)
+	FarSetCounts vsc;
+	if ( !farSetReflect( vkframe_farcards_view_vs_spv, sizeof( vkframe_farcards_view_vs_spv ) / 4, vsc, why ) ) {
+		why = "the far cards' vertex stage: " + why;
+		return false;
+	}
 	std::vector<VkDescriptorSetLayoutBinding> lb;
 	std::map<VkDescriptorType, std::uint32_t> sizes;
-	for ( const FarSetSlot & s : C.counts.binds ) {
-		const VkDescriptorType t = s.kind == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : s.kind == 1 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-			: s.kind == 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLER;
+	auto typeOf = []( int kind ) {
+		return kind == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : kind == 1 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+			: kind == 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLER;
+	};
+	for ( const FarSetSlot & s : P.counts.binds ) {
+		const VkDescriptorType t = typeOf( s.kind );
 		lb.push_back( { s.binding, t, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr } );
-		sizes[t]++;
+		sizes[t] += kFcSets;
+	}
+	for ( const FarSetSlot & s : vsc.binds ) {
+		const bool want = ( s.binding == 0 || s.binding == 32 ) ? s.kind == 0 : ( s.binding == 96 || s.binding == 97 ) && s.kind == 2;
+		if ( !want ) {
+			why = "the far cards' vertex stage has binding " + std::to_string( s.binding ) + " of kind " + std::to_string( s.kind )
+				+ " (it takes b0 at 0, b31 at 32, two texel buffers at 96 / 97)";
+			return false;
+		}
+		bool shared = false;
+		for ( VkDescriptorSetLayoutBinding & b : lb )
+			if ( b.binding == s.binding ) {
+				if ( b.descriptorType != typeOf( s.kind ) ) {
+					why = "binding " + std::to_string( s.binding ) + " has another type in the vertex stage";
+					return false;
+				}
+				b.stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
+				shared = true;
+			}
+		if ( !shared ) {
+			lb.push_back( { s.binding, typeOf( s.kind ), 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr } );
+			sizes[typeOf( s.kind )] += kFcSets;
+		}
+	}
+	if ( vsc.binds.size() != 4 ) {
+		why = "the far cards' vertex stage declares " + std::to_string( vsc.binds.size() ) + " bindings, not 4";
+		return false;
 	}
 	std::vector<VkDescriptorPoolSize> ps;
 	for ( const auto & kv : sizes )
@@ -899,22 +992,26 @@ bool farCardsSet( FarSetCounts & out, std::string & why )
 	li.bindingCount = std::uint32_t( lb.size() );
 	li.pBindings = lb.data();
 	VkDescriptorPoolCreateInfo pi { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pi.maxSets = 1;
+	pi.maxSets = kFcSets;
 	pi.poolSizeCount = std::uint32_t( ps.size() );
 	pi.pPoolSizes = ps.data();
-	bool ok = v.vkCreateDescriptorSetLayout( v.dev, &li, nullptr, &C.setLayout ) == VK_SUCCESS
-		&& v.vkCreateDescriptorPool( v.dev, &pi, nullptr, &C.pool ) == VK_SUCCESS;
+	bool ok = v.vkCreateDescriptorSetLayout( v.dev, &li, nullptr, &P.setLayout ) == VK_SUCCESS
+		&& v.vkCreateDescriptorPool( v.dev, &pi, nullptr, &P.pool ) == VK_SUCCESS;
 	if ( ok ) {
+		std::vector<VkDescriptorSetLayout> lays( kFcSets, P.setLayout );
+		P.sets.assign( kFcSets, VK_NULL_HANDLE );
 		VkDescriptorSetAllocateInfo ai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-		ai.descriptorPool = C.pool;
-		ai.descriptorSetCount = 1;
-		ai.pSetLayouts = &C.setLayout;
+		ai.descriptorPool = P.pool;
+		ai.descriptorSetCount = kFcSets;
+		ai.pSetLayouts = lays.data();
 		VkPipelineLayoutCreateInfo pl { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 		pl.setLayoutCount = 1;
-		pl.pSetLayouts = &C.setLayout;
-		ok = v.vkAllocateDescriptorSets( v.dev, &ai, &C.set ) == VK_SUCCESS
-			&& v.vkCreatePipelineLayout( v.dev, &pl, nullptr, &C.pipeLayout ) == VK_SUCCESS
-			&& fxModule( vkframe_farcards_view_ps_spv, sizeof( vkframe_farcards_view_ps_spv ), C.ps );
+		pl.pSetLayouts = &P.setLayout;
+		ok = v.vkAllocateDescriptorSets( v.dev, &ai, P.sets.data() ) == VK_SUCCESS
+			&& v.vkCreatePipelineLayout( v.dev, &pl, nullptr, &P.pipeLayout ) == VK_SUCCESS
+			&& fxModule( psW, psBytes, P.ps )
+			&& ( C.vs || fxModule( vkframe_farcards_view_vs_spv, sizeof( vkframe_farcards_view_vs_spv ), C.vs ) );
+		P.set = ok ? P.sets[0] : VK_NULL_HANDLE;
 	}
 	if ( !ok ) {
 		why = "the far cards' set layout / pool / set / pipeline layout / module failed on the present device";
@@ -923,7 +1020,7 @@ bool farCardsSet( FarSetCounts & out, std::string & why )
 		fcSetFree();
 		return false;
 	}
-	out = C.counts;
+	out = P.counts;
 	return true;
 }
 }  // namespace WwVkPresent

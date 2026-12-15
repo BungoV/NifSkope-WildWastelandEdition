@@ -26,6 +26,7 @@
 #include "features/overlays/debugview.h"	// lane DEBUGVIEW1: the water draws under a debug view
 #include "features/vkframe/vkpresent.h"	// lane VKWATER1: the water on the Vulkan view (row G5)
 #include "features/vkframe/vkwater.h"
+#include "features/near/cellbindless.h"	// lane VKWATER3: a pooled shape's range
 
 #include <QFile>
 #include <QHash>
@@ -453,29 +454,127 @@ void wwCellWaterTierFrame()
 	std::fprintf( stderr, "%s\n", qPrintable( line2 ) );
 }
 
-/* lane VKWATER1 (row G5): the water on the Vulkan view (WW_VKVIEW=1; red WW_VKVIEW_WATER_RED=1). A census of the program GL
- * draws with (a new program, or every 5 s), its verdict against the present device, the `vk water:` line. No input or
- * stage is refused on GL's side: GL draws this water whenever the verdict names one (today it always does). */
-template <class Fn> static void wwCellWaterVkRoute( Fn * fn, GLuint prog )
+bool wwFogLeakShaderDefine();	// src/features/air/cellvolair.cpp: WW_CELL_FOGLEAK in the cell programs
+
+/* lane VKWATER3: the shape's draw armed by the route below, taken (or dropped) by wwCellWaterVkDraw at its draw */
+struct VkWaterArm
 {
+	NifSkopeOpenGLContext::GLFunctions * fn = nullptr;
+	GLuint prog = 0;
+	unsigned int color = 0;
+	int variant = 0;	// WwVkPresent::WaterVariant (item 4: fo4_waterlook / d / m / p / dp)
+	unsigned int depth = 0;	// lane VKWATER4: the water ray pass (color its target): its depth twin and size; 0 the tone frame
+	int w = 0, h = 0;
+};
+static VkWaterArm g_vkWaterArm;
+static char g_vkWaterKeys[128];	// the twins' keys (key + slot index)
+
+/* lane VKWATER1 (row G5): the water on the Vulkan view (WW_VKVIEW=1; red WW_VKVIEW_WATER_RED=1). A census of the program GL
+ * draws with (a new program, or every 5 s), its verdict against the present device, the `vk water:` line.
+ * lane VKWATER3: a clear verdict on a program with twins (WwVkPresent::waterVariantOf: fo4_waterlook / d / m / p / dp;
+ * VKWATER4 fo4_water) and
+ * their defines into the shared tone frame arms the shape's draw for the present device; anything else stays on GL with
+ * its reason. */
+static void wwCellWaterVkRoute( NifSkopeOpenGLContext::GLFunctions * fn, NifSkopeOpenGLContext::Program * program )
+{
+	g_vkWaterArm = VkWaterArm();
 	if ( !WwVkPresent::shareWanted( "WW_VKVIEW_WATER_RED" ) ) {
 		WwVkPresent::waterSay( false, "red WW_VKVIEW_WATER_RED=1 or the view not on Vulkan" );
 		return;
 	}
+	const GLuint prog = program->id;
 	static GLuint censusProg = 0;
 	static auto censusAt = std::chrono::steady_clock::now();
-	static std::string verdict;
+	static std::string verdict, unslotted;
+	const int variant = WwVkPresent::waterVariantOf( program->name );
 	const auto now = std::chrono::steady_clock::now();
 	if ( prog != censusProg || std::chrono::duration<double>( now - censusAt ).count() >= 5.0 ) {
 		WwVkPresent::WaterCensus c;
 		WwVkPresent::waterCensusOf( fn, prog, c );
-		verdict = WwVkPresent::waterVerdict( c, WwVkPresent::waterCaps() );
+		WwVkPresent::WaterCaps caps = WwVkPresent::waterCaps();
+		caps.shadedDraw = WwVkPresent::waterDrawRefusal().empty();	// lane VKWATER3: wired (wwCellWaterVkDraw)
+		verdict = WwVkPresent::waterVerdict( c, caps );
+		// lane VKWATER4: an input the twin never declares (an all-on RT GI / ReSTIR build) keeps the water on GL, named
+		unslotted = variant >= 0 ? WwVkPresent::waterUnslotted( variant, c ) : std::string();
 		WwVkPresent::waterCensusTook( std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - now ).count() );
 		censusProg = prog;
 		censusAt = now;
 	}
-	WwVkPresent::waterOnGl( verdict.empty() ? "the Vulkan draw is not built" : verdict.c_str() );
+	const char * no = nullptr;
+	unsigned int color = 0, rayDepth = 0;
+	int rayW = 0, rayH = 0;
+	// lane VKWATER4: one red per twin (=1: that twin stays on GL), read every draw
+	static const char * const kTwinRed[WwVkPresent::kWaterVariants] = { "WW_VKVIEW_WATER_LOOK_RED", "WW_VKVIEW_WATER_D_RED",
+		"WW_VKVIEW_WATER_M_RED", "WW_VKVIEW_WATER_P_RED", "WW_VKVIEW_WATER_DP_RED", "WW_VKVIEW_WATER_OFF_RED" };
+	static const char * const kTwinRedWhy[WwVkPresent::kWaterVariants] = { "red WW_VKVIEW_WATER_LOOK_RED=1 (fo4_waterlook on GL)",
+		"red WW_VKVIEW_WATER_D_RED=1 (fo4_waterlookd on GL)", "red WW_VKVIEW_WATER_M_RED=1 (fo4_waterlookm on GL)",
+		"red WW_VKVIEW_WATER_P_RED=1 (fo4_waterlookp on GL)", "red WW_VKVIEW_WATER_DP_RED=1 (fo4_waterlookdp on GL)",
+		"red WW_VKVIEW_WATER_OFF_RED=1 (fo4_water, the water look off, on GL)" };
+	if ( variant >= 0 && variant < WwVkPresent::kWaterVariants && wwEnvInt( kTwinRed[variant] ) == 1 )
+		no = kTwinRedWhy[variant];
+	else if ( !verdict.empty() )
+		no = verdict.c_str();
+	else if ( variant < 0 )
+		no = "this water program has no Vulkan twin (fo4_water, fo4_waterlook / d / m / p / dp only)";
+	else if ( !unslotted.empty() )
+		no = unslotted.c_str();
+	else if ( !wwFogLeakShaderDefine() )
+		no = "WW_CELL_FOGLEAK=0: GL's program is not the Vulkan twin";
+	else if ( !program->wwShadowFrame && WwVkPresent::waterPsReads( variant, "wwShadowFrame" ) )
+		no = "WW_FRAME_UBO off: GL's program is not the Vulkan twin";
+	else {
+		GLint drawFb = 0;
+		fn->glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFb );
+		color = wwCellHdrVkToneColor( GLuint( drawFb ) );
+		// lane VKWATER4: else the water ray pass's shared target (red WW_VKVIEW_WATER_RAY_RED=1 keeps it on GL)
+		if ( !color && wwCellSsrWaterRayPass( nullptr ) && variant != WwVkPresent::kWaterLookM )
+			no = "the water ray pass draws fo4_waterlookm alone on Vulkan (this twin there: WW_CELL_SSR_WATER_RED=1 or a probe)";
+		else if ( !color && wwCellSsrWaterRayPass( nullptr ) )
+			no = wwCellSsrVkRayTarget( GLuint( drawFb ), color, rayDepth, rayW, rayH );
+		else if ( !color )
+			no = "the draw target is neither the shared tone frame nor the water ray pass's target";
+	}
+	if ( no )
+		WwVkPresent::waterOnGl( no, variant );
+	else
+		g_vkWaterArm = VkWaterArm { fn, prog, color, variant, rayDepth, rayW, rayH };
 	WwVkPresent::waterSay( true, nullptr );
+}
+
+bool wwCellWaterVkDraw( int indexCount )
+{
+	const VkWaterArm a = g_vkWaterArm;
+	g_vkWaterArm = VkWaterArm();
+	if ( !a.fn || !a.prog )
+		return false;
+	GLint cur = 0;
+	a.fn->glGetIntegerv( GL_CURRENT_PROGRAM, &cur );
+	if ( GLuint( cur ) != a.prog ) {
+		WwVkPresent::waterOnGl( "another program at the shape's draw", a.variant );
+		return false;
+	}
+	static WwVkPresent::WaterRun r;
+	r = WwVkPresent::WaterRun();
+	r.variant = a.variant;	// before waterStateOf: its tables
+	WwVkPresent::waterStateOf( a.fn, a.prog, r );
+	if ( a.depth ) {	// lane VKWATER4: the water ray pass
+		r.w = a.w;
+		r.h = a.h;
+		r.rayDepth = a.depth;
+	} else {
+		wwCellHdrFrameSize( r.w, r.h );
+	}
+	r.color = a.color;
+	r.count = indexCount;
+	r.idxOff = WwBl::geo.on ? (long long) WwBl::geo.idxOff : 0;	// a pooled shape: its arena range
+	r.baseVertex = WwBl::geo.on ? WwBl::geo.baseVertex : 0;
+	r.key = reinterpret_cast<std::uintptr_t>( g_vkWaterKeys );
+	std::string why;
+	if ( !WwVkPresent::waterRun( r, why ) ) {
+		WwVkPresent::waterOnGl( why.c_str(), a.variant );
+		return false;
+	}
+	return true;
 }
 
 bool wwCellWaterUniforms( Scene * scene, int block, int unit )
@@ -799,7 +898,7 @@ bool wwCellWaterUniforms( Scene * scene, int block, int unit )
 		const float sun[3] = { 0.0f, 0.0f, 0.0f };	// the shader reads light 0 (the frame's sun); the probes echo it
 		writeDump( *dit, sky, fromWeather, sun );
 	}
-	wwCellWaterVkRoute( fn, prog->id );	// lane VKWATER1
+	wwCellWaterVkRoute( fn, prog );	// lane VKWATER1
 	return true;
 }
 

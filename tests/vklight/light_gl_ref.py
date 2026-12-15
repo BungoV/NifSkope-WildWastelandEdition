@@ -67,6 +67,7 @@ bufData = _fn('glBufferData', None, E, ctypes.c_ssize_t, VP, E); bindBufBase = _
 bindImage = _fn('glBindImageTexture', None, U, U, I, ctypes.c_ubyte, I, E, E)
 dispatch = _fn('glDispatchCompute', None, U, U, U); memBarrier = _fn('glMemoryBarrier', None, U)
 texSub = _fn('glTexSubImage2D', None, E, I, I, I, I, I, E, E, VP)
+enable = _fn('glEnable', None, E); disable = _fn('glDisable', None, E); blendEq = _fn('glBlendEquation', None, E)
 
 T2D, FBO, HALF, FLOAT, RGBA, RG, RED = 0x0DE1, 0x8D40, 0x140B, 0x1406, 0x1908, 0x8227, 0x1903
 NEAREST, LINEAR = 0x2600, 0x2601
@@ -95,13 +96,35 @@ def compile_(kind, src):
 
 
 _progs = {}
+shaderBinary = _fn('glShaderBinary', None, I, ctypes.POINTER(U), E, VP, I)
+specialize = _fn('glSpecializeShaderARB', None, U, ctypes.c_char_p, U, VP, VP)
+# lane VKFAR3: a program named <name>_ps.spv is the readable HLSL built to SPIR-V (the app's live GL route, glcontext.cpp
+# wwSpv) instead of the GLSL: VKLIGHT_SPV_DIR/fullscreen_vs.spv + VKLIGHT_SPV_DIR/<name>_ps.spv from tests/hlsllive/build_spv.py
+# (light.sh builds them; a SPIR-V fragment does not link with a GLSL vertex shader)
+SPV_DIR = os.environ.get('VKLIGHT_SPV_DIR', '')
+
+
+def spv_shader(kind, path):
+    s = createShader(kind)
+    data = open(path, 'rb').read()
+    h = U(s)
+    shaderBinary(1, ctypes.byref(h), 0x9551, data, len(data))
+    specialize(s, b'main', 0, None, None)
+    ok = I(); getShaderiv(s, 0x8B81, ctypes.byref(ok))
+    if not ok.value:
+        print('LIGHT-GL-REF FAIL (specialize %s)' % path); sys.exit(2)
+    return s
 
 
 def program(frag):
     """frag: path under res/shaders/features (module/name.frag)"""
     if frag not in _progs:
         p = createProgram()
-        attach(p, compile_(0x8B31, VERT)); attach(p, compile_(0x8B30, S.expand(os.path.join(FEAT, frag)))); link(p)
+        if frag.endswith('.spv'):
+            attach(p, spv_shader(0x8B31, os.path.join(SPV_DIR, 'fullscreen_vs.spv')))
+            attach(p, spv_shader(0x8B30, os.path.join(SPV_DIR, os.path.basename(frag)))); link(p)
+        else:
+            attach(p, compile_(0x8B31, VERT)); attach(p, compile_(0x8B30, S.expand(os.path.join(FEAT, frag)))); link(p)
         ok = I(); getProgramiv(p, 0x8B82, ctypes.byref(ok))
         if not ok.value:
             print('LIGHT-GL-REF FAIL (link %s)' % frag); sys.exit(2)
@@ -154,6 +177,7 @@ class Pass:
     def __init__(self, label, kernel, frag, outs, units, vk, uni, c=(), i=()):
         self.label, self.kernel, self.frag, self.outs, self.units, self.vk, self.uni = label, kernel, frag, outs, units, vk, uni
         self.pc = pc_bytes(c, i)
+        self.blend = None   # lane VKSHADOW3: 'min' = glBlendEquation(GL_MIN) over the target (the far contact resolve)
 
 
 def draw(p, imgs):
@@ -195,7 +219,15 @@ def draw(p, imgs):
         else:
             m = np.ascontiguousarray(v, np.float32)
             uM4(loc, 1, 0, m.ctypes.data)
+    if p.blend == 'min':
+        enable(0x0BE2); blendEq(0x8007)
     drawArrays(4, 0, 3)
+    if p.blend == 'min':
+        blendEq(0x8006); disable(0x0BE2)
+
+
+# lane VKSHADOW3: a red that swaps another kernel's pipeline (an alias built from the same source with its own red define)
+RED_OF = {'cfar_compi': 'cfar_comp'}
 
 
 def job(name, imgs, passes, cmps, reds, time_it):
@@ -218,7 +250,7 @@ def job(name, imgs, passes, cmps, reds, time_it):
                 lv = getattr(x, 'lv', 1)
                 f.write('img %s %s %d %d %s%s\n' % (x.name, x.fmt, x.w, x.h, x.src or '-', ' %d' % lv if lv > 1 else ''))
             for k, p in enumerate(passes):
-                spv = p.kernel + ('_red' if p.kernel == red else '') + '.spv'
+                spv = (red + '_red' if red and RED_OF.get(red, red) == p.kernel else p.kernel) + '.spv'
                 outs = list(p.outs) + ['-'] * (2 - len(p.outs))
                 vk = list(p.vk) + ['-'] * (5 - len(p.vk))
                 f.write('pass %s %s pc_%d.bin %s %s\n' % (p.label, spv, k, ' '.join(outs), ' '.join(vk)))
@@ -491,6 +523,79 @@ def contact_main():
     contact_job('ct_S', sdir, sg, sw, sh, proj, (-0.2, 0.3, -0.93), 1, 96, 3000.0, False, [])
 
 
+# ------------------------------------------------------------------------------------------------- far contact tier
+def cfar_job(name, srcd, gb, W, H, proj, lv, scale, par, early, reach_d, reds):
+    # src/features/shadows/shadowset.cpp contactFarPass: the min reduction by 4, the march over it (96 samples, a 250-unit
+    # floor, no reach), the depth-aware resolve into the near mask by GL_MIN. lv: the light (view space) projected as the
+    # app does; reach_d > 0: the cascades seen (farFade gives way inside D)
+    div = 4
+    mw, mh = (W + scale - 1) // scale, (H + scale - 1) // scale
+    fw, fh = (W + div - 1) // div, (H + div - 1) // div
+    pm = proj.astype(np.float64)
+    lv = np.asarray(lv, np.float64); lv /= np.linalg.norm(lv)
+    cx, cy, cz, cw = (sum(pm[k][r] * lv[k] for k in range(3)) for r in range(4))
+    if abs(cw) < 1e-6:
+        cw = -1e-6 if cw < 0 else 1e-6
+    light = np.array([(cx / cw * 0.5 + 0.5) * fw, (cy / cw * 0.5 + 0.5) * fh, cz / cw * 0.5 + 0.5, 1.0 if cw > 0 else -1.0], np.float32)
+    params = np.array([0.005 if par else 0.02, 0.02, 4.0, 96.0], np.float32)
+    tx = 1.0 / proj[0][0] if proj[0][0] != 0 else 1.0
+    ty = 1.0 / proj[1][1] if proj[1][1] != 0 else 1.0
+    fade = np.array([reach_d if reach_d > 0 else 0.0, 1.0 if reach_d > 0 else 0.0, tx, ty], np.float32)
+    lvf = lv.astype(np.float32)
+    # the near mask the tier blends into: 70 % lit, the rest any level (the min must keep both sides)
+    rng = np.random.default_rng(57 + mw)
+    near = np.where(rng.random((mh, mw)) < 0.7, 255, rng.integers(0, 256, (mh, mw))).astype(np.uint8)
+    sd = os.path.basename(srcd)
+    put(os.path.join(srcd, 'near_%s.bin' % name), near, mw, mh)
+    imgs = [Img('gbuf', 'rgba32f', W, H, NEAREST, gb, sd + '/gbuf.bin'),
+            Img('farDepth', 'rgba32f', fw, fh, NEAREST),
+            Img('farMask', 'r8', fw, fh, NEAREST),
+            Img('mask', 'r8', mw, mh, NEAREST, near, '%s/near_%s.bin' % (sd, name))]
+    p1 = Pass('farmin', 'cfar_min', 'shadows/ww_contact_farmin.frag', ['farDepth'], [('gbuf', 'gbuf')], ['gbuf'],
+              [('fullSize', '2i', (W, H)), ('divisor', 'i', div)], c=[None, None, None, None, (W, H, fw, fh)], i=[div])
+    p2 = Pass('march', 'cfar_march', 'shadows/ww_contact.frag', ['farMask'], [('gbuf', 'farDepth')], ['farDepth'],
+              [('fullSize', '2i', (fw, fh)), ('maskScale', 'f', 1.0), ('lightCoord', '4fv', light), ('sssParams', '4fv', params),
+               ('sssFloor', 'f', 250.0), ('sssPar', 'i', 1 if par else 0), ('sssExit', 'i', 1 if early else 0),
+               ('sssLightView', '3f', lvf), ('sssReach', '4fv', np.zeros(4, np.float32)), ('sssTan', '2f', (tx, ty))],
+              c=[light, params, None, (1.0, 250.0, 0.0, 0.0), (fw, fh, 0, 0), (lvf[0], lvf[1], lvf[2], 0.0)],
+              i=[1 if par else 0, 1 if early else 0])
+    p3 = Pass('farcomp', 'cfar_comp', 'shadows/ww_contact_farcomp.frag', ['mask'],
+              [('gbuf', 'gbuf'), ('farDepth', 'farDepth'), ('farMask', 'farMask')], ['gbuf', 'farDepth', 'farMask'],
+              [('fullSize', '2i', (W, H)), ('coarseSize', '2i', (fw, fh)), ('maskScale', 'f', float(scale)), ('divisor', 'i', div),
+               ('tolerance', 'f', 0.02), ('farFade', '4fv', fade)],
+              c=[(W, H, fw, fh), (float(scale), 0.02, float(div), 0.0), fade])
+    p3.blend = 'min'
+    job(name, imgs, [p1, p2, p3], [('farDepth', 'ulp0'), ('farMask', 'ulp1'), ('mask', 'ulp1')], reds, False)
+
+
+def cfar_main():
+    W, H, px, proj, depth = load_dump()
+    srcd = os.path.join(OUT, 'in_real_cf')
+    os.makedirs(srcd, exist_ok=True)
+    gb = gl_gbuf(srcd, W, H, depth, proj)
+    # a sun up-right in front of the camera, full mask, the cascades seen: every red runs here. D 40000, not the
+    # app's ~3000: the dump's geometry sits 31000-42000 units out (notes/vkshadow3/tools/cf_probe.py), so at 3000 the
+    # fade never reached a darkened texel and the inside red read EXACT (first run lf1); at 40000 r / D spans 0.79-1.04
+    cfar_job('cf_A', srcd, gb, W, H, proj, (0.35, 0.55, -0.75), 1, False, False, 40000.0,
+             ['cfar_min', 'cfar_march', 'cfar_comp', 'cfar_compi'])
+    # a light behind the camera, half mask, SHADOWPAR1 and the early exit, no cascades
+    cfar_job('cf_B', srcd, gb, W, H, proj, (-0.3, 0.4, 0.85), 2, True, True, 0.0, [])
+    # synthetic odd size (contact_main's steps and sky), SHADOWPAR1, D 1500
+    sw, sh = 641, 361
+    rng = np.random.default_rng(31)
+    sy, sx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    sdp = (0.9990 + 0.0008 * np.sin(sx / 29.0) * np.cos(sy / 17.0)).astype(np.float32)
+    for _ in range(40):
+        x0, y0 = rng.integers(0, sw - 40), rng.integers(0, sh - 40)
+        sdp[y0:y0 + rng.integers(5, 60), x0:x0 + rng.integers(5, 80)] -= np.float32(rng.uniform(0.0002, 0.0008))
+    sdp[: sh // 7] = 1.0
+    sdp[:, : 3] = 1.0
+    sdir = os.path.join(OUT, 'in_syn_cf')
+    os.makedirs(sdir, exist_ok=True)
+    sg = gl_gbuf(sdir, sw, sh, sdp, proj)
+    cfar_job('cf_S', sdir, sg, sw, sh, proj, (-0.2, 0.3, -0.93), 1, True, False, 1500.0, [])
+
+
 # -------------------------------------------------------------------------------------------------------------- SSGI
 SSGI = os.environ.get('VKLIGHT_SSGI_SRC', 'gi/cell_ssgi.frag')   # a stage probe's copy (absolute path) overrides
 genMip = _fn('glGenerateMipmap', None, E)
@@ -515,9 +620,9 @@ def mip_img(name, srcd, W, H, rgba, levels):
     return x
 
 
-def ssgi_job(name, srcd, W, H, proj, div, slices, steps, blue, frame, radius, time_it, reds):
+def ssgi_job(name, srcd, W, H, proj, div, slices, steps, blue, frame, radius, time_it, reds, emit=None):
     """src/features/gi/cellssgi.cpp stage 1 (the cast) at a tier's work size; the interval pyramid off (its default),
-    the full-mask early out on, no emissive subtraction"""
+    the full-mask early out on; emit (lane VKFAR3): the donor less that emission (kernel ssgie, flag 4), else none"""
     ww = (W + div - 1) // div if div > 1 else W
     wh = (H + div - 1) // div if div > 1 else H
     P00, P11 = float(proj[0][0]), float(proj[1][1])
@@ -527,13 +632,19 @@ def ssgi_job(name, srcd, W, H, proj, div, slices, steps, blue, frame, radius, ti
     imgs = [Img('gbuf', 'rgba32f', W, H, NEAREST, gb, gbf), SCENE[srcd],
             Img('noise', 'rgba16f', 128, 64 * 128, NEAREST, NOISE, 'noise.bin'), Img('cast', 'rgba16f', ww, wh, NEAREST)]
     thick, srcb, sat = 32.0, 1.0, 0.8
-    flags = (1 if blue else 0) | 2
+    flags = (1 if blue else 0) | 2 | (4 if emit is not None else 0)
     uni = [('ssgiStage', 'i', 1), ('fullSize', '2i', (W, H)), ('workSize', '2i', (ww, wh)), ('proj', '2f', (P00, P11)),
            ('slices', 'i', slices), ('steps', 'i', steps), ('radius', 'f', radius), ('thickness', 'f', thick),
            ('sourceBrightness', 'f', srcb), ('saturation', 'f', sat), ('frameIndex', 'i', frame), ('blueNoise', 'i', int(blue)),
-           ('hizLevels', 'i', 0), ('fullBreak', 'i', 1), ('emitSub', 'i', 0), ('oldLaw', 'i', 0)]
-    ps = [Pass('cast', 'ssgi', SSGI, ['cast'], [('gbuf', 'gbuf'), ('scene', 'scene'), ('noiseTex', 'noise')],
-               ['gbuf', 'scene', 'noise'], uni, [(W, H, ww, wh), (P00, P11, radius, thick), (srcb, sat, 0, 0)],
+           ('hizLevels', 'i', 0), ('fullBreak', 'i', 1), ('emitSub', 'i', int(emit is not None)), ('oldLaw', 'i', 0)]
+    units = [('gbuf', 'gbuf'), ('scene', 'scene'), ('noiseTex', 'noise')]
+    vk = ['gbuf', 'scene', 'noise']
+    if emit is not None:
+        imgs.append(emit)
+        units.append(('emitTex', emit.name))
+        vk.append(emit.name)
+    ps = [Pass('cast', 'ssgie' if emit is not None else 'ssgi', SSGI, ['cast'], units,
+               vk, uni, [(W, H, ww, wh), (P00, P11, radius, thick), (srcb, sat, 0, 0)],
                (slices, steps, frame, flags))]
     job(name, imgs, ps, [('cast', os.environ.get('VKLIGHT_SSGI_RULE', 'sector'))], reds, time_it)
 
@@ -555,6 +666,16 @@ def ssgi_main():
     ssgi_job('sg_A', srcd, W, H, proj, 4, 3, 12, True, 5, 256.0, True, ['ssgi'])
     # quality 3 (half work size, 4 x 12), the closed-form noise
     ssgi_job('sg_B', srcd, W, H, proj, 2, 4, 12, False, 41, 256.0, True, [])
+    # lane VKFAR3: quality 3 (ultra, the all-on route) with the traced volume carrying the emission: the donor less the
+    # emitted share (the bright texels' colour, 0.8 of it in a checker so the subtraction leaves a remainder, a = coverage)
+    sc = np.nan_to_num(px, posinf=6.0e4, neginf=0.0).astype(np.float32)
+    lum = 0.2126 * sc[..., 0] + 0.7152 * sc[..., 1] + 0.0722 * sc[..., 2]
+    ey, ex = np.mgrid[0:H, 0:W]
+    k = np.where((lum > np.percentile(lum, 85.0)) & (((ex // 8 + ey // 8) % 2) == 0), 0.8, 0.0).astype(np.float32)
+    em = np.zeros_like(sc)
+    em[..., :3] = sc[..., :3] * k[..., None]
+    em[..., 3] = (k > 0).astype(np.float32)
+    ssgi_job('sg_E', srcd, W, H, proj, 2, 4, 12, True, 17, 256.0, False, ['ssgie'], emit=mip_img('emit', srcd, W, H, em, 5))
     # synthetic: odd sizes, sky rows, a bright scene with steps; full work size, a short radius (the interior's spacing)
     sw, sh = 641, 361
     sy, sx = np.mgrid[0:sh, 0:sw].astype(np.float32)
@@ -693,7 +814,94 @@ def ssr_main():
     ssr_job('ss_S', sdir, sw, sh, sg, sms, col, proj, srot, None, 0, [])
 
 
+# --------------------------------------------------------------------------------------- ported AO methods (lane VKFAR3)
+AOX = 'ao/cell_aox.frag'
+
+
+def aox_job(name, srcd, W, H, gb, proj, method, slices, steps, time_it, reds, prog=AOX):
+    """src/features/ao/ao.cpp aoxPasses: stage 1, stage 2 x4, then the method's stages (xe 6 7 5, gtao 3 5 5, hbao 4 5 5)
+    ping-ponging xa / xb as the app does; gbuf = the AO stage 5 g-buffer of the same frame; prog = the GL program"""
+    ms = [(W, H)]
+    for m in range(1, 5):
+        ms.append((max(ms[m - 1][0] // 2, 1), max(ms[m - 1][1] // 2, 1)))
+    p00, p11 = np.float32(proj[0][0]), np.float32(proj[1][1])
+    ndc = (np.float32(2.0) / p00, np.float32(-2.0) / p11, np.float32(-1.0) / p00, np.float32(1.0) / p11)
+    params, den = (38.4, 0.615, 1.0, 1.5), (2.0, 0.08, 1.2)
+    imgs = [Img('gbuf', 'rgba32f', W, H, NEAREST, gb, os.path.basename(srcd) + '/gbuf.bin')]
+    imgs += [Img('xz%d' % m, 'r32f', ms[m][0], ms[m][1], NEAREST) for m in range(5)]
+    imgs += [Img('xa', 'r8', W, H, NEAREST), Img('xb', 'r8', W, H, NEAREST)]
+    if method == 'xe':
+        imgs.append(Img('xe', 'rg32f', W, H, NEAREST))
+    base = [('fullSize', '2i', (W, H))] + [('mipSize[%d]' % m, '2i', ms[m]) for m in range(5)] + \
+        [('ndcToView', '4fv', [ndc]), ('aoxParams', '4fv', [params]), ('aoxCounts', '2f', (slices, steps)), ('aoxDenoise', '3f', den)]
+    c = [ndc, params, (slices, steps, den[0], den[1]), (den[2], W, H, 0), ms[1] + ms[2], ms[3] + ms[4]]
+    allz = [('gbuf', 'gbuf')] + [('xz%d' % m, 'xz%d' % m) for m in range(5)]
+    ps = [Pass('s1', 'aox_z', prog, ['xz0'], [('gbuf', 'gbuf')], ['gbuf'], base + [('aoxStage', 'i', 1)], c, (1, 0))]
+    for m in range(1, 5):
+        ps.append(Pass('s2m%d' % m, 'aox_z', prog, ['xz%d' % m], [('src', 'xz%d' % (m - 1))], ['-', 'xz%d' % (m - 1)],
+                       base + [('aoxStage', 'i', 2), ('mipLevel', 'i', m)], c, (2, m)))
+    st = {'xe': (6, 7, 5), 'gtao': (3, 5, 5), 'hbao': (4, 5, 5)}[method]
+    if os.environ.get('VKLIGHT_AOX_RAW'):   # the method's term alone (as WW_CELL_AO_METHOD_RED=raw): a probe, not the gate
+        st = st[:1]
+    src = None
+    for k, s in enumerate(st):
+        out = 'xe' if s == 6 else 'xb' if src == 'xa' else 'xa'
+        if s in (3, 4, 6):
+            units, vk = allz, ['gbuf', 'xz1', 'xz2', 'xz3', 'xz4']
+        elif s == 5:
+            units, vk = allz + [('src', src)], ['gbuf', src]
+        else:
+            units, vk = [('src', src)], ['-', src]
+        # aox_hb: the R8 kernel for HBAO's stage 4, its own name so its red (the old divide) runs apart from aox_r8's
+        ps.append(Pass('s%d_%d' % (s, k), 'aox_xe' if s == 6 else 'aox_hb' if s == 4 else 'aox_r8', prog, [out], units, vk,
+                       base + [('aoxStage', 'i', s)], c, (s, 0)))
+        src = out
+    # xz1-4: the depth mip filter's dot / sum lands 1-16 ulp apart on NV's GL and Vulkan compilers (measured 4, 11, 16, 14
+    # and up to 32; 80 float orders tried, none fits either side). They are internal to the pass, so they print as info
+    # lines and the end results (xe, xa, xb) carry the verdict; the method stages: a sample position or a hard branch
+    # flips on a last-bit difference (step); GTAO's slice angle is the SSGI divide (sector)
+    cmps = [('xz0', 'ulp1')] + [('xz%d' % m, 'info') for m in range(1, 5)]
+    if method == 'xe':
+        cmps.append(('xe', 'step'))
+    r = 'sector' if method == 'gtao' else 'step'
+    cmps += [('xa', r), ('xb', r)]
+    job(name, imgs, ps, cmps, reds, time_it)
+    print('  %s: %dx%d method %s slices %d steps %d' % (name, W, H, method, slices, steps))
+
+
+def aox_main():
+    W, H, px, proj, depth = load_dump()
+    srcd = os.path.join(OUT, 'in_real_ax')
+    os.makedirs(srcd, exist_ok=True)
+    gb = gl_gbuf(srcd, W, H, depth, proj)
+    # XeGTAO at Ultra (4 x 3, the all-on route's tier) with every kernel's red; GTAO at High
+    aox_job('ax_X', srcd, W, H, gb, proj, 'xe', 4, 3, True, ['aox_z', 'aox_xe', 'aox_r8'])
+    aox_job('ax_G', srcd, W, H, gb, proj, 'gtao', 3, 3, False, [])
+    # HBAO against the GL the app runs: the readable HLSL through SPIR-V (VKLIGHT_SPV_DIR), since the step that lands on the
+    # centre texel is skipped there (VKFAR3 round 3; the GLSL fallback keeps the old divide, which turned two equal view
+    # positions' last-bit rounding into a random direction: 3.6 % of texels, up to 239 codes). Red aox_hb: the old divide.
+    # VKLIGHT_AOXH_GLSL=1 runs the job on the GLSL instead (the tie of the SPIR-V route to the GLSL references)
+    if SPV_DIR or os.environ.get('VKLIGHT_AOXH_GLSL'):
+        aox_job('ax_H', srcd, W, H, gb, proj, 'hbao', 4, 3, False, ['aox_hb'],
+                AOX if os.environ.get('VKLIGHT_AOXH_GLSL') else 'ao/cell_aox_ps.spv')
+    # syn: an odd size, a sky band, steps (as ao_S), XeGTAO at Low
+    sw, sh = 641, 361
+    rng = np.random.default_rng(31)
+    sy, sx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    sd = (0.9990 + 0.0008 * np.sin(sx / 29.0) * np.cos(sy / 17.0)).astype(np.float32)
+    for _ in range(40):
+        x0, y0 = rng.integers(0, sw - 40), rng.integers(0, sh - 40)
+        sd[y0:y0 + rng.integers(5, 60), x0:x0 + rng.integers(5, 80)] -= np.float32(rng.uniform(0.0002, 0.0008))
+    sd[: sh // 7] = 1.0
+    sdir = os.path.join(OUT, 'in_syn_ax')
+    os.makedirs(sdir, exist_ok=True)
+    sg = gl_gbuf(sdir, sw, sh, sd, proj)
+    aox_job('ax_S', sdir, sw, sh, sg, proj, 'xe', 2, 2, False, [])
+
+
 def main():
+    if 'aox' in WANT:
+        aox_main()
     if 'ssr' in WANT:
         ssr_main()
     if 'ao' in WANT:
@@ -702,6 +910,8 @@ def main():
         contact_main()
     if 'ssgi' in WANT:
         ssgi_main()
+    if 'contactfar' in WANT:
+        cfar_main()
     print('LIGHT-GL-REF OK')
 
 

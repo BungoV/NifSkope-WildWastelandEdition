@@ -61,6 +61,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/near/cellqueue.h"	// lane GPUDRIVEN1
 #include "features/near/cellgpucull.h"	// lane GPUDRIVEN1 step B
 #include "features/post/taainputs.h"	// lane TAAINPUTS1
+#include "features/near/cellbindless.h"	// lane VKOBJ5: WwBl::vkShadeOn (fxDepth shared)
+#include "features/vkframe/vkpresent.h"	// lane VKOBJ5: WwVkPresent::sharedTarget
+#include "features/far-ground/cellfarground.h"	// lane VKFAR4: the far-ground tiles' batch flush
 
 #include <QOpenGLFunctions>
 #include <QCoreApplication>
@@ -586,6 +589,7 @@ void Scene::drawShapes()
 	NodeList secondPass;
 	wwCellDrawProbe( this, QStringLiteral( "before the scene" ) );	// lane VOLAIR1 (gates only)
 	PassTime::begin( PassTime::Opaque );	// lane PERF1
+	const int wwGlZone = WwBl::glZoneSet( WwBl::ZoneOpaque );	// lane VKFLIGHT5: GL's draw calls here count as "gl opaque"
 	wwCellVrsPass( this, false, true );	// lane VRS1: coarse shading where the last frame was flat
 	wwSetupMemoArm( true );	// lane PERF1: one pass, one set of scene globals
 	GpuDrivenB::cameraWalk( true );
@@ -593,6 +597,7 @@ void Scene::drawShapes()
 	GpuDrivenB::cameraWalk( false );
 	wwSetupMemoArm( false );
 	wwCellVrsPass( this, false, false );
+	WwBl::glZoneSet( wwGlZone );
 	PassTime::end( PassTime::Opaque );
 	wwCellDrawProbe( this, QStringLiteral( "after the first pass" ) );
 	wwCellFarLodEarly( this );	// MODULES1 part 27: the far cards under the smoke (paintGL arms it; no call unarmed)
@@ -603,12 +608,14 @@ void Scene::drawShapes()
 		drawSelection(); // preserve the legacy highlight beneath transparency
 
 	PassTime::begin( PassTime::Sorted );
+	WwBl::glZoneSet( WwBl::ZoneSorted );
 	wwCellVrsPass( this, true, true );	// lane VRS1: the stricter image
 	wwSetupMemoArm( true );
 	wwTaaInputsNoteBlended( this, secondPass.list() );	// lane TAAINPUTS1: the mask's shapes (no GL call)
 	drawDeferredShapes( secondPass );
 	wwSetupMemoArm( false );
 	wwCellVrsPass( this, true, false );
+	WwBl::glZoneSet( wwGlZone );
 	PassTime::end( PassTime::Sorted );
 	wwCellDrawProbe( this, QStringLiteral( "after the second pass" ) );
 	PassTime::begin( PassTime::Effects );
@@ -629,6 +636,7 @@ void Scene::collectShapes( NodeList & secondPass )
 		for ( Node * node : roots.list() ) {
 			node->drawShapes( &secondPass );
 		}
+		CellFarGround::vkFlush();	// lane VKFAR4: the far-ground tiles the walk queued, before the queues draw
 		if ( queues )
 			GpuDriven::mainFlush( this, &secondPass );
 	} else {
@@ -636,7 +644,10 @@ void Scene::collectShapes( NodeList & secondPass )
 			node->drawShapes();
 		}
 	}
+	CellFarGround::vkFlush();
 }
+
+namespace WwVkPresent { void objCellCopiesStale(); }	// lane VKWATER3: the effect twins' copy of this depth (vkobjpipe.inc)
 
 bool Scene::grabEffectDepth()
 {
@@ -701,12 +712,37 @@ bool Scene::grabEffectDepth()
 	}
 
 	while ( glGetError() != GL_NO_ERROR ) {}
-	if ( !fxDepthTexId || fxDepthTexW != w || fxDepthTexH != h ) {
+	const bool vkOn = WwBl::vkShadeOn();
+	if ( fxDepthRetry.due( w, h, fxDepthPassNow, fxDepthShared, fxDepthTexId != 0, fxDepthTexW, fxDepthTexH, vkOn ) ) {
+		/* lane VKOBJ5: under WW_VKOBJ_SHADE a shared target (keyed &fxDepthTexId; GL blits into it as before): the
+		 * particles' pixel twin on the present device samples it as fxDepth. Refused: GL's own texture, as before, and
+		 * fxDepthRetry asks again on a size change or a few second passes later (the device may not be up yet). */
+		const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &fxDepthTexId );
+		unsigned shared = 0;
+		std::string why;
+		const bool asked = vkOn && fxDepthRetry.ask( w, h, fxDepthPassNow, fxDepthShared, fxDepthTexId != 0 );
+		if ( asked && WwVkPresent::sharedTarget( key, 0, w, h, 1, unsigned( fmt ), shared, why ) && shared ) {
+			if ( fxDepthTexId && !fxDepthShared )
+				fn->glDeleteTextures( 1, &fxDepthTexId );
+			fxDepthTexId = shared;
+			fxDepthShared = true;
+			if ( const int n = fxDepthRetry.granted() )
+				qInfo() << "lane VKOBJ5: fxDepth shared target granted after" << n << "refusals";
+		} else {
+			if ( asked && fxDepthRetry.refused( w, h, fxDepthPassNow ) )
+				qWarning() << "lane VKOBJ5: fxDepth shared target refused, GL's own texture until a retry:" << why.c_str();
+			if ( fxDepthShared ) {
+				WwVkPresent::sharedTargetDrop( key );
+				fxDepthTexId = 0;
+				fxDepthShared = false;
+			}
+		}
 		if ( !fxDepthTexId )
 			fn->glGenTextures( 1, &fxDepthTexId );
 		fn->glGetIntegerv( GL_TEXTURE_BINDING_2D, &prevTex );
 		fn->glBindTexture( GL_TEXTURE_2D, fxDepthTexId );
-		fn->glTexImage2D( GL_TEXTURE_2D, 0, GLint( fmt ), w, h, 0, pixFmt, pixType, nullptr );
+		if ( !fxDepthShared )
+			fn->glTexImage2D( GL_TEXTURE_2D, 0, GLint( fmt ), w, h, 0, pixFmt, pixType, nullptr );
 		fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
 		fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
 		fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
@@ -738,6 +774,7 @@ bool Scene::grabEffectDepth()
 		return false;
 	}
 	fxDepthState = 1;
+	WwVkPresent::objCellCopiesStale();	// a second pass's grab: the Vulkan effect twins copy it again
 	return true;
 }
 

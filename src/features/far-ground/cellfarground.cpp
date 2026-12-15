@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "features/far-ground/cellfarground.h"
+#include "features/far-ground/cellfgcut.h"	// lane VKFAR14: the cut, uncut on streamed opens
 #include "features/far-ground/cellfgsched.h"
 #include "features/shared/cellpasstime.h"
 #include "gl/cellunits.h"
@@ -17,6 +18,13 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodgen.h"
 #include "features/far-lod/lodtfile.h"
 #include "features/far-lod/loddecal.h"
+#include "features/exposure/cellhdr.h"	// lane VKFAR3: the shared tone frame
+#include "features/ao/ao.h"	// lane VKFLIGHT10: the AO g-buffer target
+#include "features/vkframe/vkpresent.h"	// lane VKFAR3: ring 0 on the Vulkan view (row G3)
+#include "features/vkframe/vkfarcards.h"	// lane VKGROUND5: the BC1 page pools as far twins
+#include "features/vkframe/vkwater.h"
+#include "features/near/cellglzone.h"	// lane VKFLIGHT7: the zone names the pass of a foreign draw target
+#include "features/vkframe/vkfgpaint.h"	// lane VKGROUND7: the page paint on the present device
 
 #include <QElapsedTimer>
 #include <QHash>
@@ -28,7 +36,11 @@ BSD License - see nifskope.h
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <vector>
+
+bool wwFogLeakShaderDefine();	// src/features/air/cellvolair.cpp: WW_CELL_FOGLEAK in the cell programs
 
 namespace
 {
@@ -84,6 +96,7 @@ struct Gpu
 	double stampMs = 0.0;
 	// FARPAGES1: the two page pools, the cell table, the paint kit's scratch (a page and its BC1 blocks)
 	GLuint pagesN = 0, pagesF = 0, cellTex = 0, scratchN = 0, scratchF = 0, blocks = 0, pbo = 0, fboBc = 0;
+	GLuint ltexSmp = 0;	// VKGROUND8: the paint's LTEX sampler, anisotropy 1 (the texture keeps 8 for mode 1's lookup)
 	qint64 bPagesN = 0, bPagesF = 0, bCells = 0, bScratch = 0;
 	int sideN = 0, sideF = 0, nNear = 0;
 	bool compressed = true, decalsOn = true;
@@ -93,13 +106,19 @@ struct Gpu
 	std::vector<quint16> cellTab;
 	int idle = 0, fillFrames = 0, painted = 0;
 	bool settledSaid = false, busy = false;
+	// lane VKFAR3: the live lookup's grid, layers and atlas on the present device (bits 1, 2, 4; key slot vkSlot), no copy a draw
+	int vkSlot = -1, vkShared = 0, vkFailed = 0;
+	std::string vkWhy;
+	// lane VKGROUND7: the page paint's committed jobs / on Vulkan / on GL since the last `vk fgpaint:` line, the last GL reason
+	int fgJobs = 0, fgVk = 0, fgGl = 0;
+	std::string fgWhy;
 };
 
 struct Doc
 {
 	int first = 0, last = 0;
 	int gx0 = 0, gy0 = 0, ncx = 0, ncy = 0, spc = 32, nx = 0, ny = 0;
-	int cutX0 = 0, cutY0 = 0, cutX1 = -1, cutY1 = -1;
+	CellFarGround::Cut cut;	// lane VKFAR14: off on a streamed open (every cell drawn, the block only centres)
 	float ox = 0.0f, oy = 0.0f;
 	std::vector<quint32> grid;	// 4 words a sample: ids 0|1, ids 2|3, weights unorm8 x4, vertex colour RGB8 + page
 	std::vector<float> height;
@@ -143,21 +162,108 @@ void delTex( NifSkopeOpenGLContext::GLFunctions * fn, GLuint & t, qint64 & bytes
 	bytes = 0;
 }
 
+// lane VKFAR3: the shared inputs' keys, six a Gpu (a Gpu is copied into the graveyard: its address is no key). Lane
+// VKGROUND3: 3 -> 6, slots 3..5 (bits 8, 16, 32) for mode 2's cell table and page pools
+constexpr int kVkSlots = 256, kVkKeysPer = 6;
+char g_vkKeys[kVkKeysPer * kVkSlots];
+bool g_vkUsed[kVkSlots];
+
+std::uintptr_t vkKeyOf( const Gpu & g, int slot )
+{
+	return reinterpret_cast<std::uintptr_t>( g_vkKeys + kVkKeysPer * g.vkSlot + slot );
+}
+
+// lane VKGROUND5: slots 4, 5 (the page pools, BC1) are far twins; the others sharedTarget's
+constexpr int kVkFirstTwin = 4;
+
+bool vkIs( const Gpu & g, int slot, GLuint t )
+{
+	return slot >= kVkFirstTwin ? WwVkPresent::farTwinIs( vkKeyOf( g, slot ), t ) : WwVkPresent::sharedTargetIs( vkKeyOf( g, slot ), t );
+}
+
+//! a shared input goes with its target (its GL name too); one a present shutdown already took is only forgotten
+void delShared( Gpu & g, int slot, GLuint & t, qint64 & bytes )
+{
+	if ( vkIs( g, slot, t ) ) {
+		if ( slot >= kVkFirstTwin )
+			WwVkPresent::farTwinDrop( vkKeyOf( g, slot ) );
+		else
+			WwVkPresent::sharedTargetDrop( vkKeyOf( g, slot ) );
+	}
+	t = 0;
+	bytes = 0;
+	g.vkShared &= ~( 1 << slot );
+	if ( !g.vkShared && g.vkSlot >= 0 ) {
+		g_vkUsed[g.vkSlot] = false;
+		g.vkSlot = -1;
+	}
+}
+
+void delIn( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g, int slot, GLuint & t, qint64 & bytes )
+{
+	if ( g.vkShared & ( 1 << slot ) )
+		delShared( g, slot, t, bytes );
+	else
+		delTex( fn, t, bytes );
+}
+
+//! slot's texture made on the present device (GL current); false: GL makes its own (why in vkWhy)
+bool sharedIn( Gpu & g, int slot, int type, int w, int h, int d, GLenum fmt, int levels, GLuint & t )
+{
+	for ( int i = 0; i < kVkSlots && g.vkSlot < 0; i++ )
+		if ( !g_vkUsed[i] ) {
+			g_vkUsed[i] = true;
+			g.vkSlot = i;
+		}
+	if ( g.vkSlot < 0 ) {
+		g.vkWhy = "no free key slot";
+		g.vkFailed |= 1 << slot;
+		return false;
+	}
+	unsigned tex = 0;
+	std::string why;
+	const bool made = slot >= kVkFirstTwin ? WwVkPresent::farTwin( vkKeyOf( g, slot ), type, w, h, d, fmt, tex, why, levels )
+		: WwVkPresent::sharedTarget( vkKeyOf( g, slot ), type, w, h, d, fmt, tex, why, levels );
+	if ( !made ) {
+		g.vkWhy = why;
+		g.vkFailed |= 1 << slot;
+		if ( !g.vkShared ) {
+			g_vkUsed[g.vkSlot] = false;
+			g.vkSlot = -1;
+		}
+		return false;
+	}
+	t = tex;
+	g.vkShared |= 1 << slot;
+	return true;
+}
+
+int mipLevels( int w, int h )
+{
+	int n = 1;
+	while ( std::max( w, h ) >> n )
+		n++;
+	return n;
+}
+
 void freeDecals( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g )
 {
 	delTex( fn, g.dtex, g.bDec );
 	if ( g.dbuf )
 		fn->glDeleteBuffers( 1, &g.dbuf );
 	g.dbuf = 0;
-	delTex( fn, g.atlas, g.bAtlas );
+	delIn( fn, g, 2, g.atlas, g.bAtlas );
 }
 
 //! The page paint's inputs and scratch: what a settled set of pages no longer needs.
 void freeKit( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g )
 {
-	delTex( fn, g.grid, g.bGrid );
+	delIn( fn, g, 0, g.grid, g.bGrid );
 	delTex( fn, g.height, g.bHeight );
-	delTex( fn, g.ltex, g.bLtex );
+	delIn( fn, g, 1, g.ltex, g.bLtex );
+	if ( g.ltexSmp )
+		fn->glDeleteSamplers( 1, &g.ltexSmp );
+	g.ltexSmp = 0;
 	freeDecals( fn, g );
 	qint64 none = 0;
 	delTex( fn, g.scratchN, none );
@@ -171,9 +277,9 @@ void freeKit( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g )
 
 void freePools( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g )
 {
-	delTex( fn, g.pagesN, g.bPagesN );
-	delTex( fn, g.pagesF, g.bPagesF );
-	delTex( fn, g.cellTex, g.bCells );
+	delIn( fn, g, 4, g.pagesN, g.bPagesN );
+	delIn( fn, g, 5, g.pagesF, g.bPagesF );
+	delIn( fn, g, 3, g.cellTex, g.bCells );
 	qint64 none = 0;
 	delTex( fn, g.scratchN, none );
 	delTex( fn, g.scratchF, none );
@@ -192,9 +298,12 @@ void freePools( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g )
 
 void freeAll( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g )
 {
-	delTex( fn, g.grid, g.bGrid );
+	delIn( fn, g, 0, g.grid, g.bGrid );
 	delTex( fn, g.height, g.bHeight );
-	delTex( fn, g.ltex, g.bLtex );
+	delIn( fn, g, 1, g.ltex, g.bLtex );
+	if ( g.ltexSmp )
+		fn->glDeleteSamplers( 1, &g.ltexSmp );
+	g.ltexSmp = 0;
 	freeDecals( fn, g );
 	freePools( fn, g );
 	delTex( fn, g.pages, g.bPages );
@@ -353,7 +462,7 @@ void buildGrid( const LodtFile & L, Doc & d, std::vector<int> & remap, QVector<q
 }
 
 //! The ring's decal records (in draw order), their world boxes binned at 512 units.
-void buildDecals( const QString & lodlPath, Doc & d, int cx0, int cy0, int cx1, int cy1 )
+void buildDecals( const QString & lodlPath, Doc & d )
 {
 	QString base = lodlPath;
 	base.replace( QRegularExpression( QStringLiteral( "\\.lodl$" ), QRegularExpression::CaseInsensitiveOption ), QString() );
@@ -373,7 +482,7 @@ void buildDecals( const QString & lodlPath, Doc & d, int cx0, int cy0, int cx1, 
 	for ( int cy = 0; cy < d.ncy; cy++ )
 		for ( int cx = 0; cx < d.ncx; cx++ ) {
 			const int wx = d.gx0 + cx, wy = d.gy0 + cy;
-			if ( wx >= cx0 && wx <= cx1 && wy >= cy0 && wy <= cy1 )
+			if ( d.cut.has( wx, wy ) )
 				continue;	// the cut: the loaded block draws its own ground
 			for ( quint32 r : lodg.cellRecords( wx, wy ) )
 				if ( r < seen.size() )
@@ -509,13 +618,17 @@ void loadPictures( Doc & d )
 }
 
 GLuint tex2D( NifSkopeOpenGLContext::GLFunctions * fn, GLenum ifmt, int w, int h, GLenum fmt, GLenum type, const void * data,
-	bool linear, bool mips )
+	bool linear, bool mips, GLuint have = 0 )
 {
-	GLuint t = 0;
-	fn->glGenTextures( 1, &t );
+	GLuint t = have;	// have: a shared target's storage (lane VKFAR3), filled in place
+	if ( !t )
+		fn->glGenTextures( 1, &t );
 	fn->glBindTexture( GL_TEXTURE_2D, t );
 	fn->glPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
-	fn->glTexImage2D( GL_TEXTURE_2D, 0, GLint( ifmt ), w, h, 0, fmt, type, data );
+	if ( have )
+		fn->glTexSubImage2D( GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, type, data );
+	else
+		fn->glTexImage2D( GL_TEXTURE_2D, 0, GLint( ifmt ), w, h, 0, fmt, type, data );
 	if ( mips )
 		fn->glGenerateMipmap( GL_TEXTURE_2D );
 	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mips ? GL_LINEAR_MIPMAP_LINEAR : linear ? GL_LINEAR : GL_NEAREST );
@@ -530,19 +643,29 @@ qint64 mipBytes( qint64 b, bool mips )
 	return mips ? b * 4 / 3 : b;
 }
 
-void uploadBase( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d )
+//! share (lane VKFAR3): the grid and layers on the present device (the live lookup's Vulkan twin reads them, no copy)
+void uploadBase( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d, bool share = false )
 {
 	Gpu & g = d.gpu;
 	if ( !g.grid ) {
-		g.grid = tex2D( fn, GL_RGBA32UI, d.nx, d.ny, GL_RGBA_INTEGER, GL_UNSIGNED_INT, d.grid.data(), false, false );
+		GLuint have = 0;
+		if ( share && !( g.vkFailed & 1 ) )
+			sharedIn( g, 0, 0, d.nx, d.ny, 1, GL_RGBA32UI, 1, have );
+		g.grid = tex2D( fn, GL_RGBA32UI, d.nx, d.ny, GL_RGBA_INTEGER, GL_UNSIGNED_INT, d.grid.data(), false, false, have );
 		g.bGrid = qint64( d.grid.size() ) * 4;
 	}
 	if ( !g.ltex ) {
 		const int nl = std::max<int>( 1, int( d.ltexPaths.size() ) );
-		fn->glGenTextures( 1, &g.ltex );
+		const bool sh = share && !( g.vkFailed & 2 )
+			&& sharedIn( g, 1, 2, kLtexSide, kLtexSide, nl, GL_RGBA8, mipLevels( kLtexSide, kLtexSide ), g.ltex );
+		if ( !sh )
+			fn->glGenTextures( 1, &g.ltex );
 		fn->glBindTexture( GL_TEXTURE_2D_ARRAY, g.ltex );
 		fn->glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
-		fn->glTexImage3D( GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, kLtexSide, kLtexSide, nl, 0, GL_BGRA, GL_UNSIGNED_BYTE, d.ltexPix.data() );
+		if ( !sh )
+			fn->glTexImage3D( GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, kLtexSide, kLtexSide, nl, 0, GL_BGRA, GL_UNSIGNED_BYTE, d.ltexPix.data() );
+		else if ( d.ltexPix.size() >= size_t( kLtexSide ) * kLtexSide * size_t( nl ) )
+			fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, kLtexSide, kLtexSide, nl, GL_BGRA, GL_UNSIGNED_BYTE, d.ltexPix.data() );
 		fn->glGenerateMipmap( GL_TEXTURE_2D_ARRAY );
 		fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR );
 		fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
@@ -553,11 +676,29 @@ void uploadBase( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d )
 	}
 }
 
-void uploadDecals( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d )
+void uploadAtlas( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d, bool share )
 {
 	Gpu & g = d.gpu;
-	if ( g.dtex )
+	const int w = d.atlasW > 0 ? d.atlasW : 1, h = d.atlasW > 0 ? d.atlasH : 1;
+	const bool mips = d.atlasW > 0;
+	GLuint have = 0;
+	if ( share && !( g.vkFailed & 4 ) )
+		sharedIn( g, 2, 0, w, h, 1, GL_RGBA8, mips ? mipLevels( w, h ) : 1, have );
+	const quint32 none = 0u;
+	g.atlas = tex2D( fn, GL_RGBA8, w, h, GL_BGRA, GL_UNSIGNED_BYTE, mips ? static_cast<const void *>( d.atlasPix.data() ) : &none, true,
+		mips, have );
+	g.bAtlas = mips ? mipBytes( qint64( w ) * h * 4, true ) : 4;
+}
+
+//! share (lane VKFAR3): the atlas on the present device; the decal records stay a GL texel buffer (copied a draw: small)
+void uploadDecals( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d, bool share = false )
+{
+	Gpu & g = d.gpu;
+	if ( g.dtex ) {
+		if ( !g.atlas )
+			uploadAtlas( fn, d, share );	// reshare took it
 		return;
+	}
 	std::vector<float> buf( d.recs );
 	buf.insert( buf.end(), d.binTex.begin(), d.binTex.end() );
 	buf.insert( buf.end(), d.ids.begin(), d.ids.end() );
@@ -572,13 +713,38 @@ void uploadDecals( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d )
 	fn->glBindTexture( GL_TEXTURE_BUFFER, 0 );
 	fn->glBindBuffer( GL_TEXTURE_BUFFER, 0 );
 	g.bDec = qint64( buf.size() ) * 4;
-	if ( d.atlasW > 0 ) {
-		g.atlas = tex2D( fn, GL_RGBA8, d.atlasW, d.atlasH, GL_BGRA, GL_UNSIGNED_BYTE, d.atlasPix.data(), true, true );
-		g.bAtlas = mipBytes( qint64( d.atlasW ) * d.atlasH * 4, true );
-	} else {
-		const quint32 none = 0u;
-		g.atlas = tex2D( fn, GL_RGBA8, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &none, true, false );
-		g.bAtlas = 4;
+	uploadAtlas( fn, d, share );
+}
+
+/* lane VKFAR3: the live lookup's inputs follow the view: on the present device while it draws there (share), GL's own
+ * once the view is off by its switch or the red (!keep); a frame with no view (a resize, a grab: keep) changes nothing */
+void reshare( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g, bool share, bool keep )
+{
+	if ( !keep )
+		g.vkFailed = 0;
+	GLuint * const t[3] = { &g.grid, &g.ltex, &g.atlas };
+	qint64 * const b[3] = { &g.bGrid, &g.bLtex, &g.bAtlas };
+	for ( int i = 0; i < 3; i++ ) {
+		if ( !*t[i] )
+			continue;
+		const bool on = g.vkShared & ( 1 << i );
+		if ( on && !WwVkPresent::sharedTargetIs( vkKeyOf( g, i ), *t[i] ) )
+			delShared( g, i, *t[i], *b[i] );	// a present shutdown took it: made again
+		else if ( on ? !share && !keep : share && !( g.vkFailed & ( 1 << i ) ) )
+			delIn( fn, g, i, *t[i], *b[i] );
+	}
+}
+
+//! pass()'s uploads of the live lookup (lookup) or the sheet's base; share / keep: reshare (tests/vkframe/fargroundoff gates it)
+void uploadInputs( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d, bool lookup, bool share, bool keep )
+{
+	if ( lookup )
+		reshare( fn, d.gpu, share, keep );
+	uploadBase( fn, d, share );
+	if ( lookup ) {
+		delTex( fn, d.gpu.pages, d.gpu.bPages );
+		d.gpu.pageSide = 0;
+		uploadDecals( fn, d, share );
 	}
 }
 
@@ -806,6 +972,29 @@ GLuint allocPool( NifSkopeOpenGLContext::GLFunctions * fn, int side, int layers,
 	return t;
 }
 
+/* lane VKGROUND5: a pool on the present device (far twin slot 4 / 5, the same levels and filters) while mode 2 draws there
+ * (share); GL's own otherwise or when the twin failed (its slot bit in vkFailed, not tried again until the view goes off) */
+GLuint allocPoolIn( NifSkopeOpenGLContext::GLFunctions * fn, Gpu & g, int slot, int side, int layers, bool compressed, qint64 & bytes,
+	bool share )
+{
+	GLuint t = 0;
+	const int nl = FgSched::levels( side );
+	if ( !share || ( g.vkFailed & ( 1 << slot ) ) || !sharedIn( g, slot, 2, side, side, layers, compressed ? kBc1 : GL_RGBA8, nl, t ) )
+		return allocPool( fn, side, layers, compressed, bytes );
+	fn->glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+	fn->glBindTexture( GL_TEXTURE_2D_ARRAY, t );
+	fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0 );
+	fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, nl - 1 );
+	fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR );
+	fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+	fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+	fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+	fn->glTexParameterf( GL_TEXTURE_2D_ARRAY, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, 8.0f );
+	fn->glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+	bytes = FgSched::pageBytes( side, compressed ) * layers;
+	return t;
+}
+
 //! Paints this frame's pages: the cell's layers + decals into a scratch page, its mips, then BC1 blocks (GPU) through
 //! a pixel buffer into the pool's layer, or (red nocompress) the levels copied as they are.
 bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, QString * why )
@@ -814,8 +1003,14 @@ bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, Q
 	Gpu & g = d.gpu;
 	if ( !d.pics )
 		loadPictures( d );
-	uploadBase( fn, d );
-	uploadDecals( fn, d );
+	/* lane VKGROUND7: the paint's grid, layers and atlas (slots 0-2) follow the view as the live lookup's do; reshare clears
+	 * every failed bit, so the pools' (8 | 16 | 32, cachedPass's) are kept */
+	const bool vkShare = WwVkPresent::shareWanted( "WW_VKVIEW_FGPAINT_RED" ), vkKeep = WwVkPresent::shareKept( "WW_VKVIEW_FGPAINT_RED" );
+	const int poolFail = g.vkFailed & ( 8 | 16 | 32 );
+	reshare( fn, g, vkShare, vkKeep );
+	g.vkFailed |= poolFail;
+	uploadBase( fn, d, vkShare );
+	uploadDecals( fn, d, vkShare );
 	if ( !g.height ) {
 		g.height = tex2D( fn, GL_R32F, d.nx, d.ny, GL_RED, GL_FLOAT, d.height.data(), true, false );
 		g.bHeight = qint64( d.height.size() ) * 4;
@@ -824,6 +1019,14 @@ bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, Q
 		fn->glGenFramebuffers( 1, &g.fbo );
 	if ( !g.fboBc )
 		fn->glGenFramebuffers( 1, &g.fboBc );
+	if ( !g.ltexSmp ) {	// VKGROUND8: SampleGrad with square gradients, so anisotropy buys nothing here, and GL / Vulkan agree at 1
+		fn->glGenSamplers( 1, &g.ltexSmp );
+		fn->glSamplerParameteri( g.ltexSmp, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR );
+		fn->glSamplerParameteri( g.ltexSmp, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		fn->glSamplerParameteri( g.ltexSmp, GL_TEXTURE_WRAP_S, GL_REPEAT );
+		fn->glSamplerParameteri( g.ltexSmp, GL_TEXTURE_WRAP_T, GL_REPEAT );
+		fn->glSamplerParameterf( g.ltexSmp, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, 1.0f );
+	}
 	auto scratch = [&]( GLuint & t, int side ) {
 		if ( t )
 			return;
@@ -851,6 +1054,19 @@ bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, Q
 	static const std::uint16_t idx[6] = { 0, 1, 2, 2, 1, 3 };
 	const float * attrs = q;
 	const GLenum one = GL_COLOR_ATTACHMENT0;
+	// lane VKGROUND7: a page on Vulkan (vkfgpaint.inc) skips GL's draw, mips and encode; a refusal paints it on GL
+	std::string glWhy;
+	if ( !vkShare )
+		glWhy = "red WW_VKVIEW_FGPAINT_RED=1 or the view not on Vulkan";
+	else if ( !g.compressed )
+		glWhy = "red nocompress: the route writes BC1 pools";
+	else if ( !vkIs( g, 4, g.pagesN ) || !vkIs( g, 5, g.pagesF ) )
+		glWhy = "a page pool is not a far twin";
+	else if ( ( g.vkShared & 7 ) != 7 )
+		glWhy = "the grid, layers or atlas not shared";
+	else
+		glWhy = WwVkPresent::fgPaintRefusal();
+	bool vk = glWhy.empty();
 	for ( const FgSched::Job & j : jobs ) {
 		const int side = j.pool == 1 ? g.sideN : g.sideF;
 		const GLuint scr = j.pool == 1 ? g.scratchN : g.scratchF;
@@ -873,6 +1089,26 @@ bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, Q
 		p->uni1i( "fgPageDecals", g.decalsOn ? 1 : 0 );
 		const FgSched::Cell & c = g.sched.cells[size_t( j.cell )];
 		p->uni2f( "fgStampCell", float( c.wx ) * kCell, float( c.wy ) * kCell );
+		int layer = -1;
+		if ( vk ) {
+			layer = g.sched.commit( j );
+			if ( layer < 0 )
+				continue;
+			g.fgJobs++;
+			WwVkPresent::FgPaintRun run;
+			run.prog = p->id;
+			run.wwDefs = p->wwDefs;
+			run.side = side;
+			run.layer = layer;
+			run.poolKey = vkKeyOf( g, j.pool == 1 ? 4 : 5 );
+			if ( WwVkPresent::fgPaintRun( run, *fn, glWhy ) ) {
+				g.fgVk++;
+				g.painted++;
+				continue;
+			}
+			vk = false;	// this layer and the frame's rest on GL
+			WwVkPresent::fgPaintOnGl( glWhy.c_str() );
+		}
 		fn->glBindFramebuffer( GL_DRAW_FRAMEBUFFER, g.fbo );
 		fn->glFramebufferTexture2D( GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scr, 0 );
 		fn->glDrawBuffers( 1, &one );
@@ -881,15 +1117,21 @@ bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, Q
 			return false;
 		}
 		fn->glViewport( 0, 0, side, side );
+		fn->glBindSampler( WwCellUnit::FarGroundLtex, g.ltexSmp );	// the paint only: unbound before the census and mode 1
 		r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
+		fn->glBindSampler( WwCellUnit::FarGroundLtex, 0 );
 		fn->glFramebufferTexture2D( GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0 );
 		fn->glActiveTexture( GL_TEXTURE0 );
 		fn->glBindTexture( GL_TEXTURE_2D, scr );
 		fn->glGenerateMipmap( GL_TEXTURE_2D );
 
-		const int layer = g.sched.commit( j );
-		if ( layer < 0 )
-			continue;
+		if ( layer < 0 ) {
+			layer = g.sched.commit( j );
+			if ( layer < 0 )
+				continue;
+			g.fgJobs++;
+		}
+		g.fgGl++;
 		const GLuint dst = j.pool == 1 ? g.pagesN : g.pagesF;
 		const int nl = FgSched::levels( side );
 		if ( g.compressed ) {
@@ -937,11 +1179,14 @@ bool paintJobs( Renderer * r, Doc & d, const std::vector<FgSched::Job> & jobs, Q
 		g.painted++;
 	}
 	r->stopProgram();
+	g.fgWhy = glWhy;
+	if ( WwVkPresent::fgPaintSay( g.fgJobs, g.fgVk, g.fgGl, glWhy.c_str(), wwEnvInt( "WW_VKVIEW_FGPAINT_RED" ) == 1, false ) )
+		g.fgJobs = g.fgVk = g.fgGl = 0;
 	return true;
 }
 
 //! The cell table the draw reads: per ring cell pool, layer, fade (RGBA16UI; uploaded when it changes).
-void uploadCells( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d )
+void uploadCells( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d, bool share )
 {
 	Gpu & g = d.gpu;
 	std::vector<quint16> t( size_t( d.ncx ) * size_t( d.ncy ) * 4, 0 );
@@ -954,7 +1199,10 @@ void uploadCells( NifSkopeOpenGLContext::GLFunctions * fn, Doc & d )
 	if ( g.cellTex && t == g.cellTab )
 		return;
 	if ( !g.cellTex ) {
-		g.cellTex = tex2D( fn, GL_RGBA16UI, d.ncx, d.ncy, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, t.data(), false, false );
+		GLuint have = 0;	// lane VKGROUND5: on the present device (slot 3) while mode 2 draws there
+		if ( share && !( g.vkFailed & 8 ) )
+			sharedIn( g, 3, 0, d.ncx, d.ncy, 1, GL_RGBA16UI, 1, have );
+		g.cellTex = tex2D( fn, GL_RGBA16UI, d.ncx, d.ncy, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, t.data(), false, false, have );
 		g.bCells = qint64( t.size() ) * 2;
 	} else {
 		fn->glBindTexture( GL_TEXTURE_2D, g.cellTex );
@@ -977,7 +1225,7 @@ bool cachedPass( Scene * scene, Doc & d, const State & s, QString * extra )
 				FgSched::Cell c;
 				c.wx = d.gx0 + cx;
 				c.wy = d.gy0 + cy;
-				if ( c.wx >= d.cutX0 && c.wx <= d.cutX1 && c.wy >= d.cutY0 && c.wy <= d.cutY1 )
+				if ( d.cut.has( c.wx, c.wy ) )
 					continue;
 				g.sched.cells.push_back( c );
 			}
@@ -1009,13 +1257,34 @@ bool cachedPass( Scene * scene, Doc & d, const State & s, QString * extra )
 	v.sideN = FgSched::kNearSide[qu];
 	v.sideF = FgSched::kFarSide[qu];
 	v.budget = 4LL * 512 * 512;
-	const float ccx = float( d.cutX0 + d.cutX1 + 1 ) * 0.5f * kCell, ccy = float( d.cutY0 + d.cutY1 + 1 ) * 0.5f * kCell;
+	const float ccx = d.cut.centreX( kCell ), ccy = d.cut.centreY( kCell );
 	const int nNear = FgSched::nearCount( g.sched.cells, ccx, ccy, v.nearDist );
 	const bool comp = !s.redNoCompress;
-	if ( !g.pagesN || g.sideN != v.sideN || g.nNear != nNear || g.compressed != comp ) {
+	/* lane VKGROUND5: the cell table and pools (slots 3..5) follow the view as reshare's inputs do: on the present device
+	 * while mode 2 draws there, GL's own once the view is off by its switch or the red (!keep), unchanged on a frame with
+	 * no view (keep). A pool that moves is made again (its pages painted again); the view off leaves GL's calls as before */
+	const bool share = WwVkPresent::shareWanted( "WW_VKVIEW_FARGROUNDLIVE_RED" ),
+		keep = WwVkPresent::shareKept( "WW_VKVIEW_FARGROUNDLIVE_RED" );
+	if ( !keep )
+		g.vkFailed &= ~( 8 | 16 | 32 );
+	bool moved[3] = { false, false, false };
+	{
+		GLuint * const t[3] = { &g.cellTex, &g.pagesN, &g.pagesF };
+		for ( int i = 0; i < 3; i++ ) {
+			const int slot = 3 + i;
+			const bool on = g.vkShared & ( 1 << slot );
+			if ( *t[i] )
+				moved[i] = on ? !vkIs( g, slot, *t[i] ) || ( !share && !keep ) : share && !( g.vkFailed & ( 1 << slot ) );
+		}
+	}
+	if ( moved[0] ) {
+		delIn( fn, g, 3, g.cellTex, g.bCells );
+		g.cellTab.clear();
+	}
+	if ( moved[1] || moved[2] || !g.pagesN || g.sideN != v.sideN || g.nNear != nNear || g.compressed != comp ) {
 		qint64 none = 0;
-		delTex( fn, g.pagesN, g.bPagesN );
-		delTex( fn, g.pagesF, g.bPagesF );
+		delIn( fn, g, 4, g.pagesN, g.bPagesN );
+		delIn( fn, g, 5, g.pagesF, g.bPagesF );
 		delTex( fn, g.scratchN, none );
 		delTex( fn, g.scratchF, none );
 		delTex( fn, g.blocks, none );
@@ -1030,8 +1299,8 @@ bool cachedPass( Scene * scene, Doc & d, const State & s, QString * extra )
 		g.sideF = v.sideF;
 		g.nNear = nNear;
 		g.compressed = comp;
-		g.pagesN = allocPool( fn, g.sideN, capN, comp, g.bPagesN );
-		g.pagesF = allocPool( fn, g.sideF, capF, comp, g.bPagesF );
+		g.pagesN = allocPoolIn( fn, g, 4, g.sideN, capN, comp, g.bPagesN, share );
+		g.pagesF = allocPoolIn( fn, g, 5, g.sideF, capF, comp, g.bPagesF, share );
 		g.sched.reset( capN, capF );
 		g.fillFrames = 0;
 		g.painted = 0;
@@ -1068,9 +1337,11 @@ bool cachedPass( Scene * scene, Doc & d, const State & s, QString * extra )
 		g.settledSaid = true;
 		qInfo().noquote() << QStringLiteral( "far ground pages: settled after %1 frames, %2 pages painted (budget %3 texels a frame)" )
 			.arg( g.fillFrames ).arg( g.painted ).arg( v.budget );
+		if ( g.fgJobs && WwVkPresent::fgPaintSay( g.fgJobs, g.fgVk, g.fgGl, g.fgWhy.c_str(), wwEnvInt( "WW_VKVIEW_FGPAINT_RED" ) == 1, true ) )
+			g.fgJobs = g.fgVk = g.fgGl = 0;	// lane VKGROUND7: a fill's last jobs said at its settle
 	}
 	g.busy = fading || g.idle < kSettleFrames;
-	uploadCells( fn, d );
+	uploadCells( fn, d, share );
 	*extra = QStringLiteral( "; pages near %1 x %2 px + far %3 x %4 px = %5 MB %6 (cell table %7 KB); pixel %8 mrad (fovy %9, %10 px), "
 		"near under %11 units: %12 cells for the camera at the cut centre; budget %13 texels a frame" )
 		.arg( g.sched.capN ).arg( g.sideN ).arg( g.sched.capF ).arg( g.sideF ).arg( mb( g.bPagesN + g.bPagesF ) )
@@ -1144,7 +1415,7 @@ bool qualityPinned()
 }
 
 void prepare( const void * nif, const EsmWorld & world, const QString & lodlPath, int blockFirst, int blockLast,
-	int rx0, int ry0, int rx1, int ry1, int cx0, int cy0, int cx1, int cy1, QStringList * notes )
+	int rx0, int ry0, int rx1, int ry1, int cx0, int cy0, int cx1, int cy1, bool uncut, QStringList * notes )
 {
 	forget( nif );
 	auto note = [notes]( const QString & l ) {
@@ -1165,10 +1436,11 @@ void prepare( const void * nif, const EsmWorld & world, const QString & lodlPath
 	Doc d;
 	d.first = blockFirst;
 	d.last = blockLast;
-	d.cutX0 = cx0;
-	d.cutY0 = cy0;
-	d.cutX1 = cx1;
-	d.cutY1 = cy1;
+	d.cut.x0 = cx0;
+	d.cut.y0 = cy0;
+	d.cut.x1 = cx1;
+	d.cut.y1 = cy1;
+	d.cut.off = uncut;
 	d.gx0 = std::max( rx0, L.cellMinX() );
 	d.gy0 = std::max( ry0, L.cellMinY() );
 	const int gx1 = std::min( rx1, L.cellMaxX() ), gy1 = std::min( ry1, L.cellMaxY() );
@@ -1186,7 +1458,7 @@ void prepare( const void * nif, const EsmWorld & world, const QString & lodlPath
 	for ( int cy = 0; cy < d.ncy; cy++ )
 		for ( int cx = 0; cx < d.ncx; cx++ ) {
 			const int wx = d.gx0 + cx, wy = d.gy0 + cy;
-			if ( wx >= cx0 && wx <= cx1 && wy >= cy0 && wy <= cy1 )
+			if ( d.cut.has( wx, wy ) )
 				continue;
 			d.cells++;
 			if ( d.pageCell.size() < 255 )	// the page id is a byte of the grid (255 = none)
@@ -1215,14 +1487,16 @@ void prepare( const void * nif, const EsmWorld & world, const QString & lodlPath
 		lodgenDestroyBakeCaches( caches );
 		d.ltexMs = double( tp.nsecsElapsed() ) / 1e6;
 	}
-	buildDecals( lodlPath, d, cx0, cy0, cx1, cy1 );
-	note( QStringLiteral( "far ground: prepared ring 0 cells %1..%2 x %3..%4 (%5 drawn, %6 pages), grid %7x%8, %9 LTEX layers, "
+	buildDecals( lodlPath, d );
+	note( QStringLiteral( "far ground: prepared ring 0 cells %1..%2 x %3..%4 (%5 drawn, %6 pages%16), grid %7x%8, %9 LTEX layers, "
 		"%10 decal records%11, list max %12 mean %13, %14 ms, CPU %15 MB" )
 		.arg( d.gx0 ).arg( gx1 ).arg( d.gy0 ).arg( gy1 ).arg( d.cells ).arg( d.pages ).arg( d.nx ).arg( d.ny )
 		.arg( d.ltexPaths.size() ).arg( d.recPiece.size() )
 		.arg( d.decalWhy.isEmpty() ? QString() : QStringLiteral( " (no decals: %1)" ).arg( d.decalWhy ) )
 		.arg( d.maxList ).arg( d.meanList, 0, 'f', 1 ).arg( double( t.nsecsElapsed() ) / 1e6, 0, 'f', 1 )
-		.arg( mb( qint64( d.grid.size() + d.height.size() + d.recs.size() + d.binTex.size() + d.ids.size() ) * 4 ) ) );
+		.arg( mb( qint64( d.grid.size() + d.height.size() + d.recs.size() + d.binTex.size() + d.ids.size() ) * 4 ) )
+		.arg( uncut ? QStringLiteral( "; streamed: uncut, open %1,%2..%3,%4 centres the pages" ).arg( cx0 ).arg( cy0 ).arg( cx1 ).arg( cy1 )
+			: QString() ) );
 	docs().insert( nif, std::move( d ) );
 }
 
@@ -1323,12 +1597,10 @@ void pass( Scene * scene )
 	freePools( fn, d.gpu );
 	if ( !d.pics )
 		loadPictures( d );
-	uploadBase( fn, d );
-	if ( want == 1 ) {
-		delTex( fn, d.gpu.pages, d.gpu.bPages );
-		d.gpu.pageSide = 0;
-		uploadDecals( fn, d );
-	} else {
+	const bool lookup = want == 1;	// lane VKFAR3: the inputs on the present device while the view draws there
+	uploadInputs( fn, d, lookup, lookup && WwVkPresent::shareWanted( "WW_VKVIEW_FARGROUND_RED" ),
+		lookup && WwVkPresent::shareKept( "WW_VKVIEW_FARGROUND_RED" ) );
+	if ( !lookup ) {
 		const int side = kPageSide[s.quality];
 		if ( !d.gpu.pages || d.gpu.pageSide != side ) {
 			QString why;
@@ -1397,6 +1669,280 @@ bool wantsFrames( Scene * scene )
 {
 	const auto it = docs().constFind( scene ? scene->nifModel : nullptr );
 	return it != docs().constEnd() && it->gpu.ready == 3 && it->gpu.busy;
+}
+
+static int farGroundTwinOf( const std::string & d );
+
+/* lane VKFLIGHT7: bungo's flight (11-16) refused 5167 far ground draws a window "another framebuffer"; the zone set by
+ * the pass on hand names it (obscurance = the AO geometry pass into its g-buffer) */
+static const char * fgForeignFbWhy()
+{
+	switch ( WwBl::glZones().cur ) {
+	case WwBl::ZoneObscurance: return "the draw target is not the shared tone frame (another framebuffer: the obscurance g-buffer pass)";
+	case WwBl::ZoneOpaque: return "the draw target is not the shared tone frame (another framebuffer: in the opaque pass)";
+	case WwBl::ZoneSorted: return "the draw target is not the shared tone frame (another framebuffer: in the sorted pass)";
+	case WwBl::ZoneOverlays: return "the draw target is not the shared tone frame (another framebuffer: in the overlays)";
+	default: return "the draw target is not the shared tone frame (another framebuffer: a capture or probe pass, no zone)";
+	}
+}
+
+/* lane VKGROUND3: a ring-0 shape of mode 2 (Show > Far ground: Live, cached pages; fo4_cellcsmfgp) on the Vulkan view, one
+ * crossing a shape (red WW_VKVIEW_FARGROUNDLIVE_RED=1). Its inputs are the cell table and the two page pools: never copied
+ * a draw, so the draw waits on GL until they are on the present device (key slots 3..5) */
+static bool vkDrawLive( Scene * scene, NifSkopeOpenGLContext::Program * prog, int indexCount, long long idxOff, int baseVertex )
+{
+	if ( !WwVkPresent::shareWanted( "WW_VKVIEW_FARGROUNDLIVE_RED" ) ) {
+		WwVkPresent::farGroundLiveSay( false, "red WW_VKVIEW_FARGROUNDLIVE_RED=1 or the view not on Vulkan" );
+		return false;
+	}
+	auto fn = scene->renderer->fn;
+	const char * no = nullptr;
+	unsigned int color = 0, gbDepth = 0;	// lane VKFLIGHT10: gbDepth set = the AO g-buffer's draw
+	int gbW = 0, gbH = 0;
+	const int v = farGroundTwinOf( prog->wwDefs );	// lane VKGROUND18: 0 base, 1 RT, 2 DG
+	constexpr int kPagesShared = 8 | 16 | 32;	// slots 3, 4, 5: fgCells, fgPagesN, fgPagesF
+	if ( std::string_view( prog->name ) != "fo4_cellcsmfgp.prog" )
+		no = "no sun shadows (fo4_cellfgp.prog): the twin is fo4_cellcsmfgp.prog only";
+	else if ( prog->wwBindless )
+		no = "a bindless program (no Vulkan twin)";
+	else if ( !wwFogLeakShaderDefine() )
+		no = "WW_CELL_FOGLEAK=0: GL's program is not the Vulkan twin";
+	else if ( !prog->wwShadowFrame )
+		no = "WW_FRAME_UBO off: GL's program is not the Vulkan twin";
+	else if ( prog->wwDefs.find( "RESTIRGI" ) != std::string::npos )	// lane VKGROUND18: the base, RT and DG keys have twins
+		no = "ReSTIR GI's key in GL's program (no far ground mode 2 twin)";
+	else if ( v < 0 )
+		no = "a key in GL's program with no far ground mode 2 twin (base, RT, DG only)";
+	else if ( idxOff & 1 )
+		no = "an odd element offset";
+	else if ( const auto dit = docs().constFind( scene->nifModel );
+		dit == docs().constEnd() || ( dit->gpu.vkShared & kPagesShared ) != kPagesShared ) {
+		no = "the cell table or page pools are not on the present device (not shared yet)";	// never a copy a draw
+	} else {
+		GLint drawFb = 0;
+		fn->glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFb );
+		color = wwCellHdrVkToneColor( GLuint( drawFb ) );
+		if ( !color )
+			wwCellAoVkTarget( GLuint( drawFb ), color, gbDepth, gbW, gbH );	// lane VKFLIGHT10: or the AO g-buffer
+		if ( !color )	// lane VKFLIGHT1: which one (bungo's flight: 7239 draws a window, the source unnamed)
+			no = wwCellHdrIsFrame( GLuint( drawFb ) ) ? "the draw target is not the shared tone frame (the linear frame, not shared this frame)"
+				: fgForeignFbWhy();
+	}
+	if ( !no ) {
+		GLint cur = 0;
+		fn->glGetIntegerv( GL_CURRENT_PROGRAM, &cur );
+		if ( GLuint( cur ) != prog->id )
+			no = "another program at the shape's draw";
+	}
+	if ( no ) {
+		vkFlush();	// mode 1's queued tiles first (GL's order)
+		WwVkPresent::farGroundLiveOnGl( no );
+		WwVkPresent::farGroundLiveSay( true, nullptr );
+		return false;
+	}
+	if ( v > 0 ) {	// lane VKGROUND18: an RT GI key, mode 2's RT / DG twin (kinds 25 / 26), one crossing a shape
+		static WwVkPresent::WaterRun rr;
+		static char rtKeys[2][208];	// the RT / DG twins' keys (key + slot index; farStream at key + 200)
+		rr = WwVkPresent::WaterRun();
+		WwVkPresent::farGroundLiveRtStateOf( fn, prog->id, rr, v );
+		wwCellHdrFrameSize( rr.w, rr.h );
+		rr.color = color;
+		if ( gbDepth ) {	// lane VKFLIGHT10: the AO g-buffer
+			rr.rayDepth = gbDepth;
+			rr.w = gbW;
+			rr.h = gbH;
+		}
+		WwVkPresent::WaterCmd c;
+		c.count = std::uint32_t( indexCount );
+		c.instanceCount = 1;
+		c.firstIndex = std::uint32_t( idxOff / 2 );
+		c.baseVertex = baseVertex;
+		rr.cmds.push_back( c );
+		rr.key = reinterpret_cast<std::uintptr_t>( rtKeys[v - 1] );
+		std::string why;
+		const bool ok = WwVkPresent::farGroundLiveRtRun( rr, v, why );	// flushes mode 1's queue first
+		if ( !ok )
+			WwVkPresent::farGroundLiveOnGl( why.c_str() );	// GL draws it
+		else
+			PassTime::countDraw( 1 );
+		WwVkPresent::farGroundLiveSay( true, nullptr );
+		return ok;
+	}
+	static WwVkPresent::WaterRun r;
+	static char keys[192];	// the twins' keys (key + slot index)
+	r = WwVkPresent::WaterRun();
+	WwVkPresent::farGroundLiveStateOf( fn, prog->id, r );
+	wwCellHdrFrameSize( r.w, r.h );
+	r.color = color;
+	if ( gbDepth ) {	// lane VKFLIGHT10: the AO g-buffer
+		r.rayDepth = gbDepth;
+		r.w = gbW;
+		r.h = gbH;
+	}
+	WwVkPresent::WaterCmd c;
+	c.count = std::uint32_t( indexCount );
+	c.instanceCount = 1;
+	c.firstIndex = std::uint32_t( idxOff / 2 );
+	c.baseVertex = baseVertex;
+	r.cmds.push_back( c );
+	r.key = reinterpret_cast<std::uintptr_t>( keys );
+	std::string why;
+	const bool ok = WwVkPresent::farGroundLiveRun( r, why );	// flushes mode 1's queue first
+	if ( !ok )
+		WwVkPresent::farGroundLiveOnGl( why.c_str() );
+	else
+		PassTime::countDraw( 1 );
+	WwVkPresent::farGroundLiveSay( true, nullptr );
+	return ok;
+}
+
+/* lane VKGROUND11: GL's program key -> the far ground's (mode 1) twin: 0 the base key, 1 the all-on RT key (ReSTIR + RTDDGI +
+ * cascades), 2 the DG key (the Ray-traced GI row with no RT preset); -1 none (ReSTIR GI and every other key: GL draws) */
+static int farGroundTwinOf( const std::string & d )
+{
+	if ( d == "WW_CELL_FOGLEAK+WW_FRAME_UBO" )
+		return 0;
+	if ( d == "WW_CELL_FOGLEAK+WW_CELL_RESTIR+WW_CELL_RTDDGI+WW_CELL_RTDDGI_CASCADES+WW_FRAME_UBO" )
+		return 1;
+	if ( d == "WW_CELL_FOGLEAK+WW_CELL_RTDDGI+WW_CELL_RTDDGI_CASCADES+WW_FRAME_UBO" )
+		return 2;
+	return -1;
+}
+
+bool vkDraw( Scene * scene, NifSkopeOpenGLContext::Program * prog, int block, int indexCount, long long idxOff, int baseVertex )
+{
+	if ( !scene || !scene->renderer || !prog || !ring0( scene->nifModel, block ) )
+		return false;
+	if ( const std::string_view pn( prog->name ); pn == "fo4_cellcsmfgp.prog" || pn == "fo4_cellfgp.prog" )
+		return vkDrawLive( scene, prog, indexCount, idxOff, baseVertex );	// lane VKGROUND3: mode 2, its own route and red
+	if ( !WwVkPresent::shareWanted( "WW_VKVIEW_FARGROUND_RED" ) ) {
+		WwVkPresent::farGroundSay( false, "red WW_VKVIEW_FARGROUND_RED=1 or the view not on Vulkan" );
+		return false;
+	}
+	auto fn = scene->renderer->fn;
+	const std::string_view name( prog->name );
+	const char * no = nullptr;
+	unsigned int color = 0, gbDepth = 0;	// lane VKFLIGHT10: gbDepth set = the AO g-buffer's draw
+	int gbW = 0, gbH = 0;
+	const int v = farGroundTwinOf( prog->wwDefs );	// lane VKGROUND11
+	if ( name == "fo4_cellcsmfgc.prog" || name == "fo4_cellfgc.prog" )
+		no = "red oldpages (fo4_cellcsmfgc, FARDRAW1's decal-only pages: no Vulkan twin)";
+	else if ( name != "fo4_cellcsmfgl.prog" )
+		no = "not the shader-decals twin (Baked sheet, or no sun shadows: fo4_cellcsmfgl.prog only)";
+	else if ( prog->wwBindless )
+		no = "a bindless program (no Vulkan twin)";
+	else if ( !wwFogLeakShaderDefine() )
+		no = "WW_CELL_FOGLEAK=0: GL's program is not the Vulkan twin";
+	else if ( !prog->wwShadowFrame )
+		no = "WW_FRAME_UBO off: GL's program is not the Vulkan twin";
+	else if ( prog->wwDefs.find( "RESTIRGI" ) != std::string::npos )	// lane VKGROUND11: the base, RT and DG keys have twins
+		no = "ReSTIR GI's key in GL's program (no far ground twin)";
+	else if ( v < 0 )
+		no = "a key in GL's program with no far ground twin (base, RT, DG only)";
+	else if ( idxOff & 1 )
+		no = "an odd element offset";
+	else if ( const auto dit = docs().constFind( scene->nifModel ); dit == docs().constEnd() || ( dit->gpu.vkShared & 7 ) != 7 ) {
+		static std::string why;	// never a copy a draw: ~180 MB of layers and up to ~180 MB of atlas
+		why = "the grid, layers or atlas are not on the present device ("
+			+ ( dit == docs().constEnd() || dit->gpu.vkWhy.empty() ? std::string( "not made yet" ) : dit->gpu.vkWhy ) + ")";
+		no = why.c_str();
+	} else {
+		GLint drawFb = 0;
+		fn->glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFb );
+		color = wwCellHdrVkToneColor( GLuint( drawFb ) );
+		if ( !color )
+			wwCellAoVkTarget( GLuint( drawFb ), color, gbDepth, gbW, gbH );	// lane VKFLIGHT10: or the AO g-buffer
+		if ( !color )	// lane VKFLIGHT1: which one (bungo's flight: 7239 draws a window, the source unnamed)
+			no = wwCellHdrIsFrame( GLuint( drawFb ) ) ? "the draw target is not the shared tone frame (the linear frame, not shared this frame)"
+				: fgForeignFbWhy();
+	}
+	if ( !no ) {
+		GLint cur = 0;
+		fn->glGetIntegerv( GL_CURRENT_PROGRAM, &cur );
+		if ( GLuint( cur ) != prog->id )
+			no = "another program at the shape's draw";
+	}
+	if ( no ) {
+		vkFlush();	// lane VKFAR4: the queued tiles first (GL's order)
+		WwVkPresent::farGroundOnGl( no );
+		WwVkPresent::farGroundSay( true, nullptr );
+		return false;
+	}
+	if ( v > 0 ) {	// lane VKGROUND11: an RT GI key; lane VKFLIGHT14: queued as the base tiles, the AO g-buffer one crossing a shape
+		if ( gbDepth )
+			vkFlush();
+		static WwVkPresent::WaterRun rr;
+		static char rtKeys[2][208];	// the RT / DG twins' keys (key + slot index; farStream at key + 200)
+		rr = WwVkPresent::WaterRun();
+		WwVkPresent::farGroundRtStateOf( fn, prog->id, rr, v );
+		wwCellHdrFrameSize( rr.w, rr.h );
+		rr.color = color;
+		if ( gbDepth ) {	// lane VKFLIGHT10: the AO g-buffer
+			rr.rayDepth = gbDepth;
+			rr.w = gbW;
+			rr.h = gbH;
+		}
+		WwVkPresent::WaterCmd c;
+		c.count = std::uint32_t( indexCount );
+		c.instanceCount = 1;
+		c.firstIndex = std::uint32_t( idxOff / 2 );
+		c.baseVertex = baseVertex;
+		rr.cmds.push_back( c );
+		rr.key = reinterpret_cast<std::uintptr_t>( rtKeys[v - 1] );
+		std::string why;
+		const bool ok = gbDepth ? WwVkPresent::farGroundRtRun( rr, v, why ) : WwVkPresent::farGroundRtQueue( rr, v, why );
+		if ( !ok ) {
+			vkFlush();	// the queued shapes draw before GL draws this one (GL's order)
+			WwVkPresent::farGroundOnGl( why.c_str() );	// GL draws it
+		}
+		else
+			PassTime::countDraw( 1 );
+		WwVkPresent::farGroundSay( true, nullptr );
+		return ok;
+	}
+	static WwVkPresent::WaterRun r;
+	static char keys[192];	// the twins' keys (key + slot index)
+	r = WwVkPresent::WaterRun();
+	WwVkPresent::farGroundStateOf( fn, prog->id, r );
+	wwCellHdrFrameSize( r.w, r.h );
+	r.color = color;
+	WwVkPresent::WaterCmd c;	// the shape's one range as the rings' command
+	c.count = std::uint32_t( indexCount );
+	c.instanceCount = 1;
+	c.firstIndex = std::uint32_t( idxOff / 2 );
+	c.baseVertex = baseVertex;
+	r.cmds.push_back( c );
+	r.key = reinterpret_cast<std::uintptr_t>( keys );
+	std::string why;
+	if ( gbDepth ) {	// lane VKFLIGHT10: the AO g-buffer (normal + depth, its stencil), one crossing after the queued tiles
+		r.rayDepth = gbDepth;
+		r.w = gbW;
+		r.h = gbH;
+		vkFlush();
+	}
+	// lane VKFAR4 (batching): queued (checked, its pipeline made) and drawn with the frame's other tiles in one crossing at vkFlush
+	const bool ok = gbDepth ? WwVkPresent::farGroundRun( r, why ) : WwVkPresent::farGroundQueue( r, why );
+	if ( !ok )
+		WwVkPresent::farGroundOnGl( why.c_str() );
+	else
+		PassTime::countDraw( 1 );
+	WwVkPresent::farGroundSay( true, nullptr );
+	return ok;
+}
+
+void vkFlush()
+{
+	if ( !WwVkPresent::farGroundQueued() )
+		return;
+	std::string why;
+	if ( !WwVkPresent::farGroundFlush( why ) )
+		WwVkPresent::farGroundOnGl( why.c_str() );
+}
+
+void vkFlushBefore( Scene * scene, int block )
+{
+	if ( WwVkPresent::farGroundQueued() && !( scene && ring0( scene->nifModel, block ) ) )
+		vkFlush();
 }
 
 }

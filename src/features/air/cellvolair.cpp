@@ -5,6 +5,8 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "features/air/cellvolair.h"
+#include "features/air/cellvolairkeys.h"
+#include "features/air/cellvolairshare.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 #include "wwsyncwait.h"	// lane EMPTY240 R4-2: the env strata's read-back by name
 #include "features/weather/wxoverride.h"	// lane MODULES1 item 12: live air overrides
@@ -24,6 +26,7 @@ BSD License - see nifskope.h
 #include "features/air/cellairzone.h"	// lane AIRZONE1: the hand-placed volumes' fog and particle blocks
 #include "features/clouds/cloudmap.h"	// lane CLOUD6e: the rain fog follows the Low band's coverage
 #include "features/weather/rainfogmath.h"	// lane CLOUD6e: the rain fog's law
+#include "features/weather/weatherrecxwire.h"	// lane WEATHERRECX4: the wired weather keys
 #include "gl/cellgrass.h"	// lane FOGWIND1: the game's wind angle, shared with the grass
 #include "cellworldanim.h"	// MODULES1: the cell world clock (live in test windows too)
 #include "features/exposure/cellhdr.h"
@@ -46,6 +49,10 @@ BSD License - see nifskope.h
 #include "features/air/fognoise.h"	// MODULES1 part 19: the lumps' texture file
 #include "features/water/endlesssea.h"	// FARWATER1 round 2: the sky band over the endless sea
 #include "features/vkframe/vkpresent.h"	// lane VKAIR1: the sky's air on the present device
+#include "features/vkframe/vkfog.h"	// lane VKFAR2: the integrate on the present device
+#include "features/vkframe/vkairinject.h"	// lane VKAIR5: the air inject's stage 0 on the present device
+#include "features/vkframe/vkairtemporal.h"	// lane VKAIR14: the air inject's stage 1 (the temporal reader) on the present device
+#include "features/vkframe/vkairlamp.h"	// lane VKAIR16: the air's stage 4 (the lamp volume's walk) on the present device
 
 const void * wwGlobalUboBytes( const NifSkopeOpenGLContext * ctx );	// glcontext.cpp: b0's bytes (lane VKAIR1)
 
@@ -503,6 +510,7 @@ struct VaGpu
 	bool tileValid = false;	// stage 0 wrote this frame's column distances (the surfaces clamp to them)
 	GLuint zTex = 0, zFbo = 0, zSrc = 0;	// stage 0's depth: a copy of the obscurance pass's depth buffer (10-16)
 	int zW = 0, zH = 0;
+	bool tileShared = false, zShared = false;	// lane VKAIR5: the tile and stage 0's depth made on the present device
 	GLuint carry[2] = { 0, 0 };	// lane PERF2: the O(S) integrate's running (L, T), ping-pong between its draws (RGBA32F)
 	int mrtOk = -1;				// 8 draw buffers and colour attachments (else the O(S^2) integrate)
 	// lane PERF2, temporal: the strata (cols x rows x 4 slices, stratum p at layers p x slices ..), ping-pong; the
@@ -511,6 +519,8 @@ struct VaGpu
 	int histCur = 0, histCols = 0, histRows = 0, histSlices = 0;
 	int histStrata = 0;	// MODULES1 item 8: 6 = the four strata + the env walk's two (envspread), 4 = red
 	bool half = false;	// lane PERFFIX3: the volumes are RGBA16F (WW_CELL_AIR_RED=f32: RGBA32F, as before)
+	// lane VKFAR2: the inject asked on the present device (the integrate there), and made there
+	bool injectAsk = false, injectShared = false;
 	// lane PERFFIX3: the stages whose framebuffer was found complete for this layout of targets (bit per site; asked once)
 	int fbOk = 0;
 	std::uint64_t fbLayout = 0;
@@ -546,6 +556,9 @@ struct VaGpu
 	bool terrOn = false;	// lane FOGTERRAIN2: the pass stood on the grid; the surfaces and particles read the same
 	float terrXf[4] = { 0, 0, 0, 0 }, terrRef = 0.0f;
 	float terrFineXf[4] = { 0, -1, 0, -1 };	// lane FOGTERRAIN3: layer 1's rows (uv -1: no fine level)
+	VaVkKeys vkKeys;	// lane VKAIR7: the shared targets' keys (a QHash move keeps them; tests/vkframe/airkeys.sh)
+	// lane VKAIR11: stage 1's inputs made on the present device (cellvolairshare.h; tests/vkframe/airshare.sh)
+	VaShareState histSh[2], lvNowSh[2], lvHistSh[2], stbnSh, noiseSh, terrSh;
 };
 
 /* THE CLUSTERED LIGHTS (coordinator 10-14). The inject evaluates the placed lights once per froxel, at the middle of
@@ -1768,8 +1781,9 @@ static QString vaRainFog( Scene * scene, NifSkopeOpenGLContext::Program * prog, 
 	// scale 1: CLOUD6e's number exactly (defaultSigmaPerKm() x share)
 	// FIX1031B: the rain at Marshall-Palmer's law unless the red mono
 	const double rainKm = mono ? RF::defaultSigmaPerKm() : RF::defaultMpSigmaPerKm();
-	const double sigmaKm = snowShare > 0.0 ? rainKm * rainShare + RF::defaultSnowSigmaPerKm() * snowShare
-										   : rainKm * share;
+	// lane WEATHERRECX4: x precipitation.fogExtinctionScale (unset: the rate law alone)
+	const double sigmaKm = WwRecxWire::precipFog( snowShare > 0.0 ? rainKm * rainShare + RF::defaultSnowSigmaPerKm() * snowShare
+											: rainKm * share, wwWeatherRecx().precipFogExtinction );
 	prog->uni4f( "rfLaw", FloatVector4( float( sigmaKm * ku ), float( RF::kBaseExcess ), float( 1.0 / RF::kFalloffKm ),
 		float( 1.0 / RF::kAboveKm ) ) );
 	prog->uni2f( "rfFar", std::clamp( low.coverage, 0.0f, 1.0f ), float( RF::kEdgeFade ) );
@@ -1791,6 +1805,230 @@ static QString vaRainFog( Scene * scene, NifSkopeOpenGLContext::Program * prog, 
 		+ QStringLiteral( " rain=%1 snow=%2%3 tail=%4 law=%5" ).arg( rainShare, 0, 'f', 3 ).arg( snowShare, 0, 'f', 3 )
 		.arg( snowOn ? QString() : QStringLiteral( "(snow as rain)" ) ).arg( tailOn ? QStringLiteral( "on" ) : QStringLiteral( "off" ) )
 		.arg( mono ? QStringLiteral( "mono(RED)" ) : QStringLiteral( "marshall-palmer" ) );
+}
+
+/* lane VKAIR5: the `vk airinject:` line (one a 5 s window, or when it changes off Vulkan): runs = stage 0 draws with the
+ * view on Vulkan, drawn = by the twin, gl = refused to GL (glWhy the last), copies = volGbuf copies (0 on the shared depth),
+ * ms = the drawing thread's mean a run; RED when WW_VKVIEW_AIRINJECT_RED=1 keeps GL */
+struct VaAiSay
+{
+	int runs = 0, drawn = 0;
+	double at = 0.0;
+	QString said;
+};
+
+static VaAiSay & vaAiSay()
+{
+	static VaAiSay s;
+	return s;
+}
+
+static void vaAiSayLine( bool wanted )
+{
+	VaAiSay & A = vaAiSay();
+	const bool red = qEnvironmentVariableIntValue( "WW_VKVIEW_AIRINJECT_RED" ) == 1;
+	if ( !wanted ) {
+		const QString line = QStringLiteral( "vk airinject: on GL (%1)%2" )
+			.arg( red ? QStringLiteral( "red" ) : QStringLiteral( "the view not on Vulkan" ) )
+			.arg( red ? QStringLiteral( " [RED WW_VKVIEW_AIRINJECT_RED=1]" ) : QString() );
+		if ( line != A.said ) {
+			A.said = line;
+			qInfo().noquote() << line;
+		}
+		A.runs = A.drawn = 0;
+		return;
+	}
+	static QElapsedTimer clock;
+	if ( !clock.isValid() )
+		clock.start();
+	const double now = double( clock.elapsed() );
+	if ( now - A.at < 5000.0 && !A.said.isEmpty() && !A.said.contains( QStringLiteral( "on GL (" ) ) )
+		return;
+	A.at = now;
+	const WwVkPresent::AirInjectStat st = WwVkPresent::takeAirInjectStat();
+	QString line = QStringLiteral( "vk airinject: runs=%1 drawn=%2 gl=%3 copies=%4 ms=%5" )
+		.arg( A.runs ).arg( A.drawn ).arg( st.gl ).arg( st.copies )
+		.arg( st.runs > 0 ? st.cpuMs / st.runs : 0.0, 0, 'f', 3 );
+	if ( !st.glWhy.empty() )
+		line += QStringLiteral( " glWhy=%1" ).arg( QString::fromStdString( st.glWhy ) );
+	A.said = line;
+	A.runs = A.drawn = 0;
+	qInfo().noquote() << line;
+}
+
+/* lane VKAIR14: the `vk airtemporal:` line (one a 5 s window, or when it changes off Vulkan): runs = stage 1 temporal passes
+ * with its inputs shared, drawn = by the twin (64 layers, one crossing), gl = refused to GL (glWhy the last), copies /
+ * bufCopies = inputs copied (0 when every input is shared), ms = the drawing thread's mean a run; RED when
+ * WW_VKVIEW_AIRTEMPORAL_RED=1 keeps GL */
+static VaAiSay & vaAtSay()
+{
+	static VaAiSay s;
+	return s;
+}
+
+static void vaAtSayLine( bool wanted )
+{
+	VaAiSay & A = vaAtSay();
+	const bool red = qEnvironmentVariableIntValue( "WW_VKVIEW_AIRTEMPORAL_RED" ) == 1;
+	if ( !wanted ) {
+		const QString line = QStringLiteral( "vk airtemporal: on GL (%1)%2" )
+			.arg( red ? QStringLiteral( "red" ) : QStringLiteral( "the view not on Vulkan" ) )
+			.arg( red ? QStringLiteral( " [RED WW_VKVIEW_AIRTEMPORAL_RED=1]" ) : QString() );
+		if ( line != A.said ) {
+			A.said = line;
+			qInfo().noquote() << line;
+		}
+		A.runs = A.drawn = 0;
+		return;
+	}
+	static QElapsedTimer clock;
+	if ( !clock.isValid() )
+		clock.start();
+	const double now = double( clock.elapsed() );
+	if ( now - A.at < 5000.0 && !A.said.isEmpty() && !A.said.contains( QStringLiteral( "on GL (" ) ) )
+		return;
+	A.at = now;
+	const WwVkPresent::AirTemporalStat st = WwVkPresent::takeAirTemporalStat();
+	QString line = QStringLiteral( "vk airtemporal: runs=%1 drawn=%2 gl=%3 copies=%4 bufCopies=%5 ms=%6" )
+		.arg( A.runs ).arg( A.drawn ).arg( st.gl ).arg( st.copies ).arg( st.bufCopies )
+		.arg( st.runs > 0 ? st.cpuMs / st.runs : 0.0, 0, 'f', 3 );
+	if ( !st.glWhy.empty() )
+		line += QStringLiteral( " glWhy=%1" ).arg( QString::fromStdString( st.glWhy ) );
+	A.said = line;
+	A.runs = A.drawn = 0;
+	qInfo().noquote() << line;
+}
+
+/* lane VKAIR20: the `vk airfar:` line (one a 5 s window, or when it changes off Vulkan): runs = the far grid's stage-1 runs
+ * with stage 1's inputs shared, drawn = by the twin (the run's layers, one crossing), gl = refused to GL (glWhy the last),
+ * copies / bufCopies = inputs copied (0 when every input is shared), ms = the drawing thread's mean a run; RED when
+ * WW_VKVIEW_AIRFAR_RED=1 keeps GL */
+static VaAiSay & vaAfSay()
+{
+	static VaAiSay s;
+	return s;
+}
+
+static void vaAfSayLine( bool wanted )
+{
+	VaAiSay & A = vaAfSay();
+	const bool red = qEnvironmentVariableIntValue( "WW_VKVIEW_AIRFAR_RED" ) == 1;
+	if ( !wanted ) {
+		const QString line = QStringLiteral( "vk airfar: on GL (%1)%2" )
+			.arg( red ? QStringLiteral( "red" ) : QStringLiteral( "stage 1's inputs not shared" ) )
+			.arg( red ? QStringLiteral( " [RED WW_VKVIEW_AIRFAR_RED=1]" ) : QString() );
+		if ( line != A.said ) {
+			A.said = line;
+			qInfo().noquote() << line;
+		}
+		A.runs = A.drawn = 0;
+		return;
+	}
+	static QElapsedTimer clock;
+	if ( !clock.isValid() )
+		clock.start();
+	const double now = double( clock.elapsed() );
+	if ( now - A.at < 5000.0 && !A.said.isEmpty() && !A.said.contains( QStringLiteral( "on GL (" ) ) )
+		return;
+	A.at = now;
+	const WwVkPresent::AirTemporalStat st = WwVkPresent::takeAirFarStat();
+	QString line = QStringLiteral( "vk airfar: runs=%1 drawn=%2 gl=%3 layers=%4 copies=%5 bufCopies=%6 ms=%7" )
+		.arg( A.runs ).arg( A.drawn ).arg( st.gl ).arg( st.draws ).arg( st.copies ).arg( st.bufCopies )
+		.arg( st.runs > 0 ? st.cpuMs / st.runs : 0.0, 0, 'f', 3 );
+	if ( !st.glWhy.empty() )
+		line += QStringLiteral( " glWhy=%1" ).arg( QString::fromStdString( st.glWhy ) );
+	A.said = line;
+	A.runs = A.drawn = 0;
+	qInfo().noquote() << line;
+}
+
+/* lane VKAIR21: the `vk airplain:` line (one a 5 s window, or when it changes off Vulkan): runs = the near grid's stage-1 runs
+ * with temporal off and stage 1's inputs shared, drawn = by the twin (64 layers, one crossing), gl = refused to GL (glWhy the
+ * last), copies / bufCopies = inputs copied (0 when every input is shared), ms = the drawing thread's mean a run; RED when
+ * WW_VKVIEW_AIRPLAIN_RED=1 keeps GL */
+static VaAiSay & vaApSay()
+{
+	static VaAiSay s;
+	return s;
+}
+
+static void vaApSayLine( bool wanted )
+{
+	VaAiSay & A = vaApSay();
+	const bool red = qEnvironmentVariableIntValue( "WW_VKVIEW_AIRPLAIN_RED" ) == 1;
+	if ( !wanted ) {
+		const QString line = QStringLiteral( "vk airplain: on GL (%1)%2" )
+			.arg( red ? QStringLiteral( "red" ) : QStringLiteral( "stage 1's inputs not shared" ) )
+			.arg( red ? QStringLiteral( " [RED WW_VKVIEW_AIRPLAIN_RED=1]" ) : QString() );
+		if ( line != A.said ) {
+			A.said = line;
+			qInfo().noquote() << line;
+		}
+		A.runs = A.drawn = 0;
+		return;
+	}
+	static QElapsedTimer clock;
+	if ( !clock.isValid() )
+		clock.start();
+	const double now = double( clock.elapsed() );
+	if ( now - A.at < 5000.0 && !A.said.isEmpty() && !A.said.contains( QStringLiteral( "on GL (" ) ) )
+		return;
+	A.at = now;
+	const WwVkPresent::AirTemporalStat st = WwVkPresent::takeAirPlainStat();
+	QString line = QStringLiteral( "vk airplain: runs=%1 drawn=%2 gl=%3 layers=%4 copies=%5 bufCopies=%6 ms=%7" )
+		.arg( A.runs ).arg( A.drawn ).arg( st.gl ).arg( st.draws ).arg( st.copies ).arg( st.bufCopies )
+		.arg( st.runs > 0 ? st.cpuMs / st.runs : 0.0, 0, 'f', 3 );
+	if ( !st.glWhy.empty() )
+		line += QStringLiteral( " glWhy=%1" ).arg( QString::fromStdString( st.glWhy ) );
+	A.said = line;
+	A.runs = A.drawn = 0;
+	qInfo().noquote() << line;
+}
+
+/* lane VKAIR16: the `vk airlamp:` line (one a 5 s window, or when it changes off Vulkan): runs = stage 4 walks with its
+ * inputs shared, drawn = by the twin (64 slices, two outs, one crossing), gl = refused to GL (glWhy the last), copies /
+ * bufCopies = inputs copied (0 / the light list when every image is shared), ms = the drawing thread's mean a run; RED when
+ * WW_VKVIEW_AIRLAMP_RED=1 keeps GL and stage 4's GL-own inputs */
+static VaAiSay & vaAlSay()
+{
+	static VaAiSay s;
+	return s;
+}
+
+static void vaAlSayLine( bool wanted )
+{
+	VaAiSay & A = vaAlSay();
+	const bool redLamp = qEnvironmentVariableIntValue( "WW_VKVIEW_AIRLAMP_RED" ) == 1;
+	const bool redTemporal = qEnvironmentVariableIntValue( "WW_VKVIEW_AIRTEMPORAL_RED" ) == 1;	// s4Share needs stage 1's shares
+	const bool red = redLamp || redTemporal;
+	if ( !wanted ) {
+		const QString line = QStringLiteral( "vk airlamp: on GL (%1)%2" )
+			.arg( red ? QStringLiteral( "red" ) : QStringLiteral( "the view not on Vulkan" ) )
+			.arg( redLamp ? QStringLiteral( " [RED WW_VKVIEW_AIRLAMP_RED=1]" )
+				: redTemporal ? QStringLiteral( " [RED WW_VKVIEW_AIRTEMPORAL_RED=1]" ) : QString() );
+		if ( line != A.said ) {
+			A.said = line;
+			qInfo().noquote() << line;
+		}
+		A.runs = A.drawn = 0;
+		return;
+	}
+	static QElapsedTimer clock;
+	if ( !clock.isValid() )
+		clock.start();
+	const double now = double( clock.elapsed() );
+	if ( now - A.at < 5000.0 && !A.said.isEmpty() && !A.said.contains( QStringLiteral( "on GL (" ) ) )
+		return;
+	A.at = now;
+	const WwVkPresent::AirLampStat st = WwVkPresent::takeAirLampStat();
+	QString line = QStringLiteral( "vk airlamp: runs=%1 drawn=%2 gl=%3 copies=%4 bufCopies=%5 ms=%6" )
+		.arg( A.runs ).arg( A.drawn ).arg( st.gl ).arg( st.copies ).arg( st.bufCopies )
+		.arg( st.runs > 0 ? st.cpuMs / st.runs : 0.0, 0, 'f', 3 );
+	if ( !st.glWhy.empty() )
+		line += QStringLiteral( " glWhy=%1" ).arg( QString::fromStdString( st.glWhy ) );
+	A.said = line;
+	A.runs = A.drawn = 0;
+	qInfo().noquote() << line;
 }
 
 static void vaPassInner( Scene * scene, bool run )
@@ -2001,6 +2239,12 @@ static void vaPassInner( Scene * scene, bool run )
 				M.sigma0 *= vaDensPin();
 		}
 	}
+	{	// lane WEATHERRECX4: atmosphere.volumetric.extinctionScale / viewDistance (unset: today's numbers; the live
+		// overrides below still win)
+		const WwWeatherRecx & wr = wwWeatherRecx();
+		M.sigma0 = WwRecxWire::volExtinction( M.sigma0, wr.volExtinctionScale );
+		M.farD = WwRecxWire::volViewDistance( M.farD, wr.volViewDistanceM, kUnitsPerKm / 1000.0f );
+	}
 	{	// lane MODULES1 item 12: the live air overrides (per km and metres, as the Scene window shows them)
 		const float unitsPerM = kUnitsPerKm / 1000.0f;
 		M.sigma0 = wwWxOv( WwWx::AirDensity, M.sigma0 * kUnitsPerKm ) / kUnitsPerKm;
@@ -2148,12 +2392,15 @@ static void vaPassInner( Scene * scene, bool run )
 	const int texW = farOn ? std::max( cols, fp.cols ) : cols, texH = farOn ? std::max( rows, fp.rows ) : rows;
 	const int texD = kSlices + ( farOn ? fp.slices : 0 );
 	const bool half = !s.f32;	// lane PERFFIX3: RGBA16F volumes (red f32: RGBA32F, as before)
+	/* lane VKFAR2: the integrate on the present device wants the inject there too (red WW_VKVIEW_FOG_RED=1: GL's own, GL's
+	 * integrate); a red flipped live, or a shutdown that dropped the shared names, makes the volumes again */
+	const std::uintptr_t injectKey = g.vkKeys.at( VaVkKeys::Inject );
+	const bool fogShare = WwVkPresent::shareWanted( "WW_VKVIEW_AIR_RED" ) && WwVkPresent::shareWanted( "WW_VKVIEW_FOG_RED" );
 	if ( g.cols != cols || g.rows != rows || g.slices != kSlices || !g.inject || g.texW != texW || g.texH != texH || g.texD != texD
-		|| g.half != half ) {
-		vaAlloc3D( fn, g.inject, texW, texH, texD, false, false );	// the slices' transmittance needs float32 (16F: 5e-4 a step near 1)
+		|| g.half != half || g.injectAsk != fogShare || ( g.injectShared && !WwVkPresent::sharedTargetIs( injectKey, g.inject ) ) ) {
 		/* lane VKAIR1 (row L5): while the view is on Vulkan the integrated volume is a shared target of the present
 		 * device, so the sky's air reads it there with no copy (red WW_VKVIEW_AIR_RED=1, or a refusal: GL's own, as before) */
-		const std::uintptr_t integKey = reinterpret_cast<std::uintptr_t>( &g.integ );
+		const std::uintptr_t integKey = g.vkKeys.at( VaVkKeys::Integ );
 		bool integShared = false;
 		if ( WwVkPresent::shareWanted( "WW_VKVIEW_AIR_RED" ) ) {
 			if ( g.integ && !WwVkPresent::sharedTargetIs( integKey, g.integ ) ) {
@@ -2183,6 +2430,38 @@ static void vaPassInner( Scene * scene, bool run )
 				WwVkPresent::sharedTargetDrop( integKey );
 			}
 			vaAlloc3D( fn, g.integ, texW, texH, texD, true, half );
+		}
+		// the slices' transmittance needs float32 (16F: 5e-4 a step near 1); lane VKFAR2: shared beside a shared integ
+		g.injectAsk = fogShare;
+		if ( g.injectShared && !WwVkPresent::sharedTargetIs( injectKey, g.inject ) )
+			g.inject = 0;	// a shutdown dropped the shared name: not ours to delete (GL may have handed it out again)
+		g.injectShared = false;
+		if ( fogShare && integShared ) {
+			if ( g.inject && !WwVkPresent::sharedTargetIs( injectKey, g.inject ) ) {
+				fn->glDeleteTextures( 1, &g.inject );
+				g.inject = 0;
+			}
+			unsigned t = 0;
+			std::string why;
+			g.injectShared = WwVkPresent::sharedTarget( injectKey, 1, texW, texH, texD, GL_RGBA32F, t, why, 1 );
+			if ( g.injectShared ) {
+				g.inject = t;
+				fn->glBindTexture( GL_TEXTURE_3D, t );
+				fn->glTexParameteri( GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+				fn->glTexParameteri( GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+				fn->glTexParameteri( GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE );
+				fn->glTexParameteri( GL_TEXTURE_3D, GL_TEXTURE_MAX_LEVEL, 0 );
+				fn->glBindTexture( GL_TEXTURE_3D, 0 );
+			} else {
+				qInfo().noquote() << "vk fog: the inject stays GL's (" << QString::fromStdString( why ) << ")";
+			}
+		}
+		if ( !g.injectShared ) {
+			if ( WwVkPresent::sharedTargetIs( injectKey, g.inject ) ) {
+				g.inject = 0;	// the present device's name: dropped there, not deleted here
+				WwVkPresent::sharedTargetDrop( injectKey );
+			}
+			vaAlloc3D( fn, g.inject, texW, texH, texD, false, false );
 		}
 		g.half = half;
 		if ( !g.fbo )
@@ -2222,7 +2501,38 @@ static void vaPassInner( Scene * scene, bool run )
 	const int strata = envSpreadRed ? 4 : 6;
 	apNote += kSlices == grid.slices ? QStringLiteral( " slices=%1(preset)" ).arg( kSlices )
 		: QStringLiteral( " slices=%1(key, preset %2)" ).arg( kSlices ).arg( grid.slices );	// AIRPERF1 A2
-	if ( temporal && ( !g.hist[0] || g.histCols != cols || g.histRows != rows || g.histSlices != kSlices
+	/* lane VKAIR11: while the |3 reader runs on Vulkan (vaStage1Reader; red WW_VKVIEW_AIRTEMPORAL_RED) stage 1's inputs are
+	 * shared targets of the present device, made and filled by the helper (cellvolairshare.h); otherwise GL's own, the
+	 * calls as before (a shared one dropped first, its sizes forgotten so the old check makes it again) */
+	const bool s1Share = vaStage1Reader() && WwVkPresent::shareWanted( "WW_VKVIEW_AIRTEMPORAL_RED" );
+	/* lane VKAIR14 / VKAIR16: stage 4 (the lamp volume's walk) on Vulkan: its own inputs (the blue noise, the lamp history)
+	 * are shared targets while its reader runs (vaStage4Reader; red WW_VKVIEW_AIRLAMP_RED keeps GL and GL's own inputs); the
+	 * lamp volume stage 1 reads (lvNow) rides s1Share */
+	const bool s4Share = vaStage4Reader() && s1Share && WwVkPresent::shareWanted( "WW_VKVIEW_AIRLAMP_RED" );
+	/* lane VKAIR20: the far grid's stage 1 on the present device (vkairtemporal.inc, AirTemporalRun::far) while stage 1's
+	 * inputs are shared (s1Share); red WW_VKVIEW_AIRFAR_RED=1 keeps GL's loop */
+	const bool afShare = s1Share && WwVkPresent::shareWanted( "WW_VKVIEW_AIRFAR_RED" );
+	/* lane VKAIR21: the near grid's stage 1 with temporal off on the present device (AirTemporalRun::plain) while stage 1's
+	 * inputs are shared; red WW_VKVIEW_AIRPLAIN_RED=1 keeps GL's loop */
+	const bool apShare = s1Share && WwVkPresent::shareWanted( "WW_VKVIEW_AIRPLAIN_RED" );
+	if ( s1Share && temporal ) {
+		const VaShareSpec hs { 1, GL_RGBA32F, GL_RGBA, GL_FLOAT, cols, rows, strata * kSlices, true, false };
+		int made = 0;
+		for ( int i = 0; i < 2; i++ )
+			made |= vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::Hist0 + i ), hs, true, g.hist[i], g.histSh[i] );
+		if ( made ) {
+			g.histCols = cols;
+			g.histRows = rows;
+			g.histSlices = kSlices;
+			g.histStrata = strata;
+			g.histOk = false;
+		}
+	}
+	if ( !s1Share )
+		for ( int i = 0; i < 2; i++ )
+			if ( vaShareRelease( g.vkKeys.at( VaVkKeys::Hist0 + i ), g.hist[i], g.histSh[i] ) )
+				g.histCols = 0;
+	if ( !s1Share && temporal && ( !g.hist[0] || g.histCols != cols || g.histRows != rows || g.histSlices != kSlices
 		|| g.histStrata != strata ) ) {
 		for ( GLuint & h : g.hist )
 			vaAlloc3D( fn, h, cols, rows, strata * kSlices, true, false );
@@ -2247,7 +2557,25 @@ static void vaPassInner( Scene * scene, bool run )
 		| ( lampRedS.contains( "nochord" ) ? 32 : 0 )
 		| ( lampRedS.contains( "walkempty" ) ? 64 : 0 );	// AIRPERF1 A3: the stage on froxels with an empty lamp list too
 	apNote += QStringLiteral( " lampempty=%1" ).arg( lampPixel ? "n/a(pixel)" : ( lampRed & 80 ) ? "walk(red)" : "skip" );
-	if ( temporal && !lampPixel && !g.stbnTried ) {
+	if ( !s4Share && vaShareRelease( g.vkKeys.at( VaVkKeys::Stbn ), g.stbn, g.stbnSh ) )
+		g.stbnTried = false;	// lane VKAIR11: a shared mask dropped, GL's own made again
+	if ( s4Share && temporal && !lampPixel && ( !g.stbnTried || g.stbn ) ) {
+		g.stbnTried = true;
+		const VaShareSpec ss { 2, GL_R8, GL_RED, GL_UNSIGNED_BYTE, 128, 128, 64, false, true };
+		if ( vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::Stbn ), ss, true, g.stbn, g.stbnSh ) ) {
+			QFile mf( QStringLiteral( ":/air/stbn_scalar_128x128x64.r8" ) );
+			const QByteArray mask = mf.open( QIODevice::ReadOnly ) ? mf.readAll() : QByteArray();
+			if ( mask.size() == 128 * 128 * 64 ) {
+				fn->glBindTexture( GL_TEXTURE_2D_ARRAY, g.stbn );
+				fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 128, 128, 64, GL_RED, GL_UNSIGNED_BYTE, mask.constData() );
+				fn->glBindTexture( GL_TEXTURE_2D_ARRAY, 0 );
+			} else if ( !vaShareRelease( g.vkKeys.at( VaVkKeys::Stbn ), g.stbn, g.stbnSh ) ) {
+				fn->glDeleteTextures( 1, &g.stbn );
+				g.stbn = 0;
+			}
+		}
+	}
+	if ( !s4Share && temporal && !lampPixel && !g.stbnTried ) {
 		g.stbnTried = true;
 		QFile mf( QStringLiteral( ":/air/stbn_scalar_128x128x64.r8" ) );
 		const QByteArray mask = mf.open( QIODevice::ReadOnly ) ? mf.readAll() : QByteArray();
@@ -2264,10 +2592,32 @@ static void vaPassInner( Scene * scene, bool run )
 		}
 	}
 	const bool lampVol = temporal && !lampPixel && g.stbn != 0;
-	if ( lampVol && ( !g.lvHist[0] || g.lvCols != cols || g.lvRows != rows ) ) {
+	if ( s1Share && lampVol ) {
+		const VaShareSpec hs { 1, GL_RGBA16F, GL_RGBA, GL_FLOAT, cols, rows, kSlices, false, false };
+		const VaShareSpec ns { 1, GL_RGBA32F, GL_RGBA, GL_FLOAT, cols, rows, kSlices, false, false };
+		int made = 0;
+		for ( int i = 0; i < 2; i++ ) {
+			if ( s4Share )
+				made |= vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::LvHist0 + i ), hs, true, g.lvHist[i], g.lvHistSh[i] );
+			made |= vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::LvNow0 + i ), ns, true, g.lvNow[i], g.lvNowSh[i] );
+		}
+		if ( made ) {
+			if ( s4Share ) {	// lane VKAIR14: else GL's lvHist below sets the size it was made for
+				g.lvCols = cols;
+				g.lvRows = rows;
+			}
+			g.lvOk = false;
+		}
+	}
+	for ( int i = 0; i < 2; i++ )
+		if ( ( !s4Share && vaShareRelease( g.vkKeys.at( VaVkKeys::LvHist0 + i ), g.lvHist[i], g.lvHistSh[i] ) )
+			| ( !s1Share && vaShareRelease( g.vkKeys.at( VaVkKeys::LvNow0 + i ), g.lvNow[i], g.lvNowSh[i] ) ) )
+			g.lvCols = 0;
+	if ( !s4Share && lampVol && ( !g.lvHist[0] || g.lvCols != cols || g.lvRows != rows ) ) {
 		for ( int i = 0; i < 2; i++ ) {
 			vaAlloc3D( fn, g.lvHist[i], cols, rows, kSlices, false, true );
-			vaAlloc3D( fn, g.lvNow[i], cols, rows, kSlices, false, false );	// 32-bit: the hash's 24 bits exact
+			if ( !s1Share )
+				vaAlloc3D( fn, g.lvNow[i], cols, rows, kSlices, false, false );	// 32-bit: the hash's 24 bits exact
 		}
 		g.lvCols = cols;
 		g.lvRows = rows;
@@ -2351,6 +2701,7 @@ static void vaPassInner( Scene * scene, bool run )
 			for ( int j = 0; j < 3; j++ )
 				camW[k] -= vt.rotation( j, k ) * vt.translation[j] / sc;
 		}
+		wwAirLampAtlasShare( s1Share && wwFogLeakShaderDefine() && rtddgiCellShaderDefine() );	// lane VKAIR17: only a WW_AIR_LEAK program (FOGLEAK + RTDDGI) samples the atlas; stage 1 and 4 read it (s4Share implies s1Share)
 		lampN = wwAirLampAtlasFrame( scene, L, camW, p11, H, farD );
 		// route (b): the shadowed share a froxel traced on the DDGI volume's BVH; its cubeless lamps read it (mode 2)
 		if ( wwAirLampVisMode() == 2 && rtddgiAirRaysFrame( scene, cols, rows, kSlices, nearD, logRatio, distScale ) )
@@ -2447,7 +2798,8 @@ static void vaPassInner( Scene * scene, bool run )
 		if ( want && exterior && G.s > 0.0f )
 			wwFogTerrainRequest();	// lane FOGTERRAIN2: the grid's own job runs while asked (shadowset.cpp fogTerrainFrame)
 		if ( g.terr && tg.nx == 0 && g.terrGen != tg.gen ) {	// the job retired or the set emptied: free the 4 MB
-			fn->glDeleteTextures( 1, &g.terr );
+			if ( !vaShareRelease( g.vkKeys.at( VaVkKeys::Terr ), g.terr, g.terrSh ) )	// VKAIR11: a shared one is the present device's
+				fn->glDeleteTextures( 1, &g.terr );
 			g.terr = 0;
 			g.terrGen = tg.gen;
 		}
@@ -2456,6 +2808,12 @@ static void vaPassInner( Scene * scene, bool run )
 		g.terrOn = on;
 		if ( on ) {
 			fn->glActiveTexture( GLenum( GL_TEXTURE0 + WwCellUnit::AirTerrain ) );
+			if ( s1Share ) {	// lane VKAIR11: the present device's; made again -> filled again
+				const VaShareSpec ts { 2, GL_R32F, GL_RED, GL_FLOAT, tg.nx, tg.ny, 2, true, false };
+				if ( vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::Terr ), ts, true, g.terr, g.terrSh ) )
+					g.terrGen = 0;
+			} else if ( vaShareRelease( g.vkKeys.at( VaVkKeys::Terr ), g.terr, g.terrSh ) )
+				g.terrGen = 0;
 			if ( !g.terr )
 				fn->glGenTextures( 1, &g.terr );
 			// lane FOGTERRAIN3: a 2-layer array, layer 0 the coarse level, layer 1 the fine one (a copy of layer 0 and
@@ -2463,7 +2821,8 @@ static void vaPassInner( Scene * scene, bool run )
 			const bool fine = tg.fnx == tg.nx && tg.F.size() == tg.H.size();
 			fn->glBindTexture( GL_TEXTURE_2D_ARRAY, g.terr );
 			if ( g.terrGen != tg.gen ) {
-				fn->glTexImage3D( GL_TEXTURE_2D_ARRAY, 0, GL_R32F, tg.nx, tg.ny, 2, 0, GL_RED, GL_FLOAT, nullptr );
+				if ( !g.terrSh.shared )	// shared storage is immutable: filled below
+					fn->glTexImage3D( GL_TEXTURE_2D_ARRAY, 0, GL_R32F, tg.nx, tg.ny, 2, 0, GL_RED, GL_FLOAT, nullptr );
 				fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, tg.nx, tg.ny, 1, GL_RED, GL_FLOAT, tg.H.data() );
 				fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, tg.nx, tg.ny, 1, GL_RED, GL_FLOAT,
 					fine ? tg.F.data() : tg.H.data() );
@@ -2658,13 +3017,23 @@ static void vaPassInner( Scene * scene, bool run )
 						qPrintable( why.trimmed() ), dr.texN, double( dr.mean ), double( dr.span ) );
 				}
 			}
+			if ( s1Share ) {	// lane VKAIR11: the present device's; made again -> uploaded again
+				fn->glActiveTexture( GLenum( GL_TEXTURE0 + kNoiseUnit ) );
+				const VaShareSpec ns { 1, GL_R8, GL_RED, GL_UNSIGNED_BYTE, dr.texN, dr.texN, dr.texN, true, true };
+				if ( vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::Noise ), ns, true, g.noise, g.noiseSh ) )
+					upload = true;
+			} else if ( vaShareRelease( g.vkKeys.at( VaVkKeys::Noise ), g.noise, g.noiseSh ) )
+				upload = true;
 			if ( upload ) {
 				if ( !g.noise )
 					fn->glGenTextures( 1, &g.noise );
 				fn->glActiveTexture( GLenum( GL_TEXTURE0 + kNoiseUnit ) );
 				fn->glBindTexture( GL_TEXTURE_3D, g.noise );
 				fn->glPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
-				fn->glTexImage3D( GL_TEXTURE_3D, 0, GL_R8, dr.texN, dr.texN, dr.texN, 0, GL_RED, GL_UNSIGNED_BYTE, dr.tex.data() );
+				if ( g.noiseSh.shared )
+					fn->glTexSubImage3D( GL_TEXTURE_3D, 0, 0, 0, 0, dr.texN, dr.texN, dr.texN, GL_RED, GL_UNSIGNED_BYTE, dr.tex.data() );
+				else
+					fn->glTexImage3D( GL_TEXTURE_3D, 0, GL_R8, dr.texN, dr.texN, dr.texN, 0, GL_RED, GL_UNSIGNED_BYTE, dr.tex.data() );
 				fn->glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
 				fn->glTexParameteri( GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 				fn->glTexParameteri( GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
@@ -2792,11 +3161,40 @@ static void vaPassInner( Scene * scene, bool run )
 		&& ao.w > 0 && ao.h > 0;
 	const bool depthOn = tileOn && ( s.opt & 2 );
 	g.tileValid = false;
-	if ( tileOn && ( g.tileCols != cols || g.tileRows != rows || !g.tile ) ) {
-		if ( !g.tile )
-			fn->glGenTextures( 1, &g.tile );
-		fn->glBindTexture( GL_TEXTURE_2D, g.tile );
-		fn->glTexImage2D( GL_TEXTURE_2D, 0, GL_RG32F, cols, rows, 0, GL_RG, GL_FLOAT, nullptr );
+	/* lane VKAIR5: while the view is on Vulkan (WW_VKVIEW_AIRINJECT_RED unset) the tile and stage 0's depth are shared
+	 * targets of the present device: the inject's twin (vkairinject.h) draws the tile in place reading the depth in place.
+	 * A red flipped live, or a shutdown that dropped the shared names, makes them again (GL's own: the calls as before) */
+	const std::uintptr_t tileKey = g.vkKeys.at( VaVkKeys::Tile ), zKey = g.vkKeys.at( VaVkKeys::Z );
+	const bool aiShare = WwVkPresent::shareWanted( "WW_VKVIEW_AIRINJECT_RED" );
+	if ( tileOn && ( g.tileCols != cols || g.tileRows != rows || !g.tile || g.tileShared != aiShare
+		|| ( g.tileShared && !WwVkPresent::sharedTargetIs( tileKey, g.tile ) ) ) ) {
+		if ( g.tileShared ) {
+			if ( WwVkPresent::sharedTargetIs( tileKey, g.tile ) )
+				WwVkPresent::sharedTargetDrop( tileKey );
+			g.tile = 0;	// the present device's name: dropped there (or by a shutdown), not deleted here
+			g.tileShared = false;
+		}
+		if ( aiShare ) {
+			if ( g.tile ) {
+				fn->glDeleteTextures( 1, &g.tile );
+				g.tile = 0;
+			}
+			unsigned t = 0;
+			std::string why;
+			g.tileShared = WwVkPresent::sharedTarget( tileKey, 0, cols, rows, 1, GL_RG32F, t, why );
+			if ( g.tileShared )
+				g.tile = t;
+			else
+				qInfo().noquote() << "vk airinject: the tile stays GL's (" << QString::fromStdString( why ) << ")";
+		}
+		if ( !g.tileShared ) {
+			if ( !g.tile )
+				fn->glGenTextures( 1, &g.tile );
+			fn->glBindTexture( GL_TEXTURE_2D, g.tile );
+			fn->glTexImage2D( GL_TEXTURE_2D, 0, GL_RG32F, cols, rows, 0, GL_RG, GL_FLOAT, nullptr );
+		} else {
+			fn->glBindTexture( GL_TEXTURE_2D, g.tile );
+		}
 		fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
 		fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
 		fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
@@ -2812,12 +3210,36 @@ static void vaPassInner( Scene * scene, bool run )
 	 * left empty (the Z gate's 3 px). Red zcolour: the colour's alpha, as before. */
 	const bool zDepth = tileOn && !( s.red & 1048576 ) && ao.depthRb;
 	if ( zDepth ) {
-		if ( !g.zTex || g.zW != ao.w || g.zH != ao.h ) {
-			if ( !g.zTex )
-				fn->glGenTextures( 1, &g.zTex );
-			fn->glBindTexture( GL_TEXTURE_2D, g.zTex );
-			// the obscurance pass's own format (celllights.cpp): a depth blit needs the same on both sides
-			fn->glTexImage2D( GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, ao.w, ao.h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr );
+		if ( !g.zTex || g.zW != ao.w || g.zH != ao.h || g.zShared != aiShare
+			|| ( g.zShared && !WwVkPresent::sharedTargetIs( zKey, g.zTex ) ) ) {
+			if ( g.zShared ) {	// lane VKAIR5: as the tile's
+				if ( WwVkPresent::sharedTargetIs( zKey, g.zTex ) )
+					WwVkPresent::sharedTargetDrop( zKey );
+				g.zTex = 0;
+				g.zShared = false;
+			}
+			if ( aiShare ) {
+				if ( g.zTex ) {
+					fn->glDeleteTextures( 1, &g.zTex );
+					g.zTex = 0;
+				}
+				unsigned t = 0;
+				std::string why;
+				g.zShared = WwVkPresent::sharedTarget( zKey, 0, ao.w, ao.h, 1, GL_DEPTH24_STENCIL8, t, why );
+				if ( g.zShared )
+					g.zTex = t;
+				else
+					qInfo().noquote() << "vk airinject: stage 0's depth stays GL's (" << QString::fromStdString( why ) << ")";
+			}
+			if ( !g.zShared ) {
+				if ( !g.zTex )
+					fn->glGenTextures( 1, &g.zTex );
+				fn->glBindTexture( GL_TEXTURE_2D, g.zTex );
+				// the obscurance pass's own format (celllights.cpp): a depth blit needs the same on both sides
+				fn->glTexImage2D( GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, ao.w, ao.h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr );
+			} else {
+				fn->glBindTexture( GL_TEXTURE_2D, g.zTex );
+			}
 			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
 			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
 			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE );
@@ -2833,7 +3255,10 @@ static void vaPassInner( Scene * scene, bool run )
 		if ( !g.zSrc )
 			fn->glGenFramebuffers( 1, &g.zSrc );
 		fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, g.zSrc );
-		fn->glFramebufferRenderbuffer( GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, GLuint( ao.depthRb ) );
+		if ( ao.depthTex )	// lane VKAO3: the AO pass's shared depth texture (the view on Vulkan)
+			fn->glFramebufferTexture2D( GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, GLuint( ao.depthRb ), 0 );
+		else
+			fn->glFramebufferRenderbuffer( GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, GLuint( ao.depthRb ) );
 		fn->glBindFramebuffer( GL_DRAW_FRAMEBUFFER, g.zFbo );
 		fn->glBlitFramebuffer( 0, 0, ao.w, ao.h, 0, 0, ao.w, ao.h, GL_DEPTH_BUFFER_BIT, GL_NEAREST );
 		fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, 0 );
@@ -2895,7 +3320,30 @@ static void vaPassInner( Scene * scene, bool run )
 			prog->uni1i( "volStage", 0 );
 			prog->uni1i( "volLayer", 0 );
 			PassTime::subBegin( PassTime::AirTile );
-			r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
+			/* lane VKAIR5: on Vulkan the twin draws the quad into the shared tile (GL's program, uniforms and volGbuf as set
+			 * above); a refusal (named in the vk airinject line) draws on GL */
+			bool aiVk = false;
+			if ( aiShare ) {
+				std::string why;
+				if ( !g.tileShared || !WwVkPresent::sharedTargetIs( tileKey, g.tile ) )
+					why = "the tile is not a shared target";
+				else {
+					WwVkPresent::AirInjectRun run;
+					run.prog = prog->id;
+					run.wwDefs = prog->wwDefs;
+					run.rt = prog->wwDefs.find( "WW_CELL_RTDDGI" ) != std::string::npos;
+					run.cols = cols;
+					run.rows = rows;
+					run.tileKey = tileKey;
+					aiVk = WwVkPresent::airInjectRun( run, *fn, why );
+				}
+				if ( !aiVk )
+					WwVkPresent::airInjectOnGl( why.c_str() );
+				vaAiSay().runs++;
+				vaAiSay().drawn += aiVk ? 1 : 0;
+			}
+			if ( !aiVk )
+				r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
 			PassTime::subEnd( PassTime::AirTile );
 			g.tileValid = true;
 		}
@@ -2923,7 +3371,36 @@ static void vaPassInner( Scene * scene, bool run )
 		fn->glDrawBuffers( 2, bufs );
 		PassTime::subBegin( PassTime::AirLampVol );
 		lampRan = true;
-		for ( int k = 0; k < kSlices; k++ ) {
+		/* lane VKAIR16: while stage 4's inputs are shared the walk draws its 64 slices on the present device (vkairlamp.inc:
+		 * GL's program, uniforms and units as set above, one crossing, both outs); a refusal (named in the vk airlamp line)
+		 * draws GL's loop. GL's tail below runs either way */
+		bool alVk = false;
+		if ( s4Share ) {
+			std::string why;
+			const int oi = g.histCur ^ 1;
+			const std::uintptr_t histKey = g.vkKeys.at( VaVkKeys::LvHist0 + oi ), nowKey = g.vkKeys.at( VaVkKeys::LvNow0 + oi );
+			if ( !WwVkPresent::sharedTargetIs( histKey, g.lvHist[oi] ) )
+				why = "the out lvHist is not a shared target";
+			else if ( !WwVkPresent::sharedTargetIs( nowKey, g.lvNow[oi] ) )
+				why = "the out lvNow is not a shared target";
+			else {
+				WwVkPresent::AirLampRun run;
+				run.prog = prog->id;
+				run.wwDefs = prog->wwDefs;
+				run.rt = prog->wwDefs.find( "WW_CELL_RTDDGI" ) != std::string::npos;
+				run.cols = cols;
+				run.rows = rows;
+				run.slices = kSlices;
+				run.histOutKey = histKey;
+				run.nowOutKey = nowKey;
+				alVk = WwVkPresent::airLampRun( run, *fn, why );
+			}
+			if ( !alVk )
+				WwVkPresent::airLampOnGl( why.c_str() );
+			vaAlSay().runs++;
+			vaAlSay().drawn += alVk ? 1 : 0;
+		}
+		for ( int k = 0; k < kSlices && !alVk; k++ ) {
 			fn->glFramebufferTextureLayer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, g.lvHist[g.histCur ^ 1], 0, k );
 			fn->glFramebufferTextureLayer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, g.lvNow[g.histCur ^ 1], 0, k );
 			if ( k == 0 && !fbComplete( 5 ) ) {
@@ -2943,12 +3420,96 @@ static void vaPassInner( Scene * scene, bool run )
 	prog->uni1i( "volLampVol", lampRan ? 1 : 0 );
 	// lane PERF2: the O(S) integrate (stage 3, 7 layers a draw); red oldint: stage 2, every layer re-summed from 0
 	const bool oneSum = g.mrtOk == 1 && !( s.red & 268435456 );
+	/* lane VKFAR2: while the view is on Vulkan the integrate (stages 2 / 3) is a compute pass there (vkfog.inc,
+	 * volair_integ_cs.hlsl), one crossing a grid, into the shared volume; a refusal draws GL's integrate this frame */
+	const std::uintptr_t integKeyF = g.vkKeys.at( VaVkKeys::Integ );
+	const bool fogVk = g.injectShared && WwVkPresent::sharedTargetIs( injectKey, g.inject )
+		&& WwVkPresent::sharedTargetIs( integKeyF, g.integ );
+	if ( fogShare && !fogVk )
+		WwVkPresent::fogOnGl( "the inject or the integrated volume is not a shared target" );
+	auto fogRun = [&]( int cc, int rr, int base, int layers ) {
+		WwVkPresent::FogIntegRun t;
+		t.inject = injectKey;
+		t.integ = integKeyF;
+		t.injectTex = g.inject;
+		t.integTex = g.integ;
+		t.f32 = !half;
+		t.grid[0] = WwVkPresent::FogGrid { cc, rr, base, layers };
+		std::string why;
+		if ( WwVkPresent::fogIntegRun( t, why ) )
+			return true;
+		WwVkPresent::fogOnGl( why.c_str() );
+		return false;
+	};
 	for ( int stage = 1; stage <= 2 && complete; stage++ ) {
 		prog->uni1i( "volStage", stage == 2 && oneSum ? 3 : stage );
 		fn->glActiveTexture( GLenum( GL_TEXTURE0 + kInjectUnit ) );
 		fn->glBindTexture( GL_TEXTURE_3D, stage == 2 ? g.inject : temporal ? g.hist[g.histCur] : 0 );
 		PassTime::subBegin( stage == 1 ? PassTime::AirInject : PassTime::AirIntegrate );
-		if ( stage == 1 && temporal ) {
+		/* lane VKAIR14: while stage 1's inputs are shared the |3 reader draws the 64 layers on the present device
+		 * (vkairtemporal.inc: GL's program, uniforms and units as set above, one crossing); a refusal (named in the
+		 * vk airtemporal line) draws GL's loop */
+		bool atVk = false;
+		if ( stage == 1 && temporal && s1Share ) {
+			std::string why;
+			const int oi = g.histCur ^ 1;
+			const std::uintptr_t outKey = g.vkKeys.at( VaVkKeys::Hist0 + oi );
+			if ( !g.injectShared || !WwVkPresent::sharedTargetIs( injectKey, g.inject ) )
+				why = "the inject is not a shared target";
+			else if ( !WwVkPresent::sharedTargetIs( outKey, g.hist[oi] ) )
+				why = "the out history is not a shared target";
+			else {
+				WwVkPresent::AirTemporalRun run;
+				run.prog = prog->id;
+				run.wwDefs = prog->wwDefs;
+				run.rt = prog->wwDefs.find( "WW_CELL_RTDDGI" ) != std::string::npos;
+				run.cols = cols;
+				run.rows = rows;
+				run.slices = kSlices;
+				run.strata = g.histStrata;
+				run.injectKey = injectKey;
+				run.histOutKey = outKey;
+				atVk = WwVkPresent::airTemporalRun( run, *fn, why );
+			}
+			if ( !atVk )
+				WwVkPresent::airTemporalOnGl( why.c_str() );
+			vaAtSay().runs++;
+			vaAtSay().drawn += atVk ? 1 : 0;
+		}
+		/* lane VKAIR21: stage 1 with temporal off (s.temporal off, the MRT refused, red 262144) draws its 64 layers on the
+		 * present device while the inject is shared (vkairtemporal.inc's plain instance: GL's program, uniforms and units as set
+		 * above, one crossing); a refusal (named in the vk airplain line) draws GL's loop in the last else */
+		bool apVk = false;
+		if ( stage == 1 && !temporal && apShare ) {
+			std::string why;
+			if ( !g.injectShared || !WwVkPresent::sharedTargetIs( injectKey, g.inject ) )
+				why = "the inject is not a shared target";
+			else {
+				WwVkPresent::AirTemporalRun run;
+				run.prog = prog->id;
+				run.wwDefs = prog->wwDefs;
+				run.rt = prog->wwDefs.find( "WW_CELL_RTDDGI" ) != std::string::npos;
+				run.cols = cols;
+				run.rows = rows;
+				run.slices = kSlices;
+				run.strata = 0;
+				run.injectKey = injectKey;
+				run.histOutKey = 0;
+				run.far = true;
+				run.plain = true;
+				run.base = 0;
+				run.k0 = 0;
+				run.k1 = kSlices;
+				apVk = WwVkPresent::airTemporalRun( run, *fn, why );
+			}
+			if ( !apVk )
+				WwVkPresent::airPlainOnGl( why.c_str() );
+			vaApSay().runs++;
+			vaApSay().drawn += apVk ? 1 : 0;
+		}
+		if ( atVk || apVk ) {
+			// lane VKAIR14: the inject and the other history written on the present device (VKAIR21: or the inject alone)
+		} else if ( stage == 1 && temporal ) {
 			// lane PERF2, temporal: the inject at attachment 0, the four strata of this layer into the other history
 			const GLuint out = g.hist[g.histCur ^ 1];
 			const GLenum bufs[7] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3,
@@ -2970,6 +3531,8 @@ static void vaPassInner( Scene * scene, bool run )
 				fn->glFramebufferTexture2D( GL_FRAMEBUFFER, GLenum( GL_COLOR_ATTACHMENT0 + p ), GL_TEXTURE_2D, 0, 0 );
 			const GLenum first = GL_COLOR_ATTACHMENT0;
 			fn->glDrawBuffers( 1, &first );
+		} else if ( stage == 2 && fogVk && fogRun( cols, rows, 0, kSlices ) ) {
+			// lane VKFAR2: the near grid summed on Vulkan
 		} else if ( stage == 2 && oneSum ) {
 			prog->uni1i( "volCarry", kGbufUnit );
 			fn->glActiveTexture( GLenum( GL_TEXTURE0 + kGbufUnit ) );
@@ -3085,11 +3648,40 @@ static void vaPassInner( Scene * scene, bool run )
 			prog->uni1f( "volJitter", jitter ? float( ( ++frame * 2654435761u ) >> 8 ) / 16777216.0f - 0.5f : 0.0f );
 			fn->glViewport( 0, 0, fp.cols, fp.rows );
 			for ( int stage = 1; stage <= 2 && farOk; stage++ ) {
+				if ( stage == 2 && farShare.sum && fogVk && fogRun( fp.cols, fp.rows, kSlices, fp.slices ) )
+					break;	// lane VKFAR2: the far grid summed on Vulkan
 				prog->uni1i( "volStage", stage );
 				fn->glActiveTexture( GLenum( GL_TEXTURE0 + kInjectUnit ) );
 				fn->glBindTexture( GL_TEXTURE_3D, stage == 2 ? g.inject : 0 );
 				const int k0 = stage == 1 ? farShare.inj0 : farShare.sum ? 0 : fp.slices, k1 = stage == 1 ? farShare.inj1 : fp.slices;	// AIRPERF1 A4
-				for ( int k = k0; k < k1; k++ ) {
+				/* lane VKAIR20: stage 1's run of layers on the present device (GL's program, uniforms and units as set above, one
+				 * crossing); a refusal (named in the vk airfar line) draws GL's loop; an empty run (the sum frame) asks nothing */
+				bool afVk = false;
+				if ( stage == 1 && afShare && k1 > k0 ) {
+					std::string why;
+					if ( !fogVk )
+						why = "the inject or the integrated volume is not a shared target";
+					else {
+						WwVkPresent::AirTemporalRun run;
+						run.prog = prog->id;
+						run.wwDefs = prog->wwDefs;
+						run.rt = prog->wwDefs.find( "WW_CELL_RTDDGI" ) != std::string::npos;
+						run.cols = fp.cols;
+						run.rows = fp.rows;
+						run.slices = fp.slices;
+						run.injectKey = injectKey;
+						run.far = true;
+						run.base = kSlices;
+						run.k0 = k0;
+						run.k1 = k1;
+						afVk = WwVkPresent::airTemporalRun( run, *fn, why );
+					}
+					if ( !afVk )
+						WwVkPresent::airFarOnGl( why.c_str() );
+					vaAfSay().runs++;
+					vaAfSay().drawn += afVk ? 1 : 0;
+				}
+				for ( int k = k0; k < k1 && !afVk; k++ ) {
 					fn->glFramebufferTextureLayer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, stage == 1 ? g.inject : g.integ, 0, kSlices + k );
 					if ( k == k0 && !fbComplete( stage == 1 ? 5 : 6 ) ) {
 						farOk = false;
@@ -3125,6 +3717,12 @@ static void vaPassInner( Scene * scene, bool run )
 		PassTime::subEnd( PassTime::AirFar );
 		vaCpu.mark( PassTime::CpuAirFar );
 	}
+	WwVkPresent::fogSay( fogShare, "red WW_VKVIEW_FOG_RED=1 or WW_VKVIEW_AIR_RED=1, or the view not on Vulkan" );	// lane VKFAR2
+	vaAiSayLine( aiShare );	// lane VKAIR5
+	vaAtSayLine( s1Share );	// lane VKAIR14
+	vaAfSayLine( afShare );	// lane VKAIR20
+	vaApSayLine( apShare );	// lane VKAIR21
+	vaAlSayLine( s4Share );	// lane VKAIR16
 	PassTime::subBegin( PassTime::AirPost );
 	// the numbers the dump echoes, read before the program stops
 	float cellRowV[3][4], cellDirColV[3] = { 0, 0, 0 }, cellDirToV[3] = { 0, 0, 0 };
@@ -3416,6 +4014,27 @@ static void vaPassInner( Scene * scene, bool run )
 	restore();
 }
 
+/* volAirFlags (lookdev_fog.glsl): what the surfaces' and the sky's air reads do (the reds clear a bit); lane VKFAR2:
+ * one helper for wwVolAirUniforms and wwVolAirShareOf */
+static int vaAirFlagsOf( Scene * scene, const VaState & s, const VaGpu & g, bool terr )
+{
+	// part 18 (bungo 11-06, the blocks in his crop): RDR2's single dithered froxel tap, TAA resolves it (Bauer 2019 slides 48,
+	// 57; notes/modules1/research/fog_temporal.md); red WW_CELL_AIR_DITHER_RED=1: the plain read at the pixel's own column
+	WW_SWITCH_STATIC( bool, ditherRed, wwEnv( "WW_CELL_AIR_DITHER_RED" ).trimmed() == "1" );
+	WW_SWITCH_STATIC( bool, aboveRed, wwEnv( "WW_CELL_AIR_ABOVE_RED" ).trimmed() == "1" );	// MODULES1 item 18
+	WW_SWITCH_STATIC( bool, groundEndRed, wwEnv( "WW_CELL_AIR_GROUNDEND_RED" ).trimmed() == "1" );
+	WW_SWITCH_STATIC( bool, curveRed, wwEnv( "WW_CELL_AIR_CURVE_RED" ).trimmed() == "1" );
+	return ( ( s.red & 512 ) ? 0 : 1 ) | ( ( s.red & 1024 ) ? 0 : 2 ) | ( ( s.red & 256 ) ? 0 : 4 )
+		| ( ( s.red & 65536 ) ? 0 : 8 ) | ( ( s.red & 131072 ) ? 0 : 16 ) | ( s.tricubic ? 32 : 0 ) | ( terr ? 64 : 0 )
+		| ( s.sunColumn ? 0 : 128 )	// lane FIX1101A: 128 = the surfaces' sun dimmed by the ground layer only
+		| ( ( vaLeakBits( scene && wwCellLightsWanted( scene ) ? wwCellLightsFor( scene->nifModel ) : nullptr, s.leakRed ) & 8 ) ? 0 : 256 )	// lane FOGLEAK1: 256 = the far grid's tail takes the sun's shadow (WW_CELL_FOGLEAK only)
+		| ( ditherRed ? 0 : 512 | int( ( g.frame & 15u ) << 10 ) )	// part 18: 512 = the dithered froxel read, bits 10-13 its frame
+		| ( aboveRed ? 0 : 16384 )	// MODULES1 item 18: 16384 = a downward tail still above the air's top is clear
+		| ( vaThinSrcRed() ? 0 : 32768 )	// MODULES1 10c: 32768 = a too-thin column's tail takes the grid's light over the law's depth
+		| ( groundEndRed ? 0 : 65536 )	// MODULES1 M5: 65536 = a downward sky ray ends at the ground
+		| ( curveRed ? 0 : 131072 );	// lane SKYSEA1: 131072 = the sky ray's air over the curved ground
+}
+
 void wwVolAirUniforms( Scene * scene )
 {
 	if ( !scene || !scene->renderer )
@@ -3549,11 +4168,7 @@ void wwVolAirUniforms( Scene * scene )
 	const int gloc = prog->uniLocation( "volAirGround" );
 	if ( gloc >= 0 )
 		prog->uni4f_l( gloc, FloatVector4( g.ground[0], g.ground[1], g.ground[2], g.ground[3] ) );
-	const int fl = prog->uniLocation( "volAirFlags" );
-	// part 18 (bungo 11-06, the blocks in his crop): RDR2's single dithered froxel tap, TAA resolves it (Bauer 2019 slides 48,
-	// 57; notes/modules1/research/fog_temporal.md); red WW_CELL_AIR_DITHER_RED=1: the plain read at the pixel's own column
-	WW_SWITCH_STATIC( bool, ditherRed, wwEnv( "WW_CELL_AIR_DITHER_RED" ).trimmed() == "1" );
-	WW_SWITCH_STATIC( bool, aboveRed, wwEnv( "WW_CELL_AIR_ABOVE_RED" ).trimmed() == "1" );	// MODULES1 item 18
+	const int fl = prog->uniLocation( "volAirFlags" );	// the bits: vaAirFlagsOf
 	// MODULES1 M5: 65536 = a downward sky ray's air ends at the ground (lookdev_fog.glsl wwVolAirSky); red: never ends
 	WW_SWITCH_STATIC( bool, groundEndRed, wwEnv( "WW_CELL_AIR_GROUNDEND_RED" ).trimmed() == "1" );
 	// lane SKYSEA1: 131072 = a sky ray's air column over the curved ground (lookdev_fog.glsl wwAirCurvedTau); red: flat
@@ -3579,15 +4194,54 @@ void wwVolAirUniforms( Scene * scene )
 	if ( fl >= 0 )
 		vaColumnEcho( g.med, g.layer, g.ground, terr, s.sunColumn );	// MODULES1 M12 (G4b, G5)
 	if ( fl >= 0 )
-		prog->uni1i_l( fl, ( ( s.red & 512 ) ? 0 : 1 ) | ( ( s.red & 1024 ) ? 0 : 2 ) | ( ( s.red & 256 ) ? 0 : 4 )
-			| ( ( s.red & 65536 ) ? 0 : 8 ) | ( ( s.red & 131072 ) ? 0 : 16 ) | ( s.tricubic ? 32 : 0 ) | ( terr ? 64 : 0 )
-			| ( s.sunColumn ? 0 : 128 )	// lane FIX1101A: 128 = the surfaces' sun dimmed by the ground layer only
-			| ( ( vaLeakBits( scene && wwCellLightsWanted( scene ) ? wwCellLightsFor( scene->nifModel ) : nullptr, s.leakRed ) & 8 ) ? 0 : 256 )	// lane FOGLEAK1: 256 = the far grid's tail takes the sun's shadow (WW_CELL_FOGLEAK only)
-			| ( ditherRed ? 0 : 512 | int( ( g.frame & 15u ) << 10 ) )	// part 18: 512 = the dithered froxel read, bits 10-13 its frame
-			| ( aboveRed ? 0 : 16384 )	// MODULES1 item 18: 16384 = a downward tail still above the air's top is clear
-			| ( vaThinSrcRed() ? 0 : 32768 )	// MODULES1 10c: 32768 = a too-thin column's tail takes the grid's light over the law's depth
-			| ( groundEndRed ? 0 : 65536 )	// MODULES1 M5: 65536 = a downward sky ray ends at the ground
-			| ( curveRed ? 0 : 131072 ) );	// lane SKYSEA1: 131072 = the sky ray's air over the curved ground
+		prog->uni1i_l( fl, vaAirFlagsOf( scene, s, g, terr ) );
+}
+
+// lane VKFAR2: the finished volume and its numbers for a reader on the present device (cellvolair.h), as set above
+bool wwVolAirShareOf( Scene * scene, WwVolAirShare & o )
+{
+	o = WwVolAirShare();
+	if ( !scene || !scene->renderer )
+		return false;
+	VaState & s = vs();
+	auto it = vaGpus().find( scene->renderer );
+	if ( it == vaGpus().end() )
+		return false;
+	VaGpu & g = it.value();
+	o.on = s.on && g.ready && g.doc == scene->nifModel && g.unitsOk > 0 && g.integ != 0;
+	if ( !o.on )
+		return false;
+	o.integKey = g.vkKeys.at( VaVkKeys::Integ );
+	o.integTex = g.integ;
+	o.integShared = WwVkPresent::sharedTargetIs( o.integKey, g.integ );
+	o.half = g.half;
+	o.texW = g.texW;
+	o.texH = g.texH;
+	o.texD = g.texD;
+	o.cols = g.cols;
+	o.rows = g.rows;
+	o.slices = g.slices;
+	const float sl[4] = { g.near, g.logRatio, float( g.slices ), ( s.red & 1 ) ? 0.0f : 1.0f };
+	const float fr[4] = { g.farStart, g.farLog, float( g.farSlices ), g.farOn ? 1.0f : 0.0f };
+	const float tw = float( std::max( g.texW, 1 ) ), th = float( std::max( g.texH, 1 ) );
+	const float pk[4] = { float( g.cols ) / tw, float( g.rows ) / th, float( g.farCols ) / tw, float( g.farRows ) / th };
+	const float pd[4] = { tw, th, float( std::max( g.texD, 1 ) ), float( g.slices ) };
+	for ( int i = 0; i < 4; i++ ) {
+		o.volSlices[i] = sl[i];
+		o.volFar[i] = fr[i];
+		o.volPack[i] = pk[i];
+		o.volPackDims[i] = pd[i];
+		o.volAirMed[i] = g.med[i];
+		o.volAirLayer[i] = g.layer[i];
+		o.volAirGround[i] = g.ground[i];
+	}
+	o.volAirFlags = vaAirFlagsOf( scene, s, g, g.terrOn && g.terr );
+	o.volProbe = s.probe;
+	o.volFogBlend = s.fogBlend;
+	o.volFarClamp = g.tileValid && !( s.red & 2097152 );
+	o.tileTex = o.volFarClamp ? g.tile : 0;
+	o.frame = g.frame;
+	return true;
 }
 
 /* lane VKLIGHT1 r2: WW_CELL_AIR_APPLY_DUMP=<existing folder>: once, what cell_volsky reads as its draw sees it, for the
@@ -3724,7 +4378,7 @@ bool vaSkyOnVulkan( Renderer * r, NifSkopeOpenGLContext::Program * prog, VaGpu &
 		static const char * const kName[7] = { "atApTex", "volAirTerr", "volAirRainMap", "volTex", "volTile", "atSkyTransTex", "volAirNoise" };
 		static const int kType[7] = { 1, 2, 0, 1, 0, 0, 1 };
 		static char twin[7];
-		const std::uintptr_t integKey = reinterpret_cast<std::uintptr_t>( &g.integ );
+		const std::uintptr_t integKey = g.vkKeys.at( VaVkKeys::Integ );
 		bool ok = true;
 		for ( int k = 0; k < 7 && ok; k++ ) {
 			ok = WwVkPresent::fxTexOf( fn, prog->id, kName[k], kType[k], t.tex[k], why );

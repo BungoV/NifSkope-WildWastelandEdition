@@ -1,5 +1,5 @@
 """Build the whole SPIR-V set for the live path (HLSLBULK1 R5, A1) and link-test every program against the real driver.
-  python -I -X utf8 tests/hlsllive/build_all.py <tree> <outdir> [--only substr] [--defines A,B] [--jobs N] [--full]
+  python -I -X utf8 tests/hlsllive/build_all.py <tree> <outdir> [--only substr[,substr...]] [--defines A,B] [--jobs N] [--full]
 Writes <outdir>/spirv/<one .spv per distinct stage shader>, <outdir>/spirv/index.txt (one line per stage shader file name:
 `<glsl file name>\\t<spv file>`), <outdir>/spirv/programs.txt (one line per program: `<prog>\\tOK` or `FAIL <why>`) and
 <outdir>/spirv/locs.txt (the program-wide uniform location registry: name, location, slots).
@@ -25,14 +25,14 @@ def ifmap_of(vs, ps):
     """R9: a pixel shader whose inputs include wwPointCoord was converted for a points geometry twin; in a vertex + pixel program its
     inputs are matched to the vertex shader's outputs by member name ({} when it has no wwPointCoord)"""
     import re
-    pt = open(ps, encoding='utf-8', errors='replace').read()
+    pt = open(stamps.real(ps)[0], encoding='utf-8', errors='replace').read()
     if 'wwPointCoord' not in pt:
         return {}
     def members(txt, struct):
         m = re.search(r'struct %s\s*\{(.*?)\};' % struct, txt, re.S)
         return dict((n, int(i)) for n, i in re.findall(r'\b\w+\s+(\w+)\s*:\s*TEXCOORD(\d+)', m.group(1))) if m else {}
     pin = members(pt, 'SPIRV_Cross_Input')
-    vout = members(open(vs, encoding='utf-8', errors='replace').read(), 'SPIRV_Cross_Output')
+    vout = members(open(stamps.real(vs)[0], encoding='utf-8', errors='replace').read(), 'SPIRV_Cross_Output')
     out = {}
     for n, i in pin.items():
         if n == 'wwPointCoord':
@@ -58,7 +58,7 @@ def main():
             st = [x for x in st if not x[1].endswith('_points_gs.hlsl')]   # remap's points twin: the GLSL program has no geometry stage
         if any(e not in STG for e, _p, _s in st):
             continue
-        if only and only not in os.path.basename(pf):
+        if only and not any(o and o in os.path.basename(pf) for o in only.split(',')):
             continue
         # the .prog's own file names, in its order (remap.programs sorted them by stage; the names are what the loader keys on)
         names = []
@@ -81,7 +81,7 @@ def main():
             for e, path, stem in base[p][0]:
                 t = tags.get(stem + '.' + e)
                 st.append((e, path[:-5] + '__' + t + '.hlsl' if t else path, stem))
-            if all(os.path.exists(x[1]) for x in st):
+            if all(stamps.exists(x[1]) for x in st):
                 progs.append((p + '@' + un, st, base[p][1]))
     progs.sort(key=lambda x: x[0])
 

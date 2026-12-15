@@ -20,6 +20,9 @@
 #include "features/lights/lightmeas.h"	// lane LIGHTMEAS1: the light at the camera in real units (measure only)
 #include "features/vkframe/vkframe.h"	// lane VKFRAME1 round 3: the frame shared with the Vulkan bloom source
 #include "features/vkframe/vkpresent.h"	// lane VKFRAME1 round 10: the view on Vulkan keeps the view's cached format
+#include "features/vkframe/vkobjpipe.h"	// lane VKOBJ4 open item 3: the frame as shared targets (objBlFrame)
+#include "features/vkframe/vkdepthmax.h"	// lane VKSMALL2: the farthest depth on the Vulkan view (row 40)
+#include "features/near/cellbindless.h"	// WwBl::vkShadeOn
 #include "features/shared/glstatememo.h"	// lane EMPTY240 R11-2: the clear's state reads kept
 
 #include <QDebug>
@@ -133,6 +136,8 @@ struct HdrGpu
 	bool vkTried = false;	// a share was refused once at this shape: GL's own from then on
 	bool vkTone = false;	// lane VKFRAME1 round 11: color and ds are the present device's (WwVkPresent::toneFrame), the tone on Vulkan
 	bool vkToneTried = false;	// that make was refused once at this shape
+	bool vkObj = false;	// lane VKOBJ4 open item 3: color and ds are shared targets (objBlFrame), the cell runs draw into them on Vulkan
+	bool vkObjTried = false;	// that make was refused once at this shape
 };
 
 // lane SYNC1: the state the measure and the tone quads restore, read once (sync) or each where it was (red)
@@ -977,6 +982,15 @@ unsigned int wwCellHdrVkToneColor( unsigned int fbo )
 	return 0;
 }
 
+bool wwCellHdrIsFrame( unsigned int fbo )
+{
+	if ( fbo )
+		for ( const HdrGpu & g : hdrGpus() )
+			if ( g.fbo == fbo )
+				return true;
+	return false;
+}
+
 bool wwCellHdrDepthSpec( Scene * scene, int & w, int & h, int & samples, unsigned int & format )
 {
 	w = h = samples = 0;
@@ -1081,6 +1095,80 @@ static GLuint backdropCopy( Renderer * r, GLint viewDraw, GLint viewRead, int w,
 	return d.ok ? d.tex : 0;
 }
 
+/* lane VKSMALL2 (census row 40): the farthest depth drawn on the present device (vkdepthmax.inc; WW_VKVIEW=1, red
+ * WW_VKVIEW_DEPTHMAX_RED=1: GL's quad). The shared tone frame's own depth is read in place. true: tex = the route's
+ * shared R32F twin (GL's readers take that name); false: GL's quad (the reason on "vk depthmax:") */
+static bool depthMaxVk( Renderer * r, const HdrGpu & g, const HdrState & s, unsigned int & tex )
+{
+	static QString said;
+	static auto at = std::chrono::steady_clock::now();
+	auto say = [&]( const QString & line ) {
+		if ( line == said )
+			return;
+		said = line;
+		at = std::chrono::steady_clock::now();
+		qInfo().noquote() << line;
+	};
+	tex = 0;
+	if ( !WwVkPresent::shareWanted( "WW_VKVIEW_DEPTHMAX_RED" ) ) {
+		say( QStringLiteral( "vk depthmax: on GL (red WW_VKVIEW_DEPTHMAX_RED=1 or the view not on Vulkan)" ) );
+		return false;
+	}
+	bool drew = false;
+	if ( !g.vkTone || !WwVkPresent::toneFrameIs( g.color ) ) {
+		WwVkPresent::depthMaxOnGl( "the frame is not the shared tone frame" );
+	} else {
+		WwVkPresent::DepthMaxRun t;
+		t.w = s.w;
+		t.h = s.h;
+		t.ds = g.ds;
+		t.samples = std::max( s.samples, 1 );
+		std::string why;
+		drew = WwVkPresent::depthMaxRun( t, tex, why );
+		static unsigned int filtered = 0;	// the twin's GL sampling as GL's own target: NEAREST, CLAMP (once per new twin)
+		if ( drew && tex != filtered ) {
+			filtered = tex;
+			auto fn = r->fn;
+			GLint prev = 0;
+			fn->glGetIntegerv( GL_TEXTURE_BINDING_2D, &prev );
+			fn->glBindTexture( GL_TEXTURE_2D, tex );
+			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+			fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+			fn->glBindTexture( GL_TEXTURE_2D, GLuint( prev ) );
+		}
+	}
+	const WwVkPresent::FxStat st = WwVkPresent::takeDepthMaxStat();
+	static WwVkPresent::FxStat sum;
+	sum.runs += st.runs;
+	sum.gl += st.gl;
+	sum.fails += st.fails;
+	sum.cpuMs += st.cpuMs;
+	sum.maxMs = std::max( sum.maxMs, st.maxMs );
+	sum.pipelines = st.pipelines;
+	sum.buildMs = st.buildMs;
+	if ( !st.glWhy.empty() )
+		sum.glWhy = st.glWhy;
+	if ( !st.failWhy.empty() )
+		sum.failWhy = st.failWhy;
+	if ( std::chrono::duration<double>( std::chrono::steady_clock::now() - at ).count() >= 5.0 || !said.startsWith( QStringLiteral( "vk depthmax: on V" ) ) ) {
+		QString line = sum.runs > 0
+			? QStringLiteral( "vk depthmax: on Vulkan %1 runs (%2x%3 R32F twin, the tone frame's depth read in place, one draw, one crossing; "
+				"%4 pipelines built in %5 ms; drawing thread %6 ms, max %7)" ).arg( sum.runs ).arg( s.w ).arg( s.h )
+				.arg( sum.pipelines ).arg( sum.buildMs, 0, 'f', 1 ).arg( sum.cpuMs / sum.runs, 0, 'f', 3 ).arg( sum.maxMs, 0, 'f', 3 )
+			: QStringLiteral( "vk depthmax: on Vulkan wanted, 0 runs drawn" );
+		if ( sum.gl > 0 )
+			line += QStringLiteral( ", on GL %1 runs (last: %2)" ).arg( sum.gl ).arg( QString::fromStdString( sum.glWhy ) );
+		if ( sum.fails > 0 )
+			line += QStringLiteral( ", refused %1 (last: %2)" ).arg( sum.fails ).arg( QString::fromStdString( sum.failWhy ) );
+		said.clear();
+		say( line );
+		sum = WwVkPresent::FxStat();
+	}
+	return drew;
+}
+
 static unsigned int depthMaxMake( Scene * scene )
 {
 	HdrState & s = hst();
@@ -1091,6 +1179,8 @@ static unsigned int depthMaxMake( Scene * scene )
 	HdrGpu & g = hdrGpus()[r];
 	if ( !g.dsTex || !g.ds )
 		return 0;
+	if ( unsigned int vkTex = 0; depthMaxVk( r, g, s, vkTex ) )
+		return vkTex;
 	static QHash<Renderer *, DepthMaxGpu> gpus;
 	DepthMaxGpu & d = gpus[r];
 	GLint prevDraw = 0, prevActive = 0, vp[4] = { 0, 0, 1, 1 };
@@ -1353,14 +1443,22 @@ bool wwCellHdrBegin( Scene * scene )
 	 * made on the present device, which tone-maps it into the view (wwCellHdrEnd); the Vulkan bloom's frame comes first */
 	const bool wantTone = !wantVk && wantTex && hdrFormat().gl == GL_RGBA16F && dsFormat == GL_DEPTH24_STENCIL8 && WwVkPresent::viewFbo()
 		&& s.prevDraw == GLint( WwVkPresent::viewFbo() ) && WwVkPresent::toneWanted();
+	/* lane VKOBJ4 open item 3: the cell runs on Vulkan (WW_VKOBJ_SHADE=1) and neither stage above: the frame's colour and depth /
+	 * stencil are shared targets (objBlFrame), so objBlShade draws into them; multisample only (the tone reads sampler2DMS).
+	 * With the tone stage on, its frame is the shared one (toneFrame registers it): objBlShade draws into the frame the tone
+	 * and the bloom read. The Vulkan bloom chain's frame (wantVk) is on the present device and lent to objBlFrameRead
+ * (vkframe.cpp, borrowTarget): objBlShade draws into that frame, so none of its own is made there. */
+	const bool wantObj = !wantVk && !wantTone && wantTex && S >= 2 && WwBl::vkShadeOn();
 	if ( !g.fbo || g.w != W || g.h != H || g.samples != S || g.dsFormat != dsFormat || g.dsTex != wantTex
 		|| g.colorFormat != hdrFormat().gl || ( wantVk && !g.vkShared && !g.vkTried ) || ( g.vkShared && !wantVk )
-		|| ( wantTone && !g.vkTone && !g.vkToneTried ) || ( g.vkTone && ( !wantTone || !WwVkPresent::toneFrameIs( g.color ) ) ) ) {
+		|| ( wantTone && !g.vkTone && !g.vkToneTried ) || ( g.vkTone && ( !wantTone || !WwVkPresent::toneFrameIs( g.color ) ) )
+		|| ( wantObj && !g.vkObj && !g.vkObjTried ) || ( g.vkObj && ( !wantObj || !WwVkPresent::objBlFrameIs( g.color ) ) ) ) {
 		if ( !g.fbo )
 			fn->glGenFramebuffers( 1, &g.fbo );
 		if ( g.w != W || g.h != H || g.samples != S || g.dsFormat != dsFormat ) {
 			g.vkTried = false;	// a new shape is worth a new try
 			g.vkToneTried = false;
+			g.vkObjTried = false;
 		}
 		if ( g.vkShared ) {	// Vulkan's: dropped there, not deleted here
 			WwVkPost::freeFrame( r );
@@ -1378,6 +1476,15 @@ bool wwCellHdrBegin( Scene * scene )
 			if ( !wantTone ) {
 				g.vkToneTried = false;
 				qInfo().noquote() << "cell hdr: the frame back to GL's own (the tone stage on Vulkan is not wanted this frame)";
+			}
+		}
+		if ( g.vkObj ) {	// shared targets: dropped there, not deleted here
+			WwVkPresent::objBlFrameDrop();
+			g.color = g.ds = 0;
+			g.dsTex = g.vkObj = false;
+			if ( !wantObj ) {
+				g.vkObjTried = false;
+				qInfo().noquote() << "cell hdr: the frame back to GL's own (the cell runs are not on Vulkan this frame)";
 			}
 		}
 		if ( wantTone && !g.vkToneTried ) {
@@ -1427,7 +1534,35 @@ bool wwCellHdrBegin( Scene * scene )
 				qInfo().noquote() << QStringLiteral( "cell hdr: the frame stays GL's own (%1)" ).arg( vkWhy );
 			}
 		}
-		if ( !g.vkShared && !g.vkTone ) {
+		if ( wantObj && !g.vkObjTried ) {
+			std::string objWhy;
+			unsigned oc = 0, od = 0;
+			if ( g.color )
+				fn->glDeleteTextures( 1, &g.color );
+			if ( g.ds && g.dsTex )
+				fn->glDeleteTextures( 1, &g.ds );
+			else if ( g.ds )
+				fn->glDeleteRenderbuffers( 1, &g.ds );
+			g.color = g.ds = 0;
+			g.dsTex = false;
+			g.vkObj = WwVkPresent::objBlFrame( W, H, S, hdrFormat().gl, dsFormat, oc, od, objWhy );
+			if ( g.vkObj ) {
+				g.color = oc;
+				g.ds = od;
+				fn->glBindTexture( GL_TEXTURE_2D_MULTISAMPLE, od );	// the tone map's usampler2DMS reads the stencil
+				fn->glTexParameteri( GL_TEXTURE_2D_MULTISAMPLE, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX );
+				fn->glBindTexture( GL_TEXTURE_2D_MULTISAMPLE, 0 );
+				g.dsTex = true;
+				g.colorFormat = hdrFormat().gl;
+				qInfo().noquote() << QStringLiteral( "cell hdr: the frame as shared targets (%1x%2, %3 samples): the cell runs draw into it on Vulkan" )
+					.arg( W ).arg( H ).arg( S );
+			} else {
+				g.vkObjTried = true;
+				qInfo().noquote() << QStringLiteral( "cell hdr: the frame stays GL's own, the cell runs on GL (%1)" )
+					.arg( QString::fromStdString( objWhy ) );
+			}
+		}
+		if ( !g.vkShared && !g.vkTone && !g.vkObj ) {
 		if ( g.color )
 			fn->glDeleteTextures( 1, &g.color );
 		fn->glGenTextures( 1, &g.color );
@@ -1858,10 +1993,12 @@ void wwCellHdrEnd( Scene * scene )
 	bool vkDrew = false;
 	if ( g.vkTone ) {
 		const char * glWhy = nullptr;
+		std::uintptr_t fogKey = 0;	// lane VKFAR2: the fog bloom's shared R8 when the present device drew it
+		unsigned fogTex = 0;
 		if ( foBloom )
 			glWhy = "the Fusion Shaders bloom ran on GL (mode 3 reads GL's chain)";
-		else if ( fogBloom )
-			glWhy = "the fog bloom is on";
+		else if ( fogBloom && !wwCellFogBloomVkTarget( fogKey, fogTex ) )
+			glWhy = "the fog bloom drew on GL (its target is not shared)";
 		else if ( !g.dsTex )
 			glWhy = "no stencil texture";
 		else if ( stexBreak || earlyRed )
@@ -1898,6 +2035,13 @@ void wwCellHdrEnd( Scene * scene )
 				flags |= 1 << 6;
 			if ( toneI( "cellOn" ) && toneI( "cellIsOn" ) )
 				flags |= 1 << 10;
+			if ( fogBloom ) {	// lane VKFAR2: the pass reads the shared target per sample (red: it ignores it)
+				flags |= 1 << 9;
+				t.fogKey = fogKey;
+				t.fogTex = fogTex;
+				WW_SWITCH_STATIC( int, fogRedVk, qEnvironmentVariableIntValue( "WW_VKVIEW_TONE_FOGBLOOM_RED" ) );
+				t.fogRed = fogRedVk;
+			}
 			// lane VKBLOOM1: the bloom's chain and mode 3 in this pass (11: over the backdrop, unless the sky red adds it)
 			if ( wwCellBloomPresent() ) {
 				WW_SWITCH_STATIC( bool, skyAddVk, wwEnv( "WW_CELL_BLOOM_SKY_RED" ).trimmed() == "add" );

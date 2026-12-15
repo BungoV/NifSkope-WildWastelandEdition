@@ -46,7 +46,9 @@ BSD License - see nifskope.h
 #include "cellstream.h"	// lane WEATHERBLEND6: the streamed camera's cell, for the region walk
 #include "features/exposure/physunits.h"	// lane PHYSUNITS1: real units
 #include "features/exposure/physcamera.h"	// MODULES1 R6-12: the camera's adaptation floor (the gameplay moon)
+#include "features/weather/weatherrecxwire.h"	// lane WEATHERRECX4: the wired .recx keys
 #include "features/weather/wxoverride.h"	// lane MODULES1 item 12: live weather overrides
+#include "features/vkframe/vkskybody.h"	// lane VKFAR2 G2: the stars and the moon globe in the sky's Vulkan pass
 
 #include <QBuffer>
 #include <QDir>
@@ -57,6 +59,7 @@ BSD License - see nifskope.h
 #include <QDebug>
 #include <QMap>
 #include <QMutex>
+#include <QOpenGLContext>
 #include <atomic>
 #include <QRegularExpression>
 #include <QSettings>
@@ -64,8 +67,11 @@ BSD License - see nifskope.h
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <iterator>
 #include <limits>
 
+const void * wwGlobalUboBytes( const NifSkopeOpenGLContext * ctx );	// glcontext.cpp: b0's bytes (lane VKAIR1)
 bool wwAtmoGiSkyAxes( const float sunTo[3], float out[6][3], float * trans = nullptr, float hKm = 0.002f );	// atmosphere.cpp
 
 namespace
@@ -988,6 +994,19 @@ void sunBodyDir( const LdState & s, float out[3] )
 		out[c] = l > 1e-9f ? out[c] / l : ( c == 2 ? 1.0f : 0.0f );
 }
 
+//! lane WEATHERRECX4: the sun's source with atmosphere.sunIlluminance (ground lux, zenith sun, clear-day air)
+float sunToaLux()
+{
+	return wwphys::kSunToaLux * WwRecxWire::sunFactor( wwWeatherRecx().sunIlluminance, wwphys::kSunToaLux,
+		wwAtmoClearZenithTransmittance() );
+}
+
+//! lane WEATHERRECX4: the camera's adaptation floor with night.adaptFloor, cd/m2 (physunits.cpp takes the same)
+float adaptFloorCdm2()
+{
+	return WwRecxWire::adaptFloor( wwphys::kAdaptFloorCdm2, wwWeatherRecx().adaptFloor );
+}
+
 //! the phase angle the moonlight follows (the drawn globe's), memoised: the light asks once per shape
 float moonAlphaNow( const LdState & s )
 {
@@ -1172,7 +1191,7 @@ void physFinish( LdLight & L, float rKey, bool airKey )
 			}
 			for ( int a = 0; a < 5; a++ )
 				for ( int c = 0; c < 3; c++ )
-					out[a][c] += sAxes[a][c] * wwphys::kSunToaLux / wwphys::kPi * twi;
+					out[a][c] += sAxes[a][c] * sunToaLux() / wwphys::kPi * twi;
 		}
 	}
 	if ( sky ) {
@@ -1418,17 +1437,19 @@ LdLight computeLight()
 	if ( phys && !wwMoonRed( "physical" ) ) {
 		const float vd = weatherKeyOf( WwTodDay ), vn = weatherKeyOf( WwTodNight );
 		if ( vd > 1e-9f && vn > 0.0f )
-			moonGame = ( vn / vd ) * ( wwphys::kSunToaLux / wwphys::kMoonToaLux ) * ( wwphys::kAdaptFloorCdm2 / wwphys::kKeyDaylightCdm2 );
+			moonGame = ( vn / vd ) * ( wwphys::kSunToaLux / wwphys::kMoonToaLux ) * ( adaptFloorCdm2() / wwphys::kKeyDaylightCdm2 );
 		bool ok = false;
 		const float pin = wwEnvStr( "WW_MOON_GAME" ).trimmed().toFloat( &ok );
 		if ( ok && pin > 0.0f )
 			moonGame = pin;
+		moonGame = WwRecxWire::moonGame( moonGame, wwWeatherRecx().moonGameFactor, ok && pin > 0.0f );	// lane WEATHERRECX4
 		moonGame = std::clamp( moonGame, 1.0f, 64.0f );	// never under the real moon
 		static QString saidGame;
 		const QString line = QStringLiteral( "moon light game: factor x%1%2 (record night/day key %3, sun/moon %4, camera floor/daylight %5); full moon above the air %6 lux, x phase and weather %7 = %8 lux applied (red WW_MOON_RED=physical: x1; the land's luminance and the EV: the phys camera line)" )
-			.arg( double( moonGame ), 0, 'f', 2 ).arg( ok && pin > 0.0f ? QStringLiteral( " (PINNED WW_MOON_GAME)" ) : QString() )
+			.arg( double( moonGame ), 0, 'f', 2 ).arg( ok && pin > 0.0f ? QStringLiteral( " (PINNED WW_MOON_GAME)" )
+				: wwWeatherRecx().moonGameFactor >= 1.0f ? QStringLiteral( " (FILE night.moonGameFactor)" ) : QString() )
 			.arg( vd > 1e-9f ? double( vn / vd ) : 0.0, 0, 'f', 4 ).arg( double( wwphys::kSunToaLux / wwphys::kMoonToaLux ), 0, 'f', 0 )
-			.arg( double( wwphys::kAdaptFloorCdm2 / wwphys::kKeyDaylightCdm2 ), 0, 'g', 3 )
+			.arg( double( adaptFloorCdm2() / wwphys::kKeyDaylightCdm2 ), 0, 'g', 3 )
 			.arg( double( wwphys::kMoonToaLux * moonGame ), 0, 'f', 2 ).arg( double( moonK ), 0, 'f', 3 )
 			.arg( double( wwphys::kMoonToaLux * moonGame * moonK ), 0, 'f', 3 );
 		if ( line != saidGame ) {
@@ -1445,7 +1466,7 @@ LdLight computeLight()
 	auto keyLumOf = [&]( int tod ) {
 		if ( !phys )
 			return weatherKeyOf( tod );
-		return ( tod == WwTodNight ? wwphys::kMoonToaLux * moonGame : wwphys::kSunToaLux ) / wwphys::kPi;
+		return ( tod == WwTodNight ? wwphys::kMoonToaLux * moonGame : sunToaLux() ) / wwphys::kPi;
 	};
 	float rKey = 1.0f;
 	if ( phys ) {
@@ -1478,7 +1499,7 @@ LdLight computeLight()
 		ns.stops = ok ? std::clamp( st, 0.0f, 8.0f ) : 2.0f;
 		const float vd = weatherKeyOf( WwTodDay ), vn = weatherKeyOf( WwTodNight );
 		// the night key over the day key as the screen shows them (master On: through the moon's gameplay factor)
-		const float onScreen = phys ? ( wwphys::kMoonToaLux * moonGame / wwphys::kSunToaLux ) * ( wwphys::kKeyDaylightCdm2 / wwphys::kAdaptFloorCdm2 )
+		const float onScreen = phys ? ( wwphys::kMoonToaLux * moonGame / wwphys::kSunToaLux ) * ( wwphys::kKeyDaylightCdm2 / adaptFloorCdm2() )
 			: ( vd > 1e-9f ? vn / vd : 0.0f );
 		const float full = onScreen > 1e-9f ? std::clamp( std::exp2( -ns.stops ) / onScreen, 1.0f, 4096.0f ) : 1.0f;
 		ns.phase = !wwAtmoNightOn() ? 1.0f : std::clamp( wwAtmoDiscs() ? wwAtmoMoonFactorDeg( moonAlphaNow( s ) )
@@ -1640,8 +1661,10 @@ WwFog currentFog()
 	static double hour = -1.0;
 	static WwFog memo;
 	static unsigned long long wxOv = 0;	// lane MODULES1 item 12: a live fog override moves the fog next frame
-	if ( gen != s.gen || hour != s.hour || wxOv != wwWxOvStamp() ) {
+	static unsigned long long wxRecx = 0;	// lane WEATHERRECX4: the weather .recx's fog keys
+	if ( gen != s.gen || hour != s.hour || wxOv != wwWxOvStamp() || wxRecx != wwWeatherRecx().stamp ) {
 		wxOv = wwWxOvStamp();
+		wxRecx = wwWeatherRecx().stamp;
 		// the record's per-time-of-day fog colours (sRGB bytes), each pinnable
 		static const WwWx tod[2][4] = { { WwWx::FogNearSunrise, WwWx::FogNearDay, WwWx::FogNearSunset, WwWx::FogNearNight },
 			{ WwWx::FogFarSunrise, WwWx::FogFarDay, WwWx::FogFarSunset, WwWx::FogFarNight } };
@@ -1661,6 +1684,11 @@ WwFog currentFog()
 						w.color[t][rows[r]][c] = (unsigned char)std::lround( std::min( std::max( v[c], 0.0f ), 255.0f ) );
 			}
 		memo = wwFogAt( patch ? w : s.w, s.hour, s.tnam, s.gmst );
+		// lane WEATHERRECX4: atmosphere.fogStart / fogCutoff (m) / fogMaxOpacity from the .recx; the live overrides win
+		const WwWeatherRecx & wr = wwWeatherRecx();
+		memo.fogNear = WwRecxWire::fogNear( memo.fogNear, wr.fogStartM );
+		memo.fogFar = WwRecxWire::fogFar( memo.fogFar, wr.fogCutoffM );
+		memo.maxv = WwRecxWire::fogMax( memo.maxv, wr.fogMaxOpacity );
 		memo.fogNear = wwWxOv( WwWx::FogNear, memo.fogNear );
 		memo.fogFar = wwWxOv( WwWx::FogFar, memo.fogFar );
 		memo.power = wwWxOv( WwWx::FogPower, memo.power );
@@ -2294,6 +2322,14 @@ bool wwLookdevShadows()
 void wwLookdevSetShadows( bool on )
 {
 	setPart( st().shadows, on, st().pinShadows, kShadowsKey );
+}
+
+float wwLookdevSunSinHeight()
+{
+	resolve();
+	float d[3];
+	sunBodyDir( st(), d );
+	return d[2];
 }
 
 void wwLookdevShadowLight( float sunDir[3], float disc[3] )
@@ -3037,6 +3073,128 @@ void skyState( Renderer * r, bool blend, bool additive )
 	}
 }
 
+/* lane VKFAR2 G2: the stars and the moon globe join the sky's held Vulkan pass (features/vkframe/vkskybody.h). A body that
+ * cannot join sends the held crossing first and draws on GL after it; a crossing that fails draws the sky and the joined
+ * bodies again on GL, in GL's order. Red WW_VKVIEW_SKYBODY_RED=1: the bodies on GL, the sky's crossing at once. */
+struct SkyBodyVk
+{
+	bool gl = false;                   // the redraw after a failed crossing: every body on GL
+	bool stars = false, moon = false;  // joined this frame
+	const SkyFrame * f = nullptr;      // the backdrop's frame (the redraw's)
+	float moonMul = 1.0f;
+};
+
+SkyBodyVk & skyBodyVk()
+{
+	static SkyBodyVk b;
+	return b;
+}
+
+WwVkPresent::GlProc skyGlProc()
+{
+	return []( const char * n ) -> void * {
+		QOpenGLContext * gc = QOpenGLContext::currentContext();
+		return gc ? reinterpret_cast<void *>( gc->getProcAddress( n ) ) : nullptr;
+	};
+}
+
+void drawStars( Scene * scene, const SkyFrame & f, QStringList & drew );
+bool drawMoonGlobe( Scene * scene, const SkyFrame & f, float mul, QStringList & drew );
+
+/* the held crossing goes (none held: nothing to do). With also (1 the stars, 2 the moon) the body refused now joins the
+ * redraw. True: the crossing failed and the sky and the bodies were drawn again on GL (the caller draws nothing more) */
+bool skyBodySettle( Scene * scene, int also = 0 )
+{
+	SkyBodyVk & b = skyBodyVk();
+	std::string why;
+	bool redrew = false;
+	if ( !WwVkPresent::skyBodiesFlush( why ) ) {
+		wwAtmoSkyGlAgain( scene->renderer );
+		if ( b.f ) {  // set by the body that joined or refused this frame
+			b.gl = true;
+			QStringList scratch;
+			if ( b.stars || ( also & 1 ) )
+				drawStars( scene, *b.f, scratch );
+			if ( b.moon || ( also & 2 ) )
+				drawMoonGlobe( scene, *b.f, b.moonMul, scratch );
+			b.gl = false;
+			redrew = also != 0;
+		}
+	}
+	b.stars = b.moon = false;
+	b.f = nullptr;
+	return redrew;
+}
+
+// 1 joined, 0 GL draws it now (its state intact), 2 drawn already (a failed crossing's redraw)
+int skyStarsJoin( Scene * scene, NifSkopeOpenGLContext::Program * prog, const SkyFrame & f, int nv, const float * pos,
+	const float * col, const float * uv, int ni, const std::uint16_t * idx )
+{
+	SkyBodyVk & b = skyBodyVk();
+	if ( b.gl || !WwVkPresent::skyBodiesHeld() )
+		return 0;
+	b.f = &f;
+	Renderer * r = scene->renderer;
+	static WwVkPresent::SkyStars s;
+	s = WwVkPresent::SkyStars();
+	const void * ubo = wwGlobalUboBytes( r );
+	std::string why;
+	bool ok = false;
+	if ( ubo ) {
+		s.nv = nv;
+		s.ni = ni;
+		s.pos = pos;
+		s.col = col;
+		s.uv = uv;
+		s.idx = idx;
+		static const char * const kTex[WwVkPresent::kSkyStarsTex] = { "Tex", "Tex2", "ldTrans" };
+		for ( int k = 0; k < WwVkPresent::kSkyStarsTex; k++ )
+			s.tex[k] = WwVkPresent::skyBodyUnitTex( r->fn, prog->id, kTex[k] );
+		glGetIntegerv( GL_VIEWPORT, s.vp );
+		std::memcpy( s.global, ubo, sizeof( s.global ) );
+		WwVkPresent::fxPack( r->fn, prog->id, WwVkPresent::kT_skyStarsVs, int( std::size( WwVkPresent::kT_skyStarsVs ) ), s.vs );
+		WwVkPresent::fxPack( r->fn, prog->id, WwVkPresent::kT_skyStarsPs, int( std::size( WwVkPresent::kT_skyStarsPs ) ), s.ps );
+		s.gp = skyGlProc();
+		ok = WwVkPresent::skyStars( s, why );
+	}
+	if ( ok ) {
+		b.stars = true;
+		return 1;
+	}
+	return skyBodySettle( scene, 1 ) ? 2 : 0;
+}
+
+int skyMoonJoin( Scene * scene, NifSkopeOpenGLContext::Program * prog, const SkyFrame & f, float mul )
+{
+	SkyBodyVk & b = skyBodyVk();
+	if ( b.gl || !WwVkPresent::skyBodiesHeld() )
+		return 0;
+	b.f = &f;
+	b.moonMul = mul;
+	Renderer * r = scene->renderer;
+	static WwVkPresent::SkyMoon m;
+	m = WwVkPresent::SkyMoon();
+	const void * ubo = wwGlobalUboBytes( r );
+	std::string why;
+	bool ok = false;
+	if ( ubo ) {
+		static const char * const kTex[WwVkPresent::kSkyMoonTex] = { "atAlbedo", "atRelief", "atTransTex", "atSunView", "atMoonView" };
+		for ( int k = 0; k < WwVkPresent::kSkyMoonTex; k++ )
+			m.tex[k] = WwVkPresent::skyBodyUnitTex( r->fn, prog->id, kTex[k] );
+		glGetIntegerv( GL_VIEWPORT, m.vp );
+		std::memcpy( m.global, ubo, sizeof( m.global ) );
+		WwVkPresent::fxPack( r->fn, prog->id, WwVkPresent::kT_skyMoonVs, int( std::size( WwVkPresent::kT_skyMoonVs ) ), m.vs );
+		WwVkPresent::fxPack( r->fn, prog->id, WwVkPresent::kT_skyMoonPs, int( std::size( WwVkPresent::kT_skyMoonPs ) ), m.ps );
+		m.gp = skyGlProc();
+		ok = WwVkPresent::skyMoon( m, why );
+	}
+	if ( ok ) {
+		b.moon = true;
+		return 1;
+	}
+	return skyBodySettle( scene, 2 ) ? 2 : 0;
+}
+
 QString f3( float v )
 {
 	return QString::number( double( v ), 'f', 3 );
@@ -3322,7 +3480,9 @@ bool drawMoonGlobe( Scene * scene, const SkyFrame & f, float mul, QStringList & 
 	static const float quad[12] = { -1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0 };
 	static const std::uint16_t idx[6] = { 0, 1, 2, 2, 1, 3 };
 	const float * attrs = quad;
-	r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
+	// lane VKFAR2 G2: in the sky's held Vulkan pass when it can join (0: GL draws it here)
+	if ( skyMoonJoin( scene, prog, f, mul ) == 0 )
+		r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
 	r->stopProgram();
 	for ( int u = 4; u >= 0; u-- ) {
 		r->fn->glActiveTexture( GLenum( GL_TEXTURE0 + u ) );
@@ -3773,7 +3933,9 @@ void drawStars( Scene * scene, const SkyFrame & f, QStringList & drew )
 	const float * attrs[8] = { pos.constData(), colExt.isEmpty() ? m->col.constData() : colExt.constData(), nullptr,
 		nullptr, nullptr, nullptr, nullptr,
 		m->uv.constData() };
-	r->drawShape( m->nv, 0x20000043ULL, unsigned( m->idx.size() ), GL_TRIANGLES, GL_UNSIGNED_SHORT, attrs, m->idx.constData() );
+	// lane VKFAR2 G2: in the sky's held Vulkan pass when it can join (0: GL draws them here)
+	if ( skyStarsJoin( scene, prog, f, int( m->nv ), attrs[0], attrs[1], attrs[7], int( m->idx.size() ), m->idx.constData() ) == 0 )
+		r->drawShape( m->nv, 0x20000043ULL, unsigned( m->idx.size() ), GL_TRIANGLES, GL_UNSIGNED_SHORT, attrs, m->idx.constData() );
 	r->stopProgram();
 	drew << QString( "stars:%1(alpha=%2,turn=%3deg,level=%4)" ).arg( path, f3( a ) ).arg( double( ang ) * 360.0 / kTau, 0, 'f', 1 )
 		.arg( double( ( 0.2126f * f.stars[0] + 0.7152f * f.stars[1] + 0.0722f * f.stars[2] ) * starK * f.skyScale ), 0, 'g', 3 );
@@ -3853,7 +4015,7 @@ bool drawAtmo( Scene * scene, QStringList & drew, bool capture = false )
 	};
 	const float scale = wwLookdevSunlightScale();
 	const bool phys = wwPhysSkyOn();	// lane PHYSUNITS1: the top-of-atmosphere sun and moon over pi (atmosphere.cpp)
-	in.sunLum = phys ? wwphys::kSunToaLux / wwphys::kPi : keyLum( WwTodDay ) * scale;
+	in.sunLum = phys ? sunToaLux() / wwphys::kPi : keyLum( WwTodDay ) * scale;
 	in.moonLum = ( phys ? wwphys::kMoonToaLux / wwphys::kPi : keyLum( WwTodNight ) * scale ) * moonLightFactor( s );
 	if ( wwWeatherRecx().on && wwWeatherRecx().moonlight >= 0.0f )
 		in.moonLum *= wwWeatherRecx().moonlight;	// lane WX1: night.moonlight, the glow round the moon
@@ -4007,7 +4169,10 @@ bool wwLookdevDrawBackground( Scene * scene )
 		// the dome replaces the cube; a dome that will not resolve falls back to the cube, by name
 		bool dome = false, physical = false;
 		if ( sx.sky ) {
+			// lane VKFAR2 G2: the stars and the globe may join the sky's Vulkan pass (its crossing held until skyBodySettle)
+			WwVkPresent::skyBodiesArm( WwVkPresent::shareWanted( "WW_VKVIEW_SKYBODY_RED" ) );
 			physical = drawAtmo( scene, drew );	// lane ATMO1: Physical Sky Off = the dome below, as before
+			WwVkPresent::skyBodiesArm( false );	// skyRun took it, or the sky stayed on GL
 			// the dome is never fogged (ruling); red "fogsky": Fog ON darkens the dome, the sky gate must fail
 			dome = physical || drawDome( scene, f, ( sx.fog && wwLookdevRed( "fogsky" ) ) ? 0.97f : 1.0f, drew );
 		}
@@ -4027,7 +4192,9 @@ bool wwLookdevDrawBackground( Scene * scene )
 			drawDome( scene, f, 0.02f, drew );
 		const float moonMul = sx.moon ? 1.0f : ( wwLookdevRed( "moonleak" ) ? 0.02f : 0.0f );
 		// lane SKYDISC1: the Physical Sky's moon is our globe; missing loose files = the vanilla moon, named in the line
-		if ( moonMul > 0.0f && !( physical && wwAtmoDiscs() && drawMoonGlobe( scene, f, moonMul, drew ) ) )
+		const bool globe = moonMul > 0.0f && physical && wwAtmoDiscs() && drawMoonGlobe( scene, f, moonMul, drew );
+		skyBodySettle( scene );	// lane VKFAR2 G2: the held sky crossing goes before anything else draws
+		if ( moonMul > 0.0f && !globe )
 			drawMoon( scene, f, moonMul, drew );
 		// lane ATMO1: the physical sky draws its own disc; glow comes from the bloom (post), never a drawn glare
 		const float sunMul = physical ? 0.0f : sx.sun ? 1.0f : ( wwLookdevRed( "sunleak" ) ? 0.02f : 0.0f );

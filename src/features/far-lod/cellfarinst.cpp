@@ -10,6 +10,12 @@
 #include "gl/glscene.h"
 #include "gl/gpustage.h"	// MODULES1: static buffers filled by a GPU copy (no driver RAM copy)
 #include "gl/renderer.h"
+#include "features/exposure/cellhdr.h"	// lane VKFAR2: the shared tone frame
+#include "features/ao/ao.h"	// lane VKFLIGHT10: the AO g-buffer target
+#include "features/vkframe/vkpresent.h"	// lane VKFAR2: the far LOD rings on the Vulkan view (row G3)
+#include "features/vkframe/vkwater.h"
+#include "features/far-ground/cellfarground.h"	// lane VKFLIGHT18: the far queue's flush (the rings' RT / DG twins queue)
+#include "features/near/cellglzone.h"	// lane VKFLIGHT7: the zone names the pass of a foreign draw target
 
 #include <QElapsedTimer>
 #include <QHash>
@@ -23,6 +29,7 @@
 #include <vector>
 
 quint64 wwGlPaintCount();	// glview.cpp
+bool wwFogLeakShaderDefine();	// src/features/air/cellvolair.cpp: WW_CELL_FOGLEAK in the cell programs
 
 namespace
 {
@@ -365,6 +372,150 @@ void submit( NifSkopeOpenGLContext * r, Ctx & c, Copy & k, const std::vector<Cel
 	fn->glBindVertexArray( 0 );
 }
 
+/* lane VKFAR2 (row G3): the far LOD rings on the Vulkan view (WW_VKVIEW=1; red WW_VKVIEW_FARLOD_RED=1). Armed at the rings'
+ * program setup (fo4_cellcsm.prog with the twins' defines, no splat pass, into the shared tone frame), drawn at the rings'
+ * draw (GL's state, the surviving commands, farLodRun: gate tests/vkframe/farloddraw.sh). Any refusal draws GL's submit,
+ * the reason in the `vk far: LOD rings` line. */
+struct VkFarArm
+{
+	GLFunctions * fn = nullptr;
+	GLuint prog = 0;
+	unsigned int color = 0;
+	int v = 0;	// lane VKFAR26: the twin, farLodTwinOf
+	unsigned int gbDepth = 0;	// lane VKFLIGHT10: set = the AO g-buffer's draw (color its RGBA32F), gbW x gbH
+	int gbW = 0, gbH = 0;
+};
+VkFarArm g_vkFarArm;
+char g_vkFarKeys[160];	// the twins' keys (key + slot index)
+char g_vkFarRtKeys[2][208];	// lane VKFAR26: the RT / DG twins' keys (their farStream sits at key + 200)
+
+/* lane VKFAR26: GL's program key -> the rings' twin: 0 the base key, 1 the all-on RT key (ReSTIR + RTDDGI + cascades), 2 the
+ * DG key (the Ray-traced GI row with no RT preset); -1 none (ReSTIR GI and every other key: GL draws) */
+int farLodTwinOf( const std::string & d )
+{
+	if ( d == "WW_CELL_FOGLEAK+WW_FRAME_UBO" )
+		return 0;
+	if ( d == "WW_CELL_FOGLEAK+WW_CELL_RESTIR+WW_CELL_RTDDGI+WW_CELL_RTDDGI_CASCADES+WW_FRAME_UBO" )
+		return 1;
+	if ( d == "WW_CELL_FOGLEAK+WW_CELL_RTDDGI+WW_CELL_RTDDGI_CASCADES+WW_FRAME_UBO" )
+		return 2;
+	return -1;
+}
+
+/* lane VKFLIGHT7: bungo's flight (11-16) kept ~10350 ring draws a window on GL; which target refused, named by the zone
+ * of the pass on hand (obscurance = the AO geometry pass into its g-buffer) */
+static const char * farLodTargetWhy( GLuint drawFb )
+{
+	if ( wwCellHdrIsFrame( drawFb ) )
+		return "the draw target is not the shared tone frame (the linear frame, not shared this frame)";
+	switch ( WwBl::glZones().cur ) {
+	case WwBl::ZoneObscurance: return "the draw target is not the shared tone frame (another framebuffer: the obscurance g-buffer pass)";
+	case WwBl::ZoneOpaque: return "the draw target is not the shared tone frame (another framebuffer: in the opaque pass)";
+	case WwBl::ZoneSorted: return "the draw target is not the shared tone frame (another framebuffer: in the sorted pass)";
+	case WwBl::ZoneOverlays: return "the draw target is not the shared tone frame (another framebuffer: in the overlays)";
+	default: return "the draw target is not the shared tone frame (another framebuffer: a capture or probe pass, no zone)";
+	}
+}
+
+void farLodVkArm( GLFunctions * fn, NifSkopeOpenGLContext::Program * prog, int splatPass )
+{
+	g_vkFarArm = VkFarArm();
+	if ( !WwVkPresent::shareWanted( "WW_VKVIEW_FARLOD_RED" ) ) {
+		WwVkPresent::farLodSay( false, "red WW_VKVIEW_FARLOD_RED=1 or the view not on Vulkan" );
+		return;
+	}
+	const char * no = nullptr;
+	unsigned int color = 0, gbDepth = 0;
+	int gbW = 0, gbH = 0;
+	const int v = farLodTwinOf( prog->wwDefs );
+	if ( splatPass > 0 )
+		no = "a splat pass (blended twin, no Vulkan twin yet)";
+	else if ( std::string( prog->name ) != "fo4_cellcsm.prog" ) {
+		static std::string said;	// lane VKFLIGHT4: the line names the program (the flight's was fo4_cellcsmbl.prog)
+		said = std::string( "far program " ) + std::string( prog->name ) + " has no Vulkan twin (fo4_cellcsm.prog only)";
+		no = said.c_str();
+	}
+	else if ( prog->wwBindless )
+		no = "a bindless far program (no Vulkan twin)";
+	else if ( !wwFogLeakShaderDefine() )
+		no = "WW_CELL_FOGLEAK=0: GL's program is not the Vulkan twin";
+	else if ( !prog->wwShadowFrame )
+		no = "WW_FRAME_UBO off: GL's program is not the Vulkan twin";
+	else if ( prog->wwDefs.find( "RESTIRGI" ) != std::string::npos )	// lane VKFAR26: the base, RT and DG keys have twins
+		no = "ReSTIR GI's key in GL's program (no rings twin)";
+	else if ( v < 0 )
+		no = "a key in GL's program with no rings twin (base, RT, DG only)";
+	else {
+		GLint drawFb = 0;
+		fn->glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFb );
+		color = wwCellHdrVkToneColor( GLuint( drawFb ) );
+		if ( !color )
+			wwCellAoVkTarget( GLuint( drawFb ), color, gbDepth, gbW, gbH );	// lane VKFLIGHT10: or the AO g-buffer
+		if ( !color )
+			no = farLodTargetWhy( GLuint( drawFb ) );
+	}
+	if ( no )
+		WwVkPresent::farLodOnGl( no );
+	else
+		g_vkFarArm = VkFarArm { fn, prog->id, color, v, gbDepth, gbW, gbH };
+	WwVkPresent::farLodSay( true, nullptr );
+}
+
+// true: the rings drew on the present device; false: GL's submit draws them
+bool farLodVkDraw( Copy & k, const std::vector<CellMeshInst::Cmd> & cmds )
+{
+	const VkFarArm a = g_vkFarArm;
+	g_vkFarArm = VkFarArm();
+	if ( !a.fn )
+		return false;
+	// lane VKFLIGHT18 (frame time): the tone frame's RT / DG rings queue (FgQueue v 3 / 4, farLodRtQueue: a crossing a batch,
+	// not a draw); any other Vulkan draw of the rings runs after the queued ones
+	const bool queued = a.v && !a.gbDepth;
+	if ( !queued )
+		CellFarGround::vkFlush();
+	GLint cur = 0;
+	a.fn->glGetIntegerv( GL_CURRENT_PROGRAM, &cur );
+	if ( GLuint( cur ) != a.prog ) {
+		WwVkPresent::farLodOnGl( "another program at the rings' draw" );
+		return false;
+	}
+	static WwVkPresent::WaterRun r;
+	r = WwVkPresent::WaterRun();
+	a.fn->glBindVertexArray( k.vao );
+	if ( a.v )	// lane VKFAR26: the RT / DG twin reads GL's RT GI inputs too
+		WwVkPresent::farLodRtStateOf( a.fn, a.prog, r, a.v );
+	else
+		WwVkPresent::farLodStateOf( a.fn, a.prog, r );
+	wwCellHdrFrameSize( r.w, r.h );
+	r.color = a.color;
+	if ( a.gbDepth ) {	// lane VKFLIGHT10: the AO g-buffer
+		r.rayDepth = a.gbDepth;
+		r.w = a.gbW;
+		r.h = a.gbH;
+	}
+	r.cmds.reserve( cmds.size() );
+	for ( const CellMeshInst::Cmd & m : cmds ) {
+		WwVkPresent::WaterCmd c;
+		c.count = m.count;
+		c.instanceCount = m.instanceCount;
+		c.firstIndex = m.firstIndex;
+		c.baseVertex = m.baseVertex;
+		c.baseInstance = m.baseInstance;
+		r.cmds.push_back( c );
+	}
+	r.key = reinterpret_cast<std::uintptr_t>( a.v ? g_vkFarRtKeys[a.v - 1] : g_vkFarKeys );
+	std::string why;
+	const bool ok = a.v ? ( queued ? WwVkPresent::farLodRtQueue( r, a.v, why ) : WwVkPresent::farLodRtRun( r, a.v, why ) )
+		: WwVkPresent::farLodRun( r, why );
+	a.fn->glBindVertexArray( 0 );
+	if ( !ok ) {
+		WwVkPresent::farLodOnGl( why.c_str() );
+		return false;
+	}
+	PassTime::countDraw( 1 );
+	return true;
+}
+
 Ctx * ctxOf()
 {
 	QOpenGLContext * q = QOpenGLContext::currentContext();
@@ -562,7 +713,11 @@ bool draw( NifSkopeOpenGLContext * r, Scene * scene, const CellMeshInst & d, Nif
 		rowsAo = !view && lodlAoOn();
 	}
 	vcAoUniform( prog, rowsAo ? 3 : 0 );
-	submit( r, *cp, *k, cmds );
+	farLodVkArm( r->fn, prog, splatPass );	// lane VKFAR2: the rings on the Vulkan view, else GL's submit
+	if ( !farLodVkDraw( *k, cmds ) ) {
+		CellFarGround::vkFlush();	// lane VKFLIGHT18: GL draws after the queued far draws
+		submit( r, *cp, *k, cmds );
+	}
 	if ( rowsAo )
 		vcAoUniform( prog, 0 );
 	if ( k->streamTex )
@@ -617,6 +772,11 @@ bool bindlessUniformRow()
 		return v == QLatin1String( "1" ) || v == QLatin1String( "on" );
 	}() );
 	return on && !redBlRow();
+}
+
+bool vkRingsKeepBase()
+{
+	return wwEnvInt( "WW_VKVIEW_FARLOD_BL_RED" ) != 1 && WwVkPresent::shareWanted( "WW_VKVIEW_FARLOD_RED" );
 }
 
 bool bindlessTwinAllowed()

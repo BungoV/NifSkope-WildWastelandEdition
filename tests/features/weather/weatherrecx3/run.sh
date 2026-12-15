@@ -11,8 +11,10 @@ set -u
 H="$(cd "$(dirname "$0")" && pwd)"
 TREE="$(cd "$H/../../../.." && pwd)"
 WK="$1"
-ORIG="${2:-E:/.trash/2026-11-14/weatherrecx2_ship}"
-REGEN="${3:-E:/.trash/2026-11-14/weatherrecx3_before/Weathers}"
+# BATCH1121: the trash copies are gone; the fixtures were rebuilt (notes/batch1121/fixtures/weatherrecx3: before = 220 of 220
+# files byte-equal to notes/weatherrecx3/before_sha256.txt; ship = weathergen.py @5c5e0e25, value-equal to WEATHERRECX2's diff)
+ORIG="${2:-E:/Projects/Claude/notes/batch1121/fixtures/weatherrecx3/weatherrecx2_ship}"
+REGEN="${3:-E:/Projects/Claude/notes/batch1121/fixtures/weatherrecx3/weatherrecx3_before/Weathers}"
 SHIP="${4:-E:/Projects/Fallout 4 Mods/mods/Fusion Shaders - Assets/Plugins/Fusion Shaders - Assets/Weathers}"
 LIST=E:/Projects/Claude/notes/weatherrecx1/wthr_list.json
 mkdir -p "$WK/old" "$WK/noflat"
@@ -29,6 +31,10 @@ python -I "$H/gate.py" "$WK/dump_old.exe" "$WK/dump_new.exe" $LIST "$ORIG" "$REG
 echo "== red_ref (reference = a broken ORIGINAL; the true migrated set must FAIL)"
 python -I "$H/gate.py" "$WK/dump_old.exe" "$WK/dump_new.exe" $LIST "$WK/reds/red_ref" "$REGEN" "$WK/work_ref" \
   migrated="$WK/migrated"
+echo "== WEATHERRECX4 wired-key reds (one key set in CommonwealthClear: each must FAIL on that key and its use.* term)"
+WX4=""
+for n in $(cat "$WK/reds/wx4_reds.txt"); do WX4="$WX4 $n=$WK/reds/$n"; done
+python -I "$H/gate.py" "$WK/dump_old.exe" "$WK/dump_new.exe" $LIST "$ORIG" "$REGEN" "$WK/work_wx4" $WX4
 echo "== control (no file at all, no groundFog set: the generated rung alone)"
 python -I "$H/gate.py" --plan "$ORIG" "$WK/dump_old.exe" "$WK/dump_new.exe" $LIST "$WK/reds/empty" "$WK/noflat" "$WK/work_ctl" \
   nofile="$WK/reds/empty"

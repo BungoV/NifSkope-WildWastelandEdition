@@ -61,11 +61,16 @@ bool wwCellAoLean();
 struct WwCellAoTargets
 {
 	unsigned int gbuf = 0;		// full size RGBA32F, bottom row first: view normal, linear depth (game units)
-	unsigned int depthRb = 0;	// its depth-stencil renderbuffer
+	unsigned int depthRb = 0;	// its depth-stencil renderbuffer (lane VKAO3: or a 2D texture, depthTex)
+	bool depthTex = false;		// lane VKAO3: depthRb is a shared 2D texture (the view on Vulkan): attach it with glFramebufferTexture2D
+	unsigned int depthFmt = 0;	// lane VKWATER4: its internal format (D24S8, or the pre-pass's)
 	unsigned int mip[5] = {};	// 1..4: min-of-2x2 depth (R32F), top row first
 	int w = 0, h = 0, mipW[5] = {}, mipH[5] = {};
 };
 bool wwCellAoTargets( Scene * scene, WwCellAoTargets & out );
+//! lane VKFLIGHT10: while the AO opaque pass runs into drawFb and its g-buffer is shared with the present device: the
+//! RGBA32F colour, the depth-stencil twin and their size (a far ground / far LOD twin then draws into them on Vulkan)
+bool wwCellAoVkTarget( unsigned drawFb, unsigned & color, unsigned & depth, int & w, int & h );
 
 /*! lane MODULES1: the Cell workspace's AO submenus (src/features/ao/aomenu.cpp), built into parent; changed runs after
  *  a pick (the workspace repaints). Object names CellWorkspaceAoMethod / CellWorkspaceAoQuality. */

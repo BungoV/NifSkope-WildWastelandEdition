@@ -41,6 +41,8 @@
 #include "features/shared/glstatememo.h"	// lane EMPTY240 R11-2: the obscurance pass's state reads and target checks kept
 #include "gl/cellunirec.h"	// lane PERFFIX1: the cell-uniform class record
 #include "features/vkframe/vkpresent.h"	// lane VKLIGHT1: the AO stages on the present device
+#include "features/vkframe/vkvolmask.h"	// lane VKAO4: the GI volume mask on the present device
+#include "features/vkframe/vkrtbuf.h"	// lane VKBUF2: cellGiHalf / cellGiHalfKey on the present device by name
 #include <cstring>
 #include "features/clouds/cloudvol.h"	// lane LIGHTNING2: a storm's flash on the exterior ambient (wwLightningGround)
 #include "cellworldanim.h"	// lane NIFXLIGHT3: the world clock a .nifx light's dimmer follows
@@ -180,6 +182,13 @@ struct AoGpu
 	AoTarget gbuf;			// full size: view normal + linear depth (RGBA32F), with a depth-stencil buffer
 	GLuint gbufDepth = 0;
 	GLenum gbufFmt = 0;		// MODULES1: its format (the pre-pass's while the pre-pass feeds it)
+	GLuint gbufDepthTex = 0;	// lane VKAO3: its shared twin while the view is on Vulkan (depthShare), attached instead of it
+	int gbufDepthTexW = 0, gbufDepthTexH = 0, gbufDepthNoW = 0, gbufDepthNoH = 0;	// its shape; a shape the share refused
+	GLenum gbufDepthTexFmt = 0, gbufDepthNoFmt = 0;
+	std::shared_ptr<char> gbufDepthKey;	// its sharedTarget key (a stable address: the AoGpu moves with its hash)
+	bool gbufShared = false;	// lane VKFLIGHT6: gbuf.tex is a shared RGBA32F of the present device (gbufShare)
+	int gbufNoW = 0, gbufNoH = 0;	// a size the share refused
+	std::shared_ptr<char> gbufKey;	// its sharedTarget key
 	GLuint preFbo = 0, preDs = 0;	// MODULES1: the depth pre-pass, multisampled as the linear frame
 	int preW = 0, preH = 0, preS = 0;
 	GLenum preFmt = 0;
@@ -204,8 +213,13 @@ struct AoGpu
 	int giKeyW = 0, giKeyH = 0;
 	int giStep = 2;			// 2 half resolution, 1 full
 	bool giReady = false;	// this frame's screen GI
+	bool giShared = false;	// lane VKWATER3: giHalf.tex and giKey are shared targets of the present device (giShare)
+	std::shared_ptr<char> giHalfVk, giKeyVk;	// lane VKBUF2: their sharedTarget keys (a stable address: the AoGpu moves with its hash)
 	bool volOn = false;		// this frame's volumes' mask was drawn
 	AoTarget volMask;		// lane PERF1: full size, the pixel's interior volume's room + 1 (R32F; 0 none)
+	bool volShared = false;	// lane VKAO4: volMask.tex is a shared target of the present device (volShare)
+	int volNoW = 0, volNoH = 0;	// a size the share refused
+	std::shared_ptr<char> volKey;	// its sharedTarget key (a stable address: the AoGpu moves with its hash)
 	GLuint volBuf = 0, volTex = 0, volVao = 0;	// the shapes, 3 RGBA32F texels each (a buffer texture)
 	std::vector<float> volData;	// what volBuf holds
 	bool giUnits = false;	// the GPU has WwCellUnit::GiHalfKey
@@ -222,14 +236,114 @@ QHash<const void *, AoGpu> & aoGpus()
 	return g;
 }
 
+/* lane VKAO3: while the view is on Vulkan (red WW_VKVIEW_AODEPTH_RED=1) the opaque pass's depth-stencil is a shared texture
+ * of the present device (D24S8, or the pre-pass's D32F_S8), so the AO decals' route (vkaodecal.inc) uses it in place; every
+ * attach of it goes through depthAttach. The view off (or a refusal): gbufDepth, the renderbuffer, as before */
+bool depthShare( AoGpu & g, int W, int H, GLenum fmt )
+{
+	if ( !g.gbufDepthKey )
+		g.gbufDepthKey = std::make_shared<char>( 0 );
+	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( g.gbufDepthKey.get() );
+	const bool want = WwVkPresent::shareWanted( "WW_VKVIEW_AODEPTH_RED" ) && ( fmt == GL_DEPTH24_STENCIL8 || fmt == GL_DEPTH32F_STENCIL8 );
+	if ( g.gbufDepthTex && ( !want || !WwVkPresent::sharedTargetIs( key, g.gbufDepthTex ) || g.gbufDepthTexW != W
+		|| g.gbufDepthTexH != H || g.gbufDepthTexFmt != fmt ) ) {
+		WwVkPresent::sharedTargetDrop( key );	// the present device's name: dropped there, not deleted here
+		g.gbufDepthTex = 0;
+		g.gbufDepthOn = 0;
+		g.gbufOkKey = 0;
+	}
+	if ( !want )
+		g.gbufDepthNoW = g.gbufDepthNoH = 0;
+	if ( !want || g.gbufDepthTex )
+		return g.gbufDepthTex != 0;
+	if ( g.gbufDepthNoW == W && g.gbufDepthNoH == H && g.gbufDepthNoFmt == fmt )
+		return false;
+	unsigned t = 0;
+	std::string why;
+	if ( !WwVkPresent::sharedTarget( key, 0, W, H, 1, fmt, t, why ) || !t ) {
+		WwVkPresent::sharedTargetDrop( key );
+		g.gbufDepthNoW = W;
+		g.gbufDepthNoH = H;
+		g.gbufDepthNoFmt = fmt;
+		qInfo().noquote() << "vk aodepth: the opaque depth stays GL's renderbuffer (" << QString::fromStdString( why ) << ")";
+		return false;
+	}
+	g.gbufDepthTex = t;
+	g.gbufDepthTexW = W;
+	g.gbufDepthTexH = H;
+	g.gbufDepthTexFmt = fmt;
+	g.gbufDepthOn = 0;
+	g.gbufOkKey = 0;
+	return true;
+}
+
+/* lane VKFLIGHT6: while the view is on Vulkan (red WW_VKVIEW_AOGBUF_RED=1) the g-buffer's colour (view normal + linear depth,
+ * RGBA32F) is a shared texture of the present device beside the shared depth (depthShare), so the obscurance pass's draws
+ * (probe 20) take the object twins (objBlFrameRead takes shared targets only). The view off (or a refusal): aoAlloc's own
+ * texture, as before */
+bool gbufShare( NifSkopeOpenGLContext::GLFunctions * fn, AoGpu & g, int W, int H, bool depthTex )
+{
+	if ( !g.gbufKey )
+		g.gbufKey = std::make_shared<char>( 0 );
+	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( g.gbufKey.get() );
+	const bool want = depthTex && WwVkPresent::shareWanted( "WW_VKVIEW_AOGBUF_RED" );
+	if ( g.gbufShared && ( !want || !WwVkPresent::sharedTargetIs( key, g.gbuf.tex ) || g.gbuf.w != W || g.gbuf.h != H ) ) {
+		WwVkPresent::sharedTargetDrop( key );	// the present device's name: dropped there, not deleted here
+		g.gbuf.tex = 0;	// aoAlloc makes GL's own again and attaches it
+		g.gbuf.w = g.gbuf.h = 0;
+		g.gbufShared = false;
+		g.gbufOkKey = 0;
+	}
+	if ( !want )
+		g.gbufNoW = g.gbufNoH = 0;
+	if ( !want || g.gbufShared || ( g.gbufNoW == W && g.gbufNoH == H ) )
+		return g.gbufShared;
+	unsigned t = 0;
+	std::string why;
+	if ( !WwVkPresent::sharedTarget( key, 0, W, H, 1, GL_RGBA32F, t, why ) || !t ) {
+		WwVkPresent::sharedTargetDrop( key );
+		g.gbufNoW = W;
+		g.gbufNoH = H;
+		qInfo().noquote() << "vk aogbuf: the g-buffer stays GL's texture (" << QString::fromStdString( why ) << ")";
+		return false;
+	}
+	if ( g.gbuf.tex )
+		fn->glDeleteTextures( 1, &g.gbuf.tex );
+	fn->glBindTexture( GL_TEXTURE_2D, t );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0 );
+	fn->glBindTexture( GL_TEXTURE_2D, 0 );
+	if ( !g.gbuf.fbo )
+		fn->glGenFramebuffers( 1, &g.gbuf.fbo );
+	fn->glBindFramebuffer( GL_FRAMEBUFFER, g.gbuf.fbo );
+	fn->glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0 );
+	g.gbuf.tex = t;
+	g.gbuf.w = W;
+	g.gbuf.h = H;
+	g.gbufShared = true;
+	g.gbufOkKey = 0;
+	return true;
+}
+
+void depthAttach( NifSkopeOpenGLContext::GLFunctions * fn, GLenum fb, const AoGpu & g )
+{
+	if ( g.gbufDepthTex )
+		fn->glFramebufferTexture2D( fb, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, g.gbufDepthTex, 0 );
+	else
+		fn->glFramebufferRenderbuffer( fb, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g.gbufDepth );
+}
+
 void aoAlloc( NifSkopeOpenGLContext::GLFunctions * fn, AoTarget & t, int w, int h, GLenum ifmt, GLenum fmt, bool linear )
 {
 	if ( t.tex && t.w == w && t.h == h )
 		return;
-	if ( !t.tex ) {
+	if ( !t.tex )
 		fn->glGenTextures( 1, &t.tex );
+	if ( !t.fbo )	// lane VKWATER3: kept when a shared texture went (giShare)
 		fn->glGenFramebuffers( 1, &t.fbo );
-	}
 	fn->glBindTexture( GL_TEXTURE_2D, t.tex );
 	fn->glTexImage2D( GL_TEXTURE_2D, 0, GLint( ifmt ), w, h, 0, fmt, GL_FLOAT, nullptr );
 	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST );
@@ -272,6 +386,82 @@ void giEcho( const QString & line )
 	std::fprintf( stderr, "cell gi rate: %s\n", qPrintable( line ) );
 }
 
+/* lane VKAO4: while the view is on Vulkan (red WW_VKVIEW_VOLMASK_RED=1) the volume mask is a shared R32F of the present
+ * device, so its route (vkvolmask.inc) draws it in place. The view off (or a refusal): aoAlloc's own texture, as before */
+bool volShare( NifSkopeOpenGLContext::GLFunctions * fn, AoGpu & g, int W, int H, bool want, std::string & why )
+{
+	if ( !g.volKey )
+		g.volKey = std::make_shared<char>( 0 );
+	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( g.volKey.get() );
+	if ( g.volShared && ( !want || !WwVkPresent::sharedTargetIs( key, g.volMask.tex ) || g.volMask.w != W || g.volMask.h != H ) ) {
+		WwVkPresent::sharedTargetDrop( key );	// the present device's name: dropped there, not deleted here
+		g.volMask.tex = 0;
+		g.volMask.w = g.volMask.h = 0;
+		g.volShared = false;
+	}
+	if ( !want )
+		g.volNoW = g.volNoH = 0;
+	if ( !want || g.volShared )
+		return g.volShared;
+	if ( g.volNoW == W && g.volNoH == H ) {
+		why = "the volume mask's share was refused at this size";
+		return false;
+	}
+	unsigned t = 0;
+	std::string no;
+	if ( !WwVkPresent::sharedTarget( key, 0, W, H, 1, GL_R32F, t, no ) || !t ) {
+		WwVkPresent::sharedTargetDrop( key );
+		g.volNoW = W;
+		g.volNoH = H;
+		why = "the volume mask's share failed: " + no;
+		return false;
+	}
+	if ( g.volMask.tex )
+		fn->glDeleteTextures( 1, &g.volMask.tex );
+	fn->glBindTexture( GL_TEXTURE_2D, t );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+	fn->glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0 );
+	fn->glBindTexture( GL_TEXTURE_2D, 0 );
+	if ( !g.volMask.fbo )
+		fn->glGenFramebuffers( 1, &g.volMask.fbo );
+	fn->glBindFramebuffer( GL_FRAMEBUFFER, g.volMask.fbo );
+	fn->glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0 );
+	g.volMask.tex = t;
+	g.volMask.w = W;
+	g.volMask.h = H;
+	g.volShared = true;
+	return true;
+}
+
+// lane VKAO4: the `vk volmask:` line (on GL: when its reason changes; on Vulkan: the counters every 5 s)
+void volSay( bool onVk, const std::string & glWhy )
+{
+	static std::string said;
+	static QElapsedTimer at;
+	if ( !onVk ) {
+		const std::string line = "vk volmask: on GL (" + glWhy + ")";
+		if ( line != said ) {
+			said = line;
+			std::fprintf( stderr, "%s\n", line.c_str() );
+		}
+		return;
+	}
+	if ( at.isValid() && at.elapsed() < 5000 && said.rfind( "vk volmask: on V", 0 ) == 0 )
+		return;
+	at.start();
+	const WwVkPresent::VolMaskStat st = WwVkPresent::takeVolMaskStat();
+	char b[640];
+	std::snprintf( b, sizeof( b ), "vk volmask: on Vulkan %d runs (%d draws, %d shapes, %d twin copies, %d pipelines in %.1f ms; "
+		"drawing thread %.3f ms, max %.3f; fails %d%s%s; on GL %d%s%s)", st.runs, st.draws, st.shapes, st.twinCopies, st.pipelines,
+		st.buildMs, st.runs > 0 ? st.cpuMs / st.runs : 0.0, st.maxMs, st.fails, st.failWhy.empty() ? "" : ": ", st.failWhy.c_str(),
+		st.gl, st.glWhy.empty() ? "" : ": ", st.glWhy.c_str() );
+	said = b;
+	std::fprintf( stderr, "%s\n", b );
+}
+
 /* lane PERF1: the GI volume mask (the Division deck's D4: the volumes drawn into the stencil). Each interior shape's
  * hull, grown by the bias, back faces only, depth-tested against the shared opaque pass (a hull wholly in front of the
  * surface draws nothing); cell_givol.frag tests the surface's point a bias in front against the shape and writes its
@@ -295,23 +485,33 @@ bool giVolMaskPass( Scene * scene, AoGpu & g, const WwCellGi * G, int W, int H, 
 		fn->glBindBuffer( GL_TEXTURE_BUFFER, 0 );
 		g.volData = G->volShapes;
 	}
+	/* lane VKAO4: behind WW_VKVIEW=1 (red WW_VKVIEW_VOLMASK_RED=1: GL) the pass runs on the present device (vkvolmask.inc)
+	 * into the shared mask, on the AO pass's shared depth; every refusal is named in the `vk volmask:` line and GL draws */
+	const bool vkWant = WwVkPresent::shareWanted( "WW_VKVIEW_VOLMASK_RED" );
+	std::string vkNo;
+	if ( vkWant ) {
+		if ( !g.gbufDepthTex || !g.gbufDepthKey )
+			vkNo = "the opaque depth is GL's renderbuffer (WW_VKVIEW_AODEPTH_RED=1 or its share refused)";
+		else if ( g.gbufDepthTexFmt != GL_DEPTH24_STENCIL8 )
+			vkNo = "the opaque depth is not D24S8 (the pre-pass's format " + std::to_string( g.gbufDepthTexFmt ) + ")";
+		else if ( !g.gbuf.tex )
+			vkNo = "no g-buffer";
+		else
+			vkNo = WwVkPresent::volMaskRefusal();
+	}
+	const bool vkShared = volShare( fn, g, W, H, vkWant && vkNo.empty(), vkNo );
 	aoAlloc( fn, g.volMask, W, H, GL_R32F, GL_RED, false );
 	fn->glBindFramebuffer( GL_FRAMEBUFFER, g.volMask.fbo );
-	fn->glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g.gbufDepth );
+	depthAttach( fn, GL_FRAMEBUFFER, g );	// lane VKAO3
 	const GLenum one = GL_COLOR_ATTACHMENT0;
 	fn->glDrawBuffers( 1, &one );
 	if ( fn->glCheckFramebufferStatus( GL_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE )
 		return false;
-	NifSkopeOpenGLContext::Program * prog = r->useProgram( "cell_givol.prog" );
-	if ( !prog )
-		return false;
-	fn->glViewport( 0, 0, W, H );
-	const GLfloat zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-	fn->glClearBufferfv( GL_COLOR, 0, zero );
 	// world -> clip (the projection after posView = sc R world + t), and view -> world (cell_lights.glsl cellRow)
 	const Transform & vt = scene->view;
 	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
 	const auto & pm = r->globalUniforms->projectionMatrix;
+	float volClip[4][4], volRow[3][4];	// lane VKAO4: kept for the Vulkan route too
 	for ( int row = 0; row < 4; row++ ) {
 		double e[4] = { 0, 0, 0, double( pm[3][row] ) };
 		for ( int i = 0; i < 3; i++ ) {
@@ -319,16 +519,53 @@ bool giVolMaskPass( Scene * scene, AoGpu & g, const WwCellGi * G, int W, int H, 
 				e[j] += double( pm[i][row] ) * double( vt.rotation( i, j ) ) * double( sc );
 			e[3] += double( pm[i][row] ) * double( vt.translation[i] );
 		}
-		prog->uni4f_l( prog->uniLocation( "volClip[%d]", row ), FloatVector4( float( e[0] ), float( e[1] ), float( e[2] ), float( e[3] ) ) );
+		for ( int j = 0; j < 4; j++ )
+			volClip[row][j] = float( e[j] );
 	}
 	for ( int k = 0; k < 3; k++ ) {
 		float w = 0.0f;
 		for ( int j = 0; j < 3; j++ )
 			w -= vt.rotation( j, k ) * vt.translation[j];
-		prog->uni4f_l( prog->uniLocation( "volRow[%d]", k ), FloatVector4( vt.rotation( 0, k ) / sc, vt.rotation( 1, k ) / sc,
-			vt.rotation( 2, k ) / sc, w / sc ) );
+		volRow[k][0] = vt.rotation( 0, k ) / sc;
+		volRow[k][1] = vt.rotation( 1, k ) / sc;
+		volRow[k][2] = vt.rotation( 2, k ) / sc;
+		volRow[k][3] = w / sc;
 	}
 	const float bias = 0.75f * G->roomsCell;	// the room grid's read (cell_lights.glsl cellGiVolAt)
+	if ( vkShared ) {
+		WwVkPresent::VolMaskRun run;
+		run.w = W;
+		run.h = H;
+		run.gbuf = g.gbuf.tex;
+		run.ds = reinterpret_cast<std::uintptr_t>( g.gbufDepthKey.get() );
+		run.target = reinterpret_cast<std::uintptr_t>( g.volKey.get() );
+		run.shapes = G->volShapes;
+		std::memcpy( run.clip, volClip, sizeof( volClip ) );
+		std::memcpy( run.row, volRow, sizeof( volRow ) );
+		run.bias = bias;
+		run.grow = bias + 1.0f;
+		run.proj[0] = p00;
+		run.proj[1] = p11;
+		if ( WwVkPresent::volMaskRun( run, vkNo ) ) {
+			fn->glViewport( 0, 0, W, H );
+			volSay( true, std::string() );
+			return true;
+		}
+	}
+	if ( vkWant ) {
+		WwVkPresent::volMaskOnGl( vkNo.c_str() );
+		volSay( false, vkNo );
+	}
+	NifSkopeOpenGLContext::Program * prog = r->useProgram( "cell_givol.prog" );
+	if ( !prog )
+		return false;
+	fn->glViewport( 0, 0, W, H );
+	const GLfloat zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	fn->glClearBufferfv( GL_COLOR, 0, zero );
+	for ( int row = 0; row < 4; row++ )
+		prog->uni4f_l( prog->uniLocation( "volClip[%d]", row ), FloatVector4( volClip[row][0], volClip[row][1], volClip[row][2], volClip[row][3] ) );
+	for ( int k = 0; k < 3; k++ )
+		prog->uni4f_l( prog->uniLocation( "volRow[%d]", k ), FloatVector4( volRow[k][0], volRow[k][1], volRow[k][2], volRow[k][3] ) );
 	prog->uni1f( "volBias", bias );
 	prog->uni1f( "volGrow", bias + 1.0f );
 	prog->uni2f( "volProj", p00, p11 );
@@ -386,6 +623,80 @@ bool giVolMaskPass( Scene * scene, AoGpu & g, const WwCellGi * G, int W, int H, 
  * g-buffer, in each pixel's volume (the mask above, else the room grid): the sample and its key (world position,
  * packed normal), which the opaque cell-lit draws upsample (cell_lights.glsl cellGiSample). Runs inside wwCellAoPass,
  * after the depth pyramid; the caller restores the state. */
+/* lane VKWATER3 G4: while the view is on Vulkan the screen GI and its key are shared targets of the present device, so the
+ * cell twins' RT GI variant reads them with no copy (red WW_VKVIEW_GIHALF_RED=1, or a refusal: GL's own, as before; the
+ * twins then refuse the draws: "GL textures with no twin"). Sizes them hw x hh; aoAlloc and the key's upload then keep them */
+/* lane VKBUF2: found by name ("cellGiHalf", "cellGiHalfKey": vkrtbuf.h rtImgOf), keyed by heap bytes the AoGpu holds (an
+ * address inside a QHash value moves). A lookup answers only while GL's program reads them (wwCellAoDraw's bind): the screen
+ * GI this frame, a rate the draws read, no GI debug view, no probe picture (that binds the volumes' mask on cellGiHalf) */
+void giShare( NifSkopeOpenGLContext::GLFunctions * fn, AoGpu & g, const void * rk, int hw, int hh )
+{
+	if ( !g.giHalfVk )
+		g.giHalfVk = std::make_shared<char>( 0 );
+	if ( !g.giKeyVk )
+		g.giKeyVk = std::make_shared<char>( 0 );
+	const std::uintptr_t kHalf = reinterpret_cast<std::uintptr_t>( g.giHalfVk.get() ), kKey = reinterpret_cast<std::uintptr_t>( g.giKeyVk.get() );
+	const bool want = WwVkPresent::shareWanted( "WW_VKVIEW_GIHALF_RED" );
+	if ( g.giShared && ( !want || !WwVkPresent::sharedTargetIs( kHalf, g.giHalf.tex ) || !WwVkPresent::sharedTargetIs( kKey, g.giKey )
+		|| g.giHalf.w != hw || g.giHalf.h != hh ) ) {
+		WwVkPresent::rtImgDrop( WwVkPresent::kRtImgGiHalf, kHalf );	// the present device's names: dropped there, not deleted here
+		WwVkPresent::rtImgDrop( WwVkPresent::kRtImgGiHalfKey, kKey );
+		g.giHalf.tex = g.giKey = 0;
+		g.giHalf.w = g.giHalf.h = g.giKeyW = g.giKeyH = 0;
+		g.giShared = false;
+	}
+	if ( !want || g.giShared )
+		return;
+	unsigned a = 0, b = 0;
+	std::string why;
+	if ( !g.giHalf.fbo )
+		fn->glGenFramebuffers( 1, &g.giHalf.fbo );
+	// the key first: the GI goes on the pass's attachment 0 only once both are made (rtImgShare sets NEAREST, clamp, one level)
+	if ( !WwVkPresent::rtImgShare( WwVkPresent::kRtImgGiHalfKey, kKey, hw, hh, 0, 0, b, why )
+		|| !WwVkPresent::rtImgShare( WwVkPresent::kRtImgGiHalf, kHalf, hw, hh, g.giHalf.fbo, 0, a, why ) ) {
+		WwVkPresent::rtImgDrop( WwVkPresent::kRtImgGiHalf, kHalf );
+		WwVkPresent::rtImgDrop( WwVkPresent::kRtImgGiHalfKey, kKey );
+		static std::string said;
+		if ( said != why ) {
+			said = why;
+			qInfo().noquote() << "vk gihalf: the screen GI stays GL's (" << QString::fromStdString( why ) << ")";
+		}
+		return;
+	}
+	if ( g.giHalf.tex )
+		fn->glDeleteTextures( 1, &g.giHalf.tex );
+	if ( g.giKey )
+		fn->glDeleteTextures( 1, &g.giKey );
+	g.giHalf.tex = a;
+	g.giKey = b;
+	g.giHalf.w = g.giKeyW = hw;
+	g.giHalf.h = g.giKeyH = hh;
+	g.giShared = true;
+	const auto fresh = [rk]( std::string & w ) {
+		const auto it = aoGpus().constFind( rk );
+		if ( it == aoGpus().constEnd() || !it->giShared ) {
+			w = "the screen GI is GL's (not shared)";
+			return false;
+		}
+		const int rate = wwCellGiRate();
+		if ( !it->giReady || !( rate == 0 || rate == 1 || rate == 4 ) ) {
+			w = "no screen GI this frame";
+			return false;
+		}
+		if ( wwCellGiVis() != 0 ) {
+			w = "a GI debug view (the draws read no screen GI)";
+			return false;
+		}
+		if ( wwCellLitProbePicture() ) {
+			w = "a probe picture (GL binds the volumes' mask on cellGiHalf)";
+			return false;
+		}
+		return true;
+	};
+	WwVkPresent::rtImgOwner( WwVkPresent::kRtImgGiHalf, fresh );
+	WwVkPresent::rtImgOwner( WwVkPresent::kRtImgGiHalfKey, fresh );
+}
+
 void giHalfPass( Scene * scene, AoGpu & g, int W, int H, float p00, float p11 )
 {
 	Renderer * r = scene->renderer;
@@ -397,7 +708,9 @@ void giHalfPass( Scene * scene, AoGpu & g, int W, int H, float p00, float p11 )
 	 * (tests/ddgiscreen: rel err <= 1e-3), half bilinears across texels with other normals (p99 0.11 there) */
 	const int rate = wwCellGiRate();
 	g.giStep = rate == 1 || ( rate == 0 && !wwCellPrtOn() ) ? 1 : 2;
-	const int hw = ( W + g.giStep - 1 ) / g.giStep, hh = ( H + g.giStep - 1 ) / g.giStep;
+	const int hw = WwVkPresent::rtImgSize( W, g.giStep ), hh = WwVkPresent::rtImgSize( H, g.giStep );
+	giShare( fn, g, r, hw, hh );
+	WwVkPresent::rtImgSay();  // once a pass, after both slots (the `vk rtimg:` line)
 	aoAlloc( fn, g.giHalf, hw, hh, GL_RGBA32F, GL_RGBA, false );
 	if ( !g.giKey )
 		fn->glGenTextures( 1, &g.giKey );
@@ -442,15 +755,65 @@ void giHalfPass( Scene * scene, AoGpu & g, int W, int H, float p00, float p11 )
 	prog->uni1i( "giStep", g.giStep );
 	fn->glUniform2i( prog->uniLocation( "giFull" ), W, H );
 	prog->uni2f( "giProj", p00, p11 );
-	fn->glViewport( 0, 0, hw, hh );
-	fn->glDisable( GL_DEPTH_TEST );
-	fn->glDisable( GL_STENCIL_TEST );
-	fn->glDisable( GL_BLEND );
-	fn->glDisable( GL_CULL_FACE );
-	static const float quad[12] = { -1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0 };
-	static const std::uint16_t idx[6] = { 0, 1, 2, 2, 1, 3 };
-	const float * attrs = quad;
-	r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
+	/* lane VKFAR3 (A1 b): the ray-traced cascades' read on the present device (gihalf_vk.hlsl), the atlas read in place
+	 * (WwVkPresent::ddgiAtlasView), the uniforms this program was just given (kT_gihalf). Red WW_VKVIEW_GIHALF_RED=1: GL.
+	 * VKFAR4: refused while its gate (tests/vkframe/gihalfview.sh) is red; true only with that gate green */
+	static constexpr bool kGiHalfGateGreen = false;
+	bool vkDrew = false;
+	const char * vkGlWhy = nullptr;
+	if ( !WwVkPresent::shareWanted( "WW_VKVIEW_GIHALF_RED" ) )
+		vkGlWhy = "red WW_VKVIEW_GIHALF_RED=1 or the view not on Vulkan";
+	else if ( !kGiHalfGateGreen )
+		vkGlWhy = "its gate is red (gihalfview: NV GL's float order on the key, 82 E texels), GL draws it";
+	else if ( wwCellPrtOn() )
+		vkGlWhy = "the PRT read (the kernel holds the ray-traced branch only)";
+	else if ( prog->uniLocation( "cellDdgiCount" ) < 0 )
+		vkGlWhy = "the program has no cascades' read (cellDdgiCount)";
+	else {
+		unsigned ddgiBuf = 0;
+		const void * ddgiKey = rtddgiCellVkAtlas( scene, &ddgiBuf );
+		if ( !ddgiKey ) {
+			vkGlWhy = "the cascades' buffer is not shared with the present device";
+		} else {
+			WwVkPresent::LightRun t;
+			t.pass = WwVkPresent::LightGi;
+			auto put = [&]( unsigned tex, int w, int h, bool in, bool out ) {
+				WwVkPresent::LightImage i;
+				i.tex = tex;
+				i.glFmt = GL_RGBA32F;
+				i.w = w;
+				i.h = h;
+				i.in = in;
+				i.out = out;
+				t.img.push_back( i );
+				return int( t.img.size() ) - 1;
+			};
+			WwVkPresent::LightDispatch d;
+			d.kernel = WwVkPresent::LightGiHalf;
+			d.t[0] = put( g.gbuf.tex, g.gbuf.w, g.gbuf.h, true, false );
+			d.out0 = put( g.giHalf.tex, hw, hh, false, true );
+			d.out1 = put( g.giKey, hw, hh, false, true );
+			t.d.push_back( d );
+			t.ubo.assign( size_t( WwVkPresent::kT_gihalfBytes ), 0 );
+			WwVkPresent::fxPack( fn, prog->id, WwVkPresent::kT_gihalf, int( std::size( WwVkPresent::kT_gihalf ) ), t.ubo.data() );
+			t.ddgiKey = ddgiKey;
+			t.ddgiGlBuf = ddgiBuf;
+			std::string why;
+			vkDrew = WwVkPresent::lightRun( t, why );
+		}
+	}
+	WwVkPresent::lightSay( WwVkPresent::LightGi, !vkGlWhy, vkGlWhy );
+	if ( !vkDrew ) {
+		fn->glViewport( 0, 0, hw, hh );
+		fn->glDisable( GL_DEPTH_TEST );
+		fn->glDisable( GL_STENCIL_TEST );
+		fn->glDisable( GL_BLEND );
+		fn->glDisable( GL_CULL_FACE );
+		static const float quad[12] = { -1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0 };
+		static const std::uint16_t idx[6] = { 0, 1, 2, 2, 1, 3 };
+		const float * attrs = quad;
+		r->drawShape( 4, 3, 6, GL_TRIANGLES, GL_UNSIGNED_SHORT, &attrs, idx );
+	}
 	r->stopProgram();
 	fn->glBindTexture( GL_TEXTURE_2D, 0 );
 	fn->glActiveTexture( GLenum( GL_TEXTURE0 + WwCellUnit::GiHalf ) );
@@ -459,11 +822,12 @@ void giHalfPass( Scene * scene, AoGpu & g, int W, int H, float p00, float p11 )
 	const GLenum one = GL_COLOR_ATTACHMENT0;
 	fn->glDrawBuffers( 1, &one );
 	g.giReady = true;
-	giEcho( QStringLiteral( "%1 %2x%3 screen %4x%5; volumes: mask %6 (%7 shapes)%8" ).arg( wwCellGiRate() == 3
+	giEcho( QStringLiteral( "%1 %2x%3 screen %4x%5; volumes: mask %6 (%7 shapes)%8; drawn on %9" ).arg( wwCellGiRate() == 3
 		? QStringLiteral( "red (the screen pass runs, the surfaces read inline)" ) : g.giStep == 1 ? QStringLiteral( "full" )
 		: QStringLiteral( "half" ) ).arg( W ).arg( H ).arg( hw ).arg( hh ).arg( volOn ? QStringLiteral( "on" ) : QStringLiteral( "off" ) )
 		.arg( G ? qint64( G->volShapes.size() / 12 ) : 0 )
-		.arg( wwCellPrtOn() ? QString() : QStringLiteral( "; the ray-traced volume's read (PERFFIX2)" ) ) );
+		.arg( wwCellPrtOn() ? QString() : QStringLiteral( "; the ray-traced volume's read (PERFFIX2)" ) )
+		.arg( vkDrew ? QStringLiteral( "Vulkan" ) : QStringLiteral( "GL" ) ) );
 }
 
 //! the telemetry line, printed when it changes
@@ -478,8 +842,13 @@ void aoEcho( const QString & line )
 
 /* lane VKLIGHT1 (L1): the depth mips and the obscurance (stages 1-4) as Vulkan compute (ao_vk.hlsl) on GL's own targets.
  * The g-buffer (stage 5) stays GL: it reads the depth-stencil resolve, which has no colour twin. false: why; GL's stages */
+const AoTarget * aoxVkAppend( WwVkPresent::LightRun & t, const AoGpu & g, int gbufImg, int method, int red, int W, int H,
+	const int ms[5][2], float p00, float p11 );
+
+/* aoxMethod != WwAoVanilla (lane VKFAR3): that ported method's stages ride in the same run (one crossing); aoxOut = the GL
+ * target that holds its term */
 bool aoVkStages( const AoGpu & g, bool obs, int W, int H, int hw, int hh, const int ms[5][2], float p00, float p11,
-	float radius, int angles, bool noBlur, bool noReset, std::string & why )
+	float radius, int angles, bool noBlur, bool noReset, int aoxMethod, int aoxRed, const AoTarget *& aoxOut, std::string & why )
 {
 	WwVkPresent::LightRun t;
 	t.pass = WwVkPresent::LightAo;
@@ -539,6 +908,14 @@ bool aoVkStages( const AoGpu & g, bool obs, int W, int H, int hw, int hh, const 
 		d.t[0] = across;
 		t.d.push_back( d );
 	}
+	aoxOut = nullptr;
+	if ( aoxMethod != WwAoVanilla ) {
+		aoxOut = aoxVkAppend( t, g, mip[0], aoxMethod, aoxRed, W, H, ms, p00, p11 );
+		if ( !aoxOut ) {
+			why = "no aox stage";
+			return false;
+		}
+	}
 	return WwVkPresent::lightRun( t, why );
 }
 
@@ -546,6 +923,76 @@ bool aoVkStages( const AoGpu & g, bool obs, int W, int H, int hw, int hh, const 
 constexpr float kAoxRadius = 38.4f, kAoxFalloff = 0.615f, kAoxIntensity = 1.0f, kAoxPower = 1.5f;
 constexpr int kAoxSlices = 9, kAoxSteps = 3;
 constexpr float kAoxDenoiseRadius = 2.0f, kAoxDenoiseSigma = 0.08f, kAoxBlurBeta = 1.2f;
+
+/* lane VKFAR3 (row 2): aoxPasses' draws as dispatches of aox_vk.hlsl (gate tests/vklight/light.sh aox): stage 1, stage 2 x4,
+ * then the method's stages ping-ponging xa / xb as GL does; every target but the last stays on Vulkan's side.
+ * nullptr: no stage (GL draws aoxPasses) */
+const AoTarget * aoxVkAppend( WwVkPresent::LightRun & t, const AoGpu & g, int gbufImg, int method, int red, int W, int H,
+	const int ms[5][2], float p00, float p11 )
+{
+	auto img = [&]( const AoTarget & a, unsigned fmt ) {
+		WwVkPresent::LightImage i;
+		i.tex = a.tex;
+		i.glFmt = fmt;
+		i.w = a.w;
+		i.h = a.h;
+		t.img.push_back( i );
+		return int( t.img.size() ) - 1;
+	};
+	int xz[5];
+	for ( int m = 0; m < 5; m++ )
+		xz[m] = img( g.xz[m], GL_R32F );
+	const int xa = img( g.xa, GL_R8 ), xb = img( g.xb, GL_R8 ), xe = method == WwAoXeGtao ? img( g.xe, GL_RG32F ) : -1;
+	int slices = kAoxSlices, steps = kAoxSteps;
+	wwAoTierCounts( ao().quality, ao().qualityRedOld, slices, steps );
+	// the push block: cell_aox.frag's uniforms (aox_vk.hlsl aoxLoad), i = ( stage, mipLevel )
+	const float c[6][4] = { { 2.0f / p00, -2.0f / p11, -1.0f / p00, 1.0f / p11 }, { kAoxRadius, kAoxFalloff, kAoxIntensity, kAoxPower },
+		{ float( slices ), float( steps ), kAoxDenoiseRadius, kAoxDenoiseSigma }, { kAoxBlurBeta, float( W ), float( H ), 0.0f },
+		{ float( ms[1][0] ), float( ms[1][1] ), float( ms[2][0] ), float( ms[2][1] ) },
+		{ float( ms[3][0] ), float( ms[3][1] ), float( ms[4][0] ), float( ms[4][1] ) } };
+	auto job = [&]( int kernel, int out0, int stage, int level ) {
+		WwVkPresent::LightDispatch d;
+		d.kernel = kernel;
+		d.out0 = out0;
+		std::memcpy( d.pc, c, sizeof( c ) );
+		const int v[4] = { stage, level, 0, 0 };
+		std::memcpy( d.pc + 112, v, sizeof( v ) );
+		return d;
+	};
+	WwVkPresent::LightDispatch d = job( WwVkPresent::LightAoxZ, xz[0], 1, 0 );
+	d.t[0] = gbufImg;
+	t.d.push_back( d );
+	for ( int m = 1; m < 5; m++ ) {
+		d = job( WwVkPresent::LightAoxZ, xz[m], 2, m );
+		d.t[1] = xz[m - 1];
+		t.d.push_back( d );
+	}
+	const int * st = wwAoMethodStages( method );
+	int in = -1;
+	for ( int i = 0; st[i]; i++ ) {
+		if ( red == 2 && st[i] == 5 )
+			break;	// WW_CELL_AO_METHOD_RED=raw: the term before the bilateral denoise
+		const int out = st[i] == 6 ? xe : in == xa ? xb : xa;
+		if ( out < 0 )
+			return nullptr;
+		d = job( st[i] == 6 ? WwVkPresent::LightAoxXe : WwVkPresent::LightAoxR8, out, st[i], 0 );
+		if ( st[i] == 3 || st[i] == 4 || st[i] == 6 ) {
+			d.t[0] = gbufImg;
+			for ( int m = 1; m < 5; m++ )
+				d.t[m] = xz[m];
+		} else {
+			if ( st[i] == 5 )
+				d.t[0] = gbufImg;
+			d.t[1] = in;
+		}
+		t.d.push_back( d );
+		in = out;
+	}
+	if ( in < 0 || in == xe )
+		return nullptr;
+	t.img[size_t( in )].out = true;
+	return in == xa ? &g.xa : &g.xb;
+}
 
 //! lane SSAO2: a ported method's full-size passes (res/shaders/features/ao/cell_aox.frag) over the opaque pass; sets g.aoTex
 const char * aoxPasses( Renderer * r, AoGpu & g, int method, int red, int W, int H, const int ms[5][2], float p00, float p11 )
@@ -914,8 +1361,10 @@ void wwCellAoPass( Scene * scene, bool run )
 			a.preNote = QStringLiteral( "geom (the pre-pass target is incomplete)" );
 	}
 	const GLenum gbufFmt = usePre ? g.preFmt : GLenum( GL_DEPTH24_STENCIL8 );
+	const bool depthTex = depthShare( g, W, H, gbufFmt );	// lane VKAO3: the shared twin while the view is on Vulkan
 
 	// the targets
+	gbufShare( fn, g, W, H, depthTex );	// lane VKFLIGHT6: the colour shared too while the depth is
 	aoAlloc( fn, g.gbuf, W, H, GL_RGBA32F, GL_RGBA, false );
 	if ( !g.gbufDepth )
 		fn->glGenRenderbuffers( 1, &g.gbufDepth );
@@ -928,7 +1377,9 @@ void wwCellAoPass( Scene * scene, bool run )
 		fn->glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &rbw );
 		fn->glGetRenderbufferParameteriv( GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &rbh );
 	}
-	if ( rbw != W || rbh != H || g.gbufFmt != gbufFmt ) {
+	if ( depthTex )
+		g.gbufFmt = gbufFmt;	// lane VKAO3: the shared texture holds the depth (the renderbuffer keeps its storage)
+	else if ( rbw != W || rbh != H || g.gbufFmt != gbufFmt ) {
 		fn->glBindRenderbuffer( GL_RENDERBUFFER, g.gbufDepth );
 		fn->glRenderbufferStorage( GL_RENDERBUFFER, gbufFmt, W, H );
 		g.gbufFmt = gbufFmt;
@@ -940,7 +1391,7 @@ void wwCellAoPass( Scene * scene, bool run )
 	fn->glBindRenderbuffer( GL_RENDERBUFFER, 0 );
 	fn->glBindFramebuffer( GL_FRAMEBUFFER, g.gbuf.fbo );
 	if ( g.gbufDepthOn != g.gbuf.fbo || gbufAsk ) {
-		fn->glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g.gbufDepth );
+		depthAttach( fn, GL_FRAMEBUFFER, g );	// lane VKAO3
 		g.gbufDepthOn = g.gbuf.fbo;
 		g.gbufOkKey = 0;
 	}
@@ -1133,7 +1584,8 @@ void wwCellAoPass( Scene * scene, bool run )
 	}
 	// the AO decal (src/gl/cellaodecalgl.h) copies over this opaque pass, into its own target
 	if ( g.decalUnit >= 0 && wwCellAoDecalHas( scene->nifModel ) )
-		g.decal = GLuint( wwCellAoDecalRun( scene, g.gbuf.tex, g.gbufDepth, W, H ) );
+		g.decal = GLuint( wwCellAoDecalRun( scene, g.gbuf.tex, g.gbufDepthTex ? g.gbufDepthTex : g.gbufDepth, W, H, g.gbufDepthTex != 0,
+			g.gbufFmt, g.gbufDepthTex ? reinterpret_cast<std::uintptr_t>( g.gbufDepthKey.get() ) : 0 ) );	// lane VKAO3
 
 	// 2. the full-screen passes (cell_ao.frag)
 	PassTime::subBegin( PassTime::AoStages );
@@ -1182,9 +1634,15 @@ void wwCellAoPass( Scene * scene, bool run )
 	const bool aoObs = a.on && ( method == WwAoVanilla || a.methodRed == 1 );
 	// lane VKLIGHT1 (L1): the pyramid and the obscurance on the present device (WW_VKVIEW=1; red WW_VKVIEW_AO_RED=1: GL)
 	bool aoVk = false;
+	/* lane VKFAR3 (row 2): XeGTAO, GTAO and HBAO in the same run (red WW_VKVIEW_AOX_RED=1: GL). HBAO since round 3: its step
+	 * that lands on the centre texel is skipped in the readable HLSL (a direction from rounding noise before) */
+	const char * aoxGlWhy = method == WwAoVanilla ? nullptr : a.methodRed == 1 ? "red WW_CELL_AO_METHOD_RED=vanilla" : wwEnvInt( "WW_VKVIEW_AOX_RED" ) == 1 ? "red WW_VKVIEW_AOX_RED=1" : nullptr;
+	const bool aoxWant = method != WwAoVanilla && !aoxGlWhy;
+	const AoTarget * aoxVkOut = nullptr;
 	if ( WwVkPresent::shareWanted( "WW_VKVIEW_AO_RED" ) ) {
 		std::string why;
-		aoVk = aoVkStages( g, aoObs, W, H, hw, hh, ms, p00, p11, radius, angles, ( a.red & 4 ) != 0, ( a.red & 8 ) != 0, why );
+		aoVk = aoVkStages( g, aoObs, W, H, hw, hh, ms, p00, p11, radius, angles, ( a.red & 4 ) != 0, ( a.red & 8 ) != 0,
+			aoxWant ? method : int( WwAoVanilla ), a.methodRed, aoxVkOut, why );
 		WwVkPresent::lightSay( WwVkPresent::LightAo, true, nullptr );
 	} else {
 		WwVkPresent::lightSay( WwVkPresent::LightAo, false, "red WW_VKVIEW_AO_RED=1 or the view not on Vulkan" );
@@ -1203,8 +1661,20 @@ void wwCellAoPass( Scene * scene, bool run )
 	r->stopProgram();
 	g.aoTex = a.on ? g.fin.tex : 0;
 	const char * aoxRefused = nullptr;
-	if ( method != WwAoVanilla )
+	const bool aoxOnVk = aoVk && aoxVkOut;
+	if ( aoxOnVk )
+		g.aoTex = aoxVkOut->tex;
+	else if ( method != WwAoVanilla )
 		aoxRefused = aoxPasses( r, g, method, a.methodRed, W, H, ms, p00, p11 );
+	if ( method != WwAoVanilla ) {
+		static std::string said;
+		const std::string line = aoxOnVk ? std::string( "on Vulkan (" ) + wwAoMethodName( method ) + ", in the ao run)"
+			: std::string( "on GL (" ) + ( aoxGlWhy ? aoxGlWhy : aoVk ? "the ao run had no aox stage" : "the ao run on GL" ) + ")";
+		if ( line != said ) {
+			said = line;
+			std::fprintf( stderr, "vk aox: %s\n", line.c_str() );
+		}
+	}
 	for ( int u = 0; u < 6; u++ ) {
 		fn->glActiveTexture( GLenum( GL_TEXTURE0 + u ) );
 		fn->glBindTexture( GL_TEXTURE_2D, 0 );
@@ -1229,7 +1699,7 @@ void wwCellAoPass( Scene * scene, bool run )
 			.arg( double( kAoxRadius ), 0, 'f', 2 ).arg( double( kAoxFalloff ), 0, 'f', 3 ).arg( double( kAoxIntensity ), 0, 'f', 2 )
 			.arg( double( kAoxPower ), 0, 'f', 2 ).arg( aoxSl ).arg( aoxSt )
 			.arg( aoxRefused ? QString::fromLatin1( aoxRefused ) : g.aoTex == g.fin.tex ? QStringLiteral( "vanilla(red)" )
-				: QStringLiteral( "aox" ) ).arg( a.methodRed ).arg( timer.elapsed() ).arg( a.quality );
+				: aoxOnVk ? QStringLiteral( "aox vk" ) : QStringLiteral( "aox" ) ).arg( a.methodRed ).arg( timer.elapsed() ).arg( a.quality );
 	} else {
 		a.last = QStringLiteral( "on %1x%2 half %3x%4 radius %5 bias %6 intensity %7 angles %8 p00 %9 p11 %10 p20 %11 p21 %12 "
 			"unit %13 red %14 ms %15 quality %16" ).arg( W ).arg( H ).arg( hw ).arg( hh ).arg( double( radius ), 0, 'f', 2 )
@@ -1330,7 +1800,9 @@ bool wwCellAoTargets( Scene * scene, WwCellAoTargets & out )
 	if ( !g.ready || g.doc != scene->nifModel )
 		return false;
 	out.gbuf = g.gbuf.tex;
-	out.depthRb = g.gbufDepth;
+	out.depthRb = g.gbufDepthTex ? g.gbufDepthTex : g.gbufDepth;	// lane VKAO3: the shared texture while the view is on Vulkan
+	out.depthTex = g.gbufDepthTex != 0;
+	out.depthFmt = g.gbufFmt;
 	out.w = g.gbuf.w;
 	out.h = g.gbuf.h;
 	for ( int m = 1; m < 5; m++ ) {
@@ -1570,6 +2042,22 @@ void wwCellAoDraw( Scene * scene, bool cellProgram, const void * shape )
 bool wwCellAoInPass()
 {
 	return ao().pass;
+}
+
+bool wwCellAoVkTarget( unsigned drawFb, unsigned & color, unsigned & depth, int & w, int & h )
+{
+	if ( !ao().pass || !drawFb )
+		return false;
+	for ( const AoGpu & g : aoGpus() ) {
+		if ( g.gbuf.fbo != drawFb || !g.gbufShared || !g.gbufDepthTex )
+			continue;
+		color = g.gbuf.tex;
+		depth = g.gbufDepthTex;
+		w = g.gbuf.w;
+		h = g.gbuf.h;
+		return true;
+	}
+	return false;
 }
 
 void wwCellAoPrepassShare( Scene * scene )
