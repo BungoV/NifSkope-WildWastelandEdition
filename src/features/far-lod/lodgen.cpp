@@ -4806,6 +4806,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			return false;
 		const QString lo = p.toLower();
 		return lo.contains( QLatin1String( "bunting" ) )
+			|| lo.contains( QLatin1String( "flagswag" ) )
+			|| lo.contains( QLatin1String( "bannertriangles" ) )
 			|| lo.contains( QLatin1String( "halfcircleflag" ) )
 			|| lo.contains( QLatin1String( "museumbanner" ) )
 			|| lo.contains( QLatin1String( "bannermuseummural" ) )
