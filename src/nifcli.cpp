@@ -4144,7 +4144,10 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot;
 		NifModel nif;
 		QString manifest;
-		if ( !lodgenBuildObjectChunk( &nif, world, chunkX, chunkY, opts, &manifest, &error ) ) {
+		const bool willRemeshSingle = ( opts.hlodFromNear && opts.dim >= 8 && !outFile.isEmpty() );
+		std::vector<HlodProtoGroup> chunkProtoGroups;
+		if ( !lodgenBuildObjectChunk( &nif, world, chunkX, chunkY, opts, &manifest, &error,
+			willRemeshSingle ? &chunkProtoGroups : nullptr ) ) {
 			err() << "error: " << error << Qt::endl;
 			return 1;
 		}
@@ -4175,7 +4178,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			QString remeshRep, remeshErr;
 			if ( hlodRemeshChunkFromBto( outFile, atlasBaseOut, opts.dataRoot, QStringList(),
 				opts.dim, &remeshRep, &remeshErr, {}, opts.hlodPbrm, {}, -1e30f,
-				wdCtx.valid ? &wdCtx : nullptr ) )
+				wdCtx.valid ? &wdCtx : nullptr,
+				chunkProtoGroups.empty() ? nullptr : &chunkProtoGroups ) )
 			{
 				out() << "  " << remeshRep << Qt::endl;
 			} else {

@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "lodgen.h"
+#include "hlodremesh.h"
 #include "wwloadwatch.h"	// lane PERFLOAD1: what a cell load saved
 #include "wwswitch.h"	// the WW_* switch store
 #include "features/gi/probeincr.h"
@@ -2946,6 +2947,7 @@ struct ObjBucket
 	QString g2pTex;
 	QString category; // Wave 116: "arch" / "rock" / "prop" when hlodFromNear && lodLevel >= 1
 	QString xespTag;  // Wave 135: "xesp_XXXXXXXX_<0|1>" when hlodFromNear && lodLevel >= 1 && enableParent != 0
+	QString protoTag; // Wave 148: "proto_<id>" for canonical shared-UV repeated Prop/Rock prototype
 	bool isOpeningDecal = false; // Wave 132: forward SLSF1_Decal (bit 26) to pre-remesh .BTO
 	bool isTreeBucket = false;   // Wave 132: skip LOD4 meshopt_simplify on trees (already thinned!)
 };
@@ -4497,8 +4499,11 @@ static void lodgenThinLeafCards( LodSrcShape & s, float keepRatio = 0.45f, float
 
 bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	int chunkX, int chunkY, const LodgenObjectOptions & opts,
-	QString * manifestOut, QString * error )
+	QString * manifestOut, QString * error,
+	std::vector<HlodProtoGroup> * protoGroupsOut )
 {
+	if ( protoGroupsOut )
+		protoGroupsOut->clear();
 	auto fail = [error]( const QString & message ) {
 		if ( error )
 			*error = message;
@@ -5120,6 +5125,34 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		}
 	}
 
+	// Wave 148: Pre-count repeatable standalone Prop/Rock placements by exact (model, mswp, colorRemap)
+	// so repeated cars/generators/containers/cliffs (>= 2 in chunk) emit ONE canonical prototype in the
+	// pre-remesh .BTO and stamp N-1 instances with shared atlas UVs & rotated world TBN (0 extra draw calls!).
+	QHash<QString, int> protoPreCount;
+	QHash<QString, int> protoKeyToIdx;
+	const bool wantProtoInst = ( opts.hlodFromNear && lodLevel >= 1 && protoGroupsOut != nullptr );
+	if ( wantProtoInst ) {
+		for ( const LodPlacement & r : placements ) {
+			const EsmLodBase & b = world.lodBase( r.base );
+			if ( b.model.isEmpty() || ( b.recordFlags & 0x00800000U ) != 0 )
+				continue;
+			if ( std::memcmp( &b.type, "TREE", 4 ) == 0 || lodgenIsTreeModel( b.model ) )
+				continue;
+			if ( std::memcmp( &b.type, "STAT", 4 ) != 0 && std::memcmp( &b.type, "SCOL", 4 ) != 0 )
+				continue;
+			if ( isBakeOnlyFacadeProp( b.model ) || isThinFloatingPropModel( b.model ) || isFoliageOrPlantModel( b.model ) )
+				continue;
+			const QString c = classifyHlodCategory( b.model );
+			if ( c != QLatin1String( "prop" ) && c != QLatin1String( "rock" ) )
+				continue;
+			QString mNorm = b.model.toLower();
+			mNorm.replace( QChar( '/' ), QChar( '\\' ) );
+			const int remapK = b.hasColorRemap ? qRound( b.colorRemap * 1000.0f ) : -1;
+			const QString pKey = mNorm + QChar( '|' ) + QString::number( r.mswp, 16 ) + QChar( '|' ) + QString::number( remapK );
+			protoPreCount[pKey]++;
+		}
+	}
+
 	for ( const LodPlacement & r : placements ) {
 		const EsmLodBase & base = world.lodBase( r.base );
 		QString model = base.hasLod ? base.models[qMin( lodLevel, 3 )] : QString();
@@ -5485,7 +5518,53 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		}
 		const bool swaying = opts.treeSway && isTree && localSpan > 1.0e-4f;
 
+		// Wave 148: Route repeated standalone Prop/Rock placements (>= 2 in chunk) through canonical prototype instancing!
+		bool isCanonProto = false;
+		bool isDupProto = false;
+		QString placementProtoTag;
+		if ( wantProtoInst && usedNearFallback && !isTree && !isBakeOnlyModel && !isSlenderBakeOnly && !isDoorBase ) {
+			const QString pCat = classifyHlodCategory( model );
+			if ( pCat == QLatin1String( "prop" ) || pCat == QLatin1String( "rock" ) ) {
+				QString mNorm = model.toLower();
+				mNorm.replace( QChar( '/' ), QChar( '\\' ) );
+				const int remapK = base.hasColorRemap ? qRound( base.colorRemap * 1000.0f ) : -1;
+				const QString pKey = mNorm + QChar( '|' ) + QString::number( r.mswp, 16 ) + QChar( '|' ) + QString::number( remapK );
+				if ( protoPreCount.value( pKey ) >= 2 ) {
+					HlodProtoInstance inst;
+					inst.pos[0] = r.pos[0]; inst.pos[1] = r.pos[1]; inst.pos[2] = r.pos[2];
+					for ( int a = 0; a < 3; a++ )
+						for ( int b = 0; b < 3; b++ )
+							inst.rot[a * 3 + b] = r.rot( a, b );
+					inst.scale = r.scale;
+					inst.xespKey = ( r.enableParent != 0 )
+						? ( ( quint64( r.enableParent ) << 1 ) | quint64( r.enableOpposite ? 1ULL : 0ULL ) )
+						: 0ULL;
+					auto pit = protoKeyToIdx.constFind( pKey );
+					if ( pit == protoKeyToIdx.constEnd() ) {
+						const int pid = int( protoGroupsOut->size() );
+						HlodProtoGroup grp;
+						grp.protoId = pid;
+						grp.category = ( pCat == QLatin1String( "rock" ) ) ? 1 : 2;
+						grp.maxScale = r.scale;
+						grp.instances.push_back( inst );
+						protoGroupsOut->push_back( std::move( grp ) );
+						protoKeyToIdx.insert( pKey, pid );
+						isCanonProto = true;
+						placementProtoTag = QStringLiteral( "proto_" ) + QString::number( pid );
+					} else {
+						HlodProtoGroup & grp = (*protoGroupsOut)[size_t( pit.value() )];
+						grp.instances.push_back( inst );
+						if ( r.scale > grp.maxScale )
+							grp.maxScale = r.scale;
+						isDupProto = true;
+					}
+				}
+			}
+		}
+
 		for ( const LodSrcShape & s : shapes ) {
+			if ( isDupProto )
+				break;
 			if ( usedNearFallback && isNearShapeExcluded( s, isOpening ) ) {
 				nearUntexturedSkipped++;
 				continue;
@@ -5502,14 +5581,14 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			const bool shapeG2p = usedNearFallback && s.g2pFlag && !s.g2pTex.isEmpty();
 			const float shapeG2pScale = ( shapeG2p && base.hasColorRemap && s.g2pScale == 1.0f )
 				? base.colorRemap : s.g2pScale;
-			const bool shapeBakeOnly = opts.hlodFromNear && lodLevel >= 1
+			const bool shapeBakeOnly = opts.hlodFromNear && lodLevel >= 1 && !isCanonProto
 				&& ( isBakeOnlyModel || isSlenderBakeOnly || isBakeOnlySubShape( s.matName ) || isBakeOnlySubShape( s.tex0 )
 					|| isBakeOnlySubShape( s.nearFacts.name ) );
 			const QString shapeCat = ( opts.hlodFromNear && lodLevel >= 1 )
 				? ( shapeBakeOnly ? QStringLiteral( "bakeonly" )
 					: isDoorBase ? QStringLiteral( "arch" ) : classifyHlodCategory( model ) )
 				: QString();
-			const QString shapeXesp = ( opts.hlodFromNear && lodLevel >= 1 && r.enableParent != 0 )
+			const QString shapeXesp = ( opts.hlodFromNear && lodLevel >= 1 && r.enableParent != 0 && !isCanonProto )
 				? QString( "xesp_%1_%2" ).arg( r.enableParent, 8, 16, QChar( '0' ) ).arg( r.enableOpposite ? 1 : 0 )
 				: QString();
 			const bool shapeDecal = opts.hlodFromNear && lodLevel >= 1 && s.nearFacts.decal;
@@ -5529,6 +5608,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				+ ( s.hasAlpha ? QStringLiteral( "|at" ) : QString() )
 				+ ( shapeCat.isEmpty() ? QString() : ( QStringLiteral( "|cat=" ) + shapeCat ) )
 				+ ( shapeXesp.isEmpty() ? QString() : ( QStringLiteral( "|xesp=" ) + shapeXesp ) )
+				+ ( placementProtoTag.isEmpty() ? QString() : ( QStringLiteral( "|proto=" ) + placementProtoTag ) )
 				+ ( shapeDecal ? QStringLiteral( "|dec" ) : QString() )];
 			if ( bucket.cellTris.isEmpty() ) {
 				bucket.cellTris.resize( segs );
@@ -5551,15 +5631,17 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.g2pTex = shapeG2p ? s.g2pTex : QString();
 				bucket.category = shapeCat;
 				bucket.xespTag = shapeXesp;
+				bucket.protoTag = placementProtoTag;
 				bucket.isOpeningDecal = shapeDecal;
 			}
 			if ( isTree )
 				bucket.isTreeBucket = true;
-			// Buried-geometry cull.
+			// Buried-geometry cull (disabled on canonical shared-UV prototypes so instance #0's terrain depth
+			// never clips the bottom off instances #1..N-1!).
 			QVector<Triangle> keptTris;
 			QVector<int> remap;
 			bool culled = false;
-			if ( opts.cullBuried && !s.tris.isEmpty() ) {
+			if ( opts.cullBuried && !isCanonProto && !s.tris.isEmpty() ) {
 				const float margin = opts.cullMargin * invDim;
 				QVector<Vector3> world( s.pos.size() );
 				QVector<quint8> buried( s.pos.size(), 0 );
@@ -5858,8 +5940,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			? ( bucket.hasAlpha ? QStringLiteral( "obj-at" ) : QStringLiteral( "obj" ) )
 			: ( QStringLiteral( "obj-" ) + bucket.category
 				+ ( bucket.hasAlpha ? QStringLiteral( "-at" ) : QString() ) );
-		const QString shapeName = bucket.xespTag.isEmpty()
+		QString shapeName = bucket.xespTag.isEmpty()
 			? shapeNameBase : ( shapeNameBase + QChar( '|' ) + bucket.xespTag );
+		if ( !bucket.protoTag.isEmpty() )
+			shapeName += QChar( '|' ) + bucket.protoTag;
 		QModelIndex iShape = insertAvObject( nif,
 			QStringLiteral( "BSSubIndexTriShape" ),
 			shapeName,

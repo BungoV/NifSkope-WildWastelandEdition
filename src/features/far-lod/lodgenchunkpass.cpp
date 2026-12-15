@@ -173,9 +173,12 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 	if ( opts.wantBto ) {
 		NifModel nif;
 		QString manifest, cerr;
+		const bool willRemeshBto = ( object.hlodFromNear && job.dim >= 8 );
+		std::vector<HlodProtoGroup> chunkProtoGroups;
 		QElapsedTimer tObj;
 		tObj.start();
-		out.btoBuilt = lodgenBuildObjectChunk( &nif, *w.world, job.cx, job.cy, object, &manifest, &cerr );
+		out.btoBuilt = lodgenBuildObjectChunk( &nif, *w.world, job.cx, job.cy, object, &manifest, &cerr,
+			willRemeshBto ? &chunkProtoGroups : nullptr );
 		w.msMeshes += tObj.elapsed();
 		if ( !out.btoBuilt ) {
 			out.btoError = cerr;
@@ -184,7 +187,6 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 			const QString btoDir = opts.btoScratchDir.isEmpty() ? opts.meshDir : opts.btoScratchDir;
 			const QString path = btoDir + QStringLiteral( "/" ) + stem + QStringLiteral( ".BTO" );
 			QByteArray bytes;
-			const bool willRemeshBto = ( object.hlodFromNear && job.dim >= 8 );
 			if ( serialise( nif, bytes ) ) {
 				if ( !opts.previewDir.isEmpty() ) {
 					// BTO shapes self-place: the preview copy IS the document
@@ -323,7 +325,8 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 						QString remeshRep, remeshErr;
 						if ( hlodRemeshChunkFromBto( path, atlasBaseOut, remeshDataRoot, QStringList(),
 							job.dim, &remeshRep, &remeshErr, terrainZFn, object.hlodPbrm, chunkLights,
-							chunkWaterZ, wdCtx.valid ? &wdCtx : nullptr ) )
+							chunkWaterZ, wdCtx.valid ? &wdCtx : nullptr,
+							chunkProtoGroups.empty() ? nullptr : &chunkProtoGroups ) )
 						{
 							fprintf( stdout, "  %s: %s\n", stem.toLocal8Bit().constData(), remeshRep.toLocal8Bit().constData() );
 							fflush( stdout );

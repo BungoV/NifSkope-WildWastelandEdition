@@ -233,6 +233,7 @@ struct SrcTri
 	bool useVCol = false;
 	int matId = 0;
 	int clusterId = -1;  // Wave 145B: source cluster ID for Marmoset Match-by-Name ray isolation
+	int protoId = -1;    // Wave 148: canonical repeated Prop/Rock prototype ID (>= 0 for shared-UV instancing)
 	quint8 category = 0; // Wave 116+137: 0=Arch, 1=Rock, 2=Prop, 3=BakeOnly (projection-only, never voxelized!)
 	quint64 xespKey = 0; // Wave 135: 0=static, else (parentFormId << 1) | opposite
 	Vector3 bmin, bmax, centroid;
@@ -600,8 +601,8 @@ struct TriBvh
 		return false;
 	}
 
-	// Wave 120: Zero-allocation early-out occlusion raycast for hemisphere visibility & exterior AO.
-	bool intersectAnyHit( const Vector3 & o, const Vector3 & d, float tMin, float tMax ) const
+	// Wave 120 + 148: Zero-allocation early-out occlusion raycast (optional onlyClusterId for self-only proto AO).
+	bool intersectAnyHit( const Vector3 & o, const Vector3 & d, float tMin, float tMax, int onlyClusterId = -1 ) const
 	{
 		if ( nodes.empty() )
 			return false;
@@ -619,6 +620,8 @@ struct TriBvh
 			if ( n.count > 0 ) {
 				for ( int i = 0; i < n.count; i++ ) {
 					const SrcTri & tr = tris[size_t( order[size_t( n.first + i )] )];
+					if ( onlyClusterId >= 0 && tr.clusterId != onlyClusterId )
+						continue;
 					float t, u, v;
 					if ( rayTri( o, d, tMax, tr, t, u, v ) && t >= tMin )
 						return true;
@@ -631,8 +634,8 @@ struct TriBvh
 		return false;
 	}
 
-	// Wave 142A: Closest-hit distance query (<= tMax) for smooth distance-falloff AO & bent normals.
-	bool intersectClosestDist( const Vector3 & o, const Vector3 & d, float tMin, float tMax, float & outDist ) const
+	// Wave 142A + 148: Closest-hit distance query (<= tMax) for distance-falloff AO & bent normals (optional self-only filter).
+	bool intersectClosestDist( const Vector3 & o, const Vector3 & d, float tMin, float tMax, float & outDist, int onlyClusterId = -1 ) const
 	{
 		if ( nodes.empty() )
 			return false;
@@ -652,6 +655,8 @@ struct TriBvh
 			if ( n.count > 0 ) {
 				for ( int i = 0; i < n.count; i++ ) {
 					const SrcTri & tr = tris[size_t( order[size_t( n.first + i )] )];
+					if ( onlyClusterId >= 0 && tr.clusterId != onlyClusterId )
+						continue;
 					float t, u, v;
 					if ( rayTri( o, d, bestT, tr, t, u, v ) && t >= tMin && t < bestT ) {
 						bestT = t;
@@ -1596,6 +1601,18 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 				}
 			}
 		}
+		int shapeProtoId = -1;
+		{
+			const int pPos = shapeNameLo.indexOf( QLatin1String( "|proto_" ) );
+			if ( pPos >= 0 ) {
+				const QString pTail = shapeNameLo.mid( pPos + 7 );
+				const int endBar = pTail.indexOf( QChar( '|' ) );
+				bool okPid = false;
+				const int pid = ( endBar >= 0 ? pTail.left( endBar ) : pTail ).toInt( &okPid );
+				if ( okPid && pid >= 0 )
+					shapeProtoId = pid;
+			}
+		}
 		const int shLink = nif.getLink( iShape, "Shader Property" );
 		const QModelIndex iShader = nif.getBlockIndex( shLink );
 		if ( !iShader.isValid() || !nif.isNiBlock( iShader, "BSLightingShaderProperty" ) )
@@ -1859,6 +1876,7 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 			st.col[0] = col[size_t( c0 )]; st.col[1] = col[size_t( c1 )]; st.col[2] = col[size_t( c2 )];
 			st.useVCol = hasCol && useVCol;
 			st.matId = matId;
+			st.protoId = shapeProtoId;
 			st.category = shapeCat;
 			st.xespKey = shapeXespKey;
 			for ( int k = 0; k < 3; k++ ) {
@@ -3848,7 +3866,8 @@ struct VisStats
 	qint64 xatlasMs = 0;
 };
 
-static void computeVertexExteriorAo( ShellMesh & m, const TriBvh & srcBvh, float & outAvgAo, qint64 & outMs )
+static void computeVertexExteriorAo( ShellMesh & m, const TriBvh & srcBvh, float & outAvgAo, qint64 & outMs,
+	const std::vector<int> * vertSelfCluster = nullptr )
 {
 	QElapsedTimer tAo;
 	tAo.start();
@@ -3884,11 +3903,12 @@ static void computeVertexExteriorAo( ShellMesh & m, const TriBvh & srcBvh, float
 			if ( T.length() > 1e-6f ) T.normalize(); else T = Vector3( 1, 0, 0 );
 			Vector3 B = Vector3::crossproduct( N, T );
 			const Vector3 origin = P + N * 6.0f;
+			const int onlyCl = ( vertSelfCluster && v < vertSelfCluster->size() ) ? (*vertSelfCluster)[v] : -1;
 			int hits = 0;
 			for ( int r = 0; r < kRays; r++ ) {
 				const Vector3 & hd = hemiDirs[r];
 				const Vector3 dir = T * hd[0] + B * hd[1] + N * hd[2];
-				if ( srcBvh.intersectAnyHit( origin, dir, 2.0f, 160.0f ) )
+				if ( srcBvh.intersectAnyHit( origin, dir, 2.0f, 160.0f, onlyCl ) )
 					hits++;
 			}
 			const float ao = 0.68f + 0.32f * ( 1.0f - float( hits ) / float( kRays ) );
@@ -3926,7 +3946,8 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 	const std::vector<quint8> * activeClusterCats = nullptr,
 	float baseVox = 24.0f,
 	std::vector<quint64> * ioTriXesp = nullptr,
-	std::vector<int> * ioTriSrcCluster = nullptr )
+	std::vector<int> * ioTriSrcCluster = nullptr,
+	const std::vector<float> * activeClusterUvBoost = nullptr )
 {
 	const size_t nt = m.idx.size() / 3;
 	if ( nt == 0 ) { outCharts = 0; outFillPct = 0.0f; outTexelWorldSize = 16.0f; return true; }
@@ -4376,8 +4397,8 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 			visStatsOut->elapsedMs = tVis.elapsed();
 		}
 
-		// Wave 124C: Give Arch buildings 2.36x UV area priority over low-frequency Rock/Prop charts
-		// (scale non-Arch packWeight by 0.65x before super-chart merging so Arch & Rock never merge across weights!)
+		// Wave 124C + 148: Give Arch buildings 2.36x UV area priority over single Rock/Prop charts,
+		// while rewarding Wave 148 shared-UV prototypes (serving N >= 2 instances!) with crisp boosted UV weight!
 		if ( activeClusterCats && triClusterId ) {
 			for ( Chart & ch : charts ) {
 				if ( ch.fixedTiny || ch.tris.empty() )
@@ -4386,7 +4407,12 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				if ( cid >= 0 && size_t( cid ) < activeClusterCats->size()
 					&& (*activeClusterCats)[size_t( cid )] != 0 )
 				{
-					ch.packWeight *= 0.65f;
+					const float boost = ( activeClusterUvBoost && size_t( cid ) < activeClusterUvBoost->size() )
+						? (*activeClusterUvBoost)[size_t( cid )] : 1.0f;
+					if ( boost > 1.001f )
+						ch.packWeight *= std::min( 1.50f, 0.72f * boost );
+					else
+						ch.packWeight *= 0.65f;
 				}
 			}
 		}
@@ -4609,8 +4635,11 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				continue;
 			}
 			const int cid = (*triClusterId)[size_t( ch.tris[0] )];
+			const bool isSharedProtoTile = ( activeClusterUvBoost && cid >= 0
+				&& size_t( cid ) < activeClusterUvBoost->size()
+				&& (*activeClusterUvBoost)[size_t( cid )] > 1.001f );
 			const bool isArch = ( !activeClusterCats || cid < 0 || size_t( cid ) >= activeClusterCats->size()
-				|| (*activeClusterCats)[size_t( cid )] == 0 );
+				|| (*activeClusterCats)[size_t( cid )] == 0 ) || isSharedProtoTile;
 			const double wa = double( ch.wWorld ) * double( ch.hWorld );
 			double sa = 0.0;
 			for ( int t : ch.tris )
@@ -5728,7 +5757,8 @@ static bool unwrapAndPackAuto( ShellMesh & m, int atlasW, int atlasH,
 	const std::vector<quint8> * activeClusterCats = nullptr,
 	float baseVox = 24.0f,
 	std::vector<quint64> * ioTriXesp = nullptr,
-	std::vector<int> * ioTriSrcCluster = nullptr )
+	std::vector<int> * ioTriSrcCluster = nullptr,
+	const std::vector<float> * activeClusterUvBoost = nullptr )
 {
 	if ( usedXatlas ) *usedXatlas = false;
 	if ( preferXatlas && m.idx.size() / 3 <= 120000 ) {
@@ -5742,7 +5772,7 @@ static bool unwrapAndPackAuto( ShellMesh & m, int atlasW, int atlasH,
 		}
 		m = std::move( backup );
 	}
-	return unwrapAndPackPlanarCharts( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, error, triClusterId, terrainZFn, visStatsOut, activeClusterCats, baseVox, ioTriXesp, ioTriSrcCluster );
+	return unwrapAndPackPlanarCharts( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, error, triClusterId, terrainZFn, visStatsOut, activeClusterCats, baseVox, ioTriXesp, ioTriSrcCluster, activeClusterUvBoost );
 }
 
 // Wave 145B: Deferred DDSTexture16 hydration & immediate post-bake release (cuts Boston peak RAM ~3x!)
@@ -5801,7 +5831,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	const std::vector<quint64> * triXesp = nullptr,
 	quint64 * outIsoHits = nullptr,
 	quint64 * outBlendPx = nullptr,
-	quint64 * outSkewClamped = nullptr )
+	quint64 * outSkewClamped = nullptr,
+	const std::vector<quint8> * clusterIsSharedProto = nullptr )
 {
 	const float outerOffset = voxelSize * 2.25f;
 	const float inwardMaxT = voxelSize * 4.25f;
@@ -6247,10 +6278,14 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						}
 					}
 
+					const int triClForBake = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
+					const bool isSharedP = ( clusterIsSharedProto && triClForBake >= 0
+						&& size_t( triClForBake ) < clusterIsSharedProto->size()
+						&& (*clusterIsSharedProto)[size_t( triClForBake )] != 0 );
 					float finalAo = accAo * invH;
 					if ( evalBent ) {
-						// Wave 142A: 24-ray R2-jittered Fibonacci cosine-weighted hemisphere with smooth
-						// distance-falloff AO & bent normal (soft 0.15 AO floor).
+						// Wave 142A + 148: 24-ray R2-jittered Fibonacci cosine-weighted hemisphere with smooth
+						// distance-falloff AO & bent normal (strictly self-cluster rays for shared-UV prototypes!).
 						QElapsedTimer tRay;
 						tRay.start();
 						const Vector3 rayO = Pc + Nc * 4.0f;
@@ -6261,11 +6296,12 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						const Vector3 Bj = Bc * cJ - Tc * sJ;
 						Vector3 bentSum( 0.0f, 0.0f, 0.0f );
 						float visSum = 0.0f;
+						const int bentOnlyCl = isSharedP ? triClForBake : -1;
 						for ( int rk = 0; rk < 24; rk++ ) {
 							const Vector3 rayDir = Tj * hemiDirs[rk][0] + Bj * hemiDirs[rk][1] + Nc * hemiDirs[rk][2];
 							float hitD = 512.0f;
 							float occ = 0.0f;
-							if ( bvh.intersectClosestDist( rayO, rayDir, 0.0f, 512.0f, hitD ) )
+							if ( bvh.intersectClosestDist( rayO, rayDir, 0.0f, 512.0f, hitD, bentOnlyCl ) )
 								occ = std::pow( std::max( 0.0f, 1.0f - hitD * ( 1.0f / 512.0f ) ), 1.5f );
 							const float vis = 1.0f - occ;
 							bentSum = bentSum + rayDir * vis;
@@ -6299,8 +6335,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						float eRf = accEr * invH;
 						float eGf = accEg * invH;
 						float eBf = accEb * invH;
-						// Wave 138: Per-covered-texel exterior LIGH evaluation with TriBvh shadow ray visibility
-						if ( evalLights ) {
+						// Wave 138 + 148: Per-covered-texel exterior LIGH evaluation (skipped on shared-UV prototypes
+						// so a streetlamp next to instance #0 never bakes onto instance #7 in an open lot!).
+						if ( evalLights && !isSharedP ) {
 							const float albR = accR * invH, albG = accG * invH, albB = accBl * invH;
 							float lR = 0.0f, lG = 0.0f, lB = 0.0f;
 							for ( const HlodBakeLight & L : *chunkLights ) {
@@ -7333,7 +7370,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	bool emitPbrm,
 	const std::vector<HlodBakeLight> & chunkLights,
 	float waterZ,
-	const HlodWorldDensityCtx * worldDensity )
+	const HlodWorldDensityCtx * worldDensity,
+	const std::vector<HlodProtoGroup> * protoGroups )
 {
 	QElapsedTimer timer;
 	timer.start();
@@ -7384,8 +7422,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		if ( r0 != r1 ) triUf[size_t( r1 )] = r0;
 	};
 	quint64 bakeOnlySrcTris = 0;
+	QHash<int, std::vector<int>> protoSrcTris;
 	{
-		// Wave 135 + 137: Weld strictly within identical (category, xespKey); skip category==3 (obj-bakeonly)!
+		// Wave 135 + 137 + 148: Weld strictly within identical (category, xespKey); skip category==3 (obj-bakeonly)
+		// and Wave 148 canonical shared-UV prototypes (tr.protoId >= 0, routed straight to 1-per-prototype clusters)!
 		QHash<quint64, int> vertFirstTri[3];
 		QHash<quint64, QHash<quint64, int>> xespVertFirstTri[3];
 		constexpr float kInvWeld = 0.5f; // 2.0u vertex weld tolerance (per category: Arch/Rock/Prop never weld!)
@@ -7393,6 +7433,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			const SrcTri & tr = bvh.tris[t];
 			if ( tr.category == 3 ) {
 				bakeOnlySrcTris++;
+				continue;
+			}
+			if ( tr.protoId >= 0 ) {
+				protoSrcTris[tr.protoId].push_back( int( t ) );
 				continue;
 			}
 			const int catIdx = std::min<int>( tr.category, 2 );
@@ -7424,8 +7468,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	{
 		QHash<int, int> rootToComp;
 		for ( size_t t = 0; t < inTris; t++ ) {
-			if ( bvh.tris[t].category == 3 )
-				continue; // Wave 137: obj-bakeonly stays in bake BVH only (0 voxel clusters, 0 tris!)
+			if ( bvh.tris[t].category == 3 || bvh.tris[t].protoId >= 0 )
+				continue; // Wave 137 + 148: obj-bakeonly stays in BVH only; protoId>=0 goes to proto clusters!
 			const int r = findTri( int( t ) );
 			auto it = rootToComp.constFind( r );
 			int cid = -1;
@@ -7862,14 +7906,29 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	std::vector<std::vector<int>>().swap( rawGroups );
 	std::vector<AtomicComp>().swap( comps );
 
+	// Wave 148: Append canonical shared-UV repeated Prop/Rock prototypes (1 cluster per unique prototype,
+	// deterministically ordered by protoId so cluster IDs & topology stay 100% reproducible!).
+	std::vector<int> clusterProtoIds( clusters.size(), -1 );
+	if ( protoGroups && !protoGroups->empty() && !protoSrcTris.isEmpty() ) {
+		for ( const HlodProtoGroup & grp : *protoGroups ) {
+			auto pit = protoSrcTris.find( grp.protoId );
+			if ( pit == protoSrcTris.end() || pit.value().size() < 3 || grp.instances.empty() )
+				continue;
+			clusters.push_back( std::move( pit.value() ) );
+			clusterCats.push_back( grp.category );
+			clusterXesp.push_back( grp.instances[0].xespKey );
+			clusterProtoIds.push_back( grp.protoId );
+		}
+	}
+	protoSrcTris.clear();
+
 	// Filter tiny non-building scatter clutter (rocks/shrubs) so real buildings get large, crisp
-	// facade tiles in the atlas. Wave 126 + 136: raise LOD8 cap to 512 (512/768/1024) and rank Hero Props
-	// (cat == 2 with maxExtent >= 256u: crashed Vertibird, cranes, generators, billboards) in Tier 0 alongside
-	// Arch by 3D surface area so hero landmarks are never evicted!
+	// facade tiles in the atlas. Wave 126 + 136 + 148: raise LOD8 cap to 512 (512/768/1024) and rank Hero Props
+	// + repeated shared-UV prototypes in Tier 0 alongside Arch so instanced landmarks are never evicted!
 	const double minClusterArea = 64.0 * double( baseVox ) * double( baseVox );
 	const double minArchArea = ( tier <= 8 ) ? minClusterArea : ( 32.0 * double( baseVox ) * double( baseVox ) );
 	const size_t maxClusters = ( tier == 8 ) ? 512 : ( tier == 16 ) ? 768 : 1024;
-	struct RankedCluster { size_t idx; double area; quint8 cat; bool isHero; };
+	struct RankedCluster { size_t idx; double area; quint8 cat; bool isHero; int protoId; };
 	std::vector<RankedCluster> ranked;
 	ranked.reserve( clusters.size() );
 	for ( size_t c = 0; c < clusters.size(); c++ ) {
@@ -7885,17 +7944,32 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 		const float maxExt = std::max( mx[0] - mn[0], std::max( mx[1] - mn[1], mx[2] - mn[2] ) );
 		const quint8 cat = clusterCats[c];
-		const bool isHero = ( cat == 0 ) || ( cat == 2 && maxExt >= 350.0f );
+		const int pid = clusterProtoIds[c];
+		double rankArea = a;
+		bool isHero = ( cat == 0 ) || ( cat == 2 && maxExt >= 350.0f );
+		if ( pid >= 0 && protoGroups && size_t( pid ) < protoGroups->size() ) {
+			const HlodProtoGroup & grp = (*protoGroups)[size_t( pid )];
+			const size_t nInst = grp.instances.size();
+			const double s0 = ( !grp.instances.empty() && grp.instances[0].scale > 1e-4f )
+				? double( grp.instances[0].scale ) : 1.0;
+			const double sRatio = qBound( 1.0, double( grp.maxScale ) / s0, 3.0 );
+			if ( nInst >= 2 ) {
+				const double mult = std::min( 4.0, sRatio * sRatio * ( 1.0 + 0.35 * std::log2( double( nInst ) ) ) );
+				rankArea = a * mult;
+				if ( double( maxExt ) * sRatio >= 240.0 )
+					isHero = true;
+			}
+		}
 		const double minA = ( cat == 0 ) ? minArchArea : minClusterArea;
-		if ( a >= minA )
-			ranked.push_back( { c, a, cat, isHero } );
+		if ( rankArea >= minA )
+			ranked.push_back( { c, rankArea, cat, isHero, pid } );
 	}
 	if ( ranked.empty() ) {
 		if ( errOut ) *errOut = QStringLiteral( "no building clusters above minimum area in BTO" );
 		return false;
 	}
 	std::sort( ranked.begin(), ranked.end(), []( const RankedCluster & a, const RankedCluster & b ) {
-		if ( a.isHero != b.isHero ) return a.isHero; // Wave 136: Arch + Hero Props (>=256u) ranked in Tier 0!
+		if ( a.isHero != b.isHero ) return a.isHero; // Wave 136 + 148: Arch + Hero Props + Repeated Protos in Tier 0!
 		return a.area > b.area;
 	} );
 	int droppedCap[3] = { 0, 0, 0 };
@@ -7914,6 +7988,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	std::vector<int> triSrcClusterIds;
 	std::vector<quint64> triXespKeys;
 	std::vector<quint8> activeClusterCats;
+	std::vector<float> activeClusterUvBoost;
 	QemGateStats qemStats;
 	size_t totalShellTris = 0;
 	quint64 totalPass1Tris = 0, totalEdgeFlips = 0;
@@ -7937,21 +8012,30 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		if ( okScale && s > 0.1f && s < 10.0f )
 			w121DevScale = s;
 	}
-	// Wave 134: Discard unranked clusters immediately & run per-cluster SurfaceNets + QEM Pass 1/2 + eflip + w124_snap
-	// in parallel across <= 6 worker threads (1 inner thread per worker -> zero oversubscription, 3-4x faster Boston!)
+	// Wave 134 + 148: Discard unranked clusters immediately & run per-cluster SurfaceNets / Direct meshopt_simplify
+	// in parallel across worker threads!
 	std::vector<std::vector<int>> rankedTris( ranked.size() );
 	std::vector<quint8> rankedCats( ranked.size(), 0 );
 	std::vector<quint64> rankedXesp( ranked.size(), 0ULL );
+	std::vector<int> rankedProtoIds( ranked.size(), -1 );
+	std::vector<quint8> clusterIsSharedProto( ranked.size(), 0 );
 	for ( size_t i = 0; i < ranked.size(); i++ ) {
 		rankedTris[i] = std::move( clusters[ranked[i].idx] );
 		rankedCats[i] = clusterCats[ranked[i].idx];
 		rankedXesp[i] = clusterXesp[ranked[i].idx];
+		rankedProtoIds[i] = ranked[i].protoId;
+		if ( rankedProtoIds[i] >= 0 && protoGroups && size_t( rankedProtoIds[i] ) < protoGroups->size()
+			&& (*protoGroups)[size_t( rankedProtoIds[i] )].instances.size() >= 2 )
+		{
+			clusterIsSharedProto[i] = 1;
+		}
 		for ( int ti : rankedTris[i] )
 			bvh.tris[size_t( ti )].clusterId = int( i );
 	}
 	std::vector<std::vector<int>>().swap( clusters );
 	std::vector<quint8>().swap( clusterCats );
 	std::vector<quint64>().swap( clusterXesp );
+	std::vector<int>().swap( clusterProtoIds );
 
 	struct ClusterOut {
 		ShellMesh shell;
@@ -7984,10 +8068,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			ClusterOut & co = clusterOuts[ri];
 			co.cat = rankedCats[ri];
 
-			// Wave 139: Direct meshopt_simplify for standalone Hero Props (cat == 2, maxExt >= 350u):
-			// skips SurfaceNets voxelization & bilateralPlaneSnapWalls to preserve thin silhouettes
-			// (Vertibird tail boom/fins, Plutonium Well cylinder, cranes, billboards) on the shared atlas!
-			if ( co.cat == 2 && ranked[ri].isHero ) {
+			// Wave 139 + 148: Direct meshopt_simplify for standalone Hero Props (cat == 2, isHero) AND all
+			// Wave 148 canonical repeated Prop/Rock prototypes (rankedProtoIds[ri] >= 0): preserves clean
+			// silhouettes (cars, cliffs, generators, Vertibirds) & simplifies each prototype ONCE for N instances!
+			if ( ( co.cat == 2 && ranked[ri].isHero ) || rankedProtoIds[ri] >= 0 ) {
 				struct WeldKey {
 					qint64 x, y, z;
 					bool operator==( const WeldKey & o ) const { return x == o.x && y == o.y && z == o.z; }
@@ -8065,7 +8149,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					posF[v * 3 + 2] = float( double( weldPos[v][2] ) - cz );
 				}
 				const size_t origIdx = rawIdx.size();
-				const double keepFrac = ( tier == 8 ) ? 0.25 : 0.12;
+				const double keepFrac = ( co.cat == 1 )
+					? ( ( tier == 8 ) ? 0.20 : 0.10 )
+					: ( ( tier == 8 ) ? 0.25 : 0.12 );
 				const size_t targetIdx = std::min( origIdx, std::max<size_t>( 36, ( size_t( double( origIdx ) * keepFrac ) / 3 ) * 3 ) );
 				const float targetErr = ( tier == 8 ) ? 0.015f : 0.03f;
 				std::vector<unsigned int> simpIdx( origIdx );
@@ -8150,6 +8236,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Deterministic merge in exact ranked order -> bit-identical cluster IDs & topology!
 	int directHeroClusters = 0;
 	quint64 directHeroInTris = 0, directHeroOutTris = 0;
+	std::vector<int> vertSelfCluster;
 	for ( size_t ri = 0; ri < clusterOuts.size(); ri++ ) {
 		ClusterOut & co = clusterOuts[ri];
 		if ( !co.valid || co.shell.idx.size() < 3 )
@@ -8189,7 +8276,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 
 		const unsigned int baseV = unsigned( combined.pos.size() );
+		const int selfCl = clusterIsSharedProto[ri] ? int( ri ) : -1;
 		combined.pos.insert( combined.pos.end(), co.shell.pos.begin(), co.shell.pos.end() );
+		vertSelfCluster.insert( vertSelfCluster.end(), co.shell.pos.size(), selfCl );
 		for ( unsigned int idx : co.shell.idx )
 			combined.idx.push_back( baseV + idx );
 		const size_t cOutTris = co.shell.idx.size() / 3;
@@ -8199,8 +8288,21 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			triSrcClusterIds.push_back( int( ri ) );
 			triXespKeys.push_back( cXesp );
 		}
+		float uvBoost = 1.0f;
+		if ( clusterIsSharedProto[ri] && rankedProtoIds[ri] >= 0 && protoGroups
+			&& size_t( rankedProtoIds[ri] ) < protoGroups->size() )
+		{
+			const HlodProtoGroup & grp = (*protoGroups)[size_t( rankedProtoIds[ri] )];
+			const double s0 = ( !grp.instances.empty() && grp.instances[0].scale > 1e-4f )
+				? double( grp.instances[0].scale ) : 1.0;
+			const double sRatio = qBound( 1.0, double( grp.maxScale ) / s0, 2.5 );
+			uvBoost = qBound( 1.05f,
+				float( sRatio * std::sqrt( 1.0 + 0.30 * std::log2( double( grp.instances.size() ) ) ) ),
+				2.1f );
+		}
 		catClusters[std::min<int>( co.cat, 2 )]++;
 		activeClusterCats.push_back( co.cat );
+		activeClusterUvBoost.push_back( uvBoost );
 		activeClusters++;
 		co.shell = ShellMesh{};
 	}
@@ -8213,10 +8315,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Wave 131: capture continuous smooth pre-crease cage normals before unwrap & crease splitting!
 	combined.cageNrm = combined.nrm;
 
-	// Wave 120: Per-vertex short-range exterior AO on pre-unwrap welded vertices (zero UV-seam AO splits!)
+	// Wave 120 + 148: Per-vertex short-range exterior AO on pre-unwrap welded vertices
+	// (strictly self-cluster rays for Wave 148 shared-UV prototypes so instance #0's shadows never leak!).
 	float aoAvg = 1.0f;
 	qint64 aoMs = 0;
-	computeVertexExteriorAo( combined, bvh, aoAvg, aoMs );
+	computeVertexExteriorAo( combined, bvh, aoAvg, aoMs, &vertSelfCluster );
+	std::vector<int>().swap( vertSelfCluster );
 
 	// Wave 147: Global-Context World-Normalized Adaptive Square & 2:1 Non-Square Po2 Atlas Sizing!
 	// Complete smooth 2x-area (1.414x-linear) Po2 ladder anchored to [worldMin, worldMax] across the whole map:
@@ -8300,7 +8404,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Wave 121: always keep the per-cluster facade charts in the chunk path (below 120k tris unwrapAndPackAuto
 	// would switch to xatlas: Concord LOD8 1.8k -> 12k charts, texels_hit -8 pts). CATBUDGET=0 restores W120.
 	const bool w121Facades = w121CatBudget || qEnvironmentVariableIntValue( "WW_HLOD_W121_FACADES" ) != 0;
-	if ( !unwrapAndPackAuto( combined, atlasW, atlasH, chartCount, fillPct, texelWorldSize, errOut, &triClusterIds, !w121Facades, 65535 * 4, nullptr, pTerrainZ, &visStats, &activeClusterCats, baseVox, &triXespKeys, &triSrcClusterIds ) )
+	if ( !unwrapAndPackAuto( combined, atlasW, atlasH, chartCount, fillPct, texelWorldSize, errOut, &triClusterIds, !w121Facades, 65535 * 4, nullptr, pTerrainZ, &visStats, &activeClusterCats, baseVox, &triXespKeys, &triSrcClusterIds, &activeClusterUvBoost ) )
 		return false;
 	const size_t qemTris = combined.idx.size() / 3;
 
@@ -8321,9 +8425,124 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		chunkLights.empty() ? nullptr : &chunkLights, &bakeLitPx, &bakeLightMs,
 		emitPbrm ? &bentX : nullptr, emitPbrm ? &bentY : nullptr,
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
-		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped );
+		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
+		&clusterIsSharedProto );
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier == 8 ) ? 1.15f : 1.22f );
+
+	// Wave 148: Shared-UV Prototype Instance Stamping — stamp N-1 extra instances for every repeated Prop/Rock
+	// prototype with exact world transform d = T_k * T_0^-1, world-rotated TBN (normal/tangent/bitangent),
+	// per-instance XESP key, and IDENTICAL packed atlas UVs (0 extra draw calls, 0 extra UV space)!
+	int protoActiveGroups = 0, protoTotalInsts = 0, protoStampedInsts = 0;
+	quint64 protoStampedTris = 0;
+	double protoCanonWorldArea = 0.0, protoTotalWorldArea = 0.0;
+	if ( protoGroups && !protoGroups->empty() && triSrcClusterIds.size() == combined.idx.size() / 3 ) {
+		const size_t baseNt = combined.idx.size() / 3;
+		std::vector<std::vector<size_t>> clTris( rankedProtoIds.size() );
+		for ( size_t t = 0; t < baseNt; t++ ) {
+			const int cl = triSrcClusterIds[t];
+			if ( cl >= 0 && size_t( cl ) < rankedProtoIds.size() && clusterIsSharedProto[size_t( cl )] )
+				clTris[size_t( cl )].push_back( t );
+		}
+		std::vector<int> vMap( combined.pos.size(), -1 );
+		for ( size_t ri = 0; ri < rankedProtoIds.size(); ri++ ) {
+			if ( !clusterIsSharedProto[ri] || clTris[ri].empty() )
+				continue;
+			const int pid = rankedProtoIds[ri];
+			if ( pid < 0 || size_t( pid ) >= protoGroups->size() )
+				continue;
+			const HlodProtoGroup & grp = (*protoGroups)[size_t( pid )];
+			if ( grp.instances.size() < 2 )
+				continue;
+			protoActiveGroups++;
+			protoTotalInsts += int( grp.instances.size() );
+
+			// Gather unique canonical vertices & local triangles for this prototype
+			std::vector<unsigned int> canonVerts;
+			std::vector<unsigned int> canonLocalIdx;
+			canonLocalIdx.reserve( clTris[ri].size() * 3 );
+			double canonA = 0.0;
+			const quint64 xesp0 = grp.instances[0].xespKey;
+			for ( size_t t : clTris[ri] ) {
+				if ( t < triXespKeys.size() )
+					triXespKeys[t] = xesp0;
+				const unsigned int g0 = combined.idx[t * 3 + 0];
+				const unsigned int g1 = combined.idx[t * 3 + 1];
+				const unsigned int g2 = combined.idx[t * 3 + 2];
+				canonA += 0.5 * double( Vector3::crossproduct( combined.pos[g1] - combined.pos[g0], combined.pos[g2] - combined.pos[g0] ).length() );
+				const unsigned int gs[3] = { g0, g1, g2 };
+				for ( int k = 0; k < 3; k++ ) {
+					const unsigned int gv = gs[k];
+					if ( vMap[gv] < 0 ) {
+						vMap[gv] = int( canonVerts.size() );
+						canonVerts.push_back( gv );
+					}
+					canonLocalIdx.push_back( unsigned( vMap[gv] ) );
+				}
+			}
+			for ( unsigned int gv : canonVerts )
+				vMap[gv] = -1;
+
+			const HlodProtoInstance & inst0 = grp.instances[0];
+			const Vector3 p0( inst0.pos[0], inst0.pos[1], inst0.pos[2] );
+			const float invS0 = ( inst0.scale > 1e-6f ) ? ( 1.0f / inst0.scale ) : 1.0f;
+			protoCanonWorldArea += canonA;
+			protoTotalWorldArea += canonA;
+
+			for ( size_t k = 1; k < grp.instances.size(); k++ ) {
+				const HlodProtoInstance & instK = grp.instances[k];
+				const Vector3 pk( instK.pos[0], instK.pos[1], instK.pos[2] );
+				const float dS = instK.scale * invS0;
+				// Exact relative rotation dR = R_k * R_0^T (row-major 3x3)
+				float dR[9];
+				for ( int r = 0; r < 3; r++ ) {
+					for ( int c = 0; c < 3; c++ ) {
+						dR[r * 3 + c] = instK.rot[r * 3 + 0] * inst0.rot[c * 3 + 0]
+							+ instK.rot[r * 3 + 1] * inst0.rot[c * 3 + 1]
+							+ instK.rot[r * 3 + 2] * inst0.rot[c * 3 + 2];
+					}
+				}
+				auto mulDr = [&]( const Vector3 & v ) -> Vector3 {
+					return Vector3(
+						dR[0] * v[0] + dR[1] * v[1] + dR[2] * v[2],
+						dR[3] * v[0] + dR[4] * v[1] + dR[5] * v[2],
+						dR[6] * v[0] + dR[7] * v[1] + dR[8] * v[2] );
+				};
+				const unsigned int dstBaseV = unsigned( combined.pos.size() );
+				combined.pos.reserve( combined.pos.size() + canonVerts.size() );
+				combined.nrm.reserve( combined.nrm.size() + canonVerts.size() );
+				combined.tang.reserve( combined.tang.size() + canonVerts.size() );
+				combined.bitan.reserve( combined.bitan.size() + canonVerts.size() );
+				combined.uv.reserve( combined.uv.size() + canonVerts.size() );
+				for ( unsigned int gv : canonVerts ) {
+					const Vector3 rel = combined.pos[gv] - p0;
+					combined.pos.push_back( pk + mulDr( rel ) * dS );
+					Vector3 nn = mulDr( combined.nrm[gv] );
+					if ( nn.length() > 1e-6f ) nn.normalize();
+					Vector3 ntV = mulDr( combined.tang[gv] );
+					if ( ntV.length() > 1e-6f ) ntV.normalize();
+					Vector3 nbV = mulDr( combined.bitan[gv] );
+					if ( nbV.length() > 1e-6f ) nbV.normalize();
+					combined.nrm.push_back( nn );
+					combined.tang.push_back( ntV );
+					combined.bitan.push_back( nbV );
+					combined.uv.push_back( combined.uv[gv] ); // Exact shared atlas UV!
+				}
+				for ( unsigned int lIdx : canonLocalIdx )
+					combined.idx.push_back( dstBaseV + lIdx );
+				const size_t nAddT = canonLocalIdx.size() / 3;
+				for ( size_t tt = 0; tt < nAddT; tt++ ) {
+					triXespKeys.push_back( instK.xespKey );
+					triSrcClusterIds.push_back( int( ri ) );
+				}
+				protoStampedInsts++;
+				protoStampedTris += quint64( nAddT );
+				protoTotalWorldArea += canonA * double( dS ) * double( dS );
+			}
+		}
+	}
+	const double protoSavedUvPct = ( protoTotalWorldArea > 1.0 )
+		? ( 100.0 * ( 1.0 - protoCanonWorldArea / protoTotalWorldArea ) ) : 0.0;
 
 	const QString dPath = atlasBaseOut + QStringLiteral( "_d.dds" );
 	const QString nPath = atlasBaseOut + QStringLiteral( "_n.dds" );
@@ -8486,7 +8705,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( bakeDenoiseMs ).arg( bakeMetalPx ).arg( visStats.qtreeRectTiles )
 			.arg( bakeIsoHits ).arg( bakeBlendPx ).arg( totalSkirtWaterSkipped ).arg( useBc7BaseColor ? 1 : 0 ).arg( visStats.xatlasUpright )
 			.arg( bakeSkewClamped ).arg( emitPbrm ? 1 : 0 );
-		*reportOut += QString( " w147_adapt(ctx=%1 world_min=%2M world_med=%3M world_max=%4M chunk=%5M ratio=%6 rung=%7/%8 xa_rect=%9)" )
+		*reportOut += QString( " w147_adapt(ctx=%1 world_min=%2M world_med=%3M world_max=%4M chunk=%5M ratio=%6 rung=%7/%8 xa_rect=%9) w148_proto(groups=%10 insts=%11 stamped=%12 stamped_tris=%13 saved_uv_pct=%14%)" )
 			.arg( usedWorldCtx ? 1 : 0 )
 			.arg( ( worldDensity && worldDensity->valid ) ? worldDensity->worldMinArea * 1e-6 : 0.0, 0, 'f', 1 )
 			.arg( ( worldDensity && worldDensity->valid ) ? worldDensity->worldMedArea * 1e-6 : 0.0, 0, 'f', 1 )
@@ -8494,7 +8713,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( ( worldDensity && worldDensity->valid ) ? worldDensity->chunkArea * 1e-6 : 0.0, 0, 'f', 1 )
 			.arg( normRatio, 0, 'f', 3 )
 			.arg( chosenRung ).arg( maxRung )
-			.arg( visStats.xatlasRectTiles );
+			.arg( visStats.xatlasRectTiles )
+			.arg( protoActiveGroups ).arg( protoTotalInsts ).arg( protoStampedInsts ).arg( protoStampedTris )
+			.arg( protoSavedUvPct, 0, 'f', 1 );
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )

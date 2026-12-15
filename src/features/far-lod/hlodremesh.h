@@ -37,6 +37,25 @@ struct HlodWorldDensityCtx
 	int maxChunkY = 0;            //!< Grid Y of the densest chunk on the map (diagnostic)
 };
 
+/*! Wave 148: One placed instance of a shared-UV prototype (exact world coordinates & 3x3 rotation matrix). */
+struct HlodProtoInstance
+{
+	float pos[3] = { 0.0f, 0.0f, 0.0f };
+	float rot[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }; //!< row-major 3x3 Matrix::operator()(r, c)
+	float scale = 1.0f;
+	quint64 xespKey = 0; //!< (enableParent << 1) | enableOpposite
+};
+
+/*! Wave 148: Repeated Prop/Rock prototype whose canonical mesh is simplified, UV-packed, and self-baked ONCE
+ *  and stamped onto all N placed instances with shared atlas UVs & rotated world TBN (0 extra draw calls!). */
+struct HlodProtoGroup
+{
+	int protoId = -1;
+	quint8 category = 2; //!< 1 = rock, 2 = prop
+	float maxScale = 1.0f;
+	std::vector<HlodProtoInstance> instances; //!< instances[0] is the canonical placement emitted in pre-remesh BTO
+};
+
 /*! Options for the Wave 80 FO76-parity watertight outer-shell HLOD remesher
  *  and multi-threaded 3D BVH PBR atlas baker (`NifSkope -no-gui hlod-remesh`). */
 struct HlodRemeshOptions
@@ -75,7 +94,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	bool emitPbrm = false,
 	const std::vector<HlodBakeLight> & chunkLights = {},
 	float waterZ = -1e30f,
-	const HlodWorldDensityCtx * worldDensity = nullptr );
+	const HlodWorldDensityCtx * worldDensity = nullptr,
+	const std::vector<HlodProtoGroup> * protoGroups = nullptr );
 
 /*! CLI entry point for `NifSkope -no-gui hlod-remesh ...`. */
 int hlodRemeshCli( const QStringList & args );
