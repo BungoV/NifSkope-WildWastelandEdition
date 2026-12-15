@@ -263,12 +263,26 @@ void overlaySet( const std::uint32_t * bits, int w, int h, int strideWords, std:
 	for ( int y = 0; bits && y < h; y++ ) {
 		const std::uint32_t * row = bits + size_t( y ) * size_t( strideWords );
 		int a = 0;
+		while ( a + 1 < w ) {
+			std::uint64_t pair = 0;
+			std::memcpy( &pair, row + a, sizeof( pair ) );
+			if ( pair != 0 )
+				break;
+			a += 2;
+		}
 		while ( a < w && !row[a] )
 			a++;
 		if ( a == w )
 			continue;
 		int e = w - 1;
-		while ( !row[e] )
+		while ( e - 1 >= a ) {
+			std::uint64_t pair = 0;
+			std::memcpy( &pair, row + e - 1, sizeof( pair ) );
+			if ( pair != 0 )
+				break;
+			e -= 2;
+		}
+		while ( e > a && !row[e] )
 			e--;
 		x0 = std::min( x0, a );
 		x1 = std::max( x1, e );

@@ -71,6 +71,22 @@ struct DirectTransMesh
 	std::uint32_t indexCount = 0;
 };
 
+struct DirectMergedBind
+{
+	WwVkPresent::SpvBind b;
+	std::string baseName;
+	std::vector<std::string> indexedNames;
+	bool isGlobalUbo = false;
+	bool isSkinningUbo = false;
+	bool isVsOnly = false;
+	bool isRefrSrc = false;
+	bool isTexUnits = false;
+	bool isNormalLike = false;
+	bool isBaseLike = false;
+	bool isShadowCmp = false;
+	std::uint8_t defClamp = 3u;
+};
+
 struct DirectTwinLayout
 {
 	int twin = 0;
@@ -81,6 +97,7 @@ struct DirectTwinLayout
 	VkShaderModule psMod = VK_NULL_HANDLE;
 	WwVkPresent::SpvModule vm, pm;
 	std::vector<WwVkPresent::SpvBind> merged;
+	std::vector<DirectMergedBind> fastBinds;
 };
 
 struct DirectQueuedDraw
@@ -175,6 +192,12 @@ DirectState & directSt()
 {
 	static DirectState s;
 	return s;
+}
+
+std::uint64_t & directCacheGenCounter()
+{
+	static std::uint64_t gen = 1u;
+	return gen;
 }
 
 bool dmAllocBuf( VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
@@ -795,10 +818,58 @@ DirectTwinLayout * dmEnsureTwinLayout( int twin, std::string & why )
 	std::vector<VkDescriptorSetLayoutBinding> vkBinds;
 	for ( const auto & kv : byBind ) {
 		L.merged.push_back( kv.second );
+		DirectMergedBind fb {};
+		fb.b = kv.second;
+		const std::uint32_t cnt = std::max<std::uint32_t>( fb.b.count, 1u );
+		if ( fb.b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ) {
+			fb.isGlobalUbo = fb.b.name.find( "GlobalUniforms" ) != std::string::npos
+				|| fb.b.name.find( "globalUniforms" ) != std::string::npos;
+			fb.isSkinningUbo = fb.b.name.find( "skinning" ) != std::string::npos
+				|| fb.b.name.find( "Skinning" ) != std::string::npos
+				|| fb.b.name.find( "bone" ) != std::string::npos;
+			fb.isVsOnly = ( fb.b.stages & VK_SHADER_STAGE_VERTEX_BIT ) != 0
+				&& ( fb.b.stages & VK_SHADER_STAGE_FRAGMENT_BIT ) == 0;
+		} else if ( fb.b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ) {
+			fb.baseName = fb.b.name;
+			fb.indexedNames.resize( cnt );
+			for ( std::uint32_t ei = 0; ei < cnt; ei++ )
+				fb.indexedNames[ei] = fb.baseName + "[" + std::to_string( ei ) + "]";
+			fb.isRefrSrc = ( fb.baseName == "RefractionSrc" );
+			fb.isTexUnits = ( fb.baseName == "textureUnits" );
+			fb.isNormalLike = fb.baseName.find( "Normal" ) != std::string::npos
+				|| fb.baseName.find( "BacklightMap" ) != std::string::npos
+				|| fb.baseName.find( "InnerMap" ) != std::string::npos
+				|| fb.baseName.find( "LightMask" ) != std::string::npos;
+			fb.isBaseLike = fb.baseName.find( "Base" ) != std::string::npos
+				|| fb.baseName.find( "Diffuse" ) != std::string::npos
+				|| fb.baseName.find( "Rmaos" ) != std::string::npos
+				|| fb.baseName.find( "Spec" ) != std::string::npos
+				|| fb.baseName.find( "EnvironmentMap" ) != std::string::npos
+				|| fb.baseName.find( "bolt" ) != std::string::npos
+				|| fb.isTexUnits;
+		} else if ( fb.b.type == VK_DESCRIPTOR_TYPE_SAMPLER ) {
+			fb.isShadowCmp = fb.b.name.find( "Shadow" ) != std::string::npos
+				|| fb.b.name.find( "shadow" ) != std::string::npos
+				|| fb.b.name.find( "Csm" ) != std::string::npos
+				|| fb.b.name.find( "csm" ) != std::string::npos;
+			std::string base = fb.b.name;
+			if ( !base.empty() && base[0] == '_' )
+				base.erase( 0, 1 );
+			const std::string suf = "_sampler";
+			if ( base.size() > suf.size() && base.compare( base.size() - suf.size(), suf.size(), suf ) == 0 )
+				base.erase( base.size() - suf.size() );
+			fb.baseName = std::move( base );
+			fb.indexedNames.resize( cnt );
+			for ( std::uint32_t ei = 0; ei < cnt; ei++ )
+				fb.indexedNames[ei] = fb.baseName + "[" + std::to_string( ei ) + "]";
+			fb.isTexUnits = ( fb.baseName == "textureUnits" );
+			fb.defClamp = ( fb.baseName == "GreyscaleMap" || fb.baseName == "RefractionSrc" ) ? 0u : 3u;
+		}
+		L.fastBinds.push_back( std::move( fb ) );
 		VkDescriptorSetLayoutBinding kb {};
 		kb.binding = kv.second.binding;
 		kb.descriptorType = VkDescriptorType( kv.second.type );
-		kb.descriptorCount = std::max<std::uint32_t>( kv.second.count, 1u );
+		kb.descriptorCount = cnt;
 		kb.stageFlags = kv.second.stages;
 		vkBinds.push_back( kb );
 	}
@@ -1383,15 +1454,14 @@ bool dmRenderWorker( void *, std::string & why )
 		uboCursor += alignUp( data.size(), uboAlign );
 	};
 
-	auto samplerBaseName = []( const std::string & s ) -> std::string {
-		std::string r = s;
-		if ( !r.empty() && r[0] == '_' )
-			r.erase( 0, 1 );
-		const std::string suf = "_sampler";
-		if ( r.size() > suf.size() && r.compare( r.size() - suf.size(), suf.size(), suf ) == 0 )
-			r.erase( r.size() - suf.size() );
-		return r;
-	};
+	std::vector<VkDescriptorBufferInfo> bInfos;
+	std::vector<VkDescriptorImageInfo> iPool;
+	std::vector<std::pair<std::size_t, std::size_t>> iWriteIdx;
+	std::vector<VkWriteDescriptorSet> writes;
+	bInfos.reserve( 16 );
+	iPool.reserve( 64 );
+	iWriteIdx.reserve( 32 );
+	writes.reserve( 32 );
 
 	constexpr std::uint64_t kTransBit = 1ULL << 63;
 
@@ -1474,23 +1544,21 @@ bool dmRenderWorker( void *, std::string & why )
 		allocUboSlice( q.vsLooseData, vBuf, vOff, vRng );
 		allocUboSlice( q.psLooseData, pBuf, pOff, pRng );
 
-		std::vector<VkDescriptorBufferInfo> bInfos;
-		std::vector<std::vector<VkDescriptorImageInfo>> iArrays;
-		std::vector<VkWriteDescriptorSet> writes;
-		bInfos.reserve( L->merged.size() );
-		iArrays.reserve( L->merged.size() );
-		writes.reserve( L->merged.size() );
+		bInfos.clear();
+		iPool.clear();
+		iWriteIdx.clear();
+		writes.clear();
 
-		auto findTexBind = [&]( const std::string & want, std::uint32_t elem ) -> const WwVkPresent::DirectTexBind * {
-			const std::string indexed = want + "[" + std::to_string( elem ) + "]";
+		auto findTexBind = [&]( const DirectMergedBind & fb, std::uint32_t elem ) -> const WwVkPresent::DirectTexBind * {
+			const std::string & indexed = fb.indexedNames[elem];
 			for ( const auto & tb : q.desc.textures )
 				if ( tb.name == indexed )
 					return &tb;
 			if ( elem == 0 ) {
 				for ( const auto & tb : q.desc.textures )
-					if ( tb.name == want )
+					if ( tb.name == fb.baseName )
 						return &tb;
-				if ( want == "textureUnits" ) {
+				if ( fb.isTexUnits ) {
 					for ( const auto & tb : q.desc.textures )
 						if ( tb.name == "BaseMap" )
 							return &tb;
@@ -1499,7 +1567,8 @@ bool dmRenderWorker( void *, std::string & why )
 			return nullptr;
 		};
 
-		for ( const WwVkPresent::SpvBind & b : L->merged ) {
+		for ( const DirectMergedBind & fb : L->fastBinds ) {
+			const WwVkPresent::SpvBind & b = fb.b;
 			const std::uint32_t cnt = std::max<std::uint32_t>( b.count, 1u );
 			VkWriteDescriptorSet w { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 			w.dstSet = ds;
@@ -1510,14 +1579,14 @@ bool dmRenderWorker( void *, std::string & why )
 			if ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ) {
 				w.descriptorCount = 1;
 				VkDescriptorBufferInfo bi {};
-				if ( b.name.find( "GlobalUniforms" ) != std::string::npos || b.name.find( "globalUniforms" ) != std::string::npos ) {
+				if ( fb.isGlobalUbo ) {
 					bi = { gBuf, gOff, std::max<VkDeviceSize>( gRng, b.bytes ) };
-				} else if ( b.name.find( "skinning" ) != std::string::npos || b.name.find( "Skinning" ) != std::string::npos || b.name.find( "bone" ) != std::string::npos ) {
+				} else if ( fb.isSkinningUbo ) {
 					if ( bBuf == D.zeroBuf )
 						bi = { D.identBoneBuf, 0, 12288u };
 					else
 						bi = { bBuf, bOff, std::max<VkDeviceSize>( bRng, b.bytes ) };
-				} else if ( ( b.stages & VK_SHADER_STAGE_VERTEX_BIT ) && !( b.stages & VK_SHADER_STAGE_FRAGMENT_BIT ) ) {
+				} else if ( fb.isVsOnly ) {
 					bi = { vBuf, vOff, std::max<VkDeviceSize>( vRng, b.bytes ) };
 				} else {
 					bi = { pBuf, pOff, std::max<VkDeviceSize>( pRng, b.bytes ) };
@@ -1525,16 +1594,18 @@ bool dmRenderWorker( void *, std::string & why )
 				if ( bi.buffer == D.zeroBuf ) bi.range = std::min<VkDeviceSize>( std::max<VkDeviceSize>( b.bytes, 16u ), 65536u );
 				if ( bi.buffer == D.uboBuf && bi.offset + bi.range > D.uboCap )
 					bi.range = D.uboCap - bi.offset;
+				const std::size_t biOff = bInfos.size();
 				bInfos.push_back( bi );
-				w.pBufferInfo = &bInfos.back();
+				w.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>( biOff + 1u );
 				writes.push_back( w );
 			} else if ( b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ) {
-				std::vector<VkDescriptorImageInfo> arr( cnt );
+				const std::size_t poolOff = iPool.size();
+				iPool.resize( poolOff + cnt );
 				for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
 					VkImageView iv = VK_NULL_HANDLE;
-					if ( q.desc.needsRefractionCopy && b.name == "RefractionSrc" && D.refrCopy.view ) {
+					if ( q.desc.needsRefractionCopy && fb.isRefrSrc && D.refrCopy.view ) {
 						iv = D.refrCopy.view;
-					} else if ( const auto * tb = findTexBind( b.name, ei ) ) {
+					} else if ( const auto * tb = findTexBind( fb, ei ) ) {
 						auto tit = D.textures.find( tb->handle );
 						if ( tit != D.textures.end() && !b.arrayed && ( b.dim == 1 || b.dim == 3 )
 							&& tit->second.isCube == ( b.dim == 3 ) )
@@ -1544,38 +1615,28 @@ bool dmRenderWorker( void *, std::string & why )
 						if ( b.dim == 3 ) iv = b.arrayed ? D.fbGreyCubeArr.view : D.fbGreyCube.view;
 						else if ( b.dim == 2 ) iv = D.fbBlack3D.view;
 						else if ( b.arrayed ) iv = D.fbBlack2DArr.view;
-						else if ( b.name.find( "Normal" ) != std::string::npos || b.name.find( "BacklightMap" ) != std::string::npos
-							|| b.name.find( "InnerMap" ) != std::string::npos || b.name.find( "LightMask" ) != std::string::npos )
-							iv = D.fbFlatNrm.view;
-						else if ( b.name.find( "Base" ) != std::string::npos || b.name.find( "Diffuse" ) != std::string::npos
-							|| b.name.find( "Rmaos" ) != std::string::npos || b.name.find( "Spec" ) != std::string::npos
-							|| b.name.find( "EnvironmentMap" ) != std::string::npos || b.name.find( "bolt" ) != std::string::npos
-							|| b.name == "textureUnits" )
-							iv = D.fbWhite.view;
+						else if ( fb.isNormalLike ) iv = D.fbFlatNrm.view;
+						else if ( fb.isBaseLike ) iv = D.fbWhite.view;
 						else iv = D.fbBlack.view;
 					}
-					arr[ei] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+					iPool[poolOff + ei] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 				}
-				iArrays.push_back( std::move( arr ) );
-				w.pImageInfo = iArrays.back().data();
+				iWriteIdx.push_back( { writes.size(), poolOff } );
 				writes.push_back( w );
 			} else if ( b.type == VK_DESCRIPTOR_TYPE_SAMPLER ) {
-				const bool isCmp = b.name.find( "Shadow" ) != std::string::npos || b.name.find( "shadow" ) != std::string::npos
-					|| b.name.find( "Csm" ) != std::string::npos || b.name.find( "csm" ) != std::string::npos;
-				const std::string base = samplerBaseName( b.name );
-				std::vector<VkDescriptorImageInfo> arr( cnt );
+				const std::size_t poolOff = iPool.size();
+				iPool.resize( poolOff + cnt );
 				for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
 					VkSampler smp = D.smpCompare;
-					if ( !isCmp ) {
-						std::uint8_t mode = ( base == "GreyscaleMap" || base == "RefractionSrc" ) ? 0u : 3u;
-						if ( const auto * tb = findTexBind( base, ei ) )
+					if ( !fb.isShadowCmp ) {
+						std::uint8_t mode = fb.defClamp;
+						if ( const auto * tb = findTexBind( fb, ei ) )
 							mode = tb->clampMode < 6u ? tb->clampMode : 3u;
 						smp = D.smpWrap[mode];
 					}
-					arr[ei] = { smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+					iPool[poolOff + ei] = { smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
 				}
-				iArrays.push_back( std::move( arr ) );
-				w.pImageInfo = iArrays.back().data();
+				iWriteIdx.push_back( { writes.size(), poolOff } );
 				writes.push_back( w );
 			} else if ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ) {
 				w.descriptorCount = 1;
@@ -1584,6 +1645,13 @@ bool dmRenderWorker( void *, std::string & why )
 				writes.push_back( w );
 			}
 		}
+		// Resolve flat vector base pointers after all pushes (immune to reallocation)
+		for ( auto & w : writes ) {
+			if ( w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && w.pBufferInfo )
+				w.pBufferInfo = &bInfos[reinterpret_cast<std::uintptr_t>( w.pBufferInfo ) - 1u];
+		}
+		for ( const auto & iw : iWriteIdx )
+			writes[iw.first].pImageInfo = &iPool[iw.second];
 		if ( !writes.empty() )
 			v.vkUpdateDescriptorSets( v.dev, std::uint32_t( writes.size() ), writes.data(), 0, nullptr );
 
@@ -1790,6 +1858,7 @@ std::uint64_t directMeshTransient( const DirectMeshDesc & m, std::string & why )
 
 void directMeshFreeAll()
 {
+	directCacheGenCounter()++;
 	DirectState & D = directSt();
 	Vk & v = vk();
 	if ( !v.dev ) {
@@ -1824,6 +1893,7 @@ std::uint64_t directTexUpload( std::uint64_t hash, std::uint32_t vkFmt, int w, i
 
 void directTexFreeAll()
 {
+	directCacheGenCounter()++;
 	DirectState & D = directSt();
 	Vk & v = vk();
 	if ( !v.dev ) {
@@ -2020,6 +2090,12 @@ void directFree()
 		if ( D.drawCmd && v.pool ) v.vkFreeCommandBuffers( v.dev, v.pool, 1, &D.drawCmd );
 	}
 	D = DirectState {};
+	directCacheGenCounter()++;
+}
+
+std::uint64_t directCacheGen()
+{
+	return directCacheGenCounter();
 }
 
 }  // namespace WwVkPresent

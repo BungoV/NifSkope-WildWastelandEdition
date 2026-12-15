@@ -932,6 +932,7 @@ protected:
 	void dropEvent( QDropEvent * );
 	void focusOutEvent( QFocusEvent * ) override final;
 	bool event( QEvent * ) override;
+	bool nativeEvent( const QByteArray & eventType, void * message, qintptr * result ) override;
 	void keyPressEvent( QKeyEvent * ) override final;
 	void keyReleaseEvent( QKeyEvent * ) override final;
 	void mouseDoubleClickEvent( QMouseEvent * ) override final;
@@ -2047,6 +2048,10 @@ private:
 	std::uint64_t kbdState = 0;
 	bool flyResync = false;	// lane FLYFIX1: the next free-camera move only re-centres (focus or the cursor came back)
 	bool flyGrab = true;	// lane FLYFIX1: false only in the refocus gate (no cursor move, no activation)
+	bool flyRawInput = false;	// Wave 150C.3: Win32 WM_INPUT raw relative mouse active (zero warp resistance)
+	bool flyClipped = false;	// Wave 150C.3: Win32 ClipCursor confining hidden cursor to viewport while flying
+	void updateFlyRawInput( bool on );
+	void updateFlyClipCursor( bool on );
 	QPointF lastPos;
 	QPointF pressPos;
 	Vector3 mouseMov;

@@ -113,5 +113,7 @@ void directDraw( const DirectDraw & d );
 bool directEnd( std::string & why );
 void directFbsDrop();
 void directFree();
+//! Monotonic generation bumped whenever direct GPU mesh/texture caches are freed (directMeshFreeAll/directTexFreeAll/directFree)
+std::uint64_t directCacheGen();
 
 }  // namespace WwVkPresent

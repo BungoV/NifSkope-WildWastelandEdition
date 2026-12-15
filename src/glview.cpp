@@ -194,6 +194,24 @@ private:
 #include "harnesswindow.h"	// wwWorldClockLive: a harness keeps the old pacing
 
 // NOTE: The FPS define is a frame limiter,
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+#ifdef ERROR
+#undef ERROR
+#endif
+#endif
 //	NOT the guaranteed FPS in the viewport.
 //	Also the QTimer is integer milliseconds
 //	so 60 will give you 1000/60 = 16, not 16.666
@@ -466,6 +484,7 @@ GLView::GLView( QWindow * p )
 
 GLView::~GLView()
 {
+	updateFlyRawInput( false );
 	wwVkDirectSceneClearCache();
 	if ( glCtx && glCtx->isValid() ) {
 		auto	prvContext = pushGLContext();
@@ -4377,6 +4396,7 @@ void GLView::paintGL()
 			doCompile = 0;
 			postCompileRepaints = 2;
 			wwFrameShotsArmed = true;
+			wwPureClock.restart();
 		}
 
 		if ( doCenter ) {
@@ -5902,9 +5922,11 @@ void GLView::update()
 	if ( !isExposed() ) {
 		requestUpdate();
 	} else {
-		// work around 5 ms delay to update()
+		// work around 5 ms delay to update(); while flying, NormalEventPriority lets queued raw mouse /
+		// keyboard packets coalesce cleanly before painting instead of starving input
 		if ( !updatePending )
-			QCoreApplication::postEvent( this, new QEvent( QEvent::UpdateRequest ), Qt::HighEventPriority );
+			QCoreApplication::postEvent( this, new QEvent( QEvent::UpdateRequest ),
+				freeCamera ? Qt::NormalEventPriority : Qt::HighEventPriority );
 		updatePending = 10;
 	}
 }
@@ -5958,6 +5980,8 @@ void GLView::resizeEvent( QResizeEvent * e )
 	QWindow::resizeEvent( e );
 	double	p = devicePixelRatioF();
 	resizeGL( int( p * e->size().width() + 0.5 ), int( p * e->size().height() + 0.5 ) );
+	if ( freeCamera && flyGrab && flyClipped )
+		updateFlyClipCursor( true );
 	if ( isExposed() )
 		requestUpdate();
 }
@@ -7239,6 +7263,103 @@ bool GLView::escapeHasUse() const
 		|| ( editMode && !pickedElems.isEmpty() );
 }
 
+void GLView::updateFlyClipCursor( bool on )
+{
+#ifdef Q_OS_WIN
+	if ( on && freeCamera && flyGrab ) {
+		HWND hwnd = reinterpret_cast<HWND>( winId() );
+		if ( hwnd && IsWindow( hwnd ) ) {
+			RECT rc {};
+			if ( GetClientRect( hwnd, &rc ) && rc.right > rc.left && rc.bottom > rc.top ) {
+				MapWindowPoints( hwnd, nullptr, reinterpret_cast<POINT *>( &rc ), 2 );
+				if ( ClipCursor( &rc ) )
+					flyClipped = true;
+				return;
+			}
+		}
+	}
+	if ( flyClipped ) {
+		ClipCursor( nullptr );
+		flyClipped = false;
+	}
+#else
+	( void ) on;
+#endif
+}
+
+void GLView::updateFlyRawInput( bool on )
+{
+#ifdef Q_OS_WIN
+	if ( on && flyGrab ) {
+		HWND hwnd = reinterpret_cast<HWND>( winId() );
+		if ( hwnd && IsWindow( hwnd ) ) {
+			RAWINPUTDEVICE rid {};
+			rid.usUsagePage = 0x01;	// HID_USAGE_PAGE_GENERIC
+			rid.usUsage = 0x02;		// HID_USAGE_GENERIC_MOUSE
+			rid.dwFlags = 0;
+			rid.hwndTarget = hwnd;
+			if ( RegisterRawInputDevices( &rid, 1, sizeof( rid ) ) )
+				flyRawInput = true;
+		}
+		updateFlyClipCursor( true );
+		return;
+	}
+	updateFlyClipCursor( false );
+	if ( flyRawInput ) {
+		RAWINPUTDEVICE rid {};
+		rid.usUsagePage = 0x01;
+		rid.usUsage = 0x02;
+		rid.dwFlags = RIDEV_REMOVE;
+		rid.hwndTarget = nullptr;
+		RegisterRawInputDevices( &rid, 1, sizeof( rid ) );
+		flyRawInput = false;
+	}
+#else
+	( void ) on;
+#endif
+}
+
+bool GLView::nativeEvent( const QByteArray & eventType, void * message, qintptr * result )
+{
+#ifdef Q_OS_WIN
+	if ( freeCamera && flyGrab && flyRawInput && message && eventType == "windows_generic_MSG" ) {
+		const MSG * msg = static_cast<const MSG *>( message );
+		if ( msg->message == WM_INPUT ) {
+			UINT sz = 0;
+			if ( GetRawInputData( reinterpret_cast<HRAWINPUT>( msg->lParam ), RID_INPUT, nullptr, &sz, sizeof( RAWINPUTHEADER ) ) == 0 && sz > 0 ) {
+				std::uint8_t stackBuf[128];
+				std::vector<std::uint8_t> heapBuf;
+				std::uint8_t * ptr = stackBuf;
+				if ( sz > sizeof( stackBuf ) ) {
+					heapBuf.resize( sz );
+					ptr = heapBuf.data();
+				}
+				if ( GetRawInputData( reinterpret_cast<HRAWINPUT>( msg->lParam ), RID_INPUT, ptr, &sz, sizeof( RAWINPUTHEADER ) ) == sz ) {
+					const RAWINPUT * raw = reinterpret_cast<const RAWINPUT *>( ptr );
+					if ( raw->header.dwType == RIM_TYPEMOUSE ) {
+						if ( ( raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE ) != 0 ) {
+							// RDP / VM / absolute pointing device: release raw mouse hook so mouseMoveEvent takes over
+							updateFlyRawInput( false );
+							QCursor::setPos( mapToGlobal( QPoint( width() / 2, height() / 2 ) ) );
+						} else {
+							const LONG dx = raw->data.mouse.lLastX;
+							const LONG dy = raw->data.mouse.lLastY;
+							if ( dx != 0 || dy != 0 ) {
+								if ( !wwFlyResyncOnly( flyResync ) )
+									freeCameraLook( float( dy ) * 0.2f, float( dx ) * 0.2f );
+							}
+						}
+					}
+				}
+			}
+			// Always let DefWindowProc run on WM_INPUT per Win32 spec to release the input handle
+			return false;
+		}
+	}
+#endif
+	return QWindow::nativeEvent( eventType, message, result );
+}
+
 void GLView::setFreeCamera( bool on )
 {
 	if ( freeCamera == on )
@@ -7261,11 +7382,19 @@ void GLView::setFreeCamera( bool on )
 		// (tooltips, dock updates) must not stop WASD delivery
 		setKeyboardGrabEnabled( true );
 		setCursor( Qt::BlankCursor );	// FPS-style: hide cursor, show a crosshair
-		QCursor::setPos( mapToGlobal( QPoint( width() / 2, height() / 2 ) ) );
-		lastPos = QPointF( width() * 0.5, height() * 0.5 );
+		const QPoint center( width() / 2, height() / 2 );
+		if ( flyGrab ) {
+			QCursor::setPos( mapToGlobal( center ) );
+			updateFlyRawInput( true );
+		}
+		flyResync = false;
+		lastPos = QPointF( center );
 		emit gizmoStatus( tr( "Free camera: move the mouse to look, WASD to fly, Q/E down/up, hold Shift to speed up (Shift+F or Esc to exit)" ) );
 	} else {
+		updateFlyRawInput( false );
 		setKeyboardGrabEnabled( false );
+		if ( flyGrab )
+			QCursor::setPos( mapToGlobal( QPoint( width() / 2, height() / 2 ) ) );
 		if ( riggingWeightPaintBrushActive() ) {
 			riggingWeightPaintPos = QPointF( mapFromGlobal( QCursor::pos() ) );
 			setCursor( Qt::BlankCursor );
@@ -22997,14 +23126,27 @@ void GLView::focusOutEvent( QFocusEvent * )
 bool GLView::event( QEvent * e )
 {
 	switch ( e->type() ) {
-	case QEvent::FocusIn:
 	case QEvent::FocusOut:
-	case QEvent::WindowActivate:
 	case QEvent::WindowDeactivate:
+		flyResync = true;
+		mouseRot = Vector3();
+		updateFlyClipCursor( false );
+		break;
+	case QEvent::FocusIn:
+	case QEvent::WindowActivate:
+		flyResync = true;
+		mouseRot = Vector3();
+		if ( freeCamera && flyGrab && flyRawInput )
+			updateFlyClipCursor( true );
+		break;
 	case QEvent::Enter:
 	case QEvent::Leave:
 		flyResync = true;
 		mouseRot = Vector3();
+		break;
+	case QEvent::Move:
+		if ( freeCamera && flyGrab && flyClipped )
+			updateFlyClipCursor( true );
 		break;
 	case QEvent::UpdateRequest:
 		// Wave 150C: Vulkan flip-model swapchain (pure-Vulkan native or GL-interop hybrid), with GL SwapBuffers fallback
@@ -23798,23 +23940,27 @@ void GLView::mouseMoveEvent( QMouseEvent * event )
 	// Fly look has priority over every modal viewport tool. Weight Paint stays
 	// active underneath and resumes when fly mode exits.
 	if ( freeCamera ) {
-		if ( !isActive() && flyGrab )
-			requestActivate();	// regain key focus so WASD keeps working
-		QPointF c( width() * 0.5, height() * 0.5 );
+		if ( flyRawInput && flyGrab )
+			return;	// Win32 WM_INPUT drives zero-resistance raw look deltas (never fight with SetCursorPos)
+		// Fallback (non-Win32 / RDP / synthetic flycheck): use exact integer center so odd width/height never
+		// creates a -0.5 px warp-feedback pull loop, and filter synthetic SetCursorPos arrivals.
+		const QPoint center( width() / 2, height() / 2 );
+		const QPointF c( center );
 		auto p = getQMouseEventPosition( event );
 		// the first move after a refocus is where the cursor came back, not a look: re-centre only
 		if ( wwFlyResyncOnly( flyResync ) ) {
 			if ( flyGrab )
-				QCursor::setPos( mapToGlobal( QPoint( int( c.x() ), int( c.y() ) ) ) );
+				QCursor::setPos( mapToGlobal( center ) );
 			return;
 		}
+		if ( flyGrab && event->globalPosition().toPoint() == mapToGlobal( center ) )
+			return;
 		float ldx = float( p.x() - c.x() );
 		float ldy = float( p.y() - c.y() );
 		if ( ldx != 0.0f || ldy != 0.0f ) {
 			freeCameraLook( ldy * 0.2f, ldx * 0.2f );
 			if ( flyGrab )
-				QCursor::setPos( mapToGlobal( QPoint( int( c.x() ), int( c.y() ) ) ) );
-			update();
+				QCursor::setPos( mapToGlobal( center ) );
 		}
 		return;
 	}

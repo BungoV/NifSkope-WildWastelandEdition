@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -271,6 +272,12 @@ bool convertUncompressedDdsMipToRgba8( gli::format fmt, const void * src, int w,
 QHash<QString, std::uint64_t> & directTexPathCache()
 {
 	static QHash<QString, std::uint64_t> cache;
+	return cache;
+}
+
+std::unordered_set<std::uint64_t> & directMeshHandleCache()
+{
+	static std::unordered_set<std::uint64_t> cache;
 	return cache;
 }
 
@@ -725,7 +732,13 @@ std::uint64_t uploadShapeMesh( const Shape * sh, bool forceTransient, std::strin
 	h &= ~( 1ULL << 63 );
 	if ( !h )
 		h = 1ULL;
-	return WwVkPresent::directMeshUpload( h, desc, why );
+	auto & mcache = directMeshHandleCache();
+	if ( mcache.find( h ) != mcache.end() )
+		return h;
+	const std::uint64_t uploaded = WwVkPresent::directMeshUpload( h, desc, why );
+	if ( uploaded != 0u )
+		mcache.insert( uploaded );
+	return uploaded;
 }
 
 int pickDirectTwin( const Shape * sh )
@@ -1405,14 +1418,20 @@ void emitDirectSkybox( const Scene * scene, const NifSkopeOpenGLContext::GlobalU
 		-1.125f, -1.125f, -1.125f,   1.125f, -1.125f, -1.125f,  -1.125f,  1.125f, -1.125f,   1.125f,  1.125f, -1.125f,
 		-1.125f, -1.125f,  1.125f,   1.125f, -1.125f,  1.125f,  -1.125f,  1.125f,  1.125f,   1.125f,  1.125f,  1.125f
 	};
-	WwVkPresent::DirectMeshDesc desc;
-	desc.verts = kVerts;
-	desc.vertCount = 8u;
-	desc.indices = kIdx;
-	desc.indexCount = 36u;
-	const std::uint64_t mh = WwVkPresent::directMeshTransient( desc, why );
-	if ( mh == 0u )
-		return;
+	constexpr std::uint64_t kDirectSkyboxMeshHash = 0x534B59424F583031ULL;
+	auto & mcache = directMeshHandleCache();
+	std::uint64_t mh = kDirectSkyboxMeshHash;
+	if ( mcache.find( mh ) == mcache.end() ) {
+		WwVkPresent::DirectMeshDesc desc;
+		desc.verts = kVerts;
+		desc.vertCount = 8u;
+		desc.indices = kIdx;
+		desc.indexCount = 36u;
+		mh = WwVkPresent::directMeshUpload( kDirectSkyboxMeshHash, desc, why );
+		if ( mh == 0u )
+			return;
+		mcache.insert( mh );
+	}
 
 	const quint32 bsVersion = scene->nifModel->getBSVersion();
 	const bool doCube = scene->hasOption( Scene::DoCubeMapping ) && scene->hasOption( Scene::DoLighting );
@@ -1451,6 +1470,7 @@ void emitDirectSkybox( const Scene * scene, const NifSkopeOpenGLContext::GlobalU
 void wwVkDirectSceneClearCache()
 {
 	directTexPathCache().clear();
+	directMeshHandleCache().clear();
 	WwVkPresent::directTexFreeAll();
 	WwVkPresent::directMeshFreeAll();
 }
@@ -1463,6 +1483,13 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 	if ( !scene || !scene->nifModel ) {
 		why = "no active scene or NIF model";
 		return false;
+	}
+	static std::uint64_t sSeenDirectCacheGen = 0u;
+	const std::uint64_t curGen = WwVkPresent::directCacheGen();
+	if ( sSeenDirectCacheGen != curGen ) {
+		directTexPathCache().clear();
+		directMeshHandleCache().clear();
+		sSeenDirectCacheGen = curGen;
 	}
 
 	struct ShapeItem
