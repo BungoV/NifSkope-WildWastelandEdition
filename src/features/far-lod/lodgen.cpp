@@ -4747,7 +4747,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	QMap<quint32, QPair<QString, QVector<int>>> instanceGroups;
 	int objectIndex = 0;
 	int placed = 0, skippedNoLod = 0, cardsForMeshes = 0, cardsRefusedNotTree = 0;
-	int nearPromoted = 0, nearSizeSkipped = 0, nearUntexturedSkipped = 0, nearRoadDecalSkipped = 0, nearFoliageSkipped = 0, nearThinPropSkipped = 0, nearOpeningsKept = 0, nearDoorsKept = 0;
+	int nearPromoted = 0, nearSizeSkipped = 0, nearUntexturedSkipped = 0, nearRoadDecalSkipped = 0, nearFoliageSkipped = 0, nearThinPropSkipped = 0, nearSlenderSkipped = 0, nearSlenderBakeOnly = 0, nearOpeningsKept = 0, nearDoorsKept = 0;
 	int nearTreesLod4 = 0;
 	qint64 lod4QemIn = 0, lod4QemOut = 0;
 	int lod4DcTotal = 0, lod4DcLt2m2 = 0, lod4DcLt8m2 = 0, lod4DcCulledLt2m2 = 0;
@@ -5313,6 +5313,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		}
 		// Local bounds across ALL of a placement's shapes.
 		float localZMin = 3.4e38f, localZMax = -3.4e38f;
+		float localMin[3] = { 3.4e38f, 3.4e38f, 3.4e38f };
+		float localMax[3] = { -3.4e38f, -3.4e38f, -3.4e38f };
 		float localRadius = 0.0f, localMaxDist = 0.0f;
 		// The DRAWN top of this placement, in chunk-miniature units. Taken through the placement's own
 		// transform rather than from `localZMax` times the scale, because an ESM rotation is not always about
@@ -5329,6 +5331,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					continue;
 				if ( wantAoProbe )
 					probeZ = qMax( probeZ, ( xf * lp )[2] );
+				for ( int k = 0; k < 3; k++ ) {
+					localMin[k] = qMin( localMin[k], lp[k] );
+					localMax[k] = qMax( localMax[k], lp[k] );
+				}
 				localZMin = qMin( localZMin, lp[2] );
 				localZMax = qMax( localZMax, lp[2] );
 				localRadius = qMax( localRadius,
@@ -5337,6 +5343,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			}
 		}
 		const float localSpan = localZMax - localZMin;
+		bool isSlenderBakeOnly = false;
 		if ( usedNearFallback ) {
 			const float openingMinRad = ( dim >= 32 ) ? 192.0f : ( dim >= 16 ) ? 96.0f : 48.0f;
 			const float effectiveMinRad = usedNearTreeLod4 ? ( nearMinRadForDim * 0.5f )
@@ -5347,6 +5354,39 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			if ( !scaleOk || !radOk || !( localMaxDist * r.scale >= effectiveMinRad ) ) {
 				nearSizeSkipped++;
 				continue;
+			}
+			// Wave 146C: Universal geometric sub-voxel slender-rod routing at LOD8+ — catches thin pipes,
+			// lightning rods, poles & conduits (2 cross-section axes <= 1.6x voxelSize and aspect >= 4.5:1)
+			// while excluding structural building shell corners/walls/trims (e.g. BldgShellBrickCor01).
+			// At LOD8/16, routes into obj-bakeonly (0 shell tris -> zero voxel roof spikes, while wall-mounted
+			// conduits/drainpipes automatically bake into the building facade texture!); at LOD32, skips cleanly.
+			if ( lodLevel >= 1 && !isBakeOnlyModel && !isDoorBase && localMax[0] >= localMin[0] ) {
+				QString mlSl = model.toLower();
+				mlSl.replace( QChar( '/' ), QChar( '\\' ) );
+				const bool isStructuralShell = mlSl.contains( QLatin1String( "\\shell\\" ) )
+					|| mlSl.contains( QLatin1String( "corner" ) )
+					|| mlSl.contains( QLatin1String( "brickcor" ) )
+					|| mlSl.contains( QLatin1String( "wall" ) )
+					|| mlSl.contains( QLatin1String( "trim" ) );
+				if ( !isStructuralShell ) {
+					float ex[3] = {
+						( localMax[0] - localMin[0] ) * r.scale,
+						( localMax[1] - localMin[1] ) * r.scale,
+						( localMax[2] - localMin[2] ) * r.scale
+					};
+					if ( ex[0] > ex[1] ) std::swap( ex[0], ex[1] );
+					if ( ex[1] > ex[2] ) std::swap( ex[1], ex[2] );
+					if ( ex[0] > ex[1] ) std::swap( ex[0], ex[1] );
+					const float voxSz = ( dim >= 32 ) ? 48.0f : ( dim >= 16 ) ? 26.0f : 18.0f;
+					if ( ex[1] <= voxSz * 1.6f && ex[2] >= ex[1] * 4.5f ) {
+						if ( isLod32 ) {
+							nearSlenderSkipped++;
+							continue;
+						}
+						isSlenderBakeOnly = true;
+						nearSlenderBakeOnly++;
+					}
+				}
 			}
 			if ( isOpening && localMaxDist * r.scale < nearMinRadForDim )
 				nearOpeningsKept++;
@@ -5463,7 +5503,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			const float shapeG2pScale = ( shapeG2p && base.hasColorRemap && s.g2pScale == 1.0f )
 				? base.colorRemap : s.g2pScale;
 			const bool shapeBakeOnly = opts.hlodFromNear && lodLevel >= 1
-				&& ( isBakeOnlyModel || isBakeOnlySubShape( s.matName ) || isBakeOnlySubShape( s.tex0 )
+				&& ( isBakeOnlyModel || isSlenderBakeOnly || isBakeOnlySubShape( s.matName ) || isBakeOnlySubShape( s.tex0 )
 					|| isBakeOnlySubShape( s.nearFacts.name ) );
 			const QString shapeCat = ( opts.hlodFromNear && lodLevel >= 1 )
 				? ( shapeBakeOnly ? QStringLiteral( "bakeonly" )
@@ -6066,9 +6106,9 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		if ( cardsForMeshes )
 			*error += QString( "; %1 placements on cards in place of their ring's mesh" ).arg( cardsForMeshes );
 		if ( opts.hlodFromNear ) {
-			*error += QString( "; hlod-from-near: %1 promoted (%2 openings kept, doors=%3), %4 small skipped (minR=%5), %6 untextured/FX skipped, %7 road/sidewalk decals skipped, %8 foliage/plants skipped, %9 thin props skipped" )
+			*error += QString( "; hlod-from-near: %1 promoted (%2 openings kept, doors=%3), %4 small skipped (minR=%5), %6 untextured/FX skipped, %7 road/sidewalk decals skipped, %8 foliage/plants skipped, %9 thin props skipped, %10 slender rods bake-only (%11 lod32 skipped)" )
 				.arg( nearPromoted ).arg( nearOpeningsKept ).arg( nearDoorsKept ).arg( nearSizeSkipped ).arg( double( nearMinRadForDim ), 0, 'f', 0 )
-				.arg( nearUntexturedSkipped ).arg( nearRoadDecalSkipped ).arg( nearFoliageSkipped ).arg( nearThinPropSkipped );
+				.arg( nearUntexturedSkipped ).arg( nearRoadDecalSkipped ).arg( nearFoliageSkipped ).arg( nearThinPropSkipped ).arg( nearSlenderBakeOnly ).arg( nearSlenderSkipped );
 			if ( lodLevel == 0 ) {
 				const double qemCut = ( lod4QemIn > 0 ) ? ( 100.0 * double( lod4QemIn - lod4QemOut ) / double( lod4QemIn ) ) : 0.0;
 				*error += QString( "; lod4_qem(in=%1 out=%2 -%3%)" )
