@@ -10,12 +10,13 @@
 
 namespace WwBl
 {
-/* The opaque twins' switch: WW_VKOBJ_SHADE unset follows the Vulkan view (WW_VKVIEW=1), as WW_VKOBJ_TEX does; "0" forces
- * them off, "1" on. Before VKFLIGHT5 only "1" turned them on, so the flight's Vulkan view drew every opaque shape on GL. */
+/* The opaque twins' switch: WW_VKOBJ_SHADE unset follows the Vulkan view (default ON unless WW_VKVIEW=0), as WW_VKOBJ_TEX
+ * does; "0" forces them off, "1" on. */
 inline bool shadeWanted( const char * shade, const char * view )
 {
 	auto one = []( const char * v ) { return v && v[0] == '1' && !v[1]; };
-	return shade && *shade ? one( shade ) : one( view );
+	auto zero = []( const char * v ) { return v && v[0] == '0' && !v[1]; };
+	return shade && *shade ? one( shade ) : !zero( view );
 }
 
 /* bungo 11-16: every GL draw in the Vulkan view is a bug. The GL draw calls of the passes with no route of their own,

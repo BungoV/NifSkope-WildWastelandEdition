@@ -778,6 +778,8 @@ void Node::drawSelection() const
 
 void Node::drawVertexSelection( qsizetype numVerts, int i )
 {
+	if ( scene->vkEdOvlActive && !scene->selecting )
+		return;
 	glDepthFunc( GL_LEQUAL );
 
 	scene->setGLColor( scene->wireframeColor );
@@ -796,6 +798,8 @@ void Node::drawVertexSelection( qsizetype numVerts, int i )
 
 void Node::drawTriangleSelection( const QVector<Triangle> & triangles, int i, int n, int startVertex, int endVertex )
 {
+	if ( scene->vkEdOvlActive && !scene->selecting )
+		return;
 	if ( i < 0 || i >= triangles.size() || n < 1 )
 		return;
 

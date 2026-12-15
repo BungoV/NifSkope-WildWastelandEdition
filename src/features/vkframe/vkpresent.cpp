@@ -11,6 +11,9 @@
 #include <windows.h>
 
 #include "features/vkframe/vkpresent.h"
+#include "features/vkframe/vkedovl.h"   // Wave 150B: pure-Vulkan 3D editor overlays (vkedovl.inc)
+#include "features/vkframe/vkpick.h"    // Wave 150B.2: pure-Vulkan R32_UINT picking (vkpick.inc)
+#include "features/gi/vkasyncrule.h"  // Wave 150B: unified device async compute family pick (pure header, no Qt/GL)
 #include "features/vkframe/vkobjtex.h"  // lane VKOBJ3: shutdown() lets the cache's BC twins go
 #include "features/vkframe/vkobjpipe.h"  // lane VKOBJ4: shutdown() frees the bl twins' pipelines
 #include "features/vkframe/csmpoolcap.h"  // lane CRASH1116: the cascades' mesh pool sizes
@@ -162,6 +165,7 @@ struct Gl
 	void( WINAPI * disable )( GLenum ) = nullptr;
 	unsigned char( WINAPI * isEnabled )( GLenum ) = nullptr;
 	void( WINAPI * flush )() = nullptr;
+	void( WINAPI * finish )() = nullptr;
 	void( WINAPI * genTextures )( GLsizei, GLuint * ) = nullptr;
 	void( WINAPI * deleteTextures )( GLsizei, const GLuint * ) = nullptr;
 	void( WINAPI * bindTexture )( GLenum, GLuint ) = nullptr;
@@ -218,6 +222,7 @@ bool loadGl( Gl & g, WwVkPresent::GlProc gp, std::string & why )
 	load( g.disable, gp, "glDisable" );
 	load( g.isEnabled, gp, "glIsEnabled" );
 	load( g.flush, gp, "glFlush" );
+	load( g.finish, gp, "glFinish" );
 	load( g.genTextures, gp, "glGenTextures" );
 	load( g.deleteTextures, gp, "glDeleteTextures" );
 	load( g.bindTexture, gp, "glBindTexture" );
@@ -273,6 +278,16 @@ struct Vk
 	VkDevice dev = VK_NULL_HANDLE;
 	VkQueue queue = VK_NULL_HANDLE;
 	std::uint32_t family = UINT32_MAX;
+	// Wave 150B: unified Vulkan 1.2 device (graphics+present + async compute + RT ray query)
+	VkQueue computeQueue = VK_NULL_HANDLE;
+	std::uint32_t computeFamily = UINT32_MAX;
+	bool computeAsync = false;
+	bool rt = false;
+	bool hasSwapchain = false;
+	bool win32Share = false;
+	std::uint64_t scratchAlign = 256;
+	std::string deviceName;
+	std::string queueWhy;
 	std::uint8_t uuid[VK_UUID_SIZE] = {};
 	std::uint8_t driverUuid[VK_UUID_SIZE] = {};  // lane VKFAR3: a Vulkan-to-Vulkan import matches device AND driver
 	VkPhysicalDeviceMemoryProperties mem {};
@@ -388,8 +403,10 @@ struct ViewSlot
 {
 	VkImage color = VK_NULL_HANDLE, ds = VK_NULL_HANDLE;
 	VkDeviceMemory colorMem = VK_NULL_HANDLE, dsMem = VK_NULL_HANDLE;
+	VkImageView colorView = VK_NULL_HANDLE, dsView = VK_NULL_HANDLE, depthView = VK_NULL_HANDLE;  // Wave 150B: borrowed into shareds() for Single-NIF
 	GLuint colorTex = 0, dsTex = 0, colorObj = 0, dsObj = 0;
 	int reader = -1;  // the present ring slot that read it last (-1: none yet)
+	bool resolved = false;  // Wave 150B.2: true once vkPart() submitted resolve/copy+HUD into ch().slot[reader].img for this draw
 };
 
 struct View
@@ -400,6 +417,7 @@ struct View
 	ViewSlot slot[kViewSlots];
 	std::uint64_t frame = 0;
 	int cur = -1;            // drawn this frame, not yet presented
+	int lastSlot = -1;       // Wave 150B: most recently begun slot (kept after present() for readViewFrame)
 	double mb = 0.0, makeMs = 0.0;
 	int busy = 0;            // views whose last present was still running when GL wanted them (since the last take)
 	double waitMs = 0.0;
@@ -499,10 +517,14 @@ bool glUuid( std::uint8_t out[VK_UUID_SIZE] )
 	return true;
 }
 
-bool makeDevice( std::string & why )
+bool makeDevice( std::string & why, bool headless = false, bool wantAsync = true )
 {
 	Vk & v = vk();
 	if ( v.tried ) {
+		if ( v.ok && !headless && ( !v.hasSwapchain || !v.win32Share ) ) {
+			why = "the device lacks swapchain / win32 export entry points";
+			return false;
+		}
 		why = v.why;
 		return v.ok;
 	}
@@ -520,15 +542,21 @@ bool makeDevice( std::string & why )
 		return fail( "vulkan-1.dll has no vkGetInstanceProcAddr" );
 	v.vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>( v.vkGetInstanceProcAddr( nullptr, "vkCreateInstance" ) );
 	VkApplicationInfo app { VK_STRUCTURE_TYPE_APPLICATION_INFO };
-	app.pApplicationName = "NifSkope WW present";
+	app.pApplicationName = "NifSkope WW";
 	app.apiVersion = VK_API_VERSION_1_2;
 	const char * iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
 	VkInstanceCreateInfo ici { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	ici.pApplicationInfo = &app;
 	ici.enabledExtensionCount = 2;
 	ici.ppEnabledExtensionNames = iext;
-	if ( !v.vkCreateInstance || v.vkCreateInstance( &ici, nullptr, &v.inst ) != VK_SUCCESS )
-		return fail( "vkCreateInstance (surface + win32 surface) failed" );
+	if ( !v.vkCreateInstance || v.vkCreateInstance( &ici, nullptr, &v.inst ) != VK_SUCCESS ) {
+		if ( !headless )
+			return fail( "vkCreateInstance (surface + win32 surface) failed" );
+		ici.enabledExtensionCount = 0;
+		ici.ppEnabledExtensionNames = nullptr;
+		if ( !v.vkCreateInstance || v.vkCreateInstance( &ici, nullptr, &v.inst ) != VK_SUCCESS )
+			return fail( "vkCreateInstance failed" );
+	}
 #define LI( fn ) v.fn = reinterpret_cast<PFN_##fn>( v.vkGetInstanceProcAddr( v.inst, #fn ) )
 	LI( vkEnumeratePhysicalDevices ); LI( vkGetPhysicalDeviceProperties2 ); LI( vkGetPhysicalDeviceQueueFamilyProperties );
 	LI( vkGetPhysicalDeviceMemoryProperties ); LI( vkGetPhysicalDeviceFormatProperties ); LI( vkCreateDevice ); LI( vkGetDeviceProcAddr );
@@ -539,27 +567,70 @@ bool makeDevice( std::string & why )
 	LI( vkEnumerateDeviceExtensionProperties ); LI( vkGetPhysicalDeviceFeatures2 );
 #undef LI
 	std::uint8_t want[VK_UUID_SIZE] = {};
-	const bool haveUuid = glUuid( want );
+	const bool haveUuid = !headless && gl().ok && glUuid( want );
 	std::uint32_t n = 0;
 	v.vkEnumeratePhysicalDevices( v.inst, &n, nullptr );
 	std::vector<VkPhysicalDevice> pds( n );
-	v.vkEnumeratePhysicalDevices( v.inst, &n, pds.data() );
+	if ( n )
+		v.vkEnumeratePhysicalDevices( v.inst, &n, pds.data() );
+	auto hasExtName = []( const std::vector<VkExtensionProperties> & ep, const char * name ) {
+		for ( const VkExtensionProperties & e : ep )
+			if ( std::strcmp( e.extensionName, name ) == 0 )
+				return true;
+		return false;
+	};
+	int bestScore = -1;
 	for ( VkPhysicalDevice p : pds ) {
 		VkPhysicalDeviceIDProperties id { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
 		VkPhysicalDeviceProperties2 pp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
 		pp.pNext = &id;
 		v.vkGetPhysicalDeviceProperties2( p, &pp );
-		const bool match = haveUuid ? std::memcmp( id.deviceUUID, want, VK_UUID_SIZE ) == 0
-		                            : pp.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-		if ( match && pp.properties.apiVersion >= VK_API_VERSION_1_1 ) {
+		if ( pp.properties.apiVersion < VK_API_VERSION_1_1 )
+			continue;
+		if ( haveUuid ) {
+			if ( std::memcmp( id.deviceUUID, want, VK_UUID_SIZE ) != 0 )
+				continue;
 			v.phys = p;
+			v.deviceName = pp.properties.deviceName;
 			std::memcpy( v.uuid, id.deviceUUID, VK_UUID_SIZE );
 			std::memcpy( v.driverUuid, id.driverUUID, VK_UUID_SIZE );
 			break;
 		}
+		// Headless or no GL UUID: score matching bakert.cpp ((rt ? 4 : 0) + (discrete ? 2 : 0) + (integrated ? 1 : 0))
+		bool rtCand = false;
+		if ( pp.properties.apiVersion >= VK_API_VERSION_1_2 && v.vkEnumerateDeviceExtensionProperties && v.vkGetPhysicalDeviceFeatures2 ) {
+			std::uint32_t ne = 0;
+			v.vkEnumerateDeviceExtensionProperties( p, nullptr, &ne, nullptr );
+			std::vector<VkExtensionProperties> ep( ne );
+			if ( ne )
+				v.vkEnumerateDeviceExtensionProperties( p, nullptr, &ne, ep.data() );
+			const bool rtExts = hasExtName( ep, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME )
+				&& hasExtName( ep, VK_KHR_RAY_QUERY_EXTENSION_NAME )
+				&& hasExtName( ep, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME );
+			if ( rtExts ) {
+				VkPhysicalDeviceRayQueryFeaturesKHR rq { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+				VkPhysicalDeviceAccelerationStructureFeaturesKHR as { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+				VkPhysicalDeviceVulkan12Features v12q { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+				v12q.pNext = &as;
+				as.pNext = &rq;
+				VkPhysicalDeviceFeatures2 f2 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+				f2.pNext = &v12q;
+				v.vkGetPhysicalDeviceFeatures2( p, &f2 );
+				rtCand = rq.rayQuery == VK_TRUE && as.accelerationStructure == VK_TRUE && v12q.bufferDeviceAddress == VK_TRUE;
+			}
+		}
+		const int score = ( rtCand ? 4 : 0 ) + ( pp.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 0 )
+			+ ( pp.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0 );
+		if ( score > bestScore ) {
+			bestScore = score;
+			v.phys = p;
+			v.deviceName = pp.properties.deviceName;
+			std::memcpy( v.uuid, id.deviceUUID, VK_UUID_SIZE );
+			std::memcpy( v.driverUuid, id.driverUUID, VK_UUID_SIZE );
+		}
 	}
 	if ( !v.phys )
-		return fail( "no Vulkan device on GL's GPU (device UUID)" );
+		return fail( haveUuid ? "no Vulkan device on GL's GPU (device UUID)" : "no Vulkan 1.1+ GPU" );
 	v.vkGetPhysicalDeviceMemoryProperties( v.phys, &v.mem );
 	std::uint32_t nq = 0;
 	v.vkGetPhysicalDeviceQueueFamilyProperties( v.phys, &nq, nullptr );
@@ -568,16 +639,51 @@ bool makeDevice( std::string & why )
 	for ( std::uint32_t i = 0; i < nq && v.family == UINT32_MAX; i++ )
 		if ( qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT )	// the blit needs a graphics queue; the present support is asked per surface
 			v.family = i;
-	if ( v.family == UINT32_MAX )
-		return fail( "no graphics queue family" );
-	const float prio = 1.0f;
-	VkDeviceQueueCreateInfo qi { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-	qi.queueFamilyIndex = v.family;
-	qi.queueCount = 1;
-	qi.pQueuePriorities = &prio;
-	std::vector<const char *> dext = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-		VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME };
+	if ( v.family == UINT32_MAX ) {
+		if ( headless ) {
+			for ( std::uint32_t i = 0; i < nq && v.family == UINT32_MAX; i++ )
+				if ( qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT )
+					v.family = i;
+		}
+		if ( v.family == UINT32_MAX )
+			return fail( "no graphics / compute queue family" );
+	}
+	// Wave 150B: pick dedicated async compute family (matching bakert.cpp / vkasyncrule.h)
+	{
+		std::vector<std::uint32_t> fl( nq ), ts( nq );
+		for ( std::uint32_t k = 0; k < nq; k++ ) {
+			fl[k] = qf[k].queueFlags;
+			ts[k] = qf[k].timestampValidBits;
+		}
+		const char * ar = std::getenv( "WW_VKASYNC_RED" );
+		const vkasync::Pick pk = vkasync::pickFamily( fl.data(), ts.data(), nq, wantAsync, ar && !std::strcmp( ar, "1" ) );
+		v.computeFamily = pk.family >= 0 ? std::uint32_t( pk.family ) : v.family;
+		v.computeAsync = pk.why == vkasync::Why::Async;
+		v.queueWhy = vkasync::whyText( pk.why );
+	}
+	const float prios[2] = { 1.0f, 1.0f };
+	VkDeviceQueueCreateInfo qis[2] = {
+		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO },
+		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO }
+	};
+	std::uint32_t qciCount = 1;
+	bool secondOnSameFamily = false;
+	qis[0].queueFamilyIndex = v.family;
+	qis[0].queueCount = 1;
+	qis[0].pQueuePriorities = prios;
+	if ( v.computeFamily != v.family ) {
+		qis[1].queueFamilyIndex = v.computeFamily;
+		qis[1].queueCount = 1;
+		qis[1].pQueuePriorities = prios;
+		qciCount = 2;
+	} else if ( qf[v.family].queueCount >= 2 ) {
+		qis[0].queueCount = 2;
+		secondOnSameFamily = true;
+	}
+
+	std::vector<const char *> dext;
 	bool hasSampleLoc = false;
+	bool hasRtExts = false;
 	// lane VKOBJ1: depth clip control when offered (the objects' prepass refuses without it)
 	VkPhysicalDeviceDepthClipControlFeaturesEXT clipFeat { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT };
 	if ( v.vkEnumerateDeviceExtensionProperties && v.vkGetPhysicalDeviceFeatures2 ) {
@@ -585,12 +691,23 @@ bool makeDevice( std::string & why )
 		v.vkEnumerateDeviceExtensionProperties( v.phys, nullptr, &ne, nullptr );
 		std::vector<VkExtensionProperties> ep( ne );
 		v.vkEnumerateDeviceExtensionProperties( v.phys, nullptr, &ne, ep.data() );
-		bool has = false, budget = false;
-		for ( const VkExtensionProperties & e : ep ) {
-			has = has || std::strcmp( e.extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME ) == 0;
-			hasSampleLoc = hasSampleLoc || std::strcmp( e.extensionName, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME ) == 0;
-			budget = budget || std::strcmp( e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME ) == 0;
+		v.hasSwapchain = hasExtName( ep, VK_KHR_SWAPCHAIN_EXTENSION_NAME );
+		v.win32Share = hasExtName( ep, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME )
+			&& hasExtName( ep, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME );
+		if ( v.hasSwapchain )
+			dext.push_back( VK_KHR_SWAPCHAIN_EXTENSION_NAME );
+		if ( v.win32Share ) {
+			dext.push_back( VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME );
+			dext.push_back( VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME );
 		}
+		if ( !headless && ( !v.hasSwapchain || !v.win32Share ) )
+			return fail( "the GPU lacks swapchain / win32 external memory / semaphore extensions" );
+		const bool has = hasExtName( ep, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME );
+		hasSampleLoc = hasExtName( ep, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME );
+		const bool budget = hasExtName( ep, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME );
+		hasRtExts = hasExtName( ep, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME )
+			&& hasExtName( ep, VK_KHR_RAY_QUERY_EXTENSION_NAME )
+			&& hasExtName( ep, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME );
 		if ( budget )  // lane VKOBJ4 item 2: the bloom chain's frame checks the heap's budget (vkframe.cpp makeFrame)
 			dext.push_back( VK_EXT_MEMORY_BUDGET_EXTENSION_NAME );
 		if ( has ) {
@@ -599,6 +716,12 @@ bool makeDevice( std::string & why )
 			v.vkGetPhysicalDeviceFeatures2( v.phys, &f2 );
 			v.clipControl = clipFeat.depthClipControl == VK_TRUE;
 		}
+	} else {
+		v.hasSwapchain = true;
+		v.win32Share = true;
+		dext.push_back( VK_KHR_SWAPCHAIN_EXTENSION_NAME );
+		dext.push_back( VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME );
+		dext.push_back( VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME );
 	}
 	if ( v.clipControl )
 		dext.push_back( VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME );
@@ -636,37 +759,56 @@ bool makeDevice( std::string & why )
 	v.depthClamp = offered.depthClamp == VK_TRUE;
 	en.independentBlend = offered.independentBlend;
 	v.independentBlend = offered.independentBlend == VK_TRUE;
-	// lane VKOBJ2: descriptor indexing + draw parameters for the bindless maps (Vulkan 1.2 core structs; the table refuses
-	// without them), GL's anisotropic filtering for their samplers
+	// lane VKOBJ2: descriptor indexing + draw parameters for the bindless maps, GL's anisotropic filtering
 	en.samplerAnisotropy = offered.samplerAnisotropy;
 	v.anisotropy = offered.samplerAnisotropy == VK_TRUE;
 	en.tessellationShader = offered.tessellationShader;  // lane VKWATER2: the water's tessellated twin
 	v.tess = offered.tessellationShader == VK_TRUE;
-	VkPhysicalDeviceDescriptorIndexingFeatures ixEn { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
-	VkPhysicalDeviceShaderDrawParametersFeatures dpEn { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES };
+	// Wave 150B: wireframe / grid / overlay line rendering
+	en.fillModeNonSolid = offered.fillModeNonSolid;
+	en.wideLines = offered.wideLines;
+
+	// Wave 150B: consolidate Vulkan 1.2 core features (descriptorIndexing + bufferDeviceAddress) into ONE
+	// VkPhysicalDeviceVulkan12Features struct (Vulkan 1.2 forbids mixing it with separate 1.2 feature structs);
+	// shaderDrawParameters is a Vulkan 1.1 feature struct so chaining it alongside Vulkan12Features is spec-legal.
+	VkPhysicalDeviceVulkan12Features v12En { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+	VkPhysicalDeviceShaderDrawParametersFeatures sdpEn { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES };
+	VkPhysicalDeviceAccelerationStructureFeaturesKHR asEn { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+	VkPhysicalDeviceRayQueryFeaturesKHR rqEn { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+	bool enableV12 = false;
 	{
 		VkPhysicalDeviceProperties2 pp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
 		v.vkGetPhysicalDeviceProperties2( v.phys, &pp );
 		v.maxAniso = pp.properties.limits.maxSamplerAnisotropy;
 		v.tsPeriod = pp.properties.limits.timestampComputeAndGraphics ? pp.properties.limits.timestampPeriod : 0.0f;
 		if ( pp.properties.apiVersion >= VK_API_VERSION_1_2 && v.vkGetPhysicalDeviceFeatures2 ) {
-			VkPhysicalDeviceDescriptorIndexingFeatures ix { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
-			VkPhysicalDeviceShaderDrawParametersFeatures dp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES };
-			ix.pNext = &dp;
+			VkPhysicalDeviceVulkan12Features v12Q { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+			VkPhysicalDeviceShaderDrawParametersFeatures sdpQ { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES };
+			VkPhysicalDeviceAccelerationStructureFeaturesKHR asQ { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+			VkPhysicalDeviceRayQueryFeaturesKHR rqQ { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+			v12Q.pNext = &sdpQ;
+			if ( hasRtExts ) {
+				sdpQ.pNext = &asQ;
+				asQ.pNext = &rqQ;
+			}
 			VkPhysicalDeviceFeatures2 f2 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-			f2.pNext = &ix;
+			f2.pNext = &v12Q;
 			v.vkGetPhysicalDeviceFeatures2( v.phys, &f2 );
 			VkPhysicalDeviceDescriptorIndexingProperties ixp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES };
+			VkPhysicalDeviceAccelerationStructurePropertiesKHR asp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR };
 			pp.pNext = &ixp;
+			if ( hasRtExts )
+				ixp.pNext = &asp;
 			v.vkGetPhysicalDeviceProperties2( v.phys, &pp );
-			v.drawParams = dp.shaderDrawParameters == VK_TRUE;
-			dpEn.shaderDrawParameters = dp.shaderDrawParameters;
-			v.descIndexing = ix.runtimeDescriptorArray && ix.shaderSampledImageArrayNonUniformIndexing && ix.descriptorBindingPartiallyBound
-				&& ix.descriptorBindingSampledImageUpdateAfterBind && ix.descriptorBindingUpdateUnusedWhilePending;
+			v.drawParams = sdpQ.shaderDrawParameters == VK_TRUE;
+			sdpEn.shaderDrawParameters = sdpQ.shaderDrawParameters;
+			v.descIndexing = v12Q.runtimeDescriptorArray && v12Q.shaderSampledImageArrayNonUniformIndexing
+				&& v12Q.descriptorBindingPartiallyBound && v12Q.descriptorBindingSampledImageUpdateAfterBind
+				&& v12Q.descriptorBindingUpdateUnusedWhilePending;
 			if ( v.descIndexing ) {
-				ixEn.runtimeDescriptorArray = ixEn.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-				ixEn.descriptorBindingPartiallyBound = ixEn.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-				ixEn.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+				v12En.runtimeDescriptorArray = v12En.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+				v12En.descriptorBindingPartiallyBound = v12En.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+				v12En.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
 				v.blSamplerCap = std::min( { ixp.maxDescriptorSetUpdateAfterBindSamplers, ixp.maxPerStageDescriptorUpdateAfterBindSamplers, 256u } );
 				v.blImageCap = std::min( { ixp.maxDescriptorSetUpdateAfterBindSampledImages,
 					ixp.maxPerStageDescriptorUpdateAfterBindSampledImages, 65536u } );
@@ -674,23 +816,48 @@ bool makeDevice( std::string & why )
 					v.blImageCap = ixp.maxPerStageUpdateAfterBindResources > v.blSamplerCap
 						? ixp.maxPerStageUpdateAfterBindResources - v.blSamplerCap : 0u;
 				v.descIndexing = v.blImageCap >= 2 && v.blSamplerCap >= 2;
+				if ( !v.descIndexing ) {
+					v12En.runtimeDescriptorArray = v12En.shaderSampledImageArrayNonUniformIndexing = VK_FALSE;
+					v12En.descriptorBindingPartiallyBound = v12En.descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
+					v12En.descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
+				}
 			}
+			v.rt = hasRtExts && rqQ.rayQuery == VK_TRUE && asQ.accelerationStructure == VK_TRUE && v12Q.bufferDeviceAddress == VK_TRUE;
+			if ( v.rt ) {
+				v12En.bufferDeviceAddress = VK_TRUE;
+				asEn.accelerationStructure = VK_TRUE;
+				rqEn.rayQuery = VK_TRUE;
+				v.scratchAlign = std::max<std::uint64_t>( asp.minAccelerationStructureScratchOffsetAlignment, 1 );
+				dext.push_back( VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME );
+				dext.push_back( VK_KHR_RAY_QUERY_EXTENSION_NAME );
+				dext.push_back( VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME );
+			}
+			enableV12 = v.descIndexing || v.rt;
 		}
 	}
 	VkDeviceCreateInfo di { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	di.pEnabledFeatures = &en;
-	di.queueCreateInfoCount = 1;
-	di.pQueueCreateInfos = &qi;
+	di.queueCreateInfoCount = qciCount;
+	di.pQueueCreateInfos = qis;
 	di.enabledExtensionCount = std::uint32_t( dext.size() );
 	di.ppEnabledExtensionNames = dext.data();
-	di.pNext = v.clipControl ? &clipFeat : nullptr;
-	if ( v.descIndexing || v.drawParams ) {  // lane VKOBJ2: ahead of the clip control chain
-		dpEn.pNext = const_cast<void *>( di.pNext );
-		ixEn.pNext = &dpEn;
-		di.pNext = &ixEn;
+	void * chain = v.clipControl ? static_cast<void *>( &clipFeat ) : nullptr;
+	if ( v.rt ) {
+		rqEn.pNext = chain;
+		asEn.pNext = &rqEn;
+		chain = &asEn;
 	}
+	if ( v.drawParams ) {
+		sdpEn.pNext = chain;
+		chain = &sdpEn;
+	}
+	if ( enableV12 ) {
+		v12En.pNext = chain;
+		chain = &v12En;
+	}
+	di.pNext = chain;
 	if ( v.vkCreateDevice( v.phys, &di, nullptr, &v.dev ) != VK_SUCCESS )
-		return fail( "vkCreateDevice (swapchain + external memory / semaphore win32) failed" );
+		return fail( "vkCreateDevice (unified Vulkan 1.2 device) failed" );
 #define LD( fn ) v.fn = reinterpret_cast<PFN_##fn>( v.vkGetDeviceProcAddr( v.dev, #fn ) )
 	LD( vkGetDeviceQueue ); LD( vkDeviceWaitIdle ); LD( vkCreateSwapchainKHR ); LD( vkDestroySwapchainKHR );
 	LD( vkGetSwapchainImagesKHR ); LD( vkAcquireNextImageKHR ); LD( vkQueuePresentKHR ); LD( vkQueueSubmit );
@@ -717,9 +884,17 @@ bool makeDevice( std::string & why )
 	LD( vkCmdDrawIndexed );
 	LD( vkCreateQueryPool ); LD( vkCmdResetQueryPool ); LD( vkCmdWriteTimestamp ); LD( vkGetQueryPoolResults );
 #undef LD
-	if ( !v.vkGetMemoryWin32HandleKHR || !v.vkGetSemaphoreWin32HandleKHR || !v.vkCreateSwapchainKHR )
+	v.hasSwapchain = v.hasSwapchain && v.vkCreateSwapchainKHR != nullptr;
+	v.win32Share = v.win32Share && v.vkGetMemoryWin32HandleKHR != nullptr && v.vkGetSemaphoreWin32HandleKHR != nullptr;
+	if ( !headless && ( !v.hasSwapchain || !v.win32Share ) )
 		return fail( "the device lacks a swapchain / win32 export entry point" );
 	v.vkGetDeviceQueue( v.dev, v.family, 0, &v.queue );
+	if ( v.computeFamily != v.family )
+		v.vkGetDeviceQueue( v.dev, v.computeFamily, 0, &v.computeQueue );
+	else if ( secondOnSameFamily )
+		v.vkGetDeviceQueue( v.dev, v.family, 1, &v.computeQueue );
+	else
+		v.computeQueue = v.queue;
 	VkCommandPoolCreateInfo pci { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
 	pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	pci.queueFamilyIndex = v.family;
@@ -1684,6 +1859,11 @@ VkImageView sliceView( const Shared & s, int z, std::string & why )
 	return out;
 }
 
+// Wave 150B: forward declarations for makeView() borrowed shareds() registration
+std::uint64_t & sharedGen();
+VkImageView imageView( VkImage img, VkImageViewType type, VkFormat fmt, VkImageAspectFlags aspect, std::uint32_t levels = 1,
+	std::uint32_t layers = 1 );
+
 void dropView( bool glAlive )
 {
 	Vk & v = vk();
@@ -1691,7 +1871,11 @@ void dropView( bool glAlive )
 	View & V = view();
 	toneFbsDrop();
 	taaFbsDrop();
+	WwVkPresent::edOvlFree();
+	bool sharedMoved = false;
 	for ( ViewSlot & s : V.slot ) {
+		sharedMoved = shareds().erase( reinterpret_cast<std::uintptr_t>( &s.color ) ) > 0 || sharedMoved;
+		sharedMoved = shareds().erase( reinterpret_cast<std::uintptr_t>( &s.ds ) ) > 0 || sharedMoved;
 		if ( glAlive ) {
 			for ( GLuint * t : { &s.colorTex, &s.dsTex } )
 				if ( *t )
@@ -1700,6 +1884,9 @@ void dropView( bool glAlive )
 				if ( *o )
 					g.deleteMemoryObjects( 1, o );
 		}
+		for ( VkImageView * iv : { &s.colorView, &s.dsView, &s.depthView } )
+			if ( *iv )
+				v.vkDestroyImageView( v.dev, *iv, nullptr );
 		for ( VkImage * i : { &s.color, &s.ds } )
 			if ( *i )
 				v.vkDestroyImage( v.dev, *i, nullptr );
@@ -1708,11 +1895,14 @@ void dropView( bool glAlive )
 				v.vkFreeMemory( v.dev, *m, nullptr );
 		s = ViewSlot();
 	}
+	if ( sharedMoved )
+		sharedGen()++;
 	if ( glAlive && V.fbo )
 		g.deleteFramebuffers( 1, &V.fbo );
 	V.fbo = 0;
 	V.w = V.h = V.samples = 0;
 	V.cur = -1;
+	V.lastSlot = -1;
 	V.mb = 0.0;
 	V.glCtx = nullptr;
 }
@@ -1732,12 +1922,21 @@ bool makeView( int w, int h, int samples, std::string & why )
 		return false;
 	}
 	V.glCtx = g.ctx;
-	for ( ViewSlot & s : V.slot )
+	for ( ViewSlot & s : V.slot ) {
 		if ( !makeShared( s.color, s.colorMem, s.colorTex, s.colorObj, VK_FORMAT_R8G8B8A8_UNORM, kRgba8, samples, w, h, false, V.mb, why )
 			|| !makeShared( s.ds, s.dsMem, s.dsTex, s.dsObj, VK_FORMAT_D24_UNORM_S8_UINT, kDepth24Stencil8, samples, w, h, true, V.mb, why ) ) {
 			dropView( true );
 			return false;
 		}
+		s.colorView = imageView( s.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
+		s.dsView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+		s.depthView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
+		if ( !s.colorView || !s.dsView || !s.depthView ) {
+			why = "vkCreateImageView (view slot) failed";
+			dropView( true );
+			return false;
+		}
+	}
 	GLint rd = 0, dr = 0;
 	g.getIntegerv( kReadFbBinding, &rd );
 	g.getIntegerv( kDrawFbBinding, &dr );
@@ -1763,6 +1962,37 @@ bool makeView( int w, int h, int samples, std::string & why )
 	V.w = w;
 	V.h = h;
 	V.samples = samples;
+	// Wave 150B: register view slots as borrowed entries in shareds() so objBlFrameRead() accepts viewFbo() in Single-NIF mode
+	for ( ViewSlot & s : V.slot ) {
+		Shared sc;
+		sc.borrowed = true;
+		sc.img = s.color;
+		sc.view = s.colorView;
+		sc.attView = VK_NULL_HANDLE;
+		sc.tex = s.colorTex;
+		sc.glCtx = V.glCtx;
+		sc.w = w;
+		sc.h = h;
+		sc.samples = samples;
+		sc.glFmt = kRgba8;
+		sc.fmt = VK_FORMAT_R8G8B8A8_UNORM;
+		shareds()[reinterpret_cast<std::uintptr_t>( &s.color )] = sc;
+
+		Shared sd;
+		sd.borrowed = true;
+		sd.img = s.ds;
+		sd.view = s.depthView;
+		sd.attView = s.dsView;
+		sd.tex = s.dsTex;
+		sd.glCtx = V.glCtx;
+		sd.w = w;
+		sd.h = h;
+		sd.samples = samples;
+		sd.glFmt = kDepth24Stencil8;
+		sd.fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+		shareds()[reinterpret_cast<std::uintptr_t>( &s.ds )] = sd;
+	}
+	sharedGen()++;
 	V.makeMs = nowMs() - t0;
 	V.gen++;
 	return true;
@@ -1914,8 +2144,8 @@ Tone & tone()
 	return t;
 }
 
-VkImageView imageView( VkImage img, VkImageViewType type, VkFormat fmt, VkImageAspectFlags aspect, std::uint32_t levels = 1,
-	std::uint32_t layers = 1 )
+VkImageView imageView( VkImage img, VkImageViewType type, VkFormat fmt, VkImageAspectFlags aspect, std::uint32_t levels,
+	std::uint32_t layers )
 {
 	Vk & v = vk();
 	VkImageViewCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -3964,6 +4194,8 @@ void shutdown()
 	fogDrop();  // lane VKFAR2: the integrate's set goes before the shared volumes it views
 	fgPaintDrop();  // lane VKGROUND7: the paint's framebuffers go before its shared scratch and blocks
 	objBlPipeFree();  // lane VKOBJ4: the bl twins' pipelines (their layouts name the table's)
+	WwVkPresent::edOvlFree();  // Wave 150B: pure-Vulkan 3D editor overlays
+	WwVkPresent::pickFree();   // Wave 150B.2: pure-Vulkan R32_UINT picking
 	ddgiFreeAll();  // lane VKFAR3: the DDGI atlas imports (bakert keeps its own buffer)
 	blFree();  // lane VKOBJ2: the bindless table's set and samplers (it holds the shared targets' views)
 	// lane VKSHARE1: the keyed shared targets (their owners see sharedTargetIs false and make GL's own again)
@@ -4045,7 +4277,213 @@ bool viewBegin( int w, int h, int samples, GlProc gp, std::string & why )
 	g.bindFramebuffer( kFramebuffer, V.fbo );
 	g.framebufferTexture2D( kFramebuffer, kColorAttach0, target, s.colorTex, 0 );
 	g.framebufferTexture2D( kFramebuffer, kDepthStencilAttach, target, s.dsTex, 0 );
+	s.resolved = false;
 	V.cur = vs;
+	V.lastSlot = vs;
+	return true;
+}
+
+bool readViewFrame( std::vector<std::uint8_t> & rgbaOut, int & wOut, int & hOut, std::string & why )
+{
+	rgbaOut.clear();
+	wOut = hOut = 0;
+	Vk & v = vk();
+	View & V = view();
+	if ( !v.ok || V.w < 1 || V.h < 1 ) {
+		why = "no active Vulkan view";
+		return false;
+	}
+	const bool midFrame = V.cur >= 0;
+	const int vs = midFrame ? V.cur : V.lastSlot;
+	if ( vs < 0 || vs >= kViewSlots || !V.slot[vs].color ) {
+		why = "no drawn Vulkan view slot";
+		return false;
+	}
+	if ( midFrame ) {
+		toneFlush( nullptr );
+		Gl & g = gl();
+		if ( g.ok && reinterpret_cast<void *>( wglGetCurrentContext() ) == g.ctx ) {
+			if ( g.finish )
+				g.finish();
+			else if ( g.flush )
+				g.flush();
+		}
+	}
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+
+	const int w = V.w, h = V.h;
+	const ViewSlot & vw = V.slot[vs];
+	// Post-present: if vkPart() submitted the resolved + HUD-blended RGBA8 image into the present ring slot, read it directly.
+	VkImage srcImg = VK_NULL_HANDLE;
+	bool needResolve = false;
+	if ( !midFrame && vw.resolved && vw.reader >= 0 && vw.reader < kSlots ) {
+		const Chain & c = ch();
+		if ( c.w == w && c.h == h && c.slot[vw.reader].img )
+			srcImg = c.slot[vw.reader].img;
+	}
+	if ( !srcImg ) {
+		srcImg = vw.color;
+		needResolve = V.samples > 1;
+	}
+
+	const VkDeviceSize bytes = VkDeviceSize( w ) * VkDeviceSize( h ) * 4;
+	VkImage tmpImg = VK_NULL_HANDLE;
+	VkDeviceMemory tmpMem = VK_NULL_HANDLE;
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory bufMem = VK_NULL_HANDLE;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	auto cleanup = [&]() {
+		if ( fence )
+			v.vkDestroyFence( v.dev, fence, nullptr );
+		if ( cmd )
+			v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+		if ( buf )
+			v.vkDestroyBuffer( v.dev, buf, nullptr );
+		if ( bufMem )
+			v.vkFreeMemory( v.dev, bufMem, nullptr );
+		if ( tmpImg )
+			v.vkDestroyImage( v.dev, tmpImg, nullptr );
+		if ( tmpMem )
+			v.vkFreeMemory( v.dev, tmpMem, nullptr );
+	};
+
+	if ( needResolve ) {
+		VkImageCreateInfo ici { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+		ici.imageType = VK_IMAGE_TYPE_2D;
+		ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+		ici.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+		ici.mipLevels = 1;
+		ici.arrayLayers = 1;
+		ici.samples = VK_SAMPLE_COUNT_1_BIT;
+		ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+		ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		if ( v.vkCreateImage( v.dev, &ici, nullptr, &tmpImg ) != VK_SUCCESS ) {
+			cleanup();
+			why = "vkCreateImage (readViewFrame resolve) failed";
+			return false;
+		}
+		VkMemoryRequirements mr {};
+		v.vkGetImageMemoryRequirements( v.dev, tmpImg, &mr );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = mr.size;
+		ai.memoryTypeIndex = memType( mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+		if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &tmpMem ) != VK_SUCCESS
+			|| v.vkBindImageMemory( v.dev, tmpImg, tmpMem, 0 ) != VK_SUCCESS ) {
+			cleanup();
+			why = "device memory (readViewFrame resolve) failed";
+			return false;
+		}
+	}
+
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = bytes;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	if ( v.vkCreateBuffer( v.dev, &bci, nullptr, &buf ) != VK_SUCCESS ) {
+		cleanup();
+		why = "vkCreateBuffer (readViewFrame staging) failed";
+		return false;
+	}
+	VkMemoryRequirements bmr {};
+	v.vkGetBufferMemoryRequirements( v.dev, buf, &bmr );
+	VkMemoryAllocateInfo bai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	bai.allocationSize = bmr.size;
+	bai.memoryTypeIndex = memType( bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+	if ( bai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &bai, nullptr, &bufMem ) != VK_SUCCESS
+		|| v.vkBindBufferMemory( v.dev, buf, bufMem, 0 ) != VK_SUCCESS ) {
+		cleanup();
+		why = "host-visible staging memory (readViewFrame) failed";
+		return false;
+	}
+
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) != VK_SUCCESS || v.vkCreateFence( v.dev, &fi, nullptr, &fence ) != VK_SUCCESS ) {
+		cleanup();
+		why = "command buffer / fence (readViewFrame) failed";
+		return false;
+	}
+
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	v.vkBeginCommandBuffer( cmd, &bi );
+	VkImage copySrc = srcImg;
+	VkImageLayout copySrcLayout = VK_IMAGE_LAYOUT_GENERAL;
+	if ( needResolve ) {
+		VkImageMemoryBarrier b[2] = { { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }, { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER } };
+		b[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b[0].oldLayout = b[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b[0].srcQueueFamilyIndex = b[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b[0].image = srcImg;
+		b[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		b[1].srcAccessMask = 0;
+		b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		b[1].srcQueueFamilyIndex = b[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b[1].image = tmpImg;
+		b[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b );
+		VkImageResolve rs {};
+		rs.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		rs.dstSubresource = rs.srcSubresource;
+		rs.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+		v.vkCmdResolveImage( cmd, srcImg, VK_IMAGE_LAYOUT_GENERAL, tmpImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rs );
+		VkImageMemoryBarrier t { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		t.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		t.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		t.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		t.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		t.srcQueueFamilyIndex = t.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		t.image = tmpImg;
+		t.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &t );
+		copySrc = tmpImg;
+		copySrcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	} else {
+		VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = srcImg;
+		b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+	}
+	VkBufferImageCopy cp {};
+	cp.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	cp.imageExtent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+	v.vkCmdCopyImageToBuffer( cmd, copySrc, copySrcLayout, buf, 1, &cp );
+	v.vkEndCommandBuffer( cmd );
+
+	if ( !oneShot( cmd, fence ) ) {
+		cleanup();
+		why = "oneShot submit (readViewFrame) failed";
+		return false;
+	}
+
+	void * mapped = nullptr;
+	if ( v.vkMapMemory( v.dev, bufMem, 0, bytes, 0, &mapped ) != VK_SUCCESS || !mapped ) {
+		cleanup();
+		why = "vkMapMemory (readViewFrame) failed";
+		return false;
+	}
+	// Flip rows vertically: view slot row 0 is bottom (GL orientation), caller expects top-row-first RGBA8.
+	rgbaOut.resize( static_cast<std::size_t>( bytes ) );
+	const std::size_t rowBytes = static_cast<std::size_t>( w ) * 4;
+	const auto * srcRows = static_cast<const std::uint8_t *>( mapped );
+	for ( int y = 0; y < h; y++ )
+		std::memcpy( rgbaOut.data() + static_cast<std::size_t>( h - 1 - y ) * rowBytes,
+			srcRows + static_cast<std::size_t>( y ) * rowBytes, rowBytes );
+	v.vkUnmapMemory( v.dev, bufMem );
+	cleanup();
+	wOut = w;
+	hOut = h;
 	return true;
 }
 
@@ -4300,18 +4738,41 @@ SharedStat takeSharedStat()
 	return s;
 }
 
-bool shareDevice( GlProc gp, Device & out, std::string & why )
+static void fillDeviceInfo( const Vk & v, Device & out )
 {
-	if ( !glCurrent( gp, why ) || !makeDevice( why ) )
-		return false;
-	const Vk & v = vk();
 	out.instance = v.inst;
 	out.physical = v.phys;
 	out.device = v.dev;
 	out.queue = v.queue;
 	out.getDeviceProcAddr = reinterpret_cast<void *>( v.vkGetDeviceProcAddr );
+	out.getInstanceProcAddr = reinterpret_cast<void *>( v.vkGetInstanceProcAddr );
+	out.computeQueue = v.computeQueue;
 	out.family = v.family;
+	out.computeFamily = v.computeFamily;
+	out.computeAsync = v.computeAsync;
+	out.rt = v.rt;
+	out.float64 = v.float64;
+	out.win32Share = v.win32Share;
+	out.scratchAlign = v.scratchAlign;
 	std::memcpy( out.uuid, v.uuid, 16 );
+	std::memcpy( out.driverUuid, v.driverUuid, 16 );
+	out.deviceName = v.deviceName;
+	out.queueWhy = v.queueWhy;
+}
+
+bool shareDevice( GlProc gp, Device & out, std::string & why )
+{
+	if ( !glCurrent( gp, why ) || !makeDevice( why, false, true ) )
+		return false;
+	fillDeviceInfo( vk(), out );
+	return true;
+}
+
+bool shareDeviceHeadless( Device & out, std::string & why, bool wantAsync )
+{
+	if ( !makeDevice( why, true, wantAsync ) )
+		return false;
+	fillDeviceInfo( vk(), out );
 	return true;
 }
 
@@ -5114,6 +5575,7 @@ bool present( void * hwnd, int w, int h, bool vsync, GlProc gp, std::string & wh
 	GLuint sigTex = s.tex;
 	if ( vs >= 0 ) {
 		V.slot[vs].reader = k;
+		V.slot[vs].resolved = false;
 		sigTex = V.slot[vs].colorTex;
 	} else if ( g.blitNamedFramebuffer ) {
 		g.disable( kScissorTest );
@@ -9683,6 +10145,28 @@ ObjStat takeObjStat()
 #include "features/vkframe/vkoverlay.inc"  // lane VKFLIGHT4: the view's QPainter overlay blended on Vulkan
 #include "features/vkframe/vkglguard.inc"  // lane VKFLIGHT4: the Vulkan view's GL guard
 
+namespace WwVkPresent
+{
+void logGuardNow( const char * tag )
+{
+	long long gN = 0;
+	int gM = 0;
+	const std::string gLine = glGuardTake( &gN, &gM );
+	const ObjBlRunStat & rs = opS().st;
+	std::fprintf( stderr,
+		"vk guard [%s]: %s | route=%s | objbl runs=%d draws=%d cmds=%d cells=%d twins=%d gl=%d fails=%d%s%s%s%s\n",
+		tag && *tag ? tag : "now",
+		gLine.c_str(),
+		routeName(),
+		rs.runs, rs.draws, rs.cmds, rs.cells, rs.twins, rs.gl, rs.fails,
+		rs.glWhy.empty() ? "" : " glWhy=",
+		rs.glWhy.empty() ? "" : rs.glWhy.c_str(),
+		( rs.fails > 0 && !rs.failWhy.empty() ) ? " failWhy=" : "",
+		( rs.fails > 0 && !rs.failWhy.empty() ) ? rs.failWhy.c_str() : "" );
+	std::fflush( stderr );
+}
+}  // namespace WwVkPresent
+
 namespace
 {
 void * csmGlProc( const char * name )
@@ -9753,7 +10237,7 @@ bool vkPart( int k, int w, int h, int vs, std::string & why, bool & rebuild, WwV
 	Vk & v = vk();
 	Chain & c = ch();
 	Slot & s = c.slot[k];
-	const ViewSlot * vw = vs >= 0 ? &view().slot[vs] : nullptr;
+	ViewSlot * vw = vs >= 0 ? &view().slot[vs] : nullptr;
 	const int vSamples = view().samples;
 	const double tw = nowMs();
 	if ( !fenceDone( s.fence, s.pending, "present worker", why ) ) {
@@ -9909,6 +10393,8 @@ bool vkPart( int k, int w, int h, int vs, std::string & why, bool & rebuild, WwV
 		return false;
 	}
 	s.pending = true;
+	if ( vw && ( vSamples > 1 || ovBlend ) )
+		vw->resolved = true;
 	VkPresentInfoKHR pi { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
 	pi.waitSemaphoreCount = 1;
 	pi.pWaitSemaphores = &c.renderDone[idx];
@@ -10007,16 +10493,15 @@ bool wanted( QString & off )
 	return row;
 }
 
-/* round 10: the view on Vulkan. Opt-in WW_VKVIEW=1 (live): no flight has measured it a win yet, so it ships off; the
- * red WW_VKVIEW_RED=1 forces the old route (GL draws its back buffer and blits it into the slot) over the key */
+/* Wave 150B: the Vulkan view is ON by default (WW_VKVIEW=0 or red WW_VKVIEW_RED=1 forces the old route). */
 bool viewWanted( QString & off )
 {
 	if ( wwEnvInt( "WW_VKVIEW_RED" ) == 1 ) {
 		off = QStringLiteral( "red WW_VKVIEW_RED=1" );
 		return false;
 	}
-	if ( wwEnvInt( "WW_VKVIEW" ) != 1 ) {
-		off = QStringLiteral( "WW_VKVIEW unset: off until a flight measures it a win" );
+	if ( wwEnvIsSet( "WW_VKVIEW" ) && wwEnvInt( "WW_VKVIEW" ) == 0 ) {
+		off = QStringLiteral( "WW_VKVIEW=0" );
 		return false;
 	}
 	return true;
@@ -10380,19 +10865,28 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 	}
 	const qreal dpr = w->devicePixelRatio();
 	const QSize ds( int( w->width() * dpr + 0.5 ), int( w->height() * dpr + 0.5 ) );
-	// a new size (and the first frame): QOpenGLWindow's own paint sizes the paint device QPainter draws through
-	if ( ds != baseSize || !w->isExposed() || !w->context() ) {
-		baseSize = ds;
-		sizeAt = nowMs();
-		viewLast = false;  // QOpenGLWindow's paint binds its back buffer itself
+	if ( !w->isExposed() || !w->context() || ds.width() < 1 || ds.height() < 1 ) {
+		viewLast = false;
 		return false;
 	}
+	const bool renderShot = wwEnvIsSet( "WW_RENDER_SHOT" ) || wwEnvIsSet( "WW_FRAME_SHOTS" );
+	if ( !baseSize.isValid() ) {
+		// Wave 150B: first valid expose goes straight to Vulkan without skipping frame 1 or waiting 500 ms
+		baseSize = ds;
+		sizeAt = nowMs() - 1000.0;
+	} else if ( ds != baseSize ) {
+		baseSize = ds;
+		sizeAt = renderShot ? ( nowMs() - 1000.0 ) : nowMs();
+		if ( !renderShot ) {
+			viewLast = false;  // interactive resize: let QOpenGLWindow paint until size settles
+			return false;
+		}
+	}
 	w->makeCurrent();
-	/* round 10: the view on Vulkan (WW_VKVIEW=1) once the size has held 500 ms (a view ring is a full sync to rebuild,
-	 * skill ww-gl-vk-interop build 83); otherwise, and on any refusal, the old route: the back buffer and GL's blit */
+	/* round 10: the view on Vulkan once an interactive resize has held 500 ms (immediate on first expose & render shots) */
 	QString viewOff;
 	bool viewOn = viewWanted( viewOff );
-	if ( viewOn && nowMs() - sizeAt < 500.0 ) {
+	if ( viewOn && !renderShot && nowMs() - sizeAt < 500.0 ) {
 		viewOn = false;
 		viewOff = QStringLiteral( "the size is still moving" );
 	}
@@ -10555,8 +11049,8 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 				sayRoute( QStringLiteral( "vk view, %1 of %2 frames: GL draws the view into the present device's images (%3x%4 "
 					"MS%5 RGBA8 + D24S8, %6 views, %7 MB, made in %8 ms), the worker resolves on Vulkan (no GL blit: drawing "
 					"thread present %9 ms); %10 views still read when GL wanted them (wait %11 ms); bakert hop none (the view is "
-					"made on the present device); %12; still on GL into the view: the tone when the fog bloom drew on GL (and the Fusion "
-					"Shaders bloom's mode 3 under WW_VKVIEW_BLOOM_RED=1), clouds in front (%13), P7, lens flare, the editor overlays "
+					"made on the present device); %12; shared (%13); still on GL into the view: the tone when the fog bloom drew on GL "
+					"(and the Fusion Shaders bloom's mode 3 under WW_VKVIEW_BLOOM_RED=1), the editor overlays "
 					"(paintEditorOverlays, drawOverlays); the QPainter overlay: %14; %15" )
 					.arg( winView ).arg( winN ).arg( vs.w ).arg( vs.h ).arg( vs.samples ).arg( vs.views ).arg( vs.mb, 0, 'f', 1 )
 					.arg( vs.makeMs, 0, 'f', 1 ).arg( winSum / winN, 0, 'f', 3 ).arg( vs.busy ).arg( vs.waitMs, 0, 'f', 3 )
@@ -10601,3 +11095,5 @@ bool frame( QOpenGLWindow * w, const std::function<void()> & paint )
 #include "features/vkframe/vkfgpaint.inc"  // lane VKGROUND7: the far ground's cached-page paint (cellfarground.cpp paintJobs)
 #include "features/vkframe/vkairtemporal.inc"  // lane VKAIR14: the air inject's stage 1, the temporal reader (cellvolair.cpp vaPassInner)
 #include "features/vkframe/vkairlamp.inc"  // lane VKAIR16: the air's stage 4, the lamp volume's walk (cellvolair.cpp vaPassInner)
+#include "features/vkframe/vkedovl.inc"    // Wave 150B: pure-Vulkan 3D editor overlays (lines, points, alpha tris)
+#include "features/vkframe/vkpick.inc"     // Wave 150B.2: pure-Vulkan R32_UINT picking (blocks, tris, verts, nodes, Havok)

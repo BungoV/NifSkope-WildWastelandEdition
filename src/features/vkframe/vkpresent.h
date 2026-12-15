@@ -46,6 +46,8 @@ bool present( void * hwnd, int w, int h, bool vsync, GlProc gl, std::string & wh
 const Stat & last();
 //! harness: the next present() also copies the swapchain image it presents into out (BGRA8, top row first)
 void captureNext( std::vector<std::uint8_t> * out );
+//! synchronous Vulkan readback of the current/last view slot (RGBA8, top row first, zero glReadPixels)
+bool readViewFrame( std::vector<std::uint8_t> & rgbaOut, int & wOut, int & hOut, std::string & why );
 /* the present worker's Vulkan half, summed since the last call (then reset): fence, acquire, record, submit, present
  * and its whole ms, n frames, failed ones (a failed frame is not shown; why: the last reason) */
 struct Split
@@ -233,6 +235,8 @@ OverlayStat takeOverlayStat();
  * `vk view gl: N draws, M passes (top: <zone> n, ...)` and empties the tally */
 void glGuard( const char * zone, long long draws );
 std::string glGuardTake( long long * draws, int * passes );
+//! Wave 150B.2: unconditionally print current GL guard + objbl/objpbrm counts + routeName() to stderr
+void logGuardNow( const char * tag );
 bool overlayBlendTest( const std::vector<std::uint8_t> & backdrop, int w, int h, const std::uint32_t * bits, int strideWords,
 	std::uint32_t red, std::vector<std::uint8_t> & out, std::string & why );
 
@@ -244,10 +248,22 @@ bool overlayBlendTest( const std::vector<std::uint8_t> & backdrop, int w, int h,
 struct Device
 {
 	void * instance = nullptr, * physical = nullptr, * device = nullptr, * queue = nullptr, * getDeviceProcAddr = nullptr;
+	void * getInstanceProcAddr = nullptr;
+	void * computeQueue = nullptr;
 	unsigned family = 0;
+	unsigned computeFamily = 0;
+	bool computeAsync = false;
+	bool rt = false;
+	bool float64 = false;
+	bool win32Share = false;
+	std::uint64_t scratchAlign = 256;
 	unsigned char uuid[16] = {};
+	unsigned char driverUuid[16] = {};
+	std::string deviceName;
+	std::string queueWhy;
 };
 bool shareDevice( GlProc gl, Device & out, std::string & why );
+bool shareDeviceHeadless( Device & out, std::string & why, bool wantAsync = true );
 bool onWorker( bool ( *fn )( void * arg, std::string & why ), void * arg, std::string & why );
 struct Borrow
 {
@@ -1314,6 +1330,8 @@ struct DdgiAtlasShare
 	std::uint32_t memoryType = 0;     //!< the exporter's memory type index (the same GPU: the same index)
 	bool dedicated = true;
 	std::uint8_t deviceUuid[16] = {}, driverUuid[16] = {};
+	void * device = nullptr;          //!< Wave 150B: optional exporter VkDevice; when == present device, borrows buffer directly
+	void * buffer = nullptr;          //!< Wave 150B: optional same-device VkBuffer (borrowed; never destroyed by vkddgi)
 };
 //! the import under key (one a volume; an older one under key is dropped first). false: why; nothing kept
 bool ddgiAtlasImport( const void * key, const DdgiAtlasShare & in, std::string & why );

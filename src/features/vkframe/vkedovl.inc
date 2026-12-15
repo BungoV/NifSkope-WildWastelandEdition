@@ -1,0 +1,727 @@
+/* Wave 150B: Pure-Vulkan 3D editor overlay batch renderer (lines, points, translucent triangles).
+ * Included at the bottom of vkpresent.cpp (pure C++ + Vulkan, no Qt headers or macros). */
+#include "features/vkframe/vkedovl.h"
+#include "features/vkframe/edovl_vs.spv.h"
+#include "features/vkframe/edovl_ps.spv.h"
+
+namespace
+{
+
+struct EdOvlPc
+{
+	float mvp[16] = {};
+	float pointSize = 4.0f;
+	float pad[3] = {};
+};
+static_assert( sizeof( EdOvlPc ) == 80, "EdOvlPc matches edovl_vs 80-byte push constant block" );
+
+struct EdOvlSpan
+{
+	int kind = 0;
+	std::uint32_t firstVert = 0;
+	std::uint32_t vertCount = 0;
+	float pointSize = 4.0f;
+};
+
+struct EdOvlState
+{
+	bool made = false;
+	bool broken = false;
+	std::string brokenWhy;
+
+	VkPipelineLayout layout = VK_NULL_HANDLE;
+	VkShaderModule vs = VK_NULL_HANDLE;
+	VkShaderModule ps = VK_NULL_HANDLE;
+	VkRenderPass pass = VK_NULL_HANDLE;
+	VkPipeline pipe[WwVkPresent::EdOvlKinds] = {};
+	int pipeSamples = 0;
+
+	VkImageView vColor[kViewSlots] = {};
+	VkImageView vDs[kViewSlots] = {};
+	VkFramebuffer fb[kViewSlots] = {};
+	std::uint64_t fbGen = 0;
+
+	VkBuffer vb = VK_NULL_HANDLE;
+	VkDeviceMemory vbMem = VK_NULL_HANDLE;
+	std::uint8_t * vbPtr = nullptr;
+	VkDeviceSize vbCap = 0;
+
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	bool pending = false;
+
+	VkSemaphore glDone = VK_NULL_HANDLE;
+	VkSemaphore vkDone = VK_NULL_HANDLE;
+	GLuint glDoneGl = 0;
+	GLuint vkDoneGl = 0;
+	void * semCtx = nullptr;
+
+	EdOvlPc pc;
+	float curPointSize = 4.0f;
+	std::vector<WwVkPresent::EdOvlVert> verts;
+	std::vector<EdOvlSpan> spans;
+
+	// Per-flush job snapshot written by caller before onWorker(), read by edOvlWorker()
+	int slotIdx = -1;
+	int w = 0;
+	int h = 0;
+	std::vector<EdOvlSpan> jobSpans;
+	bool waitGlSem = false;
+};
+
+EdOvlState & edOvl()
+{
+	static EdOvlState s;
+	return s;
+}
+
+void edOvlFbsDrop()
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	for ( int k = 0; k < kViewSlots; k++ ) {
+		if ( E.fb[k] ) {
+			if ( v.dev )
+				v.vkDestroyFramebuffer( v.dev, E.fb[k], nullptr );
+			E.fb[k] = VK_NULL_HANDLE;
+		}
+		if ( E.vColor[k] ) {
+			if ( v.dev )
+				v.vkDestroyImageView( v.dev, E.vColor[k], nullptr );
+			E.vColor[k] = VK_NULL_HANDLE;
+		}
+		if ( E.vDs[k] ) {
+			if ( v.dev )
+				v.vkDestroyImageView( v.dev, E.vDs[k], nullptr );
+			E.vDs[k] = VK_NULL_HANDLE;
+		}
+	}
+	E.fbGen = 0;
+}
+
+void edOvlPipesDrop()
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	edOvlFbsDrop();
+	for ( int k = 0; k < WwVkPresent::EdOvlKinds; k++ ) {
+		if ( E.pipe[k] ) {
+			if ( v.dev )
+				v.vkDestroyPipeline( v.dev, E.pipe[k], nullptr );
+			E.pipe[k] = VK_NULL_HANDLE;
+		}
+	}
+	if ( E.pass ) {
+		if ( v.dev )
+			v.vkDestroyRenderPass( v.dev, E.pass, nullptr );
+		E.pass = VK_NULL_HANDLE;
+	}
+	E.pipeSamples = 0;
+}
+
+void edOvlSemsDrop( bool glAlive )
+{
+	Vk & v = vk();
+	Gl & g = gl();
+	EdOvlState & E = edOvl();
+	if ( glAlive && g.ok && g.deleteSemaphores ) {
+		for ( GLuint * s : { &E.glDoneGl, &E.vkDoneGl } ) {
+			if ( *s )
+				g.deleteSemaphores( 1, s );
+		}
+	}
+	for ( VkSemaphore * s : { &E.glDone, &E.vkDone } ) {
+		if ( *s ) {
+			if ( v.dev )
+				v.vkDestroySemaphore( v.dev, *s, nullptr );
+			*s = VK_NULL_HANDLE;
+		}
+	}
+	E.glDoneGl = 0;
+	E.vkDoneGl = 0;
+	E.semCtx = nullptr;
+}
+
+bool edOvlSems( std::string & why )
+{
+	Gl & g = gl();
+	EdOvlState & E = edOvl();
+	if ( E.glDone && E.vkDone && E.semCtx == g.ctx )
+		return true;
+	edOvlSemsDrop( false );
+	if ( !exportSem( E.glDone, E.glDoneGl, why ) || !exportSem( E.vkDone, E.vkDoneGl, why ) ) {
+		edOvlSemsDrop( true );
+		return false;
+	}
+	E.semCtx = g.ctx;
+	return true;
+}
+
+bool edOvlStatic( std::string & why )
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	if ( E.made )
+		return true;
+	if ( !v.vkCmdBindVertexBuffers || !v.vkCmdPushConstants || !v.vkCreateGraphicsPipelines ) {
+		why = "present device lacks required graphics commands for 3D overlays";
+		return false;
+	}
+
+	VkPushConstantRange pcr {};
+	pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	pcr.offset = 0;
+	pcr.size = std::uint32_t( sizeof( EdOvlPc ) );
+
+	VkPipelineLayoutCreateInfo plci { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	plci.pushConstantRangeCount = 1;
+	plci.pPushConstantRanges = &pcr;
+	if ( v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &E.layout ) != VK_SUCCESS ) {
+		why = "vkCreatePipelineLayout (edovl) failed";
+		return false;
+	}
+
+	if ( !fxModule( vkframe_edovl_vs_spv, sizeof( vkframe_edovl_vs_spv ), E.vs )
+		|| !fxModule( vkframe_edovl_ps_spv, sizeof( vkframe_edovl_ps_spv ), E.ps ) )
+	{
+		why = "edovl shader module creation failed";
+		return false;
+	}
+
+	VkFenceCreateInfo fci { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	if ( v.vkCreateFence( v.dev, &fci, nullptr, &E.fence ) != VK_SUCCESS
+		|| v.vkAllocateCommandBuffers( v.dev, &cai, &E.cmd ) != VK_SUCCESS )
+	{
+		why = "edovl fence / command buffer allocation failed";
+		return false;
+	}
+
+	E.made = true;
+	return true;
+}
+
+bool edOvlVertices( VkDeviceSize need, std::string & why )
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	if ( E.vb && E.vbCap >= need )
+		return true;
+	if ( E.vb ) {
+		v.vkDestroyBuffer( v.dev, E.vb, nullptr );
+		E.vb = VK_NULL_HANDLE;
+	}
+	if ( E.vbMem ) {
+		v.vkFreeMemory( v.dev, E.vbMem, nullptr );
+		E.vbMem = VK_NULL_HANDLE;
+	}
+	E.vbPtr = nullptr;
+	E.vbCap = 0;
+
+	const VkDeviceSize cap = std::max<VkDeviceSize>( need + need / 2, 64u * 1024u );
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = cap;
+	bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	bool ok = ( v.vkCreateBuffer( v.dev, &bci, nullptr, &E.vb ) == VK_SUCCESS );
+	if ( ok ) {
+		VkMemoryRequirements br {};
+		v.vkGetBufferMemoryRequirements( v.dev, E.vb, &br );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = br.size;
+		ai.memoryTypeIndex = memType( br.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		void * p = nullptr;
+		ok = ai.memoryTypeIndex != UINT32_MAX
+			&& v.vkAllocateMemory( v.dev, &ai, nullptr, &E.vbMem ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, E.vb, E.vbMem, 0 ) == VK_SUCCESS
+			&& v.vkMapMemory( v.dev, E.vbMem, 0, VK_WHOLE_SIZE, 0, &p ) == VK_SUCCESS;
+		E.vbPtr = static_cast<std::uint8_t *>( p );
+	}
+	if ( !ok || !E.vbPtr ) {
+		if ( E.vb ) {
+			v.vkDestroyBuffer( v.dev, E.vb, nullptr );
+			E.vb = VK_NULL_HANDLE;
+		}
+		if ( E.vbMem ) {
+			v.vkFreeMemory( v.dev, E.vbMem, nullptr );
+			E.vbMem = VK_NULL_HANDLE;
+		}
+		E.vbPtr = nullptr;
+		why = "edovl vertex buffer (" + std::to_string( need ) + " bytes) allocation failed";
+		return false;
+	}
+	E.vbCap = cap;
+	return true;
+}
+
+bool edOvlPipes( int samples, std::string & why )
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	if ( E.pass && E.pipeSamples == samples )
+		return true;
+	edOvlPipesDrop();
+
+	const VkSampleCountFlagBits sc = VkSampleCountFlagBits( samples );
+	VkAttachmentDescription at[2] = {};
+	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	for ( VkAttachmentDescription & a : at ) {
+		a.samples = sc;
+		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+		a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+	}
+	const VkAttachmentReference cr { 0, VK_IMAGE_LAYOUT_GENERAL };
+	const VkAttachmentReference dr { 1, VK_IMAGE_LAYOUT_GENERAL };
+	VkSubpassDescription sp {};
+	sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sp.colorAttachmentCount = 1;
+	sp.pColorAttachments = &cr;
+	sp.pDepthStencilAttachment = &dr;
+
+	VkSubpassDependency dep {};
+	dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+	dep.dstSubpass = 0;
+	dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+
+	VkRenderPassCreateInfo rci { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+	rci.attachmentCount = 2;
+	rci.pAttachments = at;
+	rci.subpassCount = 1;
+	rci.pSubpasses = &sp;
+	rci.dependencyCount = 1;
+	rci.pDependencies = &dep;
+	if ( v.vkCreateRenderPass( v.dev, &rci, nullptr, &E.pass ) != VK_SUCCESS ) {
+		why = "vkCreateRenderPass (edovl) failed";
+		return false;
+	}
+
+	VkPipelineShaderStageCreateInfo stages[2] = {
+		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
+		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO }
+	};
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = E.vs;
+	stages[0].pName = "main";
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = E.ps;
+	stages[1].pName = "main";
+
+	const VkVertexInputBindingDescription vbd { 0, std::uint32_t( sizeof( WwVkPresent::EdOvlVert ) ), VK_VERTEX_INPUT_RATE_VERTEX };
+	const VkVertexInputAttributeDescription vad[2] = {
+		{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
+		{ 1, 0, VK_FORMAT_R32_UINT, 12 }
+	};
+	VkPipelineVertexInputStateCreateInfo vi { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+	vi.vertexBindingDescriptionCount = 1;
+	vi.pVertexBindingDescriptions = &vbd;
+	vi.vertexAttributeDescriptionCount = 2;
+	vi.pVertexAttributeDescriptions = vad;
+
+	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+	vps.viewportCount = 1;
+	vps.scissorCount = 1;
+
+	VkPipelineRasterizationStateCreateInfo rs { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE;
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	rs.lineWidth = 1.0f;
+
+	VkPipelineMultisampleStateCreateInfo ms { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+	ms.rasterizationSamples = sc;
+
+	VkPipelineColorBlendAttachmentState cb {};
+	cb.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	cb.blendEnable = VK_TRUE;
+	cb.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	cb.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	cb.colorBlendOp = VK_BLEND_OP_ADD;
+	cb.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	cb.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	cb.alphaBlendOp = VK_BLEND_OP_ADD;
+
+	VkPipelineColorBlendStateCreateInfo cbs { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+	cbs.attachmentCount = 1;
+	cbs.pAttachments = &cb;
+
+	const VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dy { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	dy.dynamicStateCount = 2;
+	dy.pDynamicStates = dyn;
+
+	const VkPrimitiveTopology topo[WwVkPresent::EdOvlKinds] = {
+		VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+		VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+		VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+		VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+	};
+	const VkCompareOp depthOp[WwVkPresent::EdOvlKinds] = {
+		VK_COMPARE_OP_LESS_OR_EQUAL,
+		VK_COMPARE_OP_ALWAYS,
+		VK_COMPARE_OP_LESS_OR_EQUAL,
+		VK_COMPARE_OP_ALWAYS,
+		VK_COMPARE_OP_LESS_OR_EQUAL
+	};
+
+	VkPipelineInputAssemblyStateCreateInfo ia[WwVkPresent::EdOvlKinds] = {};
+	VkPipelineDepthStencilStateCreateInfo ds[WwVkPresent::EdOvlKinds] = {};
+	VkGraphicsPipelineCreateInfo gp[WwVkPresent::EdOvlKinds] = {};
+
+	for ( int k = 0; k < WwVkPresent::EdOvlKinds; k++ ) {
+		ia[k].sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+		ia[k].topology = topo[k];
+
+		ds[k].sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+		ds[k].depthTestEnable = VK_TRUE;
+		ds[k].depthWriteEnable = VK_FALSE;
+		ds[k].depthCompareOp = depthOp[k];
+
+		gp[k].sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		gp[k].stageCount = 2;
+		gp[k].pStages = stages;
+		gp[k].pVertexInputState = &vi;
+		gp[k].pInputAssemblyState = &ia[k];
+		gp[k].pViewportState = &vps;
+		gp[k].pRasterizationState = &rs;
+		gp[k].pMultisampleState = &ms;
+		gp[k].pDepthStencilState = &ds[k];
+		gp[k].pColorBlendState = &cbs;
+		gp[k].pDynamicState = &dy;
+		gp[k].layout = E.layout;
+		gp[k].renderPass = E.pass;
+	}
+
+	if ( v.vkCreateGraphicsPipelines( v.dev, tone().cache, WwVkPresent::EdOvlKinds, gp, nullptr, E.pipe ) != VK_SUCCESS ) {
+		edOvlPipesDrop();
+		why = "vkCreateGraphicsPipelines (edovl, " + std::to_string( samples ) + " samples) failed";
+		return false;
+	}
+	E.pipeSamples = samples;
+	toneCacheSave();
+	return true;
+}
+
+bool edOvlFbs( std::string & why )
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	View & V = view();
+	if ( E.fb[0] && E.fbGen == V.gen )
+		return true;
+	edOvlFbsDrop();
+	for ( int k = 0; k < kViewSlots; k++ ) {
+		E.vColor[k] = imageView( V.slot[k].color, VK_IMAGE_VIEW_TYPE_2D,
+			VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
+		E.vDs[k] = imageView( V.slot[k].ds, VK_IMAGE_VIEW_TYPE_2D,
+			VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+		const VkImageView att[2] = { E.vColor[k], E.vDs[k] };
+		VkFramebufferCreateInfo fci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+		fci.renderPass = E.pass;
+		fci.attachmentCount = 2;
+		fci.pAttachments = att;
+		fci.width = std::uint32_t( V.w );
+		fci.height = std::uint32_t( V.h );
+		fci.layers = 1;
+		if ( !att[0] || !att[1] || v.vkCreateFramebuffer( v.dev, &fci, nullptr, &E.fb[k] ) != VK_SUCCESS ) {
+			edOvlFbsDrop();
+			why = "vkCreateFramebuffer (edovl) over view slot failed";
+			return false;
+		}
+	}
+	E.fbGen = V.gen;
+	return true;
+}
+
+bool edOvlWorker( void *, std::string & why )
+{
+	Vk & v = vk();
+	EdOvlState & E = edOvl();
+	if ( E.slotIdx < 0 || E.slotIdx >= kViewSlots || !E.fb[E.slotIdx] || !E.cmd || !E.vb ) {
+		why = "edovl worker state not ready";
+		return false;
+	}
+	if ( v.vkResetFences( v.dev, 1, &E.fence ) != VK_SUCCESS ) {
+		why = "vkResetFences (edovl) failed";
+		return false;
+	}
+	v.vkResetCommandBuffer( E.cmd, 0 );
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if ( v.vkBeginCommandBuffer( E.cmd, &bi ) != VK_SUCCESS ) {
+		why = "vkBeginCommandBuffer (edovl) failed";
+		return false;
+	}
+
+	VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+		| VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+	mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	v.vkCmdPipelineBarrier( E.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+		0, 1, &mb, 0, nullptr, 0, nullptr );
+
+	VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+	rbi.renderPass = E.pass;
+	rbi.framebuffer = E.fb[E.slotIdx];
+	rbi.renderArea = { { 0, 0 }, { std::uint32_t( E.w ), std::uint32_t( E.h ) } };
+	v.vkCmdBeginRenderPass( E.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
+
+	const VkViewport vpt { 0.0f, 0.0f, float( E.w ), float( E.h ), 0.0f, 1.0f };
+	const VkRect2D sc { { 0, 0 }, { std::uint32_t( E.w ), std::uint32_t( E.h ) } };
+	v.vkCmdSetViewport( E.cmd, 0, 1, &vpt );
+	v.vkCmdSetScissor( E.cmd, 0, 1, &sc );
+	EdOvlPc curPc = E.pc;
+	v.vkCmdPushConstants( E.cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		0, std::uint32_t( sizeof( EdOvlPc ) ), &curPc );
+	const VkDeviceSize vbOff = 0;
+	v.vkCmdBindVertexBuffers( E.cmd, 0, 1, &E.vb, &vbOff );
+
+	int boundKind = -1;
+	for ( const EdOvlSpan & sp : E.jobSpans ) {
+		if ( sp.vertCount == 0 )
+			continue;
+		if ( sp.kind != boundKind ) {
+			v.vkCmdBindPipeline( E.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, E.pipe[sp.kind] );
+			boundKind = sp.kind;
+		}
+		if ( ( sp.kind == WwVkPresent::EdOvlPointsDepth || sp.kind == WwVkPresent::EdOvlPointsXray )
+			&& sp.pointSize != curPc.pointSize )
+		{
+			curPc.pointSize = sp.pointSize;
+			v.vkCmdPushConstants( E.cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, std::uint32_t( sizeof( EdOvlPc ) ), &curPc );
+		}
+		v.vkCmdDraw( E.cmd, sp.vertCount, 1, sp.firstVert, 0 );
+	}
+
+	v.vkCmdEndRenderPass( E.cmd );
+	if ( v.vkEndCommandBuffer( E.cmd ) != VK_SUCCESS ) {
+		why = "vkEndCommandBuffer (edovl) failed";
+		return false;
+	}
+
+	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &E.cmd;
+	const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	if ( E.waitGlSem ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &E.glDone;
+		si.pWaitDstStageMask = &waitStage;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &E.vkDone;
+	}
+	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, E.fence );
+	if ( r != VK_SUCCESS ) {
+		why = "vkQueueSubmit (edovl) returned " + std::to_string( int( r ) );
+		return false;
+	}
+	return true;
+}
+
+}  // namespace
+
+namespace WwVkPresent
+{
+
+void edOvlBegin( const float mvp[16], float pointSize )
+{
+	EdOvlState & E = edOvl();
+	if ( mvp )
+		std::memcpy( E.pc.mvp, mvp, sizeof( E.pc.mvp ) );
+	else
+		std::memset( E.pc.mvp, 0, sizeof( E.pc.mvp ) );
+	const float pt = pointSize > 0.0f ? pointSize : 1.0f;
+	E.pc.pointSize = pt;
+	E.pc.pad[0] = E.pc.pad[1] = E.pc.pad[2] = 0.0f;
+	E.curPointSize = pt;
+	E.verts.clear();
+	E.spans.clear();
+}
+
+void edOvlSetPointSize( float pointSize )
+{
+	edOvl().curPointSize = pointSize > 0.0f ? pointSize : 1.0f;
+}
+
+void edOvlPush( EdOvlKind kind, const EdOvlVert * verts, std::size_t count )
+{
+	const int k = int( kind );
+	if ( k < 0 || k >= EdOvlKinds || !verts || count == 0 )
+		return;
+	EdOvlState & E = edOvl();
+	const std::uint32_t first = std::uint32_t( E.verts.size() );
+	const std::uint32_t cnt = std::uint32_t( count );
+	E.verts.insert( E.verts.end(), verts, verts + count );
+	const bool isPt = ( k == EdOvlPointsDepth || k == EdOvlPointsXray );
+	const float pt = isPt ? E.curPointSize : E.pc.pointSize;
+	if ( !E.spans.empty() && E.spans.back().kind == k
+		&& ( !isPt || E.spans.back().pointSize == pt )
+		&& E.spans.back().firstVert + E.spans.back().vertCount == first )
+	{
+		E.spans.back().vertCount += cnt;
+	} else {
+		E.spans.push_back( EdOvlSpan{ k, first, cnt, pt } );
+	}
+}
+
+bool edOvlFlush( std::string & why )
+{
+	EdOvlState & E = edOvl();
+	const std::size_t totalVerts = E.verts.size();
+	if ( totalVerts == 0 || E.spans.empty() ) {
+		E.verts.clear();
+		E.spans.clear();
+		return true;
+	}
+
+	auto clearQueues = [&]() {
+		E.verts.clear();
+		E.spans.clear();
+	};
+	if ( E.broken ) {
+		clearQueues();
+		why = E.brokenWhy;
+		return false;
+	}
+
+	Vk & v = vk();
+	View & V = view();
+	Gl & g = gl();
+	if ( !v.ok || !v.dev ) {
+		clearQueues();
+		why = "present Vulkan device is not ready";
+		return false;
+	}
+	if ( V.cur < 0 || V.cur >= kViewSlots || V.w < 1 || V.h < 1 || V.samples < 1 ) {
+		clearQueues();
+		why = "no active Vulkan view slot for 3D overlays";
+		return false;
+	}
+	const ViewSlot & vs = V.slot[V.cur];
+	if ( !vs.color || !vs.ds ) {
+		clearQueues();
+		why = "active Vulkan view slot has no color/depth images";
+		return false;
+	}
+
+	if ( std::string fw; !fenceDone( E.fence, E.pending, "edovl", fw ) ) {
+		clearQueues();
+		why = fw;
+		return false;
+	}
+	E.pending = false;
+
+	auto breakOff = [&]( const std::string & w ) {
+		E.broken = true;
+		E.brokenWhy = "3D editor overlays on Vulkan broke: " + w;
+		clearQueues();
+		why = E.brokenWhy;
+		return false;
+	};
+
+	std::string w;
+	if ( !E.made || E.pipeSamples != V.samples || E.fbGen != V.gen ) {
+		drain();
+		if ( !edOvlStatic( w ) || !edOvlPipes( V.samples, w ) || !edOvlFbs( w ) )
+			return breakOff( w );
+	}
+
+	const VkDeviceSize needBytes = VkDeviceSize( totalVerts ) * VkDeviceSize( sizeof( EdOvlVert ) );
+	if ( !edOvlVertices( needBytes, w ) )
+		return breakOff( w );
+
+	std::memcpy( E.vbPtr, E.verts.data(), std::size_t( needBytes ) );
+	E.jobSpans.swap( E.spans );
+	E.verts.clear();
+	E.spans.clear();
+
+	E.slotIdx = V.cur;
+	E.w = V.w;
+	E.h = V.h;
+
+	const bool glCurrent = g.ok && g.ctx != nullptr
+		&& g.ctx == reinterpret_cast<void *>( wglGetCurrentContext() )
+		&& vs.colorTex != 0 && vs.dsTex != 0;
+	E.waitGlSem = false;
+	GLuint tex[2] = { vs.colorTex, vs.dsTex };
+	const GLenum lay[2] = { kLayoutGeneral, kLayoutGeneral };
+	if ( glCurrent ) {
+		if ( !edOvlSems( w ) )
+			return breakOff( w );
+		g.signalSemaphore( E.glDoneGl, 0, nullptr, 2, tex, lay );
+		g.flush();
+		E.waitGlSem = true;
+	}
+
+	if ( !onWorker( edOvlWorker, nullptr, w ) )
+		return breakOff( w );
+
+	if ( E.waitGlSem )
+		g.waitSemaphore( E.vkDoneGl, 0, nullptr, 2, tex, lay );
+	E.pending = true;
+	return true;
+}
+
+void edOvlFree()
+{
+	Vk & v = vk();
+	Gl & g = gl();
+	EdOvlState & E = edOvl();
+
+	if ( v.ok && v.dev && E.fence && E.pending ) {
+		v.vkWaitForFences( v.dev, 1, &E.fence, VK_TRUE, 1000000000ull );
+		E.pending = false;
+	}
+	edOvlPipesDrop();
+	const bool glAlive = g.ok && g.ctx != nullptr
+		&& g.ctx == reinterpret_cast<void *>( wglGetCurrentContext() );
+	edOvlSemsDrop( glAlive );
+
+	if ( v.dev ) {
+		if ( E.vb )
+			v.vkDestroyBuffer( v.dev, E.vb, nullptr );
+		if ( E.vbMem )
+			v.vkFreeMemory( v.dev, E.vbMem, nullptr );
+		if ( E.cmd && v.pool )
+			v.vkFreeCommandBuffers( v.dev, v.pool, 1, &E.cmd );
+		if ( E.fence )
+			v.vkDestroyFence( v.dev, E.fence, nullptr );
+		if ( E.vs )
+			v.vkDestroyShaderModule( v.dev, E.vs, nullptr );
+		if ( E.ps )
+			v.vkDestroyShaderModule( v.dev, E.ps, nullptr );
+		if ( E.layout )
+			v.vkDestroyPipelineLayout( v.dev, E.layout, nullptr );
+	}
+	E.vb = VK_NULL_HANDLE;
+	E.vbMem = VK_NULL_HANDLE;
+	E.vbPtr = nullptr;
+	E.vbCap = 0;
+	E.cmd = VK_NULL_HANDLE;
+	E.fence = VK_NULL_HANDLE;
+	E.vs = VK_NULL_HANDLE;
+	E.ps = VK_NULL_HANDLE;
+	E.layout = VK_NULL_HANDLE;
+	E.made = false;
+	E.broken = false;
+	E.brokenWhy.clear();
+	E.verts.clear();
+	E.spans.clear();
+	E.jobSpans.clear();
+}
+
+}  // namespace WwVkPresent

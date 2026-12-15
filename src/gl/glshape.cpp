@@ -560,6 +560,20 @@ void Shape::removeInvalidIndices()
 
 void Shape::drawVerts( float pointSize, int vertexSelected ) const
 {
+	if ( scene->vkEdOvlActive && !scene->selecting ) {
+		if ( verts.isEmpty() )
+			return;
+		scene->loadModelViewMatrix( viewTrans() );
+		scene->setGLColor( scene->wireframeColor );
+		scene->setGLPointSize( pointSize );
+		scene->drawPoints( verts.constData(), size_t( verts.size() ) );
+		if ( vertexSelected >= 0 && vertexSelected < verts.size() ) {
+			scene->setGLColor( scene->highlightColor );
+			scene->setGLPointSize( GLView::Settings::vertexPointSizeSelected );
+			scene->drawPoints( verts.constData() + vertexSelected, 1 );
+		}
+		return;
+	}
 	auto	prog = scene->useProgram( "selection.prog" );
 	if ( !prog )
 		return;
@@ -646,6 +660,15 @@ void Shape::drawWireframe( FloatVector4 color, float lineWidth ) const
 	qsizetype	n = std::min< qsizetype >( lodTriangleCount, triangles.size() );
 	if ( !context || n < 1 )
 		return;
+	if ( scene->vkEdOvlActive && !scene->selecting ) {
+		if ( verts.isEmpty() )
+			return;
+		scene->loadModelViewMatrix( viewTrans() );
+		scene->setGLColor( color );
+		scene->drawTriangles( verts.constData(), size_t( verts.size() ), nullptr, false,
+			GL_TRIANGLES, size_t( n * 3 ), GL_UNSIGNED_SHORT, triangles.constData() );
+		return;
+	}
 	auto	prog = context->useProgram( "wireframe.prog" );
 	if ( !prog )
 		return;
@@ -668,6 +691,15 @@ void Shape::drawTriangles( qsizetype i, qsizetype n, FloatVector4 color ) const
 	if ( !context || n < 1 || i >= triangles.size() )
 		return;
 	n = std::min< qsizetype >( n, triangles.size() - i );
+	if ( scene->vkEdOvlActive && !scene->selecting ) {
+		if ( verts.isEmpty() )
+			return;
+		scene->loadModelViewMatrix( viewTrans() );
+		scene->setGLColor( color );
+		scene->drawTriangles( verts.constData(), size_t( verts.size() ), nullptr, true,
+			GL_TRIANGLES, size_t( n * 3 ), GL_UNSIGNED_SHORT, triangles.constData() + i );
+		return;
+	}
 	auto	prog = context->useProgram( "selection.prog" );
 	if ( !prog )
 		return;

@@ -265,10 +265,10 @@ bool mdiOn()
 
 bool vkTexOn()
 {
-	// lane VKSHADOW8: unset follows WW_VKVIEW (the Vulkan view samples the twins); WW_VKOBJ_TEX=0 still forces it off
+	// lane VKSHADOW8 / Wave 150B.2: unset follows WW_VKVIEW (default ON unless WW_VKVIEW=0 or WW_VKVIEW_RED=1); WW_VKOBJ_TEX=0 still forces off
 	WW_SWITCH_STATIC( bool, want, [] {
 		const QByteArray v = wwEnv( "WW_VKOBJ_TEX" ).trimmed();
-		return v.isEmpty() ? wwEnv( "WW_VKVIEW" ).trimmed() == "1" : v == "1";
+		return v.isEmpty() ? ( wwEnv( "WW_VKVIEW" ).trimmed() != "0" && wwEnvInt( "WW_VKVIEW_RED" ) != 1 ) : v == "1";
 	}() );
 	return want;
 }
@@ -547,10 +547,10 @@ bool runPoolPeek( const Shape * sh, std::uintptr_t & idxOff, std::int32_t & base
 	return true;
 }
 
-bool vkShadeOn()	// lane VKFLIGHT5: unset follows WW_VKVIEW (as vkTexOn); WW_VKOBJ_SHADE=0 forces off
+bool vkShadeOn()	// lane VKFLIGHT5 / Wave 150B.2: unset follows WW_VKVIEW (default ON unless WW_VKVIEW=0 / WW_VKVIEW_RED=1); WW_VKOBJ_SHADE=0 forces off
 {
 	WW_SWITCH_STATIC( bool, want, shadeWanted( wwEnv( "WW_VKOBJ_SHADE" ).trimmed().constData(),
-		wwEnv( "WW_VKVIEW" ).trimmed().constData() ) );
+		wwEnv( "WW_VKVIEW" ).trimmed().constData() ) && wwEnvInt( "WW_VKVIEW_RED" ) != 1 );
 	return want && vkTexOn();
 }
 
@@ -774,10 +774,10 @@ bool vkCellDraw( const NifSkopeOpenGLContext::Program * prog, const GLsizei * co
 	if ( !prog || n <= 0 || geo.on )	// geo.on: a pooled bindless draw (vkBlDraw's)
 		return false;
 	const int twin = cellTwinOf( prog->name );
-	if ( twin < 2 || ( twin > 8 && twin != 10 ) )
+	if ( twin < 2 || twin > 17 || twin == 9 )
 		return zoneWhy( "no twin: " + std::string( prog->name ), false ), false;
-	const bool fx = twin >= 7;
-	const bool pbrm = twin >= 4 && !fx;
+	const bool fx = ( twin == 7 || twin == 8 || twin == 10 || twin == 16 );
+	const bool pbrm = ( twin >= 4 && twin <= 6 );
 	( fx ? fxTried : pbrm ? pbrmTried : cellTried )++;
 	std::string & lastWhy = fx ? fxWhy : pbrm ? pbrmWhy : cellWhy;
 	// the variant from the pixel stage's loader key (Program::wwDefs): the base, or the all-on route's RT GI (celltwinpick.h)
@@ -1584,13 +1584,15 @@ void frame()
 			vkShadeLine = b;
 			std::fprintf( stderr, "%s\n", b );
 		}
-		// lane VKWATER3 G4: the non-bindless fo4_cell / fo4_cellcsm shapes (vkCellDraw) drawn on Vulkan, and the last refusal
+		// lane VKWATER3 G4 / Wave 150B.2: always log the first frame with draws even on short (< 5 s) WW_RENDER_SHOT runs
+		static bool vkFirstCellLogged = false, vkFirstPbrmLogged = false, vkFirstFxLogged = false;
 		if ( cellTried ) {
 			WW_SWITCH_STATIC( QString, cellRed, wwEnv( "WW_VKVIEW_OBJCELL_RED" ).trimmed() );
 			std::snprintf( b, sizeof( b ), "vk objcell: shapes=%lld drawn=%lld gl=%lld lit=%d skinned=%d blended=%d rt=%d twinImages=%d cells=%d%s%s%s%s",
 				cellTried, cellDrawn, cellTried - cellDrawn, cellVar[0], cellVar[1], cellVar[2], cellVar[3], r.twins, r.cells, cellWhy.empty() ? "" : " glWhy=", cellWhy.c_str(),
 				WwVkPresent::objCellRed( cellRed.toStdString().c_str() ) ? " RED " : "", cellRed.toStdString().c_str() );
-			if ( vkCellLine != b && wwFrameLog() ) {
+			if ( !vkFirstCellLogged || ( vkCellLine != b && wwFrameLog() ) ) {
+				vkFirstCellLogged = true;
 				vkCellLine = b;
 				std::fprintf( stderr, "%s\n", b );
 			}
@@ -1602,7 +1604,8 @@ void frame()
 				pbrmTried - pbrmDrawn, pbrmVar[0], pbrmVar[1], pbrmVar[2], pbrmVar[3],
 				pbrmWhy.empty() ? "" : " glWhy=", pbrmWhy.c_str(), WwVkPresent::objCellRed( pbrmRed.toStdString().c_str() ) ? " RED " : "",
 				pbrmRed.toStdString().c_str() );
-			if ( vkPbrmLine != b && wwFrameLog() ) {
+			if ( !vkFirstPbrmLogged || ( vkPbrmLine != b && wwFrameLog() ) ) {
+				vkFirstPbrmLogged = true;
 				vkPbrmLine = b;
 				std::fprintf( stderr, "%s\n", b );
 			}
@@ -1628,7 +1631,8 @@ void frame()
 				fxTried, fxDrawn, fxTried - fxDrawn, fxVar[0], fxVar[1], fxVar[2], fxVar[3], r.copies, r.copyBytes / 1024.0, r.copyMs,
 				fxWhy.empty() ? "" : " glWhy=", fxWhy.c_str(), WwVkPresent::objCellRed( fxRed.toStdString().c_str() ) ? " RED " : "",
 				fxRed.toStdString().c_str() );
-			if ( vkFxLine != b && wwFrameLog() ) {
+			if ( !vkFirstFxLogged || ( vkFxLine != b && wwFrameLog() ) ) {
+				vkFirstFxLogged = true;
 				vkFxLine = b;
 				std::fprintf( stderr, "%s\n", b );
 			}

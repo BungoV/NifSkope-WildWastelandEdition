@@ -1126,9 +1126,13 @@ void BSShape::drawSelection() const
 				if ( suboff >= maxTris || subcnt < 1 )
 					continue;
 
-				setGLColor( cols[(unsigned int) i % 7U] );
-				WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( subcnt * 3 ),
-												GL_UNSIGNED_SHORT, (void *) ( suboff * 6 ) );
+				if ( scene->vkEdOvlActive && !scene->selecting ) {
+					Shape::drawTriangles( suboff, subcnt, cols[(unsigned int) i % 7U] );
+				} else {
+					setGLColor( cols[(unsigned int) i % 7U] );
+					WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( subcnt * 3 ),
+													GL_UNSIGNED_SHORT, (void *) ( suboff * 6 ) );
+				}
 			}
 
 			// Sub-segmentless Segments
@@ -1140,9 +1144,13 @@ void BSShape::drawSelection() const
 				if ( off < maxTris && cnt > 0 ) {
 					cnt = std::min< qsizetype >( cnt, maxTris - off );
 
-					setGLColor( cols[(unsigned int) ( idx.row() + l ) % 7U] );
-					WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( cnt * 3 ),
-													GL_UNSIGNED_SHORT, (void *) ( off * 6 ) );
+					if ( scene->vkEdOvlActive && !scene->selecting ) {
+						Shape::drawTriangles( off, cnt, cols[(unsigned int) ( idx.row() + l ) % 7U] );
+					} else {
+						setGLColor( cols[(unsigned int) ( idx.row() + l ) % 7U] );
+						WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( cnt * 3 ),
+														GL_UNSIGNED_SHORT, (void *) ( off * 6 ) );
+					}
 				}
 			}
 		}
@@ -1180,8 +1188,14 @@ void BSShape::drawSelection() const
 			qsizetype	triCnt = part.triangles.size();
 			triCnt = std::min< qsizetype >( triCnt, triangles.size() - k );
 			if ( triCnt > 0 ) {
-				WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( triCnt * 3 ),
-												GL_UNSIGNED_SHORT, (void *) ( k * 6 ) );
+				if ( scene->vkEdOvlActive && !scene->selecting ) {
+					scene->loadModelViewMatrix( viewTrans() );
+					scene->drawTriangles( verts.constData(), size_t( verts.size() ), nullptr, false,
+						GL_TRIANGLES, size_t( triCnt * 3 ), GL_UNSIGNED_SHORT, triangles.constData() + k );
+				} else {
+					WwBl::countGl( 1 ), context->fn->glDrawElements( GL_TRIANGLES, GLsizei( triCnt * 3 ),
+													GL_UNSIGNED_SHORT, (void *) ( k * 6 ) );
+				}
 				k = k + triCnt;
 			}
 		}

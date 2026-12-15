@@ -51,6 +51,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "fp32vec4.hpp"
 #include "miniball/Seb.h"
+#include "features/vkframe/vkedovl.h"	// Wave 150B.2: pure-Vulkan 3D editor overlays
 
 //! \file gltools.cpp GL helper functions
 
@@ -445,8 +446,53 @@ void Scene::setGLColor( const QColor & c )
 	currentGLColor = FloatVector4( Color4( c ) );
 }
 
+namespace
+{
+
+inline std::uint32_t packEdOvlRgba( const FloatVector4 & c )
+{
+	auto toByte = []( float f ) -> std::uint32_t {
+		const float clamped = f < 0.0f ? 0.0f : ( f > 1.0f ? 1.0f : f );
+		return std::uint32_t( clamped * 255.0f + 0.5f ) & 0xFFu;
+	};
+	return toByte( c[0] ) | ( toByte( c[1] ) << 8 ) | ( toByte( c[2] ) << 16 ) | ( toByte( c[3] ) << 24 );
+}
+
+inline WwVkPresent::EdOvlVert makeEdOvlVert( const Matrix4 & mv, const Vector3 & p, std::uint32_t rgba )
+{
+	const Vector3 vp = mv * p;
+	return WwVkPresent::EdOvlVert{ vp[0], vp[1], vp[2], rgba };
+}
+
+inline bool isEdOvlXray( const Scene * sc )
+{
+	if ( sc->vkEdOvlXray )
+		return true;
+	if ( !glIsEnabled( GL_DEPTH_TEST ) )
+		return true;
+	GLint df = GL_LEQUAL;
+	glGetIntegerv( GL_DEPTH_FUNC, &df );
+	return df == GL_ALWAYS;
+}
+
+}  // namespace
+
 void Scene::drawPoints( const Vector3 * positions, size_t numVerts )
 {
+	if ( vkEdOvlActive && !selecting && currentModelViewMatrix ) {
+		if ( !positions || numVerts < 1 )
+			return;
+		WwVkPresent::edOvlSetPointSize( currentGLPointSize + 0.5f );
+		const std::uint32_t rgba = packEdOvlRgba( currentGLColor );
+		const Matrix4 & mv = *currentModelViewMatrix;
+		std::vector<WwVkPresent::EdOvlVert> out;
+		out.reserve( numVerts );
+		for ( size_t i = 0; i < numVerts; i++ )
+			out.push_back( makeEdOvlVert( mv, positions[i], rgba ) );
+		WwVkPresent::edOvlPush( isEdOvlXray( this ) ? WwVkPresent::EdOvlPointsXray : WwVkPresent::EdOvlPointsDepth,
+			out.data(), out.size() );
+		return;
+	}
 	auto	prog = useProgram( "selection.prog" );
 	if ( !prog || numVerts < 1 )
 		return;
@@ -481,6 +527,17 @@ void Scene::drawPoints( const Vector3 * positions, size_t numVerts )
 
 void Scene::drawLine( const Vector3 & a, const Vector3 & b )
 {
+	if ( vkEdOvlActive && !selecting && currentModelViewMatrix ) {
+		const std::uint32_t rgba = packEdOvlRgba( currentGLColor );
+		const Matrix4 & mv = *currentModelViewMatrix;
+		const WwVkPresent::EdOvlVert verts[2] = {
+			makeEdOvlVert( mv, a, rgba ),
+			makeEdOvlVert( mv, b, rgba )
+		};
+		WwVkPresent::edOvlPush( isEdOvlXray( this ) ? WwVkPresent::EdOvlLinesXray : WwVkPresent::EdOvlLinesDepth,
+			verts, 2 );
+		return;
+	}
 	auto	prog = useProgram( "lines.prog" );
 	if ( !prog )
 		return;
@@ -505,6 +562,38 @@ void Scene::drawLine( const Vector3 & a, const Vector3 & b )
 void Scene::drawLines( const Vector3 * positions, size_t numVerts, const FloatVector4 * colors,
 						unsigned int elementMode )
 {
+	if ( vkEdOvlActive && !selecting && currentModelViewMatrix ) {
+		if ( !positions || numVerts < 2 )
+			return;
+		const Matrix4 & mv = *currentModelViewMatrix;
+		const std::uint32_t defRgba = packEdOvlRgba( currentGLColor );
+		auto colorOf = [&]( size_t i ) -> std::uint32_t {
+			return colors ? packEdOvlRgba( colors[i] ) : defRgba;
+		};
+		std::vector<WwVkPresent::EdOvlVert> out;
+		if ( elementMode == GL_LINES ) {
+			const size_t n = numVerts & ~size_t( 1 );
+			out.reserve( n );
+			for ( size_t i = 0; i < n; i++ )
+				out.push_back( makeEdOvlVert( mv, positions[i], colorOf( i ) ) );
+		} else if ( elementMode == GL_LINE_STRIP || elementMode == GL_LINE_LOOP ) {
+			const size_t segs = ( elementMode == GL_LINE_LOOP ) ? numVerts : ( numVerts - 1 );
+			out.reserve( segs * 2 );
+			for ( size_t i = 0; i + 1 < numVerts; i++ ) {
+				out.push_back( makeEdOvlVert( mv, positions[i], colorOf( i ) ) );
+				out.push_back( makeEdOvlVert( mv, positions[i + 1], colorOf( i + 1 ) ) );
+			}
+			if ( elementMode == GL_LINE_LOOP ) {
+				out.push_back( makeEdOvlVert( mv, positions[numVerts - 1], colorOf( numVerts - 1 ) ) );
+				out.push_back( makeEdOvlVert( mv, positions[0], colorOf( 0 ) ) );
+			}
+		}
+		if ( !out.empty() ) {
+			WwVkPresent::edOvlPush( isEdOvlXray( this ) ? WwVkPresent::EdOvlLinesXray : WwVkPresent::EdOvlLinesDepth,
+				out.data(), out.size() );
+		}
+		return;
+	}
 	auto	prog = useProgram( "lines.prog" );
 	if ( !prog )
 		return;
@@ -717,6 +806,72 @@ void Scene::drawTriangles( const Vector3 * positions, size_t numVerts, const Flo
 							unsigned int elementMode, size_t numElements, unsigned int elementType,
 							const void * elementData )
 {
+	if ( vkEdOvlActive && !selecting && currentModelViewMatrix ) {
+		if ( !elementMode || !positions || numVerts < 3 )
+			return;
+		const size_t count = numElements > 0 ? numElements : numVerts;
+		if ( count < 3 )
+			return;
+		auto idxAt = [&]( size_t k ) -> size_t {
+			if ( numElements == 0 || !elementData )
+				return k;
+			if ( elementType == GL_UNSIGNED_SHORT )
+				return size_t( static_cast<const std::uint16_t *>( elementData )[k] );
+			if ( elementType == GL_UNSIGNED_INT )
+				return size_t( static_cast<const std::uint32_t *>( elementData )[k] );
+			return size_t( static_cast<const std::uint8_t *>( elementData )[k] );
+		};
+		const Matrix4 & mv = *currentModelViewMatrix;
+		const std::uint32_t defRgba = packEdOvlRgba( currentGLColor );
+		auto emitVert = [&]( size_t vi ) -> WwVkPresent::EdOvlVert {
+			const std::uint32_t rgba = colors ? packEdOvlRgba( colors[vi] ) : defRgba;
+			return makeEdOvlVert( mv, positions[vi], rgba );
+		};
+		std::vector<WwVkPresent::EdOvlVert> out;
+		auto pushTri = [&]( size_t i0, size_t i1, size_t i2 ) {
+			if ( i0 >= numVerts || i1 >= numVerts || i2 >= numVerts )
+				return;
+			const WwVkPresent::EdOvlVert v0 = emitVert( i0 );
+			const WwVkPresent::EdOvlVert v1 = emitVert( i1 );
+			const WwVkPresent::EdOvlVert v2 = emitVert( i2 );
+			if ( solid ) {
+				out.push_back( v0 ); out.push_back( v1 ); out.push_back( v2 );
+			} else {
+				out.push_back( v0 ); out.push_back( v1 );
+				out.push_back( v1 ); out.push_back( v2 );
+				out.push_back( v2 ); out.push_back( v0 );
+			}
+		};
+		if ( elementMode == GL_TRIANGLES ) {
+			const size_t nTris = count / 3;
+			out.reserve( nTris * ( solid ? 3 : 6 ) );
+			for ( size_t t = 0; t < nTris; t++ )
+				pushTri( idxAt( t * 3 ), idxAt( t * 3 + 1 ), idxAt( t * 3 + 2 ) );
+		} else if ( elementMode == GL_TRIANGLE_STRIP ) {
+			out.reserve( ( count - 2 ) * ( solid ? 3 : 6 ) );
+			for ( size_t k = 0; k + 2 < count; k++ ) {
+				const size_t a = idxAt( k ), b = idxAt( k + 1 ), c = idxAt( k + 2 );
+				if ( a == b || b == c || a == c )
+					continue;
+				if ( k & 1 )
+					pushTri( a, c, b );
+				else
+					pushTri( a, b, c );
+			}
+		} else if ( elementMode == GL_TRIANGLE_FAN ) {
+			out.reserve( ( count - 2 ) * ( solid ? 3 : 6 ) );
+			const size_t a = idxAt( 0 );
+			for ( size_t k = 1; k + 1 < count; k++ )
+				pushTri( a, idxAt( k ), idxAt( k + 1 ) );
+		}
+		if ( !out.empty() ) {
+			const WwVkPresent::EdOvlKind kind = solid
+				? WwVkPresent::EdOvlTrisAlpha
+				: ( isEdOvlXray( this ) ? WwVkPresent::EdOvlLinesXray : WwVkPresent::EdOvlLinesDepth );
+			WwVkPresent::edOvlPush( kind, out.data(), out.size() );
+		}
+		return;
+	}
 	auto	prog = useProgram( !solid ? "wireframe.prog" : "selection.prog" );
 	if ( !prog )
 		return;
@@ -1804,8 +1959,10 @@ void Scene::drawCMS( const NifModel * nif, const QModelIndex & iShape, bool soli
 
 		pushAndMultModelViewMatrix( trans.toMatrix4() * Transform( Vector3( chunkTranslation ), 0.001f ) );
 		// load data without rendering the mesh
-		drawTriangles( vertices.constData(), size_t( vertices.size() ), nullptr, solid,
-						0, size_t( indices.size() ), GL_UNSIGNED_SHORT, indices.constData() );
+		if ( !vkEdOvlActive || selecting ) {
+			drawTriangles( vertices.constData(), size_t( vertices.size() ), nullptr, solid,
+							0, size_t( indices.size() ), GL_UNSIGNED_SHORT, indices.constData() );
+		}
 
 		// Stripped tris
 		qsizetype	offset = 0;
@@ -1817,8 +1974,14 @@ void Scene::drawCMS( const NifModel * nif, const QModelIndex & iShape, bool soli
 			if ( numIndices < 3 )
 				continue;
 
-			renderer->fn->glDrawElements( GL_TRIANGLE_STRIP, GLsizei( numIndices ),
-											GL_UNSIGNED_SHORT, (void *) ( offset * 2 ) );
+			if ( vkEdOvlActive && !selecting ) {
+				drawTriangles( vertices.constData(), size_t( vertices.size() ), nullptr, solid,
+								GL_TRIANGLE_STRIP, size_t( numIndices ), GL_UNSIGNED_SHORT,
+								indices.constData() + offset );
+			} else {
+				renderer->fn->glDrawElements( GL_TRIANGLE_STRIP, GLsizei( numIndices ),
+												GL_UNSIGNED_SHORT, (void *) ( offset * 2 ) );
+			}
 
 			offset += numIndices;
 		}
@@ -1827,8 +1990,14 @@ void Scene::drawCMS( const NifModel * nif, const QModelIndex & iShape, bool soli
 		if ( ( offset + 3 ) <= indices.size() ) {
 			qsizetype	numTriangles = ( indices.size() - offset ) / 3;
 
-			renderer->fn->glDrawElements( GL_TRIANGLES, GLsizei( numTriangles * 3 ),
-											GL_UNSIGNED_SHORT, (void *) ( offset * 2 ) );
+			if ( vkEdOvlActive && !selecting ) {
+				drawTriangles( vertices.constData(), size_t( vertices.size() ), nullptr, solid,
+								GL_TRIANGLES, size_t( numTriangles * 3 ), GL_UNSIGNED_SHORT,
+								indices.constData() + offset );
+			} else {
+				renderer->fn->glDrawElements( GL_TRIANGLES, GLsizei( numTriangles * 3 ),
+												GL_UNSIGNED_SHORT, (void *) ( offset * 2 ) );
+			}
 		}
 
 		popModelViewMatrix();

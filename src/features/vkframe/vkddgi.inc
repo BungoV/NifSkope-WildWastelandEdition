@@ -15,6 +15,7 @@ struct DdgiImport
 	VkBufferView view = VK_NULL_HANDLE;
 	VkDeviceSize atlasBytes = 0;
 	std::uint64_t texels = 0;
+	bool borrowed = false;  // Wave 150B: same-device direct VkBuffer borrow (only view is owned here)
 };
 
 // the gate's fetch (ddgi_atlas_fetch_cs): made on the first ddgiAtlasRead, freed with the imports
@@ -97,10 +98,12 @@ void ddgiImportFree( DdgiImport & a )
 	Ddgi & D = ddgi();
 	if ( a.view && D.destroyView )
 		D.destroyView( v.dev, a.view, nullptr );
-	if ( a.buf )
-		v.vkDestroyBuffer( v.dev, a.buf, nullptr );
-	if ( a.mem )
-		v.vkFreeMemory( v.dev, a.mem, nullptr );
+	if ( !a.borrowed ) {
+		if ( a.buf )
+			v.vkDestroyBuffer( v.dev, a.buf, nullptr );
+		if ( a.mem )
+			v.vkFreeMemory( v.dev, a.mem, nullptr );
+	}
 	a = DdgiImport();
 }
 
@@ -323,13 +326,14 @@ bool ddgiAtlasImport( const void * key, const DdgiAtlasShare & in, std::string &
 	ddgiAtlasDrop( key );
 	Vk & v = vk();
 	Ddgi & D = ddgi();
-	if ( !in.memory ) {
+	if ( !ddgiDev( why ) )
+		return false;
+	const bool sameDev = in.buffer != nullptr && static_cast<VkDevice>( in.device ) == v.dev;
+	if ( !sameDev && !in.memory ) {
 		why = "no memory handle";
 		return false;
 	}
-	if ( !ddgiDev( why ) )
-		return false;
-	if ( std::memcmp( in.deviceUuid, v.uuid, VK_UUID_SIZE ) != 0 || std::memcmp( in.driverUuid, v.driverUuid, VK_UUID_SIZE ) != 0 ) {
+	if ( !sameDev && ( std::memcmp( in.deviceUuid, v.uuid, VK_UUID_SIZE ) != 0 || std::memcmp( in.driverUuid, v.driverUuid, VK_UUID_SIZE ) != 0 ) ) {
 		why = "the atlas is on another device or driver (device / driver UUID)";
 		return false;
 	}
@@ -337,7 +341,7 @@ bool ddgiAtlasImport( const void * key, const DdgiAtlasShare & in, std::string &
 		why = "the exporter's buffer is no uniform texel buffer (usage " + std::to_string( in.usage ) + ")";
 		return false;
 	}
-	if ( in.atlasBytes == 0 || in.atlasBytes % 16 != 0 || in.atlasBytes > in.bufferSize || in.bufferSize > in.memorySize ) {
+	if ( in.atlasBytes == 0 || in.atlasBytes % 16 != 0 || in.atlasBytes > in.bufferSize || ( !sameDev && in.bufferSize > in.memorySize ) ) {
 		why = "the atlas's sizes do not fit (atlas " + std::to_string( in.atlasBytes ) + ", buffer " + std::to_string( in.bufferSize )
 			+ ", memory " + std::to_string( in.memorySize ) + ")";
 		return false;
@@ -353,7 +357,7 @@ bool ddgiAtlasImport( const void * key, const DdgiAtlasShare & in, std::string &
 		why = "RGBA32F is no uniform texel buffer on the present device";
 		return false;
 	}
-	if ( in.memoryType >= v.mem.memoryTypeCount ) {
+	if ( !sameDev && in.memoryType >= v.mem.memoryTypeCount ) {
 		why = "the exporter's memory type " + std::to_string( in.memoryType ) + " is not on the present device";
 		return false;
 	}
@@ -363,36 +367,42 @@ bool ddgiAtlasImport( const void * key, const DdgiAtlasShare & in, std::string &
 		why = w;
 		return false;
 	};
-	VkExternalMemoryBufferCreateInfo ext { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
-	ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-	VkBufferCreateInfo ci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	ci.pNext = &ext;
-	ci.size = in.bufferSize;
-	ci.usage = in.usage;
-	ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if ( v.vkCreateBuffer( v.dev, &ci, nullptr, &a.buf ) != VK_SUCCESS )
-		return fail( "vkCreateBuffer (the DDGI atlas import) failed" );
-	VkMemoryRequirements r {};
-	v.vkGetBufferMemoryRequirements( v.dev, a.buf, &r );
-	if ( !( r.memoryTypeBits & ( 1u << in.memoryType ) ) || r.size > in.memorySize )
-		return fail( "the import's buffer does not take the exporter's memory (type bits " + std::to_string( r.memoryTypeBits ) + ", size "
-			+ std::to_string( r.size ) + " of " + std::to_string( in.memorySize ) + ")" );
-	VkImportMemoryWin32HandleInfoKHR im { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
-	im.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-	im.handle = static_cast<HANDLE>( in.memory );
-	VkMemoryDedicatedAllocateInfo ded { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
-	ded.buffer = a.buf;
-	if ( in.dedicated )
-		im.pNext = &ded;
-	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-	ai.pNext = &im;
-	ai.allocationSize = in.memorySize;
-	ai.memoryTypeIndex = in.memoryType;
-	const VkResult ar = v.vkAllocateMemory( v.dev, &ai, nullptr, &a.mem );
-	if ( ar != VK_SUCCESS )
-		return fail( "vkAllocateMemory (the DDGI atlas import) returned " + std::to_string( int( ar ) ) );
-	if ( v.vkBindBufferMemory( v.dev, a.buf, a.mem, 0 ) != VK_SUCCESS )
-		return fail( "vkBindBufferMemory (the DDGI atlas import) failed" );
+	if ( sameDev ) {
+		// Wave 150B: same VkDevice — borrow the exporter's VkBuffer directly, zero NT handle import!
+		a.borrowed = true;
+		a.buf = static_cast<VkBuffer>( in.buffer );
+	} else {
+		VkExternalMemoryBufferCreateInfo ext { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+		ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+		VkBufferCreateInfo ci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		ci.pNext = &ext;
+		ci.size = in.bufferSize;
+		ci.usage = in.usage;
+		ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		if ( v.vkCreateBuffer( v.dev, &ci, nullptr, &a.buf ) != VK_SUCCESS )
+			return fail( "vkCreateBuffer (the DDGI atlas import) failed" );
+		VkMemoryRequirements r {};
+		v.vkGetBufferMemoryRequirements( v.dev, a.buf, &r );
+		if ( !( r.memoryTypeBits & ( 1u << in.memoryType ) ) || r.size > in.memorySize )
+			return fail( "the import's buffer does not take the exporter's memory (type bits " + std::to_string( r.memoryTypeBits ) + ", size "
+				+ std::to_string( r.size ) + " of " + std::to_string( in.memorySize ) + ")" );
+		VkImportMemoryWin32HandleInfoKHR im { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
+		im.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+		im.handle = static_cast<HANDLE>( in.memory );
+		VkMemoryDedicatedAllocateInfo ded { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+		ded.buffer = a.buf;
+		if ( in.dedicated )
+			im.pNext = &ded;
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.pNext = &im;
+		ai.allocationSize = in.memorySize;
+		ai.memoryTypeIndex = in.memoryType;
+		const VkResult ar = v.vkAllocateMemory( v.dev, &ai, nullptr, &a.mem );
+		if ( ar != VK_SUCCESS )
+			return fail( "vkAllocateMemory (the DDGI atlas import) returned " + std::to_string( int( ar ) ) );
+		if ( v.vkBindBufferMemory( v.dev, a.buf, a.mem, 0 ) != VK_SUCCESS )
+			return fail( "vkBindBufferMemory (the DDGI atlas import) failed" );
+	}
 	VkBufferViewCreateInfo vi { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
 	vi.buffer = a.buf;
 	vi.format = VK_FORMAT_R32G32B32A32_SFLOAT;

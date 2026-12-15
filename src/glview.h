@@ -642,6 +642,10 @@ public:
 
 	QModelIndex indexAt( const QPointF & p, bool shiftModifier = false );
 
+	/*! Wave 150B: Vulkan-aware framebuffer capture (uses WwVkPresent::readViewFrame when the Vulkan view is active,
+	 *  falling back to QOpenGLWindow::grabFramebuffer() only when Vulkan readback is unavailable). */
+	QImage grabFramebuffer();
+
 	/*! The scene rendered offscreen at 2^shift times the viewport size.
 	 *
 	 *  grabFramebuffer() can only return what the window is, and a window

@@ -87,6 +87,20 @@ bool blIsSrgb( VkFormat f )
 	}
 }
 
+VkFormat blUnormOf( VkFormat f )
+{
+	switch ( f ) {
+	case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+	case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+	case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+	case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+	case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
+	case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
+	case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
+	default: return f;
+	}
+}
+
 /* GL's sampler state as Vulkan's; false with a reason for a state Vulkan cannot match. GL's minification without mips
  * (NEAREST / LINEAR) is Vulkan's mip NEAREST with maxLod 0.25 (the spec's own mapping: level 0 only, the magnification
  * choice at lambda <= 0 unchanged); GL's min LOD below 0 is 0 (lambda <= 0 magnifies at level 0 either way) */
@@ -259,12 +273,16 @@ VkImageView blView( std::uintptr_t key, VkFormat & fmt, std::uint32_t swz = 0 )
 	else if ( sv.view )  // the key's image was remade (its old one is gone, so is any work on it)
 		v.vkDestroyImageView( v.dev, sv.view, nullptr );
 	sv = BlSwzView();
+	const bool skipSrgb = ( swz & 0x80000000u ) != 0;
+	const std::uint32_t swzBits = swz & 0xFFFu;
 	VkImageViewCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	ci.image = s->img;
 	ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	ci.format = s->fmt;
-	ci.components = { VkComponentSwizzle( swz & 7 ), VkComponentSwizzle( ( swz >> 3 ) & 7 ), VkComponentSwizzle( ( swz >> 6 ) & 7 ),
-		VkComponentSwizzle( ( swz >> 9 ) & 7 ) };
+	ci.format = skipSrgb ? blUnormOf( s->fmt ) : s->fmt;
+	ci.components = swzBits ? VkComponentMapping { VkComponentSwizzle( swzBits & 7 ), VkComponentSwizzle( ( swzBits >> 3 ) & 7 ),
+		VkComponentSwizzle( ( swzBits >> 6 ) & 7 ), VkComponentSwizzle( ( swzBits >> 9 ) & 7 ) }
+		: VkComponentMapping { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+			VK_COMPONENT_SWIZZLE_IDENTITY };
 	ci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, std::uint32_t( std::max( s->levels, 1 ) ), 0, 1 };
 	if ( v.vkCreateImageView( v.dev, &ci, nullptr, &sv.view ) != VK_SUCCESS ) {
 		sv = BlSwzView();

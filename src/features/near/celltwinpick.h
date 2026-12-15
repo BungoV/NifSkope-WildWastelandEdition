@@ -36,7 +36,10 @@ inline int cellTwinOf( std::string_view prog )
 {
 	return prog == "fo4_cellcsm.prog" ? 3 : prog == "fo4_cell.prog" ? 2 : prog == "pbrm_default.prog" ? 4 : prog == "pbrm_cell.prog" ? 5
 		: prog == "pbrm_cellcsm.prog" ? 6 : prog == "fo4_effectcell.prog" ? 7 : prog == "fo4_effectdecalcsm.prog" ? 8
-		: prog == "particles_cell.prog" ? 9 : prog == "fo4_effectdecal.prog" ? 10 : 0;
+		: prog == "particles_cell.prog" ? 9 : prog == "fo4_effectdecal.prog" ? 10
+		: prog == "fo4_default.prog" ? 11 : prog == "f76_default.prog" ? 12 : prog == "sk_default.prog" ? 13
+		: prog == "ob_default.prog" ? 14 : prog == "default.prog" ? 15 : prog == "fo4_effectshader.prog" ? 16
+		: prog == "skybox.prog" ? 17 : 0;
 }
 
 inline CellTwinPick cellTwinPick( std::string_view prog, std::string_view defs, const CellTwinRoute & r )
@@ -48,6 +51,15 @@ inline CellTwinPick cellTwinPick( std::string_view prog, std::string_view defs, 
 		return p;
 	}
 	const int t = p.twin;
+	// Wave 150B / 150B.3: Single-NIF / non-cell programs (twins 11..17 and pbrm_default twin 4) — skip Cell View fogLeak/frameUbo gates
+	if ( t >= 11 || t == 4 ) {
+		const bool okKey = defs.empty() || defs == kCellTwinBaseKey || defs == "WW_FRAME_UBO"
+			|| ( t == 16 && defs == kCellTwinBaseKeyAir )
+			|| ( t == 4 && defs == kCellTwinRtKey );
+		p.rt = ( t == 4 && defs == kCellTwinRtKey );
+		p.no = !okKey ? "GL's program is another variant (its pixel stage's loader defines): no Vulkan twin" : nullptr;
+		return p;
+	}
 	if ( t == 9 ) {
 		// particles_cell.frag@WW_CELL_AIRZONE+WW_CELL_FOGLEAK+WW_FRAME_UBO (vkframe_spirv.sh fxp), its RT GI variant the air key
 		p.rt = defs == kCellTwinRtKeyAir;

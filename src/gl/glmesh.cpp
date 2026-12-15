@@ -33,6 +33,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "glmesh.h"
 
 #include "message.h"
+#include "features/near/cellbindless.h"	// Wave 150B: vkCellDraw for legacy NiTriShape meshes
 #include "features/near/cellqueue.h"	// lane GPUFIX1
 #include "gl/wwuploadcap.h"	// lane EMPTY240 R4-1: this draw may wait a paint for its mesh
 #include "gl/controllers.h"
@@ -810,8 +811,12 @@ void Mesh::drawShapes( NodeList * secondPass )
 	qsizetype	numTriangles = std::clamp< qsizetype >( lodTriangleCount, 0, triangles.size() );
 
 	// render the triangles
-	if ( numTriangles > 0 )
-		context->fn->glDrawElements( GL_TRIANGLES, GLsizei( numTriangles ) * 3, GL_UNSIGNED_SHORT, (void *) 0 );
+	if ( numTriangles > 0 ) {
+		const GLsizei cnt = GLsizei( numTriangles ) * 3;
+		const void * off0 = nullptr;
+		if ( selectionFlags || !WwBl::vkCellDraw( context->getCurrentProgram(), &cnt, &off0, 1, std::size_t( verts.size() ) ) )
+			context->fn->glDrawElements( GL_TRIANGLES, cnt, GL_UNSIGNED_SHORT, (void *) 0 );
+	}
 
 	if ( isDoubleSided ) {
 		glEnable( GL_CULL_FACE );

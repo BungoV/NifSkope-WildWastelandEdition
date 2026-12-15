@@ -37,6 +37,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "wwhwuse.h"	// lane EMPTY240 round 3: the stream pool, the RAM cache and the archive census in `hardware use:`
 #include "features/vkframe/vkframe.h"	// lane VKFRAME1: the Vulkan frame's words in `hardware use:`, the `vk frame:` line
 #include "features/vkframe/vkpresent.h"	// lane VKFRAME1 PRESENT FIRST: the frame to the screen through a Vulkan swapchain
+#include "features/vkframe/vkedovl.h"	// Wave 150B.2: pure-Vulkan 3D editor overlays
+#include "features/vkframe/vkpick.h"	// Wave 150B.2: pure-Vulkan R32_UINT picking
 #include "features/near/cellbindless.h"	// lane EMPTY240 R3-4: the `near draws:` line's bindless and multi-draw verdict
 #include "features/ao/ao.h"	// lane EMPTY240 R3-4: and the depth prepass's note
 #include "wwflyfix.h"	// FLYFIX1's free-camera rules (their old way is a test twin now)
@@ -4842,9 +4844,23 @@ void GLView::paintGL()
 			ws->drawShapeEffects();
 
 		const int wwGlZoneOv = WwBl::glZoneSet( WwBl::ZoneOverlays );
+		const bool wwVkOvl = ( WwVkPresent::viewFbo() != 0 && !scene->selecting && scene->renderer && scene->renderer->globalUniforms );
+		if ( wwVkOvl ) {
+			WwVkPresent::edOvlBegin( &( scene->renderer->globalUniforms->projectionMatrix[0][0] ), 4.0f );
+			scene->vkEdOvlActive = true;
+			for ( Scene * ws : std::as_const( workspaceDrawScenes ) )
+				ws->vkEdOvlActive = true;
+		}
 		scene->drawOverlays();
 		for ( Scene * ws : std::as_const( workspaceDrawScenes ) )
 			ws->drawOverlays();
+		if ( wwVkOvl ) {
+			scene->vkEdOvlActive = false;
+			for ( Scene * ws : std::as_const( workspaceDrawScenes ) )
+				ws->vkEdOvlActive = false;
+			std::string ovlWhy;
+			WwVkPresent::edOvlFlush( ovlWhy );
+		}
 		WwBl::glZoneSet( wwGlZoneOv );
 		glDisable( GL_BLEND );
 	}
@@ -4853,7 +4869,17 @@ void GLView::paintGL()
 	static QElapsedTimer wwOvlClock;	// lane PERFLOAD1 (P5): the overlays zone's cost split, printed for slow frames only
 	wwOvlClock.start();
 	WwBl::glZoneSet( WwBl::ZoneOverlays );
+	const bool wwVkEdOvl = ( WwVkPresent::viewFbo() != 0 && !scene->selecting && scene->renderer && scene->renderer->globalUniforms );
+	if ( wwVkEdOvl ) {
+		WwVkPresent::edOvlBegin( &( scene->renderer->globalUniforms->projectionMatrix[0][0] ), 4.0f );
+		scene->vkEdOvlActive = true;
+	}
 	paintEditorOverlays( viewTrans );
+	if ( wwVkEdOvl ) {
+		scene->vkEdOvlActive = false;
+		std::string ovlWhy;
+		WwVkPresent::edOvlFlush( ovlWhy );
+	}
 	WwBl::glZoneSet( wwGlZone );
 	const qint64 wwOvlEditorNs = wwOvlClock.nsecsElapsed();
 	//	// features/overlays: the editor overlays after the frame
@@ -5347,28 +5373,43 @@ void GLView::paintGL()
 		static int wwShotCount = 0;
 		if ( !wwShotPrefix.isEmpty() && wwFrameShotsArmed && wwShotCount < wwShotMax ) [[unlikely]] {
 			wwShotCount++;
-			GLint	vp[4] = { 0, 0, 0, 0 };
-			glGetIntegerv( GL_VIEWPORT, vp );
-			const int w = vp[2], h = vp[3];
-			if ( w > 0 && h > 0 ) {
-				// Read back the framebuffer this frame was DRAWN into, not whatever happens to be the read
-				// binding: a grab that silently read the wrong target would look like a black first frame,
-				// i.e. like a defect of its own.
-				GLint	prvRead = 0, drawFbo = 0;
-				glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &prvRead );
-				glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo );
-				auto	fn = ( scene && scene->renderer ? scene->renderer->fn : nullptr );
-				if ( fn && prvRead != drawFbo )
-					fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, GLuint( drawFbo ) );
-				QImage	img( w, h, QImage::Format_RGBA8888 );
-				glPixelStorei( GL_PACK_ALIGNMENT, 1 );
-				glReadPixels( vp[0], vp[1], w, h, GL_RGBA, GL_UNSIGNED_BYTE, img.bits() );
-				if ( fn && prvRead != drawFbo )
-					fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, GLuint( prvRead ) );
-				img.mirror( false, true );	// GL's origin is bottom-left
+			QImage	img;
+			bool	gotVk = false;
+			if ( WwVkPresent::viewFbo() != 0 ) {
+				std::vector<std::uint8_t> vkRgba;
+				int vw = 0, vh = 0;
+				std::string why;
+				if ( WwVkPresent::readViewFrame( vkRgba, vw, vh, why ) && vw > 0 && vh > 0
+					&& vkRgba.size() >= std::size_t( vw ) * std::size_t( vh ) * 4 ) {
+					img = QImage( vkRgba.data(), vw, vh, vw * 4, QImage::Format_RGBA8888 ).copy();
+					gotVk = true;
+				}
+			}
+			if ( !gotVk ) {
+				GLint	vp[4] = { 0, 0, 0, 0 };
+				glGetIntegerv( GL_VIEWPORT, vp );
+				const int w = vp[2], h = vp[3];
+				if ( w > 0 && h > 0 ) {
+					// Read back the framebuffer this frame was DRAWN into, not whatever happens to be the read
+					// binding: a grab that silently read the wrong target would look like a black first frame,
+					// i.e. like a defect of its own.
+					GLint	prvRead = 0, drawFbo = 0;
+					glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &prvRead );
+					glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo );
+					auto	fn = ( scene && scene->renderer ? scene->renderer->fn : nullptr );
+					if ( fn && prvRead != drawFbo )
+						fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, GLuint( drawFbo ) );
+					img = QImage( w, h, QImage::Format_RGBA8888 );
+					glPixelStorei( GL_PACK_ALIGNMENT, 1 );
+					glReadPixels( vp[0], vp[1], w, h, GL_RGBA, GL_UNSIGNED_BYTE, img.bits() );
+					if ( fn && prvRead != drawFbo )
+						fn->glBindFramebuffer( GL_READ_FRAMEBUFFER, GLuint( prvRead ) );
+					img.mirror( false, true );	// GL's origin is bottom-left
+				}
+			}
+			if ( !img.isNull() )
 				img.save( QStringLiteral( "%1%2.png" ).arg( wwShotPrefix )
 					.arg( wwShotCount, 3, 10, QLatin1Char( '0' ) ) );
-			}
 		}
 	}
 
@@ -5706,7 +5747,66 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 	glProjection( int( posScaled.x() + 0.5 ), int( posScaled.y() + 0.5 ) );
 
 	int choose = -1, furn = -1;
-	choose = ::indexAt( model, scene, df, posScaled, /*out*/ furn, shiftModifier );
+	bool vkPicked = false;
+	if ( WwVkPresent::viewFbo() != 0 && !wwRdcPick && scene->renderer && scene->renderer->globalUniforms
+		&& !scene->hasOption( Scene::ShowCollision ) && !scene->hasOption( Scene::ShowMarkers ) ) {
+		std::string pickWhy;
+		const int px = int( posScaled.x() + 0.5 );
+		const int py = int( posScaled.y() + 0.5 );
+		if ( WwVkPresent::pickBegin( wp, hp, px, py, pickWhy ) ) {
+			Matrix4 projMat;
+			std::memcpy( const_cast<float *>( projMat.data() ), &( scene->renderer->globalUniforms->projectionMatrix[0][0] ), sizeof( float ) * 16 );
+			const bool selVert = scene->isSelModeVertex();
+			for ( int si = 0; si < scene->shapes.size(); si++ ) {
+				const Shape * sh = scene->shapes[si];
+				if ( !sh || sh->isHidden() || sh->verts.isEmpty() )
+					continue;
+				const Matrix4 mvp = projMat * sh->viewTrans().toMatrix4();
+				WwVkPresent::PickMesh pm;
+				pm.verts = reinterpret_cast<const float *>( sh->verts.constData() );
+				pm.vertCount = std::size_t( sh->verts.size() );
+				std::memcpy( pm.mvp, mvp.data(), sizeof( float ) * 16 );
+				if ( selVert ) {
+					pm.points = true;
+					pm.triMode = true;
+					pm.pointSize = 6.0f;
+					pm.baseId = ( std::uint32_t( si ) << 16 );
+					WwVkPresent::pickDraw( pm );
+				} else if ( !sh->triangles.isEmpty() ) {
+					pm.idx = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+					pm.indexCount = std::size_t( sh->triangles.size() ) * 3;
+					pm.baseId = std::uint32_t( sh->id() );
+					pm.triMode = shiftModifier;
+					WwVkPresent::pickDraw( pm );
+				}
+			}
+			if ( scene->hasOption( Scene::ShowNodes ) && !selVert ) {
+				for ( const Node * nd : scene->nodes.list() ) {
+					if ( !nd || nd->isHidden() || nd->id() < 0 )
+						continue;
+					const Matrix4 mvp = projMat * nd->viewTrans().toMatrix4();
+					const float zeroPt[3] = { 0.0f, 0.0f, 0.0f };
+					WwVkPresent::PickMesh pm;
+					pm.verts = zeroPt;
+					pm.vertCount = 1;
+					std::memcpy( pm.mvp, mvp.data(), sizeof( float ) * 16 );
+					pm.baseId = std::uint32_t( nd->id() );
+					pm.points = true;
+					pm.pointSize = 8.0f;
+					WwVkPresent::pickDraw( pm );
+				}
+			}
+			std::int32_t vkOut = -1;
+			if ( WwVkPresent::pickFinish( vkOut, pickWhy ) ) {
+				choose = int( vkOut );
+				vkPicked = true;
+			}
+		}
+		if ( !vkPicked && !pickWhy.empty() )
+			std::fprintf( stderr, "vk pick fallback to GL: %s\n", pickWhy.c_str() );
+	}
+	if ( !vkPicked )
+		choose = ::indexAt( model, scene, df, posScaled, /*out*/ furn, shiftModifier );
 
 	popGLContext( prvContext );
 
@@ -21855,6 +21955,28 @@ QString GLView::wwFlyRefocusCheck()
 	update();
 	return QStringLiteral( "flycheck %1 | %2" ).arg( pass ? QStringLiteral( "PASS" ) : QStringLiteral( "FAIL" ) )
 		.arg( out.join( QStringLiteral( " | " ) ) );
+}
+
+QImage GLView::grabFramebuffer()
+{
+	const bool vkWanted = ( WwVkPresent::viewFbo() != 0 )
+		|| ( wwEnv( "WW_VKVIEW" ).trimmed() != "0" && wwEnvInt( "WW_VKVIEW_RED" ) != 1 && wwEnvInt( "WW_VKPRESENT_RED" ) != 1 );
+	if ( vkWanted ) {
+		// Wave 150B.2: render synchronously into the Vulkan view first so fresh camera/scene state is captured
+		if ( isValid() && width() > 0 && height() > 0 )
+			WwVkPresent::frame( this, [this]() { paintGL(); } );
+		std::vector<std::uint8_t> rgba;
+		int w = 0, h = 0;
+		std::string why;
+		if ( WwVkPresent::readViewFrame( rgba, w, h, why ) && w > 0 && h > 0
+			&& rgba.size() >= std::size_t( w ) * std::size_t( h ) * 4 ) {
+			WwVkPresent::logGuardNow( "grab" );
+			return QImage( rgba.data(), w, h, w * 4, QImage::Format_RGBA8888 ).copy();
+		}
+		if ( !why.empty() )
+			std::fprintf( stderr, "vk view grabFramebuffer fallback to GL: %s\n", why.c_str() );
+	}
+	return QOpenGLWindow::grabFramebuffer();
 }
 
 QImage GLView::grabSupersampled( int shift )

@@ -557,7 +557,7 @@ extern bool wwVkSkyTexArm;	// lane VKFAR2 G2 (gltexloaders.cpp): a sky body's ma
  * a BC twin, so the stars and the moon globe sample the bytes GL uploaded once (vkskybody.h) */
 static bool wwSkyTexTwin( const QString & fileName )
 {
-	WW_SWITCH_STATIC( bool, want, wwEnvInt( "WW_VKVIEW" ) == 1 && wwEnvInt( "WW_VKVIEW_RED" ) != 1
+	WW_SWITCH_STATIC( bool, want, wwEnv( "WW_VKVIEW" ).trimmed() != "0" && wwEnvInt( "WW_VKVIEW_RED" ) != 1
 		&& wwEnvInt( "WW_VKVIEW_SKYBODY_RED" ) != 1 );
 	if ( !want )
 		return false;
@@ -572,7 +572,7 @@ static bool wwSkyTexTwin( const QString & fileName )
 bool wwCellLensFlareTexWanted( const QString & fileName );
 static bool wwLensTexTwin( const QString & fileName )
 {
-	WW_SWITCH_STATIC( bool, want, wwEnvInt( "WW_VKVIEW" ) == 1 && wwEnvInt( "WW_VKVIEW_RED" ) != 1
+	WW_SWITCH_STATIC( bool, want, wwEnv( "WW_VKVIEW" ).trimmed() != "0" && wwEnvInt( "WW_VKVIEW_RED" ) != 1
 		&& wwEnvInt( "WW_VKVIEW_LENS_RED" ) != 1 );
 	return want && wwCellLensFlareTexWanted( fileName );
 }

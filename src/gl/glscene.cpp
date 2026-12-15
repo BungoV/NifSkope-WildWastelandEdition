@@ -63,6 +63,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/post/taainputs.h"	// lane TAAINPUTS1
 #include "features/near/cellbindless.h"	// lane VKOBJ5: WwBl::vkShadeOn (fxDepth shared)
 #include "features/vkframe/vkpresent.h"	// lane VKOBJ5: WwVkPresent::sharedTarget
+#include "features/vkframe/vkedovl.h"	// Wave 150B.2: pure-Vulkan 3D editor overlays
 #include "features/far-ground/cellfarground.h"	// lane VKFAR4: the far-ground tiles' batch flush
 
 #include <QOpenGLFunctions>
@@ -482,9 +483,19 @@ void Scene::refreshCollisionOnlySetting()
 void Scene::draw()
 {
 	const bool collisionOnly = collisionOnlySetting && hasOption( ShowCollision );
-	if ( collisionOnly )
+	if ( collisionOnly ) {
+		const bool useVkOvl = ( WwVkPresent::viewFbo() != 0 && !selecting && !vkEdOvlActive && renderer && renderer->globalUniforms );
+		if ( useVkOvl ) {
+			WwVkPresent::edOvlBegin( &( renderer->globalUniforms->projectionMatrix[0][0] ), currentGLPointSize );
+			vkEdOvlActive = true;
+		}
 		drawGrid();
-	else
+		if ( useVkOvl ) {
+			vkEdOvlActive = false;
+			std::string ovlWhy;
+			WwVkPresent::edOvlFlush( ovlWhy );
+		}
+	} else
 		drawShapes();
 	drawOverlays();
 }
@@ -602,10 +613,20 @@ void Scene::drawShapes()
 	wwCellDrawProbe( this, QStringLiteral( "after the first pass" ) );
 	wwCellFarLodEarly( this );	// MODULES1 part 27: the far cards under the smoke (paintGL arms it; no call unarmed)
 	wwCellDrawProbe( this, QStringLiteral( "after the far cards" ) );
+	const bool useVkOvl = ( WwVkPresent::viewFbo() != 0 && !selecting && !vkEdOvlActive && renderer && renderer->globalUniforms );
+	if ( useVkOvl ) {
+		WwVkPresent::edOvlBegin( &( renderer->globalUniforms->projectionMatrix[0][0] ), currentGLPointSize );
+		vkEdOvlActive = true;
+	}
 	drawGrid();
 
 	if ( !secondPass.list().isEmpty() )
 		drawSelection(); // preserve the legacy highlight beneath transparency
+	if ( useVkOvl ) {
+		vkEdOvlActive = false;
+		std::string ovlWhy;
+		WwVkPresent::edOvlFlush( ovlWhy );
+	}
 
 	PassTime::begin( PassTime::Sorted );
 	WwBl::glZoneSet( WwBl::ZoneSorted );

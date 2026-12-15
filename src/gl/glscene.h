@@ -451,6 +451,8 @@ public:
 	float currentGLLineWidth;
 	float currentGLPointSize;
 	Matrix4 * currentModelViewMatrix;
+	bool vkEdOvlActive = false;  //!< Wave 150B.2: route 3D editor overlays through WwVkPresent::edOvlPush
+	bool vkEdOvlXray = false;    //!< Wave 150B.2: force ALWAYS depth compare for xray overlay pushes
 
 	BoundSphere bounds() const;
 

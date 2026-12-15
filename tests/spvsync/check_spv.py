@@ -203,7 +203,10 @@ VKFRAME_FXT = {'fargnd_view_vs': 'core/water_view_vs', 'reflrelight_view_vs': 'r
 	'fgpage_view_vs': 'core/cell_ao_vs'}	# lane VKGROUND6
 HLSL_SPECS += [('src/features/vkframe', k, 'vulkan1.2', 'vkframe_%s_spv' % k) for k in VKFRAME_FXT]
 # lane VKFAR2 P9: the lens-flare sprites, the script's `fxf <name> <dir/file> <profile>` lines (no shifts, no options)
-VKFRAME_FXF = {'lensflare_view_vs': ('post/lens_flare_view_vs', 'vs_6_0'), 'lensflare_view_ps': ('post/lens_flare', 'ps_6_0')}
+VKFRAME_FXF = {'lensflare_view_vs': ('post/lens_flare_view_vs', 'vs_6_0'), 'lensflare_view_ps': ('post/lens_flare', 'ps_6_0'),
+	'edovl_vs': ('overlays/edovl_vs', 'vs_6_0'), 'edovl_ps': ('overlays/edovl_ps', 'ps_6_0'),
+	'objpick_vs': ('overlays/objpick_vs', 'vs_6_0'), 'objpick_ps': ('overlays/objpick_ps', 'ps_6_0'),
+	'objpick_pt_vs': ('overlays/objpick_pt_vs', 'vs_6_0'), 'objpick_pt_ps': ('overlays/objpick_pt_ps', 'ps_6_0')}
 HLSL_SPECS += [('src/features/vkframe', k, 'vulkan1.2', 'vkframe_%s_spv' % k) for k in VKFRAME_FXF]
 # lane VKFAR2 (the froxel item): the air's integrate, the script's `fog <name> "<defines>"` lines (cs_6_0, one source)
 VKFRAME_FOG_SRC = 'res/shaders/hlsl/air/volair_integ_cs.hlsl'
@@ -245,6 +248,7 @@ VKFRAME_FXCELL = {'objcell_vs': ('fo4_default_vs', 'vs_6_0', 'VS_SHIFT', ''), 'o
 	'objcell_cellcsm_ps': ('fo4_cellcsm_ps', 'ps_6_0', 'PS_SHIFT', ''), 'objcell_pbrm_ps': ('pbrm_default_ps', 'ps_6_0', 'PS_SHIFT', ''),
 	'objcell_pbrmcell_ps': ('pbrm_cell_ps', 'ps_6_0', 'PS_SHIFT', ''), 'objcell_pbrmcellcsm_ps': ('pbrm_cellcsm_ps', 'ps_6_0', 'PS_SHIFT', ''),
 	'objcell_effectcell_ps': ('fo4_effectcell_ps', 'ps_6_0', 'PS_SHIFT', '-D WW_CELL_AIRZONE=1'),
+	'objcell_fo4effect_ps': ('fo4_effectshader_ps', 'ps_6_0', 'PS_SHIFT', '-D WW_CELL_AIRZONE=1'),
 	'objcell_effectdecalcsm_ps': ('fo4_effectdecalcsm_ps', 'ps_6_0', 'PS_SHIFT', ''),
 	'objcell_effectdecal_ps': ('fo4_effectdecal_ps', 'ps_6_0', 'PS_SHIFT', '')}
 # the all-on route's RT GI variant of each twin (pbrm_default's code is the same)
@@ -272,7 +276,13 @@ VKFRAME_FXO = {'objvel_vs': ('taa_objvel_vs', 'vs_6_0', 'VS_SHIFT'), 'objvel_ps'
 HLSL_SPECS += [('src/features/vkframe', k, 'vulkan1.2', 'vkframe_%s_spv' % k) for k in VKFRAME_FXO]
 # lane VKOBJ15: the script's `fxe` lines, boltstrip.prog's twins (res/shaders/hlsl/core), no loader defines
 VKFRAME_FXE = {'bolt_view_vs': ('boltstrip_vs', 'vs_6_0', 'VS_SHIFT'), 'bolt_view_ps': ('boltstrip_ps', 'ps_6_0', 'PS_SHIFT'),
-               'camvel_vs': ('cell_ao_vs', 'vs_6_0', 'VS_SHIFT')}	# lane VKOBJ18: game_taa_mv.prog's vertex stage
+               'camvel_vs': ('cell_ao_vs', 'vs_6_0', 'VS_SHIFT'),	# lane VKOBJ18: game_taa_mv.prog's vertex stage
+               'objcell_fo4default_ps': ('fo4_default_ps', 'ps_6_0', 'PS_SHIFT'),
+               'objcell_f76_vs': ('f76_default_vs', 'vs_6_0', 'VS_SHIFT'), 'objcell_f76_ps': ('f76_default_ps', 'ps_6_0', 'PS_SHIFT'),
+               'objcell_sk_vs': ('sk_default_vs', 'vs_6_0', 'VS_SHIFT'), 'objcell_sk_ps': ('sk_default_ps', 'ps_6_0', 'PS_SHIFT'),
+               'objcell_ob_vs': ('ob_default_vs', 'vs_6_0', 'VS_SHIFT'), 'objcell_ob_ps': ('ob_default_ps', 'ps_6_0', 'PS_SHIFT'),
+               'objcell_def_vs': ('default_vs', 'vs_6_0', 'VS_SHIFT'), 'objcell_def_ps': ('default_ps', 'ps_6_0', 'PS_SHIFT'),
+               'objcell_skybox_vs': ('skybox_vs', 'vs_6_0', 'VS_SHIFT'), 'objcell_skybox_ps': ('skybox_ps', 'ps_6_0', 'PS_SHIFT')}
 HLSL_SPECS += [('src/features/vkframe', k, 'vulkan1.2', 'vkframe_%s_spv' % k) for k in VKFRAME_FXE]
 DEFAULT_G = 'E:/Tools/RenderDoc/RenderDoc_1.45_64/plugins/spirv/glslangValidator.exe'
 DEFAULT_DXC = 'E:/Tools/dxc/bin/x64/dxc.exe'

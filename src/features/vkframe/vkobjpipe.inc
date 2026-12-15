@@ -28,6 +28,19 @@
 #include "features/vkframe/objcell_effectcell_rt_ps.spv.h"
 #include "features/vkframe/objcell_effectdecalcsm_rt_ps.spv.h"
 #include "features/vkframe/objcell_effectdecal_rt_ps.spv.h"
+// Wave 150B: Single-NIF / non-cell Vulkan twins (twins 11..17)
+#include "features/vkframe/objcell_fo4default_ps.spv.h"
+#include "features/vkframe/objcell_f76_vs.spv.h"
+#include "features/vkframe/objcell_f76_ps.spv.h"
+#include "features/vkframe/objcell_sk_vs.spv.h"
+#include "features/vkframe/objcell_sk_ps.spv.h"
+#include "features/vkframe/objcell_ob_vs.spv.h"
+#include "features/vkframe/objcell_ob_ps.spv.h"
+#include "features/vkframe/objcell_def_vs.spv.h"
+#include "features/vkframe/objcell_def_ps.spv.h"
+#include "features/vkframe/objcell_fo4effect_ps.spv.h"
+#include "features/vkframe/objcell_skybox_vs.spv.h"
+#include "features/vkframe/objcell_skybox_ps.spv.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -1605,6 +1618,18 @@ static bool objCopyTwinName( const std::string & n, int twin )
 	for ( const char * k : kFrame )
 		if ( n == k )
 			return true;
+	// Wave 150B: Single-NIF twins (pbrm_default 4 + 11..17) allow uncompressed 2D fallback/LUT/material textures
+	// via copy twin when not already in objTexKey (e.g. 1x1 default textures, PNG/TGA) so zero Single-NIF draws refuse.
+	if ( twin == 4 || twin >= 11 ) {
+		static const char * const kSingleNif[] = {
+			"BaseMap", "NormalMap", "RmaosMap", "EmissiveMap", "SpecColorMap", "TintMaskMap",
+			"GlowMap", "SpecularMap", "GreyscaleMap", "BacklightMap", "EnvironmentMap", "BrdfLut",
+			"Texture", "LightMask", "CellSpecMap", "DetailMap", "HeightMap"
+		};
+		for ( const char * k : kSingleNif )
+			if ( n == k )
+				return true;
+	}
 	return twin >= 7 && ( n == "fxDepth" || n == "airTerr" || n == "cellGiAir" || n == "volEnvHist" );
 }
 
@@ -1643,12 +1668,12 @@ std::uintptr_t objCubeCopyTwin( GlProc gp, const ObjBlTexUnit & u, std::string &
 	if ( blIsSrgb( f.fmt ) && decode == 0x8A4A )
 		return why = "an sRGB cube with its decode skipped", 0;
 	int swz[4] = { 0x1903, 0x1904, 0x1905, 0x1906 };
-	tv( u.glTex, 0x8E46, swz );  // TEXTURE_SWIZZLE_RGBA (the DDS loader sets one on BC4 / BC5 / luminance): the cube view has none
-	if ( swz[0] != 0x1903 || swz[1] != 0x1904 || swz[2] != 0x1905 || swz[3] != 0x1906 )
-		return why = "a swizzled GL cube (the cube twin's view is the identity)", 0;
+	tv( u.glTex, 0x8E46, swz );  // TEXTURE_SWIZZLE_RGBA (Wave 150B.3: apply GL swizzle natively on the cube twin's VkImageView)
 	const std::uintptr_t key = ( std::uintptr_t( 0xC0B ) << 40 ) | std::uintptr_t( u.glTex );
 	unsigned twin = 0;
 	if ( !farTwin( key, 4, w, w, 6, unsigned( fmt ), twin, why, levels ) || !twin )
+		return 0;
+	if ( !farTwinSwizzle( key, swz, why ) )
 		return 0;
 	const std::uint64_t gen = sharedGen();
 	auto it = opS().copyMemo.find( u.glTex );
@@ -1731,12 +1756,13 @@ bool objBlBindUnits(GlProc gp, unsigned prog, ObjBlDraw & d, ObjBlBindStat & st,
 				std::uint32_t swz = 0;
 				std::string w;
 				bool ok = u.dim == 1 && !u.arrayed && blView( key, fmt ) && blSamplerRead( u.glTex, bs, gp, w );
-				if ( ok && blIsSrgb( fmt ) && bs.srgbDecode == 0x8A4A )
-					ok = false, w = "an sRGB texture with its decode skipped";
+				const bool skipSrgb = ok && blIsSrgb( fmt ) && bs.srgbDecode == 0x8A4A;
 				if ( ok ) {
 					blSwizzleNorm( fmt, bs );
 					ok = blSwizzleCode( bs, swz, w );
 				}
+				if ( ok && skipSrgb )
+					swz |= 0x80000000u;
 				if ( !ok ) {
 					st.misfit++;
 					if ( st.misfitWhy.empty() )
@@ -1774,8 +1800,10 @@ bool objBlBindUnits(GlProc gp, unsigned prog, ObjBlDraw & d, ObjBlBindStat & st,
 				}
 			}
 			// lane VKOBJ5 round 5: the particles' CubeMap (a plain cube) through its plain-cube copy twin; lane VKFLIGHT12: every
-			// twin's CubeMap (the cell's env cube)
-			if ( !key && ( d.twin == kObjTwinPfx || ( u.name == "CubeMap" && d.copyRed != 2 ) ) && u.dim == 3 && !u.arrayed ) {
+			// twin's CubeMap (the cell's env cube); Wave 150B: pbrm_default StudioCube & IrradianceMap
+			if ( !key && ( d.twin == kObjTwinPfx
+				|| ( ( u.name == "CubeMap" || u.name == "StudioCube" || u.name == "IrradianceMap" ) && d.copyRed != 2 ) )
+				&& u.dim == 3 && !u.arrayed ) {
 				key = objCubeCopyTwin( gp, u, w );
 				if ( !key ) {
 					st.misfit++;
@@ -3154,6 +3182,18 @@ int objCellRed( const char * name )
 	return 0;
 }
 
+void objCellVs( int twin, const std::uint32_t *& words, std::size_t & count )
+{
+	switch ( twin ) {
+	case 12: words = vkframe_objcell_f76_vs_spv; count = sizeof( vkframe_objcell_f76_vs_spv ) / 4; return;
+	case 13: words = vkframe_objcell_sk_vs_spv; count = sizeof( vkframe_objcell_sk_vs_spv ) / 4; return;
+	case 14: words = vkframe_objcell_ob_vs_spv; count = sizeof( vkframe_objcell_ob_vs_spv ) / 4; return;
+	case 15: words = vkframe_objcell_def_vs_spv; count = sizeof( vkframe_objcell_def_vs_spv ) / 4; return;
+	case 17: words = vkframe_objcell_skybox_vs_spv; count = sizeof( vkframe_objcell_skybox_vs_spv ) / 4; return;
+	default: words = vkframe_objcell_vs_spv; count = sizeof( vkframe_objcell_vs_spv ) / 4; return;
+	}
+}
+
 void objCellPs( int twin, bool rt, const std::uint32_t *& words, std::size_t & count )
 {
 	if ( rt )
@@ -3165,7 +3205,7 @@ void objCellPs( int twin, bool rt, const std::uint32_t *& words, std::size_t & c
 		case 7: words = vkframe_objcell_effectcell_rt_ps_spv; count = sizeof( vkframe_objcell_effectcell_rt_ps_spv ) / 4; return;
 		case 8: words = vkframe_objcell_effectdecalcsm_rt_ps_spv; count = sizeof( vkframe_objcell_effectdecalcsm_rt_ps_spv ) / 4; return;
 		case 10: words = vkframe_objcell_effectdecal_rt_ps_spv; count = sizeof( vkframe_objcell_effectdecal_rt_ps_spv ) / 4; return;
-		default: break;  // 4: pbrm_default's code is the same
+		default: break;  // 4, 11..17: non-cell twins have no RT variant
 		}
 	switch ( twin ) {
 	case 3: words = vkframe_objcell_cellcsm_ps_spv; count = sizeof( vkframe_objcell_cellcsm_ps_spv ) / 4; return;
@@ -3175,6 +3215,13 @@ void objCellPs( int twin, bool rt, const std::uint32_t *& words, std::size_t & c
 	case 7: words = vkframe_objcell_effectcell_ps_spv; count = sizeof( vkframe_objcell_effectcell_ps_spv ) / 4; return;
 	case 8: words = vkframe_objcell_effectdecalcsm_ps_spv; count = sizeof( vkframe_objcell_effectdecalcsm_ps_spv ) / 4; return;
 	case 10: words = vkframe_objcell_effectdecal_ps_spv; count = sizeof( vkframe_objcell_effectdecal_ps_spv ) / 4; return;
+	case 11: words = vkframe_objcell_fo4default_ps_spv; count = sizeof( vkframe_objcell_fo4default_ps_spv ) / 4; return;
+	case 12: words = vkframe_objcell_f76_ps_spv; count = sizeof( vkframe_objcell_f76_ps_spv ) / 4; return;
+	case 13: words = vkframe_objcell_sk_ps_spv; count = sizeof( vkframe_objcell_sk_ps_spv ) / 4; return;
+	case 14: words = vkframe_objcell_ob_ps_spv; count = sizeof( vkframe_objcell_ob_ps_spv ) / 4; return;
+	case 15: words = vkframe_objcell_def_ps_spv; count = sizeof( vkframe_objcell_def_ps_spv ) / 4; return;
+	case 16: words = vkframe_objcell_fo4effect_ps_spv; count = sizeof( vkframe_objcell_fo4effect_ps_spv ) / 4; return;
+	case 17: words = vkframe_objcell_skybox_ps_spv; count = sizeof( vkframe_objcell_skybox_ps_spv ) / 4; return;
 	default: words = vkframe_objcell_cell_ps_spv; count = sizeof( vkframe_objcell_cell_ps_spv ) / 4; return;
 	}
 }
@@ -3185,7 +3232,7 @@ bool objCellShade( GlProc gp, const ObjCellShade & s, std::string & why )
 		objBlOnGl( w.c_str() );
 		return why = w, false;
 	};
-	if ( s.twin < 2 || ( s.twin > 8 && s.twin != 10 ) || !s.prog || !s.verts || !s.cmds || !s.nCmds )
+	if ( s.twin < 2 || s.twin > 17 || s.twin == 9 || !s.prog || !s.verts || !s.cmds || !s.nCmds )
 		return fail( "no twin, program, vertices or commands" );
 	if ( !gp )
 		return fail( "no GL entry points" );
@@ -3203,8 +3250,7 @@ bool objCellShade( GlProc gp, const ObjCellShade & s, std::string & why )
 	ObjBlDraw d;
 	d.twin = s.twin;
 	d.texRed = s.red == 4 ? 1 : s.red == 3 ? 2 : 0;
-	d.vs = vkframe_objcell_vs_spv;
-	d.vsWords = sizeof( vkframe_objcell_vs_spv ) / 4;
+	objCellVs( s.twin, d.vs, d.vsWords );
 	objCellPs( s.twin, s.rt, d.ps, d.psWords );
 	d.texelRed = s.red == 5 ? 1 : 0;
 	d.copyRed = s.red == 8 ? 1 : 0;

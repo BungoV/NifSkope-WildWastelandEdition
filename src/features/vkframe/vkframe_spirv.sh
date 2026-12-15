@@ -195,6 +195,13 @@ fxf() {
 }
 fxf lensflare_view_vs post/lens_flare_view_vs vs_6_0
 fxf lensflare_view_ps post/lens_flare ps_6_0
+# Wave 150B: Pure-Vulkan 1.2 3D editor overlays + offscreen R32_UINT object/triangle picking
+fxf edovl_vs overlays/edovl_vs vs_6_0
+fxf edovl_ps overlays/edovl_ps ps_6_0
+fxf objpick_vs overlays/objpick_vs vs_6_0
+fxf objpick_ps overlays/objpick_ps ps_6_0
+fxf objpick_pt_vs overlays/objpick_pt_vs vs_6_0
+fxf objpick_pt_ps overlays/objpick_pt_ps ps_6_0
 ls -la lensflare_view_vs.spv.h lensflare_view_ps.spv.h
 # lane VKFAR2 (the froxel item): the air's integrate as compute (res/shaders/hlsl/air/volair_integ_cs.hlsl, vkfog.inc), the
 # RGBA16F volume and the f32 red's RGBA32F one
@@ -295,6 +302,7 @@ fxc objcell_pbrmcellcsm_ps pbrm_cellcsm_ps ps_6_0 "$PS_SHIFT"
 # G4 rest: the cell-lit effects (fo4_effectcell.prog with the air zones, which ship on; fo4_effectdecalcsm.prog, whose code
 # the air zones do not touch), fo4_default.vert's programs too
 fxc objcell_effectcell_ps fo4_effectcell_ps ps_6_0 "$PS_SHIFT" "-D WW_CELL_AIRZONE=1"
+fxc objcell_fo4effect_ps fo4_effectshader_ps ps_6_0 "$PS_SHIFT" "-D WW_CELL_AIRZONE=1"
 fxc objcell_effectdecalcsm_ps fo4_effectdecalcsm_ps ps_6_0 "$PS_SHIFT"
 # lane VKOBJ8: fo4_effectdecal.prog (twin 10), the same decal without the cascades (the cell view's pick while no cascade map is built)
 fxc objcell_effectdecal_ps fo4_effectdecal_ps ps_6_0 "$PS_SHIFT"
@@ -474,4 +482,16 @@ fxe bolt_view_vs boltstrip_vs vs_6_0 "$VS_SHIFT"
 fxe bolt_view_ps boltstrip_ps ps_6_0 "$PS_SHIFT"
 # lane VKOBJ18: game_taa_mv.prog's vertex stage (cell_ao.vert, the full-screen quad)
 fxe camvel_vs cell_ao_vs vs_6_0 "$VS_SHIFT"
+# Wave 150B: Single-NIF / .BTO core shader twins (no cell loader defines)
+fxe objcell_fo4default_ps fo4_default_ps ps_6_0 "$PS_SHIFT"
+fxe objcell_f76_vs f76_default_vs vs_6_0 "$VS_SHIFT"
+fxe objcell_f76_ps f76_default_ps ps_6_0 "$PS_SHIFT"
+fxe objcell_sk_vs sk_default_vs vs_6_0 "$VS_SHIFT"
+fxe objcell_sk_ps sk_default_ps ps_6_0 "$PS_SHIFT"
+fxe objcell_ob_vs ob_default_vs vs_6_0 "$VS_SHIFT"
+fxe objcell_ob_ps ob_default_ps ps_6_0 "$PS_SHIFT"
+fxe objcell_def_vs default_vs vs_6_0 "$VS_SHIFT"
+fxe objcell_def_ps default_ps ps_6_0 "$PS_SHIFT"
+fxe objcell_skybox_vs skybox_vs vs_6_0 "$VS_SHIFT"
+fxe objcell_skybox_ps skybox_ps ps_6_0 "$PS_SHIFT"
 ls -la csm_view_vs.spv.h obj_depth_vs.spv.h sky_view_ps.spv.h bloom_down.spv.h bloom_hold.spv.h bloom_up.spv.h bloom_src.spv.h bloom_comb.spv.h bloom_back.spv.h tonemap.spv.h measure_q.spv.h tone_view_vs.spv.h tone_view_ps.spv.h taa_view_mv_cs.spv.h taa_view_resolve_cs.spv.h taa_view_rcas_ps.spv.h

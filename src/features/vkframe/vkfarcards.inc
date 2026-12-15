@@ -160,7 +160,11 @@ bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int 
 		usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;  // GL's shadow cubes are drawn into: the import wants every use
 	else if ( !f.block )
 		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-	const VkImageCreateFlags flags = cube || plainCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+	const bool srgbFmt = f.fmt == VK_FORMAT_R8G8B8A8_SRGB || f.fmt == VK_FORMAT_B8G8R8A8_SRGB
+		|| f.fmt == VK_FORMAT_BC1_RGB_SRGB_BLOCK || f.fmt == VK_FORMAT_BC1_RGBA_SRGB_BLOCK
+		|| f.fmt == VK_FORMAT_BC2_SRGB_BLOCK || f.fmt == VK_FORMAT_BC3_SRGB_BLOCK || f.fmt == VK_FORMAT_BC7_SRGB_BLOCK;
+	const VkImageCreateFlags flags = ( cube || plainCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0 )
+		| ( srgbFmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0 );
 	VkImageFormatProperties ip {};
 	if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, f.fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip ) != VK_SUCCESS
 		|| ip.maxExtent.width < std::uint32_t( w ) || ip.maxExtent.height < std::uint32_t( h ) || ip.maxArrayLayers < std::uint32_t( layers )
@@ -281,6 +285,65 @@ const Shared * farTwinFind( std::uintptr_t key )
 	auto & m = farCards().twins;
 	auto it = m.find( key );
 	return it == m.end() ? nullptr : &it->second;
+}
+
+// Wave 150B.3: per-key GL swizzle cache for farTwin views (identity = {GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA})
+std::map<std::uintptr_t, std::array<int, 4>> & farTwinSwzMap()
+{
+	static std::map<std::uintptr_t, std::array<int, 4>> m;
+	return m;
+}
+
+bool farTwinSwizzle( std::uintptr_t key, const int swz[4], std::string & why )
+{
+	auto toVk = []( int s ) -> VkComponentSwizzle {
+		return s == 0x1903 ? VK_COMPONENT_SWIZZLE_R : s == 0x1904 ? VK_COMPONENT_SWIZZLE_G
+			: s == 0x1905 ? VK_COMPONENT_SWIZZLE_B : s == 0x1906 ? VK_COMPONENT_SWIZZLE_A
+			: s == 0 ? VK_COMPONENT_SWIZZLE_ZERO : s == 1 ? VK_COMPONENT_SWIZZLE_ONE
+			: VK_COMPONENT_SWIZZLE_MAX_ENUM;
+	};
+	const VkComponentSwizzle c[4] = { toVk( swz[0] ), toVk( swz[1] ), toVk( swz[2] ), toVk( swz[3] ) };
+	if ( c[0] == VK_COMPONENT_SWIZZLE_MAX_ENUM || c[1] == VK_COMPONENT_SWIZZLE_MAX_ENUM
+		|| c[2] == VK_COMPONENT_SWIZZLE_MAX_ENUM || c[3] == VK_COMPONENT_SWIZZLE_MAX_ENUM ) {
+		why = "unknown GL cube swizzle";
+		return false;
+	}
+	const std::array<int, 4> want = { swz[0], swz[1], swz[2], swz[3] };
+	const std::array<int, 4> ident = { 0x1903, 0x1904, 0x1905, 0x1906 };
+	auto & sm = farTwinSwzMap();
+	auto sit = sm.find( key );
+	const std::array<int, 4> cur = sit == sm.end() ? ident : sit->second;
+	if ( cur == want )
+		return true;
+	auto & m = farCards().twins;
+	auto it = m.find( key );
+	if ( it == m.end() || !it->second.img ) {
+		why = "cube twin missing for swizzle";
+		return false;
+	}
+	Vk & v = vk();
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	Shared & s = it->second;
+	const VkImageViewType vt = s.type == 4 ? VK_IMAGE_VIEW_TYPE_CUBE
+		: s.type == 3 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+		: ( s.d > 1 || s.type == 2 ) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+	VkImageViewCreateInfo vi { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	vi.image = s.img;
+	vi.viewType = vt;
+	vi.format = s.fmt;
+	vi.components = { c[0], c[1], c[2], c[3] };
+	vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, std::uint32_t( s.levels ), 0, std::uint32_t( s.d ) };
+	VkImageView nv = VK_NULL_HANDLE;
+	if ( v.vkCreateImageView( v.dev, &vi, nullptr, &nv ) != VK_SUCCESS || !nv ) {
+		why = "vkCreateImageView (swizzled cube twin) failed";
+		return false;
+	}
+	if ( s.view )
+		v.vkDestroyImageView( v.dev, s.view, nullptr );
+	s.view = nv;
+	sm[key] = want;
+	return true;
 }
 
 // lane VKGROUND5: a GL name that is a twin of this context (the far ground's page pools), read in place as farSharedOf's are
@@ -522,6 +585,7 @@ bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned g
 		C.st.mb -= it->second.mb;
 		sharedFree( it->second, it->second.glCtx == g.ctx );
 		C.twins.erase( it );
+		farTwinSwzMap().erase( key );
 		C.st.dropped++;
 	}
 	Shared s;
@@ -557,6 +621,7 @@ void farTwinDrop( std::uintptr_t key )
 	C.st.dropped++;
 	sharedFree( it->second, gl().ok && it->second.glCtx == gl().ctx );
 	C.twins.erase( it );
+	farTwinSwzMap().erase( key );
 	sharedGen()++;
 }
 
@@ -655,6 +720,7 @@ void farCardsFree( bool glAlive )
 		fcBufFree( kv.second, glAlive );
 	fcSetFree();
 	C.twins.clear();
+	farTwinSwzMap().clear();
 	C.bufs.clear();
 	C.d = FcDev();
 	C.st.mb = 0.0;

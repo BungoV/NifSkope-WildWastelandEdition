@@ -137,6 +137,7 @@ cbuffer LooseUniforms : register(b31, space0)
 	float pbrIorMax;        // the IOR map's ceiling
 	float pbrDiffuseRoughness;	// EON above 0
 	float pbrNormalStrength;
+	bool hasHlodBentNormalBA;	// Wave 144A: unified .pbrm HLOD BC7 _n.ba carries ray-traced tangent-space bent normal
 	float3 pbrEmissiveColor;		// raw sRGB as authored; decoded pow 2.2 here (the editor's)
 	float pbrEmissiveIntensity;	// luminance / 100
 	float pbrEmissiveMask;		// the constant A mask
@@ -626,8 +627,9 @@ void frag_main()
 	// (s*255 - 128)/127 like the game's unpack, Z rebuilt (B is
 	// height when the material says so, never a normal component)
 	float3 normal = float3( 0.0, 0.0, 1.0 );
+	float4 nm = float4( 0.5, 0.5, 0.5, 0.5 );
 	if ( hasFeature( F_NORMAL ) ) {
-		float4 nm = NormalMap.Sample( _NormalMap_sampler, offset );
+		nm = NormalMap.Sample( _NormalMap_sampler, offset );
 		normal.rg = clamp( ( nm.rg * 255.0 - 128.0 ) / 127.0, -1.0, 1.0 ) * pbrNormalStrength;
 		normal.b = sqrt( max( 1.0 - dot( normal.rg, normal.rg ), 0.0 ) );
 	}
@@ -640,6 +642,14 @@ void frag_main()
 	Surface s;
 	s.base = base;
 	s.N = normalize( mul(normal, tbn) );
+	float3 bentNormalView = s.N;
+	bool useBentNormal = false;
+	if ( hasHlodBentNormalBA && hasFeature( F_NORMAL ) ) {
+		float2 bentXY = nm.ba * 2.0 - 1.0;
+		float bentZ = sqrt( clamp( 1.0 - dot( bentXY, bentXY ), 0.0, 1.0 ) );
+		bentNormalView = normalize( mul( float3( bentXY, bentZ ), tbn ) );
+		useBentNormal = true;
+	}
 #ifdef WW_CELLLIGHTS
 	if ( cellOn && cellProbe == 20 && ( or( cellAoEarly == 1, cellAoEarly == 4 ) ) ) {	// lane PERF1: the obscurance pass reads the normal and depth only
 		fragColor = cellAoPassOut( s.N, -ViewDir );
@@ -666,6 +676,13 @@ void frag_main()
 			else
 				f0ior = min( rm.a, 0.16 );
 		}
+	}
+	// Wave 144A: fold directional horizon/sky alignment of baked HLOD bent normal (_n.ba) into ambient/IBL AO
+	// (1:1 parity with Fusion Shaders deferred_prepass.hlsl Wave 141B).
+	if ( useBentNormal ) {
+		float bentAlign = clamp( dot( bentNormalView, s.N ), 0.0, 1.0 );
+		float bentSky = clamp( mul( bentNormalView, envMapRotation ).z * 0.5 + 0.5, 0.0, 1.0 );
+		s.ao *= lerp( 0.65, 1.0, bentAlign * lerp( 0.75, 1.0, bentSky ) );
 	}
 	s.tint = pbrSpecTint;
 	if ( or( hasFeature( F_SPECCOLOR ), hasFeature( F_SPECIOR ) ) ) {

@@ -6,6 +6,7 @@
 #include "features/gi/probebvh.h"
 #include "features/gi/rttracesetrule.h"   // lane AIRPERF1 r6: the BLAS parts' plan
 #include "features/gi/vkasyncrule.h"     // lane VKCOMPUTE1: the queue family
+#include "features/vkframe/vkpresent.h"  // Wave 150B: unified Vulkan 1.2 device (graphics+present + async compute + RT)
 #include "harnesswindow.h"   // wwHarnessSettingsSuffix
 #include "version.h"
 
@@ -298,16 +299,52 @@ void init( Dev & D )
 		return;
 	}
 #ifdef _WIN32
-	HMODULE lib = LoadLibraryA( "vulkan-1.dll" );
-	if ( lib )
-		vk.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>( reinterpret_cast<void *>( GetProcAddress( lib, "vkGetInstanceProcAddr" ) ) );
+	// Wave 150B: adopt the unified Vulkan 1.2 device (graphics+present + async compute + RT) from WwVkPresent.
+	// Works 100% headlessly (zero GL context, zero HWND) for CLI --hlod-from-near and seamlessly shares the same VkDevice in GUI mode.
+	WwVkPresent::Device p;
+	std::string devWhy;
+	if ( !WwVkPresent::shareDeviceHeadless( p, devWhy, asyncComputeRow() ) ) {
+		D.why = devWhy.empty() ? "no unified Vulkan 1.2 device" : devWhy;
+		return;
+	}
+	vk.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>( p.getInstanceProcAddr );
+	if ( !vk.gipa || !p.instance || !p.physical || !p.device || !p.computeQueue || !p.getDeviceProcAddr ) {
+		D.why = "incomplete unified Vulkan 1.2 device handles";
+		return;
+	}
+	D.inst = static_cast<VkInstance>( p.instance );
+	D.pd = static_cast<VkPhysicalDevice>( p.physical );
+	D.dev = static_cast<VkDevice>( p.device );
+	D.qf = p.computeFamily;
+	D.q = static_cast<VkQueue>( p.computeQueue );
+	D.async = p.computeAsync;
+	D.queueWhy = p.queueWhy;
+	D.name = p.deviceName;
+	std::memcpy( D.deviceUuid, p.uuid, sizeof D.deviceUuid );
+	std::memcpy( D.driverUuid, p.driverUuid, sizeof D.driverUuid );
+#define BAKERT_I( f ) vk.f = reinterpret_cast<PFN_##f>( vk.gipa( D.inst, #f ) );
+	BAKERT_VK_INSTANCE( BAKERT_I )
+	vk.vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>( p.getDeviceProcAddr );
+	vk.vkGetPhysicalDeviceMemoryProperties( D.pd, &D.mem );
+	// a red asking for compute never turns RT on
+	const bool wantRt = p.rt && !( red && !std::strcmp( red, "compute" ) );
+	const char * wh = std::getenv( "WW_BAKE_RT_WHOLE" );
+	const bool wantX = wantRt && p.float64 && !( wh && !std::strcmp( wh, "0" ) );
+	const bool share = wantRt && p.win32Share && !( red && !std::strcmp( red, "noshare" ) );
+#define BAKERT_D( f ) vk.f = reinterpret_cast<PFN_##f>( vk.vkGetDeviceProcAddr( D.dev, #f ) );
+	BAKERT_VK_DEVICE( BAKERT_D )
+	if ( wantRt ) {
+		BAKERT_VK_RT( BAKERT_D )
+		D.scratchAlign = std::max<VkDeviceSize>( p.scratchAlign, 1 );
+	}
+	D.share = share;
+	std::fprintf( stderr, "vk async: unified device %s queue family %u: %s\n", D.name.c_str(), D.qf, D.queueWhy.c_str() );
 #else
 	void * lib = dlopen( "libvulkan.so.1", RTLD_NOW );
 	if ( lib )
 		vk.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>( dlsym( lib, "vkGetInstanceProcAddr" ) );
-#endif
 	if ( !vk.gipa ) {
-		D.why = "no Vulkan loader (vulkan-1.dll)";
+		D.why = "no Vulkan loader (libvulkan.so.1)";
 		return;
 	}
 #define BAKERT_G( f ) vk.f = reinterpret_cast<PFN_##f>( vk.gipa( VK_NULL_HANDLE, #f ) );
@@ -334,7 +371,6 @@ void init( Dev & D )
 	std::vector<VkPhysicalDevice> pds( n );
 	if ( n )
 		vk.vkEnumeratePhysicalDevices( D.inst, &n, pds.data() );
-	// the device: RT first, then a discrete GPU, then anything with a compute queue on Vulkan 1.2
 	int best = -1, bestScore = -1;
 	bool bestRt = false, bestF64 = false;
 	uint32_t bestQf = 0;
@@ -382,9 +418,9 @@ void init( Dev & D )
 		D.why = "no Vulkan 1.2 device with a compute queue";
 		return;
 	}
-	D.pd = pds[size_t( best )];
+	D.pd = pds[static_cast<size_t>( best )];
 	D.qf = bestQf;
-	{   // lane VKCOMPUTE1: a compute-only family when the device has one (vkasyncrule.h); red WW_VKASYNC_RED=1 = as before
+	{
 		uint32_t nq = 0;
 		vk.vkGetPhysicalDeviceQueueFamilyProperties( D.pd, &nq, nullptr );
 		std::vector<VkQueueFamilyProperties> qs( nq );
@@ -405,7 +441,6 @@ void init( Dev & D )
 	vk.vkGetPhysicalDeviceProperties( D.pd, &pp );
 	D.name = pp.deviceName;
 	vk.vkGetPhysicalDeviceMemoryProperties( D.pd, &D.mem );
-	// a red asking for compute never turns RT on
 	const bool wantRt = bestRt && !( red && !std::strcmp( red, "compute" ) );
 	const float prio = 1.0f;
 	VkDeviceQueueCreateInfo qi { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
@@ -420,32 +455,18 @@ void init( Dev & D )
 	VkPhysicalDeviceVulkan12Features v12 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 	v12.bufferDeviceAddress = wantRt ? VK_TRUE : VK_FALSE;
 	v12.pNext = wantRt ? &as : nullptr;
-	// lane RTGI1: the whole-ray tracer re-tests in double (WW_BAKE_RT_WHOLE=0 keeps RTBAKE1's trace + refine)
 	const char * wh = std::getenv( "WW_BAKE_RT_WHOLE" );
 	const bool wantX = wantRt && bestF64 && !( wh && !std::strcmp( wh, "0" ) );
 	VkPhysicalDeviceFeatures2 f2on { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 	f2on.features.shaderFloat64 = wantX ? VK_TRUE : VK_FALSE;
 	f2on.pNext = &v12;
 	const char * exts[] = { VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
-		VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32" };
-	// lane RTXGI1 M3: the two Win32 export extensions (their base, external memory / semaphore, is core 1.1) when the
-	// device has both; the bakes never use them. WW_BAKE_RT_RED=noshare leaves them off (the DDGI volume reads back)
-	bool share = false;
-#ifdef _WIN32
-	if ( wantRt && !( red && !std::strcmp( red, "noshare" ) ) ) {
-		uint32_t ne = 0;
-		vk.vkEnumerateDeviceExtensionProperties( D.pd, nullptr, &ne, nullptr );
-		std::vector<VkExtensionProperties> ex( ne );
-		if ( ne )
-			vk.vkEnumerateDeviceExtensionProperties( D.pd, nullptr, &ne, ex.data() );
-		share = hasExt( ex, exts[3] ) && hasExt( ex, exts[4] );
-	}
-#endif
+		VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME };
 	VkDeviceCreateInfo di { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	di.pNext = &f2on;
 	di.queueCreateInfoCount = 1;
 	di.pQueueCreateInfos = &qi;
-	di.enabledExtensionCount = wantRt ? ( share ? 5 : 3 ) : 0;
+	di.enabledExtensionCount = wantRt ? 3 : 0;
 	di.ppEnabledExtensionNames = exts;
 	if ( vk.vkCreateDevice( D.pd, &di, nullptr, &D.dev ) != VK_SUCCESS ) {
 		D.why = "vkCreateDevice failed on " + D.name;
@@ -462,7 +483,7 @@ void init( Dev & D )
 		D.scratchAlign = std::max<VkDeviceSize>( ap.minAccelerationStructureScratchOffsetAlignment, 1 );
 	}
 	vk.vkGetDeviceQueue( D.dev, D.qf, 0, &D.q );
-	D.share = share;
+	D.share = false;
 	std::fprintf( stderr, "vk async: device %s queue family %u: %s\n", D.name.c_str(), D.qf, D.queueWhy.c_str() );
 	{
 		VkPhysicalDeviceIDProperties idp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
@@ -472,6 +493,7 @@ void init( Dev & D )
 		std::memcpy( D.deviceUuid, idp.deviceUUID, sizeof D.deviceUuid );
 		std::memcpy( D.driverUuid, idp.driverUUID, sizeof D.driverUuid );
 	}
+#endif
 	VkCommandPoolCreateInfo ci { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
 	ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	ci.queueFamilyIndex = D.qf;
