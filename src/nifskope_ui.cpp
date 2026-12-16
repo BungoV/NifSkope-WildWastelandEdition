@@ -345,7 +345,8 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 			stroke.lineTo( w - r - 0.5, 0.5 );
 			stroke.arcTo( QRectF( w - d - 0.5, 0.5, d, d ), 90.0, -90.0 );
 			stroke.lineTo( w - 0.5, h );
-			const QColor borderCol = underMouse()
+			const bool hov = underMouse() || property( "wwHovered" ).toBool();
+			const QColor borderCol = hov
 				? QColor( wwSkinColor( "borderHover" ) )
 				: QColor( wwSkinColor( "borderPanel" ) );
 			p.setPen( QPen( borderCol, 1.0 ) );
@@ -380,6 +381,63 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 
 	QObject::connect( dock, &QDockWidget::windowTitleChanged, lbl, &QLabel::setText );
 	dock->setTitleBarWidget( bar );
+
+	// Wave 167F: Synchronize hover outline across BOTH PbrDockTitle and dock body as one unified panel
+	// (including over native Vulkan GLView QWindow inside ViewportDock).
+	class PbrDockHoverSync final : public QObject
+	{
+	public:
+		QPointer<QDockWidget> dock;
+		QPointer<QWidget> bar;
+		PbrDockHoverSync( QDockWidget * d, QWidget * b ) : QObject( d ), dock( d ), bar( b ) {}
+		void refresh()
+		{
+			if ( !dock || !bar )
+				return;
+			const bool hov = dock->isVisible()
+				&& dock->rect().contains( dock->mapFromGlobal( QCursor::pos() ) );
+			if ( dock->property( "wwHovered" ).toBool() == hov )
+				return;
+			dock->setProperty( "wwHovered", hov );
+			bar->setProperty( "wwHovered", hov );
+			bar->update();
+			if ( QWidget * body = dock->widget() ) {
+				body->setProperty( "wwHovered", hov );
+				body->style()->unpolish( body );
+				body->style()->polish( body );
+				body->update();
+			}
+		}
+		bool eventFilter( QObject * obj, QEvent * ev ) override
+		{
+			switch ( ev->type() ) {
+			case QEvent::Enter:
+			case QEvent::Leave:
+			case QEvent::HoverEnter:
+			case QEvent::HoverLeave:
+			case QEvent::MouseMove:
+				refresh();
+				break;
+			default:
+				break;
+			}
+			return QObject::eventFilter( obj, ev );
+		}
+	};
+	auto * hoverSync = new PbrDockHoverSync( dock, bar );
+	dock->setAttribute( Qt::WA_Hover, true );
+	dock->installEventFilter( hoverSync );
+	bar->installEventFilter( hoverSync );
+	if ( QWidget * body = dock->widget() ) {
+		body->setAttribute( Qt::WA_Hover, true );
+		body->installEventFilter( hoverSync );
+	}
+	if ( dock->objectName() == QLatin1String( "ViewportDock" ) ) {
+		if ( auto * sk = qobject_cast<NifSkope *>( mw ) ) {
+			if ( GLView * gv = sk->getGLView() )
+				gv->installEventFilter( hoverSync );
+		}
+	}
 
 	auto syncTabified = [mw, dock, bar]() {
 		if ( !mw || !dock || !bar )
@@ -31200,22 +31258,21 @@ void NifSkope::buildCustomTitleBar()
 
 	wwDocTopBar = new QFrame( topBarWrap );
 	wwDocTopBar->setObjectName( QStringLiteral( "TopBar" ) );
-	wwDocTopBar->setFixedHeight( 36 );
 	auto * topLay = new QHBoxLayout( wwDocTopBar );
-	topLay->setContentsMargins( 6, 4, 6, 4 );
+	topLay->setContentsMargins( 6, 6, 6, 6 );
 	topLay->setSpacing( 6 );
 
 	wwDocTabs = new QTabBar( wwDocTopBar );
 	wwDocTabs->setObjectName( QStringLiteral( "DocumentTabs" ) );
-	wwDocTabs->setDocumentMode( true );
+	wwDocTabs->setDocumentMode( false );
 	wwDocTabs->setExpanding( false );
 	wwDocTabs->setDrawBase( false );
 	wwDocTabs->setMovable( false );
-	wwDocTabs->setElideMode( Qt::ElideMiddle );
+	wwDocTabs->setElideMode( Qt::ElideRight );
 	wwDocTabs->setUsesScrollButtons( true );
-	wwDocTabs->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
+	wwDocTabs->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Preferred );
 	connect( wwDocTabs, &QTabBar::currentChanged, this, &NifSkope::onWwDocumentTabChanged );
-	topLay->addWidget( wwDocTabs, 0, Qt::AlignVCenter );
+	topLay->addWidget( wwDocTabs, 0 );
 
 	wwNewTabBtn = new QToolButton( wwDocTopBar );
 	wwNewTabBtn->setObjectName( QStringLiteral( "NewTabButton" ) );

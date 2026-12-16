@@ -3262,12 +3262,35 @@ void NifSkope::refreshDocumentTabs()
 	auto attachCloseBtn = [this]( int tabIdx, const QString & kind, qulonglong ptrVal, bool canClose ) {
 		if ( !canClose )
 			return;
-		auto * closeBtn = new QToolButton( wwDocTabs );
+		auto * holder = new QWidget( wwDocTabs );
+		auto * holderLayout = new QHBoxLayout( holder );
+		holderLayout->setContentsMargins( 4, 0, 6, 0 );
+		holderLayout->setSpacing( 0 );
+		auto * closeBtn = new QToolButton( holder );
 		closeBtn->setObjectName( QStringLiteral( "TabCloseButton" ) );
-		closeBtn->setText( QStringLiteral( "\u00D7" ) );
-		closeBtn->setFixedSize( 16, 16 );
+		{
+			auto makeX = []( const QColor & col ) {
+				QPixmap pm( 20, 20 );
+				pm.setDevicePixelRatio( 2.0 );
+				pm.fill( Qt::transparent );
+				QPainter p( &pm );
+				p.setRenderHint( QPainter::Antialiasing, true );
+				p.setPen( QPen( col, 1.4, Qt::SolidLine, Qt::RoundCap ) );
+				p.drawLine( QPointF( 2.2, 2.2 ), QPointF( 7.8, 7.8 ) );
+				p.drawLine( QPointF( 7.8, 2.2 ), QPointF( 2.2, 7.8 ) );
+				return pm;
+			};
+			QIcon icon;
+			icon.addPixmap( makeX( QColor( 0xa8, 0xae, 0xb8 ) ), QIcon::Normal );
+			icon.addPixmap( makeX( QColor( 0xff, 0xff, 0xff ) ), QIcon::Active );
+			closeBtn->setIcon( icon );
+			closeBtn->setIconSize( QSize( 10, 10 ) );
+		}
+		closeBtn->setFixedSize( 18, 18 );
+		closeBtn->setAutoRaise( true );
 		closeBtn->setFocusPolicy( Qt::NoFocus );
 		closeBtn->setToolTip( tr( "Close file" ) );
+		holderLayout->addWidget( closeBtn, 0, Qt::AlignCenter );
 		connect( closeBtn, &QToolButton::clicked, this, [this, kind, ptrVal]() {
 			if ( kind == QLatin1String( "win" ) && ptrVal ) {
 				auto * doc = reinterpret_cast<NifSkope *>( quintptr( ptrVal ) );
@@ -3292,7 +3315,7 @@ void NifSkope::refreshDocumentTabs()
 				}
 			}
 		} );
-		wwDocTabs->setTabButton( tabIdx, QTabBar::RightSide, closeBtn );
+		wwDocTabs->setTabButton( tabIdx, QTabBar::RightSide, holder );
 	};
 
 	int currentIdx = -1;

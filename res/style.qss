@@ -202,7 +202,7 @@ QDockWidget > QWidget {
     border-bottom-left-radius: 6px;
     border-bottom-right-radius: 6px;
 }
-QDockWidget > QWidget:hover {
+QDockWidget > QWidget[wwHovered="true"] {
     border-color: ${borderHover};
 }
 QMainWindow > QTabBar {
@@ -282,7 +282,7 @@ QFrame#PreviewViewportPanel, QWidget#LeftColumnHost {
     border-bottom-left-radius: 6px;
     border-bottom-right-radius: 6px;
 }
-QFrame#PreviewViewportPanel:hover, QWidget#LeftColumnHost:hover {
+QFrame#PreviewViewportPanel[wwHovered="true"], QWidget#LeftColumnHost[wwHovered="true"] {
     border-color: ${borderHover};
 }
 QFrame#ViewportCanvasFrame {
@@ -597,11 +597,11 @@ QTabBar#DocumentTabs::tab {
     background: ${bgCombo};
     color: ${textMuted};
     border: 1px solid ${borderTab};
-    border-radius: 4px;
-    padding: 3px 10px 3px 10px;
-    margin: 0px 4px 0px 0px;
-    min-height: 20px;
-    max-width: 240px;
+    border-radius: 3px;
+    padding: 4px 3px 4px 10px;
+    margin: 0px 3px 0px 0px;
+    min-width: 96px;
+    max-width: 260px;
 }
 QTabBar#DocumentTabs::tab:hover:!selected {
     background: ${bgTabHover};
@@ -612,7 +612,7 @@ QTabBar#DocumentTabs::tab:selected {
     background: ${bgBtn};
     color: ${accentText};
     border: 1px solid ${focus};
-    border-radius: 4px;
+    border-radius: 3px;
     margin-bottom: 0px;
     font-weight: 600;
 }
@@ -621,13 +621,12 @@ QToolButton#TabCloseButton {
     border: none;
     border-radius: 3px;
     color: ${textMuted};
-    font-size: 11pt;
-    min-width: 16px;
-    max-width: 16px;
-    min-height: 16px;
-    max-height: 16px;
+    min-width: 18px;
+    max-width: 18px;
+    min-height: 18px;
+    max-height: 18px;
     padding: 0px;
-    margin-left: 4px;
+    margin: 0px;
 }
 QToolButton#TabCloseButton:hover {
     background: ${bgToolHover};
@@ -636,7 +635,7 @@ QToolButton#TabCloseButton:hover {
 QToolButton#NewTabButton {
     background: ${bgBtn};
     border: 1px solid ${borderBtn};
-    border-radius: 4px;
+    border-radius: 3px;
     min-width: 26px;
     max-width: 26px;
     min-height: 26px;
