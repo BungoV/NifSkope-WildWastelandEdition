@@ -707,7 +707,7 @@ bool cellShapeSkipped( const Scene * scene, const Shape * sh, bool & outIsWater 
 		return true;
 	if ( wwCellWaterHeld( const_cast<Scene *>( scene ), sh->id() ) )
 		return true;
-	if ( sh->verts.isEmpty() || sh->triangles.isEmpty() )
+	if ( sh->verts.isEmpty() || ( sh->triangles.isEmpty() && sh->indices32.isEmpty() ) )
 		return true;
 	if ( wwCellWaterWanted( const_cast<Scene *>( scene ), sh->id() ) ) {
 		outIsWater = true;
@@ -1055,7 +1055,7 @@ const CellShapeMatEntry & resolveCellShapeMat( Scene * scene, Shape * sh, int tw
 	const BSShaderLightingProperty * sp = sh->wwShaderLighting();
 	const int sid = sh->id();
 	const int vc = sh->verts.size();
-	const int tc = sh->triangles.size();
+	const int tc = !sh->indices32.isEmpty() ? int( sh->indices32.size() / 3 ) : int( sh->triangles.size() );
 	if ( e.meshHandle != 0u && e.dataGen == sh->wwDataGen && e.shapeId == sid && e.vertCount == vc
 		&& e.triCount == tc && e.sp == sp && e.optionsMask == optMask && e.twin == twin )
 	{
@@ -1521,7 +1521,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 	d.rtVariant = rtVariant;
 	d.meshHandle = mat.meshHandle;
 	d.firstIndex = 0u;
-	d.indexCount = std::uint32_t( sh->triangles.size() ) * 3u;
+	d.indexCount = !sh->indices32.isEmpty() ? std::uint32_t( sh->indices32.size() ) : ( std::uint32_t( sh->triangles.size() ) * 3u );
 	// Wave 151B Lane 1: pass-level GlobalUniforms bound via directSetPassGlobalUbo()
 	d.globalUbo = nullptr;
 	d.globalBytes = 0u;

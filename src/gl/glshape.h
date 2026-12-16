@@ -88,7 +88,7 @@ public:
 
 	virtual QModelIndex vertexAt( int ) const { return QModelIndex(); }
 	virtual QModelIndex triangleAt( int ) const { return QModelIndex(); }
-	virtual void updateLodLevel() { lodTriangleCount = triangles.size(); }
+	virtual void updateLodLevel() { lodTriangleCount = !indices32.isEmpty() ? int( indices32.size() / 3 ) : int( triangles.size() ); }
 
 protected:
 	int shapeNumber;
@@ -130,6 +130,8 @@ public:
 	QVector<TexCoords> coords;
 	//! Triangles
 	QVector<Triangle> triangles;
+	//! Native 32-bit index buffer (empty for standard 16-bit NIF/BTO/BTR meshes; populated for .lodh)
+	QVector<quint32> indices32;
 
 	//! How many bones drive this shape; 0 means it is not skinned.
 	/*! Declared inside this EXISTING public run on purpose — a fresh public: in

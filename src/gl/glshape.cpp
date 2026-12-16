@@ -1036,7 +1036,7 @@ void Shape::setUniforms( NifSkopeOpenGLContext::Program * prog ) const
 std::uint64_t Shape::wwVertexAttrs( const float ** vertexAttrs ) const
 {
 	qsizetype	numVerts = verts.size();
-	qsizetype	numTriangles = triangles.size();
+	qsizetype	numTriangles = !indices32.isEmpty() ? ( indices32.size() / 3 ) : triangles.size();
 	if ( !( numVerts > 0 && numTriangles > 0 ) ) [[unlikely]]
 		return 0;
 
@@ -1092,6 +1092,8 @@ const NifSkopeOpenGLContext::ShapeDataHash * Shape::wwDataHash( const float ** v
 	if ( !attrModeMask ) [[unlikely]]
 		return nullptr;
 	const qsizetype	numVerts = verts.size();
+	if ( triangles.isEmpty() ) [[unlikely]]
+		return nullptr;
 	size_t	elementDataSize = size_t( triangles.size() ) * sizeof( Triangle );
 	if ( !( dataHash.attrMask && numVerts == dataHash.numVerts && elementDataSize == dataHash.elementBytes ) ) {
 		dataHash = NifSkopeOpenGLContext::ShapeDataHash( std::uint32_t( numVerts ), attrModeMask, elementDataSize,

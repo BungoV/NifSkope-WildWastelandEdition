@@ -26,6 +26,7 @@ struct DirectMeshDesc
 	const float * boneIdx = nullptr;     // float4 (optional -> 0,0,0,0)
 	std::size_t vertCount = 0;
 	const std::uint16_t * indices = nullptr;
+	const std::uint32_t * indices32 = nullptr; // optional 32-bit index buffer (VK_INDEX_TYPE_UINT32); takes precedence over indices
 	std::size_t indexCount = 0;
 };
 

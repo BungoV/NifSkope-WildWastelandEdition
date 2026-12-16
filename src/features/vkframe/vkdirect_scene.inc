@@ -732,7 +732,8 @@ DirectAlphaState resolveShapeAlphaState( const Scene * scene, const Shape * sh, 
 std::uint64_t uploadShapeMesh( const Shape * sh, bool forceTransient, std::string & why )
 {
 	const std::size_t nv = std::size_t( sh->verts.size() );
-	const std::size_t ni = std::size_t( sh->triangles.size() ) * 3u;
+	const bool useIdx32 = !sh->indices32.isEmpty();
+	const std::size_t ni = useIdx32 ? std::size_t( sh->indices32.size() ) : ( std::size_t( sh->triangles.size() ) * 3u );
 	if ( nv == 0 || ni == 0 )
 		return 0u;
 
@@ -752,7 +753,11 @@ std::uint64_t uploadShapeMesh( const Shape * sh, bool forceTransient, std::strin
 	desc.uv0 = attrs[7];
 	desc.uv1 = attrs[8];
 	desc.vertCount = nv;
-	desc.indices = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+	if ( useIdx32 ) {
+		desc.indices32 = reinterpret_cast<const std::uint32_t *>( sh->indices32.constData() );
+	} else {
+		desc.indices = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+	}
 	desc.indexCount = ni;
 
 	if ( forceTransient )
@@ -882,7 +887,7 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 	d.twin = twin;
 	d.meshHandle = meshHandle;
 	d.firstIndex = 0u;
-	d.indexCount = std::uint32_t( sh->triangles.size() ) * 3u;
+	d.indexCount = !sh->indices32.isEmpty() ? std::uint32_t( sh->indices32.size() ) : ( std::uint32_t( sh->triangles.size() ) * 3u );
 	d.globalUbo = &globalUbo;
 	d.globalBytes = sizeof( globalUbo );
 	if ( !bonePalette.empty() ) {
@@ -1596,7 +1601,7 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 			// Match bsshape.cpp:326 / BSMesh.cpp:38: flatGrey skips textured shapes so overlays.cpp draws uniform grey
 			if ( scene->flatGrey && !scene->selecting )
 				continue;
-			if ( sh->verts.isEmpty() || sh->triangles.isEmpty() )
+			if ( sh->verts.isEmpty() || ( sh->triangles.isEmpty() && sh->indices32.isEmpty() ) )
 				continue;
 			if ( !scene->hasOption( Scene::ShowMarkers ) && sh->getName().contains( QLatin1StringView( "EditorMarker" ) ) )
 				continue;

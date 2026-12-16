@@ -966,8 +966,72 @@ struct TriBvh
 		return false;
 	}
 
+	// Wave 158E: Guaranteed 3D nearest-surface fallback for missed covered surface texels.
+	// Relaxes strict front-face rejection (always accepts any triangle within maxDist), while
+	// gently preferring a front-facing triangle (dot(shellN, faceN) > 0.10) if within 2x distance
+	// of the absolute closest hit so exterior walls beat interior backfaces without jumping across gaps.
+	bool nearestTriangleFallback( const Vector3 & p, const Vector3 & shellN, float maxDist, int onlyCluster,
+		int & outTri, float & outU, float & outV ) const
+	{
+		if ( nodes.empty() )
+			return false;
+		const float maxD2 = maxDist * maxDist;
+		float bestFrontD2 = maxD2, bestAnyD2 = maxD2;
+		bool hasFront = false, hasAny = false;
+		int fTri = -1, aTri = -1;
+		float fU = 0.0f, fV = 0.0f, aU = 0.0f, aV = 0.0f;
+		int stack[64];
+		int sp = 0;
+		stack[sp++] = 0;
+		while ( sp > 0 ) {
+			const BvhNode & n = nodes[size_t( stack[--sp] )];
+			const float pruneD2 = hasFront ? std::min( bestFrontD2, bestAnyD2 * 4.0f )
+				: ( hasAny ? std::min( maxD2, bestAnyD2 * 4.0f ) : maxD2 );
+			if ( boxDistSq( p, n.bmin, n.bmax ) > pruneD2 )
+				continue;
+			if ( n.count > 0 ) {
+				for ( int i = 0; i < n.count; i++ ) {
+					const int ti = order[size_t( n.first + i )];
+					const SrcTri & tr = tris[size_t( ti )];
+					if ( onlyCluster >= 0 && tr.clusterId != onlyCluster )
+						continue;
+					float u = 0.0f, v = 0.0f;
+					const Vector3 cp = closestPointOnTri( p, tr, u, v );
+					const Vector3 diff = cp - p;
+					const float d2 = Vector3::dotproduct( diff, diff );
+					if ( d2 >= maxD2 )
+						continue;
+					if ( d2 < bestAnyD2 ) {
+						bestAnyD2 = d2; aTri = ti; aU = u; aV = v; hasAny = true;
+					}
+					if ( Vector3::dotproduct( shellN, tr.faceN ) > 0.10f && d2 < bestFrontD2 ) {
+						bestFrontD2 = d2; fTri = ti; fU = u; fV = v; hasFront = true;
+					}
+				}
+			} else if ( sp + 2 <= 64 ) {
+				const float dl = boxDistSq( p, nodes[size_t( n.left )].bmin, nodes[size_t( n.left )].bmax );
+				const float dr = boxDistSq( p, nodes[size_t( n.right )].bmin, nodes[size_t( n.right )].bmax );
+				if ( dl < dr ) {
+					if ( dr <= pruneD2 ) stack[sp++] = n.right;
+					if ( dl <= pruneD2 ) stack[sp++] = n.left;
+				} else {
+					if ( dl <= pruneD2 ) stack[sp++] = n.left;
+					if ( dr <= pruneD2 ) stack[sp++] = n.right;
+				}
+			}
+		}
+		if ( hasFront && ( !hasAny || bestFrontD2 <= bestAnyD2 * 4.0f ) ) {
+			outTri = fTri; outU = fU; outV = fV; return true;
+		}
+		if ( hasAny ) {
+			outTri = aTri; outU = aU; outV = aV; return true;
+		}
+		return false;
+	}
+
 	bool nearestTriangle( const Vector3 & p, float maxDist,
-		int & outTri, Vector3 & outPt, float & outU, float & outV, float & outDistSq ) const
+		int & outTri, Vector3 & outPt, float & outU, float & outV, float & outDistSq,
+		int onlyCluster = -1 ) const
 	{
 		if ( nodes.empty() )
 			return false;
@@ -983,6 +1047,8 @@ struct TriBvh
 			if ( n.count > 0 ) {
 				for ( int i = 0; i < n.count; i++ ) {
 					const int ti = order[size_t( n.first + i )];
+					if ( onlyCluster >= 0 && tris[size_t( ti )].clusterId != onlyCluster )
+						continue;
 					float u = 0.0f, v = 0.0f;
 					const Vector3 cp = closestPointOnTri( p, tris[size_t( ti )], u, v );
 					const Vector3 diff = cp - p;
@@ -7214,7 +7280,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	std::vector<quint8> * outMacroClass = nullptr,
 	quint64 * outVkRtRays = nullptr,
 	quint64 * outVkRtHits = nullptr,
-	qint64 * outVkRtMs = nullptr )
+	qint64 * outVkRtMs = nullptr,
+	quint64 * outMissFb = nullptr )
 {
 	const float outerOffset = voxelSize * 2.25f;
 	const float inwardMaxT = voxelSize * 4.25f;
@@ -7288,7 +7355,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	const bool hasCageNrm = ( shell.cageNrm.size() == shell.pos.size() );
 	const bool hasTriSrcCluster = ( triSrcCluster && triSrcCluster->size() == nt );
 	const bool hasTriXesp = ( triXesp && triXesp->size() == nt );
-	std::atomic<quint64> hitCount{ 0 }, covCount{ 0 }, decalPrioCount{ 0 }, bidirCount{ 0 }, bakeOnlyHitCount{ 0 }, litPxCount{ 0 }, bentPxCount{ 0 }, metalPxCount{ 0 }, isoHitCount{ 0 }, blendPxCount{ 0 }, skewClampCount{ 0 }, toksvigPxCount{ 0 }, frontRejCount{ 0 }, matSsaaPxCount{ 0 };
+	std::atomic<quint64> hitCount{ 0 }, covCount{ 0 }, decalPrioCount{ 0 }, bidirCount{ 0 }, bakeOnlyHitCount{ 0 }, litPxCount{ 0 }, bentPxCount{ 0 }, metalPxCount{ 0 }, isoHitCount{ 0 }, blendPxCount{ 0 }, skewClampCount{ 0 }, toksvigPxCount{ 0 }, frontRejCount{ 0 }, matSsaaPxCount{ 0 }, missFbCount{ 0 };
 	std::atomic<quint64> bentAoFixedSum{ 0 };
 	std::atomic<qint64> lightNsTotal{ 0 }, bentNsTotal{ 0 };
 	const bool evalLights = ( outEmis && chunkLights && !chunkLights->empty() );
@@ -7320,14 +7387,16 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		hemiDirs[k][2] = std::sqrt( std::max( 0.0f, 1.0f - r2 ) );
 	}
 
-	// Wave 158B (#8): Per-vertex adaptive auto-cage distance (Marmoset-style anti-bleed in tight alleys/courtyards).
-	// Cast 1 outward probe ray per shell vertex along +cageN; if it hits an opposing wall (dot(hitN, cageN) < -0.25),
-	// clamp cageMaxOut[v] = clamp(0.45 * oppHitDist, 0.35 * voxelSize, outerOffset).
-	const float minCageOut = voxelSize * 0.35f;
+	// Wave 158B (#8) + 158E: Per-vertex adaptive auto-cage distance (Marmoset-style anti-bleed in tight alleys/courtyards).
+	// Cast 1 outward probe ray per shell vertex along +cageN; ignore probe hits closer than 0.5 * voxelSize
+	// (same-wall trim/ledges/greebles), and if it hits a real opposing wall (dot(hitN, cageN) < -0.25),
+	// clamp cageMaxOut[v] = clamp(0.45 * oppHitDist, 0.75 * voxelSize, outerOffset).
+	const float minCageOut = voxelSize * 0.75f;
+	const float minOppHitDist = voxelSize * 0.50f;
 	std::vector<float> cageMaxOut( nShellVerts, outerOffset );
 	const bool vkRtReady = ( vkScene != nullptr && hlodVkHasRt() );
 	if ( nShellVerts > 0 ) {
-		const float probeStartOff = voxelSize * 0.25f;
+		const float probeStartOff = minOppHitDist;
 		const float probeMaxT = outerOffset * 2.5f;
 		bool didVkProbe = false;
 		if ( vkRtReady ) {
@@ -7344,10 +7413,10 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 				didVkProbe = true;
 				for ( size_t v = 0; v < nShellVerts; v++ ) {
 					const int ti = pHits[v].triIdx;
-					if ( ti >= 0 && size_t( ti ) < bvh.tris.size() ) {
+					if ( ti >= 0 && size_t( ti ) < bvh.tris.size() && pHits[v].t > 1e-4f ) {
+						const float oppDist = pHits[v].t + probeStartOff;
 						const Vector3 cn( pRays[v].dx, pRays[v].dy, pRays[v].dz );
-						if ( Vector3::dotproduct( bvh.tris[size_t( ti )].faceN, cn ) < -0.25f ) {
-							const float oppDist = pHits[v].t + probeStartOff;
+						if ( oppDist >= minOppHitDist && Vector3::dotproduct( bvh.tris[size_t( ti )].faceN, cn ) < -0.25f ) {
 							cageMaxOut[v] = qBound( minCageOut, 0.45f * oppDist, outerOffset );
 						}
 					}
@@ -7362,9 +7431,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					if ( cl > 1e-6f ) cn *= ( 1.0f / cl ); else cn = Vector3( 0, 0, 1 );
 					const Vector3 po = shell.pos[v] + cn * probeStartOff;
 					int ti = -1; float ht = 0.0f, hu = 0.0f, hv = 0.0f;
-					if ( bvh.intersectRay( po, cn, probeMaxT, ti, ht, hu, hv ) && ti >= 0 && size_t( ti ) < bvh.tris.size() ) {
-						if ( Vector3::dotproduct( bvh.tris[size_t( ti )].faceN, cn ) < -0.25f ) {
-							const float oppDist = ht + probeStartOff;
+					if ( bvh.intersectRay( po, cn, probeMaxT, ti, ht, hu, hv ) && ti >= 0 && size_t( ti ) < bvh.tris.size() && ht > 1e-4f ) {
+						const float oppDist = ht + probeStartOff;
+						if ( oppDist >= minOppHitDist && Vector3::dotproduct( bvh.tris[size_t( ti )].faceN, cn ) < -0.25f ) {
 							cageMaxOut[v] = qBound( minCageOut, 0.45f * oppDist, outerOffset );
 						}
 					}
@@ -7388,9 +7457,13 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	QElapsedTimer tBake;
 	tBake.start();
 
-	// Wave 158B (#7): Phase A — Parallel row-band triangle coverage rasterization (exact last-triangle-wins!)
+	// Wave 158B (#7) + 158E: Phase A — Parallel row-band conservative pixel-space triangle coverage rasterization!
+	// Exact 0.55px edge dilation (via edgeLen * |invA|, clamped to tight vertex AABB + 0.55px) captures all thin
+	// UV slivers (scaffolding/beams/trims) without large-triangle overhang, while pixStrict prevents fringe pixels
+	// from ever overwriting strictly interior pixels of adjacent triangles/charts.
 	std::vector<int> pixTri( nPix, -1 );
 	{
+		std::vector<quint8> pixStrict( nPix, 0 );
 		auto rastBand = [&]( int yStart, int yEnd ) {
 			for ( size_t t = 0; t < nt; t++ ) {
 				const TriUvBox & b = boxes[t];
@@ -7400,21 +7473,41 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 				const int py1 = std::min( b.maxY, yEnd - 1 );
 				const int cPx = qBound( 0, int( std::floor( ( b.x0 + b.x1 + b.x2 ) * ( 1.0f / 3.0f ) ) ), atlasW - 1 );
 				const int cPy = qBound( 0, int( std::floor( ( b.y0 + b.y1 + b.y2 ) * ( 1.0f / 3.0f ) ) ), atlasH - 1 );
+				const float triMinX = std::min( b.x0, std::min( b.x1, b.x2 ) ) - 0.55f;
+				const float triMaxX = std::max( b.x0, std::max( b.x1, b.x2 ) ) + 0.55f;
+				const float triMinY = std::min( b.y0, std::min( b.y1, b.y2 ) ) - 0.55f;
+				const float triMaxY = std::max( b.y0, std::max( b.y1, b.y2 ) ) + 0.55f;
+				float eps0 = 0.0f, eps1 = 0.0f, eps2 = 0.0f;
+				if ( b.valid ) {
+					const float absInvA = std::fabs( b.invA );
+					const float len12 = std::hypot( b.x2 - b.x1, b.y2 - b.y1 );
+					const float len20 = std::hypot( b.x0 - b.x2, b.y0 - b.y2 );
+					const float len01 = std::hypot( b.x1 - b.x0, b.y1 - b.y0 );
+					eps0 = -0.55f * len12 * absInvA;
+					eps1 = -0.55f * len20 * absInvA;
+					eps2 = -0.55f * len01 * absInvA;
+				}
 				for ( int py = py0; py <= py1; py++ ) {
 					const float fyC = float( py ) + 0.5f;
+					const bool yInPad = ( fyC >= triMinY && fyC <= triMaxY );
 					for ( int px = b.minX; px <= b.maxX; px++ ) {
 						const float fxC = float( px ) + 0.5f;
-						bool inside = false;
-						if ( b.valid ) {
+						bool strictIn = false;
+						bool consIn = false;
+						if ( b.valid && yInPad && fxC >= triMinX && fxC <= triMaxX ) {
 							const float wc0 = ( ( b.x1 - fxC ) * ( b.y2 - fyC ) - ( b.y1 - fyC ) * ( b.x2 - fxC ) ) * b.invA;
 							const float wc1 = ( ( b.x2 - fxC ) * ( b.y0 - fyC ) - ( b.y2 - fyC ) * ( b.x0 - fxC ) ) * b.invA;
 							const float wc2 = 1.0f - wc0 - wc1;
-							inside = ( wc0 >= -0.05f && wc1 >= -0.05f && wc2 >= -0.05f );
+							strictIn = ( wc0 >= 0.0f && wc1 >= 0.0f && wc2 >= 0.0f );
+							consIn = strictIn || ( wc0 >= eps0 && wc1 >= eps1 && wc2 >= eps2 );
 						}
 						const size_t idx = size_t( py ) * size_t( atlasW ) + size_t( px );
-						const bool centroidStamp = ( !inside && px == cPx && py == cPy && pixTri[idx] < 0 );
-						if ( inside || centroidStamp )
+						if ( strictIn ) {
 							pixTri[idx] = int( t );
+							pixStrict[idx] = 1;
+						} else if ( !pixStrict[idx] && ( consIn || ( px == cPx && py == cPy && pixTri[idx] < 0 ) ) ) {
+							pixTri[idx] = int( t );
+						}
 					}
 				}
 			}
@@ -7539,9 +7632,148 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		}
 
 		auto shadeRange = [&]( unsigned int bandId, size_t k0, size_t k1 ) {
-			quint64 localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0, localToksvigPx = 0, localFrontRej = 0, localMatSsaaPx = 0, localVkRtHits = 0;
+			quint64 localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0, localToksvigPx = 0, localFrontRej = 0, localMatSsaaPx = 0, localVkRtHits = 0, localMissFb = 0;
 			double localBentAoSum = 0.0;
 			qint64 localLightMs = 0, localBentNs = 0;
+			struct SubSample {
+				float r, g, bl, a, nx, ny, nz, tokNx, tokNy, tokNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
+				quint8 macroCls = 0;
+				bool ok = false;
+			};
+			auto sampleHitTri = [&]( int hTri, float hU, float hV, const Vector3 & shN, const Vector3 & shB, const Vector3 & shT,
+				unsigned int vi0, unsigned int vi1, unsigned int vi2, float bw0, float bw1, float bw2,
+				bool directTri, int blTri, float blU, float blV, float blA, SubSample & outSub )
+			{
+				const SrcTri & st = bvh.tris[size_t( hTri )];
+				const SrcMaterial & sm = mats[size_t( st.matId )];
+				const float hw0 = std::max( 0.0f, 1.0f - hU - hV );
+				const float su = st.uv[0][0] * hw0 + st.uv[1][0] * hU + st.uv[2][0] * hV;
+				const float sv = st.uv[0][1] * hw0 + st.uv[1][1] * hU + st.uv[2][1] * hV;
+
+				float r = 0.5f, g = 0.5f, bl = 0.5f, alpha = 1.0f;
+				const Vector3 vc = st.useVCol ? ( st.col[0] * hw0 + st.col[1] * hU + st.col[2] * hV ) : Vector3( 1, 1, 1 );
+				if ( sm.diff ) {
+					const FloatVector4 c = sm.diff->getPixelT( su, sv, sampleMip );
+					r = c[0]; g = c[1]; bl = c[2];
+					// Wave 153 + 157: preserve cutout opacity on alpha-tested direct hits AND thin fence/railing hits
+					// (never punch holes through solid walls hit via decal/BakeOnly overlays)
+					if ( sm.isAlphaTest && ( directTri || ( !sm.isDecal && st.category != 3 ) ) )
+						alpha = qBound( 0.0f, c[3], 1.0f );
+					if ( sm.g2pFlag && sm.g2p ) {
+						// res/shaders/fo4_default.frag:808 AND renderer.cpp:2745: sample GreyscaleMap with
+						// CLAMP_S_CLAMP_T (getPixelBC, NOT wrapping getPixelT which wrapped palV=1.0 -> 0.0!).
+						const float gs = qBound( 0.0f, g, 1.0f );
+						const float palV = qBound( 0.0f, st.useVCol ? ( sm.g2pScale * vc[0] ) : sm.g2pScale, 1.0f );
+						const FloatVector4 pc = sm.g2p->getPixelBC( gs, palV, 0 );
+						r = pc[0]; g = pc[1]; bl = pc[2];
+					} else if ( st.useVCol ) {
+						r *= vc[0]; g *= vc[1]; bl *= vc[2];
+					}
+				} else if ( st.useVCol ) {
+					r *= vc[0]; g *= vc[1]; bl *= vc[2];
+				}
+				float vertAo = 1.0f;
+				if ( shell.ao.size() == shell.pos.size() ) {
+					vertAo = shell.ao[vi0] * bw0 + shell.ao[vi1] * bw1 + shell.ao[vi2] * bw2;
+					if ( !emitPbrm ) {
+						// Legacy FO4 _d/_n/_s: bake subtle exterior AO into albedo; .pbrm keeps BaseColor clean
+						// and writes dedicated AO into RMAOS.B so real-time RTXGI/GTAO never double-darkens!
+						r *= vertAo; g *= vertAo; bl *= vertAo;
+					}
+				}
+
+				Vector3 srcN = st.n[0] * hw0 + st.n[1] * hU + st.n[2] * hV;
+				if ( srcN.length() > 1e-6f ) srcN.normalize(); else srcN = shN;
+				if ( sm.nrm ) {
+					const FloatVector4 nc = sm.nrm->getPixelT( su, sv, sampleMip );
+					const unsigned char fmt = sm.nrm->getDXGIFormat();
+					const bool isSnorm = ( fmt == 0x54 || fmt == 0x33 );
+					const float nx = isSnorm ? qBound( -1.0f, nc[0], 1.0f ) : ( nc[0] * 2.0f - 1.0f );
+					const float ny = isSnorm ? qBound( -1.0f, nc[1], 1.0f ) : ( nc[1] * 2.0f - 1.0f );
+					const float nz = std::sqrt( std::max( 0.0f, 1.0f - nx * nx - ny * ny ) );
+					Vector3 srcB = st.b[0] * hw0 + st.b[1] * hU + st.b[2] * hV;
+					srcB = srcB - srcN * Vector3::dotproduct( srcB, srcN );
+					if ( srcB.length() > 1e-6f ) {
+						srcB.normalize();
+						Vector3 srcT = st.t[0] * hw0 + st.t[1] * hU + st.t[2] * hV;
+						srcT = srcT - srcN * Vector3::dotproduct( srcT, srcN ) - srcB * Vector3::dotproduct( srcT, srcB );
+						if ( srcT.length() > 1e-6f ) srcT.normalize();
+						else { srcT = Vector3::crossproduct( srcN, srcB ); srcT.normalize(); }
+						srcN = srcB * nx + srcT * ny + srcN * nz;
+						srcN.normalize();
+					}
+				}
+				// Damp tangent-space normal perturbation smoothly toward flat (0,0,1) on steep grazing hits
+				// (dot(shellN, worldSrcN) < 0.35) so PBR lighting never produces dark edge smudges.
+				const float rawDotN = Vector3::dotproduct( srcN, shN );
+				const float nrmFade = qBound( 0.0f, rawDotN / 0.35f, 1.0f );
+				const float outBx = qBound( -1.0f, Vector3::dotproduct( srcN, shB ) * nrmFade, 1.0f );
+				const float outTy = qBound( -1.0f, Vector3::dotproduct( srcN, shT ) * nrmFade, 1.0f );
+				const float outNz = std::sqrt( std::max( 0.01f, 1.0f - outBx * outBx - outTy * outTy ) );
+
+				float rough = isFo76 ? qBound( 0.05f, 1.0f - sm.smoothness * 0.8f, 0.98f ) : 0.82f;
+				float ao = 1.0f, metal = 0.0f, specW = 1.0f;
+				float spec = isFo76 ? qBound( 0.0f, 0.5f * sm.specMult, 1.0f ) : 0.12f;
+				float rr = 0.24f, rg = 0.24f, rb = 0.24f;
+				if ( sm.isPbrm ) {
+					rough = sm.roughConst; metal = sm.metalConst; ao = sm.aoConst; specW = sm.specWConst;
+					if ( sm.rmaos ) {
+						const FloatVector4 rc = sm.rmaos->getPixelT( su, sv, sampleMip );
+						if ( !sm.ovRough ) rough = qBound( 0.05f, rc[0], 0.98f );
+						if ( !sm.ovMetal ) metal = qBound( 0.0f, rc[1], 1.0f );
+						if ( !sm.ovAo )    ao    = qBound( 0.0f, rc[2], 1.0f );
+						if ( !sm.ovSpecW ) specW = qBound( 0.0f, rc[3], 1.0f );
+					}
+					spec = qBound( 0.0f, specW * 0.5f, 1.0f );
+				} else if ( sm.spec ) {
+					const FloatVector4 sc = sm.spec->getPixelT( su, sv, sampleMip );
+					if ( sm.isFo76Lighting ) {
+						rough = sc[0]; ao = sc[1]; metal = sc[2];
+					} else {
+						spec = qBound( 0.0f, sc[0] * sm.specMult, 1.0f );
+						rough = qBound( 0.05f, 1.0f - sc[1] * sm.smoothness, 0.98f );
+						if ( emitPbrm && sm.isLegacyMetal && spec > 0.35f )
+							metal = qBound( 0.0f, ( spec - 0.30f ) * 1.4f, 0.90f );
+						else if ( spec > 0.65f && rough < 0.45f )
+							metal = qBound( 0.0f, ( spec - 0.65f ) * 2.2f, 0.85f );
+						specW = qBound( 0.15f, spec * 1.25f, 1.0f );
+					}
+				}
+				ao = qBound( 0.0f, ao * vertAo, 1.0f );
+				float er = 0.0f, eg = 0.0f, eb = 0.0f;
+				if ( sm.ownEmit && sm.emitMult > 1e-4f ) {
+					float gr = 1.0f, gg = 1.0f, gb = 1.0f;
+					if ( sm.glow ) {
+						const FloatVector4 gc = sm.glow->getPixelT( su, sv, sampleMip );
+						gr = gc[0]; gg = gc[1]; gb = gc[2];
+					}
+					er = qBound( 0.0f, gr * sm.emitColor[0] * sm.emitMult, 4.0f );
+					eg = qBound( 0.0f, gg * sm.emitColor[1] * sm.emitMult, 4.0f );
+					eb = qBound( 0.0f, gb * sm.emitColor[2] * sm.emitMult, 4.0f );
+				}
+				if ( sm.refl ) {
+					const FloatVector4 rc = sm.refl->getPixelT( su, sv, sampleMip );
+					rr = rc[0]; rg = rc[1]; rb = rc[2];
+				}
+				// Wave 145B: Porter-Duff 'over' alpha compositing for semi-transparent decals/buntings
+				if ( blTri >= 0 && blA > 0.05f && size_t( blTri ) < bvh.tris.size() ) {
+					const SrcTri & btr = bvh.tris[size_t( blTri )];
+					if ( btr.matId >= 0 && size_t( btr.matId ) < mats.size() && mats[size_t( btr.matId )].diff ) {
+						const float bbw0 = std::max( 0.0f, 1.0f - blU - blV );
+						const float bsu = btr.uv[0][0] * bbw0 + btr.uv[1][0] * blU + btr.uv[2][0] * blV;
+						const float bsv = btr.uv[0][1] * bbw0 + btr.uv[1][1] * blU + btr.uv[2][1] * blV;
+						const FloatVector4 bc = mats[size_t( btr.matId )].diff->getPixelT( bsu, bsv, sampleMip );
+						const float oa = qBound( 0.0f, blA, 1.0f );
+						r = r * ( 1.0f - oa ) + bc[0] * oa;
+						g = g * ( 1.0f - oa ) + bc[1] * oa;
+						bl = bl * ( 1.0f - oa ) + bc[2] * oa;
+						localBlendPx++;
+					}
+				}
+				const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+				const quint8 subMacroCls = ( st.category == 1 ) ? 3U : ( ( metal >= 0.40f ) ? 2U : sm.macroClass );
+				outSub = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, subMacroCls, true };
+			};
 			for ( size_t k = k0; k < k1; k++ ) {
 				const size_t idx = size_t( covPixels[sStart + k] );
 				const int py = int( idx / size_t( atlasW ) );
@@ -7552,11 +7784,6 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 				const TriUvBox & b = boxes[t];
 				const unsigned int i0 = shell.idx[t * 3], i1 = shell.idx[t * 3 + 1], i2 = shell.idx[t * 3 + 2];
 
-				struct SubSample {
-					float r, g, bl, a, nx, ny, nz, tokNx, tokNy, tokNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
-					quint8 macroCls = 0;
-					bool ok = false;
-				};
 				SubSample subs[8];
 				float maxSubLuma = 0.0f;
 
@@ -7675,136 +7902,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						continue;
 					}
 
-						const SrcTri & st = bvh.tris[size_t( hitTri )];
-						const SrcMaterial & sm = mats[size_t( st.matId )];
-						const float hw0 = std::max( 0.0f, 1.0f - hu - hv );
-						const float su = st.uv[0][0] * hw0 + st.uv[1][0] * hu + st.uv[2][0] * hv;
-						const float sv = st.uv[0][1] * hw0 + st.uv[1][1] * hu + st.uv[2][1] * hv;
-
-						float r = 0.5f, g = 0.5f, bl = 0.5f, alpha = 1.0f;
-						const Vector3 vc = st.useVCol ? ( st.col[0] * hw0 + st.col[1] * hu + st.col[2] * hv ) : Vector3( 1, 1, 1 );
-						if ( sm.diff ) {
-							const FloatVector4 c = sm.diff->getPixelT( su, sv, sampleMip );
-							r = c[0]; g = c[1]; bl = c[2];
-							// Wave 153 + 157: preserve cutout opacity on alpha-tested direct hits AND thin fence/railing hits
-							// (never punch holes through solid walls hit via decal/BakeOnly overlays)
-							if ( sm.isAlphaTest && ( isDirectTri || ( !sm.isDecal && st.category != 3 ) ) )
-								alpha = qBound( 0.0f, c[3], 1.0f );
-							if ( sm.g2pFlag && sm.g2p ) {
-								// res/shaders/fo4_default.frag:808 AND renderer.cpp:2745: sample GreyscaleMap with
-								// CLAMP_S_CLAMP_T (getPixelBC, NOT wrapping getPixelT which wrapped palV=1.0 -> 0.0!).
-								const float gs = qBound( 0.0f, g, 1.0f );
-								const float palV = qBound( 0.0f, st.useVCol ? ( sm.g2pScale * vc[0] ) : sm.g2pScale, 1.0f );
-								const FloatVector4 pc = sm.g2p->getPixelBC( gs, palV, 0 );
-								r = pc[0]; g = pc[1]; bl = pc[2];
-							} else if ( st.useVCol ) {
-								r *= vc[0]; g *= vc[1]; bl *= vc[2];
-							}
-						} else if ( st.useVCol ) {
-							r *= vc[0]; g *= vc[1]; bl *= vc[2];
-						}
-						float vertAo = 1.0f;
-						if ( shell.ao.size() == shell.pos.size() ) {
-							vertAo = shell.ao[i0] * w0 + shell.ao[i1] * w1 + shell.ao[i2] * w2;
-							if ( !emitPbrm ) {
-								// Legacy FO4 _d/_n/_s: bake subtle exterior AO into albedo; .pbrm keeps BaseColor clean
-								// and writes dedicated AO into RMAOS.B so real-time RTXGI/GTAO never double-darkens!
-								r *= vertAo; g *= vertAo; bl *= vertAo;
-							}
-						}
-
-						Vector3 srcN = st.n[0] * hw0 + st.n[1] * hu + st.n[2] * hv;
-						if ( srcN.length() > 1e-6f ) srcN.normalize(); else srcN = N;
-						if ( sm.nrm ) {
-							const FloatVector4 nc = sm.nrm->getPixelT( su, sv, sampleMip );
-							const unsigned char fmt = sm.nrm->getDXGIFormat();
-							const bool isSnorm = ( fmt == 0x54 || fmt == 0x33 );
-							const float nx = isSnorm ? qBound( -1.0f, nc[0], 1.0f ) : ( nc[0] * 2.0f - 1.0f );
-							const float ny = isSnorm ? qBound( -1.0f, nc[1], 1.0f ) : ( nc[1] * 2.0f - 1.0f );
-							const float nz = std::sqrt( std::max( 0.0f, 1.0f - nx * nx - ny * ny ) );
-							Vector3 srcB = st.b[0] * hw0 + st.b[1] * hu + st.b[2] * hv;
-							srcB = srcB - srcN * Vector3::dotproduct( srcB, srcN );
-							if ( srcB.length() > 1e-6f ) {
-								srcB.normalize();
-								Vector3 srcT = st.t[0] * hw0 + st.t[1] * hu + st.t[2] * hv;
-								srcT = srcT - srcN * Vector3::dotproduct( srcT, srcN ) - srcB * Vector3::dotproduct( srcT, srcB );
-								if ( srcT.length() > 1e-6f ) srcT.normalize();
-								else { srcT = Vector3::crossproduct( srcN, srcB ); srcT.normalize(); }
-								srcN = srcB * nx + srcT * ny + srcN * nz;
-								srcN.normalize();
-							}
-						}
-						// Damp tangent-space normal perturbation smoothly toward flat (0,0,1) on steep grazing hits
-						// (dot(shellN, worldSrcN) < 0.35) so PBR lighting never produces dark edge smudges.
-						const float rawDotN = Vector3::dotproduct( srcN, N );
-						const float nrmFade = qBound( 0.0f, rawDotN / 0.35f, 1.0f );
-						const float outBx = qBound( -1.0f, Vector3::dotproduct( srcN, B ) * nrmFade, 1.0f );
-						const float outTy = qBound( -1.0f, Vector3::dotproduct( srcN, T ) * nrmFade, 1.0f );
-						const float outNz = std::sqrt( std::max( 0.01f, 1.0f - outBx * outBx - outTy * outTy ) );
-
-						float rough = isFo76 ? qBound( 0.05f, 1.0f - sm.smoothness * 0.8f, 0.98f ) : 0.82f;
-						float ao = 1.0f, metal = 0.0f, specW = 1.0f;
-						float spec = isFo76 ? qBound( 0.0f, 0.5f * sm.specMult, 1.0f ) : 0.12f;
-						float rr = 0.24f, rg = 0.24f, rb = 0.24f;
-						if ( sm.isPbrm ) {
-							rough = sm.roughConst; metal = sm.metalConst; ao = sm.aoConst; specW = sm.specWConst;
-							if ( sm.rmaos ) {
-								const FloatVector4 rc = sm.rmaos->getPixelT( su, sv, sampleMip );
-								if ( !sm.ovRough ) rough = qBound( 0.05f, rc[0], 0.98f );
-								if ( !sm.ovMetal ) metal = qBound( 0.0f, rc[1], 1.0f );
-								if ( !sm.ovAo )    ao    = qBound( 0.0f, rc[2], 1.0f );
-								if ( !sm.ovSpecW ) specW = qBound( 0.0f, rc[3], 1.0f );
-							}
-							spec = qBound( 0.0f, specW * 0.5f, 1.0f );
-						} else if ( sm.spec ) {
-							const FloatVector4 sc = sm.spec->getPixelT( su, sv, sampleMip );
-							if ( sm.isFo76Lighting ) {
-								rough = sc[0]; ao = sc[1]; metal = sc[2];
-							} else {
-								spec = qBound( 0.0f, sc[0] * sm.specMult, 1.0f );
-								rough = qBound( 0.05f, 1.0f - sc[1] * sm.smoothness, 0.98f );
-								if ( emitPbrm && sm.isLegacyMetal && spec > 0.35f )
-									metal = qBound( 0.0f, ( spec - 0.30f ) * 1.4f, 0.90f );
-								else if ( spec > 0.65f && rough < 0.45f )
-									metal = qBound( 0.0f, ( spec - 0.65f ) * 2.2f, 0.85f );
-								specW = qBound( 0.15f, spec * 1.25f, 1.0f );
-							}
-						}
-						ao = qBound( 0.0f, ao * vertAo, 1.0f );
-						float er = 0.0f, eg = 0.0f, eb = 0.0f;
-						if ( sm.ownEmit && sm.emitMult > 1e-4f ) {
-							float gr = 1.0f, gg = 1.0f, gb = 1.0f;
-							if ( sm.glow ) {
-								const FloatVector4 gc = sm.glow->getPixelT( su, sv, sampleMip );
-								gr = gc[0]; gg = gc[1]; gb = gc[2];
-							}
-							er = qBound( 0.0f, gr * sm.emitColor[0] * sm.emitMult, 4.0f );
-							eg = qBound( 0.0f, gg * sm.emitColor[1] * sm.emitMult, 4.0f );
-							eb = qBound( 0.0f, gb * sm.emitColor[2] * sm.emitMult, 4.0f );
-						}
-						if ( sm.refl ) {
-							const FloatVector4 rc = sm.refl->getPixelT( su, sv, sampleMip );
-							rr = rc[0]; rg = rc[1]; rb = rc[2];
-						}
-						// Wave 145B: Porter-Duff 'over' alpha compositing for semi-transparent decals/buntings
-						if ( blendTri >= 0 && blendA > 0.05f && size_t( blendTri ) < bvh.tris.size() ) {
-							const SrcTri & btr = bvh.tris[size_t( blendTri )];
-							if ( btr.matId >= 0 && size_t( btr.matId ) < mats.size() && mats[size_t( btr.matId )].diff ) {
-								const float bw0 = std::max( 0.0f, 1.0f - blendU - blendV );
-								const float bsu = btr.uv[0][0] * bw0 + btr.uv[1][0] * blendU + btr.uv[2][0] * blendV;
-								const float bsv = btr.uv[0][1] * bw0 + btr.uv[1][1] * blendU + btr.uv[2][1] * blendV;
-								const FloatVector4 bc = mats[size_t( btr.matId )].diff->getPixelT( bsu, bsv, sampleMip );
-								const float oa = qBound( 0.0f, blendA, 1.0f );
-								r = r * ( 1.0f - oa ) + bc[0] * oa;
-								g = g * ( 1.0f - oa ) + bc[1] * oa;
-								bl = bl * ( 1.0f - oa ) + bc[2] * oa;
-								localBlendPx++;
-							}
-						}
-						const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
-						quint8 subMacroCls = ( st.category == 1 ) ? 3U : ( ( metal >= 0.40f ) ? 2U : sm.macroClass );
-						subs[sIdx] = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, subMacroCls, true };
-						maxSubLuma = std::max( maxSubLuma, luma );
+						sampleHitTri( hitTri, hu, hv, N, B, T, i0, i1, i2, w0, w1, w2, isDirectTri, blendTri, blendU, blendV, blendA, subs[sIdx] );
+						maxSubLuma = std::max( maxSubLuma, subs[sIdx].luma );
 					}
 
 					float accR = 0, accG = 0, accBl = 0, accA = 0;
@@ -7847,6 +7946,66 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						subHits++;
 					}
 
+					// Wave 158E: Guaranteed 3D nearest-surface fallback for covered surface texels that missed all
+					// 8 SSAA rays (GPU RT + CPU outward/inward + nearestTriangleFrontBiased). Prevents 2D UV dilation
+					// smear blotches on simplified towers/scaffolding by sampling the real nearest 3D source triangle!
+					if ( subHits == 0 ) {
+						float fbW0 = 1.0f / 3.0f, fbW1 = 1.0f / 3.0f, fbW2 = 1.0f / 3.0f;
+						if ( b.valid ) {
+							fbW0 = ( ( b.x1 - fxC ) * ( b.y2 - fyC ) - ( b.y1 - fyC ) * ( b.x2 - fxC ) ) * b.invA;
+							fbW1 = ( ( b.x2 - fxC ) * ( b.y0 - fyC ) - ( b.y2 - fyC ) * ( b.x0 - fxC ) ) * b.invA;
+							fbW0 = qBound( 0.0f, fbW0, 1.0f );
+							fbW1 = qBound( 0.0f, fbW1, 1.0f - fbW0 );
+							fbW2 = std::max( 0.0f, 1.0f - fbW0 - fbW1 );
+						}
+						const Vector3 p3d = shell.pos[i0] * fbW0 + shell.pos[i1] * fbW1 + shell.pos[i2] * fbW2;
+						Vector3 fbN = shell.nrm[i0] * fbW0 + shell.nrm[i1] * fbW1 + shell.nrm[i2] * fbW2;
+						if ( fbN.length() > 1e-6f ) fbN.normalize(); else fbN = Vector3( 0, 0, 1 );
+						Vector3 fbB = shell.bitan[i0] * fbW0 + shell.bitan[i1] * fbW1 + shell.bitan[i2] * fbW2;
+						fbB = fbB - fbN * Vector3::dotproduct( fbB, fbN );
+						if ( fbB.length() > 1e-6f ) fbB.normalize();
+						else {
+							const Vector3 up = ( std::fabs( fbN[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+							fbB = Vector3::crossproduct( up, fbN ); fbB.normalize();
+						}
+						Vector3 fbT = shell.tang[i0] * fbW0 + shell.tang[i1] * fbW1 + shell.tang[i2] * fbW2;
+						fbT = fbT - fbN * Vector3::dotproduct( fbT, fbN ) - fbB * Vector3::dotproduct( fbT, fbB );
+						if ( fbT.length() > 1e-6f ) fbT.normalize();
+						else { fbT = Vector3::crossproduct( fbN, fbB ); fbT.normalize(); }
+						const int fbWantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
+						const bool fbIsDirect = ( clusterIsDirect && fbWantCl >= 0
+							&& size_t( fbWantCl ) < clusterIsDirect->size()
+							&& (*clusterIsDirect)[size_t( fbWantCl )] != 0 );
+						// Wave 158E: Progressive 3D nearest-surface radius ladder extending BEYOND inwardMaxT (4.25 * voxelSize):
+						// Stage A (10*vox, same cluster, front-preferring): recessed skyscraper balconies/alcoves/scaffolding.
+						// Stage B (24*vox, same cluster, tight closest-point): foundation skirts up to ~304u below building base.
+						// Stage C (16*vox, unrestricted BVH, tight closest-point): final safety net for orphaned bridges/caps.
+						int fbTri = -1;
+						float fbU = 0.0f, fbV = 0.0f, fbD2 = 0.0f;
+						Vector3 fbPt( 0, 0, 0 );
+						bool fbGot = false;
+						if ( fbWantCl >= 0 ) {
+							fbGot = bvh.nearestTriangleFallback( p3d, fbN, 10.0f * voxelSize, fbWantCl, fbTri, fbU, fbV );
+							if ( !fbGot )
+								fbGot = bvh.nearestTriangle( p3d, 24.0f * voxelSize, fbTri, fbPt, fbU, fbV, fbD2, fbWantCl );
+						}
+						if ( !fbGot )
+							fbGot = bvh.nearestTriangle( p3d, 16.0f * voxelSize, fbTri, fbPt, fbU, fbV, fbD2, -1 );
+						if ( fbGot && fbTri >= 0 ) {
+							SubSample fbSub{};
+							sampleHitTri( fbTri, fbU, fbV, fbN, fbB, fbT, i0, i1, i2, fbW0, fbW1, fbW2, fbIsDirect, -1, 0.0f, 0.0f, 0.0f, fbSub );
+							macroVotes[fbSub.macroCls & 3U]++;
+							accR = fbSub.r; accG = fbSub.g; accBl = fbSub.bl; accA = fbSub.a;
+							accNx = fbSub.nx; accNy = fbSub.ny; accNz = fbSub.nz;
+							accTokNx = fbSub.tokNx; accTokNy = fbSub.tokNy; accTokNz = fbSub.tokNz;
+							accSpec = fbSub.spec; accRough = fbSub.rough;
+							accAo = fbSub.ao; accMetal = fbSub.metal; accSpecW = fbSub.specW;
+							accEr = fbSub.er; accEg = fbSub.eg; accEb = fbSub.eb;
+							accRr = fbSub.rr; accRg = fbSub.rg; accRb = fbSub.rb;
+							subHits = 1;
+							localMissFb++;
+						}
+					}
 					if ( subHits == 0 )
 						continue;
 					localHit++;
@@ -8101,6 +8260,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 			frontRejCount.fetch_add( localFrontRej, std::memory_order_relaxed );
 			matSsaaPxCount.fetch_add( localMatSsaaPx, std::memory_order_relaxed );
 			vkRtHitsTotal.fetch_add( localVkRtHits, std::memory_order_relaxed );
+			missFbCount.fetch_add( localMissFb, std::memory_order_relaxed );
 			bentAoFixedSum.fetch_add( quint64( localBentAoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
 			bentNsTotal.fetch_add( localBentNs, std::memory_order_relaxed );
 			( void ) localLightMs;
@@ -8127,6 +8287,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	if ( outVkRtRays ) *outVkRtRays = vkRtRaysTotal;
 	if ( outVkRtHits ) *outVkRtHits = vkRtHitsTotal.load( std::memory_order_relaxed );
 	if ( outVkRtMs ) *outVkRtMs = vkRtMsTotal;
+	if ( outMissFb ) *outMissFb = missFbCount.load( std::memory_order_relaxed );
 	( void ) lightNsTotal;
 
 	// Wave 149A: Execute batched Vulkan 1.2 + Hardware RT 24-ray bent normal + AO + chunkLights shadow rays!
@@ -10455,7 +10616,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	std::vector<quint8> nrmX, nrmY, bentX, bentY, covMask, macroClassPx;
 	float hitPct = 0.0f, avgBentAo = 1.0f;
 	bool hasEmis = false;
-	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0, bakeToksvigPx = 0, bakeFrontRej = 0, bakeMatSsaaPx = 0, bakeVkRtRays = 0, bakeVkRtHits = 0;
+	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0, bakeToksvigPx = 0, bakeFrontRej = 0, bakeMatSsaaPx = 0, bakeVkRtRays = 0, bakeVkRtHits = 0, bakeMissFb = 0;
 	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0, bakeSsaaMs = 0, bakeVkRtMs = 0;
 	bool usedVkBent = false;
 	const bool wantEmis = emitPbrm || !chunkLights.empty();
@@ -10468,7 +10629,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
 		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
 		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej, &bakeMatSsaaPx, &macroClassPx,
-		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs );
+		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs, &bakeMissFb );
 	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
@@ -11094,12 +11255,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( usedRawHandoff ? 1 : 0 )
 			.arg( loadMs )
 			.arg( bakeSsaaMs );
-		*reportOut += QString( " w153(toksvig_px=%1 front_rej=%2) w154(sdf_verts=%3 border_lock=%4) w157(mat_ssaa=%5 sdf_trim=%6) w158_1080p(tri_px_med=%7 sub2px_pct=%8 overdraw_avg=%9 overdraw_p95=%10) w158_vkrt(rays=%11 hits=%12 ms=%13 tex=%14/%15/%16)" )
+		*reportOut += QString( " w153(toksvig_px=%1 front_rej=%2) w154(sdf_verts=%3 border_lock=%4) w157(mat_ssaa=%5 sdf_trim=%6) w158_1080p(tri_px_med=%7 sub2px_pct=%8 overdraw_avg=%9 overdraw_p95=%10) w158_vkrt(rays=%11 hits=%12 ms=%13 tex=%14/%15/%16 miss_fb=%17)" )
 			.arg( bakeToksvigPx ).arg( bakeFrontRej ).arg( totalSdfVerts ).arg( totalBorderLocked ).arg( bakeMatSsaaPx ).arg( totalSdfTrimmed )
 			.arg( double( w158TriPxMed ), 0, 'f', 1 ).arg( double( w158Sub2PxPct ), 0, 'f', 1 )
 			.arg( double( w158OverdrawAvg ), 0, 'f', 2 ).arg( double( w158OverdrawP95 ), 0, 'f', 1 )
 			.arg( bakeVkRtRays ).arg( bakeVkRtHits ).arg( bakeVkRtMs )
-			.arg( hydratedDiffCnt ).arg( hydratedSpecCnt ).arg( materials.size() );
+			.arg( hydratedDiffCnt ).arg( hydratedSpecCnt ).arg( materials.size() ).arg( bakeMissFb );
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )

@@ -168,10 +168,13 @@ QSharedPointer<CellMesh> cellMeshFor( const NifModel * nif, const QModelIndex & 
 	if ( mit == it->byBlock.constEnd() )
 		return {};
 	// the document must state this mesh's counts and hold none of its rows (a block address met again by
-	// chance is not ours, and a shape that has rows is the document's)
-	if ( nif->get<quint32>( block, "Num Vertices" ) != quint32( mit.value()->verts.size() )
-		|| nif->get<quint32>( block, "Num Triangles" ) != quint32( mit.value()->triangles.size() ) )
-		return {};
+	// chance is not ours, and a shape that has rows is the document's); 32-bit native meshes (.lodh) bypass
+	// 16-bit Num Vertices / Num Triangles caps and keep 0 rows in the document.
+	if ( mit.value()->indices32.isEmpty() ) {
+		if ( nif->get<quint32>( block, "Num Vertices" ) != quint32( mit.value()->verts.size() )
+			|| nif->get<quint32>( block, "Num Triangles" ) != quint32( mit.value()->triangles.size() ) )
+			return {};
+	}
 	// (looked at child by child: asking for the array by name is what writes the rows, see cellMeshRowsAsked)
 	for ( const NifItem * child : block->children() ) {
 		if ( child->hasName( "Vertex Data" ) && child->childCount() != 0 )
@@ -192,8 +195,8 @@ bool cellMeshMaterialize( NifModel * nif, const QModelIndex & index )
 	if ( mit == it->byBlock.end() )
 		return false;
 	const QSharedPointer<CellMesh> mesh = mit.value();
-	if ( mesh->inst )
-		return false;   // lane FARDRAW1: an instanced far shape has no rows to write; it stays drawn from here
+	if ( mesh->inst || !mesh->indices32.isEmpty() )
+		return false;   // lane FARDRAW1 / native .lodh 32-bit: no 16-bit rows to materialize; stays drawn from here
 	it->byBlock.erase( mit );   // first: from here on the document is the shape's one source
 	recount();
 	const QModelIndex iShape = nif->getBlockIndex( nif->getBlockNumber( block ) );
@@ -226,7 +229,8 @@ qint64 cellMeshBytes( const CellMesh & m )
 	return qint64( m.verts.capacity() + m.norms.capacity() + m.tangents.capacity() + m.bitangents.capacity() )
 		* qint64( sizeof( Vector3 ) ) + qint64( m.colors.capacity() ) * qint64( sizeof( Color4 ) )
 		+ qint64( m.coords.capacity() ) * qint64( sizeof( Vector2 ) ) + qint64( m.triangles.capacity() )
-		* qint64( sizeof( Triangle ) ) + qint64( m.uv2y.capacity() ) * qint64( sizeof( float ) )
+		* qint64( sizeof( Triangle ) ) + qint64( m.indices32.capacity() ) * qint64( sizeof( quint32 ) )
+		+ qint64( m.uv2y.capacity() ) * qint64( sizeof( float ) )
 		+ ( m.inst ? qint64( m.inst->vbo.size() ) + qint64( m.inst->ebo.size() ) * 2
 			+ qint64( m.inst->inst.size() ) * 4 + qint64( m.inst->cmds.size() ) * qint64( sizeof( CellMeshInst::Cmd ) )
 			+ qint64( m.inst->tiles.size() ) * qint64( sizeof( CellMeshInst::Tile ) ) : 0 );

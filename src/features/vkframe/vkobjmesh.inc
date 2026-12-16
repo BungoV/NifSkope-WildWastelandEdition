@@ -31,6 +31,7 @@ struct DirectMeshGpu
 	VkDeviceMemory ibMem = VK_NULL_HANDLE;
 	std::uint32_t vertCount = 0;
 	std::uint32_t indexCount = 0;
+	bool idx32 = false;
 };
 
 struct DirectTexGpu
@@ -1956,7 +1957,10 @@ bool dmMeshUploadWorker( void * arg, std::string & why )
 	dmPackVerts( m, vtx.data() );
 
 	const VkDeviceSize vbBytes = VkDeviceSize( vtx.size() ) * sizeof( DirectVert );
-	const VkDeviceSize ibBytes = ( m.indices && m.indexCount > 0 ) ? VkDeviceSize( m.indexCount ) * sizeof( std::uint16_t ) : 0;
+	const bool useIdx32 = ( m.indices32 != nullptr && m.indexCount > 0 );
+	const void * idxSrc = useIdx32 ? static_cast<const void *>( m.indices32 ) : static_cast<const void *>( m.indices );
+	const VkDeviceSize ibBytes = ( idxSrc && m.indexCount > 0 )
+		? VkDeviceSize( m.indexCount ) * ( useIdx32 ? sizeof( std::uint32_t ) : sizeof( std::uint16_t ) ) : 0;
 	const VkDeviceSize ibOff = ( vbBytes + 15u ) & ~VkDeviceSize( 15u );
 	static const bool hostMesh = ( std::getenv( "WW_VK_DIRECT_HOST_MESH" ) != nullptr && std::getenv( "WW_VK_DIRECT_HOST_MESH" )[0] == '1' );
 	DirectMeshGpu gpu {};
@@ -1977,14 +1981,14 @@ bool dmMeshUploadWorker( void * arg, std::string & why )
 				v.vkFreeMemory( v.dev, gpu.vbMem, nullptr );
 				return false;
 			}
-			std::memcpy( ip, m.indices, std::size_t( ibBytes ) );
+			std::memcpy( ip, idxSrc, std::size_t( ibBytes ) );
 		}
 	} else {
 		if ( !dmEnsureStage( ibOff + ibBytes, why ) )
 			return false;
 		std::memcpy( D.stagePtr, vtx.data(), std::size_t( vbBytes ) );
 		if ( ibBytes > 0 )
-			std::memcpy( D.stagePtr + ibOff, m.indices, std::size_t( ibBytes ) );
+			std::memcpy( D.stagePtr + ibOff, idxSrc, std::size_t( ibBytes ) );
 
 		if ( !dmAllocBuf( vbBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, gpu.vb, gpu.vbMem, nullptr, why ) )
@@ -2030,6 +2034,7 @@ bool dmMeshUploadWorker( void * arg, std::string & why )
 
 	gpu.vertCount = std::uint32_t( m.vertCount );
 	gpu.indexCount = std::uint32_t( m.indexCount );
+	gpu.idx32 = useIdx32;
 	D.meshes.emplace( J->hash, gpu );
 	static const bool dumpMesh = ( std::getenv( "WW_VK_PURE_DUMP" ) != nullptr && std::getenv( "WW_VK_PURE_DUMP" )[0] == '1' );
 	if ( dumpMesh ) {
@@ -2199,6 +2204,7 @@ bool dmRenderWorker( void *, std::string & why )
 		std::uint32_t vertCount = 0;
 		std::uint32_t firstIdx = 0;
 		std::uint32_t idxCount = 0;
+		bool idx32 = false;
 		std::uint32_t dynOffCount = 0;
 		std::uint32_t dynOffs[8] = {};
 		float blendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -2242,6 +2248,7 @@ bool dmRenderWorker( void *, std::string & why )
 		VkBuffer meshVb = VK_NULL_HANDLE, meshIb = VK_NULL_HANDLE;
 		VkDeviceSize meshVbOff = 0, meshIbOff = 0;
 		std::uint32_t meshVertCount = 0, meshIdxCount = 0;
+		bool meshIdx32 = false;
 		if ( ( q.meshHandle & kTransBit ) != 0 ) {
 			const std::size_t tidx = std::size_t( q.meshHandle & ~kTransBit );
 			if ( tidx >= D.transMeshes.size() ) {
@@ -2267,6 +2274,7 @@ bool dmRenderWorker( void *, std::string & why )
 			meshIb = mit->second.ib;
 			meshVertCount = mit->second.vertCount;
 			meshIdxCount = mit->second.indexCount;
+			meshIdx32 = mit->second.idx32;
 		}
 		DirectTwinLayout * L = dmEnsureTwinLayout( q.twin, q.rtVariant, why );
 		if ( !L )
@@ -2485,6 +2493,7 @@ bool dmRenderWorker( void *, std::string & why )
 		pr.vertCount = meshVertCount;
 		pr.firstIdx = q.firstIndex;
 		pr.idxCount = q.indexCount ? q.indexCount : meshIdxCount;
+		pr.idx32 = meshIdx32;
 		pr.dynOffCount = std::uint32_t( std::min<std::size_t>( L->dynUboRoles.size(), 8u ) );
 		for ( std::uint32_t di = 0; di < pr.dynOffCount; di++ ) {
 			switch ( L->dynUboRoles[di] ) {
@@ -2555,6 +2564,7 @@ bool dmRenderWorker( void *, std::string & why )
 	VkDeviceSize boundVbOff = 0;
 	VkBuffer boundIb = VK_NULL_HANDLE;
 	VkDeviceSize boundIbOff = 0;
+	bool boundIdx32 = false;
 	bool hasBlendConst = false;
 	float boundBlendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	bool didRefrCopy = false;
@@ -2670,10 +2680,11 @@ bool dmRenderWorker( void *, std::string & why )
 			boundVbOff = pr.vbOff;
 		}
 		if ( pr.ib && pr.idxCount > 0 ) {
-			if ( pr.ib != boundIb || pr.ibOff != boundIbOff ) {
-				v.vkCmdBindIndexBuffer( cmd, pr.ib, pr.ibOff, VK_INDEX_TYPE_UINT16 );
+			if ( pr.ib != boundIb || pr.ibOff != boundIbOff || pr.idx32 != boundIdx32 ) {
+				v.vkCmdBindIndexBuffer( cmd, pr.ib, pr.ibOff, pr.idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16 );
 				boundIb = pr.ib;
 				boundIbOff = pr.ibOff;
+				boundIdx32 = pr.idx32;
 			}
 			v.vkCmdDrawIndexed( cmd, pr.idxCount, 1, pr.firstIdx, 0, 0 );
 		} else if ( pr.vertCount > 0 ) {

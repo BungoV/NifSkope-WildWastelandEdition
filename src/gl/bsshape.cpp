@@ -82,6 +82,7 @@ void BSShape::updateData( const NifModel * nif )
 
 	// Fill vertex data
 	resetVertexData();
+	indices32.clear();
 	wwFarInst.reset();
 	// lane SPEED1: a welded cell shape's arrays wait beside the document (src/cellmesh.h) in the values the
 	// document would hand back; taken as they are (shared, not copied)
@@ -98,6 +99,7 @@ void BSShape::updateData( const NifModel * nif )
 		coords.append( cm->coords );
 		resetSkeletonData();
 		triangles = cm->triangles;
+		indices32 = cm->indices32;
 		wwFarInst = cm->inst;
 		wwFarMask( nif );
 		removeInvalidIndices();
