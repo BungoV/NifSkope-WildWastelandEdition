@@ -524,6 +524,7 @@ HEADERS += \
 	src/cellfavoritespanel.h \
 	src/features/far-lod/lodinative.h \
 	src/features/far-lod/lodhnative.h \
+	src/features/far-lod/lodhinspector.h \
 	src/features/far-lod/lodtsheets.h \
 	src/features/far-lod/lodgenaggregate.h \
 	src/features/far-lod/hlodremesh.h \
@@ -908,6 +909,7 @@ SOURCES += \
 	src/cellcensustest.cpp \
 	src/features/far-lod/lodinative.cpp \
 	src/features/far-lod/lodhnative.cpp \
+	src/features/far-lod/lodhinspector.cpp \
 	src/features/far-lod/lodtsheets.cpp \
 	src/features/far-lod/lodgenaggregate.cpp \
 	src/features/far-lod/hlodremesh.cpp \

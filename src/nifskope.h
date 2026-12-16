@@ -76,6 +76,7 @@ class GLView;
 class InspectView;
 class KfmModel;
 class HkxModel;	// lane HKXEDIT1: a Havok packfile as a block tree
+class LodhInspectorWidget;
 class NifModel;
 class NifProxyModel;
 class NifTreeView;
@@ -1165,6 +1166,8 @@ private:
 	//! that changes nothing must not dirty the document. See the definition.
 
 	QDockWidget * dAnimWs = nullptr;	// (lane HKXEDIT2)
+	QDockWidget * dLodh = nullptr;		// Wave 160C: native .lodh inspector dock
+	LodhInspectorWidget * lodhInspector = nullptr;
 
 	/* ---- THE WORKSPACES (lane CELLWORK1, 2026-09-19) -----------------------
 	 *

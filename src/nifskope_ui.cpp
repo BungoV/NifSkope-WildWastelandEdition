@@ -357,9 +357,16 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "bgBtnHover",   "#484c52", "#dadada" },
 	{ "bgBtnDown",    "#355f86", "#c4d6e6" },
 	{ "bgHeader",     "#2c2f33", "#e0e0e0" },  // header view sections
+	{ "bgTabHover",   "#34373b", "#dcdedf" },  // PBRM Editor tab hover
 	{ "border",       "#4d5056", "#b4b4b4" },
 	{ "borderDim",    "#3a3d42", "#c8c8c8" },
-	{ "borderStrong", "#1b1c1f", "#9a9a9a" },  // panel outlines, splitters
+	{ "borderStrong", "#1b1c1f", "#9a9a9a" },  // panel outlines
+	{ "borderCard",   "#474a50", "#c2c6cc" },  // PBRM Editor QFrame#Card
+	{ "borderBtn",    "#50545a", "#adb2b9" },  // PBRM Editor QPushButton / QToolButton
+	{ "borderGroup",  "#55585e", "#b4b8bf" },  // PBRM Editor QGroupBox / QTabWidget::pane
+	{ "borderTab",    "#484b50", "#c0c4ca" },  // PBRM Editor QTabBar::tab / subheading
+	{ "borderDisabled", "#3b3e43", "#d0d3d8" }, // PBRM Editor disabled inputs
+	{ "splitter",     "#1d1f22", "#a0a4aa" },  // PBRM Editor 2px splitter handle
 	{ "focus",        "#5d92c5", "#3d78ae" },
 	{ "scroll",       "#62666c", "#b0b0b0" },  // scrollbar handle
 	{ "scrollHover",  "#777c83", "#909090" },
@@ -370,14 +377,26 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "accentText",   "#ffb54a", "#a05a00" },  // text on an accented toggle
 	{ "accentBg",     "#40331f", "#f6e6c8" },  // amber toggle plate
 	// DISABLED is not the same register as OFF, and the Loaded-NIFs strip is where that stopped being a matter
-	// of taste.
-	{ "textDisabled", "#6b7076", "#a2a6ab" },  // inert glyph / label ink
+	// of taste. Exact PBRM Editor disabled ink (#777c84).
+	{ "textDisabled", "#777c84", "#989da4" },  // inert glyph / label ink
 	{ "accentDisabled", "#8a6a3f", "#d6ab6e" },  // a set mark on an inert control
-	// A ticked check box or radio: Blender's wcol_option inner-selected blue, with its white mark from an
-	// image resource (:/wnd/check.png, radio.png).
-	{ "toggle",       "#4772b3", "#4772b3" },  // ticked box field
-	{ "toggleDisabled", "#3b4d68", "#9fb1cb" },  // ticked, on an inert control
+	// PBRM Editor 14x14 checkbox / radio plate & ticked state (#3d78ae fill, #77a7d3 border).
+	{ "checkBg",             "#202226", "#ffffff" },
+	{ "checkBorder",         "#696d73", "#8e949c" },
+	{ "checkDisabledBg",     "#232529", "#e8eaed" },
+	{ "checkDisabledBorder", "#4a4d53", "#c2c6cc" },
+	{ "toggle",              "#3d78ae", "#3d78ae" },  // ticked box field
+	{ "toggleBorder",        "#77a7d3", "#568cc0" },  // ticked box border
+	{ "toggleDisabled",      "#2f5476", "#9fb1cb" },  // ticked, on an inert control
 	{ "danger",       "#ff8484", "#c0392b" },  // invalid / error text
+	{ "badgeOkBg",    "#274b3a", "#d6f2e2" },  // PBRM Editor PathBadge ok
+	{ "badgeOkText",  "#a9e4c5", "#1c5e3a" },
+	{ "badgeWarnBg",  "#5b4524", "#fae7c8" },  // PBRM Editor PathBadge warning
+	{ "badgeWarnText","#ffc56a", "#7a4e0b" },
+	{ "badgeErrBg",   "#6a2d31", "#fad4d7" },  // PBRM Editor PathBadge invalid
+	{ "badgeErrText", "#ffd4d6", "#8c1d24" },
+	{ "badgeOverride","#68b7f0", "#1e6ba8" },  // PBRM Editor StateBadge override
+	{ "badgeVersion", "#d6a355", "#8f6218" },  // PBRM Editor VersionBadge
 	{ "viewport",     "#2b2d31", "#c8ccd0" },  // GL clear colour (Render settings default)
 	// Tree/list selection, shared by every view that highlights rows.
 	{ "selBgActive",   "#4a7ab0", "#4a7ab0" },  // primary selected row
@@ -23809,6 +23828,7 @@ void NifSkope::initDockWidgets()
 	blockWorkspaceSplitter = new QSplitter( Qt::Vertical, leftColumnStack );
 	blockWorkspaceSplitter->setObjectName( QStringLiteral( "BlockWorkspaceSplitter" ) );
 	blockWorkspaceSplitter->setChildrenCollapsible( false );
+	blockWorkspaceSplitter->setHandleWidth( 2 );
 	blockWorkspaceSplitter->addWidget( listContents );
 	blockWorkspaceSplitter->addWidget( treeContents );
 	blockWorkspaceSplitter->setStretchFactor( 0, 3 );
@@ -23818,7 +23838,7 @@ void NifSkope::initDockWidgets()
 	nifWorkspaceSplitter = new QSplitter( Qt::Vertical, leftColumnStack );
 	nifWorkspaceSplitter->setObjectName( QStringLiteral( "NifBrowserSplitter" ) );
 	nifWorkspaceSplitter->setChildrenCollapsible( false );
-	nifWorkspaceSplitter->setHandleWidth( 4 );
+	nifWorkspaceSplitter->setHandleWidth( 2 );
 	nifWorkspaceSplitter->setToolTip( tr( "Drag to resize File Browser and Loaded files" ) );
 	nifWorkspaceSplitter->setAccessibleName( tr( "File Browser and Loaded files splitter" ) );
 	nifWorkspaceSplitter->addWidget( browserContents );
@@ -24074,8 +24094,8 @@ void NifSkope::initDockWidgets()
 		// the body, one value row per component with a right-aligned label,
 		// combos underneath
 		QVBoxLayout * rpOuter = new QVBoxLayout( rp );
-		rpOuter->setContentsMargins( 10, 8, 10, 8 );
-		rpOuter->setSpacing( 4 );
+		rpOuter->setContentsMargins( 8, 5, 8, 5 );
+		rpOuter->setSpacing( 5 );
 		QHBoxLayout * rpHdr = new QHBoxLayout();
 		QToolButton * rpTitle = new QToolButton( rp );
 		rpTitle->setObjectName( QStringLiteral( "GizmoRedoTitle" ) );
@@ -24232,8 +24252,8 @@ void NifSkope::initDockWidgets()
 		operatorRedoPanel = op;
 
 		QVBoxLayout * opOuter = new QVBoxLayout( op );
-		opOuter->setContentsMargins( 10, 8, 10, 8 );
-		opOuter->setSpacing( 4 );
+		opOuter->setContentsMargins( 8, 5, 8, 5 );
+		opOuter->setSpacing( 5 );
 		QHBoxLayout * opHdr = new QHBoxLayout();
 		QToolButton * opTitle = new QToolButton( op );
 		opTitle->setObjectName( QStringLiteral( "OperatorRedoTitle" ) );
@@ -24350,8 +24370,8 @@ void NifSkope::initDockWidgets()
 		boxRedoPanel = bp;
 
 		QVBoxLayout * bpOuter = new QVBoxLayout( bp );
-		bpOuter->setContentsMargins( 10, 8, 10, 8 );
-		bpOuter->setSpacing( 4 );
+		bpOuter->setContentsMargins( 8, 5, 8, 5 );
+		bpOuter->setSpacing( 5 );
 		QHBoxLayout * bpHdr = new QHBoxLayout();
 		QToolButton * bpTitle = new QToolButton( bp );
 		bpTitle->setObjectName( QStringLiteral( "BoxRedoTitle" ) );
@@ -24422,8 +24442,8 @@ void NifSkope::initDockWidgets()
 		operatorExRedoPanel = xp;
 
 		QVBoxLayout * xpOuter = new QVBoxLayout( xp );
-		xpOuter->setContentsMargins( 10, 8, 10, 8 );
-		xpOuter->setSpacing( 4 );
+		xpOuter->setContentsMargins( 8, 5, 8, 5 );
+		xpOuter->setSpacing( 5 );
 		QHBoxLayout * xpHdr = new QHBoxLayout();
 		QToolButton * xpTitle = new QToolButton( xp );
 		xpTitle->setObjectName( QStringLiteral( "OperatorExRedoTitle" ) );
@@ -25515,8 +25535,8 @@ void NifSkope::initDockWidgets()
 			QMenu * snapMenu = new QMenu( btnSnap );
 			QWidget * panel = new QWidget( snapMenu );
 			QVBoxLayout * pl = new QVBoxLayout( panel );
-			pl->setContentsMargins( 10, 8, 10, 8 );
-			pl->setSpacing( 4 );
+			pl->setContentsMargins( 8, 5, 8, 5 );
+			pl->setSpacing( 5 );
 
 			auto addHeader = [panel, pl]( const QString & text ) {
 				QLabel * l = new QLabel( text, panel );
@@ -26597,9 +26617,9 @@ void NifSkope::initDockWidgets()
 		QWidget * animPanel = new QWidget( animMenu );
 		animPanel->setObjectName( QStringLiteral( "AnimationQuickPanel" ) );
 		auto * grid = new QGridLayout( animPanel );
-		grid->setContentsMargins( 10, 8, 10, 8 );
+		grid->setContentsMargins( 8, 5, 8, 5 );
 		grid->setHorizontalSpacing( 8 );
-		grid->setVerticalSpacing( 6 );
+		grid->setVerticalSpacing( 5 );
 
 		auto rowLabel = [animPanel]( const QString & text ) {
 			auto * l = new QLabel( text, animPanel );
@@ -30199,7 +30219,7 @@ void NifSkope::restoreUi()
 	// Some styles recreate splitter handles while replaying saved state. Restore
 	// the interaction hint after that replay so the real live divider owns it.
 	if ( nifWorkspaceSplitter ) {
-		nifWorkspaceSplitter->setHandleWidth( 4 );
+		nifWorkspaceSplitter->setHandleWidth( 2 );
 		if ( QSplitterHandle * handle = nifWorkspaceSplitter->handle( 1 ) ) {
 			handle->setToolTip( tr( "Drag to resize File Browser and Loaded files" ) );
 			handle->setAccessibleName( tr( "Resize File Browser and Loaded files" ) );
@@ -30489,13 +30509,13 @@ void NifSkope::loadTheme()
 	pal.setColor( QPalette::Highlight, baseCHighlight );
 	pal.setColor( QPalette::HighlightedText, baseCTxtHighlight );
 
-	// Mute the disabled palette
+	// Mute the disabled palette (aligned with PBRM Editor #777c84 disabled ink)
 	auto baseCDark = baseC.darker( 150 );
 	auto baseCAltDark = baseCAlt.darker( 150 );
 	auto baseCHighlightDark = QColor( 128, 128, 128 );
-	auto baseCTxtDark = Qt::darkGray;
-	auto baseCTxtHighlightDark = Qt::darkGray;
-	auto baseCBrightTxtDark = Qt::darkGray;
+	const QColor baseCTxtDark = ( theme == ThemeLight ) ? QColor( 0x98, 0x9d, 0xa4 ) : QColor( 0x77, 0x7c, 0x84 );
+	const QColor baseCTxtHighlightDark = baseCTxtDark;
+	const QColor baseCBrightTxtDark = baseCTxtDark;
 
 	pal.setColor( QPalette::ColorGroup::Disabled, QPalette::Window, baseC ); // Leave base color the same
 	pal.setColor( QPalette::ColorGroup::Disabled, QPalette::WindowText, baseCTxtDark );

@@ -1,0 +1,491 @@
+#include "features/far-lod/lodhinspector.h"
+
+#include "features/far-lod/lodhfile.h"
+#include "model/nifmodel.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLocale>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+#include <cstdint>
+#include <cstring>
+
+namespace
+{
+
+constexpr int kShapeNameRole = Qt::UserRole + 1;
+constexpr int kIsXespRole = Qt::UserRole + 2;
+
+struct DdsHeaderInfo
+{
+	bool valid = false;
+	std::uint32_t width = 0;
+	std::uint32_t height = 0;
+	QString format;
+	qint64 fileBytes = 0;
+};
+
+QString dxgiFormatName( std::uint32_t fmt )
+{
+	switch ( fmt ) {
+	case 28: return QStringLiteral( "R8G8B8A8_UNORM" );
+	case 29: return QStringLiteral( "R8G8B8A8_UNORM_SRGB" );
+	case 71: return QStringLiteral( "BC1_UNORM" );
+	case 72: return QStringLiteral( "BC1_UNORM_SRGB" );
+	case 74: return QStringLiteral( "BC2_UNORM" );
+	case 77: return QStringLiteral( "BC3_UNORM" );
+	case 78: return QStringLiteral( "BC3_UNORM_SRGB" );
+	case 80: return QStringLiteral( "BC4_UNORM" );
+	case 83: return QStringLiteral( "BC5_UNORM" );
+	case 84: return QStringLiteral( "BC5_SNORM" );
+	case 95: return QStringLiteral( "BC6H_UF16" );
+	case 98: return QStringLiteral( "BC7_UNORM" );
+	case 99: return QStringLiteral( "BC7_UNORM_SRGB" );
+	default: return QStringLiteral( "DXGI_%1" ).arg( fmt );
+	}
+}
+
+DdsHeaderInfo probeDdsHeader( const QString & absPath )
+{
+	DdsHeaderInfo info;
+	const QFileInfo fi( absPath );
+	if ( !fi.exists() || !fi.isFile() )
+		return info;
+	info.fileBytes = fi.size();
+
+	QFile f( absPath );
+	if ( !f.open( QIODevice::ReadOnly ) )
+		return info;
+	const QByteArray hdr = f.read( 148 );
+	if ( hdr.size() < 128 )
+		return info;
+
+	auto u32 = [&]( int off ) -> std::uint32_t {
+		std::uint32_t v = 0;
+		std::memcpy( &v, hdr.constData() + off, 4 );
+		return v;
+	};
+	if ( u32( 0 ) != 0x20534444u ) // "DDS "
+		return info;
+
+	info.height = u32( 12 );
+	info.width = u32( 16 );
+	const std::uint32_t pfFlags = u32( 80 );
+	const std::uint32_t fourCc = u32( 84 );
+	if ( ( pfFlags & 0x4u ) != 0u ) {
+		if ( fourCc == 0x30315844u && hdr.size() >= 148 ) { // "DX10"
+			info.format = dxgiFormatName( u32( 128 ) );
+		} else if ( fourCc == 0x31545844u ) {
+			info.format = QStringLiteral( "BC1 (DXT1)" );
+		} else if ( fourCc == 0x33545844u ) {
+			info.format = QStringLiteral( "BC2 (DXT3)" );
+		} else if ( fourCc == 0x35545844u ) {
+			info.format = QStringLiteral( "BC3 (DXT5)" );
+		} else if ( fourCc == 0x32495441u ) {
+			info.format = QStringLiteral( "BC5 (ATI2)" );
+		} else {
+			char cc[5] = {};
+			std::memcpy( cc, &fourCc, 4 );
+			info.format = QString::fromLatin1( cc );
+		}
+	} else {
+		info.format = QStringLiteral( "RGBA%1" ).arg( u32( 88 ) );
+	}
+	info.valid = ( info.width > 0 && info.height > 0 );
+	return info;
+}
+
+QString resolveSiblingAsset( const QString & lodhDir, const QString & storedPath, const QString & fallbackName = QString() )
+{
+	if ( !storedPath.isEmpty() ) {
+		const QString norm = QString( storedPath ).replace( QChar( '\\' ), QChar( '/' ) );
+		const QString sib = QDir( lodhDir ).filePath( QFileInfo( norm ).fileName() );
+		if ( QFileInfo::exists( sib ) )
+			return sib;
+		if ( QFileInfo::exists( norm ) )
+			return norm;
+	}
+	if ( !fallbackName.isEmpty() ) {
+		const QString sib = QDir( lodhDir ).filePath( fallbackName );
+		if ( QFileInfo::exists( sib ) )
+			return sib;
+	}
+	return QString();
+}
+
+QString formatMb( qint64 bytes )
+{
+	if ( bytes >= 1024 * 1024 )
+		return QStringLiteral( "%1 MB" ).arg( double( bytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 );
+	return QStringLiteral( "%1 KB" ).arg( double( bytes ) / 1024.0, 0, 'f', 1 );
+}
+
+QFrame * makeCard( const QString & title, QVBoxLayout *& outBody )
+{
+	auto * card = new QFrame;
+	card->setObjectName( QStringLiteral( "Card" ) );
+	auto * lay = new QVBoxLayout( card );
+	lay->setContentsMargins( 10, 8, 10, 10 );
+	lay->setSpacing( 6 );
+
+	auto * hdr = new QLabel( title, card );
+	hdr->setObjectName( QStringLiteral( "SectionTitle" ) );
+	lay->addWidget( hdr );
+
+	outBody = lay;
+	return card;
+}
+
+} // namespace
+
+LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
+	: QWidget( parent )
+{
+	setObjectName( QStringLiteral( "LodhInspector" ) );
+	// Exact PBRM Editor design tokens (wt-pbrmed-openpbr1/resources/style.qss)
+	setStyleSheet( QStringLiteral(
+		"QWidget#LodhInspector { background: #27292d; color: #e6e8eb; font-family: \"Segoe UI\"; font-size: 9pt; }"
+		"QWidget#LodhInspector QScrollArea { border: none; background: #27292d; }"
+		"QWidget#LodhInspector QWidget#ScrollBody { background: #27292d; }"
+		"QWidget#LodhInspector QFrame#Card { background: #2b2d31; border: 1px solid #474a50; border-radius: 2px; }"
+		"QWidget#LodhInspector QLabel { background: transparent; color: #e6e8eb; }"
+		"QWidget#LodhInspector QLabel#SectionTitle { color: #f0a54a; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid #484b50; }"
+		"QWidget#LodhInspector QLabel#Muted { color: #aeb3ba; }"
+		"QWidget#LodhInspector QLabel#PathBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: #274b3a; color: #a9e4c5; }"
+		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"warn\"] { background: #5b4524; color: #ffc56a; }"
+		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"err\"] { background: #6a2d31; color: #ffd4d6; }"
+		"QWidget#LodhInspector QLabel#VersionBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: #3a3d42; color: #d6a355; }"
+		"QWidget#LodhInspector QPushButton { background: #3a3d42; border: 1px solid #50545a; border-radius: 2px; min-height: 23px; padding: 1px 8px; color: #e6e8eb; }"
+		"QWidget#LodhInspector QPushButton:hover { background: #484c52; }"
+		"QWidget#LodhInspector QPushButton:pressed { background: #355f86; }"
+		"QWidget#LodhInspector QTreeWidget { background: #27292d; alternate-background-color: #2d3034; color: #e6e8eb; border: 1px solid #4d5056; outline: none; }"
+		"QWidget#LodhInspector QTreeWidget::item { min-height: 22px; }"
+		"QWidget#LodhInspector QTreeWidget::item:selected { background: #3d6f9f; color: #ffffff; }"
+		"QWidget#LodhInspector QHeaderView::section { background: #2c2f33; color: #aeb3ba; border: none; border-right: 1px solid #3a3d42; border-bottom: 1px solid #3a3d42; padding: 3px 6px; }"
+	) );
+
+	auto * outer = new QVBoxLayout( this );
+	outer->setContentsMargins( 0, 0, 0, 0 );
+	outer->setSpacing( 0 );
+
+	auto * scroll = new QScrollArea( this );
+	scroll->setWidgetResizable( true );
+	scroll->setFrameShape( QFrame::NoFrame );
+
+	auto * body = new QWidget( scroll );
+	body->setObjectName( QStringLiteral( "ScrollBody" ) );
+	auto * root = new QVBoxLayout( body );
+	root->setContentsMargins( 8, 8, 8, 8 );
+	root->setSpacing( 8 );
+
+	// ---- Card 1: Chunk Summary ----
+	QVBoxLayout * sumLay = nullptr;
+	QFrame * sumCard = makeCard( QStringLiteral( "HLOD Chunk Summary" ), sumLay );
+	auto * badgeRow = new QHBoxLayout;
+	badgeRow->setSpacing( 6 );
+	m_badgeVer = new QLabel( QStringLiteral( "LODH v1" ), sumCard );
+	m_badgeVer->setObjectName( QStringLiteral( "VersionBadge" ) );
+	m_badgeCrc = new QLabel( QStringLiteral( "CRC-32 OK" ), sumCard );
+	m_badgeCrc->setObjectName( QStringLiteral( "PathBadge" ) );
+	badgeRow->addWidget( m_badgeVer );
+	badgeRow->addWidget( m_badgeCrc );
+	badgeRow->addStretch( 1 );
+	sumLay->addLayout( badgeRow );
+
+	auto * grid = new QGridLayout;
+	grid->setHorizontalSpacing( 10 );
+	grid->setVerticalSpacing( 4 );
+	auto addRow = [&]( int r, const QString & key ) -> QLabel * {
+		auto * k = new QLabel( key, sumCard );
+		k->setObjectName( QStringLiteral( "Muted" ) );
+		auto * v = new QLabel( QStringLiteral( "-" ), sumCard );
+		v->setTextInteractionFlags( Qt::TextSelectableByMouse );
+		v->setWordWrap( true );
+		grid->addWidget( k, r, 0, Qt::AlignTop );
+		grid->addWidget( v, r, 1, Qt::AlignTop );
+		return v;
+	};
+	m_valWorld = addRow( 0, QStringLiteral( "Worldspace" ) );
+	m_valTier = addRow( 1, QStringLiteral( "LOD Tier" ) );
+	m_valChunk = addRow( 2, QStringLiteral( "Chunk (cx, cy)" ) );
+	m_valSize = addRow( 3, QStringLiteral( "File Size" ) );
+	m_valVerts = addRow( 4, QStringLiteral( "Vertices" ) );
+	m_valTris = addRow( 5, QStringLiteral( "Triangles" ) );
+	m_valGroups = addRow( 6, QStringLiteral( "Logical Groups" ) );
+	m_valAabb = addRow( 7, QStringLiteral( "World AABB" ) );
+	grid->setColumnStretch( 1, 1 );
+	sumLay->addLayout( grid );
+	root->addWidget( sumCard );
+
+	// ---- Card 2: Logical Groups (LodhGroup) ----
+	QVBoxLayout * grpLay = nullptr;
+	QFrame * grpCard = makeCard( QStringLiteral( "Logical Groups (LodhGroup)" ), grpLay );
+
+	auto * btnRow = new QHBoxLayout;
+	btnRow->setSpacing( 6 );
+	m_btnShowAll = new QPushButton( QStringLiteral( "Show All" ), grpCard );
+	m_btnHideXesp = new QPushButton( QStringLiteral( "Hide XESP" ), grpCard );
+	btnRow->addWidget( m_btnShowAll );
+	btnRow->addWidget( m_btnHideXesp );
+	btnRow->addStretch( 1 );
+	grpLay->addLayout( btnRow );
+
+	m_groupTree = new QTreeWidget( grpCard );
+	m_groupTree->setColumnCount( 3 );
+	m_groupTree->setHeaderLabels( { QStringLiteral( "Group" ), QStringLiteral( "Triangles" ), QStringLiteral( "Radius" ) } );
+	m_groupTree->setRootIsDecorated( false );
+	m_groupTree->setAlternatingRowColors( true );
+	m_groupTree->setUniformRowHeights( true );
+	m_groupTree->setMinimumHeight( 110 );
+	m_groupTree->setMaximumHeight( 220 );
+	m_groupTree->header()->setStretchLastSection( false );
+	m_groupTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
+	m_groupTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );
+	m_groupTree->header()->setSectionResizeMode( 2, QHeaderView::ResizeToContents );
+	grpLay->addWidget( m_groupTree );
+	root->addWidget( grpCard );
+
+	// ---- Card 3: Material & Baked Atlases ----
+	QVBoxLayout * matLay = nullptr;
+	QFrame * matCard = makeCard( QStringLiteral( "Material & Baked Atlases" ), matLay );
+
+	auto * pbrmRow = new QHBoxLayout;
+	pbrmRow->setSpacing( 6 );
+	auto * pbrmLbl = new QLabel( QStringLiteral( "PBRM:" ), matCard );
+	pbrmLbl->setObjectName( QStringLiteral( "Muted" ) );
+	m_pbrmName = new QLabel( QStringLiteral( "-" ), matCard );
+	m_pbrmName->setTextInteractionFlags( Qt::TextSelectableByMouse );
+	m_pbrmBadge = new QLabel( QStringLiteral( "Absent" ), matCard );
+	m_pbrmBadge->setObjectName( QStringLiteral( "PathBadge" ) );
+	pbrmRow->addWidget( pbrmLbl );
+	pbrmRow->addWidget( m_pbrmName, 1 );
+	pbrmRow->addWidget( m_pbrmBadge );
+	matLay->addLayout( pbrmRow );
+
+	m_texTree = new QTreeWidget( matCard );
+	m_texTree->setColumnCount( 4 );
+	m_texTree->setHeaderLabels( { QStringLiteral( "Map" ), QStringLiteral( "Res" ), QStringLiteral( "Format" ), QStringLiteral( "Size" ) } );
+	m_texTree->setRootIsDecorated( false );
+	m_texTree->setAlternatingRowColors( true );
+	m_texTree->setUniformRowHeights( true );
+	m_texTree->setMinimumHeight( 125 );
+	m_texTree->setMaximumHeight( 160 );
+	m_texTree->header()->setStretchLastSection( false );
+	m_texTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
+	m_texTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );
+	m_texTree->header()->setSectionResizeMode( 2, QHeaderView::ResizeToContents );
+	m_texTree->header()->setSectionResizeMode( 3, QHeaderView::ResizeToContents );
+	matLay->addWidget( m_texTree );
+	root->addWidget( matCard );
+
+	root->addStretch( 1 );
+	scroll->setWidget( body );
+	outer->addWidget( scroll );
+
+	QObject::connect( m_groupTree, &QTreeWidget::itemChanged, this,
+		[this]( QTreeWidgetItem * item, int col ) { onGroupItemChanged( item, col ); } );
+	QObject::connect( m_btnShowAll, &QPushButton::clicked, this,
+		[this]() { setAllGroupsVisible( true, true ); } );
+	QObject::connect( m_btnHideXesp, &QPushButton::clicked, this,
+		[this]() { setAllGroupsVisible( true, false ); } );
+}
+
+void LodhInspectorWidget::setRedrawCallback( std::function<void()> cb )
+{
+	m_redrawCb = std::move( cb );
+}
+
+void LodhInspectorWidget::clear()
+{
+	m_populating = true;
+	m_nif = nullptr;
+	m_valWorld->setText( QStringLiteral( "-" ) );
+	m_valTier->setText( QStringLiteral( "-" ) );
+	m_valChunk->setText( QStringLiteral( "-" ) );
+	m_valSize->setText( QStringLiteral( "-" ) );
+	m_valVerts->setText( QStringLiteral( "-" ) );
+	m_valTris->setText( QStringLiteral( "-" ) );
+	m_valGroups->setText( QStringLiteral( "-" ) );
+	m_valAabb->setText( QStringLiteral( "-" ) );
+	m_groupTree->clear();
+	m_texTree->clear();
+	m_pbrmName->setText( QStringLiteral( "-" ) );
+	m_pbrmBadge->setText( QStringLiteral( "None" ) );
+	m_pbrmBadge->setProperty( "badgeKind", QStringLiteral( "warn" ) );
+	m_populating = false;
+}
+
+bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
+{
+	clear();
+	m_nif = nif;
+
+	LodhChunkData chunk;
+	QString err;
+	if ( !lodhRead( filePath, chunk, &err ) ) {
+		m_badgeCrc->setText( QStringLiteral( "CRC/READ ERR" ) );
+		m_badgeCrc->setProperty( "badgeKind", QStringLiteral( "err" ) );
+		m_badgeCrc->style()->unpolish( m_badgeCrc );
+		m_badgeCrc->style()->polish( m_badgeCrc );
+		m_valWorld->setText( err );
+		return false;
+	}
+
+	const QFileInfo fi( filePath );
+	const QString lodhDir = fi.absolutePath();
+	const QString wsLabel = chunk.worldEdid.isEmpty() ? fi.completeBaseName() : chunk.worldEdid;
+	const QLocale loc;
+
+	m_badgeVer->setText( QStringLiteral( "LODH v%1" ).arg( kLodhVersion ) );
+	m_badgeCrc->setText( QStringLiteral( "Dual CRC-32 OK" ) );
+	m_badgeCrc->setProperty( "badgeKind", QString() );
+	m_badgeCrc->style()->unpolish( m_badgeCrc );
+	m_badgeCrc->style()->polish( m_badgeCrc );
+
+	m_valWorld->setText( wsLabel );
+	m_valTier->setText( QStringLiteral( "LOD%1 (dim %1)" ).arg( chunk.dim ) );
+	m_valChunk->setText( QStringLiteral( "(%1, %2)" ).arg( chunk.cx ).arg( chunk.cy ) );
+	m_valSize->setText( formatMb( fi.size() ) );
+	m_valVerts->setText( loc.toString( qulonglong( chunk.vertices.size() ) ) );
+	m_valTris->setText( loc.toString( qulonglong( chunk.indices.size() / 3u ) ) );
+	m_valGroups->setText( QString::number( chunk.groups.size() ) );
+
+	const float wMinX = chunk.aabbMin[0] + chunk.chunkOrigin[0];
+	const float wMinY = chunk.aabbMin[1] + chunk.chunkOrigin[1];
+	const float wMinZ = chunk.aabbMin[2] + chunk.chunkOrigin[2];
+	const float wMaxX = chunk.aabbMax[0] + chunk.chunkOrigin[0];
+	const float wMaxY = chunk.aabbMax[1] + chunk.chunkOrigin[1];
+	const float wMaxZ = chunk.aabbMax[2] + chunk.chunkOrigin[2];
+	m_valAabb->setText( QStringLiteral( "(%1, %2, %3) -> (%4, %5, %6)" )
+		.arg( wMinX, 0, 'f', 0 ).arg( wMinY, 0, 'f', 0 ).arg( wMinZ, 0, 'f', 0 )
+		.arg( wMaxX, 0, 'f', 0 ).arg( wMaxY, 0, 'f', 0 ).arg( wMaxZ, 0, 'f', 0 ) );
+
+	// ---- Populate Logical Groups ----
+	m_populating = true;
+	for ( const LodhGroup & grp : chunk.groups ) {
+		const bool isXesp = ( grp.xespKey != 0u );
+		const quint32 formId = quint32( grp.xespKey >> 1 );
+		const bool inv = ( grp.xespKey & 1u ) != 0u;
+		const QString label = isXesp
+			? ( inv
+				? QStringLiteral( "XESP 0x%1 [inv]" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).toUpper()
+				: QStringLiteral( "XESP 0x%1" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).toUpper() )
+			: QStringLiteral( "Static" );
+		const QString shapeName = isXesp
+			? QStringLiteral( "xesp_%1_%2" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).arg( inv ? 1 : 0 )
+			: QStringLiteral( "%1_L%2_%3_%4" ).arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
+
+		auto * it = new QTreeWidgetItem( m_groupTree );
+		it->setText( 0, label );
+		it->setText( 1, loc.toString( qulonglong( grp.indexCount / 3u ) ) );
+		it->setText( 2, QStringLiteral( "%1 u" ).arg( double( grp.boundSphere[3] ), 0, 'f', 0 ) );
+		it->setTextAlignment( 1, Qt::AlignRight | Qt::AlignVCenter );
+		it->setTextAlignment( 2, Qt::AlignRight | Qt::AlignVCenter );
+		it->setFlags( it->flags() | Qt::ItemIsUserCheckable );
+		it->setCheckState( 0, Qt::Checked );
+		it->setData( 0, kShapeNameRole, shapeName );
+		it->setData( 0, kIsXespRole, isXesp );
+	}
+	m_populating = false;
+
+	// ---- Populate Material & Baked Atlases ----
+	const QString pbrmAbs = resolveSiblingAsset( lodhDir, chunk.pbrmPath,
+		fi.completeBaseName() + QStringLiteral( ".pbrm" ) );
+	if ( !pbrmAbs.isEmpty() ) {
+		m_pbrmName->setText( QFileInfo( pbrmAbs ).fileName() );
+		m_pbrmBadge->setText( QStringLiteral( "PBRM v6" ) );
+		m_pbrmBadge->setProperty( "badgeKind", QString() );
+	} else {
+		m_pbrmName->setText( QStringLiteral( "(none)" ) );
+		m_pbrmBadge->setText( QStringLiteral( "Absent" ) );
+		m_pbrmBadge->setProperty( "badgeKind", QStringLiteral( "warn" ) );
+	}
+	m_pbrmBadge->style()->unpolish( m_pbrmBadge );
+	m_pbrmBadge->style()->polish( m_pbrmBadge );
+
+	struct MapEntry { const char * label; QString path; };
+	const MapEntry maps[4] = {
+		{ "BaseColor (_d)", chunk.diffPath },
+		{ "Normal+Bent (_n)", chunk.nrmPath },
+		{ "RMAOS (_rmaos)", chunk.rmaosPath },
+		{ "Emissive (_e)", chunk.emisPath },
+	};
+	for ( const MapEntry & me : maps ) {
+		const QString abs = resolveSiblingAsset( lodhDir, me.path );
+		const DdsHeaderInfo dds = probeDdsHeader( abs );
+		auto * it = new QTreeWidgetItem( m_texTree );
+		it->setText( 0, QLatin1String( me.label ) );
+		if ( dds.valid ) {
+			it->setText( 1, QStringLiteral( "%1x%2" ).arg( dds.width ).arg( dds.height ) );
+			it->setText( 2, dds.format );
+			it->setText( 3, formatMb( dds.fileBytes ) );
+			it->setToolTip( 0, abs );
+		} else {
+			it->setText( 1, QStringLiteral( "-" ) );
+			it->setText( 2, me.path.isEmpty() ? QStringLiteral( "Absent" ) : QStringLiteral( "Missing" ) );
+			it->setText( 3, QStringLiteral( "-" ) );
+		}
+		it->setTextAlignment( 1, Qt::AlignRight | Qt::AlignVCenter );
+		it->setTextAlignment( 3, Qt::AlignRight | Qt::AlignVCenter );
+	}
+
+	return true;
+}
+
+void LodhInspectorWidget::onGroupItemChanged( QTreeWidgetItem * item, int column )
+{
+	if ( m_populating || !item || column != 0 )
+		return;
+	const QString shapeName = item->data( 0, kShapeNameRole ).toString();
+	const bool visible = ( item->checkState( 0 ) == Qt::Checked );
+	setGroupVisibility( shapeName, visible );
+}
+
+void LodhInspectorWidget::setGroupVisibility( const QString & shapeName, bool visible )
+{
+	if ( !m_nif || shapeName.isEmpty() )
+		return;
+	const int nBlocks = m_nif->getBlockCount();
+	bool changed = false;
+	for ( int b = 0; b < nBlocks; b++ ) {
+		const QModelIndex iBlk = m_nif->getBlockIndex( b );
+		if ( !iBlk.isValid() || !m_nif->isNiBlock( iBlk, QStringLiteral( "BSTriShape" ) ) )
+			continue;
+		if ( m_nif->get<QString>( iBlk, "Name" ) != shapeName )
+			continue;
+		const quint32 flags = m_nif->get<quint32>( iBlk, "Flags" );
+		const quint32 nextFlags = visible ? ( flags & ~1u ) : ( flags | 1u );
+		if ( nextFlags != flags ) {
+			m_nif->set<quint32>( iBlk, "Flags", nextFlags );
+			changed = true;
+		}
+	}
+	if ( changed && m_redrawCb )
+		m_redrawCb();
+}
+
+void LodhInspectorWidget::setAllGroupsVisible( bool showStatic, bool showXesp )
+{
+	if ( !m_groupTree )
+		return;
+	m_populating = true;
+	const int cnt = m_groupTree->topLevelItemCount();
+	for ( int i = 0; i < cnt; i++ ) {
+		QTreeWidgetItem * it = m_groupTree->topLevelItem( i );
+		const bool isXesp = it->data( 0, kIsXespRole ).toBool();
+		const bool vis = isXesp ? showXesp : showStatic;
+		it->setCheckState( 0, vis ? Qt::Checked : Qt::Unchecked );
+		setGroupVisibility( it->data( 0, kShapeNameRole ).toString(), vis );
+	}
+	m_populating = false;
+}

@@ -60,6 +60,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/far-lod/impostorchunk.h"	// lane IMPOSTORSHOW: cards a chunk manifest places
 #include "features/far-lod/lodinative.h"	// lane NATIVEVIEW1: the .lodi/.lodo built document
 #include "features/far-lod/lodhnative.h"	// Wave 152: native Fusion Shaders .lodh HLOD chunk viewer
+#include "features/far-lod/lodhinspector.h"	// Wave 160C: native .lodh inspector panel
 #include "cellview.h"	// lane CELLVIEW1: a whole exterior cell, built
 #include "cellworkspace.h"	// lane CELLWORK1
 
@@ -10714,10 +10715,37 @@ void NifSkope::load()
 	if ( loaded && nif && nif->undoStack
 		&& ( f.suffix().compare( QLatin1String( "btd" ), Qt::CaseInsensitive ) == 0
 			|| f.suffix().compare( QLatin1String( "lodl" ), Qt::CaseInsensitive ) == 0
-			|| f.suffix().compare( QLatin1String( "lodi" ), Qt::CaseInsensitive ) == 0 ) ) {
+			|| f.suffix().compare( QLatin1String( "lodi" ), Qt::CaseInsensitive ) == 0
+			|| f.suffix().compare( QLatin1String( "lodh" ), Qt::CaseInsensitive ) == 0 ) ) {
 		nif->undoStack->clear();
 		nif->undoStack->setClean();
 		setWindowModified( false );
+	}
+	// Wave 160C: Show & populate native .lodh Inspector dock on .lodh open; hide on regular NIFs
+	if ( loaded && f.suffix().compare( QLatin1String( "lodh" ), Qt::CaseInsensitive ) == 0 ) {
+		if ( !dLodh ) {
+			dLodh = new QDockWidget( tr( "HLOD Inspector" ), this );
+			dLodh->setObjectName( QStringLiteral( "LodhInspectorDock" ) );
+			lodhInspector = new LodhInspectorWidget( dLodh );
+			lodhInspector->setRedrawCallback( [this]() {
+				if ( ogl )
+					ogl->update();
+			} );
+			dLodh->setWidget( lodhInspector );
+			if ( dLeft ) {
+				tabifyDockWidget( dLeft, dLodh );
+			} else {
+				addDockWidget( Qt::LeftDockWidgetArea, dLodh );
+			}
+		}
+		if ( lodhInspector )
+			lodhInspector->loadLodh( fname, nif );
+		dLodh->show();
+		dLodh->raise();
+	} else if ( dLodh ) {
+		dLodh->hide();
+		if ( lodhInspector )
+			lodhInspector->clear();
 	}
 	perfMark( "loadFromFile (views detached)" );
 	CellSpeed::mark( "back in the loader" );   // lane SPEED1
@@ -10754,7 +10782,8 @@ bool NifSkope::save()
 	// database it came from would destroy a game file with foreign bytes.
 	if ( curFile.suffix().compare( QLatin1String( "btd" ), Qt::CaseInsensitive ) == 0
 		|| curFile.suffix().compare( QLatin1String( "lodl" ), Qt::CaseInsensitive ) == 0
-		|| curFile.suffix().compare( QLatin1String( "lodi" ), Qt::CaseInsensitive ) == 0 )
+		|| curFile.suffix().compare( QLatin1String( "lodi" ), Qt::CaseInsensitive ) == 0
+		|| curFile.suffix().compare( QLatin1String( "lodh" ), Qt::CaseInsensitive ) == 0 )
 		return saveAsDlg();
 
 	return saveFile( currentFile );

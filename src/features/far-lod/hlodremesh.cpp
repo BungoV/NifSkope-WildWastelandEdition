@@ -5036,6 +5036,11 @@ struct VisStats
 	int xatlasUpright = 0;
 	int tileCapClamped = 0;
 	qint64 xatlasMs = 0;
+	bool skylineUsed = false;
+	float skylineFillPct = 0.0f;
+	float skylineScale = 0.0f;
+	int skylineRotTiles = 0;
+	int skylineTiles = 0;
 };
 
 // Wave 149A: Build Vulkan 1.2 scene ONCE per chunk (GPU BLAS+TLAS on RT cores, else BVH-SSBO fallback).
@@ -5870,7 +5875,7 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 	bool packed = false;
 	float finalScale = 0.05f;
 
-	// Wave 127: Per-tile parallel xatlas conformal silhouette results (packed inside Po2 Quadtree tiles!)
+	// Wave 127 + 160A: Per-tile parallel xatlas conformal silhouette results (packed inside 4px-aligned Skyline tiles!)
 	struct TileXatlasResult {
 		bool ok = false;
 		int chartCount = 0;
@@ -5878,6 +5883,9 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 		int srcCluster = -1;
 		quint8 cat = 0;
 		double usedPix = 0.0;
+		float xaW = 1.0f;
+		float xaH = 1.0f;
+		float xaUtil = 0.75f;
 		std::vector<unsigned int> srcVert;
 		std::vector<Vector2> uv;
 		std::vector<unsigned int> idx;
@@ -5887,24 +5895,23 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 	int xaTileCount = 0, xaChartCount = 0, xaSliced = 0;
 	qint64 xaMs = 0;
 
-	// Wave 125B: Per-Building Power-of-Two Quadtree Tile Packer (1:1 + 2:1 Po2 tiles + Shared Po2 Clutter Buckets
-	// + Intra-Tile MaxRects BSSF with 90-deg Rotation)!
-	// Arch buildings each get an atomic 1:1 or 2:1 Po2 tile; tiny Rock/Prop clusters share 1..4 Po2 Clutter Buckets
-	// so real textured atlas_fill stays >= 82-90% with 100% BC-block/mip-aligned outer tile boundaries!
-	const bool atlasPo2 = ( atlasW >= 64 && atlasH >= 64 && atlasW >= atlasH
-		&& ( atlasW & ( atlasW - 1 ) ) == 0 && ( atlasH & ( atlasH - 1 ) ) == 0 );
-	if ( useClusterFacades && triClusterId && atlasPo2 && !charts.empty() ) {
+	// Wave 160A: 4px-Aligned Skyline Bottom-Left + Waste-Map Atlas Packer with 90-deg Rotation,
+	// Two-Pass xatlas Aspect-Matched Repack & Micro-Chart Aggregation!
+	// Uses unorm16 .lodh UVs (0.03px precision on 4096) to drop Po2 tile rounding while keeping strict
+	// 4x4 BC7/BC1 block alignment on every tile origin and size (zero cross-tile block bleed!).
+	const bool atlasAligned4 = ( atlasW >= 64 && atlasH >= 64 && ( atlasW & 3 ) == 0 && ( atlasH & 3 ) == 0 );
+	if ( useClusterFacades && triClusterId && atlasAligned4 && !charts.empty() ) {
 		struct BuildingTile {
 			std::vector<int> chartIds;
 			double needArea = 1.0;
 			double worldArea = 1.0;
-			double surfArea = 0.0; // Wave 133: true 3D triangle surface area (prevents thin strips grabbing 512 tiles!)
+			double surfArea = 0.0; // Wave 133: true 3D triangle surface area (prevents thin strips grabbing huge tiles!)
+			double natAspect = 1.0; // Wave 160A: natural W/H aspect ratio (refined to exact xatlas aspect in Pass 2!)
 			bool isArch = true;
 			bool isHeroProp = false;
 			bool isDirect = false;
 			quint8 cat = 0;
 			bool fixedTiny = false;
-			bool rect2x1 = false; // 2:1 horizontal Po2 tile (tileW = 2*tileH) for wide/tall buildings
 			int tileW = 16, tileH = 16;
 			int tx = 0, ty = 0;
 		};
@@ -6004,80 +6011,36 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 					tiles.push_back( std::move( cb ) );
 		}
 
-		// Wave 127: Keep Po2 tiles 1:1 square so per-tile xatlas packs conformal silhouettes wall-to-wall
-		// at 100% uniform texel density (only single-chart ultra-long strips >= 2.5:1 use 2:1 Po2 tiles).
+		// Wave 160A: Precompute smooth natural aspect ratio per tile (clamped to [0.5, 2.0] for multi-chart tiles,
+		// [0.35, 3.0] for single-chart strips); xatlas tiles are further refined to exact (xaW/xaH) in Pass 2!
 		for ( BuildingTile & bt : tiles ) {
-			if ( bt.fixedTiny || !bt.isArch || bt.chartIds.size() != 1 )
+			if ( bt.fixedTiny ) {
+				bt.natAspect = 1.0;
 				continue;
-			const Chart & ch = charts[size_t( bt.chartIds[0] )];
-			const double lo = double( std::min( ch.wWorld, ch.hWorld ) );
-			const double hi = double( std::max( ch.wWorld, ch.hWorld ) );
-			if ( hi / std::max( 1.0, lo ) >= 2.5 )
-				bt.rect2x1 = true;
+			}
+			if ( bt.chartIds.size() == 1 ) {
+				const Chart & ch = charts[size_t( bt.chartIds[0] )];
+				const double cw = std::max( 1.0, double( ch.wWorld ) );
+				const double chh = std::max( 1.0, double( ch.hWorld ) );
+				bt.natAspect = qBound( 0.35, cw / chh, 3.0 );
+			} else {
+				double sumW = 0.0, sumH = 0.0;
+				for ( int cid : bt.chartIds ) {
+					sumW += double( charts[size_t( cid )].wWorld );
+					sumH += double( charts[size_t( cid )].hWorld );
+				}
+				bt.natAspect = ( sumW > 1e-3 && sumH > 1e-3 ) ? qBound( 0.5, sumW / sumH, 2.0 ) : 1.0;
+			}
 		}
 
 		const quint64 atlasArea = quint64( atlasW ) * quint64( atlasH );
 		const int minTile = ( tiles.size() > 384 || quint64( tiles.size() ) * 256ULL > atlasArea / 2 ) ? 8 : 16;
 		const int maxTileCap = ( atlasW >= 4096 ) ? 1024 : 512;
-		const int maxTile = std::max( minTile, std::min( maxTileCap, std::min( atlasW, atlasH ) / 2 ) );
+		const int maxTile = std::max( minTile, std::min( maxTileCap, ( std::min( atlasW, atlasH ) / 2 ) & ~3 ) );
 		if ( !tiles.empty() && quint64( tiles.size() ) * quint64( minTile ) * quint64( minTile ) <= atlasArea ) {
-			auto quantizeTile = [&]( const BuildingTile & bt, double scale, int & outW, int & outH ) {
-				if ( bt.fixedTiny ) { outW = minTile; outH = minTile; return; }
-				const double rawArea = std::max( 1.0, bt.needArea ) * scale * scale;
-				if ( bt.rect2x1 && minTile * 2 <= maxTile ) {
-					// 2:1 Po2 tile has area 2 * h^2
-					int h = minTile;
-					while ( h * 4 <= maxTile && rawArea >= 2.0 * double( h ) * double( h ) * 2.0 )
-						h *= 2;
-					outW = h * 2;
-					outH = h;
-				} else {
-					// Wave 143: Smooth 2x sibling-merged Po2 tile steps (2:1 or 1:2) when ideal area
-					// sits between 1.3x and 2.5x of a square Po2 tier (avoids coarse 4x jumps!).
-					int s = minTile;
-					while ( s * 2 <= maxTile && rawArea >= double( s ) * double( s ) * 2.5 )
-						s *= 2;
-					if ( s * 2 <= maxTile && rawArea >= double( s ) * double( s ) * 1.3 ) {
-						double sumW = 0.0, sumH = 0.0;
-						for ( int cid : bt.chartIds ) {
-							sumW += double( charts[size_t( cid )].wWorld );
-							sumH += double( charts[size_t( cid )].hWorld );
-						}
-						if ( sumH > sumW * 1.15 ) {
-							outW = s;
-							outH = s * 2;
-						} else {
-							outW = s * 2;
-							outH = s;
-						}
-					} else {
-						outW = s;
-						outH = s;
-					}
-				}
+			auto align4 = []( int v, int lo, int hi ) -> int {
+				return qBound( lo, ( ( v + 3 ) & ~3 ), hi );
 			};
-			double sumNeed = 0.0;
-			for ( const BuildingTile & bt : tiles )
-				if ( !bt.fixedTiny ) sumNeed += std::max( 1.0, bt.needArea );
-
-			auto evalScale = [&]( double scale ) -> quint64 {
-				quint64 used = 0;
-				for ( const BuildingTile & bt : tiles ) {
-					int w = 0, h = 0;
-					quantizeTile( bt, scale, w, h );
-					used += quint64( w ) * quint64( h );
-				}
-				return used;
-			};
-			double hiS = std::sqrt( double( atlasArea ) / std::max( 1.0, sumNeed ) ) * 4.0;
-			double loS = 1e-6;
-			for ( int it = 0; it < 24; it++ ) {
-				const double mid = 0.5 * ( loS + hiS );
-				if ( evalScale( mid ) <= atlasArea ) loS = mid;
-				else hiS = mid;
-			}
-			quint64 usedArea = 0;
-			int tileCapClamped = 0;
 			auto maxAllowedTileArea = [&]( const BuildingTile & bt ) -> quint64 {
 				if ( bt.fixedTiny || totalChunkSurfArea <= 1.0 )
 					return quint64( maxTile ) * quint64( maxTile );
@@ -6085,204 +6048,266 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				return std::max<quint64>( quint64( minTile ) * quint64( minTile ),
 					quint64( std::ceil( surfFrac * double( atlasArea ) * 2.5 ) ) );
 			};
-			for ( BuildingTile & bt : tiles ) {
-				quantizeTile( bt, loS, bt.tileW, bt.tileH );
-				const quint64 capA = maxAllowedTileArea( bt );
-				bool didClamp = false;
-				while ( !bt.fixedTiny && quint64( bt.tileW ) * quint64( bt.tileH ) > capA
-					&& std::min( bt.tileW, bt.tileH ) > minTile )
-				{
-					bt.tileW = std::max( minTile, bt.tileW / 2 );
-					bt.tileH = std::max( minTile, bt.tileH / 2 );
-					didClamp = true;
-				}
-				if ( didClamp ) tileCapClamped++;
-				usedArea += quint64( bt.tileW ) * quint64( bt.tileH );
-			}
-
-			// Greedy Landmark Auto-Upgrade Pass: fill leftover Po2 budget (1:1 -> 2:1 or 2:1 -> 2x2) for highest-deficit Arch tiles
-			int upgrades = 0;
-			while ( usedArea < atlasArea ) {
-				int bestTi = -1;
-				double bestScore = -1.0;
-				int bestNextW = 0, bestNextH = 0;
-				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
-					const BuildingTile & bt = tiles[ti];
-					if ( bt.fixedTiny )
-						continue;
-					int nw = bt.tileW, nh = bt.tileH;
-					if ( bt.tileW == bt.tileH ) {
-						// Wave 147: Both Arch (dual-half xatlas) and non-Arch MaxRects tiles fill 2:1 tiles cleanly,
-						// so upgrade smoothly 1:1 -> 2:1 (+1x area) first before jumping 4x to 2x2!
-						if ( bt.tileW * 2 <= maxTile
-							&& usedArea + quint64( bt.tileW ) * quint64( bt.tileH ) <= atlasArea
-							&& ( bt.isArch || bt.chartIds.size() > 1 ) )
-						{
-							nw = bt.tileW * 2; nh = bt.tileH;
-						} else if ( bt.tileW * 2 <= maxTile ) {
-							nw = bt.tileW * 2; nh = bt.tileH * 2;
-						} else {
-							continue;
-						}
-					} else {
-						// Upgrade 2:1 or 1:2 -> square (2s x 2s) (+1x area)
-						const int bigSide = std::max( bt.tileW, bt.tileH );
-						if ( bigSide <= maxTile ) {
-							nw = bigSide; nh = bigSide;
-						} else {
-							continue;
-						}
-					}
-					const quint64 curA = quint64( bt.tileW ) * quint64( bt.tileH );
-					const quint64 nextA = quint64( nw ) * quint64( nh );
-					if ( nextA <= curA || usedArea + ( nextA - curA ) > atlasArea || nextA > maxAllowedTileArea( bt ) )
-						continue;
-					const double deficit = ( std::max( 1.0, bt.needArea ) * loS * loS ) / double( curA );
-					const double score = deficit * ( bt.isArch ? 2.0 : 0.75 );
-					if ( score > bestScore ) {
-						bestScore = score;
-						bestTi = int( ti );
-						bestNextW = nw;
-						bestNextH = nh;
-					}
-				}
-				if ( bestTi < 0 )
-					break;
-				BuildingTile & bt = tiles[size_t( bestTi )];
-				usedArea += quint64( bestNextW ) * quint64( bestNextH ) - quint64( bt.tileW ) * quint64( bt.tileH );
-				bt.tileW = bestNextW;
-				bt.tileH = bestNextH;
-				upgrades++;
-			}
-
-			// Exact Descending Po2 Quadtree Allocation (1:1 squares + canonical 2:1 horizontal sibling pairs -> 0% fragmentation!)
-			std::vector<int> tOrder( tiles.size() );
-			std::iota( tOrder.begin(), tOrder.end(), 0 );
-			std::sort( tOrder.begin(), tOrder.end(), [&]( int a, int b ) {
-				const int bigA = std::max( tiles[size_t( a )].tileW, tiles[size_t( a )].tileH );
-				const int bigB = std::max( tiles[size_t( b )].tileW, tiles[size_t( b )].tileH );
-				if ( bigA != bigB ) return bigA > bigB;
-				const int areaA = tiles[size_t( a )].tileW * tiles[size_t( a )].tileH;
-				const int areaB = tiles[size_t( b )].tileW * tiles[size_t( b )].tileH;
-				if ( areaA != areaB ) return areaA > areaB;
-				return tiles[size_t( a )].needArea > tiles[size_t( b )].needArea;
-			} );
-
-			struct QtNode {
-				int x = 0, y = 0, size = 0;
-				bool full = false;
-				int child[4] = { -1, -1, -1, -1 };
-			};
-			std::vector<QtNode> qnodes;
-			qnodes.reserve( tiles.size() * 4 + 16 );
-			const int rootSize = std::min( atlasW, atlasH );
-			std::vector<int> roots;
-			for ( int ry = 0; ry < atlasH; ry += rootSize ) {
-				for ( int rx = 0; rx < atlasW; rx += rootSize ) {
-					roots.push_back( int( qnodes.size() ) );
-					qnodes.push_back( { rx, ry, rootSize, false, { -1, -1, -1, -1 } } );
-				}
-			}
-			auto ensureSubdiv = [&]( int ni ) {
-				if ( qnodes[size_t( ni )].child[0] != -1 )
+			auto sizeTile4px = [&]( const BuildingTile & bt, double scale, int & outW, int & outH, bool * outClamped = nullptr ) {
+				if ( bt.fixedTiny ) {
+					outW = minTile; outH = minTile;
+					if ( outClamped ) *outClamped = false;
 					return;
-				const int hs = qnodes[size_t( ni )].size / 2;
-				const int bx = qnodes[size_t( ni )].x;
-				const int by = qnodes[size_t( ni )].y;
-				const int c0 = int( qnodes.size() );
-				qnodes.push_back( { bx,      by,      hs, false, { -1, -1, -1, -1 } } );
-				qnodes.push_back( { bx + hs, by,      hs, false, { -1, -1, -1, -1 } } );
-				qnodes.push_back( { bx,      by + hs, hs, false, { -1, -1, -1, -1 } } );
-				qnodes.push_back( { bx + hs, by + hs, hs, false, { -1, -1, -1, -1 } } );
-				for ( int k = 0; k < 4; k++ ) qnodes[size_t( ni )].child[k] = c0 + k;
-			};
-			auto updateFull = [&]( int ni ) {
-				qnodes[size_t( ni )].full = qnodes[size_t( qnodes[size_t( ni )].child[0] )].full
-					&& qnodes[size_t( qnodes[size_t( ni )].child[1] )].full
-					&& qnodes[size_t( qnodes[size_t( ni )].child[2] )].full
-					&& qnodes[size_t( qnodes[size_t( ni )].child[3] )].full;
-			};
-			std::function<bool( int, int, int, int &, int & )> qtAlloc = [&]( int ni, int reqW, int reqH, int & ox, int & oy ) -> bool {
-				const int big = std::max( reqW, reqH );
-				if ( qnodes[size_t( ni )].full || qnodes[size_t( ni )].size < big )
-					return false;
-				if ( reqW == reqH && qnodes[size_t( ni )].size == reqW ) {
-					if ( qnodes[size_t( ni )].child[0] != -1 )
-						return false;
-					qnodes[size_t( ni )].full = true;
-					ox = qnodes[size_t( ni )].x;
-					oy = qnodes[size_t( ni )].y;
-					return true;
 				}
-				if ( reqW == 2 * reqH && qnodes[size_t( ni )].size == reqW ) {
-					ensureSubdiv( ni );
-					static constexpr int kPairs[2][2] = { { 0, 1 }, { 2, 3 } };
-					for ( int p = 0; p < 2; p++ ) {
-						const int cA = qnodes[size_t( ni )].child[kPairs[p][0]];
-						const int cB = qnodes[size_t( ni )].child[kPairs[p][1]];
-						if ( !qnodes[size_t( cA )].full && qnodes[size_t( cA )].child[0] == -1
-							&& !qnodes[size_t( cB )].full && qnodes[size_t( cB )].child[0] == -1 )
-						{
-							qnodes[size_t( cA )].full = true;
-							qnodes[size_t( cB )].full = true;
-							ox = qnodes[size_t( cA )].x;
-							oy = qnodes[size_t( cA )].y;
-							updateFull( ni );
-							return true;
-						}
-					}
-					return false;
-				}
-				if ( reqH == 2 * reqW && qnodes[size_t( ni )].size == reqH ) {
-					ensureSubdiv( ni );
-					static constexpr int kVPairs[2][2] = { { 0, 2 }, { 1, 3 } };
-					for ( int p = 0; p < 2; p++ ) {
-						const int cA = qnodes[size_t( ni )].child[kVPairs[p][0]];
-						const int cB = qnodes[size_t( ni )].child[kVPairs[p][1]];
-						if ( !qnodes[size_t( cA )].full && qnodes[size_t( cA )].child[0] == -1
-							&& !qnodes[size_t( cB )].full && qnodes[size_t( cB )].child[0] == -1 )
-						{
-							qnodes[size_t( cA )].full = true;
-							qnodes[size_t( cB )].full = true;
-							ox = qnodes[size_t( cA )].x;
-							oy = qnodes[size_t( cA )].y;
-							updateFull( ni );
-							return true;
-						}
-					}
-					return false;
-				}
-				ensureSubdiv( ni );
-				for ( int k = 0; k < 4; k++ ) {
-					const int ci = qnodes[size_t( ni )].child[k];
-					if ( qtAlloc( ci, reqW, reqH, ox, oy ) ) {
-						updateFull( ni );
-						return true;
-					}
-				}
-				return false;
+				const double rawArea = std::max( 1.0, bt.needArea ) * scale * scale;
+				const double capA = double( maxAllowedTileArea( bt ) );
+				const bool clamped = ( rawArea > capA );
+				if ( outClamped ) *outClamped = clamped;
+				const double useArea = clamped ? capA : rawArea;
+				const double asp = qBound( 0.25, bt.natAspect, 4.0 );
+				const double idealW = std::sqrt( useArea * asp );
+				const double idealH = std::sqrt( useArea / asp );
+				outW = align4( int( std::round( idealW ) ), minTile, maxTile );
+				outH = align4( int( std::round( idealH ) ), minTile, maxTile );
 			};
 
-			bool qtOk = true;
-			for ( int ti : tOrder ) {
-				BuildingTile & bt = tiles[size_t( ti )];
-				bool placed = false;
-				for ( int r : roots ) {
-					if ( qtAlloc( r, bt.tileW, bt.tileH, bt.tx, bt.ty ) ) {
-						placed = true;
-						break;
+			// 4px-Aligned Skyline Bottom-Left + Waste-Map Packer with automatic 90-deg tile rotation.
+			struct SkyNode { int x, y, w; };
+			struct SkyRect { int x, y, w, h; };
+			std::vector<int> candW( tiles.size(), minTile ), candH( tiles.size(), minTile );
+			std::vector<int> placeX( tiles.size(), 0 ), placeY( tiles.size(), 0 );
+			std::vector<int> placeW( tiles.size(), minTile ), placeH( tiles.size(), minTile );
+			std::vector<int> tOrder( tiles.size() );
+			std::vector<SkyNode> sky;
+			std::vector<SkyRect> waste;
+			sky.reserve( 128 );
+			waste.reserve( 256 );
+
+			auto tryPackSkyline = [&]( double scale, bool commit, quint64 & outUsedArea, int & outRotCount, int & outClampedCnt ) -> bool {
+				quint64 sumCandArea = 0;
+				int clampedCnt = 0;
+				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
+					bool cl = false;
+					sizeTile4px( tiles[ti], scale, candW[ti], candH[ti], &cl );
+					if ( cl ) clampedCnt++;
+					sumCandArea += quint64( candW[ti] ) * quint64( candH[ti] );
+				}
+				if ( sumCandArea > atlasArea )
+					return false;
+
+				std::iota( tOrder.begin(), tOrder.end(), 0 );
+				std::sort( tOrder.begin(), tOrder.end(), [&]( int a, int b ) {
+					const int bigA = std::max( candW[size_t( a )], candH[size_t( a )] );
+					const int bigB = std::max( candW[size_t( b )], candH[size_t( b )] );
+					if ( bigA != bigB ) return bigA > bigB;
+					const int areaA = candW[size_t( a )] * candH[size_t( a )];
+					const int areaB = candW[size_t( b )] * candH[size_t( b )];
+					if ( areaA != areaB ) return areaA > areaB;
+					return tiles[size_t( a )].needArea > tiles[size_t( b )].needArea;
+				} );
+
+				sky.clear();
+				sky.push_back( { 0, 0, atlasW } );
+				waste.clear();
+				int rotCount = 0;
+
+				auto skyFitsAt = [&]( size_t idx, int pw, int ph, int & outY, int & outWaste ) -> bool {
+					const int x = sky[idx].x;
+					if ( x + pw > atlasW )
+						return false;
+					int wLeft = pw;
+					int y = sky[idx].y;
+					size_t i = idx;
+					while ( wLeft > 0 ) {
+						if ( i >= sky.size() )
+							return false;
+						if ( sky[i].y > y ) y = sky[i].y;
+						if ( y + ph > atlasH )
+							return false;
+						wLeft -= sky[i].w;
+						i++;
+					}
+					int wRem = pw;
+					int wArea = 0;
+					size_t k = idx;
+					while ( wRem > 0 && k < sky.size() ) {
+						const int segW = std::min( wRem, sky[k].w );
+						wArea += segW * ( y - sky[k].y );
+						wRem -= segW;
+						k++;
+					}
+					outY = y;
+					outWaste = wArea;
+					return true;
+				};
+
+				for ( int ti : tOrder ) {
+					const int rw = candW[size_t( ti )];
+					const int rh = candH[size_t( ti )];
+
+					// 1. Check Waste-Map free pockets (Best-Short-Side-Fit with 90-deg rotation)
+					int bestWi = -1;
+					int bestShort = 1 << 30, bestLong = 1 << 30;
+					int wPw = rw, wPh = rh;
+					bool wRot = false;
+					for ( size_t wi = 0; wi < waste.size(); wi++ ) {
+						const SkyRect & fr = waste[wi];
+						if ( rw <= fr.w && rh <= fr.h ) {
+							const int ls = std::min( fr.w - rw, fr.h - rh );
+							const int ll = std::max( fr.w - rw, fr.h - rh );
+							if ( ls < bestShort || ( ls == bestShort && ll < bestLong ) ) {
+								bestShort = ls; bestLong = ll; bestWi = int( wi );
+								wPw = rw; wPh = rh; wRot = false;
+							}
+						}
+						if ( rw != rh && rh <= fr.w && rw <= fr.h ) {
+							const int ls = std::min( fr.w - rh, fr.h - rw );
+							const int ll = std::max( fr.w - rh, fr.h - rw );
+							if ( ls < bestShort || ( ls == bestShort && ll < bestLong ) ) {
+								bestShort = ls; bestLong = ll; bestWi = int( wi );
+								wPw = rh; wPh = rw; wRot = true;
+							}
+						}
+					}
+					if ( bestWi >= 0 ) {
+						const SkyRect fr = waste[size_t( bestWi )];
+						waste[size_t( bestWi )] = waste.back();
+						waste.pop_back();
+						placeX[size_t( ti )] = fr.x;
+						placeY[size_t( ti )] = fr.y;
+						placeW[size_t( ti )] = wPw;
+						placeH[size_t( ti )] = wPh;
+						if ( wRot ) rotCount++;
+						const int remW = fr.w - wPw;
+						const int remH = fr.h - wPh;
+						if ( remW >= minTile && remH >= minTile ) {
+							if ( remW < remH ) {
+								waste.push_back( { fr.x + wPw, fr.y, remW, wPh } );
+								waste.push_back( { fr.x, fr.y + wPh, fr.w, remH } );
+							} else {
+								waste.push_back( { fr.x, fr.y + wPh, wPw, remH } );
+								waste.push_back( { fr.x + wPw, fr.y, remW, fr.h } );
+							}
+						} else if ( remW >= minTile ) {
+							waste.push_back( { fr.x + wPw, fr.y, remW, fr.h } );
+						} else if ( remH >= minTile ) {
+							waste.push_back( { fr.x, fr.y + wPh, fr.w, remH } );
+						}
+						continue;
+					}
+
+					// 2. Skyline Bottom-Left placement (min top-edge y+h, tie-break min waste, min y; 90-deg rotation)
+					int bestIdx = -1;
+					int bestTop = 1 << 30, bestWaste = 1 << 30, bestY = 1 << 30;
+					int bestW = rw, bestH = rh;
+					bool bestRot = false;
+					for ( size_t i = 0; i < sky.size(); i++ ) {
+						int y = 0, wA = 0;
+						if ( skyFitsAt( i, rw, rh, y, wA ) ) {
+							const int top = y + rh;
+							if ( top < bestTop || ( top == bestTop && ( wA < bestWaste || ( wA == bestWaste && y < bestY ) ) ) ) {
+								bestIdx = int( i ); bestTop = top; bestWaste = wA; bestY = y;
+								bestW = rw; bestH = rh; bestRot = false;
+							}
+						}
+						if ( rw != rh && skyFitsAt( i, rh, rw, y, wA ) ) {
+							const int top = y + rw;
+							if ( top < bestTop || ( top == bestTop && ( wA < bestWaste || ( wA == bestWaste && y < bestY ) ) ) ) {
+								bestIdx = int( i ); bestTop = top; bestWaste = wA; bestY = y;
+								bestW = rh; bestH = rw; bestRot = true;
+							}
+						}
+					}
+					if ( bestIdx < 0 )
+						return false;
+
+					const int px = sky[size_t( bestIdx )].x;
+					placeX[size_t( ti )] = px;
+					placeY[size_t( ti )] = bestY;
+					placeW[size_t( ti )] = bestW;
+					placeH[size_t( ti )] = bestH;
+					if ( bestRot ) rotCount++;
+
+					// Save covered under-cut pockets into waste map before raising skyline
+					{
+						int rem = bestW;
+						size_t k = size_t( bestIdx );
+						while ( rem > 0 && k < sky.size() ) {
+							const int segW = std::min( rem, sky[k].w );
+							const int pocketH = bestY - sky[k].y;
+							if ( segW >= minTile && pocketH >= minTile )
+								waste.push_back( { sky[k].x, sky[k].y, segW, pocketH } );
+							rem -= segW;
+							k++;
+						}
+					}
+
+					sky.insert( sky.begin() + ptrdiff_t( bestIdx ), SkyNode{ px, bestY + bestH, bestW } );
+					for ( size_t i = size_t( bestIdx ) + 1; i < sky.size(); ) {
+						const int prevEnd = sky[i - 1].x + sky[i - 1].w;
+						if ( sky[i].x < prevEnd ) {
+							const int shrink = prevEnd - sky[i].x;
+							sky[i].x += shrink;
+							sky[i].w -= shrink;
+							if ( sky[i].w <= 0 ) {
+								sky.erase( sky.begin() + ptrdiff_t( i ) );
+								continue;
+							}
+							break;
+						} else {
+							break;
+						}
+					}
+					for ( size_t i = 0; i + 1 < sky.size(); ) {
+						if ( sky[i].y == sky[i + 1].y ) {
+							sky[i].w += sky[i + 1].w;
+							sky.erase( sky.begin() + ptrdiff_t( i + 1 ) );
+						} else {
+							i++;
+						}
 					}
 				}
-				if ( !placed ) {
-					qtOk = false;
-					break;
+
+				if ( commit ) {
+					for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
+						tiles[ti].tx = placeX[ti];
+						tiles[ti].ty = placeY[ti];
+						tiles[ti].tileW = placeW[ti];
+						tiles[ti].tileH = placeH[ti];
+					}
+					outUsedArea = sumCandArea;
+					outRotCount = rotCount;
+					outClampedCnt = clampedCnt;
 				}
-			}
+				return true;
+			};
+
+			double sumNeed = 0.0;
+			for ( const BuildingTile & bt : tiles )
+				if ( !bt.fixedTiny ) sumNeed += std::max( 1.0, bt.needArea );
+
+			auto solveSkylineScale = [&]( double & outScale, quint64 & outUsedArea, int & outRotCount, int & outClampedCnt ) -> bool {
+				double hiS = std::sqrt( double( atlasArea ) / std::max( 1.0, sumNeed ) ) * 3.0;
+				double loS = 1e-6;
+				quint64 dummyArea = 0;
+				int dummyRot = 0, dummyClamp = 0;
+				if ( !tryPackSkyline( loS, false, dummyArea, dummyRot, dummyClamp ) )
+					return false;
+				for ( int it = 0; it < 22; it++ ) {
+					const double mid = 0.5 * ( loS + hiS );
+					if ( tryPackSkyline( mid, false, dummyArea, dummyRot, dummyClamp ) ) loS = mid;
+					else hiS = mid;
+				}
+				outScale = loS;
+				return tryPackSkyline( loS, true, outUsedArea, outRotCount, outClampedCnt );
+			};
+
+			double loS = 1e-6;
+			quint64 usedArea = 0;
+			int skyRotCount = 0;
+			int tileCapClamped = 0;
+			const int upgrades = 0;
+			bool qtOk = solveSkylineScale( loS, usedArea, skyRotCount, tileCapClamped );
 
 			if ( qtOk ) {
-				// Wave 127 + 147: Per-Tile Parallel xatlas Conformal Silhouette Packing inside BOTH 1:1 square
-				// AND 2:1 / 1:2 rectangular >= 32px Po2 Arch tiles (balanced dual-half split for 2:1 / 1:2,
-				// blockAlign=false, 90-deg rotateCharts=true, bruteForce<=128, adaptive margin/padding)!
+				// Wave 127 + 160A: Per-Tile Parallel xatlas Conformal Silhouette Packing with Micro-Chart Aggregation!
+				// Runs once per eligible Arch tile (no artificial 2:1 mid-building splits), saves local (xaW, xaH) UVs,
+				// then Pass 2 repacks ALL tiles on the 4px-aligned Skyline using each tile's EXACT xatlas aspect ratio!
 				QElapsedTimer tXa;
 				tXa.start();
 				tileXa.resize( tiles.size() );
@@ -6293,15 +6318,16 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				std::atomic<int> xaUprightAtomic{ 0 };
 				std::atomic<int> xaRectTilesAtomic{ 0 };
 				auto xaWorker = [&]() {
-					auto runXaSubTile = [&]( const std::vector<int> & subTris, int subTx, int subTy, int subS,
+					auto runXaTile = [&]( const std::vector<int> & subTris, int subW, int subH,
 						bool isRock, bool isDirect, bool noPcaSlice, TileXatlasResult & outRes ) -> bool
 					{
-						if ( subTris.size() < 4 || subS < 32 )
+						const int sMin = std::min( subW, subH );
+						if ( subTris.size() < 4 || sMin < 24 )
 							return false;
-						// Wave 147: Keep margin=2 on 4096-wide atlases (protects float16 UV ±1px ULP at U>=0.5)
-						// and >=128px tiles; use margin=1 on 32/64px tiles (adjacent tiles still keep 2px border!).
-						const int subMargin = ( atlasW >= 4096 ) ? 2 : ( subS >= 128 ? 2 : 1 );
-						const int subInner = std::max( 4, subS - 2 * subMargin );
+						const int subMargin = ( sMin <= 64 ) ? 1 : 2;
+						const int innerW = std::max( 4, subW - 2 * subMargin );
+						const int innerH = std::max( 4, subH - 2 * subMargin );
+						const int targetRes = std::max( 8, int( std::round( std::sqrt( double( innerW ) * double( innerH ) ) ) ) );
 
 						// Wave 130 + 151D: Mid-strip 3D PCA slicing for ultra-long >= 3.5:1 bridges/highways
 						// (disabled on organic Rock cat == 1 mounds and standalone cat == 2 Hero Props so curved dishes/mounds stay clean conformal charts!).
@@ -6432,41 +6458,35 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 							return false;
 						xatlas::AddMeshJoin( xa );
 
+						// Wave 160A: Micro-Chart Aggregation — merge micro-charts across bevels/trims/steps
+						// (cuts chart count and padding overhead dramatically while keeping 100% zero-overlap conformal UVs!)
 						xatlas::ChartOptions co;
 						co.maxIterations = 4;
-						if ( isRock ) {
-							co.normalDeviationWeight = 0.10f;
-							co.roundnessWeight = 0.005f;
-							co.straightnessWeight = 0.0f;
-							co.normalSeamWeight = 0.0f;
-							co.maxCost = 384.0f;
-						} else if ( isDirect ) {
-							// Wave 153 + 158: Simplygon/InstaLOD Chart Aggregation — collapse micro-charts across bevels/trims!
-							co.normalDeviationWeight = 0.15f;
-							co.roundnessWeight = 0.005f;
-							co.straightnessWeight = 0.05f;
-							co.normalSeamWeight = 0.0f;
-							co.maxCost = 384.0f;
-						} else {
-							// Wave 158: Relaxed Arch Chart Aggregation (41k -> ~8-12k charts, slashes gutter waste!)
-							co.normalDeviationWeight = 0.15f;
-							co.roundnessWeight = 0.005f;
-							co.straightnessWeight = 0.05f;
-							co.normalSeamWeight = 0.0f;
-							co.maxCost = 384.0f;
-						}
+						co.maxChartArea = 0.0f;
 						co.maxBoundaryLength = 0.0f;
+						co.normalSeamWeight = 0.0f;
+						co.roundnessWeight = 0.005f;
+						co.maxCost = 768.0f;
+						if ( isRock ) {
+							co.normalDeviationWeight = 0.06f;
+							co.straightnessWeight = 0.0f;
+						} else if ( isDirect ) {
+							co.normalDeviationWeight = 0.08f;
+							co.straightnessWeight = 0.02f;
+						} else {
+							co.normalDeviationWeight = 0.08f;
+							co.straightnessWeight = 0.02f;
+						}
 						xatlas::ComputeCharts( xa, co );
 
-						// Wave 147: Eliminate 4x4 blockAlign waste on small/medium charts (chartId-locked gutter
-						// dilation already protects every chart edge!), enable 90-deg orthogonal rotateCharts=true,
-						// deterministic bruteForce on <=128px tiles, and bilinear(1)+padding(1)=2px halo (3px on 4096 >=128px).
+						// Wave 147 + 160A: padding=1 on micro-tiles (<=64px), padding=2 on larger facade tiles (>64px);
+						// 4px-aligned Skyline tile origins already isolate 4x4 BC7 blocks across adjacent tiles!
 						xatlas::PackOptions po;
-						po.resolution = uint32_t( subInner );
-						po.padding = ( atlasW >= 4096 && subS >= 128 ) ? 2U : 1U;
+						po.resolution = uint32_t( targetRes );
+						po.padding = ( sMin <= 64 ) ? 1U : 2U;
 						po.bilinear = true;
 						po.blockAlign = false;
-						po.bruteForce = ( subS <= 128 );
+						po.bruteForce = ( sMin <= 128 );
 						po.createImage = false;
 						po.rotateChartsToAxis = true;
 						po.rotateCharts = true;
@@ -6480,9 +6500,6 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 
 						const float uw = float( xa->width );
 						const float uh = float( xa->height );
-						const float sc = std::min( float( subInner ) / uw, float( subInner ) / uh );
-						const float ox = float( subTx + subMargin ) + 0.5f * ( float( subInner ) - uw * sc );
-						const float oy = float( subTy + subMargin ) + 0.5f * ( float( subInner ) - uh * sc );
 
 						std::vector<unsigned int> locSrcVert( xm.vertexCount );
 						std::vector<Vector2> locUv( xm.vertexCount );
@@ -6557,21 +6574,22 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 							xaUprightAtomic.fetch_add( 1, std::memory_order_relaxed );
 						}
 
+						// Wave 160A: Store unscaled local xatlas UVs [0..uw]x[0..uh] so Pass 2 Skyline repack can
+						// size each tile to its exact (xaW, xaH) aspect ratio before conformal mapping to [0..1]!
 						const unsigned int vBase = unsigned( outRes.srcVert.size() );
 						outRes.srcVert.reserve( outRes.srcVert.size() + xm.vertexCount );
 						outRes.uv.reserve( outRes.uv.size() + xm.vertexCount );
 						for ( uint32_t v = 0; v < xm.vertexCount; v++ ) {
 							outRes.srcVert.push_back( locSrcVert[v] );
-							const float u = qBound( 0.0f, ( ox + locUv[v][0] * sc ) * invAtlasW, 1.0f );
-							const float vCoord = qBound( 0.0f, ( oy + locUv[v][1] * sc ) * invAtlasH, 1.0f );
-							outRes.uv.push_back( Vector2( u, vCoord ) );
+							outRes.uv.push_back( locUv[v] );
 						}
 						outRes.idx.reserve( outRes.idx.size() + locIdx.size() );
 						for ( unsigned int ix : locIdx )
 							outRes.idx.push_back( vBase + ix );
-						const double util = ( xa->utilization && xa->utilization[0] > 0.0f )
-							? double( xa->utilization[0] ) : 0.70;
-						outRes.usedPix += util * double( uw ) * double( uh ) * double( sc ) * double( sc );
+						outRes.xaW = std::max( 1.0f, uw );
+						outRes.xaH = std::max( 1.0f, uh );
+						outRes.xaUtil = ( xa->utilization && xa->utilization[0] > 0.0f )
+							? xa->utilization[0] : 0.75f;
 						outRes.chartCount += int( xa->chartCount );
 						return true;
 					};
@@ -6582,138 +6600,28 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 							break;
 						const BuildingTile & bt = tiles[ti];
 						const int sMin = std::min( bt.tileW, bt.tileH );
-						const bool isSquare = ( bt.tileW == bt.tileH );
-						const bool isRect2to1 = ( bt.tileW == 2 * bt.tileH || bt.tileH == 2 * bt.tileW );
-						if ( bt.fixedTiny || !bt.isArch || ( !isSquare && !isRect2to1 ) || sMin < 32 )
+						if ( bt.fixedTiny || !bt.isArch || sMin < 24 )
 							continue;
 						size_t nTileTris = 0;
 						for ( int cid : bt.chartIds )
 							nTileTris += charts[size_t( cid )].tris.size();
-						if ( nTileTris < ( isRect2to1 ? 8U : 4U ) )
+						if ( nTileTris < 4U )
 							continue;
-
-						const int tileMargin = ( atlasW >= 4096 ) ? 2 : ( sMin >= 128 ? 2 : 1 );
-						const int innerW = std::max( 4, bt.tileW - 2 * tileMargin );
-						const int innerH = std::max( 4, bt.tileH - 2 * tileMargin );
 
 						TileXatlasResult res;
 						res.cat = bt.cat;
 						const bool isRockTile = ( bt.cat == 1 );
 						const bool noPcaSlice = isRockTile || bt.isHeroProp || bt.isDirect;
-						bool subOk = false;
-						if ( isSquare ) {
-							std::vector<int> allTris;
-							allTris.reserve( nTileTris );
-							for ( int cid : bt.chartIds ) {
-								const auto & ct = charts[size_t( cid )].tris;
-								allTris.insert( allTris.end(), ct.begin(), ct.end() );
-							}
-							subOk = runXaSubTile( allTris, bt.tx, bt.ty, sMin, isRockTile, bt.isDirect, noPcaSlice, res );
-						} else {
-							// Wave 147: Split 2:1 / 1:2 rectangular Arch tiles into 2 balanced ~50/50 surface-area
-							// halves and pack BOTH halves with conformal xatlas into twin sMin x sMin sub-tiles!
-							std::vector<int> halfTris[2];
-							double halfArea[2] = { 0.0, 0.0 };
-							if ( bt.chartIds.size() >= 2 ) {
-								std::vector<std::pair<double, int>> cAreas;
-								cAreas.reserve( bt.chartIds.size() );
-								for ( int cid : bt.chartIds ) {
-									double sa = 0.0;
-									for ( int t : charts[size_t( cid )].tris )
-										sa += double( triArea[size_t( t )] );
-									cAreas.emplace_back( sa, cid );
-								}
-								std::sort( cAreas.begin(), cAreas.end(), []( const auto & a, const auto & b ) {
-									return a.first > b.first;
-								} );
-								for ( const auto & ca : cAreas ) {
-									const int b = ( halfArea[0] <= halfArea[1] ) ? 0 : 1;
-									const auto & ct = charts[size_t( ca.second )].tris;
-									halfTris[b].insert( halfTris[b].end(), ct.begin(), ct.end() );
-									halfArea[b] += ca.first;
-								}
-							}
-							const double sumH = halfArea[0] + halfArea[1];
-							if ( halfTris[0].size() < 4 || halfTris[1].size() < 4
-								|| sumH <= 1e-6 || std::min( halfArea[0], halfArea[1] ) < 0.25 * sumH )
-							{
-								// Exact 3D PCA major-axis area-median split so even 1-chart/asymmetric tiles split 50/50!
-								halfTris[0].clear();
-								halfTris[1].clear();
-								std::vector<int> allTris;
-								allTris.reserve( nTileTris );
-								double mx = 0.0, my = 0.0, mz = 0.0;
-								for ( int cid : bt.chartIds ) {
-									for ( int t : charts[size_t( cid )].tris ) {
-										allTris.push_back( t );
-										const Vector3 c = ( m.pos[m.idx[size_t( t ) * 3]]
-											+ m.pos[m.idx[size_t( t ) * 3 + 1]]
-											+ m.pos[m.idx[size_t( t ) * 3 + 2]] ) * ( 1.0f / 3.0f );
-										mx += double( c[0] ); my += double( c[1] ); mz += double( c[2] );
-									}
-								}
-								if ( !allTris.empty() ) {
-									const double invN = 1.0 / double( allTris.size() );
-									mx *= invN; my *= invN; mz *= invN;
-									double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
-									for ( int t : allTris ) {
-										const Vector3 c = ( m.pos[m.idx[size_t( t ) * 3]]
-											+ m.pos[m.idx[size_t( t ) * 3 + 1]]
-											+ m.pos[m.idx[size_t( t ) * 3 + 2]] ) * ( 1.0f / 3.0f );
-										const double dx = double( c[0] ) - mx, dy = double( c[1] ) - my, dz = double( c[2] ) - mz;
-										c00 += dx * dx; c01 += dx * dy; c02 += dx * dz;
-										c11 += dy * dy; c12 += dy * dz; c22 += dz * dz;
-									}
-									Vector3 e0( 1.0f, 0.37f, 0.13f );
-									e0.normalize();
-									for ( int it = 0; it < 12; it++ ) {
-										Vector3 nxt(
-											float( c00 * e0[0] + c01 * e0[1] + c02 * e0[2] ),
-											float( c01 * e0[0] + c11 * e0[1] + c12 * e0[2] ),
-											float( c02 * e0[0] + c12 * e0[1] + c22 * e0[2] ) );
-										if ( nxt.length() > 1e-6f ) { nxt.normalize(); e0 = nxt; }
-										else break;
-									}
-									std::vector<std::pair<float, int>> proj;
-									proj.reserve( allTris.size() );
-									double totA = 0.0;
-									for ( int t : allTris ) {
-										const Vector3 c = ( m.pos[m.idx[size_t( t ) * 3]]
-											+ m.pos[m.idx[size_t( t ) * 3 + 1]]
-											+ m.pos[m.idx[size_t( t ) * 3 + 2]] ) * ( 1.0f / 3.0f );
-										proj.emplace_back( Vector3::dotproduct( c, e0 ), t );
-										totA += double( triArea[size_t( t )] );
-									}
-									std::sort( proj.begin(), proj.end(), []( const auto & a, const auto & b ) {
-										return a.first < b.first;
-									} );
-									double accA = 0.0;
-									const double halfTarget = 0.5 * totA;
-									for ( size_t pi = 0; pi < proj.size(); pi++ ) {
-										const int t = proj[pi].second;
-										const bool putFirst = ( halfTris[0].size() < 4 )
-											|| ( ( accA < halfTarget ) && ( proj.size() - pi > 4 ) );
-										if ( putFirst ) {
-											halfTris[0].push_back( t );
-											accA += double( triArea[size_t( t )] );
-										} else {
-											halfTris[1].push_back( t );
-										}
-									}
-								}
-							}
-							const int sub1Tx = bt.tx + ( bt.tileW > bt.tileH ? sMin : 0 );
-							const int sub1Ty = bt.ty + ( bt.tileH > bt.tileW ? sMin : 0 );
-							subOk = runXaSubTile( halfTris[0], bt.tx, bt.ty, sMin, isRockTile, bt.isDirect, noPcaSlice, res )
-								&& runXaSubTile( halfTris[1], sub1Tx, sub1Ty, sMin, isRockTile, bt.isDirect, noPcaSlice, res );
+						std::vector<int> allTris;
+						allTris.reserve( nTileTris );
+						for ( int cid : bt.chartIds ) {
+							const auto & ct = charts[size_t( cid )].tris;
+							allTris.insert( allTris.end(), ct.begin(), ct.end() );
 						}
-						if ( !subOk )
+						if ( !runXaTile( allTris, bt.tileW, bt.tileH, isRockTile, bt.isDirect, noPcaSlice, res ) )
 							continue;
-						// Wave 127B: If xatlas fill < 25% of this tile, fall back to OBB MaxRects!
-						if ( res.usedPix < 0.25 * double( innerW ) * double( innerH ) )
+						if ( res.xaUtil < 0.25f )
 							continue;
-						if ( isRect2to1 )
-							xaRectTilesAtomic.fetch_add( 1, std::memory_order_relaxed );
 						if ( ioTriXesp && ioTriXesp->size() == nt && !bt.chartIds.empty()
 							&& !charts[size_t( bt.chartIds[0] )].tris.empty() )
 						{
@@ -6740,16 +6648,70 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				}
 				xaMs = tXa.elapsed();
 				xaSliced = xaSlicedAtomic.load( std::memory_order_relaxed );
+
+				// Wave 160A Pass 2: Aspect-Matched 4px-Aligned Skyline Repack!
+				// Update every xatlas tile's natAspect to its exact packed (xaW / xaH) rectangle so zero dead strip
+				// is wasted inside the tile, then repack & scale ALL tiles uniformly to fill ~94-97% of the atlas!
+				bool anyXa = false;
 				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
 					if ( tileXa[ti].ok ) {
-						xaTileCount++;
-						xaChartCount += tileXa[ti].chartCount;
-						for ( int cid : tiles[ti].chartIds )
-							chartHandledByXa[size_t( cid )] = 1;
+						tiles[ti].natAspect = qBound( 0.25, double( tileXa[ti].xaW ) / double( tileXa[ti].xaH ), 4.0 );
+						anyXa = true;
+					}
+				}
+				if ( anyXa ) {
+					double p2Scale = loS;
+					quint64 p2UsedArea = usedArea;
+					int p2RotCount = skyRotCount;
+					int p2ClampedCnt = tileCapClamped;
+					if ( solveSkylineScale( p2Scale, p2UsedArea, p2RotCount, p2ClampedCnt ) ) {
+						loS = p2Scale;
+						usedArea = p2UsedArea;
+						skyRotCount = p2RotCount;
+						tileCapClamped = p2ClampedCnt;
 					}
 				}
 
-				// Intra-tile MaxRects Best-Short-Side-Fit (BSSF) fallback for tiny (< 32x32), fixedTiny, or xatlas-fallback tiles!
+				// Finalize xatlas tile UVs conformally into each tile's final 4px-aligned (tx, ty, tileW, tileH),
+				// automatically matching 90-deg Skyline tile rotation when sc1 > sc0!
+				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
+					if ( !tileXa[ti].ok )
+						continue;
+					const BuildingTile & bt = tiles[ti];
+					TileXatlasResult & res = tileXa[ti];
+					const int sMin = std::min( bt.tileW, bt.tileH );
+					const int tileMargin = ( sMin <= 64 ) ? 1 : 2;
+					const int innerW = std::max( 4, bt.tileW - 2 * tileMargin );
+					const int innerH = std::max( 4, bt.tileH - 2 * tileMargin );
+					const float sc0 = std::min( float( innerW ) / res.xaW, float( innerH ) / res.xaH );
+					const float sc1 = std::min( float( innerW ) / res.xaH, float( innerH ) / res.xaW );
+					const bool flipXa = ( sc1 > sc0 * 1.001f );
+					const float sc = flipXa ? sc1 : sc0;
+					const float mapW = flipXa ? res.xaH : res.xaW;
+					const float mapH = flipXa ? res.xaW : res.xaH;
+					const float ox = float( bt.tx + tileMargin ) + 0.5f * ( float( innerW ) - mapW * sc );
+					const float oy = float( bt.ty + tileMargin ) + 0.5f * ( float( innerH ) - mapH * sc );
+					res.usedPix = double( res.xaUtil ) * double( mapW ) * double( mapH ) * double( sc ) * double( sc );
+					if ( res.usedPix < 0.25 * double( innerW ) * double( innerH ) ) {
+						res.ok = false;
+						continue;
+					}
+					for ( Vector2 & uv : res.uv ) {
+						const float lx = flipXa ? uv[1] : uv[0];
+						const float ly = flipXa ? ( res.xaW - uv[0] ) : uv[1];
+						uv = Vector2(
+							qBound( 0.0f, ( ox + lx * sc ) * invAtlasW, 1.0f ),
+							qBound( 0.0f, ( oy + ly * sc ) * invAtlasH, 1.0f ) );
+					}
+					if ( bt.tileW != bt.tileH )
+						xaRectTilesAtomic.fetch_add( 1, std::memory_order_relaxed );
+					xaTileCount++;
+					xaChartCount += res.chartCount;
+					for ( int cid : bt.chartIds )
+						chartHandledByXa[size_t( cid )] = 1;
+				}
+
+				// Intra-tile MaxRects Best-Short-Side-Fit (BSSF) fallback for tiny (< 24px), fixedTiny, or xatlas-fallback tiles!
 				struct FreeRect { int x, y, w, h; };
 				double sumPixArea = 0.0, sumWArea = 0.0;
 				for ( size_t ti = 0; ti < tiles.size(); ti++ ) {
@@ -6757,7 +6719,7 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 					const int sMin = std::min( bt.tileW, bt.tileH );
 					if ( tileXa[ti].ok ) {
 						if ( bt.isArch ) {
-							const int margin = ( atlasW >= 4096 ) ? 2 : ( sMin >= 128 ? 2 : 1 );
+							const int margin = ( sMin <= 64 ) ? 1 : 2;
 							sumPixArea += double( std::max( 4, bt.tileW - 2 * margin ) ) * double( std::max( 4, bt.tileH - 2 * margin ) );
 							sumWArea += bt.worldArea;
 						}
@@ -6772,7 +6734,7 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 						}
 						continue;
 					}
-					const int margin = ( sMin >= 32 ) ? 2 : ( sMin >= 16 ) ? 1 : 0;
+					const int margin = ( sMin > 64 ) ? 2 : ( sMin >= 16 ) ? 1 : 0;
 					const int innerW = std::max( 4, bt.tileW - 2 * margin );
 					const int innerH = std::max( 4, bt.tileH - 2 * margin );
 					const int inGut = ( sMin >= 64 ) ? 1 : 0;
@@ -6908,6 +6870,11 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 						visStatsOut->xatlasUpright = xaUprightAtomic.load( std::memory_order_relaxed );
 						visStatsOut->tileCapClamped = tileCapClamped;
 						visStatsOut->xatlasMs = xaMs;
+						visStatsOut->skylineUsed = true;
+						visStatsOut->skylineFillPct = float( double( usedArea ) * 100.0 / double( atlasArea ) );
+						visStatsOut->skylineScale = float( loS );
+						visStatsOut->skylineRotTiles = skyRotCount;
+						visStatsOut->skylineTiles = int( tiles.size() );
 					}
 				} else {
 					std::fill( chartHandledByXa.begin(), chartHandledByXa.end(), 0 );
@@ -11261,6 +11228,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( double( w158OverdrawAvg ), 0, 'f', 2 ).arg( double( w158OverdrawP95 ), 0, 'f', 1 )
 			.arg( bakeVkRtRays ).arg( bakeVkRtHits ).arg( bakeVkRtMs )
 			.arg( hydratedDiffCnt ).arg( hydratedSpecCnt ).arg( materials.size() ).arg( bakeMissFb );
+		*reportOut += QString( " w160_pack(skyline=%1 fill=%2% scale=%3 rot=%4 tiles=%5)" )
+			.arg( visStats.skylineUsed ? 1 : 0 )
+			.arg( double( visStats.skylineFillPct ), 0, 'f', 1 )
+			.arg( double( visStats.skylineScale ), 0, 'f', 4 )
+			.arg( visStats.skylineRotTiles )
+			.arg( visStats.skylineTiles );
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )
