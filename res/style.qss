@@ -172,10 +172,11 @@ QDockWidget {
     color: ${textBright};
 }
 QDockWidget > QWidget {
-    background: ${bgPanel};
+    background-color: ${bgPanel};
     border: 1px solid ${borderPanel};
+    border-top: none;
     border-top-left-radius: 0px;
-    border-top-right-radius: 6px;
+    border-top-right-radius: 0px;
     border-bottom-left-radius: 6px;
     border-bottom-right-radius: 6px;
 }
@@ -189,26 +190,32 @@ QMainWindow > QTabBar {
     qproperty-drawBase: 0;
 }
 QDockWidget::title {
-    background: ${bgPanel};
+    background-color: ${bgPanel};
     color: ${textBright};
     border: 1px solid ${borderPanel};
-    border-bottom: 1px solid ${borderDim};
+    border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
     padding: 4px 8px;
     font-weight: 600;
     text-align: left;
 }
-QWidget#PbrDockTitle {
-    background: ${bgPanel};
+QFrame#PbrDockTitle, QWidget#PbrDockTitle {
+    background-color: ${bgPanel};
     border: 1px solid ${borderPanel};
-    border-bottom: 1px solid ${borderDim};
+    border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
 }
+QDockWidget:hover QFrame#PbrDockTitle,
+QDockWidget:hover QWidget#PbrDockTitle,
+QDockWidget:hover > QWidget,
+QFrame#PbrDockTitle:hover {
+    border-color: ${borderHover};
+}
 QLabel#PbrDockTitleLabel {
-    color: ${textMuted};
-    font-size: 8.5pt;
+    color: ${textBright};
+    font-size: 9pt;
     font-weight: 600;
     background: transparent;
 }
@@ -242,14 +249,25 @@ QScrollArea, QAbstractScrollArea { border: none; }
 QFrame[frameShape="4"], QFrame[frameShape="5"] { color: ${borderDim}; }
 
 /* Live PBRMaterialEditorQt beveled 6px panels with subtle #636976 hover outline */
-QFrame#TopBar, QFrame#SidePanel, QFrame#PagesPanel, QFrame#PreviewViewportPanel, QFrame#PreviewSettingsPanel,
-QWidget#LeftColumnHost, QWidget#centralwidget {
+QFrame#TopBar, QFrame#SidePanel, QFrame#PagesPanel, QFrame#PreviewSettingsPanel {
     background-color: ${bgPanel};
     border: 1px solid ${borderPanel};
     border-radius: 6px;
 }
-QFrame#TopBar:hover, QFrame#SidePanel:hover, QFrame#PagesPanel:hover, QFrame#PreviewViewportPanel:hover, QFrame#PreviewSettingsPanel:hover,
-QWidget#LeftColumnHost:hover, QWidget#centralwidget:hover, QToolBar:hover {
+QFrame#TopBar:hover, QFrame#SidePanel:hover, QFrame#PagesPanel:hover, QFrame#PreviewSettingsPanel:hover,
+QToolBar:hover {
+    border-color: ${borderHover};
+}
+QFrame#PreviewViewportPanel, QWidget#LeftColumnHost {
+    background-color: ${bgPanel};
+    border: 1px solid ${borderPanel};
+    border-top: none;
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
+    border-bottom-left-radius: 6px;
+    border-bottom-right-radius: 6px;
+}
+QFrame#PreviewViewportPanel:hover, QWidget#LeftColumnHost:hover {
     border-color: ${borderHover};
 }
 QFrame#PreviewPanel { background: transparent; border: none; }

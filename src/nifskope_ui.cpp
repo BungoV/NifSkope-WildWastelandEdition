@@ -307,13 +307,14 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	if ( dock->titleBarWidget() && dock->titleBarWidget()->objectName() == QLatin1String( "PbrDockTitle" ) )
 		return;
 
-	auto * bar = new QWidget( dock );
+	auto * bar = new QFrame( dock );
 	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
+	bar->setFrameShape( QFrame::StyledPanel );
 	bar->setAttribute( Qt::WA_StyledBackground, true );
-	bar->setFixedHeight( 22 );
+	bar->setFixedHeight( 26 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 8, 0, 4, 0 );
+	lay->setContentsMargins( 8, 4, 6, 2 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -337,7 +338,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 		if ( !mw || !dock || !bar )
 			return;
 		const bool tabified = !mw->tabifiedDockWidgets( dock ).isEmpty();
-		bar->setFixedHeight( tabified ? 0 : 22 );
+		bar->setFixedHeight( tabified ? 0 : 26 );
 		// Also refresh any tabified partner docks so neither shows a redundant inner title bar
 		for ( QDockWidget * peer : mw->tabifiedDockWidgets( dock ) ) {
 			if ( QWidget * pt = peer ? peer->titleBarWidget() : nullptr ) {
@@ -30247,7 +30248,8 @@ void NifSkope::restoreUi()
 	if ( viewportHeader && ui->tMode && ui->tRender ) {
 		viewportHeader->setObjectName( QStringLiteral( "ViewportHeaderBar" ) );
 		viewportHeader->setAutoFillBackground( false );
-		viewportHeader->setAttribute( Qt::WA_StyledBackground, true );
+		viewportHeader->setAttribute( Qt::WA_StyledBackground, false );
+		viewportHeader->setAttribute( Qt::WA_NoSystemBackground, true );
 		viewportHeader->setFixedHeight( 24 );
 		// Wave 165E: Match PBRMaterialEditorQt PreviewViewportPanel — 6px container margin around the 3D viewport
 		// so the #2d2f33 panel, 6px beveled corners, and #444850/#636976 hover outline are clearly visible,
@@ -30308,6 +30310,8 @@ void NifSkope::restoreUi()
 			viewportHeader->setProperty( "wwFloatingOverlay", true );
 			viewportHeader->setParent( this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus );
 			viewportHeader->setAttribute( Qt::WA_TranslucentBackground, true );
+			viewportHeader->setAttribute( Qt::WA_NoSystemBackground, true );
+			viewportHeader->setAttribute( Qt::WA_StyledBackground, false );
 			viewportHeader->setAttribute( Qt::WA_ShowWithoutActivating, true );
 			viewportHeader->setMinimumWidth( 0 );
 			viewportHeader->setStyleSheet( QStringLiteral( "QWidget#ViewportHeaderBar { background: transparent; border: none; }" ) );
