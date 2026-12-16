@@ -1,0 +1,287 @@
+/***** BEGIN LICENSE BLOCK *****
+
+BSD License - see nifskope.h
+
+***** END LICENCE BLOCK *****/
+
+#include "lodhnative.h"
+#include "lodhfile.h"
+
+#include "model/nifmodel.h"
+#include "spells/blocks.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QHash>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace
+{
+
+constexpr std::size_t kMaxBatchVerts = 60000u;
+
+// Full-precision FO4 BSTriShape descriptor: VF_VERTEX | VF_UV | VF_NORMALS | VF_TANGENTS (+ VF_COLORS set below)
+constexpr std::uint64_t kLodhBaseVertexDesc = 0x0041B00000650407ULL;
+
+QString resolveLodhAsset( const QString & lodhDir, const QString & storedPath )
+{
+	if ( storedPath.isEmpty() )
+		return QString();
+	const QDir dir( lodhDir );
+	// 1. Prefer sibling file in the exact same directory as the opened .lodh (works even outside configured MO2/Data paths)
+	QString norm = storedPath;
+	norm.replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) );
+	const QString baseName = QFileInfo( norm ).fileName();
+	if ( !baseName.isEmpty() ) {
+		const QFileInfo sib( dir.filePath( baseName ) );
+		if ( sib.exists() && sib.isFile() )
+			return QDir::toNativeSeparators( sib.absoluteFilePath() );
+	}
+	// 2. Relative to lodhDir
+	const QFileInfo rel( dir.filePath( norm ) );
+	if ( rel.exists() && rel.isFile() )
+		return QDir::toNativeSeparators( rel.absoluteFilePath() );
+	// 3. Direct absolute path
+	const QFileInfo abs( norm );
+	if ( abs.isAbsolute() && abs.exists() && abs.isFile() )
+		return QDir::toNativeSeparators( abs.absoluteFilePath() );
+	// 4. Fall back to game-relative VFS path
+	return QDir::toNativeSeparators( storedPath );
+}
+
+void attachLodhMaterial( NifModel * nif, const QModelIndex & iRoot, const QModelIndex & iShape,
+	const QString & pbrmResolved, const QString & diffResolved, const QString & nrmResolved,
+	const QString & rmaosResolved, const QString & emisResolved )
+{
+	const bool hasEmis = !emisResolved.isEmpty();
+	QModelIndex iShader = nif->insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
+	nif->set<quint32>( iShader, "Shader Type", hasEmis ? 2U : 0U );
+	nif->set<quint32>( iShader, "Shader Flags 1",
+		hasEmis ? 2151677953U : ( 2151677953U & ~0x400000U ) );
+	// 0x25 = ZBuffer_Write | ZBuffer_Test | Vertex_Colors (for vertex AO); +0x40 = Glow_Map if emissive
+	nif->set<quint32>( iShader, "Shader Flags 2", hasEmis ? ( 0x25U | 0x40U ) : 0x25U );
+	if ( !pbrmResolved.isEmpty() )
+		nif->set<QString>( iShader, "Name", pbrmResolved );
+	if ( hasEmis ) {
+		nif->set<Color3>( iShader, "Emissive Color", Color3( 1.0f, 1.0f, 1.0f ) );
+		nif->set<float>( iShader, "Emissive Multiple", 1.0f );
+	}
+
+	QModelIndex iTexSet = nif->insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
+	nif->setLink( iShader, "Texture Set", nif->getBlockNumber( iTexSet ) );
+	nif->set<uint>( iTexSet, "Num Textures", 10 );
+	nif->updateArraySize( iTexSet, "Textures" );
+	QModelIndex iArr = nif->getIndex( iTexSet, "Textures" );
+	if ( !diffResolved.isEmpty() )
+		nif->set<QString>( nif->getIndex( iArr, 0 ), diffResolved );
+	if ( !nrmResolved.isEmpty() )
+		nif->set<QString>( nif->getIndex( iArr, 1 ), nrmResolved );
+	if ( hasEmis )
+		nif->set<QString>( nif->getIndex( iArr, 2 ), emisResolved );
+	if ( !rmaosResolved.isEmpty() )
+		nif->set<QString>( nif->getIndex( iArr, 7 ), rmaosResolved );
+
+	nif->setLink( iShape, "Shader Property", nif->getBlockNumber( iShader ) );
+	addLink( nif, iRoot, QStringLiteral( "Children" ), nif->getBlockNumber( iShape ) );
+}
+
+}  // namespace
+
+bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * errorOut, QStringList * notesOut )
+{
+	auto fail = [errorOut]( const QString & msg ) {
+		if ( errorOut )
+			*errorOut = msg;
+		return false;
+	};
+	if ( !nif )
+		return fail( QStringLiteral( "lodh: null NifModel" ) );
+
+	LodhChunkData chunk;
+	if ( !lodhRead( filePath, chunk, errorOut ) )
+		return false;
+
+	if ( !nif->createNew( 0x14020007, 12, 130 ) )
+		return fail( QStringLiteral( "lodh: could not create Fallout 4 document" ) );
+
+	const QFileInfo fi( filePath );
+	const QString lodhDir = fi.absolutePath();
+	const QString diffResolved = resolveLodhAsset( lodhDir, chunk.diffPath );
+	const QString nrmResolved = resolveLodhAsset( lodhDir, chunk.nrmPath );
+	const QString rmaosResolved = resolveLodhAsset( lodhDir, chunk.rmaosPath );
+	const QString emisResolved = resolveLodhAsset( lodhDir, chunk.emisPath );
+	QString pbrmResolved = resolveLodhAsset( lodhDir, chunk.pbrmPath );
+	if ( pbrmResolved.isEmpty() ) {
+		const QFileInfo sibPbrm( QDir( lodhDir ).filePath( fi.completeBaseName() + QStringLiteral( ".pbrm" ) ) );
+		if ( sibPbrm.exists() && sibPbrm.isFile() )
+			pbrmResolved = QDir::toNativeSeparators( sibPbrm.absoluteFilePath() );
+	}
+
+	BSVertexDesc desc( kLodhBaseVertexDesc );
+	desc.SetFlag( VertexFlags::VF_COLORS );
+	desc.ResetAttributeOffsets( 130 );
+	const std::uint64_t vertexDesc = desc.Value();
+	const int stride = int( desc.GetVertexSize() );
+
+	std::vector<LodhGroup> groups = chunk.groups;
+	if ( groups.empty() && !chunk.indices.empty() ) {
+		LodhGroup g {};
+		g.xespKey = 0u;
+		g.firstIndex = 0u;
+		g.indexCount = std::uint32_t( chunk.indices.size() );
+		groups.push_back( g );
+	}
+
+	const QString wsLabel = chunk.worldEdid.isEmpty() ? fi.completeBaseName() : chunk.worldEdid;
+
+	nif->holdUpdates( true );
+	QModelIndex iRoot = nif->insertNiBlock( QStringLiteral( "NiNode" ) );
+	nif->set<QString>( iRoot, "Name",
+		QStringLiteral( "%1.%2.%3.%4" ).arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy ) );
+	nif->set<quint32>( iRoot, "Flags", 14 );
+	nif->set<float>( iRoot, "Scale", 1.0f );
+
+	int shapeCount = 0;
+	std::size_t totalTris = 0u;
+	std::size_t totalVertsOut = 0u;
+
+	for ( std::size_t gi = 0u; gi < groups.size(); gi++ ) {
+		const LodhGroup & grp = groups[gi];
+		const std::size_t idxBegin = std::min<std::size_t>( grp.firstIndex, chunk.indices.size() );
+		const std::size_t idxEnd = std::min<std::size_t>( idxBegin + grp.indexCount, chunk.indices.size() );
+		const std::size_t triCount = ( idxEnd - idxBegin ) / 3u;
+		if ( triCount == 0u )
+			continue;
+
+		const QString baseName = ( grp.xespKey != 0u )
+			? QStringLiteral( "xesp_%1_%2" )
+				.arg( quint32( grp.xespKey >> 1 ), 8, 16, QLatin1Char( '0' ) )
+				.arg( quint32( grp.xespKey & 1u ) )
+			: QStringLiteral( "%1_L%2_%3_%4" ).arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
+
+		std::size_t tCursor = 0u;
+		int part = 0;
+		while ( tCursor < triCount ) {
+			QHash<std::uint32_t, quint16> remap;
+			std::vector<std::uint32_t> batchVerts;
+			std::vector<Triangle> batchTris;
+			batchVerts.reserve( std::min<std::size_t>( triCount * 3u, kMaxBatchVerts ) );
+			batchTris.reserve( triCount - tCursor );
+
+			for ( ; tCursor < triCount; tCursor++ ) {
+				if ( batchVerts.size() + 3u > kMaxBatchVerts )
+					break;
+				const std::size_t base = idxBegin + tCursor * 3u;
+				const std::uint32_t srcIdx[3] = {
+					chunk.indices[base + 0u],
+					chunk.indices[base + 1u],
+					chunk.indices[base + 2u]
+				};
+				if ( srcIdx[0] >= chunk.vertices.size()
+					|| srcIdx[1] >= chunk.vertices.size()
+					|| srcIdx[2] >= chunk.vertices.size() )
+				{
+					continue;
+				}
+				quint16 dstIdx[3];
+				for ( int k = 0; k < 3; k++ ) {
+					auto it = remap.constFind( srcIdx[k] );
+					if ( it != remap.constEnd() ) {
+						dstIdx[k] = it.value();
+					} else {
+						const quint16 nv = quint16( batchVerts.size() );
+						remap.insert( srcIdx[k], nv );
+						batchVerts.push_back( srcIdx[k] );
+						dstIdx[k] = nv;
+					}
+				}
+				batchTris.push_back( Triangle( dstIdx[0], dstIdx[1], dstIdx[2] ) );
+			}
+			if ( batchVerts.empty() || batchTris.empty() )
+				continue;
+
+			part++;
+			shapeCount++;
+			totalVertsOut += batchVerts.size();
+			totalTris += batchTris.size();
+
+			QModelIndex iShape = nif->insertNiBlock( QStringLiteral( "BSTriShape" ) );
+			nif->set<QString>( iShape, "Name",
+				part > 1 ? QStringLiteral( "%1_%2" ).arg( baseName ).arg( part ) : baseName );
+			nif->set<quint32>( iShape, "Flags", 14 );
+			nif->set<float>( iShape, "Scale", 1.0f );
+			nif->set<Vector3>( iShape, "Translation", Vector3( 0.0f, 0.0f, 0.0f ) );
+			nif->set<BSVertexDesc>( iShape, "Vertex Desc", vertexDesc );
+			nif->set<quint32>( iShape, "Num Vertices", quint32( batchVerts.size() ) );
+			nif->set<quint32>( iShape, "Num Triangles", quint32( batchTris.size() ) );
+			nif->set<quint32>( iShape, "Data Size",
+				quint32( qint64( batchVerts.size() ) * stride + qint64( batchTris.size() ) * 6 ) );
+
+			nif->setState( BaseModel::Processing );
+			QModelIndex iVertexData = nif->getIndex( iShape, "Vertex Data" );
+			nif->updateArraySize( iVertexData );
+			Vector3 lo( 3.4e38f, 3.4e38f, 3.4e38f );
+			Vector3 hi( -3.4e38f, -3.4e38f, -3.4e38f );
+			for ( std::size_t v = 0u; v < batchVerts.size(); v++ ) {
+				const LodhVertex & lv = chunk.vertices[batchVerts[v]];
+				const Vector3 pos( lv.pos[0], lv.pos[1], lv.pos[2] );
+				for ( int k = 0; k < 3; k++ ) {
+					lo[k] = std::min( lo[k], pos[k] );
+					hi[k] = std::max( hi[k], pos[k] );
+				}
+				const Vector2 uv( float( lv.uv[0] ) * ( 1.0f / 65535.0f ),
+					float( lv.uv[1] ) * ( 1.0f / 65535.0f ) );
+				float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+				lodhUnpackNormalOct12( lv.nrm, nx, ny, nz );
+				float tx = 0.0f, ty = 1.0f, tz = 0.0f, bx = 1.0f, by = 0.0f, bz = 0.0f;
+				lodhUnpackTangentRoll( nx, ny, nz, lv.tang, tx, ty, tz, bx, by, bz );
+				const float ao = float( lv.ao ) * ( 1.0f / 255.0f );
+
+				const QModelIndex row = nif->index( int( v ), 0, iVertexData );
+				nif->set<Vector3>( row, "Vertex", pos );
+				nif->set<HalfVector2>( row, "UV", HalfVector2( uv ) );
+				nif->set<ByteVector3>( row, "Normal", ByteVector3( Vector3( nx, ny, nz ) ) );
+				nif->set<ByteVector3>( row, "Tangent", ByteVector3( Vector3( tx, ty, tz ) ) );
+				nif->set<float>( row, "Bitangent X", bx );
+				nif->set<float>( row, "Bitangent Y", by );
+				nif->set<float>( row, "Bitangent Z", bz );
+				nif->set<ByteColor4>( row, "Vertex Colors", ByteColor4( FloatVector4( ao, ao, ao, 1.0f ) ) );
+			}
+
+			QModelIndex iTris = nif->getIndex( iShape, "Triangles" );
+			nif->updateArraySize( iTris );
+			nif->setArray<Triangle>( iTris, QVector<Triangle>( batchTris.begin(), batchTris.end() ) );
+
+			QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
+			if ( iBound.isValid() ) {
+				const Vector3 center = ( lo + hi ) * 0.5f;
+				nif->set<Vector3>( iBound, "Center", center );
+				nif->set<float>( iBound, "Radius", ( hi - center ).length() );
+			}
+			nif->restoreState();
+
+			attachLodhMaterial( nif, iRoot, iShape, pbrmResolved, diffResolved, nrmResolved, rmaosResolved, emisResolved );
+		}
+	}
+
+	nif->holdUpdates( false );
+	nif->updateModel();
+
+	if ( notesOut ) {
+		notesOut->append( QStringLiteral( "lodh: %1 dim=%2 chunk=(%3,%4) verts=%5 tris=%6 groups=%7 shapes=%8 pbrm=%9" )
+			.arg( wsLabel )
+			.arg( chunk.dim )
+			.arg( chunk.cx )
+			.arg( chunk.cy )
+			.arg( qulonglong( totalVertsOut ) )
+			.arg( qulonglong( totalTris ) )
+			.arg( qulonglong( groups.size() ) )
+			.arg( shapeCount )
+			.arg( pbrmResolved.isEmpty() ? QStringLiteral( "none" ) : pbrmResolved ) );
+	}
+	return true;
+}

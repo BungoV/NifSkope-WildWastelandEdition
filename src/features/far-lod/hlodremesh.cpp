@@ -7,6 +7,8 @@ BSD License - see nifskope.h
 #include "hlodremesh.h"
 #include "hlod_vk.h"
 #include "lodgenbc7.h"
+#include "features/far-lod/lodgenlayout.h"
+#include "features/far-lod/lodhfile.h"
 #include "xatlas/xatlas.h"
 
 #include "ba2file.hpp"
@@ -9515,7 +9517,35 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 	}
 
-	auto nifTexRef = []( const QString & absPath ) -> QString {
+	const bool isLodh = btoPath.endsWith( QLatin1String( ".lodh" ), Qt::CaseInsensitive );
+	QString lodhWorldEdid;
+	int lodhCx = int( std::lround( double( chunkOrigin[0] ) / 4096.0 ) );
+	int lodhCy = int( std::lround( double( chunkOrigin[1] ) / 4096.0 ) );
+	if ( isLodh ) {
+		const QString stem = QFileInfo( btoPath ).completeBaseName();
+		const QStringList parts = stem.split( QChar( '.' ) );
+		if ( parts.size() >= 4 ) {
+			bool okX = false, okY = false;
+			const int px = parts[parts.size() - 2].toInt( &okX );
+			const int py = parts[parts.size() - 1].toInt( &okY );
+			if ( okX && okY ) {
+				lodhCx = px;
+				lodhCy = py;
+			}
+			lodhWorldEdid = parts.mid( 0, parts.size() - 3 ).join( QChar( '.' ) );
+		}
+		if ( lodhWorldEdid.isEmpty() ) {
+			QDir d = QFileInfo( btoPath ).absoluteDir();
+			if ( d.dirName().compare( QLatin1String( "HLOD" ), Qt::CaseInsensitive ) == 0 )
+				d.cdUp();
+			lodhWorldEdid = d.dirName();
+		}
+	}
+	const QString lodhGameBase = isLodh ? ( lodgenFo4csGameHlodPath( lodhWorldEdid ) + QChar( '\\' ) ) : QString();
+
+	auto nifTexRef = [&]( const QString & absPath ) -> QString {
+		if ( isLodh )
+			return lodhGameBase + QFileInfo( absPath ).fileName();
 		QString norm = QDir::cleanPath( absPath );
 		const int idx = norm.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
 		if ( idx >= 0 )
@@ -9563,26 +9593,143 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		const QString normA = QDir::cleanPath( atlasBaseOut );
 		const int tIdx = normA.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
 		const QString stemName = QFileInfo( normA ).fileName();
-		const QString pbrmOutPath = ( tIdx >= 0 )
-			? ( normA.left( tIdx ) + QStringLiteral( "/materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) )
-			: ( QFileInfo( normA ).absolutePath() + QStringLiteral( "/../materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) );
+		const QString pbrmOutPath = isLodh
+			? ( atlasBaseOut + QStringLiteral( ".pbrm" ) )
+			: ( ( tIdx >= 0 )
+				? ( normA.left( tIdx ) + QStringLiteral( "/materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) )
+				: ( QFileInfo( normA ).absolutePath() + QStringLiteral( "/../materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) ) );
 		if ( !writePbrmV6( pbrmOutPath, nifTexRef( dPath ), nifTexRef( nPath ), nifTexRef( rmaosPath ),
 			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid ) )
 		{
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( pbrmOutPath );
 			return false;
 		}
-		pbrmMatRef = QStringLiteral( "Materials\\LOD\\" ) + stemName + QStringLiteral( ".pbrm" );
+		pbrmMatRef = isLodh
+			? nifTexRef( pbrmOutPath )
+			: ( QStringLiteral( "Materials\\LOD\\" ) + stemName + QStringLiteral( ".pbrm" ) );
 	}
 
 	int xespGroupsOut = 0, xespShapesOut = 0;
 	quint64 xespTrisOut = 0;
-	if ( !writeShellNif( btoPath, combined, hdrVer, usrVer, bsVer ? bsVer : 130U,
-		nifTexRef( dPath ), nifTexRef( nPath ), emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath ),
-		QString(), QString(), errOut,
-		chunkOrigin, float( std::max( 1, dim ) ), pbrmMatRef, &triXespKeys,
-		&xespGroupsOut, &xespTrisOut, &xespShapesOut, hasEmis ? nifTexRef( emisPath ) : QString() ) )
-		return false;
+	if ( isLodh ) {
+		LodhChunkData lodhData;
+		lodhData.dim = std::int32_t( std::max( 1, dim ) );
+		lodhData.cx = std::int32_t( lodhCx );
+		lodhData.cy = std::int32_t( lodhCy );
+		lodhData.flags = ( hasEmis ? kLodhFlagHasEmissive : 0u ) | ( emitPbrm ? kLodhFlagHasPbrm : 0u );
+		lodhData.chunkOrigin[0] = chunkOrigin[0];
+		lodhData.chunkOrigin[1] = chunkOrigin[1];
+		lodhData.chunkOrigin[2] = chunkOrigin[2];
+		lodhData.worldEdid = lodhWorldEdid;
+		lodhData.diffPath = nifTexRef( dPath );
+		lodhData.nrmPath = nifTexRef( nPath );
+		lodhData.rmaosPath = emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath );
+		lodhData.emisPath = hasEmis ? nifTexRef( emisPath ) : QString();
+		lodhData.pbrmPath = emitPbrm ? pbrmMatRef : QString();
+
+		const size_t nv = combined.pos.size();
+		lodhData.vertices.resize( nv );
+		float aabbMin[3] = { 3.4e38f, 3.4e38f, 3.4e38f };
+		float aabbMax[3] = { -3.4e38f, -3.4e38f, -3.4e38f };
+		for ( size_t v = 0; v < nv; v++ ) {
+			LodhVertex & lv = lodhData.vertices[v];
+			const Vector3 lp = combined.pos[v] - chunkOrigin;
+			lv.pos[0] = lp[0];
+			lv.pos[1] = lp[1];
+			lv.pos[2] = lp[2];
+			for ( int k = 0; k < 3; k++ ) {
+				aabbMin[k] = std::min( aabbMin[k], lp[k] );
+				aabbMax[k] = std::max( aabbMax[k], lp[k] );
+			}
+			const float u = ( v < combined.uv.size() ) ? qBound( 0.0f, combined.uv[v][0], 1.0f ) : 0.0f;
+			const float vc = ( v < combined.uv.size() ) ? qBound( 0.0f, combined.uv[v][1], 1.0f ) : 0.0f;
+			lv.uv[0] = std::uint16_t( qBound( 0, int( std::lround( double( u ) * 65535.0 ) ), 65535 ) );
+			lv.uv[1] = std::uint16_t( qBound( 0, int( std::lround( double( vc ) * 65535.0 ) ), 65535 ) );
+			const Vector3 n = ( v < combined.nrm.size() ) ? combined.nrm[v] : Vector3( 0.0f, 0.0f, 1.0f );
+			const Vector3 t = ( v < combined.tang.size() ) ? combined.tang[v] : Vector3( 0.0f, 1.0f, 0.0f );
+			const Vector3 b = ( v < combined.bitan.size() ) ? combined.bitan[v] : Vector3( 1.0f, 0.0f, 0.0f );
+			lodhPackNormalOct12( n[0], n[1], n[2], lv.nrm );
+			lv.tang = lodhPackTangentRoll( n[0], n[1], n[2], t[0], t[1], t[2], b[0], b[1], b[2] );
+			const float aoV = ( v < combined.ao.size() ) ? qBound( 0.0f, combined.ao[v], 1.0f ) : 1.0f;
+			lv.ao = std::uint8_t( qBound( 0, int( std::lround( double( aoV ) * 255.0 ) ), 255 ) );
+			lv.pad[0] = 0;
+			lv.pad[1] = 0;
+			lv.pad[2] = 0;
+		}
+		if ( nv > 0 ) {
+			for ( int k = 0; k < 3; k++ ) {
+				lodhData.aabbMin[k] = aabbMin[k];
+				lodhData.aabbMax[k] = aabbMax[k];
+			}
+		}
+
+		// Partition triangles by XESP key: xespKey == 0 static group first, then sorted quest-state groups
+		const size_t totalTris = combined.idx.size() / 3;
+		const bool hasXesp = ( triXespKeys.size() == totalTris );
+		std::map<quint64, std::vector<size_t>> xespGroups;
+		for ( size_t t = 0; t < totalTris; t++ ) {
+			const quint64 xk = hasXesp ? triXespKeys[t] : 0ULL;
+			xespGroups[xk].push_back( t );
+		}
+		lodhData.indices.reserve( combined.idx.size() );
+		lodhData.groups.reserve( xespGroups.size() );
+		for ( const auto & kv : xespGroups ) {
+			const quint64 xk = kv.first;
+			const auto & tList = kv.second;
+			if ( tList.empty() )
+				continue;
+			LodhGroup grp{};
+			grp.xespKey = std::uint64_t( xk );
+			grp.firstIndex = std::uint32_t( lodhData.indices.size() );
+			grp.indexCount = std::uint32_t( tList.size() * 3 );
+			float gMin[3] = { 3.4e38f, 3.4e38f, 3.4e38f };
+			float gMax[3] = { -3.4e38f, -3.4e38f, -3.4e38f };
+			for ( size_t t : tList ) {
+				for ( int k = 0; k < 3; k++ ) {
+					const std::uint32_t vi = std::uint32_t( combined.idx[t * 3 + size_t( k )] );
+					lodhData.indices.push_back( vi );
+					if ( vi < lodhData.vertices.size() ) {
+						const LodhVertex & lv = lodhData.vertices[vi];
+						for ( int c = 0; c < 3; c++ ) {
+							gMin[c] = std::min( gMin[c], lv.pos[c] );
+							gMax[c] = std::max( gMax[c], lv.pos[c] );
+						}
+					}
+				}
+			}
+			const float gcx = 0.5f * ( gMin[0] + gMax[0] );
+			const float gcy = 0.5f * ( gMin[1] + gMax[1] );
+			const float gcz = 0.5f * ( gMin[2] + gMax[2] );
+			float maxR2 = 0.0f;
+			for ( std::uint32_t ii = grp.firstIndex; ii < grp.firstIndex + grp.indexCount; ii++ ) {
+				const std::uint32_t vi = lodhData.indices[ii];
+				if ( vi < lodhData.vertices.size() ) {
+					const LodhVertex & lv = lodhData.vertices[vi];
+					const float dx = lv.pos[0] - gcx, dy = lv.pos[1] - gcy, dz = lv.pos[2] - gcz;
+					maxR2 = std::max( maxR2, dx * dx + dy * dy + dz * dz );
+				}
+			}
+			grp.boundSphere[0] = gcx;
+			grp.boundSphere[1] = gcy;
+			grp.boundSphere[2] = gcz;
+			grp.boundSphere[3] = std::sqrt( maxR2 );
+			lodhData.groups.push_back( grp );
+			if ( xk != 0ULL ) {
+				xespGroupsOut++;
+				xespShapesOut++;
+				xespTrisOut += quint64( tList.size() );
+			}
+		}
+		if ( !lodhWrite( btoPath, lodhData, errOut ) )
+			return false;
+	} else {
+		if ( !writeShellNif( btoPath, combined, hdrVer, usrVer, bsVer ? bsVer : 130U,
+			nifTexRef( dPath ), nifTexRef( nPath ), emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath ),
+			QString(), QString(), errOut,
+			chunkOrigin, float( std::max( 1, dim ) ), pbrmMatRef, &triXespKeys,
+			&xespGroupsOut, &xespTrisOut, &xespShapesOut, hasEmis ? nifTexRef( emisPath ) : QString() ) )
+			return false;
+	}
 
 	const double elapsedS = double( timer.elapsed() ) * 0.001;
 	if ( reportOut ) {

@@ -438,6 +438,7 @@ HEADERS += \
 	src/nifparsestress.h \
 	src/features/far-lod/lodtfile.h \
 	src/features/far-lod/lodofile.h \
+	src/features/far-lod/lodhfile.h \
 	src/features/far-lod/lodifile.h \
 	src/features/far-lod/lodpfile.h \
 	src/features/far-lod/lodpplace.h \
@@ -522,6 +523,7 @@ HEADERS += \
 	src/cellfavorites.h \
 	src/cellfavoritespanel.h \
 	src/features/far-lod/lodinative.h \
+	src/features/far-lod/lodhnative.h \
 	src/features/far-lod/lodtsheets.h \
 	src/features/far-lod/lodgenaggregate.h \
 	src/features/far-lod/hlodremesh.h \
@@ -824,6 +826,7 @@ SOURCES += \
 	src/features/far-lod/lodgenparallel.cpp \
 	src/nifparsestress.cpp \
 	src/features/far-lod/lodofile.cpp \
+	src/features/far-lod/lodhfile.cpp \
 	src/features/far-lod/lodifile.cpp \
 	src/features/far-lod/lodpfile.cpp \
 	src/features/far-lod/lodpplace.cpp \
@@ -904,6 +907,7 @@ SOURCES += \
 	src/cellworkspacetest.cpp \
 	src/cellcensustest.cpp \
 	src/features/far-lod/lodinative.cpp \
+	src/features/far-lod/lodhnative.cpp \
 	src/features/far-lod/lodtsheets.cpp \
 	src/features/far-lod/lodgenaggregate.cpp \
 	src/features/far-lod/hlodremesh.cpp \

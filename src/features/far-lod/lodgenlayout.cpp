@@ -24,6 +24,11 @@ QString lodgenFo4csWorldDir( const QString & modFolder, const QString & ws )
 	return lodgenFo4csRoot( modFolder ) + QChar( '/' ) + ws;
 }
 
+QString lodgenFo4csHlodDir( const QString & modFolder, const QString & ws )
+{
+	return lodgenFo4csWorldDir( modFolder, ws ) + QStringLiteral( "/HLOD" );
+}
+
 QString lodgenFo4csCardDir( const QString & modFolder )
 {
 	return lodgenFo4csRoot( modFolder ) + QStringLiteral( "/Cards" );
@@ -32,6 +37,11 @@ QString lodgenFo4csCardDir( const QString & modFolder )
 QString lodgenFo4csGameWorldPath( const QString & ws )
 {
 	return lodgenFo4csFolderName() + QChar( 92 ) + ws;
+}
+
+QString lodgenFo4csGameHlodPath( const QString & ws )
+{
+	return lodgenFo4csGameWorldPath( ws ) + QChar( 92 ) + QStringLiteral( "HLOD" );
 }
 
 QString lodgenFo4csGameCardPath()

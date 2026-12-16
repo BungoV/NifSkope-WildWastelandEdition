@@ -173,10 +173,11 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 	if ( opts.wantBto ) {
 		QString manifest, cerr;
 		const bool willRemeshBto = ( object.hlodFromNear && job.dim >= 8 );
+		const bool nativeLodh = ( willRemeshBto && !opts.btoScratchDir.isEmpty() );
 		std::vector<HlodProtoGroup> chunkProtoGroups;
 		// The scratch directory when the `.BTO` is scaffolding, `meshDir` when it is an output.
 		const QString btoDir = opts.btoScratchDir.isEmpty() ? opts.meshDir : opts.btoScratchDir;
-		const QString path = btoDir + QStringLiteral( "/" ) + stem + QStringLiteral( ".BTO" );
+		QString path = btoDir + QStringLiteral( "/" ) + stem + QStringLiteral( ".BTO" );
 		if ( willRemeshBto ) {
 			// Wave 149B: Direct in-memory geometry handoff — skips NifModel DOM, fp16 quantization, and raw BTO disk round-trip!
 			HlodRawSource rawSource;
@@ -188,19 +189,27 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 			if ( !out.btoBuilt ) {
 				out.btoError = cerr;
 			} else {
-				QDir().mkpath( QFileInfo( path ).absolutePath() );
 				QString atlasBaseOut;
-				const QString normBto = QDir::cleanPath( path );
-				const int mIdx = normBto.indexOf( QLatin1String( "/meshes/" ), 0, Qt::CaseInsensitive );
-				if ( mIdx >= 0 ) {
-					atlasBaseOut = normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem;
-				} else if ( !opts.texDir.isEmpty() ) {
-					const QString normTex = QDir::cleanPath( opts.texDir );
-					const int tIdx = normTex.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
-					atlasBaseOut = ( tIdx >= 0 ? normTex.left( tIdx ) + QStringLiteral( "/textures/lod/" )
-						: normTex + QStringLiteral( "/lod/" ) ) + stem;
+				if ( nativeLodh ) {
+					const QString modFolder = QFileInfo( opts.btoScratchDir ).absolutePath();
+					const QString hlodDir = lodgenFo4csHlodDir( modFolder, opts.worldEdid );
+					QDir().mkpath( hlodDir );
+					path = hlodDir + QStringLiteral( "/" ) + stem + QStringLiteral( ".lodh" );
+					atlasBaseOut = hlodDir + QStringLiteral( "/" ) + stem;
 				} else {
-					atlasBaseOut = QFileInfo( path ).absolutePath() + QStringLiteral( "/textures/lod/" ) + stem;
+					QDir().mkpath( QFileInfo( path ).absolutePath() );
+					const QString normBto = QDir::cleanPath( path );
+					const int mIdx = normBto.indexOf( QLatin1String( "/meshes/" ), 0, Qt::CaseInsensitive );
+					if ( mIdx >= 0 ) {
+						atlasBaseOut = normBto.left( mIdx ) + QStringLiteral( "/textures/lod/" ) + stem;
+					} else if ( !opts.texDir.isEmpty() ) {
+						const QString normTex = QDir::cleanPath( opts.texDir );
+						const int tIdx = normTex.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
+						atlasBaseOut = ( tIdx >= 0 ? normTex.left( tIdx ) + QStringLiteral( "/textures/lod/" )
+							: normTex + QStringLiteral( "/lod/" ) ) + stem;
+					} else {
+						atlasBaseOut = QFileInfo( path ).absolutePath() + QStringLiteral( "/textures/lod/" ) + stem;
+					}
 				}
 				const QString remeshDataRoot = !object.dataRoot.isEmpty() ? object.dataRoot : opts.texDataRoot;
 				const int landN = job.dim * 32 + 1;
@@ -308,16 +317,18 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 					out.btoPath = path;
 					fprintf( stdout, "  %s: %s\n", stem.toLocal8Bit().constData(), remeshRep.toLocal8Bit().constData() );
 					fflush( stdout );
-					if ( !opts.previewDir.isEmpty() ) {
-						const QString pp = opts.previewDir + QStringLiteral( "/lodgen_preview_" )
-							+ stem + QStringLiteral( "_bto.nif" );
-						QFile::remove( pp );
-						if ( QFile::copy( path, pp ) )
-							out.btoPreviewPath = pp;
+					if ( !nativeLodh ) {
+						if ( !opts.previewDir.isEmpty() ) {
+							const QString pp = opts.previewDir + QStringLiteral( "/lodgen_preview_" )
+								+ stem + QStringLiteral( "_bto.nif" );
+							QFile::remove( pp );
+							if ( QFile::copy( path, pp ) )
+								out.btoPreviewPath = pp;
+						}
+						const QString mp = path + QStringLiteral( ".manifest.txt" );
+						if ( writeBytes( mp, manifest.toUtf8(), writer ) )
+							out.manifestPath = mp;
 					}
-					const QString mp = path + QStringLiteral( ".manifest.txt" );
-					if ( writeBytes( mp, manifest.toUtf8(), writer ) )
-						out.manifestPath = mp;
 				} else {
 					fprintf( stderr, "warning: %s hlod-chunk-remesh skipped (%s)\n",
 						stem.toLocal8Bit().constData(), remeshErr.toLocal8Bit().constData() );
@@ -821,6 +832,8 @@ LodgenBtoScratchResult lodgenDropBtoScratch( const QStringList & writtenBto,
 	if ( scratchDir.isEmpty() )
 		return r;
 	for ( const QString & p : writtenBto ) {
+		if ( p.endsWith( QLatin1String( ".lodh" ), Qt::CaseInsensitive ) )
+			continue;
 		const QFileInfo fi( p );
 		if ( !fi.exists() )
 			continue;
@@ -984,6 +997,19 @@ bool lodgenRunChunkPass( const QVector<LodgenChunkJob> & jobs,
 			lodgenNativeJournalReplay( r.nativeJournal );
 			lodgenNativeJournalDestroy( r.nativeJournal );
 			r.nativeJournal = nullptr;
+		}
+		if ( r.btoSaved && r.btoPath.endsWith( QLatin1String( ".lodh" ), Qt::CaseInsensitive ) ) {
+			lodgenNoteLayoutFile( r.btoPath );
+			const QFileInfo lfi( r.btoPath );
+			const QString base = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName();
+			for ( const QString & sfx : { QStringLiteral( ".pbrm" ), QStringLiteral( "_d.dds" ),
+					QStringLiteral( "_n.dds" ), QStringLiteral( "_s.dds" ),
+					QStringLiteral( "_rmaos.dds" ), QStringLiteral( "_e.dds" ) } )
+			{
+				const QString side = base + sfx;
+				if ( QFileInfo::exists( side ) )
+					lodgenNoteLayoutFile( side );
+			}
 		}
 		retire( r );
 	};
@@ -1729,8 +1755,22 @@ void lodgenIncrementalNoteRetired( LodgenIncrementalRun & run, const LodgenChunk
 	for ( const QString & p : { r.btrPath, r.btoPath, r.manifestPath } ) {
 		if ( p.isEmpty() )
 			continue;
-		if ( scratch && p == r.btoPath )
+		if ( scratch && p == r.btoPath ) {
+			if ( p.endsWith( QLatin1String( ".lodh" ), Qt::CaseInsensitive ) ) {
+				pf.append( p );
+				const QFileInfo lfi( p );
+				const QString base = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName();
+				for ( const QString & sfx : { QStringLiteral( ".pbrm" ), QStringLiteral( "_d.dds" ),
+						QStringLiteral( "_n.dds" ), QStringLiteral( "_s.dds" ),
+						QStringLiteral( "_rmaos.dds" ), QStringLiteral( "_e.dds" ) } )
+				{
+					const QString side = base + sfx;
+					if ( QFileInfo::exists( side ) )
+						pf.append( side );
+				}
+			}
 			continue;
+		}
 		if ( scratch && p == r.manifestPath ) {
 			// THE ROOT THE TEARDOWN MOVES IT UNDER: `--fo4cs-one-root` puts it under --native, not --out-dir.
 			pf.append( lodgenFo4csWorldDir( run.recordRoot.isEmpty() ? run.outDir : run.recordRoot,
@@ -2058,7 +2098,7 @@ bool lodgenIncrementalStoreRaw( LodgenIncrementalRun & run, const QString & worl
 		QFile::remove( base + QStringLiteral( ".BTO.manifest.txt" ) );
 		const QString bto = retired.value( key );
 		QStringList sums{ QStringLiteral( "-" ), QStringLiteral( "-" ) };
-		if ( !bto.isEmpty() ) {
+		if ( !bto.isEmpty() && !bto.endsWith( QLatin1String( ".lodh" ), Qt::CaseInsensitive ) ) {
 			if ( !QFile::copy( bto, base + QStringLiteral( ".BTO" ) ) ) {
 				if ( error )
 					*error = QStringLiteral( "cannot copy %1 into the raw chunk cache" ).arg( bto );

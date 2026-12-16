@@ -59,6 +59,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "hkxplayback.h"
 #include "features/far-lod/impostorchunk.h"	// lane IMPOSTORSHOW: cards a chunk manifest places
 #include "features/far-lod/lodinative.h"	// lane NATIVEVIEW1: the .lodi/.lodo built document
+#include "features/far-lod/lodhnative.h"	// Wave 152: native Fusion Shaders .lodh HLOD chunk viewer
 #include "cellview.h"	// lane CELLVIEW1: a whole exterior cell, built
 #include "cellworkspace.h"	// lane CELLWORK1
 
@@ -184,6 +185,8 @@ const QList<QPair<QString, QString>> NifSkope::filetypes = {
 	// nor is the native object LOD: a .lodi is a PLACEMENT table and its
 	// geometry is in the .lodo beside it, so it is built here too (lodinative.cpp)
 	{ "Native Object LOD", "lodi" },
+	// native Fusion Shaders HLOD chunk (.lodh): packed 24B vertices + XESP groups + sibling PBRM atlas
+	{ "Native HLOD Chunk", "lodh" },
 	// nor is a cell view: a `.wwcell` is a one-line SPEC (plugins, worldspace,
 	// cell, block size) and the scene is built out of the plugin and the
 	// models it names -- src/cellview.h. Read-only, like every route here.
@@ -10586,6 +10589,14 @@ void NifSkope::load()
 			qInfo().noquote() << "lodi objects:\n" << onotes;
 		if ( !loaded && !oerr.isEmpty() )
 			qWarning() << "lodi objects:" << oerr;
+	} else if ( f.suffix().compare( QLatin1String( "lodh" ), Qt::CaseInsensitive ) == 0 ) {
+		QString herr;
+		QStringList hnotes;
+		loaded = nifCreateLodhScene( nif, fname, &herr, &hnotes );
+		if ( loaded && !hnotes.isEmpty() )
+			qInfo().noquote() << hnotes.join( QLatin1Char( '\n' ) );
+		if ( !loaded && !herr.isEmpty() )
+			qWarning() << "lodh chunk:" << herr;
 	} else if ( f.suffix().compare( QLatin1String( "wwcell" ), Qt::CaseInsensitive ) == 0 ) {
 		/* A WHOLE EXTERIOR CELL, the way the Creation Kit shows one (bungo,
 		 * 2026-09-19). The file is a spec, not geometry; WW_CELL_OPEN overrides

@@ -60,11 +60,17 @@ QString lodgenFo4csRoot( const QString & modFolder );
 //! `<modFolder>/FO4CSLOD/<ws>` -- everything that belongs to one worldspace.
 QString lodgenFo4csWorldDir( const QString & modFolder, const QString & ws );
 
+//! `<modFolder>/FO4CSLOD/<ws>/HLOD` -- per-chunk native HLOD `.lodh` + PBRM textures.
+QString lodgenFo4csHlodDir( const QString & modFolder, const QString & ws );
+
 //! `<modFolder>/FO4CSLOD/Cards` -- the impostor cards, shared by every worldspace.
 QString lodgenFo4csCardDir( const QString & modFolder );
 
 //! The GAME-RELATIVE spelling written INTO a file, with backslashes and no leading `Data\`: `FO4CSLOD\<ws>`.
 QString lodgenFo4csGameWorldPath( const QString & ws );
+
+//! The game-relative HLOD folder: `FO4CSLOD\<ws>\HLOD`.
+QString lodgenFo4csGameHlodPath( const QString & ws );
 
 //! The game-relative card folder: `FO4CSLOD\Cards`.
 QString lodgenFo4csGameCardPath();
