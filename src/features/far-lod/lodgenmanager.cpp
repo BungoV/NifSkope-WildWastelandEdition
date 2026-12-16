@@ -367,8 +367,7 @@ public:
 		auto * sidePanel = new QFrame( this );
 		sidePanel->setObjectName( QStringLiteral( "LodgenBody" ) );
 		sidePanel->setStyleSheet( QStringLiteral(
-			"QFrame#LodgenBody { background: transparent; border: none; border-top: 1px solid %1; }" )
-			.arg( wwSkinColor( "borderCard" ) ) );
+			"QFrame#LodgenBody { background: transparent; border: none; }" ) );
 		auto * sideLay = new QVBoxLayout( sidePanel );
 		sideLay->setContentsMargins( 0, 0, 0, 0 );
 		sideLay->setSpacing( 0 );

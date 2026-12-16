@@ -1708,10 +1708,39 @@ NifSkope::NifSkope( bool background )
 	list->header()->setMinimumSectionSize( WwGlyphs::stripWidth( WwGlyphs::VisSlotCount ) );
 	list->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
 	list->header()->setStretchLastSection( true );
-	list->header()->resizeSection( NifModel::NameCol, 175 );
-	list->header()->resizeSection( NifModel::ValueCol, 90 );
+	list->header()->resizeSection( NifModel::NameCol, 140 );
+	list->header()->resizeSection( NifModel::ValueCol, 80 );
 	list->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	list->setMinimumWidth( 1 );
+	// Wave 167E: Keep Block List columns within viewport width on resize/show so no spurious horizontal scrollbar appears
+	class WwFitListColumnsFilter final : public QObject {
+	public:
+		QPointer<QTreeView> view;
+		explicit WwFitListColumnsFilter( QTreeView * v ) : QObject( v ), view( v ) {
+			if ( v && v->viewport() ) v->viewport()->installEventFilter( this );
+		}
+		void fit() {
+			if ( !view || !view->viewport() || !view->header() ) return;
+			QHeaderView * hdr = view->header();
+			const int vw = view->viewport()->width();
+			if ( vw <= 80 || hdr->length() <= vw ) return;
+			int fixedW = 0;
+			const int count = hdr->count();
+			for ( int c = 0; c < count; ++c ) {
+				if ( hdr->isSectionHidden( c ) || c == 0 ) continue;
+				fixedW += hdr->sectionSize( c );
+			}
+			const int avail = vw - fixedW;
+			if ( avail >= hdr->minimumSectionSize() )
+				hdr->resizeSection( 0, avail );
+		}
+		bool eventFilter( QObject * obj, QEvent * ev ) override {
+			if ( view && obj == view->viewport() && ( ev->type() == QEvent::Resize || ev->type() == QEvent::Show ) )
+				fit();
+			return false;
+		}
+	};
+	new WwFitListColumnsFilter( list );
 
 	// Block-list multi-selection (Blender-style): Shift/Ctrl-click several blocks.
 	// Row colours come from NifModel BackgroundRole (active #FFA040 / secondary
@@ -2048,8 +2077,39 @@ NifSkope::NifSkope( bool background )
 	tree->header()->setMinimumSectionSize( 44 );
 	tree->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
 	tree->header()->setStretchLastSection( true );
-	tree->header()->resizeSection( NifModel::NameCol, 145 );
-	tree->header()->resizeSection( NifModel::ValueCol, 125 );
+	tree->header()->resizeSection( NifModel::NameCol, 120 );
+	tree->header()->resizeSection( NifModel::ValueCol, 100 );
+	tree->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
+	// Wave 167E: Keep empty Block Details (and narrow docks) fitted to viewport width so horizontal scrollbar never appears when empty
+	class WwFitTreeColumnsFilter final : public QObject {
+	public:
+		QPointer<QTreeView> view;
+		bool fittedOnce = false;
+		explicit WwFitTreeColumnsFilter( QTreeView * v ) : QObject( v ), view( v ) {
+			if ( v && v->viewport() ) v->viewport()->installEventFilter( this );
+		}
+		void fit() {
+			if ( !view || !view->viewport() || !view->header() ) return;
+			QHeaderView * hdr = view->header();
+			const int vw = view->viewport()->width();
+			if ( vw <= 80 ) return;
+			const bool isEmpty = !view->model() || view->model()->rowCount( view->rootIndex() ) == 0;
+			if ( !isEmpty && fittedOnce && hdr->length() <= vw ) return;
+			if ( hdr->length() > vw || isEmpty ) {
+				const int nameW = qBound( 64, ( vw * 55 ) / 100, vw - 48 );
+				hdr->resizeSection( NifModel::NameCol, nameW );
+				if ( !hdr->isSectionHidden( NifModel::ValueCol ) )
+					hdr->resizeSection( NifModel::ValueCol, qMax( 44, vw - nameW ) );
+				fittedOnce = true;
+			}
+		}
+		bool eventFilter( QObject * obj, QEvent * ev ) override {
+			if ( view && obj == view->viewport() && ( ev->type() == QEvent::Resize || ev->type() == QEvent::Show ) )
+				fit();
+			return false;
+		}
+	};
+	new WwFitTreeColumnsFilter( tree );
 	tree->setMinimumWidth( 1 );
 	// the Reference column only appears while a diff reference is set
 	tree->setColumnHidden( NifModel::WwRefCol, true );

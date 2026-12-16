@@ -146,6 +146,22 @@ QWidget#ViewportHeaderBar QToolButton#qt_toolbar_ext_button {
     padding: 0px;
     margin: 0px;
 }
+QWidget#ViewportHeaderBar QToolButton#qt_toolbar_ext_button {
+    min-width: 14px;
+    max-width: 14px;
+    min-height: 20px;
+    max-height: 20px;
+    padding: 0px;
+    margin: 0px;
+    background: rgba(36, 38, 42, 185);
+    border: 1px solid rgba(255, 255, 255, 22);
+    border-radius: 3px;
+    color: ${textBright};
+}
+QWidget#ViewportHeaderBar QToolButton#qt_toolbar_ext_button:hover {
+    background: rgba(56, 60, 68, 220);
+    border-color: ${focus};
+}
 QWidget#ViewportHeaderBar QComboBox,
 QWidget#centralwidget QToolBar QComboBox {
     min-height: 18px;
@@ -207,15 +223,9 @@ QDockWidget::title {
     text-align: left;
 }
 QFrame#PbrDockTitle, QWidget#PbrDockTitle {
-    background-color: ${bgPanel};
-    border: 1px solid ${borderPanel};
-    border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
+    background: transparent;
+    border: none;
     margin: 0px;
-}
-QFrame#PbrDockTitle:hover, QWidget#PbrDockTitle:hover {
-    border-color: ${borderHover};
 }
 QLabel#PbrDockTitleLabel {
     color: ${textBright};

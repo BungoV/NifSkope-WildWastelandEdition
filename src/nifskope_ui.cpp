@@ -307,10 +307,57 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	if ( dock->titleBarWidget() && dock->titleBarWidget()->objectName() == QLatin1String( "PbrDockTitle" ) )
 		return;
 
-	auto * bar = new QFrame( dock );
+	// Wave 167E: Custom-painted dock title frame to avoid Qt QSS 1px bottom-corner border miter notch
+	// when border-top-left/right-radius: 6px is paired with border-bottom: none.
+	class PbrDockTitleFrame final : public QFrame
+	{
+	public:
+		explicit PbrDockTitleFrame( QWidget * parent ) : QFrame( parent )
+		{
+			setAttribute( Qt::WA_Hover, true );
+		}
+	protected:
+		void paintEvent( QPaintEvent * ) override
+		{
+			const int w = width();
+			const int h = height();
+			if ( w <= 2 || h <= 2 )
+				return;
+			QPainter p( this );
+			p.setRenderHint( QPainter::Antialiasing, true );
+			const qreal r = 6.0;
+			const qreal d = r * 2.0;
+			// Fill rounded-top panel background flush to bottom
+			QPainterPath fill;
+			fill.moveTo( 0.0, h );
+			fill.lineTo( 0.0, r );
+			fill.arcTo( QRectF( 0.0, 0.0, d, d ), 180.0, -90.0 );
+			fill.lineTo( w - r, 0.0 );
+			fill.arcTo( QRectF( w - d, 0.0, d, d ), 90.0, -90.0 );
+			fill.lineTo( w, h );
+			fill.closeSubpath();
+			p.fillPath( fill, QColor( wwSkinColor( "bgPanel" ) ) );
+			// Crisp 1px top/left/right border straight down to height() with zero bottom stroke
+			QPainterPath stroke;
+			stroke.moveTo( 0.5, h );
+			stroke.lineTo( 0.5, r + 0.5 );
+			stroke.arcTo( QRectF( 0.5, 0.5, d, d ), 180.0, -90.0 );
+			stroke.lineTo( w - r - 0.5, 0.5 );
+			stroke.arcTo( QRectF( w - d - 0.5, 0.5, d, d ), 90.0, -90.0 );
+			stroke.lineTo( w - 0.5, h );
+			const QColor borderCol = underMouse()
+				? QColor( wwSkinColor( "borderHover" ) )
+				: QColor( wwSkinColor( "borderPanel" ) );
+			p.setPen( QPen( borderCol, 1.0 ) );
+			p.setBrush( Qt::NoBrush );
+			p.drawPath( stroke );
+		}
+	};
+
+	auto * bar = new PbrDockTitleFrame( dock );
 	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
 	bar->setFrameShape( QFrame::NoFrame );
-	bar->setAttribute( Qt::WA_StyledBackground, true );
+	bar->setAttribute( Qt::WA_StyledBackground, false );
 	bar->setFixedHeight( 26 );
 
 	auto * lay = new QHBoxLayout( bar );
@@ -30497,7 +30544,7 @@ void NifSkope::restoreUi()
 				tb->setMovable( false );
 				tb->setFloatable( false );
 				tb->setIconSize( QSize( 14, 14 ) );
-				tb->setContentsMargins( 0, 0, 0, 0 );
+				tb->setContentsMargins( 0, 0, 2, 0 );
 				tb->setFixedHeight( 24 );
 				tb->setStyleSheet( QStringLiteral(
 					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; spacing: 2px; }"
@@ -30507,10 +30554,11 @@ void NifSkope::restoreUi()
 				tb->setAutoFillBackground( false );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) ) {
-						btn->setFixedHeight( 20 );
+						btn->setFixedSize( 14, 20 );
 						btn->setStyleSheet( QStringLiteral(
-							"QToolButton#qt_toolbar_ext_button { min-width: 16px; max-width: 18px; min-height: 20px; max-height: 20px;"
-							" background: rgba(36, 38, 42, 185); border: 1px solid rgba(255, 255, 255, 24); border-radius: 3px; color: %1; }"
+							"QToolButton#qt_toolbar_ext_button { min-width: 14px; max-width: 14px; min-height: 20px; max-height: 20px;"
+							" padding: 0px; margin: 0px; background: rgba(36, 38, 42, 185);"
+							" border: 1px solid rgba(255, 255, 255, 22); border-radius: 3px; color: %1; }"
 							"QToolButton#qt_toolbar_ext_button:hover { background: rgba(56, 60, 68, 220); border-color: %2; }" )
 							.arg( wwSkinColor( "textBright" ), wwSkinColor( "focus" ) ) );
 						continue;
@@ -30563,11 +30611,16 @@ void NifSkope::restoreUi()
 					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
 					if ( QLayout * l = bar->layout() )
 						l->activate();
-					// Tight QRegion mask around visible child toolbars so zero uncovered HWND pixels composite black over Vulkan
+					// Tight QRegion mask around visible child toolbars (+1px horizontal pad clamped to bar rect)
+					// so zero uncovered HWND pixels composite black over Vulkan and qt_toolbar_ext_button is never clipped
 					QRegion maskRgn;
+					const QRect barBounds = bar->rect();
 					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
-						if ( tb && tb->isVisible() && !tb->geometry().isEmpty() )
-							maskRgn += tb->geometry().adjusted( 0, 0, 1, 1 );
+						if ( tb && tb->isVisible() && !tb->geometry().isEmpty() ) {
+							QRect r = tb->geometry().marginsAdded( QMargins( 1, 0, 1, 0 ) ).intersected( barBounds );
+							if ( !r.isEmpty() )
+								maskRgn += r;
+						}
 					}
 					if ( !maskRgn.isEmpty() )
 						bar->setMask( maskRgn );
@@ -30795,11 +30848,16 @@ void NifSkope::restoreUi()
 	tree->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
 	tree->header()->setStretchLastSection( true );
 	tree->setMinimumWidth( 1 );
-	// Ensure Name column never crowds Value off-screen ("Valu" clip) on restored narrow docks
-	if ( tree->viewport() && tree->viewport()->width() > 140 ) {
-		const int maxNameW = qMax( 110, ( tree->viewport()->width() * 55 ) / 100 );
-		if ( tree->header()->sectionSize( NifModel::NameCol ) > maxNameW )
-			tree->header()->resizeSection( NifModel::NameCol, maxNameW );
+	// Ensure Name/Value columns fit inside viewport width on restored narrow docks so empty Block Details
+	// never shows a spurious horizontal scrollbar or clips "Value" -> "Valu".
+	if ( tree->viewport() && tree->viewport()->width() > 100 ) {
+		const int vw = tree->viewport()->width();
+		const int nameW = qBound( 72, ( vw * 55 ) / 100, vw - 52 );
+		if ( tree->header()->sectionSize( NifModel::NameCol ) > nameW
+			|| tree->header()->length() > vw ) {
+			tree->header()->resizeSection( NifModel::NameCol, nameW );
+			tree->header()->resizeSection( NifModel::ValueCol, qMax( 44, vw - nameW ) );
+		}
 	}
 	// after restoreState, which carries its own column visibility and would
 	// otherwise win over the default set at construction
