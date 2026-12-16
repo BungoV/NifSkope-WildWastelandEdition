@@ -565,6 +565,13 @@ QWidget#LeftColumnHost QToolButton::menu-indicator {
     right: 3px;
     width: 8px;
 }
+QToolButton#BlockListOptions, QToolButton#BlockDetailsOptions {
+    padding: 0px;
+}
+QToolButton#BlockListOptions::menu-indicator, QToolButton#BlockDetailsOptions::menu-indicator {
+    image: none;
+    width: 0px;
+}
 
 /* PBRMaterialEditorQt TopBar loaded-files document tab strip (style.qss:402-445) */
 QWidget#WindowTopChrome {
