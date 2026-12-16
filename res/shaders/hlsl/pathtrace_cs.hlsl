@@ -1,0 +1,479 @@
+// Wave 163C: Progressive Vulkan 1.2 VK_KHR_ray_query Physically Based Path Tracer
+// Compiled with: dxc.exe -spirv -fspv-target-env=vulkan1.2 -T cs_6_5 -E main pathtrace_cs.hlsl
+
+struct PtVertex
+{
+	float4 posU;   // xyz = world position, w = uv.x
+	float4 nrmV;   // xyz = world normal,   w = uv.y
+	float4 color;  // rgba vertex color / AO
+};
+
+struct PtMaterial
+{
+	float4 baseOpacity; // rgb = baseColor, a = opacity
+	float4 emisRough;   // rgb = emissive,  a = roughness
+	float4 pbrParams;   // x = metallic, y = specWeight, z = ior, w = flags (bit0 = twoSided)
+};
+
+[[vk::binding( 9, 0 )]]
+cbuffer PtParams : register( b0, space0 )
+{
+	float4 camPosExp;     // xyz = camera world pos, w = exposure
+	float4 camForwardFov; // xyz = camera forward,   w = unused
+	float4 camRight;      // xyz = camera right * tan(fovY/2) * aspect, w = unused
+	float4 camUp;         // xyz = camera up    * tan(fovY/2),          w = unused
+	float4 sunDirInt;     // xyz = normalized dir toward sun, w = sunIntensity
+	float4 sunColRad;     // rgb = sunColor,                  w = sunCosAngularRadius
+	float4 skyZenExp;     // rgb = skyZenith,                 w = envExposure
+	float4 skyHorYaw;     // rgb = skyHorizon,                w = envYawRadians
+	float4 groundFlags;   // rgb = groundColor,               w = asfloat(envFlags)
+	uint4  frameCfg;      // x = width, y = height, z = frameIndex, w = bounces | (spp << 8) | (tonemapMode << 16)
+};
+
+[[vk::binding( 0, 0 )]] RaytracingAccelerationStructure gTlas;
+[[vk::binding( 1, 0 )]] StructuredBuffer<PtVertex>      gVerts;
+[[vk::binding( 2, 0 )]] StructuredBuffer<uint>          gIndices;
+[[vk::binding( 3, 0 )]] StructuredBuffer<uint>          gTriMat;
+[[vk::binding( 4, 0 )]] StructuredBuffer<PtMaterial>    gMats;
+[[vk::binding( 5, 0 )]] [[vk::image_format( "rgba32f" )]] RWTexture2D<float4> gAccum;
+[[vk::binding( 6, 0 )]] RWTexture2D<float4>             gOutput;
+[[vk::binding( 7, 0 )]] Texture2D<float4>               gEnvEquirect;
+[[vk::binding( 8, 0 )]] SamplerState                    gEnvSampler;
+// binding(9, 0) is cbuffer PtParams (mapped via -fvk-b-shift 9 0 or explicit [[vk::binding(9,0)]])
+
+static const float kPi     = 3.14159265359f;
+static const float kTwoPi  = 6.28318530718f;
+static const float kInvPi  = 0.31830988618f;
+
+uint pcgHash( uint v )
+{
+	uint state = v * 747796405u + 2891336453u;
+	uint word  = ( ( state >> ( ( state >> 28u ) + 4u ) ) ^ state ) * 277803737u;
+	return ( word >> 22u ) ^ word;
+}
+
+float rand01( inout uint rng )
+{
+	rng = pcgHash( rng );
+	return float( rng & 0x00FFFFFFu ) * ( 1.0f / 16777216.0f );
+}
+
+float halton( uint index, uint base )
+{
+	float f = 1.0f;
+	float r = 0.0f;
+	uint i = index;
+	[unroll( 12 )]
+	for ( uint k = 0u; k < 12u && i > 0u; k++ ) {
+		f /= float( base );
+		r += f * float( i % base );
+		i /= base;
+	}
+	return r;
+}
+
+void buildOrthonormalBasis( float3 n, out float3 t, out float3 b )
+{
+	float s = ( n.z >= 0.0f ) ? 1.0f : -1.0f;
+	float a = -1.0f / ( s + n.z );
+	float c = n.x * n.y * a;
+	t = float3( 1.0f + s * n.x * n.x * a, s * c, -s * n.x );
+	b = float3( c, s + n.y * n.y * a, -n.y );
+}
+
+float3 fresnelSchlick( float cosTheta, float3 f0 )
+{
+	float m = saturate( 1.0f - cosTheta );
+	float m2 = m * m;
+	return f0 + ( 1.0f - f0 ) * ( m2 * m2 * m );
+}
+
+float ggxD( float NdotH, float a2 )
+{
+	float d = NdotH * NdotH * ( a2 - 1.0f ) + 1.0f;
+	return a2 / max( kPi * d * d, 1e-7f );
+}
+
+float ggxG1( float NdotX, float a2 )
+{
+	float nx = max( NdotX, 1e-5f );
+	return ( 2.0f * nx ) / ( nx + sqrt( a2 + ( 1.0f - a2 ) * nx * nx ) );
+}
+
+// Heitz (2018) exact GGX VNDF importance sampling in local Z-up tangent space
+float3 sampleGgxVndf( float3 Ve, float alpha, float u1, float u2 )
+{
+	float3 Vh = normalize( float3( alpha * Ve.x, alpha * Ve.y, Ve.z ) );
+	float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+	float3 T1 = ( lensq > 1e-7f ) ? ( float3( -Vh.y, Vh.x, 0.0f ) * rsqrt( lensq ) ) : float3( 1.0f, 0.0f, 0.0f );
+	float3 T2 = cross( Vh, T1 );
+
+	float r = sqrt( saturate( u1 ) );
+	float phi = kTwoPi * u2;
+	float t1 = r * cos( phi );
+	float t2 = r * sin( phi );
+	float s = 0.5f * ( 1.0f + Vh.z );
+	t2 = ( 1.0f - s ) * sqrt( max( 0.0f, 1.0f - t1 * t1 ) ) + s * t2;
+
+	float3 Nh = t1 * T1 + t2 * T2 + sqrt( max( 0.0f, 1.0f - t1 * t1 - t2 * t2 ) ) * Vh;
+	return normalize( float3( alpha * Nh.x, alpha * Nh.y, max( 0.0f, Nh.z ) ) );
+}
+
+float3 sampleCosineHemisphere( float u1, float u2 )
+{
+	float r = sqrt( saturate( u1 ) );
+	float phi = kTwoPi * u2;
+	return float3( r * cos( phi ), r * sin( phi ), sqrt( max( 0.0f, 1.0f - u1 ) ) );
+}
+
+float3 sampleCone( float3 axis, float cosThetaMax, float u1, float u2 )
+{
+	float cosTheta = lerp( cosThetaMax, 1.0f, u1 );
+	float sinTheta = sqrt( max( 0.0f, 1.0f - cosTheta * cosTheta ) );
+	float phi = kTwoPi * u2;
+	float3 t, b;
+	buildOrthonormalBasis( axis, t, b );
+	return normalize( t * ( cos( phi ) * sinTheta ) + b * ( sin( phi ) * sinTheta ) + axis * cosTheta );
+}
+
+float3 evalEnvironment( float3 dir, bool includeSunDisk )
+{
+	uint envFlags = asuint( groundFlags.w );
+	float envExp = max( skyZenExp.w, 0.0f );
+
+	// Optional equirectangular HDRI (Z-up)
+	if ( ( envFlags & 1u ) != 0u ) {
+		float u = frac( atan2( dir.y, dir.x ) * ( 1.0f / kTwoPi ) + 0.5f + skyHorYaw.w * ( 1.0f / kTwoPi ) );
+		float v = acos( clamp( dir.z, -1.0f, 1.0f ) ) * kInvPi;
+		return gEnvEquirect.SampleLevel( gEnvSampler, float2( u, v ), 0.0f ).rgb * envExp;
+	}
+
+	// Analytic physical sky (Z-up Rayleigh + Mie + ground bounce + solar disk)
+	float3 sunDir = normalize( sunDirInt.xyz );
+	float sunInt  = max( sunDirInt.w, 0.0f );
+	float3 sunCol = sunColRad.rgb;
+	float sunCosR = sunColRad.w;
+
+	float elev = dir.z;
+	float3 sky = float3( 0.0f, 0.0f, 0.0f );
+	if ( elev >= 0.0f ) {
+		float t = pow( saturate( elev ), 0.45f );
+		sky = lerp( skyHorYaw.rgb, skyZenExp.rgb, t );
+		// Mie forward scattering halo around sun
+		float mu = max( dot( dir, sunDir ), 0.0f );
+		float mie = pow( mu, 12.0f ) * 0.35f + pow( mu, 96.0f ) * 0.85f;
+		sky += sunCol * ( mie * saturate( sunDir.z * 3.0f + 0.25f ) * 0.35f );
+		if ( includeSunDisk && sunInt > 0.0f && mu >= sunCosR ) {
+			float solidAngle = max( kTwoPi * ( 1.0f - sunCosR ), 1e-6f );
+			sky += sunCol * ( sunInt / solidAngle );
+		}
+	} else {
+		float g = pow( saturate( -elev ), 0.55f );
+		sky = lerp( skyHorYaw.rgb * 0.55f, groundFlags.rgb, g );
+	}
+	return sky * envExp;
+}
+
+float3 evalBrdf( float3 N, float3 V, float3 L, float3 diffAlbedo, float3 f0, float alpha, out float pdfSpec, out float pdfDiff )
+{
+	float NdotV = max( dot( N, V ), 1e-5f );
+	float NdotL = max( dot( N, L ), 0.0f );
+	if ( NdotL <= 1e-5f ) {
+		pdfSpec = 0.0f;
+		pdfDiff = 0.0f;
+		return float3( 0.0f, 0.0f, 0.0f );
+	}
+	float3 H = normalize( V + L );
+	float NdotH = max( dot( N, H ), 1e-5f );
+	float VdotH = max( dot( V, H ), 1e-5f );
+	float a2 = alpha * alpha;
+
+	float D = ggxD( NdotH, a2 );
+	float Gv = ggxG1( NdotV, a2 );
+	float Gl = ggxG1( NdotL, a2 );
+	float3 F = fresnelSchlick( VdotH, f0 );
+
+	float3 spec = ( D * Gv * Gl ) * F / max( 4.0f * NdotV * NdotL, 1e-6f );
+	float3 diff = diffAlbedo * ( 1.0f - F ) * kInvPi;
+
+	pdfSpec = ( D * Gv ) / max( 4.0f * NdotV, 1e-6f );
+	pdfDiff = NdotL * kInvPi;
+	return diff + spec;
+}
+
+bool traceShadow( float3 origin, float3 dir, float tMax )
+{
+	RayDesc rd;
+	rd.Origin    = origin;
+	rd.TMin      = 1e-3f;
+	rd.Direction = dir;
+	rd.TMax      = tMax;
+
+	RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
+	q.TraceRayInline( gTlas, RAY_FLAG_NONE, 0xFF, rd );
+	while ( q.Proceed() ) {
+		if ( q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE )
+			q.CommitNonOpaqueTriangleHit();
+	}
+	return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+
+float3 agxTonemap( float3 x )
+{
+	// Compact AgX default contrast approximation (Troy Sobotka / Filament / Blender AgX)
+	const float3x3 agxMat = float3x3(
+		0.842479062253094f, 0.0784335999999992f, 0.0792237451477643f,
+		0.0423282422610123f, 0.878468636469772f, 0.0791661274605434f,
+		0.0423756549057051f, 0.0784336f,         0.879142973793104f
+	);
+	const float3x3 agxInv = float3x3(
+		 1.19687900512017f,  -0.0980208811401368f, -0.0990297440797205f,
+		-0.0528968517574562f, 1.15190312990417f,   -0.0989611768448433f,
+		-0.0529716355144438f,-0.0980434501171241f,  1.15107367264116f
+	);
+	float3 v = mul( agxMat, max( x, 0.0f ) );
+	const float minEv = -12.47393f;
+	const float maxEv =   4.026069f;
+	v = clamp( log2( max( v, 1e-10f ) ), minEv, maxEv );
+	v = ( v - minEv ) / ( maxEv - minEv );
+	float3 v2 = v * v;
+	float3 v4 = v2 * v2;
+	v = 15.5f * v4 * v2 - 40.14f * v4 * v + 31.96f * v4 - 6.868f * v2 * v + 0.4298f * v2 + 0.1191f * v - 0.00232f;
+	v = mul( agxInv, v );
+	return saturate( v );
+}
+
+float3 acesTonemap( float3 x )
+{
+	float3 v = max( x, 0.0f ) * 0.6f;
+	return saturate( ( v * ( 2.51f * v + 0.03f ) ) / ( v * ( 2.43f * v + 0.59f ) + 0.14f ) );
+}
+
+float3 linearToSrgb( float3 c )
+{
+	float3 lo = c * 12.92f;
+	float3 hi = 1.055f * pow( max( c, 1e-7f ), 1.0f / 2.4f ) - 0.055f;
+	return lerp( lo, hi, step( 0.0031308f, c ) );
+}
+
+[numthreads( 8, 8, 1 )]
+void main( uint3 dtid : SV_DispatchThreadID )
+{
+	uint width  = frameCfg.x;
+	uint height = frameCfg.y;
+	if ( dtid.x >= width || dtid.y >= height )
+		return;
+
+	uint frameIdx    = frameCfg.z;
+	uint maxBounces  = clamp( frameCfg.w & 0xFFu, 1u, 8u );
+	uint spp         = clamp( ( frameCfg.w >> 8u ) & 0xFFu, 1u, 4u );
+	uint tonemapMode = ( frameCfg.w >> 16u ) & 0xFFu;
+
+	uint rng = pcgHash( dtid.x * 1973u + dtid.y * 9277u + frameIdx * 26699u + 911u );
+	float cpX = rand01( rng );
+	float cpY = rand01( rng );
+
+	float3 sunDir  = normalize( sunDirInt.xyz );
+	float  sunInt  = max( sunDirInt.w, 0.0f );
+	float3 sunCol  = sunColRad.rgb;
+	float  sunCosR = sunColRad.w;
+	float  sunSolidAngle = max( kTwoPi * ( 1.0f - sunCosR ), 1e-6f );
+	float  sunPdf  = 1.0f / sunSolidAngle;
+	bool   useHdri = ( ( asuint( groundFlags.w ) & 1u ) != 0u );
+
+	float3 sampleSum = float3( 0.0f, 0.0f, 0.0f );
+
+	for ( uint s = 0u; s < spp; s++ ) {
+		uint sampleIdx = frameIdx * spp + s + 1u;
+		float jx = frac( halton( sampleIdx, 2u ) + cpX );
+		float jy = frac( halton( sampleIdx, 3u ) + cpY );
+
+		float2 uv  = ( float2( dtid.xy ) + float2( jx, jy ) ) / float2( width, height );
+		float2 ndc = float2( uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f );
+
+		float3 rayO = camPosExp.xyz;
+		float3 rayD = normalize( camForwardFov.xyz + ndc.x * camRight.xyz + ndc.y * camUp.xyz );
+
+		float3 throughput = float3( 1.0f, 1.0f, 1.0f );
+		float3 radiance   = float3( 0.0f, 0.0f, 0.0f );
+		float  prevBsdfPdf = 0.0f;
+
+		for ( uint bounce = 0u; bounce <= maxBounces; bounce++ ) {
+			RayDesc rd;
+			rd.Origin    = rayO;
+			rd.TMin      = ( bounce == 0u ) ? 1e-3f : 2e-3f;
+			rd.Direction = rayD;
+			rd.TMax      = 1e7f;
+
+			RayQuery<RAY_FLAG_NONE> q;
+			q.TraceRayInline( gTlas, RAY_FLAG_NONE, 0xFF, rd );
+			while ( q.Proceed() ) {
+				if ( q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE )
+					q.CommitNonOpaqueTriangleHit();
+			}
+
+			if ( q.CommittedStatus() != COMMITTED_TRIANGLE_HIT ) {
+				bool hitSunDisk = ( !useHdri && sunInt > 0.0f && dot( rayD, sunDir ) >= sunCosR );
+				if ( bounce == 0u ) {
+					radiance += throughput * evalEnvironment( rayD, true );
+				} else if ( hitSunDisk ) {
+					// MIS balance heuristic between BSDF sampling and Sun NEE
+					float misW = ( prevBsdfPdf > 1e-6f ) ? ( prevBsdfPdf / ( prevBsdfPdf + sunPdf ) ) : 1.0f;
+					float3 skyOnly = evalEnvironment( rayD, false );
+					float3 sunOnly = sunCol * ( sunInt / sunSolidAngle ) * max( skyZenExp.w, 0.0f );
+					radiance += throughput * ( skyOnly + sunOnly * misW );
+				} else {
+					radiance += throughput * evalEnvironment( rayD, false );
+				}
+				break;
+			}
+
+			uint triIdx = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+			uint i0 = gIndices[triIdx * 3u + 0u];
+			uint i1 = gIndices[triIdx * 3u + 1u];
+			uint i2 = gIndices[triIdx * 3u + 2u];
+			PtVertex v0 = gVerts[i0];
+			PtVertex v1 = gVerts[i1];
+			PtVertex v2 = gVerts[i2];
+
+			float2 bc = q.CommittedTriangleBarycentrics();
+			float  w0 = max( 0.0f, 1.0f - bc.x - bc.y );
+			float3 hitPos = v0.posU.xyz * w0 + v1.posU.xyz * bc.x + v2.posU.xyz * bc.y;
+			float3 geomN  = normalize( cross( v1.posU.xyz - v0.posU.xyz, v2.posU.xyz - v0.posU.xyz ) );
+			if ( dot( geomN, rayD ) > 0.0f )
+				geomN = -geomN;
+
+			float3 shadeN = v0.nrmV.xyz * w0 + v1.nrmV.xyz * bc.x + v2.nrmV.xyz * bc.y;
+			float  nLen   = length( shadeN );
+			shadeN = ( nLen > 1e-5f ) ? ( shadeN / nLen ) : geomN;
+			if ( dot( shadeN, geomN ) < 0.0f )
+				shadeN = -shadeN;
+			if ( dot( shadeN, -rayD ) < 0.02f )
+				shadeN = normalize( lerp( shadeN, geomN, 0.5f ) );
+
+			float4 vCol = v0.color * w0 + v1.color * bc.x + v2.color * bc.y;
+			uint matIdx = gTriMat[triIdx];
+			PtMaterial mat = gMats[matIdx];
+
+			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb );
+			float  rough  = clamp( mat.emisRough.a, 0.045f, 1.0f );
+			float  metal  = saturate( mat.pbrParams.x );
+			float  specW  = saturate( mat.pbrParams.y );
+			float3 emis   = max( mat.emisRough.rgb, 0.0f );
+
+			radiance += throughput * emis;
+			if ( bounce == maxBounces )
+				break;
+
+			float3 V = -rayD;
+			float3 f0 = lerp( float3( 0.04f, 0.04f, 0.04f ) * specW, albedo, metal );
+			float3 diffAlbedo = albedo * ( 1.0f - metal );
+			float  alpha = rough * rough;
+
+			float NdotV = max( dot( shadeN, V ), 1e-4f );
+			float3 fApprox = fresnelSchlick( NdotV, f0 );
+			float specLuma = dot( fApprox, float3( 0.2126f, 0.7152f, 0.0722f ) );
+			float diffLuma = dot( diffAlbedo, float3( 0.2126f, 0.7152f, 0.0722f ) );
+			float pSpec = clamp( specLuma / max( specLuma + diffLuma, 1e-4f ), 0.10f, 0.95f );
+
+			float3 rayOriginBias = hitPos + geomN * ( 1e-3f * max( 1.0f, length( hitPos - rayO ) * 1e-3f ) );
+
+			// Next-Event Estimation: direct physical sun light with MIS
+			if ( !useHdri && sunInt > 0.0f ) {
+				float3 Lsun = sampleCone( sunDir, sunCosR, rand01( rng ), rand01( rng ) );
+				float  NdotLs = dot( shadeN, Lsun );
+				if ( NdotLs > 1e-4f && dot( geomN, Lsun ) > 0.0f ) {
+					if ( !traceShadow( rayOriginBias, Lsun, 1e7f ) ) {
+						float pS, pD;
+						float3 fVal = evalBrdf( shadeN, V, Lsun, diffAlbedo, f0, alpha, pS, pD );
+						float bsdfPdf = pSpec * pS + ( 1.0f - pSpec ) * pD;
+						float misW = sunPdf / max( sunPdf + bsdfPdf, 1e-6f );
+						float3 sunLi = sunCol * ( sunInt * max( skyZenExp.w, 0.0f ) );
+						radiance += throughput * fVal * sunLi * ( NdotLs * misW );
+					}
+				}
+			}
+
+			// Indirect bounce importance sampling (GGX VNDF vs Cosine Hemisphere)
+			float3 T, B;
+			buildOrthonormalBasis( shadeN, T, B );
+			float choose = rand01( rng );
+			float u1 = rand01( rng );
+			float u2 = rand01( rng );
+
+			float3 L;
+			if ( choose < pSpec ) {
+				float3 Vloc = float3( dot( V, T ), dot( V, B ), max( dot( V, shadeN ), 1e-4f ) );
+				float3 Hloc = sampleGgxVndf( Vloc, alpha, u1, u2 );
+				float3 H = normalize( T * Hloc.x + B * Hloc.y + shadeN * Hloc.z );
+				L = reflect( -V, H );
+				float NdotL = dot( shadeN, L );
+				if ( NdotL <= 1e-4f || dot( geomN, L ) <= 0.0f )
+					break;
+				float VdotH = max( dot( V, H ), 1e-5f );
+				float NdotH = max( dot( shadeN, H ), 1e-5f );
+				float a2 = alpha * alpha;
+				float3 F = fresnelSchlick( VdotH, f0 );
+				float Gl = ggxG1( NdotL, a2 );
+				float Gv = ggxG1( NdotV, a2 );
+				float D  = ggxD( NdotH, a2 );
+				float pdfS = ( D * Gv ) / max( 4.0f * NdotV, 1e-6f );
+				float pdfD = NdotL * kInvPi;
+				prevBsdfPdf = pSpec * pdfS + ( 1.0f - pSpec ) * pdfD;
+				throughput *= ( F * Gl ) / max( pSpec, 1e-4f );
+			} else {
+				float3 Lloc = sampleCosineHemisphere( u1, u2 );
+				L = normalize( T * Lloc.x + B * Lloc.y + shadeN * Lloc.z );
+				float NdotL = dot( shadeN, L );
+				if ( NdotL <= 1e-4f || dot( geomN, L ) <= 0.0f )
+					break;
+				float3 H = normalize( V + L );
+				float VdotH = max( dot( V, H ), 1e-5f );
+				float NdotH = max( dot( shadeN, H ), 1e-5f );
+				float a2 = alpha * alpha;
+				float3 F = fresnelSchlick( VdotH, f0 );
+				float pdfS = ( ggxD( NdotH, a2 ) * ggxG1( NdotV, a2 ) ) / max( 4.0f * NdotV, 1e-6f );
+				float pdfD = NdotL * kInvPi;
+				prevBsdfPdf = pSpec * pdfS + ( 1.0f - pSpec ) * pdfD;
+				throughput *= ( diffAlbedo * ( 1.0f - F ) ) / max( 1.0f - pSpec, 1e-4f );
+			}
+
+			// Firefly guard on indirect bounces
+			float maxThr = max( throughput.r, max( throughput.g, throughput.b ) );
+			if ( maxThr > 10.0f )
+				throughput *= ( 10.0f / maxThr );
+
+			// Russian Roulette after bounce 2
+			if ( bounce >= 2u ) {
+				float pSurvive = clamp( max( throughput.r, max( throughput.g, throughput.b ) ), 0.05f, 0.95f );
+				if ( rand01( rng ) > pSurvive )
+					break;
+				throughput /= pSurvive;
+			}
+
+			rayO = rayOriginBias;
+			rayD = L;
+		}
+
+		// NaN / Inf guard per sample
+		if ( all( isfinite( radiance ) ) )
+			sampleSum += max( radiance, 0.0f );
+	}
+
+	float3 curSample = sampleSum / float( spp );
+	float3 accumRgb  = curSample;
+	if ( frameIdx > 0u ) {
+		float3 prevRgb = gAccum[dtid.xy].rgb;
+		accumRgb = lerp( prevRgb, curSample, 1.0f / float( frameIdx + 1u ) );
+	}
+	gAccum[dtid.xy] = float4( accumRgb, 1.0f );
+
+	float3 exposed = accumRgb * max( camPosExp.w, 0.0f );
+	float3 displayRgb = exposed;
+	if ( tonemapMode == 1u )
+		displayRgb = linearToSrgb( agxTonemap( exposed ) );
+	else if ( tonemapMode == 2u )
+		displayRgb = linearToSrgb( acesTonemap( exposed ) );
+
+	gOutput[dtid.xy] = float4( displayRgb, 1.0f );
+}

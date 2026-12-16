@@ -270,6 +270,8 @@ struct CellPsOff
 	CellLooseSlot atApSkyRule;
 	CellLooseSlot cellProbe;
 	CellLooseSlot cellProbeGain;
+	CellLooseSlot wwSplitX;
+	CellLooseSlot wwFlatChannel;
 
 	// Per-shape common uniforms
 	CellLooseSlot normalMatrix;
@@ -516,6 +518,8 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.ps.atApSkyRule = psS( "atApSkyRule" );
 		lay.ps.cellProbe = psS( "cellProbe" );
 		lay.ps.cellProbeGain = psS( "cellProbeGain" );
+		lay.ps.wwSplitX = psS( "wwSplitX" );
+		lay.ps.wwFlatChannel = psS( "wwFlatChannel" );
 
 		lay.ps.normalMatrix = psS( "normalMatrix" );
 		lay.ps.vertexColorOverride = psS( "vertexColorOverride" );
@@ -1396,6 +1400,8 @@ void stampCellFrameUniformsFast( const CellTwinLayout & lay,
 	putInt( psBuf, P.atApSkyRule, g.atApSkyRule );
 	putInt( psBuf, P.cellProbe, probeMode );
 	putFloat( psBuf, P.cellProbeGain, 1.0f );
+	putFloat( psBuf, P.wwSplitX, ( probeMode == 0 || probeMode == 6 ) ? g_wwVkSplitX : -1.0f );
+	putInt( psBuf, P.wwFlatChannel, g_wwVkFlatChannel );
 
 	putFloat( vsBuf, V.farSwayAmp, g.farSwayAmp );
 	putFloat( vsBuf, V.farSwayTime, g.farSwayTime );

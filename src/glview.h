@@ -2174,6 +2174,8 @@ public:
 		return textures;
 	}
 
+	Q_INVOKABLE void wwResetPathTrace();
+
 private slots:
 	void advanceGears();
 
@@ -2189,6 +2191,9 @@ private:
 	QOpenGLContext * glCtx = nullptr;
 	bool glInited = false;
 	bool vkPureMode = false;
+	float wwSplitPos = 0.5f;
+	bool wwSplitDragging = false;
+	std::uint64_t wwPtResetGen = 0;
 	QStringList draggedNifs;
 };
 

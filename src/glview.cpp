@@ -137,6 +137,14 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <QThreadPool>	// lane EMPTY240 LATE ITEM 5: the workers in the `hardware use:` line
 
 namespace {
+static float g_wwVkSplitX = -1.0f;
+static int g_wwVkFlatChannel = 0;
+static inline void wwVkSetFlatSplit( float splitX, int flatChannel )
+{
+	g_wwVkSplitX = splitX;
+	g_wwVkFlatChannel = flatChannel;
+}
+
 //! A QMenu that cancels itself once the pointer moves well clear of it, so the small operator pop-ups (Delete /
 //! Merge / Separate / Snap / Set Origin) close on hover-out, Blender-style.
 class AutoCloseMenu final : public QMenu
@@ -4601,6 +4609,47 @@ void GLView::paintGL()
 		scene->ghostAll = primaryGhosted;
 		wwCellFarLodFrame( scene );
 
+		// Wave 163B: read Viewport Shading Popover dynamic properties (Flat channel, A|B split, RT toggles)
+		const int wwShadeMode = property( "wwShadingMode" ).isValid() ? property( "wwShadingMode" ).toInt() : 1;
+		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 9 ) : 0;
+		const bool wwSplitOn = property( "wwSplitView" ).toBool();
+		{
+			auto syncBoolEnv = [&]( const char * propName, const char * envName, int & lastVal ) {
+				const QVariant v = property( propName );
+				if ( !v.isValid() )
+					return;
+				const int cur = v.toBool() ? 1 : 0;
+				if ( cur != lastVal ) {
+					lastVal = cur;
+					qputenv( envName, cur ? "1" : "0" );
+					wwEnvChanged();
+				}
+			};
+			static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
+			syncBoolEnv( "wwVolClouds", "WW_CELL_CLOUDS", sVolClouds );
+			syncBoolEnv( "wwVolFog", "WW_CELL_VOLAIR", sVolFog );
+			syncBoolEnv( "wwSsgi", "WW_CELL_SSGI", sSsgi );
+			syncBoolEnv( "wwRtxgi", "WW_CELL_RTDDGI", sRtxgi );
+			syncBoolEnv( "wwBloomGlare", "WW_CELL_BLOOM", sBloom );
+			syncBoolEnv( "wwTaa", "WW_CELL_TAA", sTaa );
+			const QVariant aoV = property( "wwAoMethod" );
+			if ( aoV.isValid() ) {
+				const int cur = std::clamp( aoV.toInt(), 0, 5 );
+				if ( cur != sAo ) {
+					sAo = cur;
+					qputenv( "WW_CELL_AO", cur > 0 ? "1" : "0" );
+					wwEnvChanged();
+				}
+			}
+		}
+		{
+			int vw = 0, vh = 0;
+			WwVkPresent::viewSize( vw, vh );
+			const float pxW = float( vw > 0 ? vw : std::max( int( width() * devicePixelRatioF() + 0.5 ), 1 ) );
+			const float splitX = ( wwShadeMode == 0 ) ? 1.0e9f : ( wwSplitOn ? ( wwSplitPos * pxW ) : -1.0f );
+			wwVkSetFlatSplit( splitX, wwFlatCh );
+		}
+
 		const bool isCellScene = wwCellLightsWanted( scene );
 		std::string pureWhy;
 		const bool painted = isCellScene
@@ -4652,9 +4701,39 @@ void GLView::paintGL()
 			}
 			fpsLine = fm.line.isEmpty() ? QStringLiteral( "-- fps" ) : fm.line;
 		}
-		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || !fpsLine.isEmpty() ) ) {
+		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || !fpsLine.isEmpty() || wwSplitOn ) ) {
 			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
 				QPainter painter( painterDevice );
+				if ( wwSplitOn && wwShadeMode != 0 ) {
+					static const char * const kFlatNames[10] = {
+						"Albedo", "Normal", "Roughness", "Metallic", "AO",
+						"SpecWeight", "Emissive", "Bent Normal", "Vertex Color", "Alpha"
+					};
+					const qreal sx = qreal( wwSplitPos ) * qreal( width() );
+					painter.setRenderHint( QPainter::Antialiasing, false );
+					painter.setPen( QPen( QColor( 0, 0, 0, 170 ), 3.0 ) );
+					painter.drawLine( QPointF( sx, 0.0 ), QPointF( sx, qreal( height() ) ) );
+					painter.setPen( QPen( wwSplitDragging ? QColor( 77, 140, 255, 255 ) : QColor( 232, 236, 242, 235 ), 1.0 ) );
+					painter.drawLine( QPointF( sx, 0.0 ), QPointF( sx, qreal( height() ) ) );
+					painter.setRenderHint( QPainter::Antialiasing, true );
+					const QString pill = QStringLiteral( "%1  |  %2" )
+						.arg( QLatin1StringView( kFlatNames[wwFlatCh] ) )
+						.arg( wwShadeMode == 2 ? QStringLiteral( "Path Traced" ) : QStringLiteral( "Real-Time" ) );
+					QFont pf = painter.font();
+					pf.setPointSizeF( 8.5 );
+					pf.setBold( true );
+					painter.setFont( pf );
+					const QFontMetricsF fm( pf );
+					const qreal pw = fm.horizontalAdvance( pill ) + 18.0;
+					const qreal ph = 22.0;
+					const qreal px = std::clamp( sx - pw * 0.5, 8.0, std::max( 8.0, qreal( width() ) - pw - 8.0 ) );
+					const QRectF pr( px, 10.0, pw, ph );
+					painter.setBrush( QColor( 32, 34, 38, 215 ) );
+					painter.setPen( QPen( wwSplitDragging ? QColor( 77, 140, 255, 255 ) : QColor( 99, 105, 118, 220 ), 1.0 ) );
+					painter.drawRoundedRect( pr, 6.0, 6.0 );
+					painter.setPen( QColor( 235, 238, 244 ) );
+					painter.drawText( pr, Qt::AlignCenter, pill );
+				}
 				if ( !fpsLine.isEmpty() ) {
 					QFont f = painter.font();
 					f.setPointSizeF( 9.5 );
@@ -24062,8 +24141,31 @@ void GLView::mouseDoubleClickEvent( QMouseEvent * )
 	*/
 }
 
+void GLView::wwResetPathTrace()
+{
+	wwPtResetGen++;
+	update();
+}
+
 void GLView::mouseMoveEvent( QMouseEvent * event )
 {
+	if ( property( "wwSplitView" ).toBool() && ( !property( "wwShadingMode" ).isValid() || property( "wwShadingMode" ).toInt() != 0 ) ) {
+		const QPointF sp = getQMouseEventPosition( event );
+		const double splitPx = double( wwSplitPos ) * double( std::max( width(), 1 ) );
+		if ( wwSplitDragging ) {
+			wwSplitPos = std::clamp( float( sp.x() / double( std::max( width(), 1 ) ) ), 0.02f, 0.98f );
+			setCursor( Qt::SplitHCursor );
+			update();
+			event->accept();
+			return;
+		}
+		if ( event->buttons() == Qt::NoButton ) {
+			if ( std::abs( sp.x() - splitPx ) <= 8.0 )
+				setCursor( Qt::SplitHCursor );
+			else if ( cursor().shape() == Qt::SplitHCursor )
+				unsetCursor();
+		}
+	}
 	{	// the place mode's hover (the camera keeps the move) and its yaw drag
 		const QPointF cp = getQMouseEventPosition( event );
 		if ( cellEditMouse( this, CellEditMouse::Move, cp.x(), cp.y(), ( event->buttons() & Qt::LeftButton ) != 0,
@@ -24314,6 +24416,17 @@ void GLView::mouseMoveEvent( QMouseEvent * event )
 
 void GLView::mousePressEvent( QMouseEvent * event )
 {
+	if ( event->button() == Qt::LeftButton && property( "wwSplitView" ).toBool()
+		&& ( !property( "wwShadingMode" ).isValid() || property( "wwShadingMode" ).toInt() != 0 ) ) {
+		const QPointF sp = getQMouseEventPosition( event );
+		const double splitPx = double( wwSplitPos ) * double( std::max( width(), 1 ) );
+		if ( std::abs( sp.x() - splitPx ) <= 8.0 ) {
+			wwSplitDragging = true;
+			setCursor( Qt::SplitHCursor );
+			event->accept();
+			return;
+		}
+	}
 	{	// the place mode's drop
 		const QPointF cp = getQMouseEventPosition( event );
 		if ( cellEditMouse( this, CellEditMouse::Press, cp.x(), cp.y(), event->button() == Qt::LeftButton,
@@ -24567,6 +24680,12 @@ void GLView::mousePressEvent( QMouseEvent * event )
 
 void GLView::mouseReleaseEvent( QMouseEvent * event )
 {
+	if ( wwSplitDragging && event->button() == Qt::LeftButton ) {
+		wwSplitDragging = false;
+		update();
+		event->accept();
+		return;
+	}
 	{	// the place mode's commit
 		const QPointF cp = getQMouseEventPosition( event );
 		if ( cellEditMouse( this, CellEditMouse::Release, cp.x(), cp.y(), event->button() == Qt::LeftButton,

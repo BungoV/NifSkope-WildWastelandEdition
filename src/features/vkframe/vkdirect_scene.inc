@@ -1020,6 +1020,8 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 		psPack.setVec2( "uvOffset", sp->uvOffset.x, sp->uvOffset.y );
 		const auto * lsp = sh->wwLightingShader();
 		psPack.setFloat( "alpha", lsp ? lsp->alpha : 1.0f );
+		psPack.setFloat( "wwSplitX", g_wwVkSplitX );
+		psPack.setInt( "wwFlatChannel", g_wwVkFlatChannel );
 	} else if ( const auto * lsp = sh->wwLightingShader() ) {
 		auto * lspMut = const_cast<BSLightingShaderProperty *>( lsp );
 		addTex( "BaseMap", forceWhiteDiff ? QStringLiteral( "#FFFFFFFF" ) : lsp->fileName( 0 ), defClamp );
@@ -1056,6 +1058,8 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 
 		psPack.setVec2( "uvScale", lsp->uvScale.x, lsp->uvScale.y );
 		psPack.setVec2( "uvOffset", lsp->uvOffset.x, lsp->uvOffset.y );
+		psPack.setFloat( "wwSplitX", g_wwVkSplitX );
+		psPack.setInt( "wwFlatChannel", g_wwVkFlatChannel );
 		psPack.setBool( "hasModelSpaceNormals", doNormal && lspMut->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals ) );
 		psPack.setBool( "hasGlowMap", lsp->hasGlowMap );
 		psPack.setBool( "hasEmit", lsp->hasEmittance );

@@ -212,6 +212,8 @@ cbuffer LooseUniforms : register(b31, space0)
 	float4 wwDecalGbufRect;	// its origin in the viewport, its size
 	float farFadeFrame;
 #endif
+	float wwSplitX;		// Wave 163B: > 0 -> pixels with gl_FragCoord.x < wwSplitX show unlit flat channel (1e9 = full Flat)
+	int wwFlatChannel;	// Wave 163B: 0=Albedo, 1=Normal, 2=Rough, 3=Metal, 4=AO, 5=SpecW, 6=Emissive, 7=BentN, 8=VCol, 9=Alpha
 };
 #ifdef WW_FOG
 #include "../air/lookdev_fog.hlsli"
@@ -1304,16 +1306,31 @@ void frag_main()
 	}
 #endif
 	fragColor = color;
+	// Wave 163B: Flat channel inspection & draggable A|B split-view wipe
+	if ( wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) {
+		float3 flatCol = albedo;
+		if ( wwFlatChannel == 0 )      flatCol = albedo;
+		else if ( wwFlatChannel == 1 ) flatCol = normal * 0.5 + 0.5;
+		else if ( wwFlatChannel == 2 ) flatCol = (float3)( 1.0 - smoothness );
+		else if ( wwFlatChannel == 3 ) flatCol = (float3)( 0.0 );
+		else if ( wwFlatChannel == 4 ) flatCol = (float3)( wwFarAo );
+		else if ( wwFlatChannel == 5 ) flatCol = (float3)( specMask );
+		else if ( wwFlatChannel == 6 ) flatCol = emissive;
+		else if ( wwFlatChannel == 7 ) flatCol = normal * 0.5 + 0.5;
+		else if ( wwFlatChannel == 8 ) flatCol = C.rgb;
+		else if ( wwFlatChannel == 9 ) flatCol = (float3)( color.a );
+		fragColor = float4( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ), 1.0 );
+	}
 #ifdef WW_CELLLIGHTS
 	/* lane FO4CELLGI1: the probe and pass views (cellProbeOut, cellPassOut) compile only under the loader's WW_CELL_VIEWS,
 	 * added while a probe or a Pass is asked (wwCellViewsShaderDefine; red WW_CELL_VIEWS_RED=1 always), in the programs with
 	 * the GI volume read: compiled in, never run, they set fo4_cell's light-loop occupancy there (300 lights offline: 50 ms
 	 * with them, 40 without). Without the volume the program keeps them (its machine code as before) */
 #if defined( WW_CELL_VIEWS ) || !defined( WW_CELL_RTDDGI )
-	if ( cellOn && cellProbe > 0 )
+	if ( cellOn && cellProbe > 0 && !( cellProbe == 6 && wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) )
 		fragColor = cellProbe == 6 ? float4( cellHdr * cellProbeGain, color.a ) : float4( cellProbeOut( normal, -ViewDir, alphaR, kSmith ), 1.0 );
 #else
-	if ( cellOn && cellProbe > 0 )	// 6 the measuring pass; 20, 60 and 61 (the AO and SSR passes) write over it below
+	if ( cellOn && cellProbe > 0 && !( cellProbe == 6 && wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) )	// 6 the measuring pass; 20, 60 and 61 (the AO and SSR passes) write over it below
 		fragColor = cellProbe == 6 ? float4( cellHdr * cellProbeGain, color.a ) : float4( cellWorldDir( normal ) * 0.5 + 0.5, 1.0 );
 #endif
 	if ( cellOn && cellProbe >= 50 && cellProbe <= 53 )	// lane CUBE1

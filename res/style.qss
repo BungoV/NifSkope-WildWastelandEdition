@@ -136,6 +136,33 @@ QDockWidget::title {
     font-weight: 600;
     text-align: left;
 }
+QWidget#PbrDockTitle {
+    background: ${bgPanel};
+    border: 1px solid ${borderPanel};
+    border-bottom: 1px solid ${borderDim};
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+}
+QLabel#PbrDockTitleLabel {
+    color: ${textMuted};
+    font-size: 8.5pt;
+    font-weight: 600;
+    background: transparent;
+}
+QToolButton#PbrDockCloseBtn {
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    color: transparent;
+    min-width: 18px;
+    max-width: 18px;
+    min-height: 18px;
+    max-height: 18px;
+    padding: 0px;
+}
+QWidget#PbrDockTitle:hover QToolButton#PbrDockCloseBtn { color: ${textMuted}; }
+QToolButton#PbrDockCloseBtn:hover { background: ${bgToolHover}; color: ${textBright}; }
+QToolButton#PbrDockCloseBtn:pressed { background: ${bgToolDown}; }
 QMainWindow::separator { background: ${splitter}; width: 3px; height: 3px; }
 QMainWindow::separator:horizontal:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
 QMainWindow::separator:horizontal:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }

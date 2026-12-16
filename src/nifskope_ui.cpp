@@ -244,6 +244,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "celltexahead.h"
 #include "features/shared/wwtelemetry.h"	// lane MODULES1
 #include "features/exposure/physunits.h"	// lane PHYSUNITS1: wwPhysEcho on the path's side file
+#include <QFormLayout>
 #include <QLibrary>
 #include <QStatusBar>
 #include <QWindow>
@@ -297,6 +298,56 @@ protected:
 // The Blender number field lived here, as WwNumberField:
 // It is now ui/widgets/wwnumberfield.h. It was the ORIGINAL and the best of the five copies, and it was copied
 // four times for one reason: it sat in the anonymous namespace above, so no other panel could reach it.
+
+//! Compact 22px PBRM-styled dock title bar that auto-hides (0px) when tabified so the top QTabBar is the sole header.
+static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
+{
+	if ( !mw || !dock || dock->objectName() == QLatin1String( "LeftColumnDock" ) )
+		return;
+	if ( dock->titleBarWidget() && dock->titleBarWidget()->objectName() == QLatin1String( "PbrDockTitle" ) )
+		return;
+
+	auto * bar = new QWidget( dock );
+	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
+	bar->setAttribute( Qt::WA_StyledBackground, true );
+	bar->setFixedHeight( 22 );
+
+	auto * lay = new QHBoxLayout( bar );
+	lay->setContentsMargins( 8, 0, 4, 0 );
+	lay->setSpacing( 4 );
+
+	auto * lbl = new QLabel( dock->windowTitle(), bar );
+	lbl->setObjectName( QStringLiteral( "PbrDockTitleLabel" ) );
+	lay->addWidget( lbl, 1 );
+
+	auto * closeBtn = new QToolButton( bar );
+	closeBtn->setObjectName( QStringLiteral( "PbrDockCloseBtn" ) );
+	closeBtn->setText( QStringLiteral( "\u00D7" ) );
+	closeBtn->setFocusPolicy( Qt::NoFocus );
+	closeBtn->setToolTip( QObject::tr( "Close panel" ) );
+	QObject::connect( closeBtn, &QToolButton::clicked, dock, &QWidget::close );
+	lay->addWidget( closeBtn, 0 );
+
+	QObject::connect( dock, &QDockWidget::windowTitleChanged, lbl, &QLabel::setText );
+	dock->setTitleBarWidget( bar );
+
+	auto syncTabified = [mw, dock, bar]() {
+		if ( !mw || !dock || !bar )
+			return;
+		const bool tabified = !mw->tabifiedDockWidgets( dock ).isEmpty();
+		bar->setFixedHeight( tabified ? 0 : 22 );
+	};
+	QObject::connect( dock, &QDockWidget::dockLocationChanged, bar, [syncTabified]( Qt::DockWidgetArea ) {
+		QTimer::singleShot( 0, syncTabified );
+	} );
+	QObject::connect( dock, &QDockWidget::topLevelChanged, bar, [syncTabified]( bool ) {
+		QTimer::singleShot( 0, syncTabified );
+	} );
+	QObject::connect( dock, &QDockWidget::visibilityChanged, bar, [syncTabified]( bool ) {
+		QTimer::singleShot( 0, syncTabified );
+	} );
+	QTimer::singleShot( 0, bar, syncTabified );
+}
 
 //! Set a redo panel's title, keeping the ˅ / ˃ collapse marker in sync
 static void tlSetPanelTitle( QFrame * panel, QToolButton * title, const QString & text )
@@ -23788,6 +23839,8 @@ void NifSkope::initDockWidgets()
 {
 	// Wave 162C: Tabbed docks (e.g. Left Editor | HLOD Inspector) place seamless rounded-top tabs at the TOP
 	setTabPosition( Qt::AllDockWidgetAreas, QTabWidget::North );
+	if ( ui->centralwidget )
+		ui->centralwidget->setAttribute( Qt::WA_StyledBackground, true );
 
 	dRefr = ui->RefrDock;
 	dInsp = ui->InspectDock;
@@ -25934,70 +25987,78 @@ void NifSkope::initDockWidgets()
 		} );
 		ui->tRender->addWidget( btnWire );
 
-		// Viewport shading is split into an exclusive display mode, an exclusive
-		// material workflow, and independently combinable material contributions.
+		// Wave 163A: PBRM-Editor #Card Viewport Shading Popover
 		QToolButton * shadeButton = new QToolButton( this );
 		shadeButton->setPopupMode( QToolButton::InstantPopup );
 		shadeButton->setAutoRaise( true );
 		shadeButton->setToolTip( tr( "Viewport shading" ) );
 		QMenu * shadeMenu = new PersistentActionMenu( shadeButton );
-		shadeMenu->addSection( tr( "Viewport Mode" ) );
-		QActionGroup * shadeGrp = new QActionGroup( shadeMenu );
-		shadeGrp->setExclusive( true );
-		const QStringList shadeNames = { tr( "Flat" ), tr( "Unlit" ), tr( "Shaded" ), tr( "Game Lighting" ) };
-		const QStringList shadeTips = {
-			tr( "Uniform dark grey faces without material shading" ),
-			tr( "Material contributions without viewport lighting" ),
-			tr( "Material contributions with viewport lighting" ),
-			tr( "Future game-accurate lighting preview (not implemented yet)" )
-		};
-		const QStringList shadeIcons = { QStringLiteral( "shade_flat" ), QStringLiteral( "shade_solid" ),
-			QStringLiteral( "shade_material" ), QStringLiteral( "shade_material" ) };
-		QList<QAction *> shadeActions;
-		for ( int i = 0; i < shadeNames.size(); i++ ) {
-			QAction * action = shadeMenu->addAction( tlMakeIcon( shadeIcons.at( i ), icoColHdr ), shadeNames.at( i ) );
-			action->setCheckable( true );
-			action->setToolTip( shadeTips.at( i ) );
-			action->setData( i );
-			shadeGrp->addAction( action );
-			shadeActions.append( action );
-		}
-		shadeActions.at( 3 )->setEnabled( false );
-		shadeActions.at( 3 )->setText( tr( "Game Lighting (Planned)" ) );
+		shadeMenu->setObjectName( QStringLiteral( "ViewportShadingMenu" ) );
 
-		shadeMenu->addSeparator();
-		shadeMenu->addSection( tr( "Material Workflow" ) );
-		// Default rendered view renders both Legacy and PBRM materials simultaneously;
-		// provide a single toggle to disable PBRM when legacy-only rendering is desired.
+		auto * pop = new QWidget( shadeMenu );
+		pop->setObjectName( QStringLiteral( "ShadingPopover" ) );
+		pop->setFixedWidth( 340 );
+		auto * popLay = new QVBoxLayout( pop );
+		popLay->setContentsMargins( 6, 6, 6, 6 );
+		popLay->setSpacing( 6 );
+
+		auto makeCard = [pop, popLay]( const QString & title ) -> QVBoxLayout * {
+			auto * card = new QFrame( pop );
+			card->setObjectName( QStringLiteral( "Card" ) );
+			auto * cl = new QVBoxLayout( card );
+			cl->setContentsMargins( 8, 6, 8, 6 );
+			cl->setSpacing( 5 );
+			auto * hdr = new QLabel( title, card );
+			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+			cl->addWidget( hdr );
+			popLay->addWidget( card );
+			return cl;
+		};
+
+		// --- Card 1: Shading Mode ---
+		auto * modeLay = makeCard( tr( "Shading Mode" ) );
+		auto * modeRow = new QHBoxLayout();
+		modeRow->setContentsMargins( 0, 0, 0, 0 );
+		modeRow->setSpacing( 4 );
+		auto * modeGrp = new QButtonGroup( pop );
+		modeGrp->setExclusive( true );
+		const QStringList modeLabels = { tr( "Flat" ), tr( "Real-Time" ), tr( "Path Traced" ) };
+		const QStringList modeIcons = { QStringLiteral( "shade_flat" ), QStringLiteral( "shade_material" ), QStringLiteral( "shade_material" ) };
+		const QStringList modeTips = {
+			tr( "Unlit channel inspection (Albedo, Normal, Roughness, Metallic, AO, etc.)" ),
+			tr( "Real-time game graphics (default)" ),
+			tr( "Progressive Vulkan ray-traced path tracing" )
+		};
+		QList<QPushButton *> modeBtns;
+		for ( int i = 0; i < modeLabels.size(); i++ ) {
+			auto * b = new QPushButton( modeLabels.at( i ), pop );
+			b->setCheckable( true );
+			b->setToolTip( modeTips.at( i ) );
+			modeGrp->addButton( b, i );
+			modeRow->addWidget( b, 1 );
+			modeBtns.append( b );
+		}
+		modeLay->addLayout( modeRow );
+
 		setPbrmMode( PbrmModeLegacyAndPBR );
-		QAction * pbrmEnable = shadeMenu->addAction( tr( "Show PBRM Materials" ) );
-		pbrmEnable->setCheckable( true );
-		pbrmEnable->setChecked( true );
-		pbrmEnable->setToolTip( tr( "Render PBRM (.pbrm) materials alongside legacy spec/gloss materials. "
-			"Uncheck to disable PBRM and force legacy spec/gloss rendering." ) );
-		connect( pbrmEnable, &QAction::toggled, this, [this]( bool on ) {
+		auto * chkPbrm = new QCheckBox( tr( "Show PBRM Materials" ), pop );
+		chkPbrm->setChecked( true );
+		chkPbrm->setToolTip( tr( "Render PBRM (.pbrm) materials alongside legacy spec/gloss materials." ) );
+		connect( chkPbrm, &QCheckBox::toggled, this, [this]( bool on ) {
 			const int mode = on ? int( PbrmModeLegacyAndPBR ) : int( PbrmModeLegacy );
-			QSettings settings;
-			settings.setValue( QStringLiteral( "Settings/Render/PBRM Mode" ), mode );
+			QSettings().setValue( QStringLiteral( "Settings/Render/PBRM Mode" ), mode );
 			setPbrmMode( mode );
 			if ( ogl )
 				ogl->update();
 		} );
-		shadeMenu->addSeparator();
+		modeLay->addWidget( chkPbrm );
 
-		// Same-name .pbrm discovery. NOT part of the workflow radio group: it is
-		// an independent toggle, and it governs discovery only -- a material whose
-		// name already ends in .pbrm is a direct link and is always honoured.
-		QAction * pbrmAuto = shadeMenu->addAction( tr( "Auto-replace BGSM/BGEM with .pbrm" ) );
-		pbrmAuto->setCheckable( true );
-		pbrmAuto->setChecked( QSettings().value( QStringLiteral( "Settings/Render/PBRM Auto Replace" ), true ).toBool() );
-		pbrmAuto->setToolTip( tr( "When a material has a same-name .pbrm beside it, use the .pbrm instead." ) );
-		connect( pbrmAuto, &QAction::toggled, this, [this]( bool on ) {
-			QSettings settings;
-			settings.setValue( QStringLiteral( "Settings/Render/PBRM Auto Replace" ), on );
+		auto * chkPbrmAuto = new QCheckBox( tr( "Auto-replace BGSM/BGEM with .pbrm" ), pop );
+		chkPbrmAuto->setChecked( QSettings().value( QStringLiteral( "Settings/Render/PBRM Auto Replace" ), true ).toBool() );
+		chkPbrmAuto->setToolTip( tr( "When a material has a same-name .pbrm beside it, use the .pbrm instead." ) );
+		connect( chkPbrmAuto, &QCheckBox::toggled, this, [this]( bool on ) {
+			QSettings().setValue( QStringLiteral( "Settings/Render/PBRM Auto Replace" ), on );
 			setPbrmAutoReplace( on );
-			// Materials are resolved when a property is built, so the scene has
-			// to rebuild for the change to take effect.
 			if ( ogl ) {
 				ogl->updateSettings();
 				ogl->getScene()->clear();
@@ -26005,192 +26066,260 @@ void NifSkope::initDockWidgets()
 				ogl->update();
 			}
 		} );
+		modeLay->addWidget( chkPbrmAuto );
 
-		// PBR route view: a data view that tints every lighting-shader shape by the route its material
-		// resolved through. R1 put it in the Render menu; R2a moved it into the Scene window's Mode section.
+		// --- Card 2: Flat & Split View ---
+		auto * flatLay = makeCard( tr( "Flat & Split View" ) );
+		auto * flatForm = new QFormLayout();
+		flatForm->setContentsMargins( 0, 0, 0, 0 );
+		flatForm->setHorizontalSpacing( 8 );
+		flatForm->setVerticalSpacing( 5 );
+		flatForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
+		auto * cmbChannel = new QComboBox( pop );
+		cmbChannel->addItems( {
+			tr( "Albedo (BaseColor)" ), tr( "Normal" ), tr( "Roughness" ), tr( "Metallic" ),
+			tr( "AO" ), tr( "Specular Weight" ), tr( "Emissive" ), tr( "Bent Normal" ),
+			tr( "Vertex Color" ), tr( "Alpha / Opacity" )
+		} );
+		cmbChannel->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );
+		flatForm->addRow( tr( "Channel" ), cmbChannel );
+		flatLay->addLayout( flatForm );
 
-		shadeMenu->addSeparator();
-		shadeMenu->addSection( tr( "Material Contributions" ) );
-		struct ContributionDef {
-			QString group;
-			QString name;
-			QString tip;
-			Scene::SceneOption option;
-			QIcon icon;
-			bool needsLighting;
-		};
-		// The channel mixer reads as one greyscale system; desaturate the few
-		// colorful resource icons so none of them stand out (Blender-like).
-		auto greyscaleIcon = []( const QIcon & icon ) { return wwGreyscaleIcon( icon ); };
-		const QList<ContributionDef> contributionDefs = {
-			{ tr( "Color" ), tr( "Diffuse" ), tr( "Base colour textures" ), Scene::DoDiffuse, greyscaleIcon( ui->aTextures->icon() ), false },
-			{ tr( "Color" ), tr( "Tint / Greyscale" ), tr( "Greyscale palette and material tint colour" ), Scene::DoMaterialTint, QIcon(), false },
-			{ tr( "Color" ), tr( "Vertex Color" ), tr( "Multiply the material by per-vertex RGB" ), Scene::DoVertexColors, greyscaleIcon( ui->aVertexColors->icon() ), false },
-			{ tr( "Surface" ), tr( "Normal" ), tr( "Normal-map surface detail" ), Scene::DoNormalMap, QIcon(), true },
-			{ tr( "Surface" ), tr( "Height" ), tr( "Parallax and height-map displacement preview" ), Scene::DoParallax, QIcon(), true },
-			{ tr( "Surface" ), tr( "Detail / Multilayer" ), tr( "Detail masks and multilayer material contribution" ), Scene::DoDetailTextures, QIcon(), false },
-			{ tr( "Lighting" ), tr( "Specular" ), tr( "Specular colour, strength, and mask" ), Scene::DoSpecular, greyscaleIcon( ui->aSpecular->icon() ), true },
-			{ tr( "Lighting" ), tr( "Gloss" ), tr( "Authored glossiness and highlight sharpness" ), Scene::DoGloss, QIcon(), true },
-			{ tr( "Lighting" ), tr( "Glow" ), tr( "Glow maps and emissive material response" ), Scene::DoGlow, greyscaleIcon( ui->aGlow->icon() ), true },
-			{ tr( "Lighting" ), tr( "Reflections" ), tr( "Environment and cube-map reflections" ), Scene::DoCubeMapping, greyscaleIcon( ui->aCubeMapping->icon() ), true },
-			{ tr( "Alpha" ), tr( "Texture Alpha" ), tr( "Texture alpha, alpha testing, and material blending" ), Scene::DoBlending, QIcon(), false },
-			{ tr( "Alpha" ), tr( "Vertex Alpha" ), tr( "Use per-vertex alpha independently of vertex RGB" ), Scene::DoVertexAlpha, QIcon(), false }
-		};
-		// Contribution / effect toggles read as plain menu text; the active state
-		// is the highlight: blue fill + orange text (matches the edit-mode accent)
-		const QString channelToggleQss = QStringLiteral(
-			"QToolButton { text-align: left; padding: 3px 6px; border-radius: 2px; background: transparent; }"
-			"QToolButton:hover { background: %1; }"
-			"QToolButton:checked { background: %2; color: %3; }"
-			"QToolButton:disabled { color: %4; }" )
-			.arg( wwSkinColor( "bgBtnHover" ), wwSkinColor( "bgActive" ),
-				  wwSkinColor( "textBright" ), wwSkinColor( "textDisabled" ) );
-		wwStartupMark( "docks: animation + view menus" );
-		QWidget * contributionPanel = new QWidget( shadeMenu );
-		contributionPanel->setObjectName( QStringLiteral( "ShadingChannelMixer" ) );
-		QGridLayout * contributionLayout = new QGridLayout( contributionPanel );
-		contributionLayout->setContentsMargins( 6, 2, 6, 4 );
-		contributionLayout->setHorizontalSpacing( 4 );
-		contributionLayout->setVerticalSpacing( 1 );
-		QList<QAction *> contributionActions;
-		quint32 defaultContributionMask = 0;
-		quint32 lightingContributionMask = 0;
-		QString currentContributionGroup;
-		int channelRow = 0;
-		int channelColumn = 0;
-		for ( const ContributionDef & def : contributionDefs ) {
-			if ( def.group != currentContributionGroup ) {
-				if ( channelColumn != 0 ) {
-					channelRow++;
-					channelColumn = 0;
-				}
-				QLabel * groupLabel = new QLabel( def.group, contributionPanel );
-				QFont groupFont = groupLabel->font();
-				groupFont.setBold( true );
-				groupLabel->setFont( groupFont );
-				groupLabel->setStyleSheet( QStringLiteral( "color: %1; padding: 3px 2px 1px 2px;" ).arg( wwSkinColor( "textMuted" ) ) );
-				contributionLayout->addWidget( groupLabel, channelRow++, 0, 1, 2 );
-				currentContributionGroup = def.group;
+		auto * chkSplit = new QCheckBox( tr( "A|B Split View" ), pop );
+		chkSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
+		chkSplit->setToolTip( tr( "Show Flat channel on one side and Real-Time / Path Traced on the other via draggable vertical divider." ) );
+		flatLay->addWidget( chkSplit );
+
+		// --- Card 3: Real-Time Graphics ---
+		auto * rtLay = makeCard( tr( "Real-Time Graphics" ) );
+		auto * btnHdri = new QPushButton( tr( "Choose HDRI / EXR / Cubemap..." ), pop );
+		const QString savedEnv = QSettings().value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString();
+		if ( !savedEnv.isEmpty() )
+			btnHdri->setToolTip( savedEnv );
+		connect( btnHdri, &QPushButton::clicked, this, [this, btnHdri]() {
+			const QString startDir = QSettings().value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString();
+			const QString path = QFileDialog::getOpenFileName( this, tr( "Choose Environment Map" ), startDir,
+				tr( "Environment Maps (*.hdr *.exr *.dds);;All Files (*)" ) );
+			if ( path.isEmpty() )
+				return;
+			QSettings().setValue( QStringLiteral( "GLView/Shading/EnvPath" ), path );
+			btnHdri->setToolTip( path );
+			if ( ogl ) {
+				ogl->setProperty( "wwEnvPath", path );
+				ogl->update();
 			}
-			QAction * action = new QAction( def.icon, def.name, shadeMenu );
-			action->setCheckable( true );
-			action->setChecked( true );
-			action->setToolTip( def.tip + ( def.needsLighting ? tr( " (visible in Shaded mode)" ) : QString() ) );
-			action->setData( int(def.option) );
-			action->setProperty( "keepMenuOpen", true );
-			QToolButton * channelButton = new QToolButton( contributionPanel );
-			channelButton->setDefaultAction( action );
-			channelButton->setToolButtonStyle( Qt::ToolButtonTextOnly );
-			channelButton->setAutoRaise( true );
-			channelButton->setMinimumWidth( 138 );
-			channelButton->setStyleSheet( channelToggleQss );
-			contributionLayout->addWidget( channelButton, channelRow, channelColumn );
-			channelColumn++;
-			if ( channelColumn == 2 ) {
-				channelColumn = 0;
-				channelRow++;
+		} );
+		rtLay->addWidget( btnHdri );
+
+		auto * chkPhysSky = new QCheckBox( tr( "Physical Sky (Sun & Moon)" ), pop );
+		chkPhysSky->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
+		rtLay->addWidget( chkPhysSky );
+
+		auto * rtForm = new QFormLayout();
+		rtForm->setContentsMargins( 0, 0, 0, 0 );
+		rtForm->setHorizontalSpacing( 8 );
+		rtForm->setVerticalSpacing( 5 );
+		rtForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
+
+		auto * hourRow = new QWidget( pop );
+		auto * hourLay = new QHBoxLayout( hourRow );
+		hourLay->setContentsMargins( 0, 0, 0, 0 );
+		hourLay->setSpacing( 6 );
+		auto * sldHour = new QSlider( Qt::Horizontal, hourRow );
+		sldHour->setRange( 0, 240 );
+		const double initHour = QSettings().value( QStringLiteral( "GLView/Shading/SkyHour" ), 12.0 ).toDouble();
+		sldHour->setValue( int( std::lround( std::clamp( initHour, 0.0, 24.0 ) * 10.0 ) ) );
+		auto * lblHour = new QLabel( QString::asprintf( "%04.1fh", initHour ), hourRow );
+		lblHour->setObjectName( QStringLiteral( "Muted" ) );
+		lblHour->setFixedWidth( 38 );
+		hourLay->addWidget( sldHour, 1 );
+		hourLay->addWidget( lblHour, 0 );
+		rtForm->addRow( tr( "Hour" ), hourRow );
+
+		auto * cmbWeather = new QComboBox( pop );
+		cmbWeather->addItems( { tr( "Clear" ), tr( "Cloudy" ), tr( "Overcast" ), tr( "Foggy" ), tr( "Radstorm" ), tr( "Sunset" ) } );
+		cmbWeather->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/SkyWeather" ), 0 ).toInt() );
+		rtForm->addRow( tr( "Weather" ), cmbWeather );
+
+		auto * cmbAo = new QComboBox( pop );
+		cmbAo->addItems( { tr( "Off" ), tr( "GTAO" ), tr( "GTAO-VB" ), tr( "XeGTAO" ), tr( "XeGTAO-VB" ), tr( "HBAO+" ) } );
+		cmbAo->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/AoMethod" ), 0 ).toInt() );
+		rtForm->addRow( tr( "AO Method" ), cmbAo );
+		rtLay->addLayout( rtForm );
+
+		auto * rtGrid = new QGridLayout();
+		rtGrid->setContentsMargins( 0, 0, 0, 0 );
+		rtGrid->setHorizontalSpacing( 8 );
+		rtGrid->setVerticalSpacing( 2 );
+		auto * chkVolClouds = new QCheckBox( tr( "Volumetric Clouds" ), pop );
+		auto * chkVolFog = new QCheckBox( tr( "Volumetric Fog" ), pop );
+		auto * chkSsgi = new QCheckBox( tr( "SSGI" ), pop );
+		auto * chkRtxgi = new QCheckBox( tr( "RTXGI" ), pop );
+		auto * chkBloom = new QCheckBox( tr( "Physical Glare Bloom" ), pop );
+		auto * chkTaa = new QCheckBox( tr( "TAA" ), pop );
+		chkVolClouds->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool() );
+		chkVolFog->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/VolFog" ), false ).toBool() );
+		chkSsgi->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Ssgi" ), false ).toBool() );
+		chkRtxgi->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Rtxgi" ), false ).toBool() );
+		chkBloom->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/BloomGlare" ), false ).toBool() );
+		chkTaa->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Taa" ), false ).toBool() );
+		rtGrid->addWidget( chkVolClouds, 0, 0 );
+		rtGrid->addWidget( chkVolFog, 0, 1 );
+		rtGrid->addWidget( chkSsgi, 1, 0 );
+		rtGrid->addWidget( chkRtxgi, 1, 1 );
+		rtGrid->addWidget( chkBloom, 2, 0 );
+		rtGrid->addWidget( chkTaa, 2, 1 );
+		rtLay->addLayout( rtGrid );
+
+		// --- Card 4: Path Traced ---
+		auto * ptLay = makeCard( tr( "Path Traced" ) );
+		auto * ptForm = new QFormLayout();
+		ptForm->setContentsMargins( 0, 0, 0, 0 );
+		ptForm->setHorizontalSpacing( 8 );
+		ptForm->setVerticalSpacing( 5 );
+		ptForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
+		auto * spnBounces = new QSpinBox( pop );
+		spnBounces->setRange( 1, 8 );
+		spnBounces->setValue( QSettings().value( QStringLiteral( "GLView/Shading/PtBounces" ), 3 ).toInt() );
+		auto * spnSpp = new QSpinBox( pop );
+		spnSpp->setRange( 1, 4 );
+		spnSpp->setValue( QSettings().value( QStringLiteral( "GLView/Shading/PtSpp" ), 1 ).toInt() );
+		ptForm->addRow( tr( "Max Bounces" ), spnBounces );
+		ptForm->addRow( tr( "Samples / Frame" ), spnSpp );
+		ptLay->addLayout( ptForm );
+
+		auto * btnResetPt = new QPushButton( tr( "Reset Accumulation" ), pop );
+		connect( btnResetPt, &QPushButton::clicked, this, [this]() {
+			if ( ogl ) {
+				QMetaObject::invokeMethod( ogl, "wwResetPathTrace" );
+				ogl->update();
 			}
-			contributionActions.append( action );
-			defaultContributionMask |= quint32( def.option );
-			if ( def.needsLighting )
-				lightingContributionMask |= quint32( def.option );
-		}
-		QWidgetAction * contributionWidgetAction = new QWidgetAction( shadeMenu );
-		contributionWidgetAction->setDefaultWidget( contributionPanel );
-		shadeMenu->addAction( contributionWidgetAction );
-		shadeMenu->addSeparator();
-		QAction * resetContributions = shadeMenu->addAction( tr( "Reset Contributions" ) );
-		resetContributions->setToolTip( tr( "Enable every supported contribution for the current viewport mode" ) );
-		resetContributions->setProperty( "keepMenuOpen", true );
-
-		shadeMenu->addSeparator();
-		shadeMenu->addSection( tr( "Viewport Effects" ) );
-		QSettings effectSettings;
-		QAction * refractionAction = new QAction( tr( "Refraction" ), shadeMenu );
-		refractionAction->setCheckable( true );
-		refractionAction->setChecked( effectSettings.value(
-			QStringLiteral( "GLView/Display/ShowRefraction" ), true ).toBool() );
-		refractionAction->setToolTip( tr( "Preview refractive materials by distorting the scene behind them" ) );
-		refractionAction->setProperty( "keepMenuOpen", true );
-		ogl->getScene()->showRefraction = refractionAction->isChecked();
-		connect( refractionAction, &QAction::toggled, this, [this]( bool on ) {
-			ogl->getScene()->showRefraction = on;
-			QSettings().setValue( QStringLiteral( "GLView/Display/ShowRefraction" ), on );
-			ogl->update();
 		} );
+		ptLay->addWidget( btnResetPt );
 
-		QAction * particlesAction = new QAction( tr( "Particles" ), shadeMenu );
-		particlesAction->setCheckable( true );
-		particlesAction->setChecked( effectSettings.value(
-			QStringLiteral( "GLView/Display/ShowParticles" ), true ).toBool() );
-		particlesAction->setToolTip( tr( "Render particle systems in the viewport" ) );
-		particlesAction->setProperty( "keepMenuOpen", true );
-		ogl->getScene()->showParticles = particlesAction->isChecked();
-		connect( particlesAction, &QAction::toggled, this, [this]( bool on ) {
-			ogl->getScene()->showParticles = on;
-			QSettings().setValue( QStringLiteral( "GLView/Display/ShowParticles" ), on );
-			ogl->update();
-		} );
-
-		/* the material editor's GGX lobe on fo4_default
-		 * (F0 0.04, 1 - F on the diffuse, specular without a specular map). Off = the upstream law, the game's own.
-		 * WW_EDITOR_BRDF pins it (0 = off). */
-		QAction * editorBrdfAction = new QAction( tr( "Editor BRDF" ), shadeMenu );
-		editorBrdfAction->setCheckable( true );
-		editorBrdfAction->setChecked( wwEnvIsSet( "WW_EDITOR_BRDF" ) ? wwEnvInt( "WW_EDITOR_BRDF" ) != 0
-			: effectSettings.value( QStringLiteral( "GLView/Display/EditorBrdf" ), false ).toBool() );
-		editorBrdfAction->setProperty( "keepMenuOpen", true );
-		ogl->getScene()->editorBrdf = editorBrdfAction->isChecked();
-		connect( editorBrdfAction, &QAction::toggled, this, [this]( bool on ) {
-			ogl->getScene()->editorBrdf = on;
-			QSettings().setValue( QStringLiteral( "GLView/Display/EditorBrdf" ), on );
-			ogl->update();
-		} );
-
-		// same text-toggle presentation as the contribution mixer above: plain
-		// text, blue + orange highlight while active (no checkmark column)
-		QWidget * effectsPanel = new QWidget( shadeMenu );
-		QGridLayout * effectsLayout = new QGridLayout( effectsPanel );
-		effectsLayout->setContentsMargins( 6, 2, 6, 4 );
-		effectsLayout->setHorizontalSpacing( 4 );
-		effectsLayout->setVerticalSpacing( 1 );
-		int effectRow = 0;
-		for ( QAction * effectAction : { refractionAction, particlesAction, editorBrdfAction } ) {
-			QToolButton * effectButton = new QToolButton( effectsPanel );
-			effectButton->setDefaultAction( effectAction );
-			effectButton->setToolButtonStyle( Qt::ToolButtonTextOnly );
-			effectButton->setAutoRaise( true );
-			effectButton->setMinimumWidth( 138 );
-			effectButton->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
-			effectButton->setStyleSheet( channelToggleQss );
-			effectsLayout->addWidget( effectButton, effectRow++, 0 );
-		}
-		QWidgetAction * effectsWidgetAction = new QWidgetAction( shadeMenu );
-		effectsWidgetAction->setDefaultWidget( effectsPanel );
-		shadeMenu->addAction( effectsWidgetAction );
-
-		// LIGHTING MOVES IN HERE, AND THE BULB BUTTON GOES:
-		// The bulb was the one control on the whole top row with no label AND no tooltip - the .ui sets both
-		// to empty strings and leaves only a status-bar tip nobody reads - so the way to find the lighting
-		// sliders was to click an unexplained glyph and see what happened.
-		shadeMenu->addSection( tr( "Lighting" ) );
-		{
-			auto * lightPanel = new LightingWidget( ogl, shadeMenu );
-			lightPanel->setObjectName( QStringLiteral( "ShadingLightingPanel" ) );
-			// no setActions(): that is what binds the "Do Lighting" toggle, and
-			// without it the button stays inert, so it is hidden outright below
-			if ( auto * doLighting = lightPanel->findChild<QToolButton *>(
-					QStringLiteral( "btnLighting" ) ) )
-				doLighting->hide();
-			auto * lightWidgetAction = new QWidgetAction( shadeMenu );
-			lightWidgetAction->setDefaultWidget( lightPanel );
-			shadeMenu->addAction( lightWidgetAction );
-			connect( ui->aSaveLighting, &QAction::triggered,
-					 lightPanel, &LightingWidget::saveSettings );
-		}
+		auto * popAct = new QWidgetAction( shadeMenu );
+		popAct->setDefaultWidget( pop );
+		shadeMenu->addAction( popAct );
 
 		shadeButton->setMenu( shadeMenu );
 		ui->tRender->addWidget( shadeButton );
+
+		// Preserve existing scene effect settings
+		{
+			QSettings effectSettings;
+			ogl->getScene()->showRefraction = effectSettings.value( QStringLiteral( "GLView/Display/ShowRefraction" ), true ).toBool();
+			ogl->getScene()->showParticles = effectSettings.value( QStringLiteral( "GLView/Display/ShowParticles" ), true ).toBool();
+			ogl->getScene()->editorBrdf = wwEnvIsSet( "WW_EDITOR_BRDF" ) ? wwEnvInt( "WW_EDITOR_BRDF" ) != 0
+				: effectSettings.value( QStringLiteral( "GLView/Display/EditorBrdf" ), false ).toBool();
+		}
+
+		// Sync all dynamic properties to GLView (zero header coupling with Wave 163B/163C)
+		auto pushProp = [this]( const char * prop, const QVariant & val, const QString & key = QString() ) {
+			if ( !key.isEmpty() )
+				QSettings().setValue( key, val );
+			if ( ogl ) {
+				ogl->setProperty( prop, val );
+				ogl->update();
+			}
+		};
+
+		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp]( int m ) {
+			m = std::clamp( m, 0, 2 );
+			if ( m < modeBtns.size() ) {
+				QSignalBlocker b( modeBtns.at( m ) );
+				modeBtns.at( m )->setChecked( true );
+			}
+			ogl->getScene()->flatGrey = false;
+			ogl->getScene()->options.setFlag( Scene::DoLighting, m != 0 );
+			{
+				QSignalBlocker bl( ui->aLighting );
+				ui->aLighting->setChecked( m != 0 );
+			}
+			shadeButton->setIcon( tlMakeIcon( modeIcons.at( m ), icoColHdr ) );
+			shadeButton->setToolTip( tr( "Viewport shading: %1\n%2" ).arg( modeLabels.at( m ), modeTips.at( m ) ) );
+			pushProp( "wwShadingMode", m, QStringLiteral( "GLView/Shading/Mode" ) );
+		};
+
+		connect( modeGrp, &QButtonGroup::idClicked, this, [applyShadingMode]( int id ) {
+			applyShadingMode( id );
+		} );
+		connect( cmbChannel, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
+			pushProp( "wwFlatChannel", idx, QStringLiteral( "GLView/Shading/FlatChannel" ) );
+		} );
+		connect( chkSplit, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
+		} );
+		connect( chkPhysSky, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwPhysicalSky", on, QStringLiteral( "GLView/Shading/PhysicalSky" ) );
+		} );
+		connect( sldHour, &QSlider::valueChanged, this, [lblHour, pushProp]( int v ) {
+			const double h = double( v ) * 0.1;
+			lblHour->setText( QString::asprintf( "%04.1fh", h ) );
+			pushProp( "wwSkyHour", h, QStringLiteral( "GLView/Shading/SkyHour" ) );
+		} );
+		connect( cmbWeather, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
+			pushProp( "wwSkyWeather", idx, QStringLiteral( "GLView/Shading/SkyWeather" ) );
+		} );
+		connect( chkVolClouds, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwVolClouds", on, QStringLiteral( "GLView/Shading/VolClouds" ) );
+		} );
+		connect( chkVolFog, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwVolFog", on, QStringLiteral( "GLView/Shading/VolFog" ) );
+		} );
+		connect( cmbAo, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
+			pushProp( "wwAoMethod", idx, QStringLiteral( "GLView/Shading/AoMethod" ) );
+		} );
+		connect( chkSsgi, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwSsgi", on, QStringLiteral( "GLView/Shading/Ssgi" ) );
+		} );
+		connect( chkRtxgi, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwRtxgi", on, QStringLiteral( "GLView/Shading/Rtxgi" ) );
+		} );
+		connect( chkBloom, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwBloomGlare", on, QStringLiteral( "GLView/Shading/BloomGlare" ) );
+		} );
+		connect( chkTaa, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwTaa", on, QStringLiteral( "GLView/Shading/Taa" ) );
+		} );
+		connect( spnBounces, qOverload<int>( &QSpinBox::valueChanged ), this, [pushProp]( int v ) {
+			pushProp( "wwPtBounces", v, QStringLiteral( "GLView/Shading/PtBounces" ) );
+		} );
+		connect( spnSpp, qOverload<int>( &QSpinBox::valueChanged ), this, [pushProp]( int v ) {
+			pushProp( "wwPtSpp", v, QStringLiteral( "GLView/Shading/PtSpp" ) );
+		} );
+
+		// Initialize all dynamic properties on GLView + wire/x-ray persistence
+		{
+			QSettings s;
+			if ( ogl ) {
+				ogl->setProperty( "wwFlatChannel", cmbChannel->currentIndex() );
+				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
+				ogl->setProperty( "wwEnvPath", savedEnv );
+				ogl->setProperty( "wwPhysicalSky", chkPhysSky->isChecked() );
+				ogl->setProperty( "wwSkyHour", initHour );
+				ogl->setProperty( "wwSkyWeather", cmbWeather->currentIndex() );
+				ogl->setProperty( "wwVolClouds", chkVolClouds->isChecked() );
+				ogl->setProperty( "wwVolFog", chkVolFog->isChecked() );
+				ogl->setProperty( "wwAoMethod", cmbAo->currentIndex() );
+				ogl->setProperty( "wwSsgi", chkSsgi->isChecked() );
+				ogl->setProperty( "wwRtxgi", chkRtxgi->isChecked() );
+				ogl->setProperty( "wwBloomGlare", chkBloom->isChecked() );
+				ogl->setProperty( "wwTaa", chkTaa->isChecked() );
+				ogl->setProperty( "wwPtBounces", spnBounces->value() );
+				ogl->setProperty( "wwPtSpp", spnSpp->value() );
+			}
+			btnWire->setChecked( s.value( QStringLiteral( "GLView/Display/Wireframe" ), false ).toBool() );
+			ogl->wireframeOverlay = btnWire->isChecked();
+			connect( btnWire, &QToolButton::toggled, this, []( bool on ) {
+				QSettings().setValue( QStringLiteral( "GLView/Display/Wireframe" ), on );
+			} );
+			btnXRay->setChecked( s.value( QStringLiteral( "GLView/Display/XRay" ), false ).toBool() );
+			ogl->getScene()->xRay = btnXRay->isChecked();
+			connect( btnXRay, &QToolButton::toggled, this, []( bool on ) {
+				QSettings().setValue( QStringLiteral( "GLView/Display/XRay" ), on );
+			} );
+			applyShadingMode( s.value( QStringLiteral( "GLView/Shading/Mode" ), 1 ).toInt() );
+		}
 
 		/* The Scene window: one
 		 * non-modal tool window above NifSkope only, opened from View > Scene and
@@ -26320,162 +26449,6 @@ void NifSkope::initDockWidgets()
 			}
 		}
 
-		auto currentShadeMode = std::make_shared<int>( 2 );
-		auto soloContribution = std::make_shared<int>( -1 );
-		auto soloBackupMask = std::make_shared<quint32>( defaultContributionMask );
-		auto contributionMask = [contributionActions]() {
-			quint32 mask = 0;
-			for ( QAction * action : contributionActions ) {
-				if ( action->isChecked() )
-					mask |= action->data().toUInt();
-			}
-			return mask;
-		};
-		auto setContributionChecks = [contributionActions]( quint32 mask ) {
-			for ( QAction * action : contributionActions ) {
-				QSignalBlocker blocker( action );
-				action->setChecked( ( mask & action->data().toUInt() ) != 0 );
-			}
-		};
-		auto applyContributions = [this, currentShadeMode, contributionActions, contributionMask]() {
-			Scene * scene = ogl->getScene();
-			for ( QAction * action : contributionActions ) {
-				Scene::SceneOption option = Scene::SceneOption( action->data().toInt() );
-				scene->options.setFlag( option, action->isChecked() );
-			}
-			const auto syncLegacy = []( QAction * action, bool checked ) {
-				QSignalBlocker blocker( action );
-				action->setChecked( checked );
-			};
-			syncLegacy( ui->aSpecular, scene->hasOption(Scene::DoSpecular) );
-			syncLegacy( ui->aGlow, scene->hasOption(Scene::DoGlow) );
-			syncLegacy( ui->aCubeMapping, scene->hasOption(Scene::DoCubeMapping) );
-			syncLegacy( ui->aVertexColors, scene->hasOption(Scene::DoVertexColors) );
-			QSettings().setValue( QStringLiteral( "GLView/Display/Contributions/%1" ).arg( *currentShadeMode ),
-							  contributionMask() );
-			ogl->update();
-		};
-
-		auto applyShadeMode = [this, shadeButton, shadeActions, shadeIcons, shadeTips, icoColHdr,
-			currentShadeMode, soloContribution, contributionActions, setContributionChecks,
-			applyContributions, defaultContributionMask, lightingContributionMask]( int id ) {
-			id = std::clamp( id, 0, 2 );
-			*currentShadeMode = id;
-			*soloContribution = -1;
-			QSettings settings;
-			const QString contributionKey = QStringLiteral( "GLView/Display/Contributions/%1" ).arg( id );
-			setContributionChecks( settings.value( contributionKey, defaultContributionMask ).toUInt() );
-			ogl->getScene()->flatGrey = ( id == 0 );
-			ogl->setVisMode( Scene::VisNormalsOnly, false );
-			ogl->setVisMode( Scene::VisVertexColors, false );
-			{
-				QSignalBlocker blocker( ui->aVisNormals );
-				ui->aVisNormals->setChecked( false );
-			}
-			const bool wantsLighting = ( id == 2 );
-			ogl->getScene()->options.setFlag( Scene::DoLighting, wantsLighting );
-			{
-				QSignalBlocker blocker( ui->aLighting );
-				ui->aLighting->setChecked( wantsLighting );
-			}
-			for ( QAction * action : contributionActions ) {
-				const quint32 bit = action->data().toUInt();
-				const bool meaningful = ( id != 0 ) && ( wantsLighting || !( lightingContributionMask & bit ) );
-				action->setEnabled( meaningful );
-			}
-			shadeActions.at( id )->setChecked( true );
-			shadeButton->setIcon( tlMakeIcon( shadeIcons.at( id ), icoColHdr ) );
-			shadeButton->setToolTip( tr( "Viewport shading: %1\n%2" ).arg( shadeActions.at( id )->text(), shadeTips.at( id ) ) );
-			settings.setValue( QStringLiteral( "GLView/Display/ShadeMode" ), id );
-			applyContributions();
-		};
-		connect( shadeGrp, &QActionGroup::triggered, this, [applyShadeMode]( QAction * action ) {
-			applyShadeMode( action->data().toInt() );
-		} );
-		for ( QAction * action : contributionActions ) {
-			connect( action, &QAction::triggered, this,
-				[action, contributionMask, setContributionChecks, applyContributions,
-				 soloContribution, soloBackupMask]( bool ) {
-					const quint32 bit = action->data().toUInt();
-					if ( QApplication::keyboardModifiers() & Qt::ShiftModifier ) {
-						if ( *soloContribution == int(bit) ) {
-							setContributionChecks( *soloBackupMask );
-							*soloContribution = -1;
-						} else {
-							// QAction has already toggled itself; reconstruct the pre-click combination.
-							*soloBackupMask = contributionMask() ^ bit;
-							setContributionChecks( bit );
-							*soloContribution = int(bit);
-						}
-					} else {
-						*soloContribution = -1;
-					}
-					applyContributions();
-				} );
-		}
-		connect( resetContributions, &QAction::triggered, this,
-			[setContributionChecks, applyContributions, soloContribution, defaultContributionMask]() {
-				*soloContribution = -1;
-				setContributionChecks( defaultContributionMask );
-				applyContributions();
-			} );
-		// Keep the dropdown in sync when Lighting is changed through Render.
-		connect( ui->aLighting, &QAction::triggered, this, [this, shadeActions, applyShadeMode]( bool on ) {
-			if ( shadeActions.at( 0 )->isChecked() ) return;
-			QTimer::singleShot( 0, this, [applyShadeMode, on]() { applyShadeMode( on ? 2 : 1 ); } );
-		} );
-		auto contributionActionFor = [contributionActions]( Scene::SceneOption option ) {
-			for ( QAction * action : contributionActions )
-				if ( action->data().toInt() == int(option) ) return action;
-			return static_cast<QAction *>( nullptr );
-		};
-		const QList<QPair<QAction *, QAction *>> legacyContributionActions = {
-			{ ui->aSpecular, contributionActionFor( Scene::DoSpecular ) },
-			{ ui->aGlow, contributionActionFor( Scene::DoGlow ) },
-			{ ui->aCubeMapping, contributionActionFor( Scene::DoCubeMapping ) },
-			{ ui->aVertexColors, contributionActionFor( Scene::DoVertexColors ) }
-		};
-		for ( const auto & pair : legacyContributionActions ) {
-			if ( !pair.second ) continue;
-			connect( pair.first, &QAction::triggered, this, [this, pair, applyContributions, soloContribution]( bool ) {
-				QTimer::singleShot( 0, this, [pair, applyContributions, soloContribution]() {
-					QSignalBlocker blocker( pair.second );
-					pair.second->setChecked( pair.first->isChecked() );
-					*soloContribution = -1;
-					applyContributions();
-				} );
-			} );
-		}
-
-		// persist the wireframe overlay, X-ray and base shading mode
-		{
-			QSettings settings;
-			if ( settings.value( QStringLiteral( "GLView/Display/ContributionsVersion" ), 1 ).toInt() < 2 ) {
-				settings.remove( QStringLiteral( "GLView/Display/Contributions" ) );
-				settings.setValue( QStringLiteral( "GLView/Display/ContributionsVersion" ), 2 );
-			}
-			// masks saved before 2026-11-01 are dropped once, back to every contribution on.
-			if ( settings.value( QStringLiteral( "GLView/Display/ContributionsVersion" ), 1 ).toInt() < 3
-				&& wwEnv( "WW_FX_MASKRESET_RED" ).trimmed() != "1" && wwEnv( "WW_FXPALETTE_RED" ).trimmed() != "1" ) {
-				settings.remove( QStringLiteral( "GLView/Display/Contributions" ) );
-				settings.setValue( QStringLiteral( "GLView/Display/ContributionsVersion" ), 3 );
-			}
-			btnWire->setChecked( settings.value( QStringLiteral( "GLView/Display/Wireframe" ), false ).toBool() );
-			ogl->wireframeOverlay = btnWire->isChecked();
-			connect( btnWire, &QToolButton::toggled, this, []( bool on ) {
-				QSettings s;
-				s.setValue( QStringLiteral( "GLView/Display/Wireframe" ), on );
-			} );
-
-			btnXRay->setChecked( settings.value( QStringLiteral( "GLView/Display/XRay" ), false ).toBool() );
-			ogl->getScene()->xRay = btnXRay->isChecked();
-			connect( btnXRay, &QToolButton::toggled, this, []( bool on ) {
-				QSettings s;
-				s.setValue( QStringLiteral( "GLView/Display/XRay" ), on );
-			} );
-
-			applyShadeMode( settings.value( QStringLiteral( "GLView/Display/ShadeMode" ), 2 ).toInt() );
-		}
 	}
 
 	// Material Manager workspace; texture preview is its own movable window.
@@ -30326,6 +30299,10 @@ void NifSkope::restoreUi()
 	// The second half of the same complaint: the dock's search row still began 4 px below the line the
 	// viewport's content begins on, because the file browser page's Designer layout carries topMargin 4.
 	wwStartContentBelowBar( ui->dockWidgetContents_7 );
+
+	// Apply compact 22px PBRM dock title bar to all docks (auto-hides when tabified)
+	for ( QDockWidget * dock : findChildren<QDockWidget *>() )
+		setPbrDockTitle( this, dock );
 
 	aSanitize->setChecked( settings.value( "File/Auto Sanitize", true ).toBool() );
 
