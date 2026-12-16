@@ -30281,7 +30281,7 @@ void NifSkope::restoreUi()
 				"QToolButton:disabled { background: rgba(36, 38, 42, 110); border-color: rgba(255, 255, 255, 10); color: %6; }"
 				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
 				.arg( wwSkinColor( "text" ), wwSkinColor( "textBright" ), wwSkinColor( "bgToolDown" ),
-				      wwSkinColor( "accent" ), wwSkinColor( "accentHover" ), wwSkinColor( "textDisabled" ) );
+				      wwSkinColor( "bgActive" ), wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
 				tb->setMovable( false );

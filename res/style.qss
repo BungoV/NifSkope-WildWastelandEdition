@@ -136,8 +136,8 @@ QWidget#centralwidget QToolBar QToolButton:hover {
 }
 QWidget#ViewportHeaderBar QToolButton:checked,
 QWidget#centralwidget QToolBar QToolButton:checked {
-    background-color: ${accent};
-    border-color: ${accentHover};
+    background-color: ${bgActive};
+    border-color: ${focus};
     color: ${textBright};
 }
 QWidget#ViewportHeaderBar QComboBox,
@@ -207,10 +207,7 @@ QFrame#PbrDockTitle, QWidget#PbrDockTitle {
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
 }
-QDockWidget:hover QFrame#PbrDockTitle,
-QDockWidget:hover QWidget#PbrDockTitle,
-QDockWidget:hover > QWidget,
-QFrame#PbrDockTitle:hover {
+QFrame#PbrDockTitle:hover, QWidget#PbrDockTitle:hover {
     border-color: ${borderHover};
 }
 QLabel#PbrDockTitleLabel {
