@@ -33,6 +33,7 @@ BSD License - see nifskope.h
 #include "features/water/endlesssea.h"	// lane FARSEA1: the endless sea past the bake
 #include "features/near/cellbindless.h"	// lane BINDLESS2FIX: the sway reaches the bindless twins
 #include "features/far-lod/cellfarinst.h"	// lane FARLOOK1101: and the far splat twins
+#include "features/vkframe/vkpresent.h"	// Wave 150D.3C: viewIsNative() zero-GL guard
 #include "features/far-lod/lodpreview.h"	// lane PERFLOAD1 P8: the LOD preview's forced slot
 #include "features/far-lod/farskymap.h"	// lane FARSKYMAP1: the far sky-visibility map
 #include "features/far-ground/cellfarground.h"	// lane FARDRAW1: the far ring 0's live ground
@@ -1928,11 +1929,18 @@ static void lodViewSay( Scene * scene )
 void wwCellFarLodFrame( Scene * scene )
 {
 	static bool wasSet = false;
-	if ( !scene || !scene->renderer )
+	if ( !scene )
 		return;
 	lodViewSay( scene );
 	const WwFarSway fs = wwCellFarLodSway( scene );	// lane SHADOWSHIMMER2: the sample the sun casters take too
 	const float amp = fs.amp;
+	if ( !scene->renderer || WwVkPresent::viewIsNative() ) {
+		static const bool stillRed = wwEnv( "WW_CELL_FARLOD_RED" ) == "swaystill";
+		bool pinned = false;
+		wwEnvStr( "WW_CELL_FARLOD_SWAYTIME" ).toFloat( &pinned );
+		swayMoving = amp > 0.0f && !pinned && !stillRed;
+		return;
+	}
 	if ( amp <= 0.0f && !wasSet )
 		return;   // nothing ever set: not one GL call (the off path)
 	Renderer * r = scene->renderer;
@@ -2002,7 +2010,7 @@ int wwCellFarLodCards( Scene * scene, bool insideHdr, bool hdrFrame )
 		o.swayAmplitude = std::min( 0.05f, amp * 0.002f );
 		o.swayPhase = swayTime() * 1.3f;
 	}
-	if ( insideHdr && wwCellHdrActive() && scene->renderer ) {
+	if ( insideHdr && wwCellHdrActive() && scene->renderer && !WwVkPresent::viewIsNative() ) {
 		/* the HDR frame sorts pixels by stencil (gl/cellhdr.h): 1 = linear light toned at the resolve.
 		 * The cards write linear light, so they mark 1. */
 		auto fn = scene->renderer->fn;
@@ -2215,7 +2223,7 @@ void wwCellFarLodPlanes( double nearPlane, double farPlane )
 
 void wwCellFarLodSkyCensus( Scene * scene )
 {
-	if ( !wwEnvIsSet( "WW_CELL_FARLOD_SKYCENSUS" ) || !scene || !scene->renderer )
+	if ( !wwEnvIsSet( "WW_CELL_FARLOD_SKYCENSUS" ) || !scene || !scene->renderer || WwVkPresent::viewIsNative() )
 		return;
 	Renderer * r = scene->renderer;
 	auto fn = r->fn;

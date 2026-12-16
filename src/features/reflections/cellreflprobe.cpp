@@ -225,8 +225,21 @@ bool allocGpu( NifSkopeOpenGLContext::GLFunctions * fn, RpGpu & g, const void * 
 		g.ready = false;
 		g.stamp++;
 	}
-	if ( g.alb || g.failed )
+	if ( g.alb || g.failed || ( WwVkPresent::viewIsNative() && g.shShared ) )
 		return !g.failed;
+	if ( WwVkPresent::viewIsNative() ) {
+		std::string why;
+		g.shAsked = true;
+		g.shShared = WwVkPresent::sharedTargetNative( rpShareKey( owner, 0 ), 0, kCols * kFace, kRows * kFace, 1, GL_R11F_G11F_B10F, why, kLods + 1 )
+			&& WwVkPresent::sharedTargetNative( rpShareKey( owner, 1 ), 3, kFace, kFace, 6 * kSlots, GL_RGBA8, why )
+			&& WwVkPresent::sharedTargetNative( rpShareKey( owner, 2 ), 3, kFace, kFace, 6 * kSlots, GL_RGBA16F, why );
+		if ( !g.shShared ) {
+			for ( int i = 0; i < 3; i++ )
+				WwVkPresent::sharedTargetDrop( rpShareKey( owner, i ) );
+			g.failed = true;
+		}
+		return g.shShared;
+	}
 	g.shAsked = rpShareWanted();
 	unsigned sh[3] = {};
 	std::string why;
@@ -1281,4 +1294,18 @@ int wwCellCubeTag( const QString & material )
 	if ( f.open( QIODevice::WriteOnly | ( tag == 1 ? QIODevice::Truncate : QIODevice::Append ) ) )
 		f.write( QStringLiteral( "cubetag=%1|%2\n" ).arg( tag ).arg( key ).toUtf8() );
 	return tag;
+}
+
+std::uintptr_t wwCellReflProbeNativeKey( Scene * scene )
+{
+	if ( !scene || !wwCellReflProbeOn() )
+		return 0;
+	const void * owner = scene->renderer;
+	if ( !rpGpus().contains( owner ) )
+		return 0;
+	const RpGpu & g = rpGpus()[owner];
+	if ( !g.shShared )
+		return 0;
+	const std::uintptr_t key = rpShareKey( owner, 0 );
+	return WwVkPresent::sharedTargetIs( key, 0u ) ? key : 0;
 }

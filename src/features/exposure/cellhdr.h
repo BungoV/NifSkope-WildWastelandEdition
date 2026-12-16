@@ -3,6 +3,8 @@
 
 #include <QString>
 
+#include <cstdint>
+
 class Scene;
 
 /*! The cell view's linear frame: cell programs write linear light into a float target (stencil 1, others 2) and
@@ -58,5 +60,9 @@ void wwCellHdrDepthMaxWrote();
 int wwCellHdrDepthMsBegin( Scene * scene, int unit );
 //! lane WATERUNDER4: after wwCellHdrDepthMsBegin returned > 0: stencil mode back, the frame's framebuffer bound again
 void wwCellHdrDepthMsEnd( Scene * scene, int unit );
+
+//! Wave 150D.3B: native Vulkan sharedTarget keys for the active HDR tone frame (zero-GL path).
+std::uintptr_t wwCellHdrColorNativeKey();
+std::uintptr_t wwCellHdrDepthNativeKey();
 
 #endif

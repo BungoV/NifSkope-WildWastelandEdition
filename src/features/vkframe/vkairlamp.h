@@ -29,6 +29,7 @@ struct AirLampRun
 	int cols = 0, rows = 0, slices = 0;
 	std::uintptr_t histOutKey = 0, nowOutKey = 0;
 	int red = 0;
+	AirNativeIn native;
 };
 
 struct AirLampStat

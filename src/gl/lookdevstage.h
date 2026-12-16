@@ -253,6 +253,9 @@ bool wwLookdevWeatherChanging();
 
 //! cube background (replaces drawSkyBox in Lookdev); true = the colour buffer is written
 bool wwLookdevDrawBackground( Scene * scene );
+//! Wave 150D.4: pure-Vulkan native Lookdev sky/stars/moon/clouds background (zero GL, zero scene->renderer)
+bool wwLookdevDrawBackgroundNative( Scene * scene, const void * globalUboBytes, const float viewMat[9],
+	const float projMat[16], bool linearFrame );
 /*! lane PERFFIX3 (item 2, WW_SKY_LINEAR=1, live): the backdrop is drawn INSIDE the cell's linear frame, in scene units,
  *  so the cell's one tone map and one exposure take the sky. wwLookdevDrawBackground then only marks it (the view is
  *  cleared) and glview calls this right after wwCellHdrBegin: into the frame when `hdr`, else into the view as before. */

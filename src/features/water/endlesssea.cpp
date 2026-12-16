@@ -3,6 +3,7 @@
 
 #include "features/far-lod/lodtfile.h"
 #include "features/water/cellwater.h"
+#include "features/vkframe/vkpresent.h"
 #include "features/water/esmwater.h"
 #include "gl/celllooks.h"
 #include "gl/glnode.h"
@@ -299,6 +300,15 @@ void seaDrawSay( SeaDraw & d, int state, long long tris, long long pix, int draw
 //! Once a frame: reads the last query when it is ready and says what changed.
 void seaDrawStep( SeaDraw & d, const void * nif, int block )
 {
+	if ( WwVkPresent::viewIsNative() ) {
+		d.nif = nif;
+		d.block = block;
+		d.drawsFrame = 0;
+		d.trisFrame = 0;
+		d.busy = false;
+		d.pending = false;
+		return;
+	}
 	QOpenGLContext * ctx = QOpenGLContext::currentContext();
 	QOpenGLExtraFunctions * f = ctx ? ctx->extraFunctions() : nullptr;
 	if ( d.pending && f ) {
@@ -338,7 +348,7 @@ void wwEndlessSeaDrawBegin( Scene * scene, int block, long long triangles )
 		return;
 	d.drawsFrame++;
 	d.trisFrame += triangles;
-	if ( d.drawsFrame > 1 || d.pending || wwEnv( "WW_ENDLESS_SEA_RED" ).trimmed() == "nocount" )
+	if ( WwVkPresent::viewIsNative() || d.drawsFrame > 1 || d.pending || wwEnv( "WW_ENDLESS_SEA_RED" ).trimmed() == "nocount" )
 		return;
 	QOpenGLContext * ctx = QOpenGLContext::currentContext();
 	QOpenGLExtraFunctions * f = ctx ? ctx->extraFunctions() : nullptr;

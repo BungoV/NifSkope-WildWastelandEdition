@@ -476,7 +476,13 @@ void countsAdd( Counts & a, const Counts & b, std::int64_t sg )
 //! the camera's four side planes in view space (Gribb-Hartmann from the column-major projection), normalised
 void cameraPlanes( Scene * scene, float pl[4][4] )
 {
-	const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
+	const FloatVector4 * pm = scene ? scene->activeProjection() : nullptr;	// pm[column][row]
+	if ( !pm ) {
+		for ( int i = 0; i < 4; i++ )
+			for ( int c = 0; c < 4; c++ )
+				pl[i][c] = 0.0f;
+		return;
+	}
 	for ( int i = 0; i < 4; i++ ) {
 		const int axis = i >> 1;		// 0 = x, 1 = y
 		const float sg = ( i & 1 ) ? -1.0f : 1.0f;
@@ -626,7 +632,9 @@ std::int64_t collect( const std::vector<WwCullRun> & runs, std::int64_t numTris,
  *  world (every cell shape carries the build origin as its translation), so this is world -> clip. */
 void umbraGlClip( Scene * scene, double G[4][4] )
 {
-	const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
+	const FloatVector4 * pm = scene ? scene->activeProjection() : nullptr;	// pm[column][row]
+	if ( !pm )
+		return;
 	const Transform & v = scene->view;
 	double P[4][4], V[4][4];
 	for ( int r = 0; r < 4; r++ )
@@ -652,7 +660,7 @@ void umbraGlClip( Scene * scene, double G[4][4] )
 //! the camera as the tome's query takes it: world -> D3D clip (GL's z row becomes (z + w) / 2)
 bool umbraCamera( Scene * scene, WwUmbraCamera & cam )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene || !scene->activeProjection() )
 		return false;
 	const Transform & v = scene->view;
 	if ( v.scale == 0.0f )
@@ -927,7 +935,7 @@ void wwCellUmbraSet( const void * nif, std::vector<WwUmbraBlockIn> && blocks )
 bool wwCellUmbraDepthWanted( Scene * scene )
 {
 	CullState & s = st();
-	if ( !s.umbraDepth || !scene || !scene->renderer || !s.umbra.contains( scene->nifModel ) )
+	if ( !s.umbraDepth || !scene || !scene->activeProjection() || !s.umbra.contains( scene->nifModel ) )
 		return false;
 	WwUmbraCamera cam;
 	if ( !umbraCamera( scene, cam ) )
@@ -945,7 +953,7 @@ void wwCellUmbraProbing( bool on )
 void wwCellUmbraDepthWrite( Scene * scene, const float * depth, int w, int h )
 {
 	CullState & s = st();
-	if ( !scene || !scene->renderer || !depth || w <= 0 || h <= 0 || s.umbraDump.isEmpty() )
+	if ( !scene || !scene->activeProjection() || !depth || w <= 0 || h <= 0 || s.umbraDump.isEmpty() )
 		return;
 	WwUmbraCamera cam;
 	if ( !umbraCamera( scene, cam ) )
@@ -1168,7 +1176,8 @@ bool wwCellDecalFadeRanges( Scene * scene, const Shape * sh, int block, std::int
 	std::vector<std::uint32_t> & keep, std::vector<std::uint32_t> & band, std::vector<float> & bandAlpha )
 {
 	CullState & s = st();
-	if ( !scene || !sh || !scene->renderer || numTris <= 0 || s.decalFade.isEmpty() || s.probing )
+	const FloatVector4 * pm = scene ? scene->activeProjection() : nullptr;	// pm[column][row]
+	if ( !scene || !sh || !pm || numTris <= 0 || s.decalFade.isEmpty() || s.probing )
 		return false;
 	auto d = s.decalFade.constFind( scene->nifModel );
 	if ( d == s.decalFade.constEnd() )
@@ -1183,7 +1192,6 @@ bool wwCellDecalFadeRanges( Scene * scene, const Shape * sh, int block, std::int
 	// lane OBJFADE1: with the object fade on (and no pin or red), each placement's own class multiplier
 	const bool perClass = !red && !( multPin > 0.0f ) && wwCellObjFadeOn();
 	const WwObjFade::Mults & cm = wwCellObjFadeConfig().mults;
-	const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
 	// the game's FOV / 80 with the horizontal FOV (which axis the game passes is not known)
 	const float fov = pm[0][0] > 0.0f ? 2.0f * std::atan( 1.0f / pm[0][0] ) * 57.29578f : 80.0f;
 	const float k0 = ( fov / 80.0f ) / ( mult * 7200.0f );
@@ -1333,7 +1341,8 @@ bool wwCellCullCamera( Scene * scene, const Shape * sh, int block, std::int64_t 
 {
 	PassTime::CpuScope pt( PassTime::CullCamera );	// lane PERF1
 	CullState & s = st();
-	if ( !scene || !sh || !scene->renderer || numTris <= 0 || s.docs.isEmpty() || s.probing )
+	const FloatVector4 * pmx = scene ? scene->activeProjection() : nullptr;
+	if ( !scene || !sh || !pmx || numTris <= 0 || s.docs.isEmpty() || s.probing )
 		return false;	// the depth probe draws everything and counts nothing
 	/* lane PERFFIX4: previs per document (src/features/near/cellprevisrule.h): an interior always, an exterior by the row; the
 	 * tome only when fresh. */
@@ -1365,7 +1374,6 @@ bool wwCellCullCamera( Scene * scene, const Shape * sh, int block, std::int64_t 
 	const bool fade = cameraEye && wwCellObjFadeOn();
 	float fadeFov = 80.0f;
 	if ( fade ) {
-		const auto & pmx = scene->renderer->globalUniforms->projectionMatrix;	// the decal fade's FOV (horizontal)
 		fadeFov = pmx[0][0] > 0.0f ? 2.0f * std::atan( 1.0f / pmx[0][0] ) * 57.29578f : 80.0f;
 	}
 	const WwObjFade::Config fadeCfg = objFadeCfgFor( scene->nifModel, fadeFov );
@@ -1573,7 +1581,8 @@ bool wwCellCullCaster( Scene * scene, const Shape * sh, int block, int cascade, 
 	CullState & s = st();
 	/* Casters always cast: the Previs row never reaches this pass. The red control `casters` builds this frame's
 	 * previs scene itself (a load clears it and the shadow pass runs before the camera pass). */
-	if ( s.previsOn && s.previsRed == 1 && scene && scene->renderer && s.previs.contains( scene->nifModel ) ) {
+	const bool hasProj = scene && scene->activeProjection() != nullptr;
+	if ( s.previsOn && s.previsRed == 1 && hasProj && s.previs.contains( scene->nifModel ) ) {
 		float cpl[4][4];
 		cameraPlanes( scene, cpl );
 		previsBuild( s, scene, cpl );
@@ -1589,7 +1598,7 @@ bool wwCellCullCaster( Scene * scene, const Shape * sh, int block, int cascade, 
 	/* lane OBJFADE1 CASTERS (WW_CELL_OBJFADE_CASTERS=1; red = off, casters always cast): the game recomputes the fade
 	 * only for the main camera; every other culler skips a node whose drawn alpha is 0. So a ref the camera faded
 	 * out casts no shadow (ramp: its alpha is 0; no ramp: hidden at the last camera eye), one still ramping casts. */
-	const bool casterFade = scene && sh && scene->renderer && m && !s.probing && wwCellObjFadeOn()
+	const bool casterFade = hasProj && sh && m && !s.probing && wwCellObjFadeOn()
 		&& wwCellObjFadeConfig().casters && ( wwCellObjFadeConfig().ramp || s.camViewValid );
 	WwObjFade::Config ccfg;
 	bool cInterior = false;
@@ -1618,7 +1627,7 @@ bool wwCellCullCaster( Scene * scene, const Shape * sh, int block, int cascade, 
 		s.cur.casterFaded++;
 		return true;
 	};
-	if ( ( !s.on && !previsRed && !umbraRed && !casterFade ) || !scene || !sh || !scene->renderer || !m )
+	if ( ( !s.on && !previsRed && !umbraRed && !casterFade ) || !hasProj || !sh || !m )
 		return false;
 	const std::vector<WwCullRun> * runs = wwCellCullRuns( scene->nifModel, block );
 	if ( !runs ) {

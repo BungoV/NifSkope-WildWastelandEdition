@@ -26,6 +26,9 @@ bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned g
 bool farTwinNative( std::uintptr_t key, int type, int w, int h, int layers, unsigned glFmt, std::string & why, int levels = 1 );
 //! Wave 150D.1: upload packed BC blocks or raw texels into one level/layer of a native farTwin
 bool farTwinUploadNative( std::uintptr_t key, int level, int layer, const void * data, std::size_t bytes, std::string & why );
+//! Wave 150D.4: upload all mip levels of one layer of a native farTwin in a single staging buffer & GPU submit
+bool farTwinUploadMipsNative( std::uintptr_t key, int layer, const void * const * mipData, const std::size_t * mipBytes,
+	int mipCount, std::string & why );
 void farTwinDrop( std::uintptr_t key );
 //! tex is still key's twin (a present shutdown takes them all; the owner makes it again). Lane VKGROUND5
 bool farTwinIs( std::uintptr_t key, unsigned tex );

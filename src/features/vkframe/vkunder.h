@@ -28,6 +28,7 @@ struct UnderRun
 	int vp[4] = {};                //!< GL's viewport
 	std::uint8_t loose[2][kT_waterUwBytes] = {};  //!< b31 of cell_underwater, of cell_underwater_ms (fxPack)
 	int red = 0;  //!< gates only: 1 no per-sample draw, 2 blend without SRC1, 4 the uwDepth copy skipped, 8 uwRow one vec4 off
+	std::uintptr_t depthKey = 0;   //!< native Vulkan (viewIsNative): sharedTarget R32F farthest-depth key
 };
 //! GL current, GL's state set as for its draws: both draws run on Vulkan. false: why (GL draws them)
 bool underRun( const UnderRun & r, std::string & why );

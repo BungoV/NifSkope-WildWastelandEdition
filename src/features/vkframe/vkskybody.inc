@@ -377,6 +377,35 @@ bool sbTex( unsigned name, WwVkPresent::GlProc gp, const char * what, VkImageVie
 	return true;
 }
 
+bool sbTexNative( std::uint64_t directH, std::uintptr_t shareK, const char * what, VkImageView & view, VkSampler & smp, std::string & why )
+{
+	Sky & S = sky();
+	Sb & B = sb();
+	view = B.zeroView;
+	smp = S.linear;
+	if ( directH ) {
+		view = directTexViewOf( directH );
+		smp = directTexSamplerOf( 0 );  // 0 = CLAMP_TO_EDGE
+		if ( !view ) {
+			why = std::string( what ) + ": native directTex handle has no view";
+			return false;
+		}
+		if ( !smp )
+			smp = S.linear;
+		return true;
+	}
+	if ( shareK ) {
+		const Shared * sh = sharedFind( shareK );
+		if ( !sh || !sh->view ) {
+			why = std::string( what ) + ": native shared target has no view";
+			return false;
+		}
+		view = sh->view;
+		return true;
+	}
+	return true;
+}
+
 // a body's set: its three blocks at base (b0, vertex b31, pixel b31) and its maps
 void sbWrite( const SbBody & b, VkDeviceSize base, VkDeviceSize vsBytes, VkDeviceSize psBytes, int ntex, const VkImageView * view,
 	const VkSampler * smp )
@@ -527,11 +556,15 @@ bool skyStars( const SkyStars & s, std::string & why )
 	VkImageView view[kSkyStarsTex];
 	VkSampler smp[kSkyStarsTex];
 	const std::size_t names0 = B.names.size();
-	for ( int k = 0; k < kSkyStarsTex; k++ )
-		if ( !sbTex( s.tex[k], s.gp, kName[k], view[k], smp[k], w ) ) {
+	const bool native = WwVkPresent::viewIsNative();
+	for ( int k = 0; k < kSkyStarsTex; k++ ) {
+		const bool ok = native ? sbTexNative( s.directTex[k], s.sharedKey[k], kName[k], view[k], smp[k], w )
+			: sbTex( s.tex[k], s.gp, kName[k], view[k], smp[k], w );
+		if ( !ok ) {
 			B.names.resize( names0 );
 			return sbRefuse( w, why );
 		}
+	}
 	// the mesh into its buffer (grown to the next 64 KiB when short; the last crossing is done, nothing reads the old)
 	const VkDeviceSize posB = VkDeviceSize( s.nv ) * 12, colB = VkDeviceSize( s.nv ) * 16, uvB = VkDeviceSize( s.nv ) * 8;
 	const VkDeviceSize need = sbAlign( posB ) + sbAlign( colB ) + sbAlign( uvB ) + VkDeviceSize( s.ni ) * 2;
@@ -579,11 +612,15 @@ bool skyMoon( const SkyMoon & m, std::string & why )
 	VkImageView view[kSkyMoonTex];
 	VkSampler smp[kSkyMoonTex];
 	const std::size_t names0 = B.names.size();
-	for ( int k = 0; k < kSkyMoonTex; k++ )
-		if ( !sbTex( m.tex[k], m.gp, kName[k], view[k], smp[k], w ) ) {
+	const bool native = WwVkPresent::viewIsNative();
+	for ( int k = 0; k < kSkyMoonTex; k++ ) {
+		const bool ok = native ? sbTexNative( m.directTex[k], m.sharedKey[k], kName[k], view[k], smp[k], w )
+			: sbTex( m.tex[k], m.gp, kName[k], view[k], smp[k], w );
+		if ( !ok ) {
 			B.names.resize( names0 );
 			return sbRefuse( w, why );
 		}
+	}
 	std::memcpy( B.uboPtr + kSbMoonAt, m.global, sizeof( m.global ) );
 	std::memcpy( B.uboPtr + kSbMoonAt + kSbVsAt, m.vs, sizeof( m.vs ) );
 	std::memcpy( B.uboPtr + kSbMoonAt + kSbPsAt, m.ps, sizeof( m.ps ) );

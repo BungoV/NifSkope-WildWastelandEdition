@@ -9,6 +9,9 @@
 #include "harnesswindow.h"
 #include "features/exposure/cellhdr.h"	// lane VKFAR2 (row P4b): wwCellHdrVkToneColor
 #include "features/vkframe/vkpresent.h"	// lane VKFAR2 (row P4b): the fog bloom's own pass on the Vulkan view
+#include "features/vkframe/vkairinject.h"	// Wave 150D.3B: FxNativePack
+#include "features/air/cellvolair.h"	// Wave 150D.3B: wwVolAirNativeKeys / wwVolAirShareOf
+#include "features/weather/esmweather.h"	// Wave 150D.3B: WwFog / wwLookdevFogNow
 
 #include <QDebug>
 #include <QHash>
@@ -253,6 +256,83 @@ bool wwCellFogBloomRun( Scene * scene, unsigned hdrFbo, unsigned ds, int W, int 
 		note( s, QStringLiteral( "RED flat: the uniform bloom" ) );
 		return false;
 	}
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !scene || W <= 0 || H <= 0 || !wwFogLeakShaderDefine() )
+			return false;
+		const FloatVector4 * pm = scene->activeProjection();
+		if ( !pm )
+			return false;
+		WwVkPresent::FogBloomRun t;
+		t.w = W;
+		t.h = H;
+		t.samples = std::max( 1, S );
+		t.vp[0] = 0;
+		t.vp[1] = 0;
+		t.vp[2] = W;
+		t.vp[3] = H;
+		t.key = vkTargetKey();
+		const WwVolAirNativeKeys vk = wwVolAirNativeKeys( scene );
+		WwVolAirShare airShare;
+		const bool airOn = wwVolAirShareOf( scene, airShare );
+		WwFog fog;
+		const bool fogOn = wwLookdevFogNow( fog );
+		t.tex[0].type = 1;
+		t.tex[0].shared = vk.integKey;
+		t.tex[0].sampler = WwVkPresent::kFxLinearClamp;
+		t.tex[1].type = 0;
+		t.tex[1].shared = vk.tileKey;
+		t.tex[1].sampler = WwVkPresent::kFxNearestClamp;
+		t.tex[2].type = 2;
+		t.tex[2].shared = vk.terrKey;
+		t.tex[2].sampler = WwVkPresent::kFxLinearClamp;
+		t.tex[3].type = 0;
+		t.tex[3].shared = vk.rainKey;
+		t.tex[3].sampler = WwVkPresent::kFxLinearClamp;
+		WwVkPresent::FxNativePack pk( WwVkPresent::kT_fogbloom, int( std::size( WwVkPresent::kT_fogbloom ) ), t.loose );
+		if ( fogOn ) {
+			const Transform & vt = scene->view;
+			const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+			float camZw = 0.0f;
+			for ( int j = 0; j < 3; j++ )
+				camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
+			pk.i1( "fogOn", 1 );
+			pk.f4v( "fogK", &fog.K[0][0], 6 );
+			pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw );
+			pk.f1( "fogDistScale", 1.0f / sc );
+			pk.f1( "fogUnit", 1.0f );
+		}
+		if ( airOn ) {
+			pk.i1( "volOn", 1 );
+			pk.f4( "volRect", 0.0f, 0.0f, 1.0f / float( W ), 1.0f / float( H ) );
+			pk.i1( "volFarClamp", airShare.volFarClamp ? 1 : 0 );
+			pk.f4( "volSlices", airShare.volSlices[0], airShare.volSlices[1], airShare.volSlices[2], airShare.volSlices[3] );
+			pk.i1( "volProbe", airShare.volProbe );
+			pk.i1( "volFogBlend", airShare.volFogBlend );
+			pk.f4( "volFar", airShare.volFar[0], airShare.volFar[1], airShare.volFar[2], airShare.volFar[3] );
+			pk.f4( "volPack", airShare.volPack[0], airShare.volPack[1], airShare.volPack[2], airShare.volPack[3] );
+			pk.f4( "volPackDims", airShare.volPackDims[0], airShare.volPackDims[1], airShare.volPackDims[2], airShare.volPackDims[3] );
+			pk.f4( "volAirMed", airShare.volAirMed[0], airShare.volAirMed[1], airShare.volAirMed[2], airShare.volAirMed[3] );
+			pk.f4( "volAirLayer", airShare.volAirLayer[0], airShare.volAirLayer[1], airShare.volAirLayer[2], airShare.volAirLayer[3] );
+			pk.f4( "volAirGround", airShare.volAirGround[0], airShare.volAirGround[1], airShare.volAirGround[2], airShare.volAirGround[3] );
+			pk.i1( "volAirFlags", airShare.volAirFlags );
+		}
+		pk.f2( "fbProj", pm[0][0], pm[1][1] );
+		pk.f2( "fbProjZ", pm[2][2], pm[3][2] );
+		pk.f4( "fbParams", kStrength, kTranslucent, kSigmaMist, kSigmaFog );
+		pk.i1( "fbTranslucent", 0 );
+		unsigned got = 0;
+		std::string why;
+		const bool drew = WwVkPresent::fogBloomRun( t, got, why );
+		s.ran = drew;
+		s.target = 0;
+		s.vk = drew;
+		s.lastVk = drew;
+		if ( drew )
+			note( s, QStringLiteral( "on native Vulkan %1x%2 x%3" ).arg( W ).arg( H ).arg( S ) );
+		else
+			note( s, QStringLiteral( "refused (native: %1)" ).arg( QString::fromStdString( why ) ) );
+		return drew;
+	}
 	if ( !scene || !scene->renderer || !hdrFbo || !ds || W <= 0 || H <= 0 )
 		return false;
 	Renderer * r = scene->renderer;
@@ -471,6 +551,8 @@ bool wwCellFogBloomRun( Scene * scene, unsigned hdrFbo, unsigned ds, int W, int 
 
 void wwCellFogBloomFinal( Renderer * r, int unit, bool ran, int knownActive )
 {
+	if ( WwVkPresent::viewIsNative() || !r )
+		return;
 	FbState & s = fs();
 	auto prog = r ? r->getCurrentProgram() : nullptr;
 	if ( !prog )
@@ -488,7 +570,7 @@ void wwCellFogBloomFinal( Renderer * r, int unit, bool ran, int knownActive )
 void wwCellFogBloomDone( Renderer * r, int unit, int knownActive )
 {
 	FbState & s = fs();
-	if ( r ) {
+	if ( r && !WwVkPresent::viewIsNative() ) {
 		auto fn = r->fn;
 		const GLint prevActive = WwCellUni::activeUnit( fn, knownActive );	// lane CELLUNI5
 		fn->glActiveTexture( GLenum( GL_TEXTURE0 + unit ) );
@@ -510,7 +592,7 @@ bool wwCellFogBloomVkTarget( std::uintptr_t & key, unsigned & tex )
 	const FbState & s = fs();
 	key = s.ran && s.vk ? vkTargetKey() : 0;
 	tex = key ? unsigned( s.target ) : 0u;
-	return key != 0 && tex != 0;
+	return key != 0 && ( tex != 0 || WwVkPresent::viewIsNative() );
 }
 
 QString wwCellFogBloomEcho()

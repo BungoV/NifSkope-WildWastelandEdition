@@ -14,6 +14,7 @@
 #include "gl/glcontext.hpp"
 
 #include <QString>
+#include <cstdint>
 
 class Scene;
 
@@ -39,5 +40,8 @@ QString wwCloudShadowSummary();
  *  the previous one; a picture waits until this is false (nifskope_ui.cpp settle). Red WW_CLOUDSHADOW_RED=fullmove: the
  *  whole map at once (CLOUD3), never pending. */
 bool wwCloudShadowPending();
+//! Wave 150D.3B: pure-Vulkan native cloud shadow map key & shader parameters (zero GL)
+std::uintptr_t wwCloudShadowNativeKey();
+bool wwCloudShadowNativeParams( Scene * scene, float cloudFromView[16], float cloudFar[4], bool volume = false, float airAmb = 0.0f );
 
 #endif

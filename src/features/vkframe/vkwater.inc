@@ -114,6 +114,10 @@ struct WaterDraw
 	VkImage zeroCube = VK_NULL_HANDLE;
 	VkDeviceMemory zeroCubeMem = VK_NULL_HANDLE;
 	VkImageView zeroCubeView = VK_NULL_HANDLE;
+	VkImageView zeroDepth2DArrView = VK_NULL_HANDLE;
+	VkImage zeroU = VK_NULL_HANDLE;
+	VkDeviceMemory zeroUMem = VK_NULL_HANDLE;
+	VkImageView zeroUView = VK_NULL_HANDLE;
 	PFN_vkCmdDrawIndexed drawIndexed = nullptr;  // not in the device table (Vk): loaded here
 	// this run's record (written before the hand)
 	int cur = 0;  // the variant
@@ -243,14 +247,90 @@ bool waterZeroCube( WaterDraw & D, std::string & why )
 		v.vkDestroyFence( v.dev, fence, nullptr );
 	D.zeroCubeView = laid ? imageView( D.zeroCube, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 6 )
 		: VK_NULL_HANDLE;
-	if ( !D.zeroCubeView ) {
+	D.zeroDepth2DArrView = laid ? imageView( D.zeroCube, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1 )
+		: VK_NULL_HANDLE;
+	if ( !D.zeroCubeView || !D.zeroDepth2DArrView ) {
 		why = "the water draw's zero cube: clear / view failed";
 		return false;
 	}
 	return true;
 }
 
-// the device-time parts every variant shares (once): vkCmdDrawIndexed, the zero cube
+bool waterZeroUint( WaterDraw & D, std::string & why )
+{
+	Vk & v = vk();
+	const auto clearCol = reinterpret_cast<PFN_vkCmdClearColorImage>( v.vkGetDeviceProcAddr( v.dev, "vkCmdClearColorImage" ) );
+	if ( !clearCol ) {
+		why = "no vkCmdClearColorImage";
+		return false;
+	}
+	VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ci.imageType = VK_IMAGE_TYPE_2D;
+	ci.format = VK_FORMAT_R32_UINT;
+	ci.extent = { 1, 1, 1 };
+	ci.mipLevels = 1;
+	ci.arrayLayers = 1;
+	ci.samples = VK_SAMPLE_COUNT_1_BIT;
+	ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if ( v.vkCreateImage( v.dev, &ci, nullptr, &D.zeroU ) != VK_SUCCESS ) {
+		why = "the water draw's zero uint: vkCreateImage failed";
+		return false;
+	}
+	VkMemoryRequirements r;
+	v.vkGetImageMemoryRequirements( v.dev, D.zeroU, &r );
+	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	ai.allocationSize = r.size;
+	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &D.zeroUMem ) != VK_SUCCESS
+		|| v.vkBindImageMemory( v.dev, D.zeroU, D.zeroUMem, 0 ) != VK_SUCCESS ) {
+		why = "the water draw's zero uint: no device memory";
+		return false;
+	}
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	bool laid = false;
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS ) {
+		VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		v.vkBeginCommandBuffer( cmd, &bi );
+		const VkImageSubresourceRange rr { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = D.zeroU;
+		b.subresourceRange = rr;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+		const VkClearColorValue zero {};
+		clearCol( cmd, D.zeroU, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rr );
+		b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+		v.vkEndCommandBuffer( cmd );
+		laid = oneShot( cmd, fence );
+	}
+	if ( cmd )
+		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+	if ( fence )
+		v.vkDestroyFence( v.dev, fence, nullptr );
+	D.zeroUView = laid ? imageView( D.zeroU, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1 )
+		: VK_NULL_HANDLE;
+	if ( !D.zeroUView ) {
+		why = "the water draw's zero uint: clear / view failed";
+		return false;
+	}
+	return true;
+}
+
+// the device-time parts every variant shares (once): vkCmdDrawIndexed, the zero cube & zero uint
 bool waterStatic( std::string & why )
 {
 	Vk & v = vk();
@@ -264,6 +344,8 @@ bool waterStatic( std::string & why )
 	}
 	std::string cw;
 	if ( fcFeatures( false, true, cw ) && !waterZeroCube( D, why ) )
+		return false;
+	if ( !waterZeroUint( D, why ) )
 		return false;
 	D.made = true;
 	return true;
@@ -643,6 +725,7 @@ struct WaterDraw
 	VkImage zeroCube = VK_NULL_HANDLE;
 	VkDeviceMemory zeroCubeMem = VK_NULL_HANDLE;
 	VkImageView zeroCubeView = VK_NULL_HANDLE;
+	VkImageView zeroDepth2DArrView = VK_NULL_HANDLE;
 	PFN_vkCmdDrawIndexed drawIndexed = nullptr;  // not in the device table (Vk): loaded here
 	// this run's record (written before the hand)
 	VkPipeline pipe = VK_NULL_HANDLE;
@@ -801,7 +884,9 @@ bool waterZeroCube( WaterDraw & D, std::string & why )
 		v.vkDestroyFence( v.dev, fence, nullptr );
 	D.zeroCubeView = laid ? imageView( D.zeroCube, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 6 )
 		: VK_NULL_HANDLE;
-	if ( !D.zeroCubeView ) {
+	D.zeroDepth2DArrView = laid ? imageView( D.zeroCube, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1 )
+		: VK_NULL_HANDLE;
+	if ( !D.zeroCubeView || !D.zeroDepth2DArrView ) {
 		why = "the water draw's zero cube: clear / view failed";
 		return false;
 	}
@@ -1368,13 +1453,14 @@ std::string waterDrawRefusal()
 {
 	Vk & v = vk();
 	Gl & g = gl();
+	const bool native = view().native;
 	if ( waterD().broken )
 		return waterD().brokenWhy;
-	if ( !v.ok || !g.ok )
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
 	if ( !v.clipControl )
 		return "no VK_EXT_depth_clip_control (GL's clip z in [-w, w])";
-	if ( !g.createBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData || !g.copyImageSubData )
+	if ( !native && ( !g.createBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData || !g.copyImageSubData ) )
 		return "no glNamedBufferStorageMemEXT / glCopyNamedBufferSubData / glCopyImageSubData (the shape's and inputs' copies)";
 	return std::string();
 }
@@ -1460,15 +1546,17 @@ bool waterRun( const WaterRun & r, std::string & why )
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = waterDrawRefusal(); !no.empty() )
 		return refuse( no );
 	// lane VKWATER4: the water ray pass's shared target (RGBA32F + the depth twin, 1 sample), else the tone frame
-	const bool ray = r.rayDepth != 0;
+	const bool ray = native ? ( r.rayDepthKey != 0 ) : ( r.rayDepth != 0 );
 	const Shared * rc = nullptr, * rd = nullptr;
 	if ( ray ) {
-		const std::uintptr_t ck = farSharedOf( r.color ), dk = farSharedOf( r.rayDepth );
+		const std::uintptr_t ck = native ? r.colorKey : farSharedOf( r.color );
+		const std::uintptr_t dk = native ? r.rayDepthKey : farSharedOf( r.rayDepth );
 		rc = ck ? sharedFind( ck ) : nullptr;
 		rd = dk ? sharedFind( dk ) : nullptr;
 		if ( !rc || !rd || rc->fmt != VK_FORMAT_R32G32B32A32_SFLOAT || rc->samples != 1 || rd->samples != 1 || rc->type != 0 || rd->type != 0
@@ -1477,12 +1565,13 @@ bool waterRun( const WaterRun & r, std::string & why )
 		if ( rc->w != r.w || rc->h != r.h || rd->w != r.w || rd->h != r.h )
 			return refuse( "the water draw's size is not the ray target's" );
 	} else {
-		if ( !toneFrameIs( r.color ) || !T.colorView || !T.dsView )
+		if ( !toneFrameIs( native ? 0u : r.color ) || !T.colorView || !T.dsView )
 			return refuse( "the draw target is not the shared tone frame" );
 		if ( T.w != r.w || T.h != r.h )
 			return refuse( "the water draw's size is not the tone frame's" );
 	}
-	const unsigned tgtC = ray ? r.color : T.colorTex, tgtD = ray ? r.rayDepth : T.dsTex;
+	const unsigned tgtC = native ? 0u : ( ray ? r.color : T.colorTex );
+	const unsigned tgtD = native ? 0u : ( ray ? r.rayDepth : T.dsTex );
 	if ( r.variant < 0 || r.variant >= kWaterVariants )
 		return refuse( "a water program with no Vulkan twin" );
 	const WaterTables & tab = waterTables( r.variant );
@@ -1491,18 +1580,23 @@ bool waterRun( const WaterRun & r, std::string & why )
 			+ ( tab.tess ? "" : "not" ) );
 	if ( tab.tess && r.patchVerts != 3 )
 		return refuse( "GL draws " + std::to_string( r.patchVerts ) + "-vertex patches (the twin's are 3)" );
-	if ( const std::string un = waterUnslotted( r.variant, r.census ); !un.empty() )
-		return refuse( un );
+	if ( !native ) {
+		if ( const std::string un = waterUnslotted( r.variant, r.census ); !un.empty() )
+			return refuse( un );
+	}
 	if ( r.census.inputs.size() >= 120 )
 		return refuse( "more than 120 census inputs (the twins' keys)" );
-	WaterCaps caps = waterCaps();
-	caps.shadedDraw = true;
-	const std::string verdict = waterVerdict( r.census, caps );
-	if ( !verdict.empty() )
-		return refuse( verdict );
+	if ( !native ) {
+		WaterCaps caps = waterCaps();
+		caps.shadedDraw = true;
+		const std::string verdict = waterVerdict( r.census, caps );
+		if ( !verdict.empty() )
+			return refuse( verdict );
+	}
 	if ( r.blend || r.stencil || r.polyOffset )
 		return refuse( "GL draws the water with blending / a stencil test / a polygon offset" );
-	if ( r.count < 3 || r.vp[2] < 1 || r.vp[3] < 1 || ( r.idxOff & 1 ) || !r.ebo || r.idxOff + 2LL * r.count > r.eboBytes )
+	const bool hasEbo = native ? ( r.eboCpuPtr != nullptr ) : ( r.ebo != 0 );
+	if ( r.count < 3 || r.vp[2] < 1 || r.vp[3] < 1 || ( r.idxOff & 1 ) || !hasEbo || r.idxOff + 2LL * r.count > r.eboBytes )
 		return refuse( "no triangles / viewport / element range" );
 	VkFormat fmt[kWaterAttribs] = {};
 	for ( int i = 0; i < kWaterAttribs; i++ ) {
@@ -1515,12 +1609,13 @@ bool waterRun( const WaterRun & r, std::string & why )
 		VkFormatProperties fp {};
 		if ( fmt[i] != VK_FORMAT_UNDEFINED )
 			v.vkGetPhysicalDeviceFormatProperties( v.phys, fmt[i], &fp );
-		if ( a.integer || a.divisor || !a.buf || fmt[i] == VK_FORMAT_UNDEFINED || !( fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) )
+		const bool hasVb = native ? ( a.cpuPtr != nullptr ) : ( a.buf != 0 );
+		if ( a.integer || a.divisor || !hasVb || fmt[i] == VK_FORMAT_UNDEFINED || !( fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) )
 			return refuse( "vertex input " + std::to_string( kWaterVsIn[i].gl ) + ": an integer / instanced / client / unsupported array" );
 		if ( a.bufBytes <= 0 || std::int64_t( a.off ) >= a.bufBytes )
 			return refuse( "vertex input " + std::to_string( kWaterVsIn[i].gl ) + ": its offset is past its buffer" );
 	}
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData" );
 	// the last crossing (any fx pass) is done before its command buffer, set, framebuffer and buffers are written again
 	// lane VKWATER4: a wait that is not VK_SUCCESS (a 1 s timeout, a lost device) leaves that crossing in flight: this frame
@@ -1538,34 +1633,35 @@ bool waterRun( const WaterRun & r, std::string & why )
 	}
 	std::string w;
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || ( !ray && !fxPasses( samples, w ) ) || !waterStatic( w ) || !waterProgMake( r.variant, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || ( !ray && !fxPasses( samples, w ) ) || !waterStatic( w ) || !waterProgMake( r.variant, w ) )
 		return breakOff( w );
 	WaterProg & P = D.prog[r.variant];
 	if ( !ray && F.airSamples != T.samples )
 		return breakOff( "the air's render pass is not at the frame's sample count" );
-	// the exported buffer: every distinct vertex buffer, the elements, the GL blocks; the host one: loose blocks, zeros
+	// the exported (or host-visible native) buffer: every distinct vertex buffer, the elements, the blocks; the host one: loose blocks, zeros
 	struct Part
 	{
 		unsigned buf;
+		const void * cpuPtr;
 		long long src, bytes;
 		VkDeviceSize at;
 	};
 	std::vector<Part> parts;
 	VkDeviceSize total = 0;
-	auto place = [&]( unsigned buf, long long src, long long bytes, long long room ) -> VkDeviceSize {
+	auto place = [&]( unsigned buf, const void * cpuPtr, long long src, long long bytes, long long room ) -> VkDeviceSize {
 		for ( const Part & p : parts )
-			if ( p.buf == buf && p.src == src && p.bytes == bytes )
+			if ( p.buf == buf && p.cpuPtr == cpuPtr && p.src == src && p.bytes == bytes )
 				return p.at;
 		const VkDeviceSize at = total;
-		parts.push_back( { buf, src, bytes, at } );
+		parts.push_back( { buf, cpuPtr, src, bytes, at } );
 		total += ( VkDeviceSize( std::max( bytes, room ) ) + kWaterAlign - 1 ) / kWaterAlign * kWaterAlign;
 		return at;
 	};
 	VkDeviceSize vbAt[kWaterAttribs] = {};
 	for ( int i = 0; i < kWaterAttribs; i++ )
 		if ( r.attr[i].on )
-			vbAt[i] = place( r.attr[i].buf, 0, r.attr[i].bufBytes, 0 ) + VkDeviceSize( r.attr[i].off );
-	const VkDeviceSize ibAt = place( r.ebo, 0, r.eboBytes, 0 );
+			vbAt[i] = place( r.attr[i].buf, r.attr[i].cpuPtr, 0, r.attr[i].bufBytes, 0 ) + VkDeviceSize( r.attr[i].off );
+	const VkDeviceSize ibAt = place( r.ebo, r.eboCpuPtr, 0, r.eboBytes, 0 );
 	// the twins' block sizes (globalUniforms in every stage, wwShadowFrame, skinningUniforms): GL's range, never past the copy
 	const WaterUbo * ubos[3] = { &r.global, &r.shadow, &r.skin };
 	const VkDeviceSize uboNeed[3] = { 336, 248, 12288 };
@@ -1573,14 +1669,15 @@ bool waterRun( const WaterRun & r, std::string & why )
 	bool uboHost[3] = {};
 	for ( int k = 0; k < 3; k++ ) {
 		const WaterUbo & u = *ubos[k];
-		if ( !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 ) ) {
+		const bool hasU = native ? ( u.cpuPtr != nullptr ) : ( u.buf != 0 );
+		if ( !hasU || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 ) ) {
 			uboHost[k] = true;  // no buffer: GL reads zeros there too
 			continue;
 		}
 		const long long need = static_cast<long long>( uboNeed[k] );
-		uboAt[k] = place( u.buf, u.off, std::min( u.size, need ), need );
+		uboAt[k] = place( u.buf, u.cpuPtr, u.off, std::min( u.size, need ), need );
 	}
-	if ( !csmBuf( D.geo, total, true, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w )
+	if ( !csmBuf( D.geo, total, !native, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w )
 		|| !csmBuf( D.host, kWaterHostBytes, false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w ) )
 		return breakOff( w );
 	std::uint8_t * host = static_cast<std::uint8_t *>( D.host.ptr );
@@ -1662,7 +1759,24 @@ bool waterRun( const WaterRun & r, std::string & why )
 			if ( at >= 128 )
 				return refuse( std::string( nm ) + ": past the twins' 128 keys" );
 			const std::uintptr_t key = r.key + at;
-			if ( b.kind == 2 ) {  // a texel buffer (farStream): GL's data store into the twin, or a zero one
+			if ( b.kind == 2 ) {  // a texel buffer (farStream): native key or GL's data store into the twin, or a zero one
+				if ( native ) {
+					if ( s && s->bufKey ) {
+						const auto * fb = farTexelBufFind( s->bufKey );
+						if ( !fb || !fb->view )
+							return refuse( std::string( nm ) + ": native texel buffer key not found" );
+						tv[i] = fb->view;
+					} else {
+						const unsigned zeroFmt = std::strcmp( nm, "cellCluster" ) == 0 ? 0x8D82u : 0x8814u;
+						if ( !farTexelBufferNative( key, zeroFmt, 16u, w ) )
+							return refuse( std::string( nm ) + ": " + w );
+						tv[i] = farCards().bufs[key].view;
+					}
+					x.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+					x.pTexelBufferView = &tv[i];
+					ws.push_back( x );
+					continue;
+				}
 				const bool bound = s && s->tex && s->dataBuf && s->bufBytes > 0;
 				unsigned tb = 0, tt = 0;
 				const unsigned zeroFmt = std::strcmp( nm, "cellCluster" ) == 0 ? 0x8D82u : 0x8814u;  // Buffer<int4>: RGBA32I
@@ -1678,7 +1792,8 @@ bool waterRun( const WaterRun & r, std::string & why )
 				continue;
 			}
 			VkImageView view = VK_NULL_HANDLE;
-			if ( !s || !s->tex ) {
+			const bool hasNativeImg = native && s && ( s->sharedKey || s->farTwinKey || s->directTexHandle );
+			if ( native ? !hasNativeImg : ( !s || !s->tex ) ) {
 				if ( b.dim == 3 && !( b.arrayed && D.zeroCubeView ) )
 					return refuse( std::string( nm ) + ": an unbound cube input (no zero cube view)" );
 				if ( b.dim == 3 )
@@ -1686,14 +1801,38 @@ bool waterRun( const WaterRun & r, std::string & why )
 				else if ( b.dim == 2 )
 					view = F.d3;
 				else if ( b.arrayed )
-					view = F.d2a;
+					view = ( std::strcmp( nm, "csmMap" ) == 0 && D.zeroDepth2DArrView ) ? D.zeroDepth2DArrView : F.d2a;
 				else
 					view = F.d2;
-				// an integer image reads GL's unbound zero only through an integer view: refuse it. One GL's program
-				// does not hold (no census row: fo4_water has no flow) is never read, so the zero view stands in.
-				for ( const char * n : { "waterInfoIndex", "waterInfoAtlas", "waterFlowIndex", "waterFlowAtlas", "waterSkyIndex", "waterSkyAtlas" } )
-					if ( s && std::strcmp( n, nm ) == 0 )
-						return refuse( std::string( nm ) + ": an unbound integer input" );
+				// an integer image reads GL's unbound zero only through an integer view (R32UI); refuse only if explicitly bound-but-empty in GL
+				for ( const char * n : { "waterInfoIndex", "waterInfoAtlas", "waterFlowIndex", "waterFlowAtlas", "waterSkyIndex", "waterSkyAtlas" } ) {
+					if ( std::strcmp( n, nm ) == 0 ) {
+						if ( !native && s )
+							return refuse( std::string( nm ) + ": an unbound integer input" );
+						if ( D.zeroUView )
+							view = D.zeroUView;
+					}
+				}
+			} else if ( native ) {
+				if ( s->sharedKey ) {
+					const Shared * sh = sharedFind( s->sharedKey );
+					if ( !sh || !sh->view )
+						return refuse( std::string( nm ) + ": native sharedKey has no view" );
+					view = sh->view;
+				} else if ( s->farTwinKey ) {
+					const Shared * sh = farTwinFind( s->farTwinKey );
+					if ( !sh || !sh->view )
+						return refuse( std::string( nm ) + ": native farTwinKey has no view" );
+					view = sh->view;
+				} else {
+					view = directTexViewOf( s->directTexHandle );
+					if ( !view )
+						return refuse( std::string( nm ) + ": native directTexHandle has no view" );
+				}
+				if ( std::strncmp( nm, "waterOcean", 10 ) == 0 ) {
+					oceanWater().say.shared++;
+					oceanWater().take.shared++;
+				}
 			} else if ( viewOf.count( at ) ) {
 				view = viewOf[at];  // another stage's binding twinned it this run
 			} else if ( s->tex == tgtC || s->tex == tgtD ) {
@@ -1776,9 +1915,15 @@ bool waterRun( const WaterRun & r, std::string & why )
 	if ( !D.pipe )
 		return breakOff( w );
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
-	// the shape's buffers and GL's blocks into the exported copy (every run: GL may have written them this frame)
-	for ( const Part & p : parts )
-		g.copyNamedBufferSubData( GLuint( p.buf ), D.geo.gl, std::intptr_t( p.src ), std::intptr_t( p.at ), std::intptr_t( p.bytes ) );
+	// the shape's buffers and blocks into the copy (native: memcpy into mapped host-visible D.geo; hybrid: GL copy)
+	if ( native ) {
+		std::uint8_t * gp = static_cast<std::uint8_t *>( D.geo.ptr );
+		for ( const Part & p : parts )
+			std::memcpy( gp + p.at, static_cast<const std::uint8_t *>( p.cpuPtr ) + p.src, std::size_t( p.bytes ) );
+	} else {
+		for ( const Part & p : parts )
+			g.copyNamedBufferSubData( GLuint( p.buf ), D.geo.gl, std::intptr_t( p.src ), std::intptr_t( p.at ), std::intptr_t( p.bytes ) );
+	}
 	for ( int i = 0; i < kWaterAttribs; i++ ) {
 		D.vb[i] = r.attr[i].on ? D.geo.buf : D.host.buf;
 		D.vbOff[i] = r.attr[i].on ? vbAt[i] : kWaterConstAt + 16 * VkDeviceSize( i );
@@ -1805,8 +1950,10 @@ bool waterRun( const WaterRun & r, std::string & why )
 	F.h = r.h;
 	// GL's work so far signalled (the frame, every twin, the copies) -> the worker's job -> GL waits
 	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( F.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( F.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -1826,7 +1973,8 @@ bool waterRun( const WaterRun & r, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the shape this frame
-	g.waitSemaphore( F.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( F.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
 	F.pending = true;
 	const double ms = nowMs() - t0;
 	S.runs++;
@@ -1947,10 +2095,35 @@ void twinCopyTook( std::uintptr_t key, const WaterSlot & s, unsigned twin, VkIma
  * lane VKFAR27: a bound cellRestir / cellDdgiAtlas is read in place (rtBufOf), only when GL binds that shared buffer */
 bool twinTexelIn( std::uintptr_t key, const char * nm, const WaterSlot * s, int red, unsigned & tb, VkBufferView & view, std::string & why )
 {
-	const bool bound = s && s->tex && s->dataBuf && s->bufBytes > 0;
+	const bool native = WwVkPresent::viewIsNative();
+	const bool bound = native ? ( s && ( s->bufKey != 0 || WwVkPresent::rtBufSlotOf( nm ) >= 0 ) ) : ( s && s->tex && s->dataBuf && s->bufBytes > 0 );
 	unsigned tt = 0;
 	tb = 0;
 	view = VK_NULL_HANDLE;
+	if ( native ) {
+		if ( s && s->bufKey ) {
+			const auto * fb = farTexelBufFind( s->bufKey );
+			if ( !fb || !fb->view ) {
+				why = "native texel buffer key not found";
+				return false;
+			}
+			view = fb->view;
+			return true;
+		}
+		if ( s && WwVkPresent::rtBufSlotOf( nm ) >= 0 ) {
+			WwVkPresent::RtBuf rb;
+			std::string w;
+			if ( WwVkPresent::rtBufOf( nm, rb, w ) && rb.view ) {
+				view = reinterpret_cast<VkBufferView>( rb.view );
+				return true;
+			}
+		}
+		const unsigned zeroFmt = std::strcmp( nm, "cellCluster" ) == 0 ? 0x8D82u : 0x8814u;
+		if ( !farTexelBufferNative( key, zeroFmt, 16u, why ) )
+			return false;
+		view = farCards().bufs[key].view;
+		return true;
+	}
 	if ( bound && WwVkPresent::rtBufSlotOf( nm ) >= 0 ) {
 		WwVkPresent::RtBuf rb;
 		std::string w;
@@ -1981,11 +2154,12 @@ std::string twinDrawRefusal()
 {
 	Vk & v = vk();
 	Gl & g = gl();
-	if ( !v.ok || !g.ok )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
 	if ( !v.clipControl )
 		return "no VK_EXT_depth_clip_control (GL's clip z in [-w, w])";
-	if ( !g.createBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData || !g.copyImageSubData )
+	if ( !native && ( !g.createBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData || !g.copyImageSubData ) )
 		return "no glNamedBufferStorageMemEXT / glCopyNamedBufferSubData / glCopyImageSubData (the shape's and inputs' copies)";
 	return std::string();
 }
@@ -2011,15 +2185,17 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = twinDrawRefusal(); !no.empty() )
 		return refuse( no );
 	// lane VKFLIGHT10: the obscurance g-buffer (ao.cpp: shared RGBA32F + D24S8 / D32F_S8, 1 sample) as the target, else the tone frame
-	const bool gb = r.rayDepth != 0;
+	const bool gb = native ? ( r.rayDepthKey != 0 ) : ( r.rayDepth != 0 );
 	const Shared * rc = nullptr, * rd = nullptr;
 	if ( gb ) {
-		const std::uintptr_t ck = farSharedOf( r.color ), dk = farSharedOf( r.rayDepth );
+		const std::uintptr_t ck = native ? r.colorKey : farSharedOf( r.color );
+		const std::uintptr_t dk = native ? r.rayDepthKey : farSharedOf( r.rayDepth );
 		rc = ck ? sharedFind( ck ) : nullptr;
 		rd = dk ? sharedFind( dk ) : nullptr;
 		if ( !rc || !rd || rc->fmt != VK_FORMAT_R32G32B32A32_SFLOAT || rc->samples != 1 || rd->samples != 1 || rc->type != 0 || rd->type != 0
@@ -2028,38 +2204,42 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 		if ( rc->w != r.w || rc->h != r.h || rd->w != r.w || rd->h != r.h )
 			return refuse( std::string( "the " ) + P.what + " draw's size is not the g-buffer's" );
 	} else {
-		if ( !toneFrameIs( r.color ) || !T.colorView || !T.dsView )
+		if ( !toneFrameIs( native ? 0u : r.color ) || !T.colorView || !T.dsView )
 			return refuse( "the draw target is not the shared tone frame" );
 		if ( T.w != r.w || T.h != r.h )
 			return refuse( std::string( "the " ) + P.what + " draw's size is not the tone frame's" );
 	}
-	const unsigned tgtC = gb ? r.color : T.colorTex, tgtD = gb ? r.rayDepth : T.dsTex;
+	const unsigned tgtC = native ? 0u : ( gb ? r.color : T.colorTex );
+	const unsigned tgtD = native ? 0u : ( gb ? r.rayDepth : T.dsTex );
 	if ( r.census.tess )
 		return refuse( std::string( "a tessellated " ) + P.what + " program (its own twin is not in yet)" );
 	if ( r.psBytes != P.psLoose )
 		return refuse( "the pixel loose block was packed from another twin's table" );
-	WaterCaps caps = waterCaps();
-	caps.shadedDraw = true;
-	const std::string verdict = waterVerdict( r.census, caps );
-	if ( !verdict.empty() )
-		return refuse( verdict );
+	if ( !native ) {
+		WaterCaps caps = waterCaps();
+		caps.shadedDraw = true;
+		const std::string verdict = waterVerdict( r.census, caps );
+		if ( !verdict.empty() )
+			return refuse( verdict );
+	}
 	// lane VKFLIGHT10: GL's stencil state goes into the pipeline (tone frame and g-buffer); each refusal names its state
 	if ( r.blend )
 		return refuse( std::string( "GL draws the " ) + P.what + " with blending" );
 	if ( r.polyOffset && !P.rings )
 		return refuse( std::string( "GL draws the " ) + P.what + " with a polygon offset" );
+	const bool hasEbo = native ? ( r.eboCpuPtr != nullptr ) : ( r.ebo != 0 );
 	if ( P.rings ) {
 		// the rings' program writes a second target and is linear: GL must have neither on
 		if ( r.srgb )
 			return refuse( "GL_FRAMEBUFFER_SRGB is on" );
 		if ( r.drawBuf1 != 0 )
 			return refuse( "a second draw buffer is bound (the tone frame has one colour)" );
-		if ( r.cmds.empty() || r.vp[2] < 1 || r.vp[3] < 1 || !r.ebo )
+		if ( r.cmds.empty() || r.vp[2] < 1 || r.vp[3] < 1 || !hasEbo )
 			return refuse( "no commands / viewport / element buffer" );
 		for ( const WaterCmd & c : r.cmds )
 			if ( c.count < 3 || !c.instanceCount || 2LL * ( static_cast<long long>( c.firstIndex ) + c.count ) > r.eboBytes )
 				return refuse( "a command past its element buffer" );
-	} else if ( r.count < 3 || r.vp[2] < 1 || r.vp[3] < 1 || ( r.idxOff & 1 ) || !r.ebo || r.idxOff + 2LL * r.count > r.eboBytes )
+	} else if ( r.count < 3 || r.vp[2] < 1 || r.vp[3] < 1 || ( r.idxOff & 1 ) || !hasEbo || r.idxOff + 2LL * r.count > r.eboBytes )
 		return refuse( "no triangles / viewport / element range" );
 	VkFormat fmt[kWaterAttribs] = {};
 	for ( int i = 0; i < kWaterAttribs; i++ ) {
@@ -2073,12 +2253,13 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 		if ( fmt[i] != VK_FORMAT_UNDEFINED )
 			v.vkGetPhysicalDeviceFormatProperties( v.phys, fmt[i], &fp );
 		const bool stepOk = !a.divisor || ( P.rings && a.divisor == 1 );
-		if ( a.integer || !stepOk || !a.buf || fmt[i] == VK_FORMAT_UNDEFINED || !( fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) )
+		const bool hasVb = native ? ( a.cpuPtr != nullptr ) : ( a.buf != 0 );
+		if ( a.integer || !stepOk || !hasVb || fmt[i] == VK_FORMAT_UNDEFINED || !( fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) )
 			return refuse( "vertex input " + std::to_string( kWaterVsIn[i].gl ) + ": an integer / instanced / client / unsupported array" );
 		if ( a.bufBytes <= 0 || std::int64_t( a.off ) >= a.bufBytes )
 			return refuse( "vertex input " + std::to_string( kWaterVsIn[i].gl ) + ": its offset is past its buffer" );
 	}
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData" );
 	// the last crossing (any fx pass) is done before its command buffer, set, framebuffer and buffers are written again
 	if ( F.pending ) {
@@ -2087,35 +2268,36 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 	}
 	std::string w;
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !twinStatic( D, P, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fxPasses( samples, w ) || !twinStatic( D, P, w ) )
 		return breakOff( w );
 	/* lane VKFLIGHT13: the g-buffer target draws through its own pass (waterRayPass), not the air's; with no tone frame alive
 	 * (T.samples 0: the first frames, a resize) this broke the far LOD RT twin for good (flight 8d01173c, 4421 fails) */
 	if ( !gb && F.airSamples != T.samples )
 		return refuse( "the air's render pass is not at the frame's sample count" );
-	// the exported buffer: every distinct vertex buffer, the elements, the GL blocks; the host one: loose blocks, zeros
+	// the exported (or host-visible native) buffer: every distinct vertex buffer, the elements, the blocks; the host one: loose blocks, zeros
 	struct Part
 	{
 		unsigned buf;
+		const void * cpuPtr;
 		long long src, bytes;
 		VkDeviceSize at;
 	};
 	std::vector<Part> parts;
 	VkDeviceSize total = 0;
-	auto place = [&]( unsigned buf, long long src, long long bytes, long long room ) -> VkDeviceSize {
+	auto place = [&]( unsigned buf, const void * cpuPtr, long long src, long long bytes, long long room ) -> VkDeviceSize {
 		for ( const Part & p : parts )
-			if ( p.buf == buf && p.src == src && p.bytes == bytes )
+			if ( p.buf == buf && p.cpuPtr == cpuPtr && p.src == src && p.bytes == bytes )
 				return p.at;
 		const VkDeviceSize at = total;
-		parts.push_back( { buf, src, bytes, at } );
+		parts.push_back( { buf, cpuPtr, src, bytes, at } );
 		total += ( VkDeviceSize( std::max( bytes, room ) ) + kWaterAlign - 1 ) / kWaterAlign * kWaterAlign;
 		return at;
 	};
 	VkDeviceSize vbAt[kWaterAttribs] = {};
 	for ( int i = 0; i < kWaterAttribs; i++ )
 		if ( r.attr[i].on )
-			vbAt[i] = place( r.attr[i].buf, 0, r.attr[i].bufBytes, 0 ) + VkDeviceSize( r.attr[i].off );
-	const VkDeviceSize ibAt = place( r.ebo, 0, r.eboBytes, 0 );
+			vbAt[i] = place( r.attr[i].buf, r.attr[i].cpuPtr, 0, r.attr[i].bufBytes, 0 ) + VkDeviceSize( r.attr[i].off );
+	const VkDeviceSize ibAt = place( r.ebo, r.eboCpuPtr, 0, r.eboBytes, 0 );
 	// the twins' block sizes (water_view_vs b40 / b41, water_view_ps b0 / b1): GL's range, never past the copy
 	const WaterUbo * ubos[3] = { &r.global, &r.shadow, &r.skin };
 	const VkDeviceSize uboNeed[3] = { 336, 248, 12288 };
@@ -2123,14 +2305,15 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 	bool uboHost[3] = {};
 	for ( int k = 0; k < 3; k++ ) {
 		const WaterUbo & u = *ubos[k];
-		if ( !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 ) ) {
+		const bool hasU = native ? ( u.cpuPtr != nullptr ) : ( u.buf != 0 );
+		if ( !hasU || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 ) ) {
 			uboHost[k] = true;  // no buffer: GL reads zeros there too
 			continue;
 		}
 		const long long need = static_cast<long long>( uboNeed[k] );
-		uboAt[k] = place( u.buf, u.off, std::min( u.size, need ), need );
+		uboAt[k] = place( u.buf, u.cpuPtr, u.off, std::min( u.size, need ), need );
 	}
-	if ( !csmBuf( D.geo, total, true, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w )
+	if ( !csmBuf( D.geo, total, !native, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w )
 		|| !csmBuf( D.host, P.hostBytes, false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w ) )
 		return breakOff( w );
 	std::uint8_t * host = static_cast<std::uint8_t *>( D.host.ptr );
@@ -2212,7 +2395,8 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 				continue;
 			}
 			VkImageView view = VK_NULL_HANDLE;
-			if ( !s || !s->tex ) {
+			const bool hasNativeImg = native && s && ( s->sharedKey || s->farTwinKey || s->directTexHandle );
+			if ( native ? !hasNativeImg : ( !s || !s->tex ) ) {
 				const bool colCube = P.rings && b.dim == 3 && !b.arrayed;  // the rings' CubeMap: the zero RGBA8 cube
 				if ( b.dim == 3 && !colCube && !( b.arrayed && D.zeroCubeView ) )
 					return refuse( std::string( nm ) + ": an unbound cube input (no zero cube view)" );
@@ -2223,7 +2407,7 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 				else if ( b.dim == 2 )
 					view = F.d3;
 				else if ( b.arrayed )
-					view = F.d2a;
+					view = ( std::strcmp( nm, "csmMap" ) == 0 && D.zeroDepth2DArrView ) ? D.zeroDepth2DArrView : F.d2a;
 				else
 					view = F.d2;
 				// an integer image reads GL's unbound zero only through an integer view: the rings' zero R32UI, else refuse
@@ -2233,6 +2417,22 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 							return refuse( std::string( nm ) + ": an unbound integer input" );
 						view = D.zeroUView;
 					}
+			} else if ( native ) {
+				if ( s->sharedKey ) {
+					const Shared * sh = sharedFind( s->sharedKey );
+					if ( !sh || !sh->view )
+						return refuse( std::string( nm ) + ": native sharedKey has no view" );
+					view = sh->view;
+				} else if ( s->farTwinKey ) {
+					const Shared * sh = farTwinFind( s->farTwinKey );
+					if ( !sh || !sh->view )
+						return refuse( std::string( nm ) + ": native farTwinKey has no view" );
+					view = sh->view;
+				} else {
+					view = directTexViewOf( s->directTexHandle );
+					if ( !view )
+						return refuse( std::string( nm ) + ": native directTexHandle has no view" );
+				}
 			} else if ( s->tex == tgtC || s->tex == tgtD ) {
 				return refuse( std::string( nm ) + ": samples the frame it draws into" );
 			} else if ( s->baseLevel != 0 ) {
@@ -2305,9 +2505,15 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 	if ( !D.pipe )
 		return breakOff( w );
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
-	// the shape's buffers and GL's blocks into the exported copy (every run: GL may have written them this frame)
-	for ( const Part & p : parts )
-		g.copyNamedBufferSubData( GLuint( p.buf ), D.geo.gl, std::intptr_t( p.src ), std::intptr_t( p.at ), std::intptr_t( p.bytes ) );
+	// the shape's buffers and blocks into the copy (native: memcpy into mapped host-visible D.geo; hybrid: GL copy)
+	if ( native ) {
+		std::uint8_t * gp = static_cast<std::uint8_t *>( D.geo.ptr );
+		for ( const Part & p : parts )
+			std::memcpy( gp + p.at, static_cast<const std::uint8_t *>( p.cpuPtr ) + p.src, std::size_t( p.bytes ) );
+	} else {
+		for ( const Part & p : parts )
+			g.copyNamedBufferSubData( GLuint( p.buf ), D.geo.gl, std::intptr_t( p.src ), std::intptr_t( p.at ), std::intptr_t( p.bytes ) );
+	}
 	for ( int i = 0; i < kWaterAttribs; i++ ) {
 		D.vb[i] = r.attr[i].on ? D.geo.buf : D.host.buf;
 		D.vbOff[i] = r.attr[i].on ? vbAt[i] : P.constAt + 16 * VkDeviceSize( i );
@@ -2335,8 +2541,10 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 	F.h = r.h;
 	// GL's work so far signalled (the frame, every twin, the copies) -> the worker's job -> GL waits
 	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( F.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( F.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -2356,7 +2564,8 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the shape this frame
-	g.waitSemaphore( F.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( F.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
 	F.pending = true;
 	const double ms = nowMs() - t0;
 	S.runs++;
@@ -2372,7 +2581,8 @@ static std::string twinCheckN( const TwinSpec & P, const WaterRun & r, VkFormat 
 	Tone & T = tone();
 	Vk & v = vk();
 	Gl & g = gl();
-	if ( !toneFrameIs( r.color ) || !T.colorView || !T.dsView )
+	const bool native = view().native;
+	if ( !toneFrameIs( native ? 0u : r.color ) || !T.colorView || !T.dsView )
 		return "the draw target is not the shared tone frame";
 	if ( T.w != r.w || T.h != r.h )
 		return std::string( "the " ) + P.what + " draw's size is not the tone frame's";
@@ -2380,25 +2590,28 @@ static std::string twinCheckN( const TwinSpec & P, const WaterRun & r, VkFormat 
 		return std::string( "a tessellated " ) + P.what + " program (its own twin is not in yet)";
 	if ( r.psBytes != P.psLoose )
 		return "the pixel loose block was packed from another twin's table";
-	WaterCaps caps = waterCaps();
-	caps.shadedDraw = true;
-	if ( const std::string verdict = waterVerdict( r.census, caps ); !verdict.empty() )
-		return verdict;
+	if ( !native ) {
+		WaterCaps caps = waterCaps();
+		caps.shadedDraw = true;
+		if ( const std::string verdict = waterVerdict( r.census, caps ); !verdict.empty() )
+			return verdict;
+	}
 	if ( r.blend )	// lane VKFLIGHT10: the stencil state goes into the pipeline
 		return std::string( "GL draws the " ) + P.what + " with blending";
 	if ( r.polyOffset && !P.rings )
 		return std::string( "GL draws the " ) + P.what + " with a polygon offset";
+	const bool hasEbo = native ? ( r.eboCpuPtr != nullptr ) : ( r.ebo != 0 );
 	if ( P.rings ) {
 		if ( r.srgb )
 			return "GL_FRAMEBUFFER_SRGB is on";
 		if ( r.drawBuf1 != 0 )
 			return "a second draw buffer is bound (the tone frame has one colour)";
-		if ( r.cmds.empty() || r.vp[2] < 1 || r.vp[3] < 1 || !r.ebo )
+		if ( r.cmds.empty() || r.vp[2] < 1 || r.vp[3] < 1 || !hasEbo )
 			return "no commands / viewport / element buffer";
 		for ( const WaterCmd & c : r.cmds )
 			if ( c.count < 3 || !c.instanceCount || 2LL * ( static_cast<long long>( c.firstIndex ) + c.count ) > r.eboBytes )
 				return "a command past its element buffer";
-	} else if ( r.count < 3 || r.vp[2] < 1 || r.vp[3] < 1 || ( r.idxOff & 1 ) || !r.ebo || r.idxOff + 2LL * r.count > r.eboBytes )
+	} else if ( r.count < 3 || r.vp[2] < 1 || r.vp[3] < 1 || ( r.idxOff & 1 ) || !hasEbo || r.idxOff + 2LL * r.count > r.eboBytes )
 		return "no triangles / viewport / element range";
 	for ( int i = 0; i < kWaterAttribs; i++ ) {
 		const WaterAttrib & a = r.attr[i];
@@ -2411,12 +2624,13 @@ static std::string twinCheckN( const TwinSpec & P, const WaterRun & r, VkFormat 
 		if ( fmt[i] != VK_FORMAT_UNDEFINED )
 			v.vkGetPhysicalDeviceFormatProperties( v.phys, fmt[i], &fp );
 		const bool stepOk = !a.divisor || ( P.rings && a.divisor == 1 );
-		if ( a.integer || !stepOk || !a.buf || fmt[i] == VK_FORMAT_UNDEFINED || !( fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) )
+		const bool hasVb = native ? ( a.cpuPtr != nullptr ) : ( a.buf != 0 );
+		if ( a.integer || !stepOk || !hasVb || fmt[i] == VK_FORMAT_UNDEFINED || !( fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) )
 			return "vertex input " + std::to_string( kWaterVsIn[i].gl ) + ": an integer / instanced / client / unsupported array";
 		if ( a.bufBytes <= 0 || std::int64_t( a.off ) >= a.bufBytes )
 			return "vertex input " + std::to_string( kWaterVsIn[i].gl ) + ": its offset is past its buffer";
 	}
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return "no glCopyImageSubData";
 	return std::string();
 }
@@ -2434,7 +2648,8 @@ static bool twinSameInputs( const WaterRun & a, const WaterRun & b )
 		if ( x.name != y.name || x.tex != y.tex || x.kind != y.kind || x.glFmt != y.glFmt || x.w != y.w || x.h != y.h || x.d != y.d
 			|| x.levels != y.levels || x.baseLevel != y.baseLevel || x.dataBuf != y.dataBuf || x.bufBytes != y.bufBytes
 			|| x.magF != y.magF || x.minF != y.minF || x.cmpMode != y.cmpMode || x.cmpFunc != y.cmpFunc || x.aniso != y.aniso
-			|| x.samplerObj != y.samplerObj || x.wrap[0] != y.wrap[0] || x.wrap[1] != y.wrap[1] || x.wrap[2] != y.wrap[2] )
+			|| x.samplerObj != y.samplerObj || x.wrap[0] != y.wrap[0] || x.wrap[1] != y.wrap[1] || x.wrap[2] != y.wrap[2]
+			|| x.sharedKey != y.sharedKey || x.farTwinKey != y.farTwinKey || x.bufKey != y.bufKey || x.directTexHandle != y.directTexHandle )
 			return false;
 	}
 	return true;
@@ -2491,7 +2706,8 @@ static std::string twinReadyN( WaterDraw & D, const TwinSpec & P, const WaterRun
 	Gl & g = gl();
 	if ( D.broken )
 		return D.brokenWhy;
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	if ( const std::string no = twinDrawRefusal(); !no.empty() )
 		return no;
@@ -2505,7 +2721,7 @@ static std::string twinReadyN( WaterDraw & D, const TwinSpec & P, const WaterRun
 	}
 	std::string w;
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !twinStatic( D, P, w ) || !twinPoolN( D, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fxPasses( samples, w ) || !twinStatic( D, P, w ) || !twinPoolN( D, w ) )
 		return w;
 	if ( F.airSamples != T.samples )
 		return "the air's render pass is not at the frame's sample count";
@@ -2543,7 +2759,8 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 		return refuse( std::to_string( n ) + " draws in one " + P.what + " crossing (1 to " + std::to_string( kTwinBatchMax ) + ")" );
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = twinDrawRefusal(); !no.empty() )
 		return refuse( no );
@@ -2563,25 +2780,26 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 	F.pending = false;
 	std::string w;
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !twinStatic( D, P, w ) || !twinPoolN( D, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fxPasses( samples, w ) || !twinStatic( D, P, w ) || !twinPoolN( D, w ) )
 		return breakOff( w );
 	if ( F.airSamples != T.samples )
 		return breakOff( "the air's render pass is not at the frame's sample count" );
-	// the exported buffer: every draw's distinct vertex buffers, elements and GL blocks (a range two draws read: once)
+	// the exported (or host-visible native) buffer: every draw's distinct vertex buffers, elements and blocks
 	struct Part
 	{
 		unsigned buf;
+		const void * cpuPtr;
 		long long src, bytes;
 		VkDeviceSize at;
 	};
 	std::vector<Part> parts;
 	VkDeviceSize total = 0;
-	auto place = [&]( unsigned buf, long long src, long long bytes, long long room ) -> VkDeviceSize {
+	auto place = [&]( unsigned buf, const void * cpuPtr, long long src, long long bytes, long long room ) -> VkDeviceSize {
 		for ( const Part & p : parts )
-			if ( p.buf == buf && p.src == src && p.bytes == bytes )
+			if ( p.buf == buf && p.cpuPtr == cpuPtr && p.src == src && p.bytes == bytes )
 				return p.at;
 		const VkDeviceSize at = total;
-		parts.push_back( { buf, src, bytes, at } );
+		parts.push_back( { buf, cpuPtr, src, bytes, at } );
 		total += ( VkDeviceSize( std::max( bytes, room ) ) + kWaterAlign - 1 ) / kWaterAlign * kWaterAlign;
 		return at;
 	};
@@ -2598,20 +2816,21 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 		At & a = at[size_t( d )];
 		for ( int i = 0; i < kWaterAttribs; i++ )
 			if ( r.attr[i].on )
-				a.vb[i] = place( r.attr[i].buf, 0, r.attr[i].bufBytes, 0 ) + VkDeviceSize( r.attr[i].off );
-		a.ib = place( r.ebo, 0, r.eboBytes, 0 );
+				a.vb[i] = place( r.attr[i].buf, r.attr[i].cpuPtr, 0, r.attr[i].bufBytes, 0 ) + VkDeviceSize( r.attr[i].off );
+		a.ib = place( r.ebo, r.eboCpuPtr, 0, r.eboBytes, 0 );
 		const WaterUbo * ubos[3] = { &r.global, &r.shadow, &r.skin };
 		for ( int k = 0; k < 3; k++ ) {
 			const WaterUbo & u = *ubos[k];
-			if ( !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 ) ) {
+			const bool hasU = native ? ( u.cpuPtr != nullptr ) : ( u.buf != 0 );
+			if ( !hasU || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 ) ) {
 				a.uboHost[k] = true;  // no buffer: GL reads zeros there too
 				continue;
 			}
 			const long long need = static_cast<long long>( uboNeed[k] );
-			a.ubo[k] = place( u.buf, u.off, std::min( u.size, need ), need );
+			a.ubo[k] = place( u.buf, u.cpuPtr, u.off, std::min( u.size, need ), need );
 		}
 	}
-	if ( !csmBuf( D.geo, total, true, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w )
+	if ( !csmBuf( D.geo, total, !native, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w )
 		|| !csmBuf( D.host, P.hostBytes * VkDeviceSize( n ), false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w ) )
 		return breakOff( w );
 	std::uint8_t * host = static_cast<std::uint8_t *>( D.host.ptr );
@@ -2688,7 +2907,8 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 			continue;
 		}
 		VkImageView view = VK_NULL_HANDLE;
-		if ( !s || !s->tex ) {
+		const bool hasNativeImg = native && s && ( s->sharedKey || s->farTwinKey || s->directTexHandle );
+		if ( native ? !hasNativeImg : ( !s || !s->tex ) ) {
 			const bool colCube = P.rings && b.dim == 3 && !b.arrayed;  // the rings' CubeMap: the zero RGBA8 cube
 			if ( b.dim == 3 && !colCube && !( b.arrayed && D.zeroCubeView ) )
 				return refuse( std::string( nm ) + ": an unbound cube input (no zero cube view)" );
@@ -2699,7 +2919,7 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 			else if ( b.dim == 2 )
 				view = F.d3;
 			else if ( b.arrayed )
-				view = F.d2a;
+				view = ( std::strcmp( nm, "csmMap" ) == 0 && D.zeroDepth2DArrView ) ? D.zeroDepth2DArrView : F.d2a;
 			else
 				view = F.d2;
 			// an integer image reads GL's unbound zero only through an integer view: the rings' zero R32UI, else refuse
@@ -2710,6 +2930,22 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 							+ ", dim " + std::to_string( int( b.dim ) ) + ", arrayed " + std::to_string( int( b.arrayed ) ) + ")" );
 					view = D.zeroUView;
 				}
+		} else if ( native ) {
+			if ( s->sharedKey ) {
+				const Shared * sh = sharedFind( s->sharedKey );
+				if ( !sh || !sh->view )
+					return refuse( std::string( nm ) + ": native sharedKey has no view" );
+				view = sh->view;
+			} else if ( s->farTwinKey ) {
+				const Shared * sh = farTwinFind( s->farTwinKey );
+				if ( !sh || !sh->view )
+					return refuse( std::string( nm ) + ": native farTwinKey has no view" );
+				view = sh->view;
+			} else {
+				view = directTexViewOf( s->directTexHandle );
+				if ( !view )
+					return refuse( std::string( nm ) + ": native directTexHandle has no view" );
+			}
 		} else if ( s->tex == T.colorTex || s->tex == T.dsTex ) {
 			return refuse( std::string( nm ) + ": samples the frame it draws into" );
 		} else if ( s->baseLevel != 0 ) {
@@ -2823,9 +3059,15 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 			continue;
 		D.recs.push_back( std::move( e ) );
 	}
-	// every draw's buffers and GL's blocks into the exported copy (every run: GL may have written them this frame)
-	for ( const Part & p : parts )
-		g.copyNamedBufferSubData( GLuint( p.buf ), D.geo.gl, std::intptr_t( p.src ), std::intptr_t( p.at ), std::intptr_t( p.bytes ) );
+	// every draw's buffers and blocks into the copy (native: memcpy into mapped host-visible D.geo; hybrid: GL copy)
+	if ( native ) {
+		std::uint8_t * gp = static_cast<std::uint8_t *>( D.geo.ptr );
+		for ( const Part & p : parts )
+			std::memcpy( gp + p.at, static_cast<const std::uint8_t *>( p.cpuPtr ) + p.src, std::size_t( p.bytes ) );
+	} else {
+		for ( const Part & p : parts )
+			g.copyNamedBufferSubData( GLuint( p.buf ), D.geo.gl, std::intptr_t( p.src ), std::intptr_t( p.at ), std::intptr_t( p.bytes ) );
+	}
 	F.kind = P.kind;
 	F.w = r0.w;
 	F.h = r0.h;
@@ -2835,8 +3077,10 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 	std::sort( bufNames.begin(), bufNames.end() );
 	bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
 	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( F.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( F.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -2857,7 +3101,8 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 	D.recs.clear();  // recorded: twinRun's next run records its own draw
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; these draws are lost this frame
-	g.waitSemaphore( F.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( F.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
 	F.pending = true;
 	const double ms = nowMs() - t0;
 	S.runs += n;

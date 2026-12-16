@@ -272,6 +272,13 @@ bool aiWork( std::string & why )
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	v.vkBeginCommandBuffer( S.cmd, &bi );
+	const bool native = view().native;
+	if ( native ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+	}
 	VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
 	rbi.renderPass = S.pass;
 	rbi.framebuffer = S.fb;
@@ -288,19 +295,26 @@ bool aiWork( std::string & why )
 	v.vkCmdBindDescriptorSets( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &D.setsN[0], 0, nullptr );
 	v.vkCmdDraw( S.cmd, 6, 1, 0, 0 );
 	v.vkCmdEndRenderPass( S.cmd );
+	if ( native ) {
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_TRANSFER_READ_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+	}
 	if ( v.vkEndCommandBuffer( S.cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (the air inject) failed";
 		return false;
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &S.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the air inject) returned " + std::to_string( int( r ) );
@@ -326,7 +340,7 @@ std::string airInjectRefusal()
 	airinject::Ai & S = airinject::aiS();
 	if ( S.broken )
 		return S.brokenWhy;
-	if ( !vk().ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !vk().ok || ( !view().native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	return std::string();
 }
@@ -362,23 +376,38 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 	if ( r.wwDefs != airInjectKey( r.rt ) )  // the twin is one variant of GL's program: any other key stays on GL
 		return refuse( "GL's air program has the key \"" + r.wwDefs + "\", the " + ( r.rt ? "RT GI" : "default" ) + " twin's key is \""
 			+ airInjectKey( r.rt ) + "\"" );
+	const bool native = view().native;
 	const Shared * sh = sharedFind( r.tileKey );
-	if ( !sh || !sh->img || !sh->tex || sh->fmt != VK_FORMAT_R32G32_SFLOAT || sh->type != 0 )
+	if ( !sh || !sh->img || ( !native && !sh->tex ) || sh->fmt != VK_FORMAT_R32G32_SFLOAT || sh->type != 0 )
 		return refuse( "the air tile is not a shared RG32F 2D target" );
 	if ( sh->w != r.cols || sh->h != r.rows )
 		return refuse( "the air tile is " + std::to_string( sh->w ) + " x " + std::to_string( sh->h ) + ", the run's columns "
 			+ std::to_string( r.cols ) + " x " + std::to_string( r.rows ) );
 	const GLuint tileTex = sh->tex;
 	const WaterSlot * gb = nullptr;
-	for ( const WaterSlot & c : s.census.inputs )
-		if ( c.name == "volGbuf" )
-			gb = &c;
-	if ( !gb || !gb->tex )
-		return refuse( "volGbuf: nothing bound on its unit" );
-	if ( gb->tex == tileTex )
-		return refuse( "volGbuf: samples the tile it draws into" );
-	if ( gb->baseLevel != 0 )
-		return refuse( "volGbuf: a base level above 0" );
+	const AirNativeBind * gbNat = nullptr;
+	if ( native ) {
+		for ( const AirNativeBind & b : r.native.binds )
+			if ( b.name && std::strcmp( b.name, "volGbuf" ) == 0 )
+				gbNat = &b;
+		if ( !gbNat || !gbNat->key )
+			return refuse( "volGbuf: no native key bound" );
+		if ( gbNat->key == r.tileKey )
+			return refuse( "volGbuf: samples the tile it draws into" );
+		const Shared * gsh = sharedFind( gbNat->key );
+		if ( !gsh || !gsh->view )
+			return refuse( "volGbuf: native target not found" );
+	} else {
+		for ( const WaterSlot & c : s.census.inputs )
+			if ( c.name == "volGbuf" )
+				gb = &c;
+		if ( !gb || !gb->tex )
+			return refuse( "volGbuf: nothing bound on its unit" );
+		if ( gb->tex == tileTex )
+			return refuse( "volGbuf: samples the tile it draws into" );
+		if ( gb->baseLevel != 0 )
+			return refuse( "volGbuf: a base level above 0" );
+	}
 	const FxField * tab = r.rt ? kT_airinjectRtPs : kT_airinjectPs;
 	const int nTab = r.rt ? int( sizeof( kT_airinjectRtPs ) / sizeof( kT_airinjectRtPs[0] ) ) : int( sizeof( kT_airinjectPs ) / sizeof( kT_airinjectPs[0] ) );
 	const FxField * fDist = fieldOf( tab, nTab, "fogDistScale" );
@@ -388,7 +417,7 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 	if ( !fDist || !fZ || !fSize || !fDims || fDist->isInt || !fZ->isInt || !fSize->isInt || !fDims->isInt || fDims->words < 2 )
 		return breakOff( "the air inject's table has no fogDistScale / volGbufZ / volGbufSize / volDims of the read types" );
 	std::string w;
-	if ( !fxStatic( w ) || !aiStatic( w ) || !aiSems( w ) || !farlod::twinStatic( S.D[k], P, w ) || !farlodrun::twinPoolN( S.D[k], w )
+	if ( !fxStatic( w ) || !aiStatic( w ) || ( !native && !aiSems( w ) ) || !farlod::twinStatic( S.D[k], P, w ) || !farlodrun::twinPoolN( S.D[k], w )
 		|| !aiPipe( k, w ) )
 		return breakOff( w );
 	farlod::WaterDraw & D = S.D[k];
@@ -403,13 +432,27 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 	const VkDeviceSize need[2] = { kGlobalBytes, kShadowBytes };
 	const VkDeviceSize uboAt[2] = { 0, 512 };
 	bool uboHost[2] = {};
-	for ( int b = 0; b < 2; b++ ) {
-		const WaterUbo & u = *ubos[b];
-		uboHost[b] = !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 );
+	if ( native ) {
+		uboHost[0] = !r.native.globalUbo || !r.native.globalBytes;
+		uboHost[1] = !r.native.shadowUbo || !r.native.shadowBytes;
+	} else {
+		for ( int b = 0; b < 2; b++ ) {
+			const WaterUbo & u = *ubos[b];
+			uboHost[b] = !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 );
+		}
 	}
-	if ( !csmBuf( D.geo, 1024, true, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's blocks" )
+	if ( !csmBuf( D.geo, 1024, !native, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's blocks" )
 		|| !csmBuf( D.host, kHostBytes, false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's slice" ) )
 		return breakOff( w );
+	if ( native && D.geo.ptr ) {
+		std::memset( D.geo.ptr, 0, 1024 );
+		if ( !uboHost[0] )
+			std::memcpy( static_cast<std::uint8_t *>( D.geo.ptr ) + uboAt[0], r.native.globalUbo,
+				std::min<std::size_t>( r.native.globalBytes, std::size_t( need[0] ) ) );
+		if ( !uboHost[1] )
+			std::memcpy( static_cast<std::uint8_t *>( D.geo.ptr ) + uboAt[1], r.native.shadowUbo,
+				std::min<std::size_t>( r.native.shadowBytes, std::size_t( need[1] ) ) );
+	}
 	std::uint8_t * h = static_cast<std::uint8_t *>( D.host.ptr );
 	std::memset( h + kZeroAt, 0, std::size_t( kLooseAt - kZeroAt ) );
 	std::memcpy( h + kLooseAt, s.psLoose, std::size_t( P.psLoose ) );
@@ -465,7 +508,16 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 		if ( b.kind == 3 ) {
 			const bool mine = b.binding - 64 == kGbufBinding;
 			WaterSlot plain;
-			VkSampler sm = farlod::waterSampler( D, mine ? *gb : plain, b.compare, !mine, w );
+			if ( native && mine && gbNat ) {
+				plain.magF = gbNat->magF;
+				plain.minF = gbNat->minF;
+				for ( int m = 0; m < 3; m++ )
+					plain.wrap[m] = gbNat->wrap[m];
+				plain.cmpMode = gbNat->cmpMode;
+				plain.cmpFunc = gbNat->cmpFunc;
+				plain.levels = gbNat->levels;
+			}
+			VkSampler sm = farlod::waterSampler( D, ( !native && mine ) ? *gb : plain, b.compare, !mine, w );
 			if ( !sm )
 				return breakOff( w );
 			if ( b.compare && mine )
@@ -479,11 +531,16 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 			return breakOff( "the twin reads an image at b" + std::to_string( b.binding ) + " no census name maps" );
 		const std::uintptr_t key = keyBase + b.binding;
 		if ( b.kind == 2 ) {  // a texel buffer stage 0 never reads: a 16-byte zero one of the declared type
-			unsigned tb = 0, tt = 0;
 			const bool ints = std::strcmp( nm, "cellCluster" ) == 0 || std::strcmp( nm, "volClusters" ) == 0;  // Buffer<int4>: RGBA32I
-			if ( !farTexelBuffer( key, ints ? 0x8D82u : 0x8814u, 16u, tb, tt, w ) )
-				return refuse( std::string( nm ) + ": " + w );
-			bufNames.push_back( tb );
+			if ( native ) {
+				if ( !farTexelBufferNative( key, ints ? 0x8D82u : 0x8814u, 16u, w ) )
+					return refuse( std::string( nm ) + ": " + w );
+			} else {
+				unsigned tb = 0, tt = 0;
+				if ( !farTexelBuffer( key, ints ? 0x8D82u : 0x8814u, 16u, tb, tt, w ) )
+					return refuse( std::string( nm ) + ": " + w );
+				bufNames.push_back( tb );
+			}
 			tv[i] = farCards().bufs[key].view;
 			ty[i] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
 			continue;
@@ -492,7 +549,10 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 		if ( b.binding != kGbufBinding ) {
 			if ( b.dim == 3 && !( b.arrayed && D.zeroCubeView ) )
 				return refuse( std::string( nm ) + ": a cube input with no zero cube view" );
-			view = b.dim == 3 ? D.zeroCubeView : b.dim == 2 ? F.d3 : b.arrayed ? F.d2a : F.d2;
+			view = b.dim == 3 ? D.zeroCubeView : b.dim == 2 ? F.d3
+				: b.arrayed ? ( ( std::strcmp( nm, "csmMap" ) == 0 && D.zeroDepth2DArrView ) ? D.zeroDepth2DArrView : F.d2a ) : F.d2;
+		} else if ( native ) {
+			view = sharedFind( gbNat->key )->view;
 		} else if ( const std::uintptr_t sk = farSharedOf( gb->tex ) ) {
 			view = sharedFind( sk )->view;  // the shared depth: read in place
 			texNames.push_back( gb->tex );
@@ -541,19 +601,24 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 		ws.push_back( x );
 	}
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
-	for ( int b = 0; b < 2; b++ )
-		if ( !uboHost[b] )
-			g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), D.geo.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
-				std::intptr_t( std::min<long long>( ubos[b]->size, static_cast<long long>( need[b] ) ) ) );
+	if ( !native ) {
+		for ( int b = 0; b < 2; b++ )
+			if ( !uboHost[b] )
+				g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), D.geo.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
+					std::intptr_t( std::min<long long>( ubos[b]->size, static_cast<long long>( need[b] ) ) ) );
+	}
 	S.cur = k;
 	// GL's work so far signalled (the tile, the input, the copy; each name once) -> the worker's job -> GL waits
-	std::sort( texNames.begin(), texNames.end() );
-	texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-	std::sort( bufNames.begin(), bufNames.end() );
-	bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
-	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		std::sort( texNames.begin(), texNames.end() );
+		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+		std::sort( bufNames.begin(), bufNames.end() );
+		bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
+		lay.assign( texNames.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -573,7 +638,8 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the stage
-	g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

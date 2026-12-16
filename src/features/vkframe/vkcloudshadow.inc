@@ -241,9 +241,10 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 		return refuse( "rows outside the map" );
 	if ( !t.key )
 		return refuse( "no map key" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their shared twins)" );
 	const Shared * tgt = sharedFind( t.key );
 	if ( !tgt || !tgt->view || tgt->w != t.n || tgt->h != t.n )
@@ -254,17 +255,18 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 		F.pending = false;
 	}
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !csStatic( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !csStatic( w ) )
 		return breakOff( w );
 	FxNames names;
-	names.add( tgt->tex );
+	if ( !native )
+		names.add( tgt->tex );
 	VkImageView views[3 + 2 * kCloudShadowSheets] = {};
 	int smp[3 + 2 * kCloudShadowSheets] = {};
 	bool cacheTwins = false;
 	for ( int k = 0; k < 3 + 2 * kCloudShadowSheets; k++ ) {
 		FxTex x = k < 3 ? t.tex[k] : k < 3 + kCloudShadowSheets ? t.sheet[k - 3] : t.sheet2[k - 3 - kCloudShadowSheets];
 		smp[k] = x.sampler;
-		if ( k >= 3 && x.tex && !x.shared ) {
+		if ( !native && k >= 3 && x.tex && !x.shared ) {
 			const std::uintptr_t ck = objTexKey( x.tex, 0 );
 			const Shared * cs = ck ? farTwinFind( ck ) : nullptr;
 			if ( cs && cs->view ) {  // the texture cache's twin of this sheet: read in place, no copy
@@ -276,13 +278,13 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 				continue;
 			}
 		}
-		if ( !x.shared && x.tex )
+		if ( !native && !x.shared && x.tex )
 			x.shared = farSharedOf( x.tex );
 		if ( !fxSlot( x, views[k], names, S.copies, w ) )
 			return refuse( std::string( k < 3 ? "the cloud shadow's input " : "sheets: a layer texture with no cache twin (" )
 				+ std::to_string( k ) + ( k < 3 ? ": " : "): " ) + w );
 	}
-	if ( cacheTwins && !objTexFlush( w ) )
+	if ( !native && cacheTwins && !objTexFlush( w ) )
 		return refuse( "sheets: the texture cache's twins are not on the device: " + w );
 	if ( !fxFb( D.fb, D.pass, &tgt->view, 1, t.n, t.n ) )
 		return breakOff( "the cloud shadow's framebuffer over its map failed" );

@@ -66,4 +66,16 @@ bool wwCellSsrWaterTextures( Scene * scene, unsigned int & raw, unsigned int & f
 /*! Will this frame's reflections read those targets? The AO opaque pass then runs even with the AO row off. */
 bool wwCellSsrWantsTargets( Scene * scene );
 
+//! Native Vulkan (Wave 150D.3A): sharedTarget keys of this frame's SSR targets (zero GL).
+struct WwCellSsrNativeKeys
+{
+	std::uintptr_t sceneKey = 0;
+	std::uintptr_t emitKey = 0;
+	std::uintptr_t rawKey = 0;
+	std::uintptr_t finKey = 0;
+	std::uintptr_t prevKey = 0;
+	int w = 0, h = 0;
+};
+bool wwCellSsrNativeKeys( Scene * scene, WwCellSsrNativeKeys & out );
+
 #endif

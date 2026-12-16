@@ -26,4 +26,18 @@ void wwCellClusterUniforms( Scene * scene, const std::vector<float> * texels, in
 //! The last build's numbers, one line (also printed to stderr whenever they change).
 QString wwCellClusterEcho();
 
+//! Wave 150D.4: Zero-GL native cluster list build & farTexelBufferSetNative upload
+struct WwCellClusterNative
+{
+	std::uintptr_t bufKey = 0;
+	bool on = false;
+	float dims[4] = {};
+	float origin[2] = {};
+	float depth[4] = {};
+	float log[2] = {};
+	int base = 0;
+};
+bool wwCellClusterNativeUpdate( Scene * scene, WwCellClusterNative & out );
+std::uintptr_t wwCellClusterNativeUpdate( Scene * scene, bool & outOn );
+
 #endif // WW_CELLCLUSTERGL_H

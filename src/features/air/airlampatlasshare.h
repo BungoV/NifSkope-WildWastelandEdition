@@ -35,6 +35,15 @@ inline int & airAtlasRed()
 template <class Fn>
 void airAtlasRelease( Fn * fn, std::uintptr_t key, unsigned & tex, unsigned & fbo, AirAtlasShare & sh )
 {
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( sh.shared && WwVkPresent::sharedTargetIs( key, 0 ) )
+			WwVkPresent::sharedTargetDrop( key );
+		tex = 0;
+		fbo = 0;
+		sh.shared = false;
+		sh.size = 0;
+		return;
+	}
 	if ( fbo )
 		fn->glDeleteFramebuffers( 1, &fbo );
 	fbo = 0;
@@ -57,6 +66,22 @@ void airAtlasRelease( Fn * fn, std::uintptr_t key, unsigned & tex, unsigned & fb
 template <class Fn>
 int airAtlasEnsure( Fn * fn, std::uintptr_t key, int size, bool want, unsigned & tex, unsigned & fbo, bool & fboOk, AirAtlasShare & sh )
 {
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( sh.shared && sh.size == size && WwVkPresent::sharedTargetIs( key, 0 ) )
+			return 0;
+		std::string why;
+		if ( WwVkPresent::sharedTargetNative( key, 0, size, size, 1, 0x81A5u /* GL_DEPTH_COMPONENT16 */, why ) ) {
+			sh.shared = true;
+			sh.size = size;
+			sh.why.clear();
+			fboOk = true;
+			return 1;
+		}
+		sh.refused = true;
+		sh.why = why;
+		fboOk = false;
+		return 0;
+	}
 	if ( !want )
 		sh.refused = false;
 	const bool wantS = want && !sh.refused;

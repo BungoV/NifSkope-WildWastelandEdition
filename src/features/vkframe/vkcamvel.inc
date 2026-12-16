@@ -291,14 +291,17 @@ bool cvWork( std::string & why )
 		return false;
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const bool native = view().native;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (camvel) returned " + std::to_string( int( r ) );
@@ -350,7 +353,8 @@ static std::string cvRefusalHeld( camvel::CvState & S )
 {
 	if ( S.broken )
 		return S.brokenWhy;
-	if ( !vk().ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !vk().ok || ( !native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	return std::string();
 }
@@ -384,9 +388,10 @@ bool camVelRun( const CamVelRun & r, std::string & why )
 	if ( const std::string no = cvRefusalHeld( S ); !no.empty() )
 		return refuse( no );
 	// the targets: the owner's shared g.vel / g.depth at the pass's size
+	const bool native = view().native;
 	const Shared * tv = sharedFind( r.velKey );
 	const Shared * td = sharedFind( r.depthKey );
-	if ( !tv || !tv->tex || tv->fmt != VK_FORMAT_R16G16_SFLOAT || !td || !td->tex || !td->view )
+	if ( !tv || ( !native && !tv->tex ) || !tv->view || tv->fmt != VK_FORMAT_R16G16_SFLOAT || !td || ( !native && !td->tex ) || !td->view )
 		return refuse( "the TAA inputs' targets are not shared (RG16F, depth)" );
 	if ( tv->w != r.w || tv->h != r.h || td->w != r.w || td->h != r.h || tv->samples != 1 || td->samples != 1 )
 		return refuse( "the shared targets are not the pass's size" );
@@ -394,7 +399,7 @@ bool camVelRun( const CamVelRun & r, std::string & why )
 		&& td->fmt != VK_FORMAT_D32_SFLOAT )
 		return refuse( "the depth target's format " + std::to_string( int( td->fmt ) ) + " is not a depth format camvel reads" );
 	std::string w;
-	if ( !fxStatic( w ) || !cvStatic( w ) || !cvSems( w ) )
+	if ( !fxStatic( w ) || !cvStatic( w ) || ( !native && !cvSems( w ) ) )
 		return breakOff( w );
 	// the last crossing is done before its command buffer, set, block and quad are written again
 	if ( std::string fw; !fenceDone( S.fence, S.pending, "camvel", fw ) )
@@ -435,14 +440,17 @@ bool camVelRun( const CamVelRun & r, std::string & why )
 	ws[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	ws[2].pImageInfo = &ii[1];
 	v.vkUpdateDescriptorSets( v.dev, 3, ws, 0, nullptr );
-	// GL's step 1 (the blitted depth, the cleared vel) signalled -> the worker's job -> GL waits
+	// GL's step 1 (the blitted depth, the cleared vel) signalled -> the worker's job -> GL waits (native: zero GL semaphores)
 	GLuint texNames[2] = { std::min( tv->tex, td->tex ), std::max( tv->tex, td->tex ) };
 	const GLenum lay[2] = { kLayoutGeneral, kLayoutGeneral };
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, 2, texNames, lay );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, 2, texNames, lay );
+		g.flush();
+	}
 	if ( !opWorkerRun( cvWork, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the quad
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, 2, texNames, lay );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, 2, texNames, lay );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

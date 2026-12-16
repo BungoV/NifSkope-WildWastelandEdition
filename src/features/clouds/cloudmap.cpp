@@ -159,7 +159,10 @@ void say( CmState & s, const QString & line )
 
 void drop( Scene * scene, CmState & s )
 {
-	if ( scene && scene->renderer ) {
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( s.tgt.shared && WwVkPresent::sharedTargetIs( mapKey(), 0 ) )
+			WwVkPresent::sharedTargetDrop( mapKey() );
+	} else if ( scene && scene->renderer ) {
 		auto fn = scene->renderer->fn;
 		if ( s.tgt.shared )
 			WwVkPresent::sharedTargetDrop( mapKey() );	// lane VKCLOUD10: never glDeleteTextures on a shared name
@@ -708,6 +711,12 @@ const WwCloudMap & wwCloudMap()
 	return cs().map;
 }
 
+std::uintptr_t wwCloudMapNativeKey()
+{
+	const CmState & s = cs();
+	return ( WwVkPresent::viewIsNative() && s.map.valid && s.tgt.shared ) ? mapKey() : 0;
+}
+
 const WwCloudMap & wwCloudMapUpdate( Scene * scene )
 {
 	CmState & s = cs();
@@ -735,7 +744,8 @@ const WwCloudMap & wwCloudMapUpdate( Scene * scene )
 			}
 		}
 	} slow( s );
-	if ( !s.tier || !scene || !scene->renderer ) {
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !s.tier || !scene || ( !native && !scene->renderer ) ) {
 		if ( s.map.valid || s.map.tex )
 			drop( scene, s );
 		say( s, QStringLiteral( "off" ) );
@@ -948,25 +958,45 @@ const WwCloudMap & wwCloudMapUpdate( Scene * scene )
 			double at;
 			~BuildMark() { sl.build = sl.now() - at; }
 		} buildMark{ slow, buildAt };
-		Renderer * r = scene->renderer;
-		auto fn = r->fn;
-		while ( fn->glGetError() != GL_NO_ERROR ) {
+		bool ok = false;
+		if ( native ) {
+			bool remade = false;
+			ok = WwCloudInShare::ensureMapNative( s.tgt, s.texSize, mapKey(), n, 0x8058u /* GL_RGBA8 */, remade );
+			if ( ok ) {
+				const std::uint8_t r8 = std::uint8_t( std::clamp( shown[0].coverage, 0.0f, 1.0f ) * 255.0f + 0.5f );
+				const std::uint8_t g8 = std::uint8_t( std::clamp( shown[1].coverage, 0.0f, 1.0f ) * 255.0f + 0.5f );
+				const std::uint8_t b8 = std::uint8_t( std::clamp( shown[0].sheet, 0.0f, 1.0f ) * 255.0f + 0.5f );
+				const std::uint8_t a8 = std::uint8_t( std::clamp( shown[2].coverage, 0.0f, 1.0f ) * 255.0f + 0.5f );
+				const std::uint32_t px = std::uint32_t( r8 ) | ( std::uint32_t( g8 ) << 8 ) | ( std::uint32_t( b8 ) << 16 ) | ( std::uint32_t( a8 ) << 24 );
+				std::vector<std::uint32_t> fill( std::size_t( n ) * std::size_t( n ), px );
+				std::string upWhy;
+				ok = WwVkPresent::sharedUploadNative( mapKey(), fill.data(), fill.size() * 4u, 0, -1, false, upWhy );
+				if ( !ok )
+					why = QString::fromStdString( upWhy );
+			} else {
+				why = QStringLiteral( "native cloud map target refused" );
+			}
+		} else {
+			Renderer * r = scene->renderer;
+			auto fn = r->fn;
+			while ( fn->glGetError() != GL_NO_ERROR ) {
+			}
+			if ( !s.q[0] )
+				fn->glGenQueries( 4, s.q );
+			s.builds++;
+			timeRead( fn, s, 1 - s.cur2, false );
+			timeRead( fn, s, s.cur2, true );
+			fn->glQueryCounter( s.q[s.cur2 * 2], kTimestamp );
+			SavedGl g;
+			g.save( fn );
+			ok = buildMap( scene, s, ds, w, shown, n, redMax, &why );
+			if ( ok )
+				echo( fn, s );
+			g.restore( fn );
+			fn->glQueryCounter( s.q[s.cur2 * 2 + 1], kTimestamp );
+			s.pending[s.cur2] = true;
+			s.cur2 = 1 - s.cur2;
 		}
-		if ( !s.q[0] )
-			fn->glGenQueries( 4, s.q );
-		s.builds++;
-		timeRead( fn, s, 1 - s.cur2, false );
-		timeRead( fn, s, s.cur2, true );
-		fn->glQueryCounter( s.q[s.cur2 * 2], kTimestamp );
-		SavedGl g;
-		g.save( fn );
-		const bool ok = buildMap( scene, s, ds, w, shown, n, redMax, &why );
-		if ( ok )
-			echo( fn, s );
-		g.restore( fn );
-		fn->glQueryCounter( s.q[s.cur2 * 2 + 1], kTimestamp );
-		s.pending[s.cur2] = true;
-		s.cur2 = 1 - s.cur2;
 		if ( !ok ) {
 			drop( scene, s );
 			say( s, QStringLiteral( "refused(%1)" ).arg( why ) );
@@ -1026,6 +1056,7 @@ const WwCloudMap & wwCloudMapUpdate( Scene * scene )
 			+ QStringLiteral( " density=low %1 mid %2" ).arg( double( m.band[0].density ), 0, 'f', 2 )
 				.arg( double( m.band[1].density ), 0, 'f', 2 ) );
 	}
-	show( scene, s );
+	if ( !native )
+		show( scene, s );
 	return m;
 }

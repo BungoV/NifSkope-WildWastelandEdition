@@ -492,7 +492,8 @@ bool csmShare( NifSkopeOpenGLContext::GLFunctions * fn, unsigned int & tex, bool
 	std::string & why )
 {
 	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &tex );
-	if ( shared && ( !wanted || !WwVkPresent::sharedTargetIs( key, tex ) ) ) {
+	const bool native = WwVkPresent::viewIsNative();
+	if ( shared && ( !wanted || !WwVkPresent::sharedTargetIs( key, native ? 0u : tex ) ) ) {
 		if ( !wanted )
 			WwVkPresent::sharedTargetDrop( key );
 		tex = 0;
@@ -502,6 +503,22 @@ bool csmShare( NifSkopeOpenGLContext::GLFunctions * fn, unsigned int & tex, bool
 	}
 	if ( !wanted || ( shared && texMap == map ) )
 		return false;
+	if ( native ) {
+		if ( !WwVkPresent::sharedTargetNative( key, 2, map, map, kCascades, GL_DEPTH_COMPONENT16, why ) ) {
+			if ( shared ) {
+				WwVkPresent::sharedTargetDrop( key );
+				tex = 0;
+				shared = false;
+				texMap = 0;
+			}
+			return true;
+		}
+		tex = 0;
+		shared = true;
+		texMap = map;
+		why.clear();
+		return true;
+	}
 	unsigned int t = 0;
 	if ( !WwVkPresent::sharedTarget( key, 2, map, map, kCascades, GL_DEPTH_COMPONENT16, t, why ) || !t ) {
 		if ( shared ) {
@@ -1007,7 +1024,8 @@ static void atSampler( NifSkopeOpenGLContext::GLFunctions * fn )
 static void sunShadowPassImpl( Scene * scene )
 {
 	CsmState & s = cs();
-	if ( !scene || !scene->renderer )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || ( !native && !scene->renderer ) )
 		return;
 	if ( scene->selecting )
 		return;	// the pick render: nothing receives, keep the last fit for the echo
@@ -1026,8 +1044,18 @@ static void sunShadowPassImpl( Scene * scene )
 	}
 	Renderer * r = scene->renderer;
 	// lane MOTION1: the fit reads the UNJITTERED projection, so the temporal AA's sub-pixel jitter never moves a cascade
-	const auto & Pg = r->globalUniforms->projectionMatrix;
-	FloatVector4 Pfit[4] = { Pg[0], Pg[1], Pg[2], Pg[3] };
+	FloatVector4 Pfit[4];
+	if ( native ) {
+		const FloatVector4 * pm = scene->activeProjection();
+		if ( !pm )
+			return;
+		for ( int c = 0; c < 4; c++ )
+			Pfit[c] = pm[c];
+	} else {
+		const auto & Pg = r->globalUniforms->projectionMatrix;
+		for ( int c = 0; c < 4; c++ )
+			Pfit[c] = Pg[c];
+	}
 	Matrix4 Pu;
 	if ( wwGameTaaUnjittered( Pu ) ) {
 		const float * u = Pu.data();	// column-major, as uploaded
@@ -1150,6 +1178,132 @@ static void sunShadowPassImpl( Scene * scene )
 		const double hi = std::max( c.zf, ( i < 2 ? s.split[i] : s.D ) + s.blend );
 		const double pad = 32.0 * c.texel;
 		wwCellCullCasterSlab( i, !red( "onecascade" ) && c.texel > 0.0, float( ( lo - pad ) * s.sc ), float( ( hi + pad ) * s.sc ) );
+	}
+
+	if ( native ) {
+		std::string vkWhy;
+		csmShare( nullptr, s.tex, s.shared, s.texMap, s.map, true, true, vkWhy );
+		if ( !s.shared ) {
+			s.last = QStringLiteral( "refused(native D16 target: %1)" ).arg( QString::fromStdString( vkWhy ) );
+			return;
+		}
+		const WwCellLighting * sunCell = scene->nifModel ? wwCellLightsFor( scene->nifModel ) : nullptr;
+		const bool sunlitInt = sunCell && sunCell->interior && wwCellSunlitNow( sunCell );
+		const bool bothFaces = sunlitInt ? !( wwIntSkyRed() & 4 ) : !red( "onesided" );
+		const bool decalsPass = sunlitInt ? !( wwIntSkyRed() & 8 ) : !red( "decalscast" );
+		s.bothFaces = bothFaces;
+		const bool noBias = red( "nobias" );
+
+		std::vector<WwVkPresent::CsmMesh> meshes;
+		std::vector<float> mats;
+		std::vector<std::uint32_t> mdrawsByCasc[kCascades][2]; // [cascade][0=culled, 1=twoSided]
+		std::vector<std::uint32_t> cullRanges;
+		std::uint64_t totalTris = 0;
+		const int nC = std::clamp( s.nCasc, 1, kCascades );
+
+		for ( Node * node : scene->nodes.list() ) {
+			const Shape * sh = dynamic_cast<const Shape *>( node );
+			if ( !sh || !sh->isVisible() || !sh->wwCastsSunShadow() )
+				continue;
+			if ( wwShadowPreviewDrops( scene, sh ) )
+				continue;
+			if ( !red( "watercasts" ) && wwCellWaterIsShape( scene->nifModel, sh->id() ) )
+				continue;
+			if ( sh->wwFarInstData() || sh->verts.isEmpty() || sh->triangles.isEmpty() )
+				continue;
+			if ( decalsPass && sh->wwSurfaceDecal() )
+				continue;
+			// Skip alpha-tested panes/cards in opaque depth-only native CSM so glass windows never cast solid shadows
+			if ( sh->wwDrawAlpha( "sun" ).test )
+				continue;
+
+			const std::uint32_t meshIdx = std::uint32_t( meshes.size() );
+			const std::uint32_t matIdx = meshIdx;
+			const Matrix4 mv = sh->viewTrans().toMatrix4();
+			bool anyCasc = false;
+			const int sideIdx = ( bothFaces || sh->wwDoubleSided() ) ? 1 : 0;
+			const std::int64_t nTris = std::int64_t( sh->triangles.size() );
+			for ( int i = 0; i < nC; i++ ) {
+				cullRanges.clear();
+				const bool culled = wwCellCullCaster( scene, sh, sh->id(), i, s.c[i].clipFromView, cullRanges );
+				if ( culled && cullRanges.empty() )
+					continue;
+				anyCasc = true;
+				auto & dst = mdrawsByCasc[i][sideIdx];
+				if ( culled ) {
+					for ( std::size_t k = 0; k + 1 < cullRanges.size(); k += 2 ) {
+						if ( cullRanges[k + 1] == 0u )
+							continue;
+						dst.push_back( meshIdx );
+						dst.push_back( matIdx );
+						dst.push_back( cullRanges[k] * 3u );
+						dst.push_back( cullRanges[k + 1] * 3u );
+					}
+				} else {
+					dst.push_back( meshIdx );
+					dst.push_back( matIdx );
+					dst.push_back( 0u );
+					dst.push_back( std::uint32_t( nTris * 3 ) );
+				}
+			}
+			if ( !anyCasc )
+				continue;
+			WwVkPresent::CsmMesh m;
+			m.key = reinterpret_cast<std::uintptr_t>( sh );
+			m.gen = sh->wwDataGen + 1u;
+			m.pos = &( sh->verts.constData()[0][0] );
+			m.verts = std::uint32_t( sh->verts.size() );
+			m.idx = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+			m.indices = std::uint32_t( sh->triangles.size() * 3 );
+			meshes.push_back( m );
+			mats.insert( mats.end(), mv.data(), mv.data() + 16 );
+			totalTris += std::uint64_t( sh->triangles.size() );
+		}
+
+		std::vector<std::uint32_t> flatMDraws;
+		WwVkPresent::CsmRun run;
+		run.map = s.map;
+		run.layers = kCascades;
+		run.key[0] = reinterpret_cast<std::uintptr_t>( &s.tex );
+		run.clearDepth = true;
+		for ( int i = 0; i < nC; i++ ) {
+			const Cascade & c = s.c[i];
+			for ( int side = 0; side < 2; side++ ) {
+				const auto & src = mdrawsByCasc[i][side];
+				if ( src.empty() )
+					continue;
+				WwVkPresent::CsmDraw d;
+				d.target = 0;
+				d.layer = i;
+				d.vw = c.vw;
+				d.vh = c.vh;
+				std::memcpy( d.clip, c.clipFromView, sizeof( d.clip ) );
+				d.unit = noBias ? 0.0f : s.unitBias;
+				d.slope = noBias ? 0.0f : s.slopeBias;
+				d.clamp = 0.0f;
+				d.cull = ( side == 0 );
+				d.mesh = true;
+				d.first = std::uint32_t( flatMDraws.size() / 4 );
+				d.n = std::uint32_t( src.size() / 4 );
+				flatMDraws.insert( flatMDraws.end(), src.begin(), src.end() );
+				run.d.push_back( d );
+			}
+		}
+		run.mats = mats.data();
+		run.nMats = mats.size() / 16;
+		run.meshes = meshes.data();
+		run.nMeshes = meshes.size();
+		run.mdraws = flatMDraws.data();
+		run.nMDraws = flatMDraws.size() / 4;
+		s.casters = int( meshes.size() );
+		s.tris = int( std::min<std::uint64_t>( totalTris, 2000000000ull ) );
+		if ( WwVkPresent::csmRun( run, vkWhy ) ) {
+			s.valid = true;
+			s.last = QStringLiteral( "native-vk" );
+		} else {
+			s.last = QStringLiteral( "refused(native csmRun: %1)" ).arg( QString::fromStdString( vkWhy ) );
+		}
+		return;
 	}
 
 	// the casters
@@ -2872,4 +3026,40 @@ QString wwSunShadowSummary()
 		.arg( s.probe ).arg( s.force < 0.0f ? QStringLiteral( "off" ) : QString::number( double( s.force ) ) )
 		.arg( s.reds.isEmpty() ? QStringLiteral( "none" ) : s.reds.join( QChar( '+' ) ) );
 	return o;
+}
+
+bool wwSunShadowNativeState( Scene * scene, WwSunShadowNative & out )
+{
+	out = WwSunShadowNative {};
+	if ( !scene )
+		return false;
+	const CsmState & s = cs();
+	static CsmFrameBlock sNativeBlock {};
+	std::memset( &sNativeBlock, 0, sizeof( sNativeBlock ) );
+	if ( s.valid && s.shared ) {
+		const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &s.tex );
+		if ( WwVkPresent::sharedTargetIs( key, 0u ) ) {
+			out.csmOn = true;
+			out.csmMapKey = key;
+			out.ussOn = false;  // CSM1 PCF3x3 reads wwShadowFrame (b1) + csmMap directly
+			out.ussCsmOn = true;
+			const bool nobias = red( "nobias" );
+			const float offA = nobias ? 0.0f : red( "bigbias" ) ? 600.0f : kOffsetA;
+			const float offB = nobias ? 0.0f : red( "bigbias" ) ? 600.0f : kOffsetB;
+			for ( int i = 0; i < kCascades; i++ ) {
+				std::memcpy( sNativeBlock.mat + 16 * i, s.c[i].uvdFromView, sizeof( float ) * 16 );
+				sNativeBlock.invRange[i] = float( 1.0 / ( s.c[i].far - kNear ) );
+			}
+			sNativeBlock.force = s.force;
+			const float params[4] = { float( 1.0 / s.sc ), float( s.D ), float( s.map ), float( s.blend ) };
+			const float split[4] = { float( s.split[0] ), float( s.split[1] ), offA, offB };
+			std::memcpy( sNativeBlock.params, params, sizeof( params ) );
+			std::memcpy( sNativeBlock.split, split, sizeof( split ) );
+			sNativeBlock.probe = s.probe;
+			sNativeBlock.red = redBits();
+			out.shadowFrameUbo = &sNativeBlock;
+			out.shadowFrameBytes = sizeof( sNativeBlock );
+		}
+	}
+	return out.csmOn;
 }

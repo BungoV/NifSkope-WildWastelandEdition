@@ -29,6 +29,7 @@
 
 #include "features/clouds/cloudshadowslice.h"	// lane PERFFIX3: the time-sliced rebuild
 #include "features/vkframe/vkcloudshadow.h"	// lane VKCLOUD3: the map's rows on the Vulkan view
+#include "features/vkframe/vkairinject.h"	// Wave 150D.3B: FxNativePack for zero-GL native b31 packing
 
 #include <chrono>
 #include <string>
@@ -731,10 +732,43 @@ bool wwCloudShadowPinned()
 
 bool wwCloudShadowValid()
 {
-	if ( cs().tier <= 0 || !g_last )
+	if ( cs().tier <= 0 )
+		return false;
+	if ( WwVkPresent::viewIsNative() ) {
+		auto it = gpus().constFind( nullptr );
+		return it != gpus().constEnd() && it->valid;
+	}
+	if ( !g_last )
 		return false;
 	auto it = gpus().constFind( g_last );
 	return it != gpus().constEnd() && it->valid;
+}
+
+std::uintptr_t wwCloudShadowNativeKey()
+{
+	if ( !WwVkPresent::viewIsNative() || cs().tier <= 0 )
+		return 0;
+	auto it = gpus().constFind( nullptr );
+	return ( it != gpus().constEnd() && it->valid && it->sh ) ? it->key : 0;
+}
+
+bool wwCloudShadowNativeParams( Scene * scene, float cloudFromView[16], float cloudFar[4], bool volume, float airAmb )
+{
+	if ( !WwVkPresent::viewIsNative() || !scene || cs().tier <= 0 || ( volume && red( "noinject" ) ) )
+		return false;
+	auto it = gpus().constFind( nullptr );
+	if ( it == gpus().constEnd() || !it->valid || !it->sh || !it->key )
+		return false;
+	double wfv[16], cfv[16];
+	worldFromView( scene->view, wfv );
+	M::mul( it->lightFromWorld, wfv, cfv );
+	for ( int i = 0; i < 16; i++ )
+		cloudFromView[i] = float( cfv[i] );
+	cloudFar[0] = it->far[0];
+	cloudFar[1] = it->far[1];
+	cloudFar[2] = it->far[2];
+	cloudFar[3] = airAmb;
+	return true;
 }
 
 float wwCloudShadowGiFactor()
@@ -798,7 +832,122 @@ struct CsSlowParts
 void wwCloudShadowPass( Scene * scene )
 {
 	CsState & s = cs();
-	if ( !scene || !scene->renderer || scene->selecting )
+	if ( !scene || scene->selecting )
+		return;
+	if ( WwVkPresent::viewIsNative() ) {
+		CsGpu & g = gpus()[nullptr];
+		auto offN = [&]( const QString & why ) {
+			g.valid = false;
+			s.gi.store( 1.0f );
+			status( s, why );
+		};
+		if ( s.tier <= 0 )
+			return offN( QStringLiteral( "off" ) );
+		if ( !wwLookdevActive() )
+			return offN( QStringLiteral( "refused(no weather-lit view)" ) );
+		const WwCellLighting * cl = wwCellLightsFor( scene->nifModel );
+		if ( cl && cl->interior && !( wwCellSunlitNow( cl ) && wwCellSkyLitNow( cl ) ) )
+			return offN( QStringLiteral( "refused(interior)" ) );
+		float sunTo[3], disc[3];
+		wwLookdevShadowLight( sunTo, disc );
+		if ( disc[2] <= 0.0f )
+			return offN( QStringLiteral( "refused(the light is under the horizon)" ) );
+		const WwCloudMap & m = wwCloudMapUpdate( scene );
+		const std::uintptr_t mapK = wwCloudMapNativeKey();
+		if ( !m.valid || !mapK )
+			return offN( QStringLiteral( "refused(needs the Cloud Map row)" ) );
+		const Preset & pr = preset( s.tier );
+		const bool redV = red( "vertical" ), every = red( "everyframe" );
+		g.frame++;
+		const M::Basis b = M::basis( sunTo, redV );
+		double wfv[16];
+		worldFromView( scene->view, wfv );
+		const double eyeW[3] = { wfv[12], wfv[13], wfv[14] };
+		const double unitKm = double( WwAtmoMath::kUnitKm );
+		const double eyeKm[3] = { eyeW[0] * unitKm, eyeW[1] * unitKm, eyeW[2] * unitKm };
+		const double extKm = m.halfExtent > 0.0f ? 2.0 * double( m.halfExtent ) * unitKm : 48.0;
+		const M::Fit f = M::fit( eyeKm, extKm, pr.size, b );
+		if ( !g.key )
+			g.key = reinterpret_cast<std::uintptr_t>( new char );
+		std::string vkWhy;
+		if ( g.size != pr.size || !g.sh || !WwVkPresent::sharedTargetIs( g.key, 0 ) ) {
+			if ( !WwVkPresent::sharedTargetNative( g.key, 0, pr.size, pr.size, 1, 0x881Au /* GL_RGBA16F */, vkWhy, 1 ) )
+				return offN( QStringLiteral( "refused(%1)" ).arg( QString::fromStdString( vkWhy ) ) );
+			g.size = pr.size;
+			g.sh = true;
+			g.valid = false;
+		}
+		const LawIn law = lawIn();
+		const int mode = red( "beer" ) ? 2 : 3;
+		const bool moved = f.a0 != g.fit.a0 || f.b0 != g.fit.b0 || f.extentKm != g.fit.extentKm || M::angleDeg( b.s, g.basis.s ) > 0.25;
+		if ( every || !g.valid || moved || g.mode != mode ) {
+			g.basis = b;
+			g.fit = f;
+			g.mode = mode;
+			g.redVertical = redV;
+			M::lightFromWorld( b, f, unitKm, g.lightFromWorld );
+			WwVkPresent::CloudShadowRun t;
+			t.n = pr.size;
+			t.row0 = 0;
+			t.rows = pr.size;
+			t.key = g.key;
+			t.tex[2].type = 0;
+			t.tex[2].shared = mapK;
+			t.tex[2].sampler = WwVkPresent::kFxLinearClamp;
+			WwVkPresent::FxNativePack pk( WwVkPresent::kT_cloudshadow, int( std::size( WwVkPresent::kT_cloudshadow ) ), t.loose, sizeof( t.loose ) );
+			const float uk = float( unitKm );
+			const float baseKm[3] = { m.band[0].baseZ * uk, m.band[1].baseZ * uk, m.band[2].baseZ * uk };
+			const float topKm[3] = { m.band[0].topZ * uk, m.band[1].topZ * uk, m.band[2].topZ * uk };
+			const float dens[3] = { m.band[0].layers > 0 ? m.band[0].density : 0.0f, m.band[1].layers > 0 ? m.band[1].density : 0.0f,
+				m.band[2].layers > 0 ? m.band[2].density : 0.0f };
+			const float cov[3] = { m.band[0].coverage, m.band[1].coverage, m.band[2].coverage };
+			const float rect[4] = { m.centerX * uk, m.centerY * uk, m.halfExtent * uk, m.band[0].coverK };
+			const float e1[3] = { float( b.e1[0] ), float( b.e1[1] ), float( b.e1[2] ) };
+			const float e2[3] = { float( b.e2[0] ), float( b.e2[1] ), float( b.e2[2] ) };
+			const float sv[3] = { float( b.s[0] ), float( b.s[1] ), float( b.s[2] ) };
+			const float fitV[4] = { float( f.a0 ), float( f.b0 ), float( f.extentKm ), float( f.texelKm() ) };
+			const float szV[2] = { float( pr.size ), float( pr.size ) };
+			const float fsV[3] = { law.opacity, law.strength, WwCloudFusionLaw::kSheetThinKm };
+			pk.setFv( "cvBands.baseKm", baseKm, 3 );
+			pk.setFv( "cvBands.topKm", topKm, 3 );
+			pk.setFv( "cvBands.density", dens, 3 );
+			pk.setFv( "cvBands.coverage", cov, 3 );
+			pk.setF( "cvBands.sheet", m.band[0].sheet );
+			pk.setFv( "cvBands.mapRect", rect, 4 );
+			pk.setFv( "csE1", e1, 3 );
+			pk.setFv( "csE2", e2, 3 );
+			pk.setFv( "csS", sv, 3 );
+			pk.setFv( "csFit", fitV, 4 );
+			pk.setFv( "csSize", szV, 2 );
+			pk.setI( "csMode", mode );
+			pk.setI( "csSteps", pr.steps );
+			pk.setFv( "csFs", fsV, 3 );
+			pk.setI( "csSheetN", 0 );
+			pk.setF( "csUnitKm", uk );
+			if ( !WwVkPresent::cloudShadowRun( t, vkWhy ) )
+				return offN( QStringLiteral( "refused(%1)" ).arg( QString::fromStdString( vkWhy ) ) );
+			g.valid = true;
+			g.builds++;
+		}
+		const float cov2[2] = { m.band[0].coverage, m.band[1].coverage };
+		const float thick2[2] = { std::max( m.band[0].topZ - m.band[0].baseZ, 0.0f ) * WwAtmoMath::kUnitKm,
+			std::max( m.band[1].topZ - m.band[1].baseZ, 0.0f ) * WwAtmoMath::kUnitKm };
+		const float dens2[2] = { m.band[0].layers > 0 ? m.band[0].density : 0.0f, m.band[1].layers > 0 ? m.band[1].density : 0.0f };
+		g.far[0] = float( M::bandFarT( cov2, thick2, dens2, g.basis.s[2], kSigma ) );
+		if ( mode == 3 ) {
+			float kept = 1.0f;
+			for ( int i = 0; i < 2; i++ )
+				if ( dens2[i] > 0.0f && thick2[i] > 0.0f )
+					kept *= 1.0f - std::clamp( cov2[i], 0.0f, 1.0f );
+			g.far[0] = WwCloudFusionLaw::mask( kept, law.opacity, law.strength );
+		}
+		g.far[1] = 0.1f;
+		g.far[2] = pr.tail ? 1.0f : 0.0f;
+		status( s, QStringLiteral( "on(native-vk,tier=%1,size=%2,far_t=%3)" ).arg( QLatin1StringView( tierName( s.tier ) ) )
+			.arg( pr.size ).arg( double( g.far[0] ), 0, 'f', 3 ) );
+		return;
+	}
+	if ( !scene->renderer )
 		return;
 	CsSlowParts slow;	// R7-5
 	Renderer * r = scene->renderer;
@@ -1107,7 +1256,7 @@ void wwCloudShadowPass( Scene * scene )
 
 void wwCloudShadowUniforms( Scene * scene, NifSkopeOpenGLContext::Program * prog, bool volume, float airAmb )
 {
-	if ( !scene || !scene->renderer || !prog || prog->uniLocation( "ussCloudOn" ) < 0 )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || !prog || prog->uniLocation( "ussCloudOn" ) < 0 )
 		return;
 	Renderer * r = scene->renderer;
 	auto it = gpus().find( r );

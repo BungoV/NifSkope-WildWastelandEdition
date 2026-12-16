@@ -295,9 +295,10 @@ bool cloudMapRun( const CloudMapRun & t, std::string & why )
 		return refuse( "no map key" );
 	if ( t.verts.size() > size_t( kCloudMapVerts ) * 9 || t.idx.size() > size_t( kCloudMapIndices ) )
 		return refuse( "the layers' meshes are past the vertex buffer" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their shared twins)" );
 	const Shared * tgt = sharedFind( t.key );
 	if ( !tgt || !tgt->view || tgt->w != t.n || tgt->h != t.n || tgt->fmt != VK_FORMAT_R8G8B8A8_UNORM )
@@ -308,10 +309,11 @@ bool cloudMapRun( const CloudMapRun & t, std::string & why )
 		F.pending = false;
 	}
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !cmStatic( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !cmStatic( w ) )
 		return breakOff( w );
 	FxNames names;
-	names.add( tgt->tex );
+	if ( !native )
+		names.add( tgt->tex );
 	VkImageView views[kCloudMapLayers][2] = {};
 	int smp[kCloudMapLayers][2] = {};
 	bool cacheTwins = false;
@@ -322,7 +324,7 @@ bool cloudMapRun( const CloudMapRun & t, std::string & why )
 		for ( int s = 0; s < 2; s++ ) {
 			FxTex x = s ? l.tex2 : l.tex;
 			smp[k][s] = x.sampler;
-			if ( x.tex && !x.shared ) {
+			if ( !native && x.tex && !x.shared ) {
 				const std::uintptr_t ck = objTexKey( x.tex, 0 );
 				const Shared * cs = ck ? farTwinFind( ck ) : nullptr;
 				if ( cs && cs->view ) {  // the texture cache's twin of this layer texture: read in place, no copy
@@ -346,9 +348,9 @@ bool cloudMapRun( const CloudMapRun & t, std::string & why )
 		D.firstIndex[k] = l.firstIndex;
 		D.nIdx[k] = l.nIdx;
 	}
-	if ( names.full )
+	if ( !native && names.full )
 		return refuse( "more GL names than a crossing hands over" );
-	if ( cacheTwins && !objTexFlush( w ) )
+	if ( !native && cacheTwins && !objTexFlush( w ) )
 		return refuse( "layer textures: the texture cache's twins are not on the device: " + w );
 	if ( !fxFb( D.fb, D.pass, &tgt->view, 1, t.n, t.n ) )
 		return breakOff( "the cloud map's framebuffer over its map failed" );

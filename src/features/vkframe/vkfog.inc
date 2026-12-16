@@ -170,6 +170,13 @@ bool fogWork( std::string & why )
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	v.vkBeginCommandBuffer( F.cmd, &bi );
+	const bool native = view().native;
+	if ( native ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( F.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+	}
 	v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F.pipe[F.pipeK] );
 	v.vkCmdBindDescriptorSets( F.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F.layout, 0, 1, &F.set, 0, nullptr );
 	for ( int k = 0; k < F.nJobs; k++ ) {  // the two grids write apart layers: no barrier between them
@@ -188,13 +195,13 @@ bool fogWork( std::string & why )
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &F.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &F.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &F.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &F.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &F.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, F.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the integrate) returned " + std::to_string( int( r ) );
@@ -212,7 +219,7 @@ void fogDrop()
 		return;
 	drain();
 	v.vkDeviceWaitIdle( v.dev );
-	fogSemsDrop( gl().ok && F.semCtx == gl().ctx );
+	fogSemsDrop( !view().native && gl().ok && F.semCtx == gl().ctx );
 	if ( F.cmd )
 		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &F.cmd );
 	if ( F.fence )
@@ -251,9 +258,10 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 		F.brokenWhy = "the integrate on Vulkan broke: " + w;
 		return refuse( F.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( F.broken )
 		return refuse( F.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !t.inject || !t.integ || !sharedTargetIs( t.inject, t.injectTex ) || !sharedTargetIs( t.integ, t.integTex ) )
 		return refuse( "the inject or the integrated volume is not a shared target" );
@@ -285,7 +293,7 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 		F.pending = false;
 	}
 	std::string w;
-	if ( !fogStatic( w ) || !fogSems( w ) )
+	if ( !fogStatic( w ) || ( !native && !fogSems( w ) ) )
 		return breakOff( w );
 	if ( F.setIn != t.inject || F.setOut != t.integ || F.setGen != sharedGen() ) {
 		const VkDescriptorImageInfo ii[2] = { { VK_NULL_HANDLE, in->view, VK_IMAGE_LAYOUT_GENERAL },
@@ -311,8 +319,10 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 	// GL's inject drawn -> the worker's dispatches -> GL's readers (the surfaces, the sky's air, the next frame's draws)
 	GLuint tex[2] = { GLuint( t.injectTex ), GLuint( t.integTex ) };
 	GLenum lay[2] = { kLayoutGeneral, kLayoutGeneral };
-	g.signalSemaphore( F.glDoneGl, 0, nullptr, 2, tex, lay );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( F.glDoneGl, 0, nullptr, 2, tex, lay );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -332,7 +342,8 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws its integrate this frame
-	g.waitSemaphore( F.vkDoneGl, 0, nullptr, 2, tex, lay );
+	if ( !native )
+		g.waitSemaphore( F.vkDoneGl, 0, nullptr, 2, tex, lay );
 	F.pending = true;
 	const double ms = nowMs() - t0;
 	F.st.runs++;

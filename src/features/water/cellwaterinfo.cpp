@@ -1,4 +1,5 @@
 #include "features/water/cellwaterinfo.h"
+#include "features/vkframe/vkpresent.h"
 #include "wwswitch.h"
 #include "gl/celllooks.h"	// lane WATERLOOK1 step 13: the Wet shore row
 #include "features/water/cellwater.h"	// lane WATERLOOK1 step 14: the sea constants of the Wave run-up row
@@ -549,8 +550,61 @@ struct State
 	QHash<const void *, std::shared_ptr<Job>> docs;
 	QHash<QString, std::shared_ptr<Job>> cache;	// path + size + time -> the build (one worldspace kept)
 	QHash<QOpenGLContext *, Gpu> gpu;
+	std::shared_ptr<Job> nativeJob;
 	QString lastUpload;
 };
+
+static int g_wiNativeKeys[9] = {};
+
+static bool uploadNative( State & s, const std::shared_ptr<Job> & job )
+{
+	if ( !job || job->state.load( std::memory_order_acquire ) != 1 )
+		return false;
+	if ( s.nativeJob == job && WwVkPresent::sharedTargetIs( reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[0] ), 0 ) )
+		return true;
+	const WwWaterInfoTables & t = job->t;
+	const bool haveFlow = t.flowTilesX > 0;
+	static const uint32_t zero[4] = { 0, 0, 0, 0 };
+	static const uint8_t farFill[4] = { 255, 255, 255, 255 };
+	static const uint32_t dry[1] = { 0 };
+	const unsigned fmts[9] = {
+		0x823Cu, 0x8236u, 0x8814u, 0x823Cu, 0x8236u,  // RG32UI, R32UI, RGBA32F, RG32UI, R32UI
+		0x8236u, 0x8232u,                              // land: R32UI, R8UI
+		0x8236u, 0x8232u                               // sky:  R32UI, R8UI
+	};
+	const int ws[9] = {
+		t.tilesX, t.atlasW, WwWaterInfoTables::kBodiesPerRow,
+		haveFlow ? t.flowTilesX : 1, t.flowAtlas.empty() ? 1 : t.flowAtlasW,
+		t.tilesX, t.landAtlas.empty() ? 1 : t.atlasW,
+		t.haveSky ? t.tilesX : 1, t.skyAtlas.empty() ? 1 : t.atlasW
+	};
+	const int hs[9] = {
+		t.tilesY, std::max( 1, t.atlasH ), t.bodyRows,
+		haveFlow ? t.flowTilesY : 1, t.flowAtlas.empty() ? 1 : t.flowAtlasH,
+		t.tilesY, std::max( 1, t.landAtlasH ),
+		t.haveSky ? t.tilesY : 1, std::max( 1, t.skyAtlasH )
+	};
+	const std::size_t bpps[9] = { 8, 4, 16, 8, 4, 4, 1, 4, 1 };
+	const void * pxs[9] = {
+		t.index.data(), t.atlas.empty() ? (const void *) zero : (const void *) t.atlas.data(), t.bodies.data(),
+		haveFlow ? (const void *) t.flowIndex.data() : (const void *) zero,
+		t.flowAtlas.empty() ? (const void *) zero : (const void *) t.flowAtlas.data(),
+		t.landIndex.data(), t.landAtlas.empty() ? (const void *) farFill : (const void *) t.landAtlas.data(),
+		t.haveSky ? (const void *) t.skyIndex.data() : (const void *) dry,
+		t.skyAtlas.empty() ? (const void *) dry : (const void *) t.skyAtlas.data()
+	};
+	std::string why;
+	for ( int k = 0; k < 9; k++ ) {
+		const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[k] );
+		if ( !WwVkPresent::sharedTargetNative( key, 0, ws[k], hs[k], 1, fmts[k], why ) )
+			return false;
+		const std::size_t bytes = std::size_t( ws[k] ) * std::size_t( hs[k] ) * bpps[k];
+		if ( !WwVkPresent::sharedUploadNative( key, pxs[k], bytes, 0, 0, false, why ) )
+			return false;
+	}
+	s.nativeJob = job;
+	return true;
+}
 
 State & st()
 {
@@ -718,7 +772,14 @@ void wwCellWaterInfoSet( const void * nif, const QString & lodl )
 int wwCellWaterInfoUniforms( Scene * scene, int unit )
 {
 	State & s = st();
-	if ( !scene || !scene->renderer )
+	if ( !scene )
+		return 0;
+	if ( WwVkPresent::viewIsNative() ) {
+		const std::shared_ptr<Job> job = s.docs.value( scene->nifModel );
+		uploadNative( s, job );
+		return 0;
+	}
+	if ( !scene->renderer )
 		return 0;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * prog = r->getCurrentProgram();
@@ -802,7 +863,15 @@ int wwCellWaterInfoUniforms( Scene * scene, int unit )
 
 void wwCellLandShoreUniforms( Scene * scene, bool terrain )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene )
+		return;
+	if ( WwVkPresent::viewIsNative() ) {
+		State & s = st();
+		const std::shared_ptr<Job> job = s.docs.value( scene->nifModel );
+		uploadNative( s, job );
+		return;
+	}
+	if ( !scene->renderer )
 		return;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * prog = r->getCurrentProgram();
@@ -912,6 +981,44 @@ bool wwCellWaterInfoBuilding( const void * nif )
 {
 	const std::shared_ptr<Job> job = st().docs.value( nif );
 	return job && job->state.load( std::memory_order_acquire ) == 0 && !infoRed();
+}
+
+bool wwCellWaterInfoNative( const void * nif, WwWaterInfoNative & out )
+{
+	out = WwWaterInfoNative();
+	if ( !WwVkPresent::viewIsNative() )
+		return false;
+	State & s = st();
+	const std::shared_ptr<Job> job = s.docs.value( nif );
+	if ( !uploadNative( s, job ) )
+		return false;
+	const WwWaterInfoTables & t = job->t;
+	out.ready = !infoRed();
+	out.flowReady = out.ready && t.flowTilesX > 0;
+	out.skyOn = t.haveSky && !skyRed();
+	out.landOn = !landRed();
+	out.infoIndexKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[0] );
+	out.infoAtlasKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[1] );
+	out.infoBodiesKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[2] );
+	out.flowIndexKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[3] );
+	out.flowAtlasKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[4] );
+	out.landIndexKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[5] );
+	out.landAtlasKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[6] );
+	out.skyIndexKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[7] );
+	out.skyAtlasKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[8] );
+	out.infoGrid[0] = t.originX; out.infoGrid[1] = t.originY; out.infoGrid[2] = t.texel; out.infoGrid[3] = t.shoreQuantum;
+	out.infoLayout[0] = float( t.tilesX ); out.infoLayout[1] = float( t.tilesY );
+	out.infoLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.infoLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
+	out.flowGrid[0] = t.originX; out.flowGrid[1] = t.originY; out.flowGrid[2] = t.flowTexel; out.flowGrid[3] = float( WwWaterInfoTables::kFlowScale );
+	out.flowLayout[0] = float( t.flowTilesX ); out.flowLayout[1] = float( t.flowTilesY );
+	out.flowLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.flowLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
+	out.skyGrid[0] = t.originX; out.skyGrid[1] = t.originY; out.skyGrid[2] = t.texel; out.skyGrid[3] = 254.0f;
+	out.skyLayout[0] = float( t.tilesX ); out.skyLayout[1] = float( t.tilesY );
+	out.skyLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.skyLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
+	out.landGrid[0] = t.originX; out.landGrid[1] = t.originY; out.landGrid[2] = t.texel; out.landGrid[3] = t.shoreQuantum;
+	out.landLayout[0] = float( t.tilesX ); out.landLayout[1] = float( t.tilesY );
+	out.landLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.landLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
+	return true;
 }
 
 QString wwCellWaterInfoEcho( const void * nif )

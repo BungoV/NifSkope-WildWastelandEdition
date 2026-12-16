@@ -1333,7 +1333,8 @@ bool restirVkFresh( std::string & why )
 {
 	RestirGl & G = restirGl();
 	G.vkTex = 0;
-	if ( !G.owner || !G.ready || !G.valid || !G.tex || !G.buf[1] ) {
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !G.ready || !G.valid || ( !native && ( !G.owner || !G.tex || !G.buf[1] ) ) ) {
 		why = "no ReSTIR ratio this frame";
 		return false;
 	}
@@ -1342,6 +1343,12 @@ bool restirVkFresh( std::string & why )
 		return false;
 	}
 	const std::size_t bytes = std::size_t( G.W ) * std::size_t( G.H ) * 8u;
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !WwVkPresent::rtBufShareNative( WwVkPresent::kRtBufRestir, GL_RG32F, bytes, why ) )
+			return false;
+		G.vkTex = 0;
+		return true;
+	}
 	unsigned b = 0, t = 0;
 	if ( !WwVkPresent::rtBufShare( WwVkPresent::kRtBufRestir, GL_RG32F, bytes, b, t, why ) )
 		return false;
@@ -2763,7 +2770,8 @@ static void freeCombined( Renderer * r )
 static bool combinedVkFresh( std::string & why )
 {
 	Combined & K = combined();
-	if ( K.shared && K.tex && K.count > 0 && cascCell( 0 ).live )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( K.shared && ( native || K.tex ) && K.count > 0 && cascCell( 0 ).live )
 		return true;
 	why = K.shared ? "no cascade copied this frame" : "the cascades' buffer is GL's (not shared)";
 	return false;
@@ -2779,6 +2787,21 @@ static bool combinedShare( Renderer * r, Combined & K, size_t bytes )
 	unsigned b = 0, tx = 0;
 	std::string why;
 	WwVkPresent::rtBufOwner( WwVkPresent::kRtBufDdgiAtlas, combinedVkFresh );
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !WwVkPresent::rtBufShareNative( WwVkPresent::kRtBufDdgiAtlas, GL_RGBA32F, bytes, why ) ) {
+			K.buf = K.tex = 0;
+			K.shared = false;
+			K.bytes = 0;
+			return false;
+		}
+		K.buf = 0;
+		K.tex = 0;
+		K.owner = r;
+		K.shared = true;
+		K.bytes = bytes;
+		K.attach = false;
+		return true;
+	}
 	if ( !WwVkPresent::rtBufShare( WwVkPresent::kRtBufDdgiAtlas, GL_RGBA32F, bytes, b, tx, why ) ) {
 		say( QStringLiteral( "rtddgi cell: vk ddgi: the cascades' buffer stays GL's (%1)" ).arg( QString::fromStdString( why ) ) );
 		K.buf = K.tex = 0;   // a grown one was freed before the make failed

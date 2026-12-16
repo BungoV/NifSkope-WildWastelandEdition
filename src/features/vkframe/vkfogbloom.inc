@@ -258,6 +258,7 @@ bool fogBloomRun( const FogBloomRun & t, unsigned & target, std::string & why )
 		D.brokenWhy = "the fog bloom on Vulkan broke: " + w;
 		return refuse( D.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( D.broken )
 		return refuse( D.brokenWhy );
 	if ( !toneFrameIs( t.color ) || !T.depthView || !T.stencilView )
@@ -270,9 +271,9 @@ bool fogBloomRun( const FogBloomRun & t, unsigned & target, std::string & why )
 		return refuse( "an empty viewport" );
 	if ( !t.key )
 		return refuse( "no target key" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their shared twins)" );
 	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again
 	if ( F.pending ) {
@@ -280,22 +281,29 @@ bool fogBloomRun( const FogBloomRun & t, unsigned & target, std::string & why )
 		F.pending = false;
 	}
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !fbStatic( w ) || !fbPipe( t.samples, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fbStatic( w ) || !fbPipe( t.samples, w ) )
 		return breakOff( w );
 	unsigned tex = 0;
-	if ( !sharedTarget( t.key, 0, t.w, t.h, 1, kGlR8, tex, w, 1, t.samples ) )
-		return refuse( "the fog bloom's target: " + w );
+	if ( native ) {
+		if ( !sharedTargetNative( t.key, 0, t.w, t.h, 1, kGlR8, w, 1, t.samples ) )
+			return refuse( "the fog bloom's target: " + w );
+	} else {
+		if ( !sharedTarget( t.key, 0, t.w, t.h, 1, kGlR8, tex, w, 1, t.samples ) )
+			return refuse( "the fog bloom's target: " + w );
+	}
 	const Shared * tgt = sharedFind( t.key );
 	if ( !tgt || !tgt->view )
 		return refuse( "the fog bloom's target has no view" );
 	FxNames names;
-	names.add( T.dsTex );
-	names.add( tex );
+	if ( !native ) {
+		names.add( T.dsTex );
+		names.add( tex );
+	}
 	VkImageView views[4] = {};
 	int smp[4] = {};
 	for ( int k = 0; k < 4; k++ ) {
 		FxTex x = t.tex[k];
-		if ( !x.shared && x.tex )
+		if ( !native && !x.shared && x.tex )
 			x.shared = farSharedOf( x.tex );  // the air's integrated volume: read where it is
 		if ( !fxSlot( x, views[k], names, S.copies, w ) )
 			return refuse( "the fog bloom's input " + std::to_string( k ) + ": " + w );

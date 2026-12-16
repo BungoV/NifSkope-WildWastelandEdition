@@ -290,9 +290,10 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 	std::memcpy( &flash, t.loose + kT_cloudfrontFlashAt, 4 );
 	if ( flash != 0 )  // cloudfrontview flash job: 1.5 % of the halves off, up to 7 ulp (GL's km altitude off the 6360 km radius)
 		return refuse( "a lightning flash (cvLtOn 1): GL draws the flash frames" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the scene depth's copy into its shared twin)" );
 	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again
 	if ( F.pending ) {
@@ -301,16 +302,18 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 	}
 	const int variant = t.red & 3;
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !cfStatic( w ) || !cfPipe( t.samples, variant, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !cfStatic( w ) || !cfPipe( t.samples, variant, w ) )
 		return breakOff( w );
 	FxNames names;
-	names.add( T.colorTex );
-	names.add( T.dsTex );
+	if ( !native ) {
+		names.add( T.colorTex );
+		names.add( T.dsTex );
+	}
 	VkImageView views[3] = {};
 	int smp[3] = {};
 	for ( int k = 0; k < 3; k++ ) {
 		FxTex x = t.tex[k];
-		if ( !x.shared && x.tex )
+		if ( !native && !x.shared && x.tex )
 			x.shared = farSharedOf( x.tex );  // the history: read where it is
 		if ( !fxSlot( x, views[k], names, S.copies, w ) )
 			return refuse( "the clouds-in-front input " + std::to_string( k ) + ": " + w );

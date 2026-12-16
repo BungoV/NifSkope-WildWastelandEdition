@@ -80,6 +80,12 @@ public:
 	{
 		return bool( renderer );
 	}
+	//! Active camera projection matrix (4 column FloatVector4s, matching GlobalUniforms::projectionMatrix).
+	//! Returns renderer->globalUniforms->projectionMatrix in hybrid mode, or pureProjectionMatrix in Pure-Vulkan mode.
+	FloatVector4 pureProjectionMatrix[4] = {};
+	bool hasPureProjection = false;
+	void setPureProjection( const Matrix4 & m );
+	const FloatVector4 * activeProjection() const;
 
 	void updateShaders();
 	void updateSettings( QSettings & settings );

@@ -1,6 +1,7 @@
 // MODULES1 near: the tome gate's culling-off depth probe, moved from glview.cpp (GLView::paintGL calls it).
 // Draws the scene once into its own depth FBO with the cull off and hands the depth to wwCellUmbraDepthWrite.
 #include "features/near/cellcull.h"
+#include "features/vkframe/vkpresent.h"
 #include "gl/glscene.h"
 #include "gl/renderer.h"
 
@@ -14,7 +15,7 @@
 //! the depth probe for the tome's visibility gate (WW_CELL_UMBRA_DUMP=<dir> with WW_CELL_UMBRA_DEPTH=1).
 void wwCellUmbraDepthPass( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !wwCellUmbraDepthWanted( scene ) )
+	if ( !scene || !scene->renderer || WwVkPresent::viewIsNative() || !wwCellUmbraDepthWanted( scene ) )
 		return;
 	auto fn = scene->renderer->fn;
 	GLint prevFbo = 0, vp[4] = { 0, 0, 0, 0 };

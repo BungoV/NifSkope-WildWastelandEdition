@@ -53,6 +53,16 @@ void wwAirLampAtlasShare( bool wanted )
 	g_atlasWish = wanted;
 }
 
+std::uintptr_t wwAirLampAtlasNativeKey()
+{
+	return ( WwVkPresent::viewIsNative() && g_atlasShare.shared ) ? atlasKey() : 0;
+}
+
+std::uintptr_t wwAirLampTableNativeKey()
+{
+	return 0;
+}
+
 bool wwAirLampVisPinned()
 {
 	return !wwEnv( "WW_CELL_AIR_LAMPVIS" ).trimmed().isEmpty();
@@ -324,6 +334,8 @@ bool touches( const WwCellLight & l, const float c[3], float rad )
 
 int wwAirLampAtlasFrame( Scene * scene, const WwCellLighting * L, const float cam[3], float p11, int viewH, float farD )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return 0;
 	Renderer * r = scene ? scene->renderer : nullptr;
 	if ( !r )
 		return 0;

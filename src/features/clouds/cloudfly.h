@@ -13,6 +13,7 @@
 #include "gl/glcontext.hpp"
 
 #include <QString>
+#include <cstdint>
 
 class Scene;
 class Renderer;
@@ -39,5 +40,8 @@ void wwCloudFlyUniforms( Renderer * r, NifSkopeOpenGLContext::Program * prog, in
 void wwCloudFlyRelease( Renderer * r, int unit );
 //! the status line ("off", "idle(...)", "<tier>(...)")
 QString wwCloudFlySummary();
+//! Wave 150D.3B: pure-Vulkan native SDF key (0 when inactive)
+std::uintptr_t wwCloudFlyNativeKey();
+bool wwCloudFlyNativeActive();
 
 #endif

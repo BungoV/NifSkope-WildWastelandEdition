@@ -14,6 +14,7 @@ namespace WwVkPresent
 struct FxresTargets
 {
 	unsigned z = 0, depth = 0, c = 0, t = 0, cov = 0;  //!< GL names (the route owns them: never glDeleteTextures)
+	std::uintptr_t zKey = 0, depthKey = 0, cKey = 0, tKey = 0, covKey = 0;  //!< Wave 150D.3B: sharedTargetNative keys
 };
 /* GL current: the layer's five shared targets at w x h for owner (any stable pointer: one set an owner; a new size makes
  * them again). false: why, nothing shared (GL makes its own). */

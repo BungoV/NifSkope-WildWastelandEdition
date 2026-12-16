@@ -76,9 +76,32 @@ inline bool vaShareRelease( std::uintptr_t key, unsigned & tex, VaShareState & s
 
 /* tex holds spec, shared when want (and the spec was not refused). Returns 0 when tex already did (nothing called but a
  * lookup), 1 when it was made (empty storage: the caller fills). Leaves the target's binding of the active unit at 0. */
+inline int vaShareEnsureNative( std::uintptr_t key, const VaShareSpec & sp, VaShareState & st )
+{
+	const std::uint64_t h = sp.hash();
+	if ( st.shared && st.spec == h && WwVkPresent::sharedTargetIs( key, 0 ) )
+		return 0;
+	if ( st.shared && WwVkPresent::sharedTargetIs( key, 0 ) )
+		WwVkPresent::sharedTargetDrop( key );
+	st.shared = false;
+	st.spec = 0;
+	std::string why;
+	if ( WwVkPresent::sharedTargetNative( key, sp.type, sp.w, sp.h, sp.d, sp.fmt, why ) ) {
+		st.shared = true;
+		st.spec = h;
+		st.why.clear();
+		return 1;
+	}
+	st.refused = h;
+	st.why = why;
+	return 0;
+}
+
 template <class Fn>
 int vaShareEnsure( Fn * fn, std::uintptr_t key, const VaShareSpec & sp, bool want, unsigned & tex, VaShareState & st )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return vaShareEnsureNative( key, sp, st );
 	const std::uint64_t h = sp.hash();
 	const bool wantS = want && st.refused != h;
 	if ( tex && st.spec == h && st.shared == wantS && ( !st.shared || WwVkPresent::sharedTargetIs( key, tex ) ) )

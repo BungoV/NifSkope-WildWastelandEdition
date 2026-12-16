@@ -582,6 +582,7 @@ struct CsmRun
 	std::size_t nMDraws = 0;
 	unsigned scratch = 0;           //!< lane VKSHADOW6: the remaps' source, a shared D16 array of `layers` layers (0: no remap draws)
 	std::uintptr_t scratchKey = 0;
+	bool clearDepth = false;        //!< Wave 150D: native Pure-Vulkan mode clears target[0] D16 array layers to 1.0 before rasterizing
 };
 /* lane VKSHADOW11: a QAlpha queue span (sunshadow.cpp atSpan: n 5-word commands from first, all of one pooled shape whose
  * entry starts at index entryFirst) as mesh draws of that shape's CsmMesh. The pool holds the shape's triangles verbatim

@@ -28,6 +28,9 @@ bool wwCellAoDecalWanted( const void * nif );
  *  depthRb is the AO pass's shared texture (format depthFmt, sharedTarget key depthKey): the pass may run on the present device. */
 unsigned wwCellAoDecalRun( Scene * scene, unsigned gbufTex, unsigned depthRb, int W, int H, bool depthTex = false, unsigned depthFmt = 0,
 	std::uintptr_t depthKey = 0 );
+//! Native Vulkan (Wave 150D.3A): zero-GL AO decal pass; returns R32F target sharedTarget key (0 if none).
+std::uintptr_t wwCellAoDecalRunNative( Scene * scene, std::uintptr_t gbufKey, std::uintptr_t depthKey, int W, int H );
+std::uintptr_t wwCellAoDecalNativeKey();
 QString wwCellAoDecalEcho();
 
 #endif // CELLAODECALGL_H

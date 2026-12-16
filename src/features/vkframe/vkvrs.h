@@ -27,9 +27,11 @@ struct VrsRun
 	float cut = 0.0f, cutSorted = 0.0f, motion = 0.0f;
 	int maxRate = 2;
 	int red = 0;               //!< gates only: 1 vrsMax 2, 2 the targets cleared, no draw
+	std::uintptr_t mvKey = 0;  //!< native Vulkan (viewIsNative): optional sharedTarget RG32F motion-vector key (0: off)
+	std::uintptr_t outKey[2] = {}; //!< native Vulkan (viewIsNative): optional sharedTarget R8UI output keys (0: route default)
 };
-/* GL current: both rate images drawn on Vulkan into the route's shared R8UI twins; tex[0] opaque, tex[1] sorted (GL
- * names, tw x th). false: why; nothing drawn (GL blits and draws its own). */
+/* GL current (or native Vulkan when viewIsNative()): both rate images drawn on Vulkan into the route's shared R8UI twins;
+ * tex[0] opaque, tex[1] sorted (GL names in hybrid mode, 0 in native mode). false: why; nothing drawn. */
 bool vrsRun( const VrsRun & r, unsigned tex[2], std::string & why );
 void vrsOnGl( const char * why );
 FxStat takeVrsStat();

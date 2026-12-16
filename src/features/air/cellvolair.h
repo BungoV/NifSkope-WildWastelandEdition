@@ -203,4 +203,24 @@ void wwVolPartFxDump( Scene * scene, const std::function<void()> & draw, int blo
 //! gates only: counts the air's pass calls (one a frame); the particle probe keeps the last frame's alone
 int wwVolAirFrameSerial();
 
+/*! Wave 150D.3B: native Vulkan sharedTarget keys & zero-GL entry points for Volumetric Air. */
+struct WwVolAirNativeKeys
+{
+	bool on = false;
+	std::uintptr_t integKey = 0;   //!< 3D RGBA16F/RGBA32F integrated froxel volume (volTex)
+	std::uintptr_t tileKey = 0;    //!< 2D RG32F per-column depth tile (volTile)
+	std::uintptr_t terrKey = 0;    //!< 2D-array R32F terrain height grid (volAirTerr)
+	std::uintptr_t rainKey = 0;    //!< 2D cloud/rain map (volAirRainMap)
+	std::uintptr_t noiseKey = 0;   //!< 3D R8 drift noise (volAirNoise)
+	std::uintptr_t envHistKey = 0; //!< 3D env strata history (volEnvHist)
+	int cols = 0, rows = 0, slices = 0;
+	int texW = 0, texH = 0, texD = 0;
+	bool half = true;
+	bool farClamp = false;
+};
+WwVolAirNativeKeys wwVolAirNativeKeys( Scene * scene );
+bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void * shadowUboBytes,
+	std::uintptr_t depthKey, bool run );
+bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool probes );
+
 #endif

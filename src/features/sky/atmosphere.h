@@ -9,6 +9,7 @@
  * Later lanes read the LUTs and the CPU transmittance below: ATMO2 (air), SKYGI1 (probes), NIGHT1 (moon, stars). */
 
 #include <QString>
+#include <cstdint>
 
 class Scene;
 class Renderer;
@@ -216,6 +217,25 @@ QString wwAtmoSummary();
  * day45 = balanced to the 45-degree sun's daylight through the last drawn sky's air, gain = lum(T45) / T45 per channel
  * (the weather's neutral Day key is that sun: a 45-degree sun then lights a white wall white); "r,g,b" = explicit gains.
  * cell_lights.glsl cellImageSpace multiplies the exposed linear light by it (uniform cellIsWbD = gain - 1). */
+//! Wave 150D.3B: pure-Vulkan native atmosphere LUT & aerial-perspective keys (zero GL)
+struct WwAtmoNativeKeys
+{
+	bool valid = false;
+	std::uintptr_t transKey = 0, msKey = 0, sunViewKey = 0, moonViewKey = 0, apKey = 0;
+	int viewW = 0, viewH = 0;
+	int apW = 0, apH = 0, apN = 0;
+	float apMaxKm = 16.0f, apKmPerView = 0.0f, apCamR = 0.0f;
+	float apProj[4] = {};
+	float apDouble = 0.0f;
+	int apSkyRule = 4;
+};
+WwAtmoNativeKeys wwAtmoNativeKeys();
+std::uintptr_t wwAtmoApNativeKey();
+std::uintptr_t wwAtmoTransNativeKey();
+//! pure-Vulkan native physical sky pass (globalUboBytes: 336B GlobalUniforms; viewMat 3x3 / projMat 4x4 optional)
+bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * globalUboBytes,
+	const float viewMat[9] = nullptr, const float projMat[16] = nullptr, QString * line = nullptr );
+
 void wwAtmoWbGain( float out[3] );
 
 #endif

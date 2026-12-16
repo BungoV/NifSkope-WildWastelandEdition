@@ -596,8 +596,10 @@ void vcAoUniform( NifSkopeOpenGLContext::Program * prog, int type )
 bool draw( NifSkopeOpenGLContext * r, Scene * scene, const CellMeshInst & d, NifSkopeOpenGLContext::Program * prog,
 	const Transform & viewTrans, int splatPass )
 {
+	if ( WwVkPresent::viewIsNative() || !r || !r->fn || !prog )
+		return false;
 	Ctx * cp = ctxOf();
-	if ( !r || !prog || !cp )
+	if ( !cp )
 		return false;
 	Copy * k = copyOf( r->fn, *cp, d );
 	if ( !k )
@@ -857,8 +859,10 @@ bool tileBounds( const CellMeshInst & d, const float m[16], const float * mv, co
 bool drawCascade( NifSkopeOpenGLContext * r, const CellMeshInst & d, NifSkopeOpenGLContext::Program * prog,
 	const float m[16], const float * mv, const WwFarSwaySlice::Slice * slice, int part )
 {
+	if ( WwVkPresent::viewIsNative() || !r || !r->fn || !prog )
+		return false;
 	Ctx * cp = ctxOf();
-	if ( !r || !prog || !cp )
+	if ( !cp )
 		return false;
 	Copy * k = copyOf( r->fn, *cp, d );
 	if ( !k )
@@ -888,6 +892,45 @@ bool drawCascade( NifSkopeOpenGLContext * r, const CellMeshInst & d, NifSkopeOpe
 	submit( r, *cp, *k, cmds );
 	prog->uni1i( "farInst", 0 );
 	return true;
+}
+
+int cullNative( const CellMeshInst & d, const Transform & viewTrans, const Matrix4 & proj, std::vector<int> & outCmdIndices )
+{
+	outCmdIndices.clear();
+	const CellFarHide::View vw = CellFarHide::view( d );
+	if ( !vw.tiles || !vw.cmds )
+		return 0;
+	const float * p = proj.data();
+	// 4 frustum side planes (left, right, bottom, top) in view space from column-major projection matrix
+	float pl[4][4];
+	for ( int c = 0; c < 4; c++ ) {
+		pl[0][c] = p[c * 4 + 3] + p[c * 4 + 0];
+		pl[1][c] = p[c * 4 + 3] - p[c * 4 + 0];
+		pl[2][c] = p[c * 4 + 3] + p[c * 4 + 1];
+		pl[3][c] = p[c * 4 + 3] - p[c * 4 + 1];
+	}
+	for ( int i = 0; i < 4; i++ ) {
+		const float len = std::sqrt( pl[i][0] * pl[i][0] + pl[i][1] * pl[i][1] + pl[i][2] * pl[i][2] );
+		if ( len > 1e-6f )
+			for ( int c = 0; c < 4; c++ )
+				pl[i][c] /= len;
+	}
+	outCmdIndices.reserve( std::size_t( vw.cmds->size() ) );
+	const float sc = std::fabs( viewTrans.scale );
+	for ( const CellMeshInst::Tile & t : *vw.tiles ) {
+		if ( !redNoCull() ) {
+			const Vector3 v = viewTrans * t.centre;
+			const float rv = t.radius * sc;
+			bool in = true;
+			for ( int i = 0; i < 4 && in; i++ )
+				in = pl[i][0] * v[0] + pl[i][1] * v[1] + pl[i][2] * v[2] + pl[i][3] >= -rv;
+			if ( !in )
+				continue;
+		}
+		for ( int j = 0; j < t.cmdCount; j++ )
+			outCmdIndices.push_back( t.firstCmd + j );
+	}
+	return int( outCmdIndices.size() );
 }
 
 }

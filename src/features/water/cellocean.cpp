@@ -344,7 +344,8 @@ void wwCellOceanPass( Scene * scene, bool cellPasses )
 	OceanState & s = os();
 	s.built = false;
 	s.red = redNow();
-	if ( !cellPasses || !scene || !scene->renderer || scene->selecting || !wwLookOn( WwLook::WaterOcean ) ) {
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !cellPasses || !scene || ( !native && !scene->renderer ) || scene->selecting || !wwLookOn( WwLook::WaterOcean ) ) {
 		s.why.clear();
 		return;
 	}
@@ -360,6 +361,59 @@ void wwCellOceanPass( Scene * scene, bool cellPasses )
 	wwCellWaterDrive( windMs, swellM );
 	s.U = double( windMs );
 	s.swell = double( swellM );
+
+	if ( native ) {
+		OceanGpu & g = gpus()[nullptr];
+		static std::uintptr_t nextNativeKey = 0x4F438000u;
+		if ( !g.vKey ) {
+			g.vKey = nextNativeKey;
+			nextNativeKey += 8;
+		}
+		std::string why;
+		bool ok = WwVkPresent::sharedTargetIs( g.vKey, 0 ) && WwVkPresent::sharedTargetIs( g.vKey + 1, 0 )
+			&& WwVkPresent::sharedTargetIs( g.vKey + 2, 0 ) && WwVkPresent::sharedTargetIs( g.vKey + 3, 0 )
+			&& WwVkPresent::sharedTargetIs( g.vKey + 4, 0 );
+		if ( !ok ) {
+			static const unsigned fm[3] = { 0x881Au, 0x8814u, 0x881Au };  // GL_RGBA16F, GL_RGBA32F, GL_RGBA16F
+			ok = WwVkPresent::sharedTargetNative( g.vKey, 0, kW, WwOcean::kN, 1, 0x8814u, why )
+				&& WwVkPresent::sharedTargetNative( g.vKey + 1, 0, kW, WwOcean::kN, 1, 0x822Eu, why );
+			for ( int k = 0; ok && k < 3; k++ )
+				ok = WwVkPresent::sharedTargetNative( g.vKey + 2 + std::uintptr_t( k ), 2, WwOcean::kN, WwOcean::kN,
+					WwOcean::kTiles, fm[k], why, kLevels );
+			g.vU = g.vSwell = -1.0;
+		}
+		if ( ok && ( g.vU != s.U || g.vSwell != s.swell ) ) {
+			WwOcean::params( s.U, s.swell, s.P );
+			for ( int k = 0; k < 2; k++ ) {
+				WwOcean::tail( k, s.U, s.P[k], s.tail[k], s.curv[k] );
+				WwOcean::slopeCorr( k, s.P[k], s.corr[k] );
+			}
+			std::vector<float> h0, q;
+			WwOcean::h0Tiles( s.P, h0, q );
+			ok = WwVkPresent::sharedUploadNative( g.vKey, h0.data(), h0.size() * sizeof( float ), 0, 0, false, why )
+				&& WwVkPresent::sharedUploadNative( g.vKey + 1, q.data(), q.size() * sizeof( float ), 0, 0, false, why );
+			if ( ok ) {
+				g.vU = s.U;
+				g.vSwell = s.swell;
+			}
+		}
+		bool onVk = false;
+		if ( ok ) {
+			const double phase = wwCellWorldAnimOn() ? std::fmod( wwCellWorldSeconds(), WwOcean::kLoop ) / WwOcean::kLoop : 0.0;
+			float dk[WwOcean::kTiles];
+			for ( int t = 0; t < WwOcean::kTiles; t++ )
+				dk[t] = float( 2.0 * WwOcean::kPi / WwOcean::set( t / 3 ).L[t % 3] );
+			const std::uintptr_t keys[5] = { g.vKey, g.vKey + 1, g.vKey + 2, g.vKey + 3, g.vKey + 4 };
+			onVk = oceanVk( g, keys, float( phase ), dk, why );
+		}
+		g.vOn = onVk;
+		g.vRead = 0;
+		g.vWrote = 0;
+		s.built = onVk;
+		s.why = onVk ? QStringLiteral( "ocean: native vk wind %1 m/s, swell %2 m" ).arg( s.U, 0, 'f', 2 ).arg( s.swell, 0, 'f', 3 )
+			: QStringLiteral( "ocean: native vk refused (%1)" ).arg( QString::fromStdString( why ) );
+		return;
+	}
 
 	Renderer * r = scene->renderer;
 	auto fn = r->fn;
@@ -573,7 +627,7 @@ void wwCellOceanPass( Scene * scene, bool cellPasses )
 
 void wwCellOceanUniforms( Scene * scene, float windDeg )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * prog = r->getCurrentProgram();
@@ -662,4 +716,52 @@ bool wwCellOceanDispOn()
 	 * (High displaced too, and every edge split to 16 u: fo4_waterdisp.tesc) */
 	const OceanState & s = os();
 	return s.built && !( s.red & 32 ) && ( ( s.red & 8192 ) || wwCellWaterPreset() >= 3 );
+}
+
+bool wwCellOceanNative( float windDeg, WwOceanNative & out )
+{
+	out = WwOceanNative();
+	if ( !WwVkPresent::viewIsNative() )
+		return false;
+	const OceanState & s = os();
+	out.red = s.red;
+	const bool on = s.built && wwLookOn( WwLook::WaterOcean );
+	out.on = on;
+	const auto it = gpus().constFind( nullptr );
+	if ( !on || it == gpus().constEnd() || !it->vOn )
+		return false;
+	out.arrBKey = it->vKey + 2;
+	out.arrCKey = it->vKey + 3;
+	out.arrDKey = it->vKey + 4;
+	for ( int k = 0; k < 2; k++ ) {
+		const WwOcean::SetDef & d = WwOcean::set( k );
+		out.invL[k * 4 + 0] = float( 1.0 / d.L[0] ); out.invL[k * 4 + 1] = float( 1.0 / d.L[1] );
+		out.invL[k * 4 + 2] = float( 1.0 / d.L[2] ); out.invL[k * 4 + 3] = float( d.lam );
+		out.set[k * 4 + 0] = float( s.P[k].hsSet ); out.set[k * 4 + 1] = float( s.P[k].hw );
+		out.set[k * 4 + 2] = float( s.P[k].hs2 ); out.set[k * 4 + 3] = float( s.tail[k] );
+		out.setB[k * 4 + 0] = float( d.fetch ); out.setB[k * 4 + 1] = float( s.curv[k] );
+		out.setB[k * 4 + 2] = float( d.patch ); out.setB[k * 4 + 3] = 0.0f;
+	}
+	const double a = double( windDeg ) * WwOcean::kPi / 180.0;
+	const double dx = std::sin( a ), dy = std::cos( a );
+	out.wind[0] = float( dx ); out.wind[1] = float( dy ); out.wind[2] = float( s.U ); out.wind[3] = 3.61f;
+	const double t = wwCellWorldAnimOn() ? wwCellWorldSeconds() : 0.0;
+	const double run = 0.5 * s.U / 0.0142875 * t;
+	for ( int k = 0; k < 2; k++ ) {
+		const double per = 1024.0 * WwOcean::set( k ).patch;
+		out.patch[k * 2 + 0] = float( -std::fmod( dx * run, per ) );
+		out.patch[k * 2 + 1] = float( -std::fmod( dy * run, per ) );
+	}
+	for ( int k = 0; k < 2; k++ ) {
+		const double km = 2.0 * WwOcean::kPi / ( k ? 0.8 : 0.3 );
+		out.rip[k] = float( km * 0.0142875 );
+		out.rip[2 + k] = float( std::fmod( std::sqrt( 9.81 * km + 7.4e-5 * km * km * km ) * t, 2.0 * WwOcean::kPi ) );
+	}
+	const double T = 4.0, fA = std::fmod( t, T ) / T, wa = 1.0 - std::fabs( 2.0 * fA - 1.0 );
+	out.flow[0] = float( fA * T ); out.flow[1] = float( std::fmod( fA + 0.5, 1.0 ) * T );
+	out.flow[2] = float( wa ); out.flow[3] = float( 1.0 - wa );
+	for ( int k = 0; k < 2; k++ )
+		for ( int i = 0; i < 32; i++ )
+			out.flowCorr[k * 32 + i] = float( s.corr[k][i] );
+	return true;
 }

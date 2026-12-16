@@ -287,6 +287,8 @@ bool dstOk( GLint f )
 //! the pass qualifies: the cell view's main HDR frame (not the obscurance's, the reflections', the measure's or a pick)
 bool passWanted( Scene * scene )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return false;
 	return scene && scene->renderer && !scene->selecting && wwCellHdrActive() && wwCellLightsWanted( scene )
 		&& !( wwCellFxRed() & 1 ) && !wwCellImageSpaceIsMeasuring() && !wwCellAoInPass() && !wwCellSsrInPass();
 }
@@ -306,7 +308,7 @@ bool wwCellFxResDrawing()
 void wwCellFxResDrawHook( Shape * mesh, const std::string_view & program )
 {
 	FxState & s = fst();
-	if ( !s.drawing || !mesh || !mesh->wwFxResScene() || !mesh->wwFxResScene()->renderer )
+	if ( WwVkPresent::viewIsNative() || !s.drawing || !mesh || !mesh->wwFxResScene() || !mesh->wwFxResScene()->renderer )
 		return;
 	auto fn = mesh->wwFxResScene()->renderer->fn;
 	// the layer holds a draw exactly when it is dst = src x A + dst x B, B a function of the draw's alpha alone
@@ -512,7 +514,7 @@ static bool fxresOnVk( int step, Scene * scene, FxGpu & g, int W, int H, const G
 
 void wwCellFxResDraw( const QVector<Node *> & soft )
 {
-	if ( soft.isEmpty() )
+	if ( WwVkPresent::viewIsNative() || soft.isEmpty() )
 		return;
 	Scene * scene = static_cast<Shape *>( soft.first() )->wwFxResScene();	// wwCellFxResSplit took Shapes of one scene
 	const FxCfg & c = cfg();
@@ -680,4 +682,34 @@ void wwCellFxResDraw( const QVector<Node *> & soft )
 	note( QStringLiteral( "on, layer 1/%1 (%2x%3 of %4x%5), %6 of %7 soft draws there, %8 drawn in place after it, edge %9%10" )
 		.arg( g.s ).arg( g.w ).arg( g.h ).arg( W ).arg( H ).arg( soft.size() - late.size() ).arg( s.soft ).arg( late.size() )
 		.arg( double( c.edge ) ).arg( QString::fromLatin1( redNames[c.red] ) ) );
+}
+
+WwFxResNativeKeys wwCellFxResNativeKeys( Scene * scene )
+{
+	WwFxResNativeKeys out;
+	const FxCfg & c = cfg();
+	if ( !scene || !c.on || !WwVkPresent::viewIsNative() )
+		return out;
+	int W = 0, H = 0;
+	WwVkPresent::toneFrameSize( W, H );
+	if ( W <= 0 || H <= 0 )
+		WwVkPresent::viewSize( W, H );
+	if ( W <= 0 || H <= 0 )
+		return out;
+	const int w = ( W + c.scale - 1 ) / c.scale;
+	const int h = ( H + c.scale - 1 ) / c.scale;
+	WwVkPresent::FxresTargets vt;
+	std::string why;
+	if ( !WwVkPresent::fxresTargets( nullptr, w, h, vt, why ) )
+		return out;
+	out.valid = true;
+	out.zKey = vt.zKey;
+	out.depthKey = vt.depthKey;
+	out.cKey = vt.cKey;
+	out.tKey = vt.tKey;
+	out.covKey = vt.covKey;
+	out.w = w;
+	out.h = h;
+	out.scale = c.scale;
+	return out;
 }

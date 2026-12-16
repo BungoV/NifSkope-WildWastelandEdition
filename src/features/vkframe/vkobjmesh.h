@@ -56,15 +56,43 @@ struct DirectTexBind
 	std::uint8_t clampMode = 3; // 0=CLAMP_S_CLAMP_T, 1=CLAMP_S_WRAP_T, 2=WRAP_S_CLAMP_T, 3=WRAP_S_WRAP_T, 4=MIRRORED, 5=BORDER
 };
 
+struct DirectSharedTexBind
+{
+	std::string name;
+	std::uintptr_t sharedKey = 0;    // lookup via sharedFind(sharedKey)
+	std::uintptr_t farTwinKey = 0;   // lookup via farTwinFind(farTwinKey)
+	std::uint8_t clampMode = 0;      // default CLAMP_TO_EDGE for scene maps
+	bool nearest = false;            // VK_FILTER_NEAREST (integer atlases, G-buffer, GiHalf)
+};
+
+struct DirectTexelBufBind
+{
+	std::string name;
+	std::uintptr_t farBufKey = 0;    // lookup via farTexelBufFind(farBufKey)
+	int rtBufSlot = -1;              // optional: 0=cellDdgiAtlas, 1=cellRestir via rtBufOf()
+};
+
+// Wave 150D.2: Per-frame Cell View scene-global bindings (resolved ONCE per directEnd batch instead of per draw)
+struct DirectFrameGlobals
+{
+	const void * shadowUbo = nullptr;      // b1 wwShadowFrame (256B std140 CsmFrameBlock)
+	std::size_t shadowBytes = 0;
+	std::vector<DirectSharedTexBind> sharedImages;
+	std::vector<DirectTexelBufBind> texelBufs;
+};
+
 struct DirectDraw
 {
-	int twin = 11;                       // 4 pbrm_default, 11 fo4_default, 12 f76, 13 sk, 14 ob, 15 default, 16 fo4_effect, 17 skybox, 18 particles_direct, 19 boltstrip
+	int twin = 11;                       // 2..10 Cell View, 4 pbrm_default, 11 fo4_default, 12 f76, 13 sk, 14 ob, 15 default, 16 fo4_effect, 17 skybox, 18 particles_direct, 19 boltstrip
+	bool rtVariant = false;              // true = select _rt PS variant for Cell View twins (2,3,5,6,7,8,10)
 	std::uint64_t meshHandle = 0;
 	std::uint32_t firstIndex = 0;
 	std::uint32_t indexCount = 0;        // 0 = full mesh indexCount
 
 	const void * globalUbo = nullptr;    // b0 GlobalUniforms (bound to both VS b0 and PS b0)
 	std::size_t globalBytes = 0;
+	const void * shadowUbo = nullptr;    // b1 wwShadowFrame (optional per-draw override; nullptr uses DirectFrameGlobals)
+	std::size_t shadowBytes = 0;
 	const void * boneUbo = nullptr;      // skinningUniforms (optional)
 	std::size_t boneBytes = 0;
 	const void * vsLooseUbo = nullptr;   // VS b31 LooseUniforms (optional, packed via directLooseLayout)
@@ -74,12 +102,18 @@ struct DirectDraw
 
 	std::vector<DirectTexBind> textures; // shader sampler name -> directTexUpload handle + clamp mode
 
-	// Raster & blend state
+	// Raster, depth, stencil & blend state
 	bool twoSided = false;
 	bool depthTest = true;
 	bool depthWrite = true;
 	std::uint32_t depthFunc = 3;         // VkCompareOp (3 = VK_COMPARE_OP_LESS_OR_EQUAL)
 	bool depthBias = false;              // depthBiasConstantFactor = -1.0f, depthBiasSlopeFactor = -1.0f
+	bool stencilTest = false;
+	std::uint32_t stencilRef = 0;        // Cell View: 0x01 opaque, 0x02 translucent/water, 0x04 fog-bloom
+	std::uint32_t stencilWriteMask = 0;
+	std::uint32_t stencilCompareMask = 0xFFu;
+	std::uint32_t stencilCompareOp = 7u; // VK_COMPARE_OP_ALWAYS
+	std::uint32_t stencilPassOp = 2u;    // VK_STENCIL_OP_REPLACE
 	bool blendOn = false;
 	std::uint32_t srcColor = 6;          // VK_BLEND_FACTOR_SRC_ALPHA
 	std::uint32_t dstColor = 7;          // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
@@ -103,12 +137,21 @@ std::uint64_t directTexUpload( std::uint64_t hash, std::uint32_t vkFmt, int w, i
 	const DirectTexMip * mips, std::size_t mipCount, const std::uint8_t swz[4], bool skipSrgb, std::string & why );
 void directTexFreeAll();
 
-// Reflect PS (and optionally VS) b31 LooseUniforms layout for a Single-NIF twin (4, 11..17)
+// Reflect PS (and optionally VS) b31 LooseUniforms layout for a Single-NIF or Cell View twin (2..19; rt=true for _rt Cell View PS)
 bool directLooseLayout( int twin, std::vector<DirectUniformMember> & psMembers, std::uint32_t & psBytes,
-	std::vector<DirectUniformMember> * vsMembers = nullptr, std::uint32_t * vsBytes = nullptr );
+	std::vector<DirectUniformMember> * vsMembers = nullptr, std::uint32_t * vsBytes = nullptr, bool rt = false );
 
-// Single-command-buffer pure-Vulkan scene pass targeting view().slot[view().cur]
-bool directBegin( const float clearRgba[4], std::string & why );
+// Wave 150D.2: Set/clear per-frame Cell View scene-global UBO, shared image, and texel buffer bindings
+void directSetFrameGlobals( const DirectFrameGlobals & g );
+void directClearFrameGlobals();
+
+// Single-command-buffer pure-Vulkan scene pass targeting:
+//   - directBegin:     view().slot[view().cur] (RGBA8 + D24S8, Single-NIF/.BTO)
+//   - directBeginHdr:  tone().colorView (RGBA16F MSAA) + tone().dsView (D24S8 MSAA), Cell View HDR
+//   - directBeginGbuf: sharedFind(gbufKey) (RGBA32F 1x) + sharedFind(gbufDepthKey) (D24S8/D32FS8 1x), Cell View G-buffer
+bool directBegin( const float clearRgba[4], std::string & why, bool clearOnBegin = true );
+bool directBeginHdr( bool clear, const float clearRgba[4], std::string & why );
+bool directBeginGbuf( std::uintptr_t gbufKey, std::uintptr_t gbufDepthKey, int w, int h, bool writeSsrStencil, std::string & why, bool clearDepth = true );
 void directDraw( const DirectDraw & d );
 bool directEnd( std::string & why );
 void directFbsDrop();

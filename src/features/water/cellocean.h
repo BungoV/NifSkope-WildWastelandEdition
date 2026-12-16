@@ -51,4 +51,17 @@ QString wwCellOceanEcho();
 //! Step 2: this frame's spectrum is built and the red is not flat (the water draws displaced, fo4_waterlookd.prog).
 bool wwCellOceanDispOn();
 
+//! Native Vulkan (Wave 150D.3A): ocean cascade sharedTarget keys + uniforms for cellwater (zero GL).
+struct WwOceanNative
+{
+	bool on = false;
+	int red = 0;
+	std::uintptr_t arrBKey = 0, arrCKey = 0, arrDKey = 0;
+	float disp[4] = { 4096.0f, 8192.0f, 8.0f, 64.0f };
+	float invL[8] = {}, set[8] = {}, setB[8] = {};
+	float wind[4] = {}, patch[4] = {}, rip[4] = {}, flow[4] = {};
+	float flowCorr[64] = {};
+};
+bool wwCellOceanNative( float windDeg, WwOceanNative & out );
+
 #endif

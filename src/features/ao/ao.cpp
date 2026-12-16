@@ -44,6 +44,11 @@
 #include "features/vkframe/vkvolmask.h"	// lane VKAO4: the GI volume mask on the present device
 #include "features/vkframe/vkrtbuf.h"	// lane VKBUF2: cellGiHalf / cellGiHalfKey on the present device by name
 #include <cstring>
+
+extern bool wwVkCellRenderGbuf( Scene * scene, std::uintptr_t gbufKey, std::uintptr_t gbufDepthKey, int w, int h, std::string & why );
+
+static WwCellAoNativeKeys g_aoNatKeys;
+static const void * g_aoNatDoc = nullptr;
 #include "features/clouds/cloudvol.h"	// lane LIGHTNING2: a storm's flash on the exterior ambient (wwLightningGround)
 #include "cellworldanim.h"	// lane NIFXLIGHT3: the world clock a .nifx light's dimmer follows
 #include "features/sky/atmosphere.h"	// lane FIX1101A (atmo): wwAtmoWbGain, the test white balance
@@ -1154,9 +1159,223 @@ void wwCellAoPass( Scene * scene, bool run )
 {
 	aoSortedList().scene = nullptr;	// lane PERFHUNT2: a list from an earlier paint is never taken
 	aoSortedList().nodes.clear();
-	if ( !scene || !scene->renderer )
+	if ( !scene )
 		return;
 	AoState & a = ao();
+	if ( WwVkPresent::viewIsNative() ) {
+		AoGpu & g = aoGpus()[nullptr];
+		g.ready = false;
+		g.aoReady = false;
+		g.giReady = false;
+		g.aoTex = 0;
+		g_aoNatKeys = WwCellAoNativeKeys();
+		g_aoNatDoc = nullptr;
+		if ( !run || !wwCellLightsWanted( scene ) )
+			return;
+		const bool forSsr = wwCellSsrWantsTargets( scene );
+		const bool forDecal = wwCellAoDecalWanted( scene->nifModel );
+		const bool forContact = wwContactShadowWantsTargets( scene );
+		const bool forDecalAngle = wwCellDecalMappedHas( scene->nifModel );
+		const int giRate = wwCellGiRate();
+		const bool forGi = giRate != 2 && wwCellGiVis() == 0
+			&& ( wwCellPrtOn() ? wwCellGiOn() : rtddgiCellReadUp( scene ) ) && wwCellPassFor( scene->nifModel ) == 0;
+		if ( !a.on && !wwAoSharedPassRuns( false, forSsr, forDecal || forContact || forGi || forDecalAngle || rtddgiRestirShaderDefine(), a.ssrRedOld ) ) {
+			a.last = QStringLiteral( "off" );
+			return;
+		}
+		int W = 0, H = 0;
+		if ( !WwVkPresent::viewSize( W, H ) || W < 1 || H < 1 )
+			return;
+		const int hw = std::max( ( W + 1 ) / 2, 1 ), hh = std::max( ( H + 1 ) / 2, 1 );
+		int ms[5][2] = { { W, H } };
+		for ( int m = 1; m < 5; m++ ) {
+			ms[m][0] = std::max( ms[m - 1][0] / 2, 1 );
+			ms[m][1] = std::max( ms[m - 1][1] / 2, 1 );
+		}
+		static int g_aoNatTags[24] = {};
+		auto tag = []( int idx ) { return reinterpret_cast<std::uintptr_t>( &g_aoNatTags[idx] ); };
+		const std::uintptr_t kGbuf = tag( 0 ), kDepth = tag( 1 );
+		const std::uintptr_t kMip[5] = { kGbuf, tag( 2 ), tag( 3 ), tag( 4 ), tag( 5 ) };
+		const std::uintptr_t kRaw = tag( 6 ), kAcross = tag( 7 ), kFin = tag( 8 );
+		const std::uintptr_t kXz[5] = { tag( 9 ), tag( 10 ), tag( 11 ), tag( 12 ), tag( 13 ) };
+		const std::uintptr_t kXa = tag( 14 ), kXb = tag( 15 ), kXe = tag( 16 );
+		const std::uintptr_t kGiHalf = tag( 17 ), kGiHalfKey = tag( 18 );
+		std::string why;
+		if ( !WwVkPresent::sharedTargetNative( kGbuf, 0, W, H, 1, 0x8814u, why )
+			|| !WwVkPresent::sharedTargetNative( kDepth, 0, W, H, 1, 0x88F0u, why ) )
+			return;
+		for ( int m = 1; m < 5; m++ )
+			if ( !WwVkPresent::sharedTargetNative( kMip[m], 0, ms[m][0], ms[m][1], 1, 0x822Eu, why ) )
+				return;
+		if ( !wwVkCellRenderGbuf( scene, kGbuf, kDepth, W, H, why ) )
+			return;
+		float p00 = 1.0f, p11 = 1.0f;
+		if ( const FloatVector4 * pm = scene->activeProjection() ) {
+			p00 = pm[0][0];
+			p11 = pm[1][1];
+		}
+		WwVkPresent::LightRun t;
+		t.pass = WwVkPresent::LightAo;
+		auto shImg = [&]( std::uintptr_t key, unsigned fmt, int iw, int ih ) {
+			WwVkPresent::LightImage i;
+			i.share = key;
+			i.glFmt = fmt;
+			i.w = iw;
+			i.h = ih;
+			t.img.push_back( i );
+			return int( t.img.size() ) - 1;
+		};
+		auto put = []( WwVkPresent::LightDispatch & d, int k, float x, float y, float z, float w ) {
+			const float v[4] = { x, y, z, w };
+			std::memcpy( d.pc + 16 * k, v, sizeof( v ) );
+		};
+		auto putI = []( WwVkPresent::LightDispatch & d, int x, int y ) {
+			const int v[4] = { x, y, 0, 0 };
+			std::memcpy( d.pc + 112, v, sizeof( v ) );
+		};
+		auto job = [&]( int kernel, int out0 ) {
+			WwVkPresent::LightDispatch d;
+			d.kernel = kernel;
+			d.out0 = out0;
+			put( d, 2, float( ms[1][0] ), float( ms[1][1] ), float( ms[2][0] ), float( ms[2][1] ) );
+			put( d, 3, float( ms[3][0] ), float( ms[3][1] ), float( ms[4][0] ), float( ms[4][1] ) );
+			put( d, 4, float( W ), float( H ), float( hw ), float( hh ) );
+			return d;
+		};
+		int mip[5] = { shImg( kGbuf, 0x8814u, W, H ), -1, -1, -1, -1 };
+		for ( int m = 1; m < 5; m++ )
+			mip[m] = shImg( kMip[m], 0x822Eu, ms[m][0], ms[m][1] );
+		for ( int m = 1; m < 5; m++ ) {
+			WwVkPresent::LightDispatch d = job( WwVkPresent::LightAoMip, mip[m] );
+			putI( d, m, 0 );
+			d.t[0] = mip[m - 1];
+			t.d.push_back( d );
+		}
+		std::uintptr_t aoOutKey = 0;
+		const bool runVanilla = a.on && a.method == WwAoVanilla;
+		if ( runVanilla ) {
+			if ( WwVkPresent::sharedTargetNative( kRaw, 0, hw, hh, 1, 0x8230u, why )
+				&& WwVkPresent::sharedTargetNative( kAcross, 0, hw, hh, 1, 0x8230u, why )
+				&& WwVkPresent::sharedTargetNative( kFin, 0, hw, hh, 1, 0x822Eu, why ) ) {
+				const int raw = shImg( kRaw, 0x8230u, hw, hh );
+				const int across = shImg( kAcross, 0x8230u, hw, hh );
+				const int fin = shImg( kFin, 0x822Eu, hw, hh );
+				int angles = kAoAngles;
+				if ( !a.qualityRedOld )
+					angles = std::max( 2, angles >> ( 3 - std::clamp( a.quality, 0, 3 ) ) );
+				WwVkPresent::LightDispatch d = job( WwVkPresent::LightAoRaw, raw );
+				put( d, 0, p00, p11, kAoRadius, kAoBias );
+				put( d, 1, kAoIntensity, 0.0f, 0.0f, 0.0f );
+				putI( d, angles, ( a.red & 4 ) ? 1 : 0 );
+				for ( int k = 0; k < 5; k++ )
+					d.t[k] = mip[k];
+				t.d.push_back( d );
+				d = job( WwVkPresent::LightAoBlur, across );
+				putI( d, 0, ( a.red & 2 ) ? 1 : 0 );
+				d.t[0] = raw;
+				t.d.push_back( d );
+				d = job( WwVkPresent::LightAoBlurF, fin );
+				putI( d, 1, ( a.red & 2 ) ? 1 : 0 );
+				d.t[0] = across;
+				t.d.push_back( d );
+				aoOutKey = kFin;
+			}
+		} else if ( a.on && a.method != WwAoVanilla ) {
+			bool aoxOk = true;
+			for ( int m = 0; m < 5 && aoxOk; m++ )
+				aoxOk = WwVkPresent::sharedTargetNative( kXz[m], 0, ms[m][0], ms[m][1], 1, 0x822Eu, why );
+			aoxOk = aoxOk && WwVkPresent::sharedTargetNative( kXa, 0, W, H, 1, 0x8229u, why )
+				&& WwVkPresent::sharedTargetNative( kXb, 0, W, H, 1, 0x8229u, why );
+			if ( aoxOk && a.method == WwAoXeGtao )
+				aoxOk = WwVkPresent::sharedTargetNative( kXe, 0, W, H, 1, 0x8230u, why );
+			if ( aoxOk ) {
+				int xz[5];
+				for ( int m = 0; m < 5; m++ )
+					xz[m] = shImg( kXz[m], 0x822Eu, ms[m][0], ms[m][1] );
+				const int xa = shImg( kXa, 0x8229u, W, H ), xb = shImg( kXb, 0x8229u, W, H );
+				const int xe = a.method == WwAoXeGtao ? shImg( kXe, 0x8230u, W, H ) : -1;
+				int slices = kAoxSlices, steps = kAoxSteps;
+				wwAoTierCounts( a.quality, a.qualityRedOld, slices, steps );
+				const float c[6][4] = { { 2.0f / p00, -2.0f / p11, -1.0f / p00, 1.0f / p11 },
+					{ kAoxRadius, kAoxFalloff, kAoxIntensity, kAoxPower },
+					{ float( slices ), float( steps ), kAoxDenoiseRadius, kAoxDenoiseSigma },
+					{ kAoxBlurBeta, float( W ), float( H ), 0.0f },
+					{ float( ms[1][0] ), float( ms[1][1] ), float( ms[2][0] ), float( ms[2][1] ) },
+					{ float( ms[3][0] ), float( ms[3][1] ), float( ms[4][0] ), float( ms[4][1] ) } };
+				auto aJob = [&]( int kernel, int out0, int stage, int level ) {
+					WwVkPresent::LightDispatch d;
+					d.kernel = kernel;
+					d.out0 = out0;
+					std::memcpy( d.pc, c, sizeof( c ) );
+					const int v[4] = { stage, level, 0, 0 };
+					std::memcpy( d.pc + 112, v, sizeof( v ) );
+					return d;
+				};
+				WwVkPresent::LightDispatch d = aJob( WwVkPresent::LightAoxZ, xz[0], 1, 0 );
+				d.t[0] = mip[0];
+				t.d.push_back( d );
+				for ( int m = 1; m < 5; m++ ) {
+					d = aJob( WwVkPresent::LightAoxZ, xz[m], 2, m );
+					d.t[1] = xz[m - 1];
+					t.d.push_back( d );
+				}
+				const int * st = wwAoMethodStages( a.method );
+				int in = -1;
+				for ( int i = 0; st[i]; i++ ) {
+					if ( a.methodRed == 2 && st[i] == 5 )
+						break;
+					const int out = st[i] == 6 ? xe : in == xa ? xb : xa;
+					if ( out < 0 )
+						break;
+					d = aJob( st[i] == 6 ? WwVkPresent::LightAoxXe : WwVkPresent::LightAoxR8, out, st[i], 0 );
+					if ( st[i] == 3 || st[i] == 4 || st[i] == 6 ) {
+						d.t[0] = mip[0];
+						for ( int m = 1; m < 5; m++ )
+							d.t[m] = xz[m];
+					} else {
+						if ( st[i] == 5 )
+							d.t[0] = mip[0];
+						d.t[1] = in;
+					}
+					t.d.push_back( d );
+					in = out;
+				}
+				if ( in == xa ) aoOutKey = kXa;
+				else if ( in == xb ) aoOutKey = kXb;
+			}
+		}
+		if ( !WwVkPresent::lightRun( t, why ) )
+			return;
+		if ( forGi ) {
+			if ( WwVkPresent::sharedTargetNative( kGiHalf, 0, hw, hh, 1, 0x881Au, why )
+				&& WwVkPresent::sharedTargetNative( kGiHalfKey, 0, hw, hh, 1, 0x8814u, why ) ) {
+				WwVkPresent::rtImgShareNative( WwVkPresent::kRtImgGiHalf, kGiHalf, hw, hh, why );
+				WwVkPresent::rtImgShareNative( WwVkPresent::kRtImgGiHalfKey, kGiHalfKey, hw, hh, why );
+			}
+		}
+		std::uintptr_t decalKey = 0;
+		if ( forDecal )
+			decalKey = wwCellAoDecalRunNative( scene, kGbuf, kDepth, W, H );
+		g_aoNatKeys.gbufKey = kGbuf;
+		g_aoNatKeys.depthKey = kDepth;
+		g_aoNatKeys.aoKey = aoOutKey;
+		g_aoNatKeys.decalKey = decalKey;
+		g_aoNatKeys.w = W;
+		g_aoNatKeys.h = H;
+		for ( int m = 1; m < 5; m++ ) {
+			g_aoNatKeys.mipKey[m] = kMip[m];
+			g_aoNatKeys.mipW[m] = ms[m][0];
+			g_aoNatKeys.mipH[m] = ms[m][1];
+		}
+		g_aoNatDoc = scene->nifModel;
+		g.ready = true;
+		g.aoReady = aoOutKey != 0;
+		g.doc = scene->nifModel;
+		a.last = QStringLiteral( "native vk %1x%2" ).arg( W ).arg( H );
+		return;
+	}
+	if ( !scene->renderer )
+		return;
 	Renderer * r = scene->renderer;
 	AoGpu & g = aoGpus()[r];
 	g.ready = false;
@@ -1813,6 +2032,15 @@ bool wwCellAoTargets( Scene * scene, WwCellAoTargets & out )
 	return true;
 }
 
+bool wwCellAoNativeKeys( Scene * scene, WwCellAoNativeKeys & out )
+{
+	out = WwCellAoNativeKeys();
+	if ( !WwVkPresent::viewIsNative() || !scene || g_aoNatDoc != scene->nifModel || !g_aoNatKeys.gbufKey )
+		return false;
+	out = g_aoNatKeys;
+	return true;
+}
+
 // MODULES1: the draw's setup left a depth test that writes (LESS / LEQUAL): the depth pre-pass may hold it
 static bool aoDepthWrites()
 {
@@ -1869,6 +2097,8 @@ static quint64 aoVertexKey( Scene * scene, NifSkopeOpenGLContext::Program * prog
 
 void wwCellAoDraw( Scene * scene, bool cellProgram, const void * shape )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return;
 	PassTime::DrawCpuScope cpuT( PassTime::CpuAoDraw );	// lane PERF2
 	if ( !scene || !scene->renderer )
 		return;
@@ -2062,6 +2292,8 @@ bool wwCellAoVkTarget( unsigned drawFb, unsigned & color, unsigned & depth, int 
 
 void wwCellAoPrepassShare( Scene * scene )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return;
 	AoState & a = ao();
 	a.equal = false;
 	a.eqSet = false;
@@ -2096,6 +2328,8 @@ void wwCellAoPrepassShare( Scene * scene )
 
 void wwCellAoPrepassEnd( Scene * scene )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return;
 	Q_UNUSED( scene );
 	AoState & a = ao();
 	if ( a.equal && a.eqSet )

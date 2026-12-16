@@ -9,6 +9,7 @@
 #include "features/post/cellfogbloom.h"
 #include "features/exposure/cellhdrformat.h"	// lane FRAMEFMT1: the frame's format rule (pure; tests/framefmt)
 #include "gl/celllights.h"
+#include "gl/lookdevstage.h"	// Wave 150D.3B: wwLookdevImageSpace for native toneRun
 #include "features/reflections/cellssr.h"
 #include "gl/celluniform.h"	// lane CELLUNI4: the known state the frame end's passes take
 #include "gl/glscene.h"
@@ -995,6 +996,19 @@ bool wwCellHdrDepthSpec( Scene * scene, int & w, int & h, int & samples, unsigne
 {
 	w = h = samples = 0;
 	format = 0;
+	if ( WwVkPresent::viewIsNative() ) {
+		const HdrState & s = hst();
+		int vw = s.w, vh = s.h;
+		if ( vw <= 0 || vh <= 0 )
+			WwVkPresent::viewSize( vw, vh );
+		if ( vw <= 0 || vh <= 0 )
+			return false;
+		w = vw;
+		h = vh;
+		samples = std::max( 1, s.samples > 0 ? s.samples : WwVkPresent::viewSamples() );
+		format = GL_DEPTH24_STENCIL8;
+		return true;
+	}
 	if ( !scene || !scene->renderer )
 		return false;
 	const auto it = hdrGpus().constFind( scene->renderer );
@@ -1279,6 +1293,8 @@ template <class F> std::vector<float> depthMaxRead( F * fn, GLuint tex, int w, i
  * (knownstale). WW_CELL_UNI6_RED=hdrdepth: made at every call. */
 unsigned int wwCellHdrDepthMax( Scene * scene )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return 0;
 	HdrState & s = hst();
 	if ( !s.active || s.scene != scene || !scene || !scene->renderer )
 		return 0;
@@ -1326,6 +1342,8 @@ QHash<Renderer *, ColorOnlyGpu> & colorOnlyGpus()
 
 int wwCellHdrDepthMsBegin( Scene * scene, int unit )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return 0;
 	HdrState & s = hst();
 	if ( !s.active || s.scene != scene || !scene || !scene->renderer )
 		return 0;
@@ -1362,7 +1380,7 @@ int wwCellHdrDepthMsBegin( Scene * scene, int unit )
 
 void wwCellHdrDepthMsEnd( Scene * scene, int unit )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return;
 	Renderer * r = scene->renderer;
 	auto fn = r->fn;
@@ -1379,6 +1397,33 @@ bool wwCellHdrBegin( Scene * scene )
 	HdrState & s = hst();
 	s.active = false;
 	s.scene = nullptr;
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !scene || scene->selecting || !wwCellImageSpaceWanted( scene ) || wwCellProbePass( scene ) )
+			return false;
+		if ( s.red ) {
+			note( s, QStringLiteral( "off (red perfrag: every fragment tone-mapped as drawn)" ) );
+			return false;
+		}
+		int W = 0, H = 0;
+		if ( !WwVkPresent::viewSize( W, H ) || W <= 0 || H <= 0 )
+			return false;
+		const int S = std::max( 1, WwVkPresent::viewSamples() );
+		std::string why;
+		if ( !WwVkPresent::toneFrameNative( W, H, S, why ) ) {
+			note( s, QStringLiteral( "refused (native toneFrame: %1)" ).arg( QString::fromStdString( why ) ) );
+			return false;
+		}
+		const float clearRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		WwVkPresent::toneFrameClearNative( clearRgba, 1.0f, 0u, why );
+		s.active = true;
+		s.serial++;
+		s.skyIn = false;
+		s.scene = scene;
+		s.w = W;
+		s.h = H;
+		s.samples = S;
+		return true;
+	}
 	if ( !scene || !scene->renderer || scene->selecting || !wwCellImageSpaceWanted( scene ) || wwCellProbePass( scene ) )
 		return false;
 	if ( s.red ) {
@@ -1703,6 +1748,128 @@ void wwCellHdrEnd( Scene * scene )
 {
 	ToneSteps ts;	// lane EMPTY240 R11-1
 	HdrState & s = hst();
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !s.active || s.scene != scene || !scene )
+			return;
+		s.active = false;
+		s.scene = nullptr;
+		const void * doc = scene->nifModel;
+		IsMeasureGpu & mg = isGpus()[nullptr];
+		if ( mg.vkTone ) {
+			const float * tpx = nullptr;
+			int tqw = 0, tqh = 0;
+			unsigned ttex = 0;
+			const int took = WwVkPresent::toneMeasureTake( tpx, tqw, tqh, ttex );
+			if ( took >= 0 ) {
+				mg.vkTone = false;
+				if ( took > 0 && mg.doc == doc && tpx )
+					isApply( scene, tpx, tqw, tqh );
+			}
+		}
+		std::string copyWhy;
+		WwVkPresent::toneFrameCopyDepthToViewNative( copyWhy );
+		wwCellSsrKeepFrame( scene, 0, s.w, s.h );
+
+		wwCellBloomPresentAllow( true );
+		wwCellBloomRun( scene, 0, 0, s.w, s.h, s.samples, GL_DEPTH24_STENCIL8, true );
+		const bool fogBloom = wwCellFogBloomRun( scene, 0, 0, s.w, s.h, s.samples, GL_DEPTH24_STENCIL8, true );
+
+		const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
+		WwLookdevIs ldis;
+		const bool haveLd = !L || !L->interior ? wwLookdevImageSpace( ldis ) : false;
+		const float * hdr = haveLd ? ldis.hdr : ( L && L->hasImageSpace ? L->isHdr : nullptr );
+		const float * cine = haveLd ? ldis.cine : ( L && L->hasImageSpace ? L->isCine : nullptr );
+		const float * tint = haveLd ? ldis.tint : ( L && L->hasImageSpace ? L->isTint : nullptr );
+
+		WwVkPresent::ToneRun t;
+		if ( cine ) {
+			t.job.cineE[0] = cine[0];
+			t.job.cineE[1] = cine[1];
+			t.job.cineE[2] = cine[2];
+		} else {
+			t.job.cineE[0] = t.job.cineE[1] = t.job.cineE[2] = 1.0f;
+		}
+		t.job.cineE[3] = hdr ? hdr[1] : 0.0f;
+		if ( tint ) {
+			for ( int i = 0; i < 4; i++ )
+				t.job.tint[i] = tint[i];
+		}
+		{
+			float wb[3] = { 1.0f, 1.0f, 1.0f };
+			wwAtmoWbGain( wb );
+			t.job.wbExposure[0] = wb[0] - 1.0f;
+			t.job.wbExposure[1] = wb[1] - 1.0f;
+			t.job.wbExposure[2] = wb[2] - 1.0f;
+		}
+		const float adapted = wwCellImageSpaceAdapted( scene );
+		float exposure = 1.0f;
+		if ( wwPhysSkyOn() )
+			exposure = 1.0f / ( 1.2f * std::exp2( wwPhysLastEvApplied() ) );
+		else if ( hdr && adapted >= 0.0f )
+			exposure = wwCellExposure( hdr, adapted );
+		t.job.wbExposure[3] = exposure;
+		t.job.bloomRect[0] = 0.0f;
+		t.job.bloomRect[1] = 0.0f;
+		t.job.bloomRect[2] = s.w > 0 ? 1.0f / float( s.w ) : 0.0f;
+		t.job.bloomRect[3] = s.h > 0 ? 1.0f / float( s.h ) : 0.0f;
+		t.job.fo[3] = adapted >= 0.0f ? adapted : 0.0f;
+
+		int flags = 0;
+		if ( wwCellTonemapVanilla() )
+			flags |= 1 << 4;
+		const WwCellToneInputs & ti = wwCellToneInputs();
+		if ( ti.lut )
+			flags |= 1 << 5;
+		if ( L && ( L->hasImageSpace || haveLd ) )
+			flags |= 1 << 10;
+		std::uintptr_t fogKey = 0;
+		unsigned fogTex = 0;
+		if ( fogBloom && wwCellFogBloomVkTarget( fogKey, fogTex ) ) {
+			flags |= 1 << 9;
+			t.fogKey = fogKey;
+			t.fogTex = 0u;
+		}
+		if ( wwCellBloomPresent() ) {
+			WW_SWITCH_STATIC( bool, skyAddVk, wwEnv( "WW_CELL_BLOOM_SKY_RED" ).trimmed() == "add" );
+			flags |= 1 << 7;
+			if ( !skyAddVk )
+				flags |= 1 << 11;
+			t.bloom = &wwCellBloomPresentJob();
+			wwCellBloomPresentWeights( t.job.fo[0], t.job.fo[1], t.job.fo[2] );
+		}
+		if ( isMeasureMode() == 0 ) {
+			t.measQw = std::max( 1, s.w >> 2 );
+			t.measQh = std::max( 1, s.h >> 2 );
+		}
+		t.job.ints[0] = flags;
+		const int dither = wwCellDitherSeed();
+		t.job.ints[1] = dither >= 0 ? 1 : 0;
+		t.job.ints[2] = std::max( dither, 0 );
+		WW_SWITCH_STATIC( bool, skyholeOld, wwEnv( "WW_CELL_SKYHOLE_RED" ).trimmed() == "old" );
+		t.splitSky = !skyholeOld && !s.skyIn;
+		t.sorted = true;
+		t.lut = ti.lut;
+		t.lutGen = ti.lutGen;
+		t.vp[0] = 0;
+		t.vp[1] = 0;
+		t.vp[2] = s.w;
+		t.vp[3] = s.h;
+		std::string runWhy;
+		const bool vkDrew = WwVkPresent::toneRun( t, runWhy );
+		wwCellBloomDone( nullptr, kFoBloomUnit );
+		wwCellFogBloomDone( nullptr, kFogBloomUnit );
+		if ( vkDrew && t.measQw > 0 && WwVkPresent::toneMeasureRan() ) {
+			mg.vkTone = true;
+			mg.doc = doc;
+			mg.qw = t.measQw;
+			mg.qh = t.measQh;
+			isServed().insert( doc, true );
+		}
+		note( s, vkDrew
+			? QStringLiteral( "linear frame %1x%2, %3 sample(s), native Vulkan tone map" ).arg( s.w ).arg( s.h ).arg( s.samples )
+			: QStringLiteral( "native toneRun refused: %1" ).arg( QString::fromStdString( runWhy ) ) );
+		return;
+	}
 	if ( !s.active || s.scene != scene || !scene || !scene->renderer )
 		return;
 	wwCellDrawProbe( scene, QStringLiteral( "at the frame's end" ) );	// lane VOLAIR1 (gates only)
@@ -2198,4 +2365,14 @@ void wwCellHdrEnd( Scene * scene )
 		: QStringLiteral( "linear frame %1x%2, %3 sample(s), one tone map over every pixel (depth / stencil blit refused, GL error %4)" )
 			.arg( s.w ).arg( s.h ).arg( s.samples ).arg( blitErr ) );
 	ts.at( "restore and note" );
+}
+
+std::uintptr_t wwCellHdrColorNativeKey()
+{
+	return WwVkPresent::toneFrameIsNative() ? WwVkPresent::toneFrameColorKey() : 0;
+}
+
+std::uintptr_t wwCellHdrDepthNativeKey()
+{
+	return WwVkPresent::toneFrameIsNative() ? WwVkPresent::toneFrameDsKey() : 0;
 }

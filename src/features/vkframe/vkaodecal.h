@@ -19,6 +19,8 @@ struct AoDecalCopy
 	unsigned vbo;  //!< vec3 positions: maskVerts mask triangles, then the footprint box's 36
 	int maskVerts;
 	std::uint64_t volGen = 0;  //!< > 0: the owner's model-set generation (the volume and vertices copied only when it moves)
+	std::uintptr_t volKey = 0; //!< native Vulkan (viewIsNative): sharedTarget 3D RGBA32F volume key
+	const float * pos = nullptr; //!< native Vulkan (viewIsNative): CPU vec3 array of (maskVerts + 36) vertices
 };
 
 struct AoDecalRun
@@ -28,6 +30,7 @@ struct AoDecalRun
 	bool add = false;   //!< aoAdd: blend ONE ONE; else DST_COLOR ZERO
 	int red = 0;        //!< 1 mask dropped, 2 the other blend, 4 aoMode 0 in the AO draw, 8 cull BACK, 16 no clamp, 32 bit kept
 	std::uintptr_t ds = 0, target = 0, selfId = 0;  //!< sharedTarget keys: D24S8, R32F, R32F
+	std::uintptr_t gbufKey = 0; //!< native Vulkan (viewIsNative): sharedTarget RGBA32F 2D g-buffer key
 	float proj[4] = {}, sc = 1.0f;
 	std::vector<AoDecalCopy> copies;
 };

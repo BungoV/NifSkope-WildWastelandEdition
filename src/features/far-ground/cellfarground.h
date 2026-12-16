@@ -57,6 +57,17 @@ bool vkDraw( Scene * scene, NifSkopeOpenGLContext::Program * prog, int block, in
  * walk, before the queues' flush, before the bindless arena moves); vkFlushBefore: before any other shape's draw */
 void vkFlush();
 void vkFlushBefore( Scene * scene, int block );
+
+//! Wave 150D.3C: native Vulkan keys for zero-GL Cell View (vkcell_scene.inc)
+struct NativeKeys
+{
+	std::uintptr_t gridKey = 0, ltexKey = 0, atlasKey = 0, cellTabKey = 0, poolNearKey = 0, poolFarKey = 0;
+	std::uintptr_t recsBufKey = 0, idsBufKey = 0, binKey = 0;
+	int mode = 0;
+	int nx = 0, ny = 0, ncx = 0, ncy = 0, gx0 = 0, gy0 = 0, spc = 32;
+	float ox = 0.0f, oy = 0.0f;
+};
+NativeKeys nativeKeys( const void * nif );
 }
 
 #endif

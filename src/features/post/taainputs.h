@@ -4,6 +4,8 @@
 #include <QString>
 #include <QVector>
 
+#include <cstdint>
+
 class Node;
 class Scene;
 
@@ -33,5 +35,16 @@ unsigned wwTaaInputsMaskTex( Scene * scene, int & w, int & h );
 bool wwTaaInputsCamera( Scene * scene, float reproj[16], float & jitX, float & jitY );
 //! One line: what the last pass drew and cost, or why it did not run.
 QString wwTaaInputsEcho();
+
+/*! Wave 150D.3B: native Vulkan sharedTarget keys for TAA inputs (velocity RG16F, mask RGBA8, depth D24S8). */
+struct WwTaaInputsNativeKeys
+{
+	bool valid = false;
+	std::uintptr_t velKey = 0;
+	std::uintptr_t maskKey = 0;
+	std::uintptr_t depthKey = 0;
+	int w = 0, h = 0;
+};
+WwTaaInputsNativeKeys wwTaaInputsNativeKeys( Scene * scene );
 
 #endif

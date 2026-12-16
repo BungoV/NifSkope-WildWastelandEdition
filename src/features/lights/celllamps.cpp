@@ -617,14 +617,23 @@ static void lsDrop( Renderer * r, Gpu & g )
 static void shadowAlloc( Renderer * r, Gpu & g, int face )
 {
 	const std::uintptr_t key = shadowShareKey( r );  // BATCH1114: VKFAR6's key (gpus() moves &g.shTex)
-	if ( g.shTex && g.shShared && !WwVkPresent::sharedTargetIs( key, g.shTex ) ) {
+	const bool native = WwVkPresent::viewIsNative();
+	if ( ( g.shTex || ( native && g.shShared ) ) && g.shShared && !WwVkPresent::sharedTargetIs( key, native ? 0u : g.shTex ) ) {
 		g.shTex = 0;	// lane VKOBJ4: the present device dropped it (its GL name went with it); the slots are empty
 		g.shShared = false;
 		std::fill( g.shSlot, g.shSlot + kShadowSlots, -1 );
 		g.shStamp++;
 	}
-	if ( g.shTex )
+	if ( g.shTex || ( native && g.shShared ) )
 		return;
+	if ( native ) {
+		std::string why;
+		g.shAsked = true;
+		g.shShared = WwVkPresent::sharedTargetNative( key, 3, face, face, 6 * kShadowSlots, GL_DEPTH_COMPONENT16, why );
+		g.shTex = 0;
+		g.shFace = face;
+		return;
+	}
 	auto fn = r->fn;
 	GLint prevActive = 0;
 	fn->glGetIntegerv( GL_ACTIVE_TEXTURE, &prevActive );
@@ -1567,6 +1576,8 @@ void wwCellShadowPass( Scene * scene )
 	if ( !L )
 		return;
 	Renderer * r = scene->renderer;
+	if ( !r )
+		return;
 	Gpu & g = gpus()[r];
 	const int ver = s.version.value( scene->nifModel );
 	if ( g.shDoc != scene->nifModel || g.shVersion != ver ) {
@@ -2047,9 +2058,14 @@ QString wwCellShadowEcho( Scene * scene )
 // lane VOLAIR1: the light buffer's spheres (src/gl/celllights.h)
 const std::vector<float> * wwCellLightSpheres( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !gpus().contains( scene->renderer ) )
+	if ( !scene )
 		return nullptr;
-	const Gpu & g = gpus()[scene->renderer];
+	Renderer * rk = WwVkPresent::viewIsNative() ? nullptr : scene->renderer;
+	if ( !WwVkPresent::viewIsNative() && !rk )
+		return nullptr;
+	if ( !gpus().contains( rk ) )
+		return nullptr;
+	const Gpu & g = gpus()[rk];
 	if ( g.doc != scene->nifModel || int( g.spheres.size() / 4 ) != g.count )
 		return nullptr;
 	return &g.spheres;
@@ -2067,4 +2083,24 @@ void wwCellShadowSetOn( bool on )
 		return;
 	s.shadowOn = on;
 	QSettings().setValue( QStringLiteral( "WW/CellShadow" ), on );
+}
+
+std::uintptr_t wwCellShadowCubeNativeKey( Scene * scene, bool & outOn, float & outTexel )
+{
+	outOn = false;
+	outTexel = 0.0f;
+	if ( !scene || !wwCellShadowOn() )
+		return 0;
+	Renderer * r = scene->renderer;
+	if ( !gpus().contains( r ) )
+		return 0;
+	const Gpu & g = gpus()[r];
+	if ( !g.shShared || g.shFace < 1 )
+		return 0;
+	const std::uintptr_t key = shadowShareKey( r );
+	if ( !WwVkPresent::sharedTargetIs( key, 0u ) )
+		return 0;
+	outOn = true;
+	outTexel = 1.0f / float( g.shFace );
+	return key;
 }

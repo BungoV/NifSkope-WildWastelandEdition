@@ -9,6 +9,7 @@
 
 #include "gl/glcontext.hpp"
 
+#include <cstdint>
 #include <vector>
 
 class Scene;
@@ -49,5 +50,8 @@ int wwAirLampAtlasFrame( Scene * scene, const WwCellLighting * L, const float ca
 //! lane VKAIR17: the atlas is a shared target of the present device while wanted (the air view's readers on Vulkan; set a
 //! frame before wwAirLampAtlasFrame); a flip makes it again (airlampatlasshare.h)
 void wwAirLampAtlasShare( bool wanted );
+//! Wave 150D.3B: pure-Vulkan native keys (0 when inactive)
+std::uintptr_t wwAirLampAtlasNativeKey();
+std::uintptr_t wwAirLampTableNativeKey();
 
 #endif

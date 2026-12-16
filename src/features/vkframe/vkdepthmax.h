@@ -18,10 +18,13 @@ struct DepthMaxRun
 	unsigned ds = 0;       //!< GL's multisample depth-stencil the draw reads (must be the tone frame's)
 	int samples = 0;       //!< depthSamples: the frame's samples
 	int red = 0;           //!< gates only: 1 depthSamples 1 (sample 0 alone), 2 the target cleared, no draw
+	std::uintptr_t srcDepthKey = 0; //!< native Vulkan (viewIsNative): optional sharedTarget depth key (0: tone frame depth)
+	std::uintptr_t outKey = 0;      //!< native Vulkan (viewIsNative): optional sharedTarget R32F output key (0: route default)
 };
-/* GL current: the farthest depth drawn on Vulkan into the route's shared R32F twin; tex = its GL name (NEAREST, CLAMP).
- * false: why; nothing drawn (GL draws its quad into its own target). */
+/* GL current (or native Vulkan when viewIsNative()): the farthest depth drawn on Vulkan into the route's shared R32F twin;
+ * tex = its GL name (NEAREST, CLAMP) in hybrid mode, 0 in native mode. false: why; nothing drawn. */
 bool depthMaxRun( const DepthMaxRun & r, unsigned & tex, std::string & why );
+std::uintptr_t depthMaxDefaultOutKey();
 void depthMaxOnGl( const char * why );
 FxStat takeDepthMaxStat();
 }  // namespace WwVkPresent

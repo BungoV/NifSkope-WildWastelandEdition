@@ -137,4 +137,35 @@ bool wwCellWaterPlaneOver( Scene * scene, float x, float y, float z, float maxDe
 //! Lane WATERUNDER5: the worldspace's default WATR for this document (0 = none, an interior)
 void wwCellWaterSetDefault( const void * nif, quint32 form );
 
+//! Native Vulkan (Wave 150D.3A): zero-GL water draw entry point for vkcell_scene.inc.
+struct WwVkCellFrameGlobals;
+struct WwWaterNativeDraw
+{
+	const void * posPtr = nullptr;      //!< float3 positions
+	long long posBytes = 0;
+	const void * normPtr = nullptr;     //!< optional float3 normals
+	long long normBytes = 0;
+	const void * uvPtr = nullptr;       //!< optional float2 UVs
+	long long uvBytes = 0;
+	const void * idxPtr = nullptr;      //!< uint16 triangle indices
+	long long idxBytes = 0;
+	int indexCount = 0;
+	int baseVertex = 0;
+	const void * globalUboPtr = nullptr;
+	long long globalUboBytes = 0;
+	const void * shadowUboPtr = nullptr;
+	long long shadowUboBytes = 0;
+	float modelView[16] = {};
+	float normalMat[9] = {};
+	std::uintptr_t colorKey = 0;        //!< optional ray-pass RGBA32F target key (0: tone frame)
+	std::uintptr_t rayDepthKey = 0;     //!< optional ray-pass depth-stencil target key (0: tone frame)
+	std::uintptr_t ssrRawKey = 0;       //!< optional native SSR raw reflection key
+	std::uintptr_t ssrFinKey = 0;       //!< optional native SSR final reflection key
+	std::uint64_t noiseTex[3] = { 0u, 0u, 0u }; //!< directTexUpload handles for WATR noise layers 0..2
+	const WwVkCellFrameGlobals * frameGlobals = nullptr; //!< active Cell View frame lighting/fog/atmo/CSM globals
+	bool reuseSceneSnapshot = false;    //!< true for shapes 2..N of the same frame (reuses once-per-frame color+depth resolve)
+};
+bool wwCellWaterNoisePaths( const void * nif, int block, QString outPaths[3] );
+bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & d );
+
 #endif

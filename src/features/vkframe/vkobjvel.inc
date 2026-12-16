@@ -419,14 +419,17 @@ bool ovWork( std::string & why )
 		return false;
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const bool native = view().native;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (objvel) returned " + std::to_string( int( r ) );
@@ -529,7 +532,8 @@ std::string objVelRefusal()
 	objvel::OvState & S = objvel::ovState();
 	if ( S.broken )
 		return S.brokenWhy;
-	if ( !vk().ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !vk().ok || ( !native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	return std::string();
 }
@@ -560,10 +564,13 @@ bool objVelRun( const ObjVelRun & r, std::string & why )
 	if ( n > kOvMaxDraws )
 		return refuse( std::to_string( n ) + " draws (the route takes " + std::to_string( kOvMaxDraws ) + ")" );
 	// the targets: the owner's shared g.vel / g.mask / g.depth at the pass's size
+	const bool native = view().native;
 	const Shared * tv = sharedFind( r.velKey );
 	const Shared * tm = sharedFind( r.maskKey );
 	const Shared * td = sharedFind( r.depthKey );
-	if ( !tv || !tv->tex || tv->fmt != VK_FORMAT_R16G16_SFLOAT || !tm || !tm->tex || tm->fmt != VK_FORMAT_R8G8B8A8_UNORM || !td || !td->tex )
+	if ( !tv || ( !native && !tv->tex ) || !tv->view || tv->fmt != VK_FORMAT_R16G16_SFLOAT
+		|| !tm || ( !native && !tm->tex ) || !tm->view || tm->fmt != VK_FORMAT_R8G8B8A8_UNORM
+		|| !td || ( !native && !td->tex ) )
 		return refuse( "the TAA inputs' targets are not shared (RG16F, RGBA8, depth)" );
 	if ( tv->w != r.w || tv->h != r.h || tm->w != r.w || tm->h != r.h || td->w != r.w || td->h != r.h || tv->samples != 1 || td->samples != 1 )
 		return refuse( "the shared targets are not the pass's size" );
@@ -610,6 +617,16 @@ bool objVelRun( const ObjVelRun & r, std::string & why )
 		const ObjVelDraw & x = r.draws[std::size_t( d )];
 		if ( !x.alphaTest && !x.covMode )
 			continue;
+		if ( native ) {
+			if ( VkImageView iv = directTexViewOf( x.baseDirectTex ) ) {
+				OvBase b {};
+				b.view = iv;
+				b.smp = directTexSamplerOf( 3 );
+				bases.emplace_back( 0u, b );
+				baseOf[std::size_t( d )] = int( bases.size() ) - 1;
+			}
+			continue;
+		}
 		int hit = -1;
 		for ( std::size_t i = 0; i < bases.size() && hit < 0; i++ )
 			if ( bases[i].first == x.baseTex )
@@ -626,7 +643,7 @@ bool objVelRun( const ObjVelRun & r, std::string & why )
 	}
 	std::string w;
 	int slot = -1;
-	if ( !fxStatic( w ) || !ovStatic( w ) || !ovSems( w ) || !ovPass( td->fmt, slot, w ) )
+	if ( !fxStatic( w ) || !ovStatic( w ) || ( !native && !ovSems( w ) ) || !ovPass( td->fmt, slot, w ) )
 		return breakOff( w );
 	if ( !ovPipe( slot, 0, w ) || !ovPipe( slot, 1, w ) )
 		return w.rfind( "no depthClipControl", 0 ) == 0 ? refuse( w ) : breakOff( w );
@@ -634,7 +651,7 @@ bool objVelRun( const ObjVelRun & r, std::string & why )
 	if ( std::string fw; !fenceDone( S.fence, S.pending, "objvel", fw ) )
 		return refuse( fw );
 	S.pending = false;
-	if ( !objTexFlush( w ) )
+	if ( !native && !objTexFlush( w ) )
 		return refuse( "the texture cache's flush: " + w );
 	if ( !ovFb( tv, tm, td, slot, w ) || !ovSets( n, w )
 		|| !csmBuf( S.geo, VkDeviceSize( geoNeed ), false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, w )
@@ -723,18 +740,23 @@ bool objVelRun( const ObjVelRun & r, std::string & why )
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
 	S.slot = slot;
 	S.red = r.red;
-	// GL's steps 1-2 (the targets) and the BaseMaps' twins signalled -> the worker's job -> GL waits
-	std::vector<GLuint> texNames { tv->tex, tm->tex, td->tex };
-	for ( const auto & b : bases )
-		texNames.push_back( b.second.gl );
-	std::sort( texNames.begin(), texNames.end() );
-	texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	// GL's steps 1-2 (the targets) and the BaseMaps' twins signalled -> the worker's job -> GL waits (native: zero GL semaphores)
+	std::vector<GLuint> texNames;
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		texNames = { tv->tex, tm->tex, td->tex };
+		for ( const auto & b : bases )
+			texNames.push_back( b.second.gl );
+		std::sort( texNames.begin(), texNames.end() );
+		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+		lay.assign( texNames.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	if ( !opWorkerRun( ovWork, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the movers
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

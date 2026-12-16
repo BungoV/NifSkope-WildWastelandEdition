@@ -26,6 +26,7 @@
 #include "features/overlays/debugview.h"	// lane DEBUGVIEW1: the water draws under a debug view
 #include "features/vkframe/vkpresent.h"	// lane VKWATER1: the water on the Vulkan view (row G5)
 #include "features/vkframe/vkwater.h"
+#include "features/vkframe/vkcell_scene.h"
 #include "features/near/cellbindless.h"	// lane VKWATER3: a pooled shape's range
 
 #include <QFile>
@@ -543,6 +544,8 @@ static void wwCellWaterVkRoute( NifSkopeOpenGLContext::GLFunctions * fn, NifSkop
 
 bool wwCellWaterVkDraw( int indexCount )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return false;
 	const VkWaterArm a = g_vkWaterArm;
 	g_vkWaterArm = VkWaterArm();
 	if ( !a.fn || !a.prog )
@@ -579,6 +582,8 @@ bool wwCellWaterVkDraw( int indexCount )
 
 bool wwCellWaterUniforms( Scene * scene, int block, int unit )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return false;
 	WaterState & s = st();
 	if ( !scene || !scene->renderer )
 		return false;
@@ -1141,4 +1146,499 @@ QString wwCellWaterEcho( const void * nif )
 			: QString() )
 		// lane WATERLOOK1: what the spectrum built (said only while its row is on)
 		+ ( wwCellOceanEcho().isEmpty() ? QString() : QStringLiteral( "; " ) + wwCellOceanEcho() );
+}
+
+bool wwCellWaterNoisePaths( const void * nif, int block, QString outPaths[3] )
+{
+	if ( !nif || !outPaths )
+		return false;
+	const WaterState & s = st();
+	const auto dit = s.docs.constFind( nif );
+	if ( dit == s.docs.constEnd() )
+		return false;
+	const auto sit = dit->shapeBody.constFind( block );
+	if ( sit == dit->shapeBody.constEnd() )
+		return false;
+	const WaterBody & b = dit->bodies[sit.value()];
+	for ( int k = 0; k < 3; k++ )
+		outPaths[k] = b.noise[k];
+	return true;
+}
+
+bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & d )
+{
+	if ( !WwVkPresent::viewIsNative() || !scene || !d.posPtr || !d.idxPtr || d.indexCount < 3 )
+		return false;
+	WaterState & s = st();
+	const auto dit = s.docs.constFind( scene->nifModel );
+	if ( dit == s.docs.constEnd() )
+		return false;
+	const auto sit = dit->shapeBody.constFind( block );
+	if ( sit == dit->shapeBody.constEnd() )
+		return false;
+	const WaterBody & b = dit->bodies[sit.value()];
+	int w = 0, h = 0;
+	if ( !WwVkPresent::viewSize( w, h ) || w < 1 || h < 1 )
+		return false;
+	std::string why;
+	static int g_waterRefrColorKey = 0, g_waterRefrDepthKey = 0;
+	static bool g_waterSnapScene = false, g_waterSnapDepth = false;
+	static int g_waterSnapW = 0, g_waterSnapH = 0;
+	const std::uintptr_t refrColorKey = reinterpret_cast<std::uintptr_t>( &g_waterRefrColorKey );
+	const std::uintptr_t refrDepthKey = reinterpret_cast<std::uintptr_t>( &g_waterRefrDepthKey );
+	bool haveScene = false, haveDepth = false;
+	if ( !d.rayDepthKey && WwVkPresent::toneFrameColorKey() && WwVkPresent::toneFrameDsKey() ) {
+		if ( d.reuseSceneSnapshot && g_waterSnapW == w && g_waterSnapH == h ) {
+			haveScene = g_waterSnapScene;
+			haveDepth = g_waterSnapDepth;
+		} else {
+			haveScene = WwVkPresent::sharedTargetNative( refrColorKey, 0, w, h, 1, 0x881Au, why )
+				&& WwVkPresent::sharedCopyOrResolveNative( WwVkPresent::toneFrameColorKey(), refrColorKey, false, why );
+			haveDepth = WwVkPresent::sharedTargetNative( refrDepthKey, 0, w, h, 1, 0x88F0u, why )
+				&& WwVkPresent::sharedCopyOrResolveNative( WwVkPresent::toneFrameDsKey(), refrDepthKey, true, why );
+			g_waterSnapScene = haveScene;
+			g_waterSnapDepth = haveDepth;
+			g_waterSnapW = w;
+			g_waterSnapH = h;
+		}
+	}
+	WwVkPresent::WaterRun r;
+	r.w = w;
+	r.h = h;
+	r.colorKey = d.colorKey;
+	r.rayDepthKey = d.rayDepthKey;
+	r.variant = d.rayDepthKey ? WwVkPresent::kWaterLookM
+		: ( wwCellWaterLookOn() ? WwVkPresent::kWaterLook : WwVkPresent::kWaterOff );
+	const WwVkPresent::WaterTables & tab = WwVkPresent::waterTables( r.variant );
+	r.psBytes = tab.psBytes;
+	r.census.tess = tab.tess;
+	r.count = d.indexCount;
+	r.baseVertex = d.baseVertex;
+	r.eboCpuPtr = d.idxPtr;
+	r.eboBytes = d.idxBytes;
+	r.vp[0] = 0; r.vp[1] = 0; r.vp[2] = w; r.vp[3] = h;
+	r.depthTest = true;
+	r.depthMask = true;
+	r.cullOn = false;
+	r.key = reinterpret_cast<std::uintptr_t>( g_vkWaterKeys );
+	// Vertex attributes: loc 0 = pos (float3), loc 2 = norm (float3), loc 7 = uv (float2)
+	r.attr[0].on = true; r.attr[0].size = 3; r.attr[0].type = 0x1406u; r.attr[0].stride = 12;
+	r.attr[0].cpuPtr = d.posPtr; r.attr[0].bufBytes = d.posBytes;
+	if ( d.normPtr && d.normBytes > 0 ) {
+		r.attr[2].on = true; r.attr[2].size = 3; r.attr[2].type = 0x1406u; r.attr[2].stride = 12;
+		r.attr[2].cpuPtr = d.normPtr; r.attr[2].bufBytes = d.normBytes;
+	}
+	if ( d.uvPtr && d.uvBytes > 0 ) {
+		r.attr[6].on = true; r.attr[6].size = 2; r.attr[6].type = 0x1406u; r.attr[6].stride = 8;
+		r.attr[6].cpuPtr = d.uvPtr; r.attr[6].bufBytes = d.uvBytes;
+	}
+	if ( d.globalUboPtr && d.globalUboBytes > 0 ) {
+		r.global.cpuPtr = d.globalUboPtr; r.global.size = d.globalUboBytes; r.global.bufBytes = d.globalUboBytes;
+	}
+	if ( d.shadowUboPtr && d.shadowUboBytes > 0 ) {
+		r.shadow.cpuPtr = d.shadowUboPtr; r.shadow.size = d.shadowUboBytes; r.shadow.bufBytes = d.shadowUboBytes;
+	}
+	auto putVs = [&]( const char * nm, const void * src, std::size_t bytes ) {
+		for ( const WwVkPresent::FxField & f : WwVkPresent::kT_waterVs )
+			if ( std::strcmp( f.name, nm ) == 0 && f.offset + bytes <= sizeof( r.vsLoose ) ) {
+				std::memcpy( r.vsLoose + f.offset, src, bytes );
+				return;
+			}
+	};
+	auto putPs = [&]( const char * nm, const void * src, std::size_t bytes ) {
+		for ( int i = 0; i < tab.psN; i++ )
+			if ( std::strcmp( tab.ps[i].name, nm ) == 0 && tab.ps[i].offset + bytes <= std::size_t( tab.psBytes ) ) {
+				std::memcpy( r.psLoose + tab.ps[i].offset, src, bytes );
+				return;
+			}
+	};
+	auto putPsBool = [&]( const char * nm, bool v ) {
+		const std::int32_t iv = v ? 1 : 0;
+		putPs( nm, &iv, 4 );
+	};
+	auto putPsInt = [&]( const char * nm, int v ) {
+		const std::int32_t iv = v;
+		putPs( nm, &iv, 4 );
+	};
+	auto putPsFloat = [&]( const char * nm, float v ) {
+		putPs( nm, &v, 4 );
+	};
+	putVs( "modelViewMatrix", d.modelView, sizeof( d.modelView ) );
+	putVs( "normalMatrix", d.normalMat, sizeof( d.normalMat ) );
+	const float * matRows[13] = { b.mat.shallow, b.mat.deep, b.mat.reflection, b.mat.underwater, b.mat.lightSilt,
+		b.mat.darkSilt, b.mat.varAmounts, b.mat.params1, b.mat.params2, b.mat.params3, b.mat.params4,
+		b.mat.amplitude, b.mat.uvScale };
+	float waterMat[52];
+	for ( int k = 0; k < 13; k++ )
+		std::memcpy( waterMat + k * 4, matRows[k], 16 );
+	putPs( "waterMat", waterMat, sizeof( waterMat ) );
+
+	// Sky reflection rows (horizon, lower, upper, linear) — matches wwCellWaterUniforms:617-626
+	float skyRows[3][3];
+	const bool fromWeather = wwLookdevWaterSky( skyRows[0], skyRows[1], skyRows[2] );
+	if ( !fromWeather ) {
+		for ( int k = 0; k < 3; k++ )
+			for ( int c = 0; c < 3; c++ )
+				skyRows[k][c] = b.mat.reflection[c];
+	}
+	float waterSky[12] = {};
+	for ( int k = 0; k < 3; k++ ) {
+		waterSky[k * 4 + 0] = skyRows[k][0];
+		waterSky[k * 4 + 1] = skyRows[k][1];
+		waterSky[k * 4 + 2] = skyRows[k][2];
+	}
+	putPs( "waterSky", waterSky, sizeof( waterSky ) );
+	putPsInt( "waterRed", s.red );
+	putPsInt( "waterProbe", s.probe );
+	putPsBool( "waterHaveDepth", haveDepth );
+	putPsInt( "waterSslr", d.rayDepthKey ? 1 : 0 );
+	{
+		WW_SWITCH_STATIC( QByteArray, dr, wwEnv( "WW_CELL_WATER_DEPTH_RED" ).trimmed() );
+		putPsInt( "waterDepthRed", dr == "flat" ? 1 : dr == "noabsorb" ? 2 : dr == "nearest" ? 3 : 0 );
+		putPsBool( "waterDepthOn", wwLookOn( WwLook::WaterDepth ) );
+	}
+	{
+		putPsBool( "waterClearOn", wwLookOn( WwLook::WaterClear ) );
+		WW_SWITCH_STATIC( QByteArray, cl, wwEnv( "WW_CELL_WATER_CLEAR_RED" ).trimmed() );
+		putPsInt( "waterClearRed", cl == "noscatter" ? 1 : cl == "nodown" ? 2 : cl == "fast" ? 3 : cl == "old" ? 4
+			: cl == "secchi" ? 5 : cl == "bake" ? 6 : 0 );
+	}
+	{
+		putPsBool( "waterSkyVisOn", wwLookOn( WwLook::WaterSkyVis ) );
+		WW_SWITCH_STATIC( QByteArray, sv, wwEnv( "WW_CELL_WATER_SKYVIS_RED" ).trimmed() );
+		putPsInt( "waterSkyVisRed", sv == "one" ? 1 : sv == "nosun" ? 2 : 0 );
+	}
+	{
+		putPsBool( "waterSurfOn", wwLookOn( WwLook::WaterSurf ) );
+		WW_SWITCH_STATIC( QByteArray, sr, wwEnv( "WW_CELL_WATER_SURF_RED" ).trimmed() );
+		putPsInt( "waterSurfRed", ( sr.contains( "noshoal" ) ? 1 : 0 ) | ( sr.contains( "nobreak" ) ? 2 : 0 )
+			| ( sr.contains( "regular" ) ? 4 : 0 ) | ( sr.contains( "alias" ) ? 8 : 0 ) );
+		float sk[4], k2[4], k3[4];
+		wwCellWaterSurfConsts( sk, k2, k3 );
+		putPs( "waterSurfK", sk, 16 );
+		putPsInt( "waterShoreOn", ( wwLookOn( WwLook::WaterSoftEdge ) ? 1 : 0 ) | ( wwLookOn( WwLook::ShoreFoam ) ? 2 : 0 ) );
+		putPsInt( "waterShoreRed", s.shoreRed );
+		const float k0[4] = { 64.0f, 256.0f, 192.0f, 0.25f };
+		const float k1[4] = { 96.0f, 6.0f, 0.3f, 0.85f };
+		const float k4[4] = { 35.0f, 105.0f, 64.0f, 0.0f };
+		putPs( "waterShoreK0", k0, 16 );
+		putPs( "waterShoreK1", k1, 16 );
+		putPs( "waterShoreK2", k2, 16 );
+		putPs( "waterShoreK3", k3, 16 );
+		putPs( "waterShoreK4", k4, 16 );
+		putPsFloat( "waterShoreTime", wwCellWorldAnimOn() ? float( wwCellWorldSeconds() ) : 0.0f );
+		putPsInt( "waterShoreLaw", s.foamOld ? 0 : 1 );
+		putPsInt( "waterShoreEdgeLaw", s.edgeOld ? 0 : 1 );
+	}
+	{
+		putPsBool( "waterContactOn", wwLookOn( WwLook::WaterContact ) );
+		WW_SWITCH_STATIC( QByteArray, cr, wwEnv( "WW_CELL_WATER_CONTACT_RED" ).trimmed() );
+		putPsInt( "waterContactRed", ( cr.contains( "nodepth" ) ? 1 : 0 ) | ( cr.contains( "flat" ) ? 2 : 0 )
+			| ( cr.contains( "still" ) ? 4 : 0 ) | ( cr.contains( "noshorecut" ) ? 8 : 0 )
+			| ( cr.contains( "noflow" ) ? 16 : 0 ) );
+		const float ck[4] = { 4.0f, 2.0f, 0.04f, 0.9f };
+		putPs( "waterContactK", ck, 16 );
+	}
+	{
+		putPsBool( "waterRiverFoamOn", wwLookOn( WwLook::WaterRiverFoam ) );
+		WW_SWITCH_STATIC( QByteArray, rr, wwEnv( "WW_CELL_WATER_RIVERFOAM_RED" ).trimmed() );
+		putPsInt( "waterRiverFoamRed", ( rr.contains( "nodiv" ) ? 1 : 0 ) | ( rr.contains( "still" ) ? 2 : 0 )
+			| ( rr.contains( "iso" ) ? 4 : 0 ) | ( rr.contains( "alias" ) ? 8 : 0 ) | ( rr.contains( "raw" ) ? 16 : 0 )
+			| ( rr.contains( "paint" ) ? 32 : 0 ) );
+		const float rfk[4] = { rr.contains( "raw" ) ? 120.0f : 8.0f, 0.12f, 0.4f, 0.85f };
+		const float rfk2[4] = { 24.0f, 8.0f, 0.3f, 0.8f };
+		putPs( "waterRiverFoamK", rfk, 16 );
+		putPs( "waterRiverFoamK2", rfk2, 16 );
+	}
+	{
+		putPsBool( "waterUnderOn", wwLookOn( WwLook::WaterUnderLight ) );
+		WW_SWITCH_STATIC( QByteArray, ur, wwEnv( "WW_CELL_WATER_UNDERLIGHT_RED" ).trimmed() );
+		putPsInt( "waterUnderRed", ( ur.contains( "nosnell" ) ? 1 : 0 ) | ( ur.contains( "oldsun" ) ? 2 : 0 ) );
+		float to[3], col[3];
+		wwCellUnderwaterSun( scene, to, col );
+		putPs( "waterUnderSun", col, 12 );
+		putPs( "waterUnderSunTo", to, 12 );
+	}
+	{
+		putPsBool( "waterCauOn", wwLookOn( WwLook::WaterCaustics ) );
+		WW_SWITCH_STATIC( QByteArray, cr, wwEnv( "WW_CELL_WATER_CAUSTICS_RED" ).trimmed() );
+		putPsInt( "waterCauRed", cr == "nofade" ? 1 : cr == "noshadow" ? 2 : cr == "still" ? 3 : cr == "flat" ? 4
+			: cr == "lattice" ? 5 : 0 );
+		putPsFloat( "waterCauTime", wwCellWorldAnimOn() ? float( std::fmod( wwCellWorldSeconds(), 64.0 ) ) : 0.0f );
+		putPsBool( "waterCauShadow", wwSunShadowWanted( scene ) );
+	}
+	if ( wwCellWorldAnimOn() ) {
+		float s0[4], s1[4];
+		wwWaterScroll( b.rec, wwCellWorldSeconds(), s0, s1 );
+		putPs( "waterScroll0", s0, sizeof( s0 ) );
+		putPs( "waterScroll1", s1, sizeof( s1 ) );
+	}
+	{
+		const float cls[12] = { 1.0f, 1680.0f, 1680.0f, 0.045f,
+			16.0f, 70.0f, 280.0f, 0.015f, 12.0f, 105.0f, 560.0f, 0.03f };
+		const float wsh[4] = { 64.0f, 0.5f, 4.0f, 64.0f };
+		const double a = double( b.rec.windDirection[0] ) * 3.14159265358979323846 / 180.0;
+		float wind[5] = { 0, 0, 0, 0, 0 };
+		const float amp = wwLookdevWind( wind ) ? 0.6f + 0.8f * float( wind[0] ) / 255.0f : 1.0f;
+		const float wk[4] = { float( std::sin( a ) ), float( std::cos( a ) ),
+			wwCellWorldAnimOn() ? float( wwCellWorldSeconds() ) : 0.0f, amp };
+		putPs( "waterWavesClass", cls, sizeof( cls ) );
+		putPs( "waterWavesShore", wsh, 16 );
+		putPs( "waterWavesK", wk, 16 );
+		putPsInt( "waterWavesOn", wwLookOn( WwLook::WaterSwell ) ? 1 : 0 );
+		putPsInt( "waterWavesRed", s.wavesRed );
+	}
+	{
+		WW_SWITCH_STATIC( bool, maskRed, wwEnv( "WW_CELL_FARWATER_RED" ).trimmed() == "nomask" );
+		putPsBool( "waterFarMask", dit->farMask.contains( block ) && !maskRed );
+		const bool seaOn = !dit->endless.isEmpty() && wwEndlessSeaOn();
+		const float handover = seaOn && !dit->endless.contains( block ) ? std::min( wwEndlessSeaHandover(), 0.5f * wwEndlessSeaOverlap() ) : 0.0f;
+		const float seam[4] = { seaOn ? wwEndlessSeaSeam() : 0.0f, float( dit->seaId ),
+			seaOn && dit->endless.contains( block ) ? 1.0f : 0.0f,
+			seaOn && dit->endless.contains( block ) ? wwEndlessSeaOverlap() : handover };
+		putPs( "waterSeam", seam, 16 );
+		putPs( "waterSeamBox", dit->seaBox, 16 );
+		const bool endless = dit->endless.contains( block ) && wwEndlessSeaOn();
+		putPsInt( "waterAir", wwEndlessSeaAirFlat() ? ( endless ? 3 : 1 ) : 0 );
+	}
+	const bool reflOn = wwLookOn( WwLook::WaterRefl );
+	const bool glintOn = wwLookOn( WwLook::WaterGlint );
+	{
+		WW_SWITCH_STATIC( QByteArray, rr, wwEnv( "WW_CELL_WATER_REFL_RED" ).trimmed() );
+		WW_SWITCH_STATIC( QByteArray, gr, wwEnv( "WW_CELL_WATER_GLINT_RED" ).trimmed() );
+		putPsBool( "waterReflOn", reflOn );
+		putPsBool( "waterGlintOn", glintOn );
+		putPsInt( "waterReflRed", rr == "record" ? 1 : rr == "farcolour" ? 2 : rr == "sharp" ? 4
+			: rr == "cloudedge" ? 16 : rr == "grazing" ? 32 : 0 );
+		putPsInt( "waterGlintRed", gr == "game" ? 1 : gr == "nolean" ? 2 : gr == "noshoulder" ? 4
+			: gr == "noglitter" ? 8 : gr == "nodisc" ? 16 : gr == "pixel" ? 32 : gr == "nolodblend" ? 64
+			: gr == "sparse" ? 128 : 0 );
+		const float gk[4] = { 16.0f, 0.0204f, 0.18f, 0.015f };
+		putPs( "waterGlintK", gk, 16 );
+		putPsBool( "waterSsrFlat", wwCellSsrWaterFlat() );
+	}
+
+	// Pack active Cell View frame lighting, world-from-view transform, fog, VolAir, AP & CSM uniforms
+	{
+		const Transform & vt = scene->view;
+		const float sc = ( vt.scale > 1.0e-6f ) ? vt.scale : 1.0f;
+		float cellRow[12] = {};
+		for ( int k = 0; k < 3; k++ ) {
+			float ww = 0.0f;
+			for ( int j = 0; j < 3; j++ )
+				ww -= vt.rotation( j, k ) * vt.translation[j];
+			cellRow[k * 4 + 0] = vt.rotation( 0, k ) / sc;
+			cellRow[k * 4 + 1] = vt.rotation( 1, k ) / sc;
+			cellRow[k * 4 + 2] = vt.rotation( 2, k ) / sc;
+			cellRow[k * 4 + 3] = ww / sc;
+		}
+		putPs( "cellRow", cellRow, sizeof( cellRow ) );
+		float zr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		for ( int k = 0; k < 3; k++ ) {
+			zr[k] = vt.rotation( k, 2 ) / sc;
+			zr[3] -= vt.rotation( k, 2 ) * vt.translation[k] / sc;
+		}
+		putPs( "fogView", zr, 16 );
+		putPsFloat( "fogDistScale", 1.0f / sc );
+	}
+	if ( const WwVkCellFrameGlobals * g = d.frameGlobals ) {
+		putPsBool( "cellOn", g->cellOn );
+		putPsBool( "cellInterior", g->cellInterior );
+		putPsBool( "cellHasDir", g->cellHasDir );
+		putPsBool( "cellHasDalc", g->cellHasDalc );
+		putPsBool( "cellExtDalc", g->cellExtDalc );
+		putPs( "cellDalc", g->cellDalc, sizeof( g->cellDalc ) );
+		putPsBool( "cellIsOn", g->cellIsOn );
+		putPsBool( "cellIsLinear", g->cellIsOn && wwCellHdrActive() && !d.rayDepthKey && !( s.red & 1024 ) );
+		putPsBool( "cellIsLutOn", g->cellIsLutOn );
+		putPsBool( "cellIsVanCurve", g->cellIsVanCurve );
+		putPsFloat( "cellIsExposure", g->cellIsExposure );
+		putPsFloat( "cellIsE", g->cellIsE );
+		putPsFloat( "cellIsAdapted", g->cellIsAdapted );
+		putPs( "cellIsCine", g->cellIsCine, 12 );
+		putPs( "cellIsTint", g->cellIsTint, 16 );
+		putPsInt( "cellIsRed", g->cellIsRed );
+		putPs( "cellIsWbD", g->cellIsWbD, 12 );
+		putPsFloat( "cellSunScale", g->cellSunScale );
+		putPsFloat( "cellSkyVis", g->cellSkyVis );
+		putPsInt( "cellRed", g->cellRed );
+		putPs( "cellLightPhys", g->cellLightPhys, 16 );
+		putPs( "cellLightPhysB", g->cellLightPhysB, 16 );
+		putPs( "cellDirTo", g->cellDirTo, 12 );
+		putPs( "cellDirColor", g->cellDirColor, 12 );
+		putPs( "cellCenter", g->cellCenter, 12 );
+		putPsInt( "cellLightCount", g->cellLightCount );
+		putPsBool( "cellClusterOn", g->cellClusterOn );
+		if ( g->cellClusterOn ) {
+			putPs( "cellClusterDims", g->cellClusterDims, 16 );
+			putPs( "cellClusterOrigin", g->cellClusterOrigin, 8 );
+			putPs( "cellClusterDepth", g->cellClusterDepth, 16 );
+			putPs( "cellClusterLog", g->cellClusterLog, 8 );
+			putPsInt( "cellClusterBase", g->cellClusterBase );
+		}
+		putPsBool( "cellShadowOn", g->cellShadowOn );
+		putPsFloat( "cellShadowTexel", g->cellShadowTexel );
+		putPsBool( "ussOn", g->ussOn );
+		putPsBool( "ussCsmOn", g->ussCsmOn );
+		putPsBool( "ussContactOn", g->ussContactOn );
+		putPsBool( "ussCloudOn", g->ussCloudOn );
+		putPsBool( "fogOn", g->fogOn );
+		putPsFloat( "fogUnit", g->fogUnit );
+		putPs( "fogK", g->fogK, sizeof( g->fogK ) );
+		putPs( "fogSun", g->fogSun, 16 );
+		putPs( "fogSunColour", g->fogSunColour, 16 );
+		const float invW = w > 0 ? 1.0f / float( w ) : 0.0f;
+		const float invH = h > 0 ? 1.0f / float( h ) : 0.0f;
+		const float vrect[4] = { 0.0f, 0.0f, invW, invH };
+		putPs( "volRect", vrect, 16 );
+		putPsBool( "volOn", g->volOn );
+		putPsBool( "volFarClamp", g->volFarClamp );
+		putPs( "volSlices", g->volSlices, 16 );
+		putPs( "volFar", g->volFar, 16 );
+		putPs( "volPack", g->volPack, 16 );
+		putPs( "volPackDims", g->volPackDims, 16 );
+		putPs( "volAirMed", g->volAirMed, 16 );
+		putPs( "volAirLayer", g->volAirLayer, 16 );
+		putPs( "volAirGround", g->volAirGround, 16 );
+		putPsInt( "volAirFlags", g->volAirFlags );
+		putPsInt( "volProbe", g->volProbe );
+		putPsInt( "volFogBlend", g->volFogBlend );
+		const float atApV[4] = { g->atApOn ? 1.0f : 0.0f, g->atApMaxKm, g->atApOn ? g->atApKmPerView : 0.0f,
+			g->atApOn ? float( std::max( g->atApN, 1 ) ) : 1.0f };
+		putPs( "atAp", atApV, 16 );
+		putPs( "atApProj", g->atApProj, 16 );
+		putPsFloat( "atApDouble", g->atApDouble );
+	} else {
+		putPsBool( "cellOn", true );
+		putPsBool( "cellIsOn", wwCellHdrActive() );
+		putPsBool( "cellIsLinear", wwCellHdrActive() && !d.rayDepthKey && !( s.red & 1024 ) );
+	}
+
+	auto addSlot = [&]( const char * nm, int kind, std::uintptr_t sk, bool clamp = true, bool nearest = false, bool cmp = false ) {
+		if ( !sk )
+			return;
+		WwVkPresent::WaterSlot sl;
+		sl.name = nm;
+		sl.kind = kind;
+		sl.sharedKey = sk;
+		sl.w = w;
+		sl.h = h;
+		const unsigned wr = clamp ? 0x812Fu : 0x2901u;
+		sl.wrap[0] = sl.wrap[1] = sl.wrap[2] = wr;
+		sl.magF = nearest ? 0x2600u : 0x2601u;
+		sl.minF = nearest ? 0x2600u : 0x2601u;
+		if ( cmp )
+			sl.cmpMode = 0x884Eu;
+		r.census.inputs.push_back( std::move( sl ) );
+	};
+	auto addBufSlot = [&]( const char * nm, std::uintptr_t bk ) {
+		if ( !bk )
+			return;
+		WwVkPresent::WaterSlot sl;
+		sl.name = nm;
+		sl.kind = 5;
+		sl.bufKey = bk;
+		r.census.inputs.push_back( std::move( sl ) );
+	};
+	static const char * const noiseNames[3] = { "waterNoise0", "waterNoise1", "waterNoise2" };
+	for ( int k = 0; k < 3; k++ ) {
+		if ( d.noiseTex[k] != 0u ) {
+			WwVkPresent::WaterSlot sl;
+			sl.name = noiseNames[k];
+			sl.kind = 0;
+			sl.directTexHandle = d.noiseTex[k];
+			sl.aniso = ( s.red & 128 ) ? 1.0f : 16.0f;
+			sl.magF = 0x2601u;
+			sl.minF = 0x2703u;
+			sl.wrap[0] = sl.wrap[1] = sl.wrap[2] = 0x2901u;
+			r.census.inputs.push_back( std::move( sl ) );
+		}
+	}
+	if ( haveScene )
+		addSlot( "waterScene", 0, refrColorKey, true, false );
+	if ( haveDepth )
+		addSlot( "waterDepth", 0, refrDepthKey, true, true );
+	if ( d.ssrRawKey && d.ssrFinKey ) {
+		putPsBool( "waterSsrOn", b.rec.ssr || wwLookOn( WwLook::WaterRefl ) || wwCellSsrWaterAll() );
+		addSlot( "waterSsrRaw", 0, d.ssrRawKey, true, false );
+		addSlot( "waterSsrFin", 0, d.ssrFinKey, true, false );
+	}
+	{
+		const WwCloudMap & cm = wwCloudMap();
+		const std::uintptr_t cmKey = wwCloudMapNativeKey();
+		const bool clouds = reflOn && cm.valid && cmKey != 0;
+		const float cgeo[4] = { cm.centerX, cm.centerY, std::max( cm.halfExtent, 1.0f ), clouds ? 1.0f : 0.0f };
+		const float cz[4] = { cm.band[WwCloudLow].baseZ, cm.band[WwCloudMid].baseZ, cm.band[WwCloudHigh].baseZ, 0.0f };
+		const float ccov[4] = { cm.band[WwCloudLow].coverage, cm.band[WwCloudMid].coverage, cm.band[WwCloudHigh].coverage, 0.0f };
+		putPs( "waterCloudGeo", cgeo, 16 );
+		putPs( "waterCloudZ", cz, 16 );
+		putPs( "waterCloudCov", ccov, 16 );
+		putPs( "waterCloudTint", cm.band[WwCloudLow].tint, 12 );
+		if ( clouds )
+			addSlot( "waterCloudMap", 0, cmKey, true, false );
+	}
+	if ( const WwVkCellFrameGlobals * g = d.frameGlobals ) {
+		addBufSlot( "cellLights", g->cellLightsBufKey );
+		addBufSlot( "cellCluster", g->cellClusterBufKey );
+		addBufSlot( "cellFarSlots", g->cellFarSlotsBufKey );
+		addBufSlot( "cellFarRecs", g->cellFarRecsBufKey );
+		addSlot( "cellShadow", 4, g->cellShadowCubeKey, true, false, true );
+		addSlot( "csmMap", 2, g->csmMapKey, true, false, true );
+		addSlot( "ussTerrMap", 0, g->ussTerrKey, true, false );
+		addSlot( "ussContactMap", 0, g->ussContactKey, true, true );
+		addSlot( "ussCloudMap", 0, g->ussCloudKey, true, false );
+		addSlot( "atApTex", 1, g->atApKey, true, false );
+		addSlot( "volTex", 1, g->volTexKey, true, false );
+		addSlot( "volTile", 0, g->volTileKey, true, true );
+		addSlot( "volAirTerr", 0, g->volAirTerrKey, true, false );
+		addSlot( "volAirRainMap", 0, g->volAirRainKey, true, false );
+		addSlot( "volAirNoise", 1, g->volAirNoiseKey, false, false );
+	}
+	WwWaterInfoNative wi;
+	if ( wwCellWaterInfoNative( scene->nifModel, wi ) ) {
+		putPsBool( "waterInfoOn", wi.ready );
+		putPsBool( "waterFlowOn", wi.flowReady );
+		putPsBool( "waterSkyOn", wi.skyOn );
+		putPs( "waterInfoGrid", wi.infoGrid, sizeof( wi.infoGrid ) );
+		putPs( "waterInfoLayout", wi.infoLayout, sizeof( wi.infoLayout ) );
+		putPs( "waterFlowGrid", wi.flowGrid, sizeof( wi.flowGrid ) );
+		putPs( "waterFlowLayout", wi.flowLayout, sizeof( wi.flowLayout ) );
+		putPs( "waterSkyGrid", wi.skyGrid, sizeof( wi.skyGrid ) );
+		putPs( "waterSkyLayout", wi.skyLayout, sizeof( wi.skyLayout ) );
+		addSlot( "waterInfoIndex", 0, wi.infoIndexKey, true, true );
+		addSlot( "waterInfoAtlas", 0, wi.infoAtlasKey, true, true );
+		addSlot( "waterInfoBodies", 0, wi.infoBodiesKey, true, true );
+		addSlot( "waterFlowIndex", 0, wi.flowIndexKey, true, true );
+		addSlot( "waterFlowAtlas", 0, wi.flowAtlasKey, true, true );
+		addSlot( "waterSkyIndex", 0, wi.skyIndexKey, true, true );
+		addSlot( "waterSkyAtlas", 0, wi.skyAtlasKey, true, true );
+	}
+	WwOceanNative oc;
+	if ( wwCellOceanNative( b.rec.windDirection[0], oc ) ) {
+		putPsBool( "waterOceanOn", true );
+		putPsInt( "waterOceanRed", oc.red );
+		putPs( "waterOceanDisp", oc.disp, sizeof( oc.disp ) );
+		putPs( "waterOceanInvL", oc.invL, sizeof( oc.invL ) );
+		putPs( "waterOceanSet", oc.set, sizeof( oc.set ) );
+		putPs( "waterOceanSetB", oc.setB, sizeof( oc.setB ) );
+		putPs( "waterOceanWind", oc.wind, sizeof( oc.wind ) );
+		putPs( "waterOceanPatch", oc.patch, sizeof( oc.patch ) );
+		putPs( "waterOceanRip", oc.rip, sizeof( oc.rip ) );
+		putPs( "waterOceanFlow", oc.flow, sizeof( oc.flow ) );
+		putPs( "waterOceanFlowCorr", oc.flowCorr, sizeof( oc.flowCorr ) );
+		addSlot( "waterOceanB", 2, oc.arrBKey, false, false );
+		addSlot( "waterOceanC", 2, oc.arrCKey, false, false );
+		addSlot( "waterOceanD", 2, oc.arrDKey, false, false );
+	}
+	const bool ok = WwVkPresent::waterRun( r, why );
+	static int sWaterLog = 0;
+	if ( !ok && ++sWaterLog <= 5 ) {
+		std::fprintf( stderr, "vk water native FAIL: block=%d var=%d why=%s\n", block, r.variant, why.c_str() );
+	} else if ( ok && sWaterLog == 0 ) {
+		sWaterLog = 1;
+		std::fprintf( stderr, "vk water native OK: var=%d scene=%d depth=%d sky=(%.2f,%.2f,%.2f) ocean=%d\n",
+			r.variant, int( haveScene ), int( haveDepth ), double( waterSky[0] ), double( waterSky[1] ), double( waterSky[2] ),
+			int( oc.arrBKey != 0 ) );
+	}
+	return ok;
 }

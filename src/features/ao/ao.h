@@ -16,6 +16,7 @@ class QMenu;
 class QObject;
 class QString;
 
+#include <cstdint>
 #include <functional>
 
 bool wwCellAoOn();
@@ -68,6 +69,18 @@ struct WwCellAoTargets
 	int w = 0, h = 0, mipW[5] = {}, mipH[5] = {};
 };
 bool wwCellAoTargets( Scene * scene, WwCellAoTargets & out );
+//! Native Vulkan (Wave 150D.3A): sharedTarget keys of this frame's AO/CS/gbuf/mip/decal targets (zero GL).
+struct WwCellAoNativeKeys
+{
+	std::uintptr_t gbufKey = 0;
+	std::uintptr_t depthKey = 0;
+	std::uintptr_t aoKey = 0;
+	std::uintptr_t ctKey = 0;
+	std::uintptr_t decalKey = 0;
+	std::uintptr_t mipKey[5] = {};
+	int w = 0, h = 0, mipW[5] = {}, mipH[5] = {};
+};
+bool wwCellAoNativeKeys( Scene * scene, WwCellAoNativeKeys & out );
 //! lane VKFLIGHT10: while the AO opaque pass runs into drawFb and its g-buffer is shared with the present device: the
 //! RGBA32F colour, the depth-stencil twin and their size (a far ground / far LOD twin then draws into them on Vulkan)
 bool wwCellAoVkTarget( unsigned drawFb, unsigned & color, unsigned & depth, int & w, int & h );

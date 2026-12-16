@@ -377,13 +377,15 @@ bool fpWork( std::string & why )
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !view().native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the far ground paint) returned " + std::to_string( int( r ) );
@@ -420,7 +422,7 @@ std::string fgPaintRefusal()
 	fgpaint::Fp & S = fgpaint::fpS();
 	if ( S.broken )
 		return S.brokenWhy;
-	if ( !vk().ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !vk().ok || ( !view().native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	return std::string();
 }
@@ -463,8 +465,9 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 	const int levels = fpLevels( r.side );
 	if ( r.side < 4 || ( r.side & ( r.side - 1 ) ) || levels > kMaxLevels )
 		return refuse( "a page side of " + std::to_string( r.side ) + " (a power of two, 4 .. " + std::to_string( 2 << kMaxLevels ) + ")" );
+	const bool native = view().native;
 	const Shared * pool = farTwinFind( r.poolKey );
-	if ( !pool || !pool->img || !pool->tex )
+	if ( !pool || !pool->img || ( !native && !pool->tex ) )
 		return refuse( "the pool key is not a far twin" );
 	if ( pool->fmt != VK_FORMAT_BC1_RGB_UNORM_BLOCK && pool->fmt != VK_FORMAT_BC1_RGBA_UNORM_BLOCK && pool->fmt != VK_FORMAT_BC1_RGB_SRGB_BLOCK
 		&& pool->fmt != VK_FORMAT_BC1_RGBA_SRGB_BLOCK )
@@ -481,7 +484,7 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 	if ( !fLevel || !fRed || !fLevel->isInt || !fRed->isInt )
 		return breakOff( "the encoder's table has no fgSrcLevel / fgBc1Red of the read types" );
 	std::string w;
-	if ( !fxStatic( w ) || !fpStatic( w ) || !fpSems( w ) || !farlod::twinStatic( S.D[0], kSpec[0], w ) || !farlod::twinStatic( S.D[1], kSpec[1], w )
+	if ( !fxStatic( w ) || !fpStatic( w ) || ( !native && !fpSems( w ) ) || !farlod::twinStatic( S.D[0], kSpec[0], w ) || !farlod::twinStatic( S.D[1], kSpec[1], w )
 		|| !farlodrun::twinPoolN( S.D[0], w ) || !farlodrun::twinPoolN( S.D[1], w ) || !fpPipe( 0, w ) || !fpPipe( 1, w ) )
 		return breakOff( w );
 	// the last crossing is done before its command buffer, sets, slices and framebuffers are written again
@@ -491,11 +494,19 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 	// the route's targets first (a made one moves sharedGen, and every view below keys on it)
 	const std::uintptr_t scrKey = fpScrKey( r.side ), blkKey = reinterpret_cast<std::uintptr_t>( &S.blkKey[0] );
 	unsigned scrTex = 0, blkTex = 0;
-	if ( !sharedTarget( scrKey, 0, r.side, r.side, 1, kFpGlRgba8, scrTex, w, levels ) )
-		return refuse( "the page scratch: " + w );
-	S.blkSide = std::max( S.blkSide, std::max( r.side / 4, 1 ) );
-	if ( !sharedTarget( blkKey, 0, S.blkSide, S.blkSide, 1, kFpGlRg32ui, blkTex, w, 1 ) )
-		return refuse( "the block target: " + w );
+	if ( native ) {
+		if ( !sharedTargetNative( scrKey, 0, r.side, r.side, 1, kFpGlRgba8, w, levels ) )
+			return refuse( "the page scratch: " + w );
+		S.blkSide = std::max( S.blkSide, std::max( r.side / 4, 1 ) );
+		if ( !sharedTargetNative( blkKey, 0, S.blkSide, S.blkSide, 1, kFpGlRg32ui, w, 1 ) )
+			return refuse( "the block target: " + w );
+	} else {
+		if ( !sharedTarget( scrKey, 0, r.side, r.side, 1, kFpGlRgba8, scrTex, w, levels ) )
+			return refuse( "the page scratch: " + w );
+		S.blkSide = std::max( S.blkSide, std::max( r.side / 4, 1 ) );
+		if ( !sharedTarget( blkKey, 0, S.blkSide, S.blkSide, 1, kFpGlRg32ui, blkTex, w, 1 ) )
+			return refuse( "the block target: " + w );
+	}
 	const Shared * scr = sharedFind( scrKey );
 	const Shared * blk = sharedFind( blkKey );
 	if ( !scr || !scr->img || !scr->view || scr->fmt != kPassFmt[0] || scr->levels != levels || !blk || !blk->img || blk->fmt != kPassFmt[1] )
@@ -569,7 +580,32 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 			if ( !nm )
 				return breakOff( "the page twin reads an image at b" + std::to_string( b.binding ) + " no census name maps" );
 			const std::uintptr_t key = keyBase + b.binding;
+			const FgPaintNativeInput * nat = nullptr;
+			if ( native ) {
+				for ( const FgPaintNativeInput & ni : r.nativeInputs )
+					if ( ni.name == nm ) {
+						nat = &ni;
+						break;
+					}
+			}
 			if ( b.kind == 2 ) {  // the decal records: GL's data store into the twin, or a zero one
+				if ( native ) {
+					VkBufferView bv = VK_NULL_HANDLE;
+					if ( nat && nat->bufKey ) {
+						const FcBuf * fb = farTexelBufFind( nat->bufKey );
+						bv = fb ? fb->view : VK_NULL_HANDLE;
+					}
+					if ( !bv ) {
+						static const float zero4[4] = {};
+						if ( !farTexelBufferSetNative( key, zero4, 16u, 0x8814u, w ) )
+							return refuse( std::string( nm ) + ": " + w );
+						const FcBuf * fb = farTexelBufFind( key );
+						bv = fb ? fb->view : VK_NULL_HANDLE;
+					}
+					tv[i] = bv;
+					ty[i] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+					continue;
+				}
 				const bool bound = sl && sl->tex && sl->dataBuf && sl->bufBytes > 0;
 				unsigned tb = 0, tt = 0;
 				if ( !farTexelBuffer( key, bound ? sl->glFmt : 0x8814u, bound ? static_cast<size_t>( sl->bufBytes ) : 16u, tb, tt, w ) )
@@ -582,7 +618,22 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 				continue;
 			}
 			VkImageView view = VK_NULL_HANDLE;
-			if ( !sl || !sl->tex ) {
+			if ( native ) {
+				if ( nat && nat->sharedKey ) {
+					const Shared * sh = sharedFind( nat->sharedKey );
+					view = sh ? sh->view : VK_NULL_HANDLE;
+				} else if ( nat && nat->twinKey ) {
+					const Shared * ft = farTwinFind( nat->twinKey );
+					view = ft ? ft->view : VK_NULL_HANDLE;
+				} else if ( nat && nat->directTexHandle ) {
+					view = directTexViewOf( nat->directTexHandle );
+				}
+				if ( !view ) {
+					if ( std::strcmp( nm, "fgGrid" ) == 0 || b.dim == 3 )
+						return refuse( std::string( nm ) + ": nothing bound on its native unit" );
+					view = b.dim == 2 ? F.d3 : b.arrayed ? F.d2a : F.d2;
+				}
+			} else if ( !sl || !sl->tex ) {
 				if ( std::strcmp( nm, "fgGrid" ) == 0 || b.dim == 3 )
 					return refuse( std::string( nm ) + ": nothing bound on its unit" );
 				view = b.dim == 2 ? F.d3 : b.arrayed ? F.d2a : F.d2;
@@ -684,13 +735,16 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 	S.rec.red = r.red;
 	S.rec.encodeOnly = r.encodeOnly;
 	// GL's work so far signalled (the scratch, the blocks, the pool, the inputs, the copies; each name once) -> the worker -> GL waits
-	std::sort( texNames.begin(), texNames.end() );
-	texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-	std::sort( bufNames.begin(), bufNames.end() );
-	bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
-	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		std::sort( texNames.begin(), texNames.end() );
+		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+		std::sort( bufNames.begin(), bufNames.end() );
+		bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
+		lay.assign( texNames.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -710,7 +764,8 @@ bool fgPaintRunState( const FgPaintRun & r, WaterRun & s, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL paints the job
-	g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

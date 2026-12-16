@@ -69,6 +69,8 @@ struct SkyStars
 	const float * uv = nullptr;              //!< nv x 2
 	const std::uint16_t * idx = nullptr;
 	unsigned tex[kSkyStarsTex] = {};         //!< GL's 2D names on the samplers' units (0: unbound, reads 0,0,0,1)
+	std::uint64_t directTex[kSkyStarsTex] = {};   //!< Wave 150D.3B: native directTexUpload handles
+	std::uintptr_t sharedKey[kSkyStarsTex] = {};  //!< Wave 150D.3B: native sharedTarget keys
 	int vp[4] = {};                          //!< GL's viewport: the sky's, or the stars go to GL
 	std::uint8_t global[kSkyGlobalBytes] = {};
 	std::uint8_t vs[kT_skyStarsVsBytes] = {};
@@ -79,6 +81,8 @@ struct SkyStars
 struct SkyMoon
 {
 	unsigned tex[kSkyMoonTex] = {};
+	std::uint64_t directTex[kSkyMoonTex] = {};    //!< Wave 150D.3B: native directTexUpload handles
+	std::uintptr_t sharedKey[kSkyMoonTex] = {};   //!< Wave 150D.3B: native sharedTarget keys
 	int vp[4] = {};
 	std::uint8_t global[kSkyGlobalBytes] = {};
 	std::uint8_t vs[kT_skyMoonVsBytes] = {};

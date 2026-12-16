@@ -324,25 +324,26 @@ bool boltRun( const BoltRun & t, std::string & why )
 		return refuse( "GL's depth func " + std::to_string( t.depthFunc ) );
 	if ( t.cullFace != 0 && t.cullFace != 0x0404 && t.cullFace != 0x0405 && t.cullFace != 0x0408 )
 		return refuse( "GL's cull face " + std::to_string( t.cullFace ) );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !view().native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !v.clipControl )
 		return refuse( "no depthClipControl on the present device (GL's -1..1 clip z)" );
-	if ( !g.copyImageSubData )
+	if ( !view().native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their shared twins)" );
 	// the textures first: a texture-cache twin with its own view and sampler, else a copy (fxSlot) with fxTexOf's sampler
 	std::string w;
 	objvel::OvBase tw[2];
-	for ( int k = 0; k < 2; k++ )
-		if ( t.tex[k].tex && objTexKey( t.tex[k].tex ) && !objvel::ovBase( t.tex[k].tex, tw[k], w ) )
-			return refuse( std::string( k ? "GreyscaleMap" : "boltTexture" ) + ": " + w );
+	if ( !view().native )
+		for ( int k = 0; k < 2; k++ )
+			if ( t.tex[k].tex && objTexKey( t.tex[k].tex ) && !objvel::ovBase( t.tex[k].tex, tw[k], w ) )
+				return refuse( std::string( k ? "GreyscaleMap" : "boltTexture" ) + ": " + w );
 	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again
 	if ( F.pending ) {
 		v.vkWaitForFences( v.dev, 1, &F.fence, VK_TRUE, 1000000000ull );
 		F.pending = false;
 	}
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !boltStatic( w ) )
+	if ( !fxStatic( w ) || ( !view().native && !fxSems( w ) ) || !fxPasses( samples, w ) || !boltStatic( w ) )
 		return breakOff( w );
 	if ( F.airSamples != T.samples )
 		return breakOff( "the lightning strips' pipelines are not at the frame's sample count" );

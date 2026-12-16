@@ -345,9 +345,9 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 		return refuse( "an empty viewport" );
 	if ( t.n < 1 || !t.pos || !t.value )
 		return refuse( "no dots" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !view().native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !view().native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their shared twins)" );
 	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again.
 	// lane VKFAR4: through fenceDone (site fardots); a failed wait keeps F.pending and leaves this frame to GL
@@ -358,7 +358,7 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 	F.pending = false;
 	std::string w;
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !farStatic( w ) || !farPipes( w ) )
+	if ( !fxStatic( w ) || ( !view().native && !fxSems( w ) ) || !fxPasses( samples, w ) || !farStatic( w ) || !farPipes( w ) )
 		return breakOff( w );
 	if ( F.airSamples != T.samples )
 		return breakOff( "the far dots' pipelines are not at the frame's sample count" );

@@ -905,6 +905,106 @@ bool farTwinUploadNative( std::uintptr_t key, int level, int layer, const void *
 	return ok;
 }
 
+bool farTwinUploadMipsNative( std::uintptr_t key, int layer, const void * const * mipData, const std::size_t * mipBytes,
+	int mipCount, std::string & why )
+{
+	Vk & v = vk();
+	const Shared * s = farTwinFind( key );
+	if ( !v.ok || !s || !s->img ) {
+		why = "no native far twin of that key";
+		return false;
+	}
+	if ( !mipData || !mipBytes || mipCount < 1 || mipCount > s->levels || layer < 0 || layer >= s->d ) {
+		why = "invalid mipCount/layer/data for farTwinUploadMipsNative";
+		return false;
+	}
+	const FcFormat f = fcFormat( s->glFmt );
+	std::vector<VkDeviceSize> offs( std::size_t( mipCount ), 0 );
+	std::vector<VkDeviceSize> needs( std::size_t( mipCount ), 0 );
+	VkDeviceSize total = 0;
+	for ( int lv = 0; lv < mipCount; lv++ ) {
+		const int lw = std::max( s->w >> lv, 1 ), lh = std::max( s->h >> lv, 1 );
+		const VkDeviceSize need = fcLayerBytes( f, lw, lh );
+		if ( !mipData[lv] || mipBytes[lv] < std::size_t( need ) ) {
+			why = "farTwinUploadMipsNative: short buffer at mip " + std::to_string( lv );
+			return false;
+		}
+		total = ( total + 15u ) & ~VkDeviceSize( 15u );
+		offs[lv] = total;
+		needs[lv] = need;
+		total += need;
+	}
+	drain();
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = total;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	bool ok = v.vkCreateBuffer( v.dev, &bci, nullptr, &buf ) == VK_SUCCESS;
+	if ( ok ) {
+		VkMemoryRequirements br {};
+		v.vkGetBufferMemoryRequirements( v.dev, buf, &br );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = br.size;
+		ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		void * p = nullptr;
+		ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &mem ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, buf, mem, 0 ) == VK_SUCCESS
+			&& v.vkMapMemory( v.dev, mem, 0, total, 0, &p ) == VK_SUCCESS && p != nullptr;
+		if ( ok ) {
+			auto * dst = static_cast<std::uint8_t *>( p );
+			for ( int lv = 0; lv < mipCount; lv++ )
+				std::memcpy( dst + offs[lv], mipData[lv], std::size_t( needs[lv] ) );
+			v.vkUnmapMemory( v.dev, mem );
+		}
+	}
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	ok = ok && v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS;
+	if ( ok ) {
+		VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		v.vkBeginCommandBuffer( cmd, &bi );
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		std::vector<VkBufferImageCopy> copies( static_cast<std::size_t>( mipCount ) );
+		for ( int lv = 0; lv < mipCount; lv++ ) {
+			const int lw = std::max( s->w >> lv, 1 ), lh = std::max( s->h >> lv, 1 );
+			VkBufferImageCopy & c = copies[lv];
+			c = VkBufferImageCopy {};
+			c.bufferOffset = offs[lv];
+			c.imageSubresource = { VkImageAspectFlags( f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT ),
+				std::uint32_t( lv ), std::uint32_t( layer ), 1 };
+			c.imageExtent = { std::uint32_t( lw ), std::uint32_t( lh ), 1 };
+		}
+		v.vkCmdCopyBufferToImage( cmd, buf, s->img, VK_IMAGE_LAYOUT_GENERAL, std::uint32_t( copies.size() ), copies.data() );
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		v.vkEndCommandBuffer( cmd );
+		ok = oneShot( cmd, fence );
+	}
+	if ( cmd )
+		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+	if ( fence )
+		v.vkDestroyFence( v.dev, fence, nullptr );
+	if ( buf )
+		v.vkDestroyBuffer( v.dev, buf, nullptr );
+	if ( mem )
+		v.vkFreeMemory( v.dev, mem, nullptr );
+	if ( !ok )
+		why = "farTwinUploadMipsNative failed";
+	return ok;
+}
+
 void farTwinDrop( std::uintptr_t key )
 {
 	FarCards & C = farCards();

@@ -13,6 +13,7 @@
 #include "features/exposure/cellhdr.h"
 #include "features/water/cellunderwater.h"	// lane WATERUNDER3: no clouds over a camera under water
 #include "features/vkframe/vkpresent.h"	// lane VKSHARE1: the march + history targets on the present device
+#include "features/vkframe/vkairinject.h"	// Wave 150D.3B: FxNativePack
 #include "cloudinshare.h"	// lane VKCLOUD10: the noise volumes on the present device
 #include "wwswitch.h"
 #include "wwsyncred.h"	// lane PERFFIX6: ^WW_SYNC_RED
@@ -201,7 +202,7 @@ struct Tgt	// a colour (RGBA16F) + depth (R32F) pair in one FBO
 struct CvGpu
 {
 	WwCloudInShare::Vol shape, detail;	// lane VKCLOUD10: shared targets while the view is on Vulkan
-	std::shared_ptr<char> inKeys{ new char[2], std::default_delete<char[]>() };	// their keys: heap bytes (a QHash value moves)
+	std::shared_ptr<char> inKeys{ new char[3], std::default_delete<char[]>() };	// their keys: heap bytes (a QHash value moves); [2] = blue
 	Tgt march, hist[2];
 	int cur = 0;
 	bool histOk = false;
@@ -216,11 +217,13 @@ struct CvGpu
 	 * lane PERFFIX3: each a slot whose table a worker builds (cloudcaljobs.h), the old one kept until it is ready */
 	WwCloudCalJobs::Slot calSlot[2], varSlot;
 	GLuint blue = 0;	// lane CLOUD5 round 2: the variety march's step offsets (EA's FAST blue noise sheet), 0 = IGN
+	std::uintptr_t blueKey = 0;	// Wave 150D.3B: native sharedTarget key for blue noise sheet
 	bool blueTried = false;
 	unsigned long long accFrom = 0;	// lane CLOUDBAND1: g.frame when the history last began (accumAlpha's cycles)
 	// lane CLOUD2B: the scene's depth (wwCloudVolSceneDepth, before the tone map) and what the pass over the scene needs
 	bool drewNow = false;	// the volume drew in this frame's backdrop
 	GLuint sceneTex = 0;	// the linear frame's farthest window depth (cellhdr.cpp owns it)
+	std::uintptr_t sceneKey = 0;	// Wave 150D.3B: native sharedTarget key for scene depth
 	int sceneW = 0, sceneH = 0;
 	unsigned long long sceneFrame = ~0ull;	// g.frame at the grab
 	float sceneZ[3] = {};	// projection [2][2], [3][2]; km per view unit
@@ -392,7 +395,7 @@ Bands bandsOf( const WwCloudMap & m )
 	b.rect[0] = m.centerX * kUnitKm - he;
 	b.rect[1] = m.centerY * kUnitKm - he;
 	b.rect[2] = 1.0f / ( 2.0f * he );
-	b.mapBound = m.tex != 0 && !m.stub;
+	b.mapBound = ( m.tex != 0 || wwCloudMapNativeKey() != 0 ) && !m.stub;
 	b.rect[3] = b.mapBound ? 1.0f : 0.0f;
 	return b;
 }
@@ -586,15 +589,29 @@ struct Cam
 Cam cameraOf( Scene * scene )
 {
 	Cam c{};
-	const auto & vm = scene->renderer->globalUniforms->viewMatrix;	// vm[column][row], world to view
-	for ( int col = 0; col < 3; col++ )
-		for ( int row = 0; row < 3; row++ )
-			c.m[col * 3 + row] = vm[row][col];	// the transpose: view to world
-	const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
-	c.proj[0] = pm[0][0];
-	c.proj[1] = pm[1][1];
-	c.proj[2] = pm[2][0];
-	c.proj[3] = pm[2][1];
+	if ( WwVkPresent::viewIsNative() || !scene->renderer ) {
+		const Transform & vt = scene->view;
+		for ( int col = 0; col < 3; col++ )
+			for ( int row = 0; row < 3; row++ )
+				c.m[col * 3 + row] = vt.rotation( col, row );
+		const FloatVector4 * pm = scene->activeProjection();
+		if ( pm ) {
+			c.proj[0] = pm[0][0];
+			c.proj[1] = pm[1][1];
+			c.proj[2] = pm[2][0];
+			c.proj[3] = pm[2][1];
+		}
+	} else {
+		const auto & vm = scene->renderer->globalUniforms->viewMatrix;	// vm[column][row], world to view
+		for ( int col = 0; col < 3; col++ )
+			for ( int row = 0; row < 3; row++ )
+				c.m[col * 3 + row] = vm[row][col];	// the transpose: view to world
+		const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
+		c.proj[0] = pm[0][0];
+		c.proj[1] = pm[1][1];
+		c.proj[2] = pm[2][0];
+		c.proj[3] = pm[2][1];
+	}
 	const Transform & vt = scene->view;
 	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
 	float eye[3] = { 0, 0, 0 };
@@ -1413,11 +1430,268 @@ void frontPass( Renderer * r, CvGpu & g, int mode )
 //! the projection terms the depth decode needs (cloud_march.frag cvSceneZ)
 void sceneZOf( Scene * scene, CvGpu & g )
 {
-	const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
+	const FloatVector4 * pm = scene->activeProjection();
 	const float sc = scene->view.scale != 0.0f ? scene->view.scale : 1.0f;
-	g.sceneZ[0] = pm[2][2];
-	g.sceneZ[1] = pm[3][2];
+	if ( pm ) {
+		g.sceneZ[0] = pm[2][2];
+		g.sceneZ[1] = pm[3][2];
+	}
 	g.sceneZ[2] = kUnitKm / sc;
+}
+
+//! Wave 150D.3B: pure-Vulkan native target allocation (zero GL calls)
+bool ensureNative( Tgt & t, int w, int h )
+{
+	static std::uintptr_t nextNativeKey = 0x434C8000u;
+	if ( !t.key ) {
+		t.key = nextNativeKey;
+		nextNativeKey += 2;
+	}
+	const bool live = t.shared && t.w == w && t.h == h
+		&& WwVkPresent::sharedTargetIs( t.key, 0 ) && WwVkPresent::sharedTargetIs( t.key + 1, 0 );
+	if ( live )
+		return true;
+	t.made++;
+	std::string why;
+	if ( !WwVkPresent::sharedTargetNative( t.key, 0, w, h, 1, GL_RGBA16F, why )
+		|| !WwVkPresent::sharedTargetNative( t.key + 1, 0, w, h, 1, GL_RG32F, why ) ) {
+		WwVkPresent::sharedTargetDrop( t.key );
+		WwVkPresent::sharedTargetDrop( t.key + 1 );
+		t.shared = false;
+		return false;
+	}
+	t.shared = true;
+	t.w = w;
+	t.h = h;
+	return true;
+}
+
+bool ensureNoiseNative( CvGpu & g )
+{
+	const std::uintptr_t k = reinterpret_cast<std::uintptr_t>( g.inKeys.get() );
+	const bool s = WwCloudInShare::ensureVolNative( g.shape, k, noise( false ).data(), WwCloudNoise::kShapeN, "cvShape" );
+	const bool d = WwCloudInShare::ensureVolNative( g.detail, k + 1, noise( true ).data(), WwCloudNoise::kDetailN, "cvDetail" );
+	return s && d;
+}
+
+void ensureBlueNative( CvGpu & g )
+{
+	const std::uintptr_t k = reinterpret_cast<std::uintptr_t>( g.inKeys.get() ) + 2;
+	if ( g.blueKey && WwVkPresent::sharedTargetIs( g.blueKey, 0 ) )
+		return;
+	if ( g.blueTried && !g.blueKey )
+		return;
+	g.blueTried = true;
+	QFile file( QStringLiteral( ":/ssgi/fast_2uges.rg8" ) );
+	const QByteArray b = file.open( QIODevice::ReadOnly ) ? file.readAll() : QByteArray();
+	if ( b.size() != 128 * 8192 * 2 ) {
+		std::fprintf( stderr, "cloudvol: blue noise sheet missing, native march keeps IGN\n" );
+		return;
+	}
+	std::string why;
+	if ( !WwVkPresent::sharedTargetNative( k, 0, 128, 8192, 1, GL_RG8, why )
+		|| !WwVkPresent::sharedUploadNative( k, b.constData(), size_t( b.size() ), 0, 0, false, why ) ) {
+		WwVkPresent::sharedTargetDrop( k );
+		return;
+	}
+	g.blueKey = k;
+}
+
+bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const WwCloudMap & m, std::uintptr_t sceneDepthKey )
+{
+	WwVkPresent::CloudRun t;
+	t.accum = d.accum;
+	t.fly = false;
+	t.mw = d.mw;
+	t.mh = d.mh;
+	t.hw = d.hw;
+	t.hh = d.hh;
+	t.cur = d.cur;
+	t.marchKey = g.march.key;
+	t.histKey[0] = g.hist[0].key;
+	t.histKey[1] = g.hist[1].key;
+
+	const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+	const std::uintptr_t mapK = d.b.mapBound ? wwCloudMapNativeKey() : 0;
+	const std::uintptr_t kNoise = reinterpret_cast<std::uintptr_t>( g.inKeys.get() );
+	const std::uintptr_t shapeK = g.shape.shared ? kNoise : 0;
+	const std::uintptr_t detailK = g.detail.shared ? ( kNoise + 1 ) : 0;
+	auto setTex = []( WwVkPresent::FxTex & x, std::uintptr_t key, int type, int sampler ) {
+		x = WwVkPresent::FxTex();
+		x.type = type;
+		x.shared = key;
+		x.sampler = sampler;
+	};
+	if ( d.accum ) {
+		setTex( t.tex[0], mapK, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[1], shapeK, 1, WwVkPresent::kFxMipRepeat );
+		setTex( t.tex[2], detailK, 1, WwVkPresent::kFxMipRepeat );
+		setTex( t.tex[3], g.blueKey, 0, WwVkPresent::kFxNearestClamp );
+		setTex( t.tex[4], ak.sunViewKey, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[5], ak.moonViewKey, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[6], sceneDepthKey, 0, WwVkPresent::kFxNearestClamp );
+		setTex( t.tex[7], ak.transKey, 0, WwVkPresent::kFxLinearClamp );
+	} else {
+		setTex( t.tex[0], mapK, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[1], shapeK, 1, WwVkPresent::kFxMipRepeat );
+		setTex( t.tex[2], detailK, 1, WwVkPresent::kFxMipRepeat );
+		setTex( t.tex[3], ak.sunViewKey, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[4], ak.moonViewKey, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[5], sceneDepthKey, 0, WwVkPresent::kFxNearestClamp );
+		setTex( t.tex[6], ak.transKey, 0, WwVkPresent::kFxLinearClamp );
+	}
+
+	const Preset & pr = preset( d.tier );
+	const bool noOct = red( "nooctaves" ), noMs = noOct || red( "noms" );
+	const V::Droplet drop = V::dropletParams( m.recx14.dropletUm > 0.0f ? m.recx14.dropletUm : V::kDropletUm );
+	float cal[2 * V::kCalN];
+	calibrated( g, d.b, cal );
+
+	WwVkPresent::FxNativePack mp(
+		d.accum ? WwVkPresent::kT_march_a : WwVkPresent::kT_march,
+		d.accum ? int( std::size( WwVkPresent::kT_march_a ) ) : int( std::size( WwVkPresent::kT_march ) ),
+		t.march );
+	mp.f1v( "cvCal", cal, 2 * V::kCalN );
+	mp.f3( "cvBands.baseKm", d.b.baseKm[0], d.b.baseKm[1], d.b.baseKm[2] );
+	mp.f3( "cvBands.topKm", d.b.topKm[0], d.b.topKm[1], d.b.topKm[2] );
+	mp.f3( "cvBands.density", d.b.density[0], d.b.density[1], d.b.density[2] );
+	mp.f3( "cvBands.coverage", d.b.coverage[0], d.b.coverage[1], d.b.coverage[2] );
+	mp.f1( "cvBands.sheet", d.b.sheet );
+	mp.f4( "cvBands.mapRect", d.b.rect[0], d.b.rect[1], d.b.rect[2], d.b.rect[3] );
+	mp.f3( "cvBands.windKm", V::windKm( d.secs ), 0.0f, WwCloudRecx14::evolveKm( d.secs, m.recx14.evolutionMin ) );
+	mp.f2( "cvViewSize", float( f.viewW ), float( f.viewH ) );
+	mp.f1( "cvCamR", f.camR );
+	mp.f3( "cvSunW", f.sunW[0], f.sunW[1], f.sunW[2] );
+	mp.f3( "cvMoonW", f.moonW[0], f.moonW[1], f.moonW[2] );
+	mp.f1( "cvSunK", f.sunK );
+	mp.f1( "cvMoonK", f.moonKey );
+	mp.f3( "cvKeyW", d.keyW[0], d.keyW[1], d.keyW[2] );
+	mp.f1( "cvKeyK", d.keyK );
+	mp.m3( "cvCam", d.cam.m );
+	mp.f4( "cvProj", d.cam.proj[0], d.cam.proj[1], d.cam.proj[2], d.cam.proj[3] );
+	mp.f3( "cvCamKm", d.cam.km[0], d.cam.km[1], d.cam.km[2] );
+	mp.f2( "cvHistSize", float( d.hw ), float( d.hh ) );
+	mp.f1( "cvStride", float( d.stride ) );
+	mp.f2( "cvPhase", d.phase[0], d.phase[1] );
+	mp.i1( "cvSteps", V::marchSteps( d.tier, pr.steps, d.moreSteps, d.ultraSteps ) );
+	mp.i1( "cvTaps", pr.taps );
+	mp.i1( "cvOctaves", noOct ? 1 : 4 );
+	mp.f1( "cvLightKm", pr.lightKm );
+	if ( d.accum )
+		mp.i1( "cvBlueSlice", g.blueKey && !red( "ign" ) ? d.blueSlice : -1 );
+	mp.f4( "cvPhasePrm", drop.gHg, drop.gD, drop.alpha, drop.wD );
+	mp.f3( "cvIce", m.band[0].ice, m.band[1].ice, m.band[2].ice );
+	mp.f4( "cvShaft", m.recx14.shaftSigma / V::kSigma, m.recx14.shaftZ * kUnitKm, m.recx14.virga ? 1.0f : 0.0f, 0.0f );
+	mp.f3( "cvAmb", d.amb[0], d.amb[1], d.amb[2] );
+	mp.f1( "cvAmbOn", 1.0f );
+	mp.f1( "cvApOn", 1.0f );
+	mp.f4( "cvDeckAp", d.deckAp[0], d.deckAp[1], d.deckAp[2], d.deckAp[3] );
+	mp.f1( "cvFrame", d.frameNo );
+	mp.f1( "cvMaxKm", pr.maxKm );
+	mp.f1( "cvSlab", 0.0f );
+	mp.i1( "cvProbe", 0 );
+	mp.f1( "cvMsOn", noMs ? 0.0f : 1.0f );
+	mp.f1( "cvMsG", V::msMeanCosine( drop ) );
+	float wk[3] = { 0.0f, 0.0f, 0.0f };
+	if ( !red( "nowater" ) )
+		V::waterAbsorbK( m.recx14.dropletUm > 0.0f ? m.recx14.dropletUm : V::kDropletUm, V::msMeanCosine( drop ), wk );
+	mp.f3( "cvWaterK", wk[0], wk[1], wk[2] );
+	mp.f1( "cvTopOn", red( "notop" ) ? 0.0f : d.topColumn ? 2.0f : 1.0f );
+	mp.f1( "cvAmbDark", d.ambDark && !red( "flatamb" ) ? 1.0f : 0.0f );
+	float tintArr[9] = {
+		d.b.tint[0][0], d.b.tint[0][1], d.b.tint[0][2],
+		d.b.tint[1][0], d.b.tint[1][1], d.b.tint[1][2],
+		d.b.tint[2][0], d.b.tint[2][1], d.b.tint[2][2] };
+	mp.f3v( "cvTint", tintArr, 3 );
+	{
+		const float * ca = WwAtmoMath::hazeOptics().cloudAlbedo;
+		const bool grey = red( "greyalbedo" );
+		mp.f3( "cvAlbedoD", grey ? 0.0f : ca[0] - 0.99f, grey ? 0.0f : ca[1] - 0.99f, grey ? 0.0f : ca[2] - 0.99f );
+	}
+	mp.f4( "cvSceneZ", g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
+	{
+		const float * ray = WwAtmoMath::rayK(), * oz = WwAtmoMath::ozoneK();
+		const WwAtmoMath::HazeOptics & ho = WwAtmoMath::hazeOptics();
+		mp.f3( "atRay", ray[0], ray[1], ray[2] );
+		mp.f1( "atMieS", WwAtmoMath::kMieS );
+		mp.f1( "atMieE", WwAtmoMath::kMieE );
+		mp.f3( "atHaze", f.haze[0], f.haze[1], f.haze[2] );
+		mp.f3( "atOzone", oz[0], oz[1], oz[2] );
+		mp.f1( "atG", ho.g );
+		mp.f3( "atHazeAlbedo", ho.albedo[0], ho.albedo[1], ho.albedo[2] );
+		mp.f3( "atHazeSpec", ho.spec[0], ho.spec[1], ho.spec[2] );
+		mp.f1( "atMsOld", 0.0f );
+	}
+
+	WwVkPresent::FxNativePack rp(
+		d.accum ? WwVkPresent::kT_resolve_a : WwVkPresent::kT_resolve,
+		d.accum ? int( std::size( WwVkPresent::kT_resolve_a ) ) : int( std::size( WwVkPresent::kT_resolve ) ),
+		t.resolve );
+	rp.f2( "cvHistSize", float( d.hw ), float( d.hh ) );
+	rp.f1( "cvStride", float( d.stride ) );
+	rp.f2( "cvPhase", d.phase[0], d.phase[1] );
+	rp.m3( "cvCam", d.cam.m );
+	rp.f4( "cvProj", d.cam.proj[0], d.cam.proj[1], d.cam.proj[2], d.cam.proj[3] );
+	rp.f3( "cvCamKm", d.cam.km[0], d.cam.km[1], d.cam.km[2] );
+	rp.m3( "cvPrevCam", d.prevCam );
+	rp.f4( "cvPrevProj", d.prevProj[0], d.prevProj[1], d.prevProj[2], d.prevProj[3] );
+	rp.f3( "cvPrevCamKm", d.prevKm[0], d.prevKm[1], d.prevKm[2] );
+	rp.f1( "cvHistOn", d.histOn ? 1.0f : 0.0f );
+	rp.f1( "cvReproj", red( "noreproj" ) ? 0.0f : 1.0f );
+	rp.f1( "cvMoveClamp", d.moveClamp ? 1.0f : 0.0f );
+	if ( d.accum ) {
+		rp.f1( "cvAccAlpha", red( "noaccum" ) ? 1.0f : d.accAlpha );
+		rp.f1( "cvAccClamp", red( "noclamp" ) ? 0.0f : 1.0f );
+		rp.f1( "cvAccReset", d.changeClamp ? V::kChangeReset : 0.0f );
+		rp.f1( "cvAccResetSd", V::kChangeResetSd );
+		rp.f1( "cvHistAge", d.histAge ? V::kHistAgeOld : 0.0f );
+		rp.f1( "cvAgeK", V::kAgeChangeK );
+		rp.f1( "cvLitReset", d.litClamp ? V::kLitReset : 0.0f );
+		rp.f1( "cvLitFloor", V::kLitFloor );
+	}
+
+	std::string why;
+	return WwVkPresent::cloudRun( t, why );
+}
+
+bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const float km[3], std::uintptr_t sceneDepthKey, int w, int h, int samples )
+{
+	if ( !g.hist[g.frontHist].shared || w <= 0 || h <= 0 )
+		return false;
+	WwVkPresent::CloudFrontRun t;
+	t.w = w;
+	t.h = h;
+	t.samples = std::max( 1, samples );
+	t.vp[0] = 0;
+	t.vp[1] = 0;
+	t.vp[2] = w;
+	t.vp[3] = h;
+	t.tex[0].type = 0;
+	t.tex[0].shared = g.hist[g.frontHist].key;
+	t.tex[0].sampler = WwVkPresent::kFxLinearClamp;
+	t.tex[1].type = 0;
+	t.tex[1].shared = g.hist[g.frontHist].key + 1;
+	t.tex[1].sampler = WwVkPresent::kFxLinearClamp;
+	t.tex[2].type = 0;
+	t.tex[2].shared = sceneDepthKey;
+	t.tex[2].sampler = WwVkPresent::kFxNearestClamp;
+	WwVkPresent::FxNativePack fp( WwVkPresent::kT_cloudfront, int( std::size( WwVkPresent::kT_cloudfront ) ), t.loose );
+	fp.f4( "cvRect", 0.0f, 0.0f, 1.0f / float( w ), 1.0f / float( h ) );
+	fp.f1( "sceneExposure", g.frontExposure );
+	fp.i1( "viewTransform", g.frontVt );
+	fp.i1( "cvFront", 2 );
+	fp.f4( "cvSceneZ", g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
+	fp.f4( "cvProj", g.frontProj[0], g.frontProj[1], g.frontProj[2], g.frontProj[3] );
+	fp.i1( "cvLtOn", lt.on ? 1 : 0 );
+	if ( lt.on ) {
+		fp.f4( "cvLtSrc", lt.f.src[0], lt.f.src[1], lt.f.src[2], lt.f.invDelta );
+		fp.f4( "cvLtPrm", lt.f.r0sq, lt.f.mirLo, lt.f.mirHi, lt.f.flux );
+		fp.f3( "cvLtCol", lt.col[0], lt.col[1], lt.col[2] );
+		fp.m3( "cvCam", cam );
+		fp.f3( "cvCamKm", km[0], km[1], km[2] );
+	}
+	std::string why;
+	return WwVkPresent::cloudFrontRun( t, why );
 }
 
 QString refusal( CvState & s, const QString & why )
@@ -1503,7 +1777,7 @@ void wwLightningFrameBegin()
 bool wwLightningSky( Scene * scene, double secs, float unitK, WwLightningSky & out )
 {
 	out = WwLightningSky();
-	if ( !scene || !scene->renderer || !lightningSkyOn() )
+	if ( !scene || ( !scene->renderer && !WwVkPresent::viewIsNative() ) || !lightningSkyOn() )
 		return false;
 	const Cam cam = cameraOf( scene );
 	noteLightningFrame( secs, cam.km );
@@ -1688,7 +1962,7 @@ float wwCloudDeckOnAxes( float ax[6][3], int up, const float sunHorizC[3], float
 
 bool wwCloudVolBindDensity( Scene * scene, int firstUnit )
 {
-	if ( !scene || !scene->renderer || cs().tier < 2 )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || cs().tier < 2 )
 		return false;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * p = r->getCurrentProgram();
@@ -1707,7 +1981,7 @@ bool wwCloudVolBindDensity( Scene * scene, int firstUnit )
 
 bool wwCloudVolBindDensityAt( Scene * scene, int firstUnit, double secs )
 {
-	if ( !scene || !scene->renderer || cs().tier < 2 )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || cs().tier < 2 )
 		return false;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * p = r->getCurrentProgram();
@@ -1739,6 +2013,140 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 	}
 	if ( view.capture )
 		return false;	// the probes' capture keeps the 2D layers (the history is the view's)
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !scene ) {
+			drew << refusal( s, QStringLiteral( "no scene" ) );
+			return false;
+		}
+		const WwAtmoFrame & f = wwAtmoFrame();
+		if ( !f.valid ) {
+			drew << refusal( s, QStringLiteral( "Physical Sky off" ) );
+			return false;
+		}
+		const WwCloudMap & m = wwCloudMapUpdate( scene );
+		if ( !m.valid ) {
+			drew << refusal( s, QStringLiteral( "Cloud Map off or no weather" ) );
+			return false;
+		}
+		float keyW[3], keyK = 0.0f;
+		keyLight( f, keyW, keyK );
+		CvGpu & g = gpus()[nullptr];
+		if ( !ensureNoiseNative( g ) ) {
+			drew << refusal( s, QStringLiteral( "native noise upload" ) );
+			return false;
+		}
+		ensureBlueNative( g );
+		int vw = 0, vh = 0;
+		WwVkPresent::toneFrameSize( vw, vh );
+		if ( vw <= 0 || vh <= 0 )
+			WwVkPresent::viewSize( vw, vh );
+		if ( vw <= 0 || vh <= 0 ) {
+			vw = std::max( 1, f.viewW );
+			vh = std::max( 1, f.viewH );
+		}
+		const Preset & pr = preset( s.tier );
+		const bool everyPixel = wwHarnessRun() || red( "everypixel" );
+		const int stride = everyPixel ? 1 : 4;
+		const int hw = std::max( 1, ( vw + pr.div - 1 ) / pr.div ), hh = std::max( 1, ( vh + pr.div - 1 ) / pr.div );
+		const int mw = ( hw + stride - 1 ) / stride, mh = ( hh + stride - 1 ) / stride;
+		const unsigned long long histMade = g.hist[0].made + g.hist[1].made;
+		bool ok = ensureNative( g.march, mw, mh ) && ensureNative( g.hist[0], hw, hh ) && ensureNative( g.hist[1], hw, hh );
+		const bool sized = g.hist[0].made + g.hist[1].made == histMade;
+		const Cam cam = cameraOf( scene );
+		const float jump = std::hypot( cam.km[0] - g.prevKm[0], cam.km[1] - g.prevKm[1], cam.km[2] - g.prevKm[2] );
+		const bool histOn = ok && sized && g.histOk && jump < 2.0f;
+		const int frameNo = everyPixel ? 0 : int( g.frame % 16 );
+		static const int bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+		const int slot = everyPixel ? 0 : bayer[frameNo];
+		const float phase[2] = { float( slot % 4 ), float( slot / 4 ) };
+		const Bands b = bandsOf( m );
+		const bool noDepth = red( "nodepth" ), firstPaint = red( "firstpaint" );
+		const bool sceneOn = !noDepth && ( firstPaint || !everyPixel ) && g.sceneKey && g.sceneW == vw && g.sceneH == vh
+			&& g.sceneFrame == g.frame;
+		g.redo = !sceneOn && !noDepth && !firstPaint;
+		g.drewNow = false;
+		float amb[3];
+		skyAmbient( s, keyW[2], f.haze, amb );
+		for ( float & a : amb )
+			a *= keyK;
+		CvRedo & d = redos()[nullptr];
+		d.ok = false;
+		d.b = b;
+		d.cam = cam;
+		std::copy( keyW, keyW + 3, d.keyW );
+		d.keyK = keyK;
+		std::copy( amb, amb + 3, d.amb );
+		{
+			float dk[4];
+			const bool on = !red( "apdeck" ) && keyW[2] > 0.0f && wwCloudDeckThrough( keyW[2], dk );
+			d.deckAp[0] = on ? dk[0] : 0.0f;
+			d.deckAp[1] = on ? dk[1] : 1.0f;
+			d.deckAp[2] = on ? dk[2] : 1.0f;
+			d.deckAp[3] = on ? 1.0f : 0.0f;
+		}
+		d.tier = s.tier;
+		d.hw = hw;
+		d.hh = hh;
+		d.mw = mw;
+		d.mh = mh;
+		d.stride = stride;
+		d.cur = g.cur;
+		d.prev = 1 - g.cur;
+		std::copy( phase, phase + 2, d.phase );
+		d.frameNo = everyPixel ? 0.0f : float( g.frame % 64 );
+		d.blueSlice = everyPixel ? 0 : int( ( g.frame / 16 ) % 64 );
+		d.accum = s.accum != 0;
+		d.ambDark = s.ambDark != 0;
+		d.moveClamp = s.moveClamp != 0 && !red( "staleread" );
+		d.changeClamp = s.changeClamp != 0 && !red( "looseclamp" );
+		d.histAge = s.histAge != 0 && !red( "noage" );
+		d.litClamp = s.litClamp != 0 && !red( "litblind" );
+		d.topColumn = s.topColumn != 0 && !red( "toptaps" );
+		d.moreSteps = s.moreSteps != 0 && d.topColumn && !red( "oldsteps" );
+		d.ultraSteps = d.moreSteps && !red( "ultra96" );
+		if ( !histOn )
+			g.accFrom = g.frame;
+		d.accAlpha = everyPixel ? 1.0f : V::accumAlpha( static_cast<long long>( ( g.frame - g.accFrom ) / 16 ) );
+		d.secs = view.cloudSeconds;
+		d.histOn = histOn;
+		std::copy( g.prevCam, g.prevCam + 9, d.prevCam );
+		std::copy( g.prevProj, g.prevProj + 4, d.prevProj );
+		std::copy( g.prevKm, g.prevKm + 3, d.prevKm );
+
+		if ( ok )
+			ok = runCloudNative( g, d, f, m, sceneOn ? g.sceneKey : 0 );
+		d.ok = ok;
+		if ( ok ) {
+			const CvLightning lt = lightningOf( b, cam.km, view.cloudSeconds, f.sunK );
+			lightnings()[nullptr] = lt;
+			noteLightningFrame( view.cloudSeconds, cam.km );
+			g.drewNow = true;
+			g.frontHist = d.cur;
+			std::copy( cam.proj, cam.proj + 4, g.frontProj );
+			g.frontExposure = view.exposure;
+			g.frontVt = view.viewTransform;
+			s.drawnSecs = view.cloudSeconds;
+			g.cur = d.prev;
+			g.histOk = true;
+			g.frame++;
+			std::copy( cam.m, cam.m + 9, g.prevCam );
+			std::copy( cam.proj, cam.proj + 4, g.prevProj );
+			std::copy( cam.km, cam.km + 3, g.prevKm );
+			int tw = 0, th = 0;
+			WwVkPresent::toneFrameSize( tw, th );
+			if ( tw > 0 && th > 0 )
+				frontNative( g, lt, g.prevCam, g.prevKm, 0, tw, th, 1 );
+		} else {
+			g.redo = false;
+			g.histOk = false;
+		}
+		s.last = ok
+			? QStringLiteral( "volclouds:%1(native,hist=%2x%3,march=%4x%5)" )
+				.arg( QLatin1StringView( tierName( s.tier ) ) ).arg( hw ).arg( hh ).arg( mw ).arg( mh )
+			: refusal( s, QStringLiteral( "native cloudRun failed" ) );
+		drew << s.last;
+		return ok;
+	}
 	if ( !scene || !scene->renderer ) {
 		drew << refusal( s, QStringLiteral( "no renderer" ) );
 		return false;
@@ -2053,6 +2461,15 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 
 void wwCloudVolSceneDepth( Scene * scene )
 {
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !scene )
+			return;
+		int w = 0, h = 0;
+		WwVkPresent::toneFrameSize( w, h );
+		if ( w > 0 && h > 0 )
+			wwCloudVolSceneDepthNative( scene, WwVkPresent::toneFrameDsKey(), w, h );
+		return;
+	}
 	if ( !scene || !scene->renderer || !gpus().contains( scene->renderer ) )
 		return;
 	Renderer * r = scene->renderer;
@@ -2081,7 +2498,7 @@ void wwCloudVolSceneDepth( Scene * scene )
 
 void wwCloudVolFront( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !gpus().contains( scene->renderer ) )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || !gpus().contains( scene->renderer ) )
 		return;
 	CvGpu & g = gpus()[scene->renderer];
 	const bool go = g.drewNow && g.sceneTex && !red( "nodepth" ) && !wwCellUnderwaterHidesClouds();
@@ -2094,7 +2511,7 @@ void wwCloudVolFront( Scene * scene )
 
 void wwCloudVolLookdevFront( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !gpus().contains( scene->renderer ) )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || !gpus().contains( scene->renderer ) )
 		return;
 	Renderer * r = scene->renderer;
 	CvGpu & g = gpus()[r];
@@ -2113,4 +2530,63 @@ void wwCloudVolLookdevFront( Scene * scene )
 	sceneZOf( scene, g );
 	redoWithDepth( r, g );
 	frontPass( r, g, 1 );	// display space, as every other lookdev draw over the backdrop
+}
+
+WwCloudVolNativeKeys wwCloudVolNativeKeys()
+{
+	WwCloudVolNativeKeys out;
+	const auto it = gpus().constFind( nullptr );
+	if ( it == gpus().constEnd() )
+		return out;
+	const CvGpu & g = *it;
+	const std::uintptr_t kNoise = reinterpret_cast<std::uintptr_t>( g.inKeys.get() );
+	out.shapeKey = g.shape.shared ? kNoise : 0;
+	out.detailKey = g.detail.shared ? ( kNoise + 1 ) : 0;
+	out.blueKey = g.blueKey;
+	if ( g.histOk && g.hist[g.frontHist].shared ) {
+		out.histColKey = g.hist[g.frontHist].key;
+		out.histDepKey = g.hist[g.frontHist].key + 1;
+		out.histW = g.hist[g.frontHist].w;
+		out.histH = g.hist[g.frontHist].h;
+		out.valid = true;
+	}
+	return out;
+}
+
+void wwCloudVolSceneDepthNative( Scene * scene, std::uintptr_t sceneDepthKey, int w, int h )
+{
+	if ( !scene || !gpus().contains( nullptr ) )
+		return;
+	CvGpu & g = gpus()[nullptr];
+	g.sceneKey = 0;
+	if ( cs().tier < 2 || !g.drewNow || red( "nodepth" ) || !sceneDepthKey || w <= 0 || h <= 0 ) {
+		g.redo = false;
+		return;
+	}
+	// Wave 150D: resolve 4x MSAA HDR depth into a 1x shared D24S8 target so 1x sampler2D binding #70 satisfies VUID-02699
+	static int g_cloudSceneDepth1xKey = 0;
+	const std::uintptr_t resolvedKey = reinterpret_cast<std::uintptr_t>( &g_cloudSceneDepth1xKey );
+	std::string resWhy;
+	if ( WwVkPresent::sharedTargetNative( resolvedKey, 0, w, h, 1, 0x88F0u, resWhy )
+		&& WwVkPresent::sharedCopyOrResolveNative( sceneDepthKey, resolvedKey, true, resWhy ) )
+		g.sceneKey = resolvedKey;
+	else
+		g.sceneKey = sceneDepthKey;
+	g.sceneW = w;
+	g.sceneH = h;
+	g.sceneFrame = g.frame;
+	sceneZOf( scene, g );
+	if ( g.redo ) {
+		g.redo = false;
+		const auto it = redos().constFind( nullptr );
+		const WwAtmoFrame & f = wwAtmoFrame();
+		const WwCloudMap & m = wwCloudMap();
+		if ( it != redos().constEnd() && it->ok && f.valid && m.valid )
+			runCloudNative( g, *it, f, m, g.sceneKey );
+	}
+	if ( !red( "display" ) ) {
+		const auto lit = lightnings().constFind( nullptr );
+		frontNative( g, lit != lightnings().constEnd() ? *lit : CvLightning(), g.prevCam, g.prevKm, g.sceneKey, w, h, 1 );
+		g.drewNow = false;
+	}
 }

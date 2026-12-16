@@ -498,11 +498,20 @@ quint64 wwGlResizeGen();	// glview.cpp: lane EMPTY240 R12-1, one step per resize
 void wwGameTaaJitterProjection( Scene * scene, Matrix4 & proj )
 {
 	TaaState & s = ts();
-	if ( !s.armed || !( s.on || s.taa2 > 0 ) || !scene || !scene->renderer || scene->selecting )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !s.armed || !( s.on || s.taa2 > 0 ) || !scene || ( !native && !scene->renderer ) || scene->selecting )
 		return;
 	s.armed = false;	// one projection a frame: a tool's own glProjection later in the frame is not jittered again
 	GLint vp[4] = { 0, 0, 1, 1 };
-	{
+	if ( native ) {
+		int vw = 0, vh = 0;
+		if ( !WwVkPresent::viewSize( vw, vh ) || vw < 1 || vh < 1 )
+			return;
+		vp[0] = 0;
+		vp[1] = 0;
+		vp[2] = vw;
+		vp[3] = vh;
+	} else {
 		/* lane EMPTY240 R12-1: the frame start's viewport is the one the last frame left, the same each frame; kept while
 		 * the global uniforms' last viewport (setViewport on a resize or a pick, every upload) and the view's resize count
 		 * are the same, checked 1 paint in 64 (WwGlMemo). Red WW_CAMUNI_RED=jittervp: asked every frame. */
@@ -522,7 +531,7 @@ void wwGameTaaJitterProjection( Scene * scene, Matrix4 & proj )
 			std::memcpy( vp, memo.v, sizeof vp );
 		}
 	}
-	if ( !wwCellUni6Red( "jitter" ) )	// lane CELLUNI6: the global uniforms' upload next takes it (celluniform.h VpNote)
+	if ( !native && !wwCellUni6Red( "jitter" ) )	// lane CELLUNI6: the global uniforms' upload next takes it (celluniform.h VpNote)
 		WwCellUni::jitterVp().put( wwGlPaintCount(), vp );
 	s.W = std::max( int( vp[2] ), 1 );
 	s.H = std::max( int( vp[3] ), 1 );
@@ -597,7 +606,7 @@ bool wwGameTaaWantsSettle()
 
 unsigned wwGameTaaMotionTex( Scene * scene, int & w, int & h )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return 0;
 	auto it = taaGpus().find( scene->renderer );
 	if ( it == taaGpus().end() || !it->mvOk || !it->mv )
@@ -605,6 +614,18 @@ unsigned wwGameTaaMotionTex( Scene * scene, int & w, int & h )
 	w = it->w;
 	h = it->h;
 	return it->mv;
+}
+
+std::uintptr_t wwGameTaaMotionNativeKey( Scene * scene, int & w, int & h )
+{
+	if ( !scene || !WwVkPresent::viewIsNative() )
+		return 0;
+	auto it = taaGpus().constFind( nullptr );
+	if ( it == taaGpus().constEnd() || !it->mvOk || !it->vkKey )
+		return 0;
+	w = it->w;
+	h = it->h;
+	return it->vkKey + 2;
 }
 
 QString wwGameTaaEcho()
@@ -658,8 +679,8 @@ void wwGameTaaResolve( Scene * scene )
 		s.jittered = false;
 		return;
 	}
-	if ( scene && scene->renderer ) {	// lane VRS1: the vectors count only for the frame that drew them
-		auto it = taaGpus().find( scene->renderer );
+	if ( scene ) {	// lane VRS1: the vectors count only for the frame that drew them
+		auto it = taaGpus().find( WwVkPresent::viewIsNative() ? nullptr : scene->renderer );
 		if ( it != taaGpus().end() )
 			it->mvOk = false;
 	}
@@ -680,6 +701,138 @@ namespace {
 bool taaResolveImpl( Scene * scene, const LinearIn * lin )
 {
 	TaaState & s = ts();
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !scene || scene->selecting || lin != nullptr )
+			return false;
+		if ( s.taa2 <= 0 ) {
+			WwVkPresent::toneFlush();
+			return false;
+		}
+		int W = 0, H = 0;
+		if ( !WwVkPresent::viewSize( W, H ) || W != s.W || H != s.H ) {
+			WwVkPresent::toneFlush();
+			note( s, QStringLiteral( "refused (native viewport mismatch)" ) );
+			return false;
+		}
+		TaaGpu & g = taaGpus()[nullptr];
+		if ( !g.vkKey ) {
+			static char kTaaNativeTag[16];
+			g.vkKey = reinterpret_cast<std::uintptr_t>( kTaaNativeTag );
+		}
+		std::string why;
+		const bool resized = !g.vk || g.w != W || g.h != H || !WwVkPresent::sharedTargetIs( g.vkKey, 0 );
+		if ( resized ) {
+			const GLenum fmts[8] = { GL_RGBA8, GL_DEPTH24_STENCIL8, GL_RG32F, GL_RGBA8, GL_RGBA16F, GL_RGBA16F, GL_RGBA16F, GL_RGBA16F };
+			bool okAlloc = true;
+			for ( int i = 0; i < 8 && okAlloc; i++ )
+				okAlloc = WwVkPresent::sharedTargetNative( g.vkKey + std::uintptr_t( i ), 0, W, H, 1, fmts[i], why );
+			if ( !okAlloc ) {
+				WwVkPresent::toneFlush();
+				return false;
+			}
+			g.vk = true;
+			g.w = W;
+			g.h = H;
+			g.dsFormat = GL_DEPTH24_STENCIL8;
+			s.taa2Fresh = true;
+			s.haveLast = false;
+		}
+		const Dmat V = fromTransform( scene->view );
+		const Dmat curVP = fromMatrix4( s.projUnjittered ) * V;
+		Dmat prevVP = curVP;
+		bool reset = true;
+		if ( s.haveLast && s.histW == W && s.histH == H ) {
+			if ( s.frame == s.lastFrame + 1 ) {
+				prevVP = s.lastVP;
+				reset = false;
+			} else if ( s.frame == s.lastFrame ) {
+				prevVP = s.lastPrevVP;
+				reset = false;
+			}
+		}
+		const int wr = s.frame & 1;
+		if ( s.frame != s.lastFrame || !s.haveLast ) {
+			if ( !( curVP == s.lastVP ) )
+				s.settle = 16;
+		}
+		s.lastPrevVP = prevVP;
+		s.lastVP = curVP;
+		s.lastFrame = s.frame;
+		s.haveLast = true;
+		s.histW = W;
+		s.histH = H;
+
+		Dmat invCur, reproj = Dmat::identity();
+		if ( !reset && invert( curVP, invCur ) )
+			reproj = prevVP * invCur;
+		const Matrix4 reproj4 = toMatrix4( reproj );
+		const bool noHist2 = reset || s.taa2Fresh;
+		if ( noHist2 ) {
+			const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			WwVkPresent::sharedClearNative( g.vkKey + 6, zero, why );
+			WwVkPresent::sharedClearNative( g.vkKey + 7, zero, why );
+		}
+		const bool colorFromView = WwVkPresent::tonePending();
+		if ( !WwVkPresent::sharedCopyOrResolveNative( 0, g.vkKey + 1, true, why ) ) {
+			WwVkPresent::toneFlush();
+			return false;
+		}
+		if ( !colorFromView && !WwVkPresent::sharedCopyOrResolveNative( 0, g.vkKey + 0, false, why ) )
+			return false;
+
+		int inputs = 0;
+		std::uintptr_t velKey = 0, maskKey = 0;
+		if ( s.taa2 >= ( ( s.taa2Red & 256 ) ? 4 : 3 ) && !( s.taa2Red & 16 ) ) {
+			wwTaaInputsRequest();
+			const WwTaaInputsNativeKeys nk = wwTaaInputsNativeKeys( scene );
+			if ( nk.valid && nk.w == W && nk.h == H ) {
+				velKey = nk.velKey;
+				maskKey = nk.maskKey;
+				inputs = ( velKey ? 1 : 0 ) | ( maskKey ? 2 : 0 );
+			}
+		}
+
+		const float jpx = s.offX * 0.5f * float( W ), jpy = s.offY * 0.5f * float( H );
+		WwVkPresent::TaaRun t;
+		t.w = W;
+		t.h = H;
+		t.wr = wr;
+		const float sj[4] = { 1.0f / float( W ), 1.0f / float( H ), jpx, jpy };
+		const std::int32_t ints[4] = { s.taa2, s.taa2Red, noHist2 ? 1 : 0, inputs };
+		const int dither = wwCellDitherSeed();
+		const std::int32_t ints2[4] = { 0, dither >= 0 ? 1 : 0, std::max( dither, 0 ), 0 };
+		std::memcpy( t.job.sizeJitter, sj, sizeof( sj ) );
+		std::memcpy( t.job.ints, ints, sizeof( ints ) );
+		std::memcpy( t.job.ints2, ints2, sizeof( ints2 ) );
+		t.job.f[0] = 1.0f;
+		std::memcpy( t.job.reproj, reproj4.data(), sizeof( t.job.reproj ) );
+		for ( int c = 0; c < 4; c++ )
+			std::memcpy( t.mvJob.c[c], t.job.reproj + 4 * c, sizeof( t.mvJob.c[c] ) );
+		const float mvc[4] = { s.offX, s.offY, 1.0f / float( W ), 1.0f / float( H ) };
+		std::memcpy( t.mvJob.c[4], mvc, sizeof( mvc ) );
+		t.rcasJob.c[0][0] = std::exp2( -kRcasStops[s.taa2] );
+		t.rcasJob.c[0][1] = 1.0f;
+		t.cur = g.vkKey + 0;
+		t.depth = g.vkKey + 1;
+		t.mv = g.vkKey + 2;
+		t.pic = g.vkKey + 3;
+		for ( int i = 0; i < 2; i++ ) {
+			t.hist[i] = g.vkKey + 4 + std::uintptr_t( i );
+			t.lock[i] = g.vkKey + 6 + std::uintptr_t( i );
+		}
+		t.velKey = velKey;
+		t.maskKey = maskKey;
+		t.colorFromView = colorFromView;
+		const bool drew = WwVkPresent::taaRun( t, why );
+		if ( !drew )
+			WwVkPresent::toneFlush();
+		g.mvOk = drew;
+		s.taa2Fresh = !drew;
+		note( s, drew
+			? QStringLiteral( "frame %1 native Vulkan modern tier %2" ).arg( s.frame ).arg( s.taa2 )
+			: QStringLiteral( "native taaRun refused: %1" ).arg( QString::fromStdString( why ) ) );
+		return drew;
+	}
 	if ( !scene || !scene->renderer || scene->selecting )
 		return false;
 	const bool linear = lin != nullptr;

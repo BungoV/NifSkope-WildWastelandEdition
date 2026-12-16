@@ -12,6 +12,8 @@
 #include "gl/scenelighting.h"
 #include "gl/glasspanerules.h"
 #include "features/particles/glparticles.h"
+#include "features/shared/cellpasstime.h"
+#include "cellsplat.h"
 #include "io/material.h"
 #include "io/pbrmfile.h"
 #include "model/nifmodel.h"
@@ -275,6 +277,19 @@ QHash<QString, std::uint64_t> & directTexPathCache()
 	return cache;
 }
 
+QHash<std::uint64_t, bool> & directTexSrgbCache()
+{
+	static QHash<std::uint64_t, bool> cache;
+	return cache;
+}
+
+bool directTexIsSrgb( std::uint64_t h )
+{
+	const auto & c = directTexSrgbCache();
+	auto it = c.constFind( h );
+	return it != c.constEnd() && it.value();
+}
+
 std::unordered_set<std::uint64_t> & directMeshHandleCache()
 {
 	static std::unordered_set<std::uint64_t> cache;
@@ -371,6 +386,12 @@ std::uint64_t directTexForPath( const NifModel * nif, const QString & rawPath, b
 				}
 				handle = WwVkPresent::directTexUpload( texHash, fi.vkFmt, int( ext0.x ), int( ext0.y ),
 					levels, isCube, mips.data(), mips.size(), fi.useSwz ? fi.swz : nullptr, !isCube, why );
+				if ( handle != 0u && isCube ) {
+					const bool fmtSrgb = ( fi.vkFmt == kVkFmtBc1RgbSrgb || fi.vkFmt == kVkFmtBc1RgbaSrgb
+						|| fi.vkFmt == kVkFmtBc2Srgb || fi.vkFmt == kVkFmtBc3Srgb || fi.vkFmt == kVkFmtBc7Srgb
+						|| fi.vkFmt == kVkFmtR8G8B8A8Srgb || fi.vkFmt == kVkFmtB8G8R8A8Srgb );
+					directTexSrgbCache().insert( handle, fmtSrgb );
+				}
 				if ( dump && handle == 0u )
 					std::fprintf( stderr, "  [tex] UPLOAD FAIL '%s': %s\n", qPrintable( rawPath ), why.c_str() );
 			} else {
@@ -417,6 +438,8 @@ std::uint64_t directTexForPath( const NifModel * nif, const QString & rawPath, b
 	}
 
 	cache.insert( cacheKey, handle );
+	if ( handle != 0u )
+		PassTime::cacheCounts().texMade++;
 	return handle;
 }
 
@@ -521,6 +544,19 @@ struct LoosePacker
 		if ( off + 12u <= buf.size() ) {
 			const float v[3] = { x, y, z };
 			std::memcpy( buf.data() + off, v, 12u );
+		}
+	}
+
+	void setVec4Arr( const char * name, int idx, float x, float y, float z, float w )
+	{
+		const auto * m = find( name );
+		if ( !m )
+			return;
+		const std::uint32_t elemStride = m->stride >= 16u ? m->stride : 16u;
+		const std::uint32_t off = m->offset + std::uint32_t( idx ) * elemStride;
+		if ( off + 16u <= buf.size() ) {
+			const float v[4] = { x, y, z, w };
+			std::memcpy( buf.data() + off, v, 16u );
 		}
 	}
 
@@ -633,7 +669,9 @@ DirectAlphaState resolveShapeAlphaState( const Scene * scene, const Shape * sh, 
 		}
 	} else {
 		// 2. .bgsm / .bgem Material override precedence over NiAlphaProperty
-		if ( mat ) {
+		// ALLON2 (renderer.cpp:3240): blended landscape splat layers take the cell build's AlphaProperty, never mat!
+		const bool landSplatPass = scene && wwCellLandIs( scene->nifModel, sh->id() );
+		if ( !landSplatPass && mat ) {
 			const quint32 f = mat->commonShaderFlags1();
 			st.depthWrite = ( f & 0x0010U ) != 0;
 			st.depthTest = ( f & 0x0020U ) != 0;
@@ -649,6 +687,8 @@ DirectAlphaState resolveShapeAlphaState( const Scene * scene, const Shape * sh, 
 			if ( mat->hasAlphaTest() && allowBlend ) {
 				st.alphaFlags |= 4; // GL_GREATER
 				st.alphaThreshold = float( mat->alphaTestThreshold() ) / 255.0f;
+				if ( const int treeDial = wwLodlTreeDial( mat ) )
+					st.alphaThreshold = float( treeDial ) / 255.0f;
 			}
 		} else if ( ap ) {
 			if ( ap->hasAlphaBlend() && allowBlend ) {
@@ -719,6 +759,8 @@ std::uint64_t uploadShapeMesh( const Shape * sh, bool forceTransient, std::strin
 		return WwVkPresent::directMeshTransient( desc, why );
 
 	std::uint64_t h = fnv1a64( &sh, sizeof( sh ) );
+	const std::uint64_t gen = sh->wwDataGen;
+	h = fnv1a64( &gen, sizeof( gen ), h );
 	h = fnv1a64( &nv, sizeof( nv ), h );
 	h = fnv1a64( &ni, sizeof( ni ), h );
 	h = fnv1a64( &sh->verts.first(), sizeof( Vector3 ), h );
@@ -736,8 +778,10 @@ std::uint64_t uploadShapeMesh( const Shape * sh, bool forceTransient, std::strin
 	if ( mcache.find( h ) != mcache.end() )
 		return h;
 	const std::uint64_t uploaded = WwVkPresent::directMeshUpload( h, desc, why );
-	if ( uploaded != 0u )
+	if ( uploaded != 0u ) {
 		mcache.insert( uploaded );
+		PassTime::cacheCounts().made++;
+	}
 	return uploaded;
 }
 
@@ -1154,7 +1198,7 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 }
 
 int emitDirectParticles( const Scene * scene, Particles * p,
-	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why )
+	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why, bool hdrStencil = false, float fxUnlitK = 1.0f )
 {
 	const QVector<Vector3> & pVerts = p->particleVerts();
 	const int n = std::min<int>( p->liveCount(), int( pVerts.size() ) );
@@ -1191,7 +1235,15 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 		const float ang = i < pAngles.size() ? pAngles[i] : 0.0f;
 		const float ca = std::cos( ang ) * rad;
 		const float sa = std::sin( ang ) * rad;
-		const Color4 col = i < pCols.size() ? pCols[i] : Color4( 1.0f, 1.0f, 1.0f, 1.0f );
+		Color4 col = i < pCols.size() ? pCols[i] : Color4( 1.0f, 1.0f, 1.0f, 1.0f );
+		if ( hdrStencil ) {
+			// particles_cell linear HDR law (glparticles.cpp:515 & particles_ps.hlsl:430,435): raise vertex RGBA^2.2
+			col = Color4(
+				std::pow( std::max( col[0], 0.0f ), 2.2f ),
+				std::pow( std::max( col[1], 0.0f ), 2.2f ),
+				std::pow( std::max( col[2], 0.0f ), 2.2f ),
+				std::pow( std::max( col[3], 0.0f ), 2.2f ) );
+		}
 		const Vector2 u0 = i < pUvOff.size() ? pUvOff[i] : Vector2( 0.0f, 0.0f );
 
 		const std::uint16_t baseV = std::uint16_t( qVerts.size() );
@@ -1240,6 +1292,15 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 	d.depthWrite = false;
 	d.blendOn = true;
 	d.srcColor = 6u; d.dstColor = 1u; d.srcAlpha = 1u; d.dstAlpha = 1u; // SRC_ALPHA, ONE fallback
+	if ( hdrStencil ) {
+		// glparticles.cpp:475-478: HDR linear frame uses stencil 1 (tonemapped + bloomed; NEVER 2 which dumps raw un-exposed linear!)
+		d.stencilTest = true;
+		d.stencilRef = 1u;
+		d.stencilWriteMask = 0x03u;
+		d.stencilCompareMask = 0xFFu;
+		d.stencilCompareOp = 7u; // VK_COMPARE_OP_ALWAYS
+		d.stencilPassOp = 2u;    // VK_STENCIL_OP_REPLACE
+	}
 
 	const NifModel * nif = scene->nifModel;
 	if ( const AlphaProperty * ap = p->findProperty<AlphaProperty>(); ap && ap->hasAlphaBlend() ) {
@@ -1297,6 +1358,13 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 			gcR = gcG = gcB = 1.0f;
 			gm = 1.0f;
 		}
+		if ( hdrStencil ) {
+			gcR = std::pow( std::max( gcR, 0.0f ), 2.2f );
+			gcG = std::pow( std::max( gcG, 0.0f ), 2.2f );
+			gcB = std::pow( std::max( gcB, 0.0f ), 2.2f );
+			if ( fxUnlitK > 0.0f )
+				gm *= fxUnlitK;
+		}
 		psPack.setVec4( "glowColor", gcR, gcG, gcB, gcA );
 		psPack.setFloat( "glowMult", ( pfxGame & 1 ) ? gm : std::min( std::max( gm, 0.0f ), 4.0f ) );
 		psPack.setBool( "greyscaleColor", esp->greyscaleColor );
@@ -1324,7 +1392,7 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 }
 
 bool emitDirectBolt( Scene * scene, ProcLightningController * pl, const Matrix4 & viewMat,
-	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why )
+	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why, bool hdrStencil = false )
 {
 	if ( !pl || !pl->isVisible() )
 		return false;
@@ -1373,6 +1441,14 @@ bool emitDirectBolt( Scene * scene, ProcLightningController * pl, const Matrix4 
 	d.depthWrite = false;
 	d.blendOn = true;
 	d.srcColor = 6u; d.dstColor = 1u; d.srcAlpha = 1u; d.dstAlpha = 1u;
+	if ( hdrStencil ) {
+		d.stencilTest = true;
+		d.stencilRef = 1u;
+		d.stencilWriteMask = 0x03u;
+		d.stencilCompareMask = 0xFFu;
+		d.stencilCompareOp = 7u;
+		d.stencilPassOp = 2u;
+	}
 
 	const NifModel * nif = scene->nifModel;
 	BSShaderLightingProperty * sp = nullptr;
@@ -1476,6 +1552,7 @@ void emitDirectSkybox( const Scene * scene, const NifSkopeOpenGLContext::GlobalU
 void wwVkDirectSceneClearCache()
 {
 	directTexPathCache().clear();
+	directTexSrgbCache().clear();
 	directMeshHandleCache().clear();
 	WwVkPresent::directTexFreeAll();
 	WwVkPresent::directMeshFreeAll();
@@ -1494,6 +1571,7 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 	const std::uint64_t curGen = WwVkPresent::directCacheGen();
 	if ( sSeenDirectCacheGen != curGen ) {
 		directTexPathCache().clear();
+		directTexSrgbCache().clear();
 		directMeshHandleCache().clear();
 		sSeenDirectCacheGen = curGen;
 	}

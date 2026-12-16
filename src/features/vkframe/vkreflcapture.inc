@@ -392,14 +392,17 @@ bool rcWork( std::string & why )
 		return false;
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const bool native = view().native;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the reflection capture) returned " + std::to_string( int( r ) );
@@ -425,7 +428,8 @@ std::string reflCaptureRefusal()
 	reflcapture::Rc & S = reflcapture::rcS();
 	if ( S.broken )
 		return S.brokenWhy;
-	if ( !vk().ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !vk().ok || ( !native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	if ( !vk().clipControl )
 		return "the present device has no depth clip control (GL's clip z in [-w, w])";
@@ -463,9 +467,10 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 	if ( r.jobs.empty() )
 		return true;
 	// the G-buffer cube arrays are drawn in place: never copied
+	const bool native = view().native;
 	const Shared * shA = sharedFind( r.albKey );
 	const Shared * shN = sharedFind( r.ndKey );
-	if ( !shA || !shA->tex || !shN || !shN->tex || shA->fmt != kAlbFmt || shN->fmt != kNdFmt )
+	if ( !shA || ( !native && !shA->tex ) || !shA->view || !shN || ( !native && !shN->tex ) || !shN->view || shA->fmt != kAlbFmt || shN->fmt != kNdFmt )
 		return refuse( "rpAlb / rpNd: not the shared G-buffer cube arrays" );
 	for ( const ReflCaptureJob & j : r.jobs )
 		if ( j.layer < 0 || j.layer >= shA->d || j.layer >= shN->d || j.first < 0 || j.count < 0
@@ -481,7 +486,7 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 	if ( atClip < 0 || atUvOff < 0 || atAt < 0 )
 		return breakOff( "the capture tables have no rpClipFromRel / uvOffset / rpAlphaTest" );
 	std::string w;
-	if ( !fxStatic( w ) || !rcStatic( w ) || !rcSems( w ) || !farlod::twinStatic( S.D, kSpec, w ) )
+	if ( !fxStatic( w ) || !rcStatic( w ) || ( !native && !rcSems( w ) ) || !farlod::twinStatic( S.D, kSpec, w ) )
 		return breakOff( w );
 	for ( const FarSetSlot & b : S.D.binds )
 		if ( !( ( b.kind == 0 && ( b.binding == 31 || b.binding == 287 ) ) || ( b.kind == 1 && b.binding == 64 )
@@ -492,8 +497,13 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 		return refuse( fw );
 	S.pending = false;
 	unsigned dTex = 0;
-	if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &kDepthKey[0] ), 0, 64, 64, 1, 0x81A6, dTex, w ) )  // GL_DEPTH_COMPONENT24
-		return breakOff( "the capture's depth: " + w );
+	if ( native ) {
+		if ( !sharedTargetNative( reinterpret_cast<std::uintptr_t>( &kDepthKey[0] ), 0, 64, 64, 1, 0x81A6, w ) )
+			return breakOff( "the capture's native depth: " + w );
+	} else {
+		if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &kDepthKey[0] ), 0, 64, 64, 1, 0x81A6, dTex, w ) )  // GL_DEPTH_COMPONENT24
+			return breakOff( "the capture's depth: " + w );
+	}
 	S.depthTex = dTex;
 	const std::size_t nd = r.draws.size();
 	// the ring: every draw's streams (an absent one: 16 bytes of GL's current value) and triangles, 16-byte aligned
@@ -573,7 +583,25 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 		// copied once a run; every one through a view with GL's swizzle (BC4's R, R, R, 1)
 		const WaterSlot & b = c.base;
 		VkImageView view = F.d2;
-		if ( b.tex ) {
+		bool hasNativeBase = false;
+		if ( native ) {
+			if ( b.directTexHandle ) {
+				if ( VkImageView iv = directTexViewOf( b.directTexHandle ) ) {
+					view = iv;
+					hasNativeBase = true;
+				}
+			} else if ( b.sharedKey ) {
+				if ( const Shared * s = sharedFind( b.sharedKey ); s && s->view ) {
+					view = s->view;
+					hasNativeBase = true;
+				}
+			} else if ( b.farTwinKey ) {
+				if ( const Shared * s = farTwinFind( b.farTwinKey ); s && s->view ) {
+					view = s->view;
+					hasNativeBase = true;
+				}
+			}
+		} else if ( b.tex ) {
 			if ( b.kind != 0 )
 				return refuse( "BaseMap: not a 2D texture" );
 			if ( b.baseLevel != 0 )
@@ -636,7 +664,8 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 			baseViews[b.tex] = view;
 		}
 		WaterSlot plain;
-		VkSampler sm = farlod::waterSampler( S.D, b.tex ? b : plain, false, !b.tex, w );
+		const bool useBase = native ? hasNativeBase : ( b.tex != 0 );
+		VkSampler sm = farlod::waterSampler( S.D, useBase ? b : plain, false, !useBase, w );
 		if ( !sm )
 			return breakOff( w );
 		ii[d * 2] = { VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL };
@@ -662,12 +691,15 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 		}
 	}
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
-	// GL's work so far signalled (the targets, the inputs, the copies; each name once) -> the worker's job -> GL waits
-	std::sort( texNames.begin(), texNames.end() );
-	texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	// GL's work so far signalled (native: zero GL semaphores)
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		std::sort( texNames.begin(), texNames.end() );
+		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+		lay.assign( texNames.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -687,7 +719,8 @@ bool reflCaptureRun( const ReflCaptureRun & r, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the faces
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.crossings++;

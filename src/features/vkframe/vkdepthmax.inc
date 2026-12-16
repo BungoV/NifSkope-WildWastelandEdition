@@ -24,6 +24,7 @@ struct DepthMax
 	VkFramebuffer fb = VK_NULL_HANDLE;
 	VkImage msImg = VK_NULL_HANDLE;  // the tone frame's depth, its depth-aspect view for depthMs
 	VkImageView msView = VK_NULL_HANDLE;
+	VkFormat msFmt = VK_FORMAT_UNDEFINED;
 	std::uint64_t msGen = 0;
 	int pipelines = 0;
 	double buildMs = 0.0;
@@ -240,36 +241,56 @@ bool depthMaxRun( const DepthMaxRun & r, unsigned & tex, std::string & why )
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !T.ds || !T.dsTex || r.ds != T.dsTex )
-		return refuse( "depthMs is not the shared tone frame's own depth" );
-	if ( T.w != r.w || T.h != r.h || r.w < 1 || r.h < 1 )
-		return refuse( "the depth max's size is not the tone frame's" );
-	if ( r.samples != std::max( T.samples, 1 ) )
-		return refuse( "depthSamples is not the tone frame's sample count" );
+	VkImage srcImg = VK_NULL_HANDLE;
+	VkFormat srcFmt = VK_FORMAT_D24_UNORM_S8_UINT;
+	if ( native && r.srcDepthKey ) {
+		const Shared * s = sharedFind( r.srcDepthKey );
+		if ( !s || !s->img )
+			return refuse( "native depthMax srcDepthKey is not a live shared target" );
+		srcImg = s->img;
+		srcFmt = s->fmt;
+		if ( r.w < 1 || r.h < 1 || s->w != r.w || s->h != r.h )
+			return refuse( "the depth max's size does not match srcDepthKey" );
+	} else {
+		if ( !T.ds || ( !native && ( !T.dsTex || r.ds != T.dsTex ) ) )
+			return refuse( "depthMs is not the shared tone frame's own depth" );
+		if ( T.w != r.w || T.h != r.h || r.w < 1 || r.h < 1 )
+			return refuse( "the depth max's size is not the tone frame's" );
+		if ( r.samples != std::max( T.samples, 1 ) )
+			return refuse( "depthSamples is not the tone frame's sample count" );
+		srcImg = T.ds;
+	}
 	// the last crossing (any fx pass) is done before its command buffer, set, framebuffer and buffer are written again
 	if ( std::string fw; !fenceDone( F.fence, F.pending, "depthmax", fw ) )
 		return refuse( fw );
 	F.pending = false;
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !dmStatic( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !dmStatic( w ) )
 		return breakOff( w );
 	// the target: the route's own shared R32F twin at the frame's size (made again on a resize)
-	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &D );
+	const std::uintptr_t key = ( native && r.outKey ) ? r.outKey : reinterpret_cast<std::uintptr_t>( &D );
 	unsigned twin = 0;
-	if ( !sharedTarget( key, 0, r.w, r.h, 1, 0x822E, twin, w ) || !twin )  // GL_R32F
-		return refuse( "the depth max's twin: " + w );
+	if ( native ) {
+		if ( !sharedTargetNative( key, 0, r.w, r.h, 1, 0x822E, w ) )  // GL_R32F
+			return refuse( "the depth max's native target: " + w );
+	} else {
+		if ( !sharedTarget( key, 0, r.w, r.h, 1, 0x822E, twin, w ) || !twin )  // GL_R32F
+			return refuse( "the depth max's twin: " + w );
+	}
 	const Shared * tw = sharedFind( key );
 	if ( !tw || !tw->view )
 		return refuse( "the depth max's twin has no view" );
 	// depthMs: the tone frame's depth read in place through a depth-aspect view (T.dsView is depth + stencil)
-	if ( T.ds != D.msImg || D.msGen != sharedGen() ) {
+	if ( srcImg != D.msImg || srcFmt != D.msFmt || D.msGen != sharedGen() ) {
 		D.msGen = sharedGen();
 		if ( D.msView )
 			v.vkDestroyImageView( v.dev, D.msView, nullptr );
-		D.msView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
-		D.msImg = D.msView ? T.ds : VK_NULL_HANDLE;
+		D.msView = imageView( srcImg, VK_IMAGE_VIEW_TYPE_2D, srcFmt, VK_IMAGE_ASPECT_DEPTH_BIT );
+		D.msImg = D.msView ? srcImg : VK_NULL_HANDLE;
+		D.msFmt = D.msView ? srcFmt : VK_FORMAT_UNDEFINED;
 		if ( !D.msView )
 			return breakOff( "the tone frame's depth view failed" );
 	}
@@ -301,8 +322,10 @@ bool depthMaxRun( const DepthMaxRun & r, unsigned & tex, std::string & why )
 	const int vp[4] = { 0, 0, r.w, r.h };
 	std::memcpy( F.vp, vp, sizeof( F.vp ) );
 	FxNames names;
-	names.add( T.dsTex );
-	names.add( twin );
+	if ( !native ) {
+		names.add( T.dsTex );
+		names.add( twin );
+	}
 	if ( !fxCross( names, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws its own pass this frame
 	tex = twin;
@@ -311,6 +334,11 @@ bool depthMaxRun( const DepthMaxRun & r, unsigned & tex, std::string & why )
 	S.cpuMs += ms;
 	S.maxMs = std::max( S.maxMs, ms );
 	return true;
+}
+
+std::uintptr_t depthMaxDefaultOutKey()
+{
+	return reinterpret_cast<std::uintptr_t>( &depthMax() );
 }
 
 void depthMaxOnGl( const char * why )

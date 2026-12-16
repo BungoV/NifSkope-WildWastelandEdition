@@ -63,6 +63,8 @@ struct ModelGpu
 	GLuint vol = 0;			// RGBA32F 3D: dims.x x dims.y x 3 dims.z
 	GLuint vao = 0, vbo = 0;	// the mask triangles, then the footprint box's 36 vertices
 	GLsizei maskVerts = 0;
+	std::uintptr_t volKey = 0;  //!< native Vulkan (viewIsNative): sharedTarget 3D RGBA32F volume key
+	std::vector<float> cpuVerts; //!< native Vulkan (viewIsNative): maskTris + 36 box vertices
 };
 
 struct DecalGpu
@@ -95,6 +97,57 @@ void freeModels( NifSkopeOpenGLContext::GLFunctions * fn, DecalGpu & g )
 	}
 	g.models.clear();
 	g.set = nullptr;
+}
+
+static std::uintptr_t g_adNativeTargetKey = 0;
+
+void uploadModelsNative( DecalGpu & g, const AoDecalSet & S )
+{
+	for ( ModelGpu & m : g.models ) {
+		if ( m.volKey )
+			WwVkPresent::sharedTargetDrop( m.volKey );
+	}
+	g.models.clear();
+	g.set = &S;
+	static std::uint64_t gens = 0;
+	g.gen = ++gens;
+	g.models.resize( S.models.size() );
+	static std::uintptr_t nextVolKey = 0x41448000u;
+	std::string why;
+	for ( size_t i = 0; i < S.models.size(); i++ ) {
+		const aovol::Volume & v = S.models[i].vol;
+		ModelGpu & m = g.models[i];
+		if ( v.voxels() == 0 || v.k.size() != v.voxels() * 9 )
+			continue;
+		const int dx = v.dims[0], dy = v.dims[1], dz = v.dims[2];
+		std::vector<float> tex( size_t( dx ) * size_t( dy ) * size_t( dz ) * 3 * 4, 0.0f );
+		for ( size_t vi = 0; vi < v.voxels(); vi++ ) {
+			const size_t x = vi % size_t( dx ), y = ( vi / size_t( dx ) ) % size_t( dy ), z = vi / ( size_t( dx ) * size_t( dy ) );
+			for ( int slab = 0; slab < 3; slab++ ) {
+				const size_t t = ( ( ( size_t( slab ) * size_t( dz ) + z ) * size_t( dy ) + y ) * size_t( dx ) + x ) * 4;
+				for ( int c = 0; c < 4 && slab * 4 + c < 9; c++ )
+					tex[t + size_t( c )] = v.k[vi * 9 + size_t( slab * 4 + c )];
+			}
+		}
+		const std::uintptr_t vk = nextVolKey++;
+		if ( !WwVkPresent::sharedTargetNative( vk, 1, dx, dy, dz * 3, 0x8814u, why )
+			|| !WwVkPresent::sharedUploadNative( vk, tex.data(), tex.size() * sizeof( float ), 0, 0, false, why ) ) {
+			WwVkPresent::sharedTargetDrop( vk );
+			continue;
+		}
+		m.volKey = vk;
+		std::vector<float> vb = S.models[i].maskTris;
+		m.maskVerts = GLsizei( vb.size() / 3 );
+		float lo[3], hi[3];
+		v.footprint( lo, hi );
+		const float c[8][3] = { { lo[0], lo[1], lo[2] }, { hi[0], lo[1], lo[2] }, { lo[0], hi[1], lo[2] }, { hi[0], hi[1], lo[2] },
+			{ lo[0], lo[1], hi[2] }, { hi[0], lo[1], hi[2] }, { lo[0], hi[1], hi[2] }, { hi[0], hi[1], hi[2] } };
+		static const int q[6][4] = { { 0, 2, 3, 1 }, { 4, 5, 7, 6 }, { 0, 1, 5, 4 }, { 2, 6, 7, 3 }, { 0, 4, 6, 2 }, { 1, 3, 7, 5 } };
+		for ( const auto & f : q )
+			for ( int k : { f[0], f[1], f[2], f[0], f[2], f[3] } )
+				vb.insert( vb.end(), c[k], c[k] + 3 );
+		m.cpuVerts = std::move( vb );
+	}
 }
 
 void uploadModels( NifSkopeOpenGLContext::GLFunctions * fn, DecalGpu & g, const AoDecalSet & S )
@@ -419,9 +472,98 @@ QString wwCellAoDecalEcho()
 	return st().last;
 }
 
+std::uintptr_t wwCellAoDecalNativeKey()
+{
+	return g_adNativeTargetKey;
+}
+
+std::uintptr_t wwCellAoDecalRunNative( Scene * scene, std::uintptr_t gbufKey, std::uintptr_t depthKey, int W, int H )
+{
+	g_adNativeTargetKey = 0;
+	const FloatVector4 * pm = scene ? scene->activeProjection() : nullptr;
+	if ( !WwVkPresent::viewIsNative() || !scene || !pm || !gbufKey || !depthKey || W < 1 || H < 1 )
+		return 0;
+	DecalState & s = st();
+	auto it = sets().constFind( scene->nifModel );
+	if ( it == sets().constEnd() || !aoDecalOn() ) {
+		s.last = QStringLiteral( "off" );
+		return 0;
+	}
+	const AoDecalSet & S = *it.value();
+	DecalGpu & g = gpus()[nullptr];
+	if ( g.set != &S )
+		uploadModelsNative( g, S );
+	if ( !g.keys )
+		g.keys = std::shared_ptr<char>( new char[2](), std::default_delete<char[]>() );
+	const std::uintptr_t kT = targetKey( g, 0 ), kS = targetKey( g, 1 );
+	std::string why;
+	if ( !WwVkPresent::sharedTargetNative( kT, 0, W, H, 1, 0x822Eu, why )
+		|| !WwVkPresent::sharedTargetNative( kS, 0, W, H, 1, 0x822Eu, why ) ) {
+		s.last = QStringLiteral( "native vk refused(%1)" ).arg( QString::fromStdString( why ) );
+		return 0;
+	}
+	const float one[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+	WwVkPresent::sharedClearNative( kT, one, why );
+	const ViewMath vm = viewMath( scene->view );
+	WwVkPresent::AoDecalRun run;
+	run.w = W;
+	run.h = H;
+	run.gbufKey = gbufKey;
+	run.add = s.add;
+	run.ds = depthKey;
+	run.target = kT;
+	run.selfId = kS;
+	run.proj[0] = float( pm[0][0] );
+	run.proj[1] = float( pm[1][1] );
+	run.proj[2] = float( pm[2][0] );
+	run.proj[3] = float( pm[2][1] );
+	run.sc = float( vm.sc );
+	run.copies.reserve( S.copies.size() );
+	int skipped = 0;
+	for ( size_t ci = 0; ci < S.copies.size(); ci++ ) {
+		const AoDecalSet::Copy & c = S.copies[ci];
+		if ( c.model < 0 || size_t( c.model ) >= g.models.size() || !g.models[size_t( c.model )].volKey ) {
+			skipped++;
+			continue;
+		}
+		const ModelGpu & mg = g.models[size_t( c.model )];
+		const aovol::Volume & v = S.models[size_t( c.model )].vol;
+		const CopyMath cm = copyMath( c, vm, pm );
+		WwVkPresent::AoDecalCopy d;
+		std::memcpy( d.clip, cm.clip, sizeof( d.clip ) );
+		std::memcpy( d.M, cm.M, sizeof( d.M ) );
+		std::memcpy( d.N, cm.N, sizeof( d.N ) );
+		for ( int k = 0; k < 3; k++ ) {
+			d.lo[k] = float( v.lo[k] );
+			d.hi[k] = float( v.hi[k] );
+			d.c[k] = float( v.c[k] );
+			d.dims[k] = int( v.dims[k] );
+		}
+		for ( int k = 0; k < 9; k++ )
+			d.coef[k] = float( v.coef[k] );
+		d.fade = float( v.fade );
+		d.rcut = float( v.rcut );
+		d.self = float( ci + 1 );
+		d.volKey = mg.volKey;
+		d.pos = mg.cpuVerts.data();
+		d.maskVerts = int( mg.maskVerts );
+		d.volGen = g.gen;
+		run.copies.push_back( d );
+	}
+	if ( !WwVkPresent::aoDecalRun( run, why ) ) {
+		s.last = QStringLiteral( "native vk refused(%1)" ).arg( QString::fromStdString( why ) );
+		return 0;
+	}
+	g_adNativeTargetKey = kT;
+	s.last = QStringLiteral( "on %1x%2 copies %3 skipped %4 native vk" ).arg( W ).arg( H ).arg( S.copies.size() ).arg( skipped );
+	return kT;
+}
+
 unsigned wwCellAoDecalRun( Scene * scene, unsigned gbufTex, unsigned depthRb, int W, int H, bool depthTex, unsigned depthFmt,
 	std::uintptr_t depthKey )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return 0;
 	if ( !scene || !scene->renderer )
 		return 0;
 	DecalState & s = st();

@@ -265,9 +265,10 @@ bool vrsRun( const VrsRun & r, unsigned tex[2], std::string & why )
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = V.native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( V.cur < 0 || !V.fbo || r.drawFb != V.fbo || !V.slot[V.cur].color || !V.slot[V.cur].colorTex )
+	if ( V.cur < 0 || !V.slot[V.cur].color || ( !native && ( !V.fbo || r.drawFb != V.fbo || !V.slot[V.cur].colorTex ) ) )
 		return refuse( "the picture is not in the view (GL's draw framebuffer is not viewFbo())" );
 	if ( V.w != r.w || V.h != r.h || r.w < 1 || r.h < 1 || r.tw < 1 || r.th < 1 )
 		return refuse( "the shading rate's size is not the view's" );
@@ -278,24 +279,44 @@ bool vrsRun( const VrsRun & r, unsigned tex[2], std::string & why )
 		return refuse( fw );
 	F.pending = false;
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !vrsStatic( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !vrsStatic( w ) )
 		return breakOff( w );
 	// the route's twins: the resolved picture (RGBA8, the view's size) and the two rate images (R8UI, the tile grid)
 	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &D );
+	const std::uintptr_t outK[2] = {
+		( native && r.outKey[0] ) ? r.outKey[0] : ( key + 1 ),
+		( native && r.outKey[1] ) ? r.outKey[1] : ( key + 2 )
+	};
 	unsigned srcTw = 0, rate[2] = {};
-	if ( !sharedTarget( key, 0, r.w, r.h, 1, kRgba8, srcTw, w ) || !srcTw )
-		return refuse( "the shading rate's source twin: " + w );
-	for ( int k = 0; k < 2; k++ )
-		if ( !sharedTarget( key + 1 + std::uintptr_t( k ), 0, r.tw, r.th, 1, kGlR8ui, rate[k], w ) || !rate[k] )
-			return refuse( "the shading rate's target twin: " + w );
+	if ( native ) {
+		if ( !sharedTargetNative( key, 0, r.w, r.h, 1, kRgba8, w ) )
+			return refuse( "the shading rate's native source target: " + w );
+		for ( int k = 0; k < 2; k++ )
+			if ( !sharedTargetNative( outK[k], 0, r.tw, r.th, 1, kGlR8ui, w ) )
+				return refuse( "the shading rate's native output target: " + w );
+	} else {
+		if ( !sharedTarget( key, 0, r.w, r.h, 1, kRgba8, srcTw, w ) || !srcTw )
+			return refuse( "the shading rate's source twin: " + w );
+		for ( int k = 0; k < 2; k++ )
+			if ( !sharedTarget( outK[k], 0, r.tw, r.th, 1, kGlR8ui, rate[k], w ) || !rate[k] )
+				return refuse( "the shading rate's target twin: " + w );
+	}
 	const Shared * sTw = sharedFind( key );
-	const Shared * rTw[2] = { sharedFind( key + 1 ), sharedFind( key + 2 ) };
+	const Shared * rTw[2] = { sharedFind( outK[0] ), sharedFind( outK[1] ) };
 	if ( !sTw || !sTw->view || !sTw->img || !rTw[0] || !rTw[0]->view || !rTw[1] || !rTw[1]->view )
 		return refuse( "the shading rate's twins have no view" );
 	FxNames names;
 	// vrsMv: a shared target read as is (the TAA on Vulkan), else GL's RG32F copied into a twin; off: the source (unread)
 	VkImageView mvView = sTw->view;
-	if ( r.mv ) {
+	const bool hasMv = native ? ( r.mvKey != 0 ) : ( r.mv != 0 );
+	if ( native ) {
+		if ( r.mvKey ) {
+			const Shared * ms = sharedFind( r.mvKey );
+			if ( !ms || !ms->view )
+				return refuse( "native vrsMv key is not a live shared target" );
+			mvView = ms->view;
+		}
+	} else if ( r.mv ) {
 		WwVkPresent::FxTex t;
 		for ( const auto & kv : shareds() )
 			if ( kv.second.tex == r.mv && !kv.second.borrowed && kv.second.glCtx == g.ctx ) {
@@ -318,7 +339,7 @@ bool vrsRun( const VrsRun & r, unsigned tex[2], std::string & why )
 	// b31 (kT_vrs)
 	std::uint8_t * u = D.uboPtr + kFxLooseAt;
 	std::memset( u, 0, size_t( kT_vrsBytes ) );
-	const std::int32_t mvOn = r.mv ? 1 : 0, maxRate = ( r.red == 1 ) ? 2 : r.maxRate;  // red 1: no 4x
+	const std::int32_t mvOn = hasMv ? 1 : 0, maxRate = ( r.red == 1 ) ? 2 : r.maxRate;  // red 1: no 4x
 	const float size[2] = { float( r.w ), float( r.h ) }, tile[2] = { float( r.texelW ), float( r.texelH ) };
 	std::memcpy( u + 0, &mvOn, 4 );
 	std::memcpy( u + 4, size, 8 );
@@ -358,12 +379,14 @@ bool vrsRun( const VrsRun & r, unsigned tex[2], std::string & why )
 	F.h = r.th;
 	const int vp[4] = { 0, 0, r.tw, r.th };
 	std::memcpy( F.vp, vp, sizeof( F.vp ) );
-	names.add( V.slot[V.cur].colorTex );
-	names.add( srcTw );
-	names.add( rate[0] );
-	names.add( rate[1] );
-	if ( names.full )
-		return refuse( "the shading rate's GL names did not fit" );
+	if ( !native ) {
+		names.add( V.slot[V.cur].colorTex );
+		names.add( srcTw );
+		names.add( rate[0] );
+		names.add( rate[1] );
+		if ( names.full )
+			return refuse( "the shading rate's GL names did not fit" );
+	}
 	if ( !fxCross( names, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws its own pass this frame
 	tex[0] = rate[0];

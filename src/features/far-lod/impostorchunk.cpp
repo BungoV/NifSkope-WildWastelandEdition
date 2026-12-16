@@ -565,8 +565,9 @@ int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt
 		sinceCast.invalidate();
 	}
 	CellFarHide::ladderFadesBegin( fadeFrame );
-	const bool ladderPersp = scene->renderer && scene->renderer->globalUniforms->projectionMatrix[3][3] != 1.0f;
-	const float p11 = ladderPersp ? scene->renderer->globalUniforms->projectionMatrix[1][1] : 0.0f;	// pm[column][row]
+	const FloatVector4 * activePm = scene ? scene->activeProjection() : nullptr;
+	const bool ladderPersp = activePm && activePm[3][3] != 1.0f;
+	const float p11 = ladderPersp ? activePm[1][1] : 0.0f;	// pm[column][row]
 	static const TreeLadder::Thresholds ladderThr;
 	int atStep[TreeLadder::Steps] = {};
 	int ladderTrees = 0, ladderRows = 0, ladderFades = 0, ladderCards = 0, ladderCardsFading = 0;
@@ -672,10 +673,9 @@ int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt
 	// THE CAMERA'S CULL: a card whose bounding sphere is outside one of the four side planes is not drawn, the
 	// game's per-object test (SUNCELL1's cellcull uses the same planes for the document's shapes).
 	float pl[4][4];
-	bool cull = wwEnv( "WW_CELL_FARLOD_RED" ) != "nocardcull" && scene->renderer
-		&& scene->renderer->globalUniforms->projectionMatrix[3][3] != 1.0f;
+	const FloatVector4 * pm = scene ? scene->activeProjection() : nullptr;	// pm[column][row]
+	bool cull = wwEnv( "WW_CELL_FARLOD_RED" ) != "nocardcull" && pm && pm[3][3] != 1.0f;
 	if ( cull ) {
-		const auto & pm = scene->renderer->globalUniforms->projectionMatrix;	// pm[column][row]
 		for ( int i = 0; i < 4; i++ ) {
 			const int axis = i >> 1;
 			const float sg = ( i & 1 ) ? -1.0f : 1.0f;

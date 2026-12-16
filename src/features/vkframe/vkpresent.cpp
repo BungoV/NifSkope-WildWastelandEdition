@@ -769,6 +769,7 @@ bool makeDevice( std::string & why, bool headless = false, bool wantAsync = true
 	v.anisotropy = offered.samplerAnisotropy == VK_TRUE;
 	en.tessellationShader = offered.tessellationShader;  // lane VKWATER2: the water's tessellated twin
 	v.tess = offered.tessellationShader == VK_TRUE;
+	en.geometryShader = offered.geometryShader;  // Wave 150D: SPIR-V Geometry capability (VUID-01091)
 	// Wave 150B: wireframe / grid / overlay line rendering
 	en.fillModeNonSolid = offered.fillModeNonSolid;
 	en.wideLines = offered.wideLines;
@@ -988,6 +989,7 @@ bool fxWork( std::string & why );
 void fxDrop();
 bool farRecord( std::string & why );  // lane VKFAR1 (vkfardots.inc): fxWork's kind 2
 bool fcRecord( std::string & why );   // lane VKFAR2 (vkfarcardsdraw.inc): fxWork's kind 3
+void fcDrawDrop();                    // Wave 150D.4: view-slot pass / pipes cleanup
 bool waterRecord( std::string & why );  // lane VKWATER3 (vkwater.inc): fxWork's kind 4 (VKFAR2: and 5, the far LOD rings)
 bool fbRecord( std::string & why );  // lane VKFAR2 (vkfogbloom.inc): fxWork's kind 6, the fog bloom
 bool cfRecord( std::string & why );  // lane VKFAR2 (vkcloudfront.inc): fxWork's kind 7, the clouds in front
@@ -3115,6 +3117,7 @@ void toneFrameFree( bool glAlive )
 	Tone & T = tone();
 	const bool glClean = glAlive && !T.native;
 	toneShare( false );  // lane VKOBJ4 open item 3: the borrowed entries go before the images
+	WwVkPresent::directFbsDrop();  // Wave 150D.2: drop borrowed toneFrame VkFramebuffers before destroying views (VUID-01026)
 	if ( glClean ) {
 		for ( GLuint * t : { &T.colorTex, &T.dsTex } )
 			if ( *t )
@@ -4574,7 +4577,7 @@ void shutdown()
 		drain();
 		vk().vkDeviceWaitIdle( vk().dev );
 		for ( auto & kv : shareds() )
-			sharedFree( kv.second, gl().ok && kv.second.glCtx == gl().ctx );
+			sharedFree( kv.second, !view().native && gl().ok && kv.second.glCtx && kv.second.glCtx == gl().ctx );
 		shareds().clear();
 		sharedStat().mb = 0.0;
 		sharedGen()++;
@@ -5236,6 +5239,7 @@ bool sharedTarget( std::uintptr_t key, int type, int w, int h, int d, unsigned g
 	drain();  // the first layout change below is a submit; the queue is the worker's
 	v.vkDeviceWaitIdle( v.dev );
 	if ( it != shareds().end() ) {
+		WwVkPresent::directFbsDrop();
 		st.mb -= it->second.mb;
 		sharedFree( it->second, it->second.glCtx == g.ctx );
 		shareds().erase( it );
@@ -5316,6 +5320,7 @@ bool sharedTargetNative( std::uintptr_t key, int type, int w, int h, int d, unsi
 	drain();
 	v.vkDeviceWaitIdle( v.dev );
 	if ( it != shareds().end() ) {
+		WwVkPresent::directFbsDrop();
 		st.mb -= it->second.mb;
 		sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
 		shareds().erase( it );
@@ -6004,6 +6009,7 @@ void sharedTargetDrop( std::uintptr_t key )
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
+	WwVkPresent::directFbsDrop();
 	sharedStat().mb -= it->second.mb;
 	sharedStat().dropped++;
 	sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
@@ -7891,6 +7897,8 @@ void fxSemsDrop( bool glAlive )
 
 bool fxSems( std::string & why )
 {
+	if ( view().native )
+		return true;
 	Gl & g = gl();
 	Fx & F = fx();
 	if ( F.glDone && F.semCtx == g.ctx )
@@ -8274,6 +8282,7 @@ void fxDrop()
 		*fb = VK_NULL_HANDLE;
 	}
 	F.still.clear();
+	fcDrawDrop();
 	fxSemsDrop( gl().ok && F.semCtx == gl().ctx );
 }
 
@@ -10182,6 +10191,8 @@ struct Csm
 	VkPipelineLayout swLayout = VK_NULL_HANDLE;
 	VkShaderModule swVs = VK_NULL_HANDLE;
 	VkPipeline swPipe[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+	VkImage clearDepthImg = VK_NULL_HANDLE;
+	int clearDepthLayers = 0;
 };
 constexpr std::uint32_t kCsmCmdBytes = 20;
 constexpr std::uint32_t kCsmAtPush = 24;   // lane VKSHADOW8: uvScale, uvOffset, alpha, alphaThreshold (after the 64-byte clip)
@@ -10770,6 +10781,20 @@ bool csmWork( std::string & why )
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	v.vkBeginCommandBuffer( S.cmd, &bi );
+	if ( S.clearDepthImg != VK_NULL_HANDLE && S.clearDepthLayers > 0 && v.vkCmdClearDepthStencilImage ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		const VkClearDepthStencilValue clr { 1.0f, 0u };
+		const VkImageSubresourceRange rng { VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, std::uint32_t( S.clearDepthLayers ) };
+		v.vkCmdClearDepthStencilImage( S.cmd, S.clearDepthImg, VK_IMAGE_LAYOUT_GENERAL, &clr, 1u, &rng );
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+	}
 	const VkBuffer vbs[2] = { S.pos.buf, S.mats.buf }, mvbs[4] = { S.mpos.buf, S.mats.buf, S.muv.buf, S.mwind.buf };  // VKSHADOW8: 2 = uvs, VKSHADOW10: 3 = wind
 	const VkDeviceSize vbo[4] = { 0, 0, 0, 0 };
 	for ( std::size_t f = 0; f < S.fbs.size(); f++ ) {
@@ -10867,6 +10892,13 @@ bool csmWork( std::string & why )
 			}
 		}
 		v.vkCmdEndRenderPass( S.cmd );
+	}
+	if ( S.clearDepthImg != VK_NULL_HANDLE ) {
+		VkMemoryBarrier fin { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		fin.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		fin.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fin, 0, nullptr, 0, nullptr );
 	}
 	if ( v.vkEndCommandBuffer( S.cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (the cascades) failed";
@@ -11031,6 +11063,14 @@ bool csmRun( const CsmRun & t, std::string & why )
 		S.fbGen = sharedGen();
 	}
 	S.d = t.d;
+	S.clearDepthImg = VK_NULL_HANDLE;
+	S.clearDepthLayers = 0;
+	if ( native && t.clearDepth && t.key[0] ) {
+		if ( const Shared * sh0 = sharedFind( t.key[0] ); sh0 && sh0->img ) {
+			S.clearDepthImg = sh0->img;
+			S.clearDepthLayers = std::max( t.layers, 1 );
+		}
+	}
 	S.dFb.assign( t.d.size(), -1 );
 	for ( std::size_t k = 0; k < t.d.size(); k++ ) {
 		S.dFb[k] = csmFb( t.key[t.d[k].target], t.d[k].layer, w );

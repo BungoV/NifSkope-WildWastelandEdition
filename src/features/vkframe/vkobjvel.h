@@ -25,6 +25,7 @@ struct ObjVelDraw
 	float alpha = 1.0f, alphaThreshold = 0.0f, covThreshold = 0.5f;
 	float uvScale[2] = { 1.0f, 1.0f }, uvOffset[2] = { 0.0f, 0.0f };
 	unsigned baseTex = 0;  //!< GL's texture on BaseMap's unit (0: none bound, never read)
+	std::uint64_t baseDirectTex = 0;  //!< Wave 150D.2: optional native directTexUpload handle for BaseMap
 	int pass = 0;          //!< 0: vector + own-motion flag (att0 RGBA, att1 B); 1: the reactive mark only (att1 R)
 };
 

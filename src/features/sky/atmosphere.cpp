@@ -740,6 +740,106 @@ bool buildAp( Scene * scene, AtGpu & g, int msN, float camR, const float sunW[3]
 	return true;
 }
 
+//! Wave 150D.3B: IEEE 754 float32 -> float16 for RGBA16F native LUT uploads
+static std::uint16_t f32ToF16( float x )
+{
+	std::uint32_t u = 0;
+	std::memcpy( &u, &x, 4 );
+	const std::uint32_t sign = ( u >> 16 ) & 0x8000u;
+	std::int32_t exp = std::int32_t( ( u >> 23 ) & 0xFFu ) - 127 + 15;
+	std::uint32_t mant = u & 0x7FFFFFu;
+	if ( exp <= 0 ) {
+		if ( exp < -10 )
+			return std::uint16_t( sign );
+		mant = ( mant | 0x800000u ) >> std::uint32_t( 1 - exp );
+		return std::uint16_t( sign | ( ( mant + 0x1000u ) >> 13 ) );
+	}
+	if ( exp >= 31 )
+		return std::uint16_t( sign | 0x7BFFu );
+	return std::uint16_t( sign | ( std::uint32_t( exp ) << 10 ) | ( ( mant + 0x1000u ) >> 13 ) );
+}
+
+struct AtNative
+{
+	char transTag = 0, msTag = 0, sunTag = 0, moonTag = 0, apTag = 0;
+	float transKey[7] = { -1, -1, -1, -1, -1, -1, -1 };
+	float sunKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
+	float moonKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
+	bool transReady = false, sunReady = false, moonReady = false, apValid = false;
+	int vw = 0, vh = 0, msN = 0;
+	std::vector<float> tab[2];
+	float tabK[2] = {}, tabLight[2][3] = {}, tabCamR = 0.0f;
+	quint64 tabFrame = 0;
+	WwAtmoNativeKeys keys;
+};
+
+static AtNative & atNative()
+{
+	static AtNative n;
+	return n;
+}
+
+static void skyUvToDir( float u, float v, float r, float lightZ, float out[3] )
+{
+	const float vh = std::sqrt( std::max( 0.0f, r * r - kRb * kRb ) );
+	const float beta = std::acos( std::clamp( vh / r, -1.0f, 1.0f ) );
+	const float zh = kPi - beta;
+	float za = 0.0f;
+	if ( v < 0.5f ) {
+		const float c = 1.0f - 2.0f * v;
+		za = zh * ( 1.0f - c * c );
+	} else {
+		const float c = 2.0f * v - 1.0f;
+		za = zh + beta * c * c;
+	}
+	const float cosAz = std::clamp( 1.0f - 2.0f * u * u, -1.0f, 1.0f );
+	const float sinAz = std::sqrt( std::max( 0.0f, 1.0f - cosAz * cosAz ) );
+	const float sz = std::sin( za );
+	(void)lightZ;
+	out[0] = sz * cosAz;
+	out[1] = sz * sinAz;
+	out[2] = std::cos( za );
+}
+
+static void buildSkyViewCpu( const SkyTables & T, const float haze[3], float ozone, float camR, const float lightW[3],
+	int vw, int vh, std::vector<float> & rgba, std::vector<std::uint16_t> & f16 )
+{
+	rgba.assign( std::size_t( vw ) * std::size_t( vh ) * 4u, 0.0f );
+	f16.assign( std::size_t( vw ) * std::size_t( vh ) * 4u, 0u );
+	const float lightZ = std::clamp( lightW[2], -1.0f, 1.0f );
+	const float s[3] = { std::sqrt( std::max( 0.0f, 1.0f - lightZ * lightZ ) ), 0.0f, lightZ };
+	skyRows( vh, [&]( int j ) {
+		const float v = ( float( j ) + 0.5f ) / float( vh );
+		for ( int i = 0; i < vw; i++ ) {
+			const float u = ( float( i ) + 0.5f ) / float( vw );
+			float dir[3];
+			skyUvToDir( u, v, camR, lightZ, dir );
+			double L[3] = { 0.0, 0.0, 0.0 };
+			skyMarch( T, haze, ozone, camR, dir, s, L );
+			const std::size_t at = ( std::size_t( j ) * std::size_t( vw ) + std::size_t( i ) ) * 4u;
+			rgba[at + 0] = float( L[0] );
+			rgba[at + 1] = float( L[1] );
+			rgba[at + 2] = float( L[2] );
+			rgba[at + 3] = 1.0f;
+			f16[at + 0] = f32ToF16( rgba[at + 0] );
+			f16[at + 1] = f32ToF16( rgba[at + 1] );
+			f16[at + 2] = f32ToF16( rgba[at + 2] );
+			f16[at + 3] = f32ToF16( 1.0f );
+		}
+	} );
+}
+
+static void packSkyField( std::uint8_t * loose, const char * name, const void * src, int words )
+{
+	for ( const WwVkPresent::SkyField & f : WwVkPresent::kSkyFields ) {
+		if ( std::strcmp( f.name, name ) == 0 ) {
+			const int w = std::min( words, f.words );
+			std::memcpy( loose + f.offset, src, std::size_t( w ) * 4u );
+			return;
+		}
+	}
+}
+
 }	// namespace
 
 int wwAtmoTier()
@@ -763,6 +863,8 @@ bool wwAtmoPinned()
 
 bool wwAtmoDrawSky( Scene * scene, const WwAtmoInputs & in, QString * line )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return wwAtmoDrawSkyNative( scene, in, nullptr, nullptr, nullptr, line );
 	AtState & s = as();
 	if ( s.tier <= 0 || !scene || !scene->renderer )
 		return false;
@@ -1482,6 +1584,8 @@ void wwAtmoApFrame()
 {
 	for ( AtGpu & g : gpus() )
 		g.ap.valid = false;
+	atNative().apValid = false;
+	atNative().keys.apKey = 0;
 	g_frame.valid = false;	// lane CLOUD2: this frame's sky refills it
 	as().frame++;
 }
@@ -1900,6 +2004,8 @@ float wwAtmoAdaptedInView( Scene * scene, float sceneMean, const float * px, int
 		cover += px[i * 4 + 3] > 0.0f ? double( px[i * 4 + 3] ) : 0.0;
 	const int counted = int( std::lround( cover ) ), total = qw * qh;
 	const AtState & s = as();
+	if ( WwVkPresent::viewIsNative() )
+		return wwAtmoAdapted( sceneMean, counted, total );
 	// the red "hemi" (and no table, no camera) keeps EXPO1: the sky at its whole upper hemisphere's mean
 	if ( expoRed( "hemi" ) || !scene || !scene->renderer || s.tier <= 0 || s.expo <= 0 || total <= 0 )
 		return wwAtmoAdapted( sceneMean, counted, total );
@@ -1947,6 +2053,8 @@ bool wwAtmoApActive()
 	const AtState & s = as();
 	if ( s.ap <= 0 || s.tier <= 0 )
 		return false;
+	if ( WwVkPresent::viewIsNative() )
+		return atNative().apValid && atNative().keys.apKey != 0;
 	for ( const AtGpu & g : gpus() )
 		if ( g.ap.valid )
 			return true;
@@ -1955,7 +2063,7 @@ bool wwAtmoApActive()
 
 void wwAtmoApUniforms( Scene * scene )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * prog = r->getCurrentProgram();
@@ -2007,4 +2115,381 @@ QString wwAtmoSummary()
 {
 	const AtState & s = as();
 	return s.tier <= 0 ? QStringLiteral( "off" ) : s.last;
+}
+
+WwAtmoNativeKeys wwAtmoNativeKeys()
+{
+	return atNative().keys;
+}
+
+std::uintptr_t wwAtmoApNativeKey()
+{
+	const AtNative & n = atNative();
+	return n.apValid ? n.keys.apKey : 0;
+}
+
+std::uintptr_t wwAtmoTransNativeKey()
+{
+	const AtNative & n = atNative();
+	return n.transReady ? n.keys.transKey : 0;
+}
+
+bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * globalUboBytes,
+	const float viewMat[9], const float projMat[16], QString * line )
+{
+	AtState & s = as();
+	if ( s.tier <= 0 || !scene || !WwVkPresent::viewIsNative() )
+		return false;
+	int frameW = 0, frameH = 0;
+	if ( !WwVkPresent::viewSize( frameW, frameH ) || frameW < 1 || frameH < 1 )
+		return false;
+	const int msN = s.tier == 1 ? 16 : 32;
+	const int vw = s.tier == 1 ? 64 : 96;
+	const int vh = s.tier == 1 ? 36 : 54;
+	const bool noOzone = red( "noozone" ), noMs = red( "noms" ), noGround = red( "noground" );
+	hazeFromFog( in.fogFar, in.fogMax, in.fogMid, in.fogRange, red( "nohaze" ), s.haze );
+	if ( !red( "nohaze" ) )
+		clearDayHaze( s.haze, in.fogFar > 0.0f && in.fogMax > 0.0f );
+	g_ozone = wwWeatherRecxOzone();
+	const float hKm = std::clamp( in.camZ * kUnitKm, 0.002f, 80.0f );
+	const float camR = kRb + hKm;
+	float sunW[3] = { in.sunW[0], in.sunW[1], in.sunW[2] };
+	float moonW[3] = { in.moonW[0], in.moonW[1], in.moonW[2] };
+	norm( sunW );
+	norm( moonW );
+	float t45[3];
+	cpuTrans( 0.0f, 0.70710678f, s.haze, noOzone, t45, g_ozone );
+	float tl = std::max( 1e-4f, lum( t45 ) );
+	if ( !red( "hazek" ) ) {
+		const float ref[3] = { WwWeatherRecxMath::hazeFromVisibility( kClearDayVisM, kRay[1] + kMieE ), 1.2f, 0.0f };
+		float tRef[3];
+		cpuTrans( 0.0f, 0.70710678f, ref, noOzone, tRef, g_ozone );
+		tl = std::max( tl, lum( tRef ) );
+	}
+	const bool phys = wwPhysSkyOn();
+	if ( phys )
+		tl = 1.0f;
+	const float sunK = kPi * in.sunLum / tl;
+	const WwNightSky & ns = g_night;
+	const bool nsOn = ns.mode == 0 && in.moonUp && ns.lightK > 0.0f;
+	const float moonKey = !in.moonUp ? 0.0f
+		: kPi * ( nsOn ? ( in.moonLum / tl ) * ( 1.0f - ns.share ) + ns.lightK * ns.share : in.moonLum / tl );
+	const float moonK = moonKey * ( ns.mode == 0 ? ns.gain : 1.0f );
+	wwAtmoNightSkyGot( in.capture ? WwNsProbes : WwNsDrawn, moonK / kPi, moonK / kPi );
+
+	AtNative & N = atNative();
+	const std::uintptr_t kTrans = reinterpret_cast<std::uintptr_t>( &N.transTag );
+	const std::uintptr_t kMs = reinterpret_cast<std::uintptr_t>( &N.msTag );
+	const std::uintptr_t kSun = reinterpret_cast<std::uintptr_t>( &N.sunTag );
+	const std::uintptr_t kMoon = reinterpret_cast<std::uintptr_t>( &N.moonTag );
+	const std::uintptr_t kAp = reinterpret_cast<std::uintptr_t>( &N.apTag );
+	constexpr unsigned kRgba16f = 0x881Au;
+	std::string vkWhy;
+
+	// 1. Transmittance + Multi-scatter LUTs (rebuilt only on medium change)
+	const float tKey[7] = { s.haze[0], s.haze[1], s.haze[2], noOzone ? 0.0f : g_ozone, float( msN ),
+		hazeOpticsStamp(), red( "msold" ) ? 1.0f : 0.0f };
+	SkyTables & T = drawnTables();
+	if ( !N.transReady || !std::equal( tKey, tKey + 7, N.transKey ) ) {
+		skyTablesBuild( s.haze, noOzone ? 0.0f : g_ozone, msN, T );
+		std::vector<std::uint16_t> f16( std::size_t( kTransW ) * std::size_t( kTransH ) * 4u );
+		for ( int i = 0; i < kTransW * kTransH; i++ ) {
+			f16[std::size_t( i ) * 4 + 0] = f32ToF16( T.trans[std::size_t( i ) * 3 + 0] );
+			f16[std::size_t( i ) * 4 + 1] = f32ToF16( T.trans[std::size_t( i ) * 3 + 1] );
+			f16[std::size_t( i ) * 4 + 2] = f32ToF16( T.trans[std::size_t( i ) * 3 + 2] );
+			f16[std::size_t( i ) * 4 + 3] = f32ToF16( 1.0f );
+		}
+		bool okT = WwVkPresent::sharedTargetNative( kTrans, 0, kTransW, kTransH, 1, kRgba16f, vkWhy )
+			&& WwVkPresent::sharedUploadNative( kTrans, f16.data(), f16.size() * 2u, 0, -1, false, vkWhy );
+		std::vector<std::uint16_t> m16( std::size_t( msN ) * std::size_t( msN ) * 4u );
+		for ( int i = 0; i < msN * msN; i++ ) {
+			m16[std::size_t( i ) * 4 + 0] = f32ToF16( T.ms[std::size_t( i ) * 3 + 0] );
+			m16[std::size_t( i ) * 4 + 1] = f32ToF16( T.ms[std::size_t( i ) * 3 + 1] );
+			m16[std::size_t( i ) * 4 + 2] = f32ToF16( T.ms[std::size_t( i ) * 3 + 2] );
+			m16[std::size_t( i ) * 4 + 3] = f32ToF16( 1.0f );
+		}
+		okT = okT && WwVkPresent::sharedTargetNative( kMs, 0, msN, msN, 1, kRgba16f, vkWhy )
+			&& WwVkPresent::sharedUploadNative( kMs, m16.data(), m16.size() * 2u, 0, -1, false, vkWhy );
+		if ( !okT )
+			return false;
+		std::copy( tKey, tKey + 7, N.transKey );
+		N.msN = msN;
+		N.transReady = true;
+		N.sunReady = N.moonReady = false;
+	}
+
+	// 2. Sun & Moon sky-view LUTs
+	const float sKey[8] = { sunW[2], camR, s.haze[0], s.haze[1], s.haze[2], float( vw ), float( vh ), tKey[5] };
+	if ( !N.sunReady || !std::equal( sKey, sKey + 8, N.sunKey ) ) {
+		std::vector<std::uint16_t> f16;
+		buildSkyViewCpu( T, s.haze, noOzone ? 0.0f : g_ozone, camR, sunW, vw, vh, N.tab[0], f16 );
+		if ( !WwVkPresent::sharedTargetNative( kSun, 0, vw, vh, 1, kRgba16f, vkWhy )
+			|| !WwVkPresent::sharedUploadNative( kSun, f16.data(), f16.size() * 2u, 0, -1, false, vkWhy ) )
+			return false;
+		std::copy( sKey, sKey + 8, N.sunKey );
+		N.vw = vw;
+		N.vh = vh;
+		N.sunReady = true;
+	}
+	const float mKey[8] = { moonW[2], camR, s.haze[0], s.haze[1], s.haze[2], float( vw ), float( vh ), moonK > 0.0f ? 1.0f : 0.0f };
+	if ( !N.moonReady || !std::equal( mKey, mKey + 8, N.moonKey ) ) {
+		std::vector<std::uint16_t> f16;
+		if ( moonK > 0.0f ) {
+			buildSkyViewCpu( T, s.haze, noOzone ? 0.0f : g_ozone, camR, moonW, vw, vh, N.tab[1], f16 );
+		} else {
+			N.tab[1].assign( std::size_t( vw ) * std::size_t( vh ) * 4u, 0.0f );
+			f16.assign( std::size_t( vw ) * std::size_t( vh ) * 4u, 0u );
+		}
+		if ( !WwVkPresent::sharedTargetNative( kMoon, 0, vw, vh, 1, kRgba16f, vkWhy )
+			|| !WwVkPresent::sharedUploadNative( kMoon, f16.data(), f16.size() * 2u, 0, -1, false, vkWhy ) )
+			return false;
+		std::copy( mKey, mKey + 8, N.moonKey );
+		N.moonReady = true;
+	}
+	if ( !in.capture && !N.tab[0].empty() ) {
+		float mean = sunK * skyViewMeanLum( N.tab[0].data(), vw, vh, camR, expoRed( "zenithw" ) );
+		if ( moonK > 0.0f && !N.tab[1].empty() )
+			mean += moonK * skyViewMeanLum( N.tab[1].data(), vw, vh, camR, expoRed( "zenithw" ) );
+		s.skyMean = mean;
+		s.skyFrame = s.frame;
+		N.tabCamR = camR;
+		N.tabK[0] = sunK;
+		N.tabK[1] = moonK;
+		std::copy( sunW, sunW + 3, N.tabLight[0] );
+		std::copy( moonW, moonW + 3, N.tabLight[1] );
+		N.tabFrame = s.frame;
+	}
+
+	// 2b. Optional Aerial Perspective 3D LUT (16x16x16 RGBA16F) when matrices are provided
+	N.apValid = false;
+	if ( !in.capture && s.ap > 0 && viewMat && projMat && projMat[15] != 1.0f ) {
+		const int apW = 16, apN = 16;
+		const float P00 = projMat[0], P11 = projMat[5], P20 = projMat[8], P21 = projMat[9];
+		if ( std::fabs( P00 ) > 1e-6f && std::fabs( P11 ) > 1e-6f ) {
+			auto ray = [&]( float x, float y, float o[3] ) {
+				const float vr[3] = { ( x + P20 ) / P00, ( y + P21 ) / P11, -1.0f };
+				for ( int c = 0; c < 3; c++ )
+					o[c] = vr[0] * viewMat[c * 3 + 0] + vr[1] * viewMat[c * 3 + 1] + vr[2] * viewMat[c * 3 + 2];
+			};
+			float f0[3], fx[3], fy[3];
+			ray( -1.0f, -1.0f, f0 );
+			ray( 1.0f, -1.0f, fx );
+			ray( -1.0f, 1.0f, fy );
+			for ( int c = 0; c < 3; c++ ) {
+				fx[c] -= f0[c];
+				fy[c] -= f0[c];
+			}
+			std::vector<std::uint16_t> apData( std::size_t( apW ) * std::size_t( apW ) * std::size_t( apN ) * 4u, 0u );
+			const float oz = noOzone ? 0.0f : g_ozone;
+			const float gPhase = hazeOptics().g;
+			skyRows( apN, [&]( int sl ) {
+				const float uSl = ( float( sl ) + 0.5f ) / float( apN );
+				const float dEnd = kApMaxKm * uSl * uSl;
+				for ( int j = 0; j < apW; j++ ) {
+					const float fyv = ( float( j ) + 0.5f ) / float( apW );
+					for ( int i = 0; i < apW; i++ ) {
+						const float fxv = ( float( i ) + 0.5f ) / float( apW );
+						float dir[3] = { f0[0] + fx[0] * fxv + fy[0] * fyv, f0[1] + fx[1] * fxv + fy[1] * fyv, f0[2] + fx[2] * fxv + fy[2] * fyv };
+						norm( dir );
+						const float cvs = dir[0] * sunW[0] + dir[1] * sunW[1] + dir[2] * sunW[2];
+						const float pr = 3.0f / ( 16.0f * kPi ) * ( 1.0f + cvs * cvs );
+						const float pm = ( 1.0f - gPhase * gPhase ) / ( 4.0f * kPi * std::pow( std::max( 1e-4f, 1.0f + gPhase * gPhase - 2.0f * gPhase * cvs ), 1.5f ) );
+						double thr[3] = { 1, 1, 1 }, L[3] = { 0, 0, 0 };
+						constexpr int kSteps = 8;
+						const float dt = dEnd / float( kSteps );
+						for ( int st = 0; st < kSteps; st++ ) {
+							const float t = ( float( st ) + 0.5f ) * dt;
+							const float p[3] = { dir[0] * t, dir[1] * t, camR + dir[2] * t };
+							const float rp = std::sqrt( p[0] * p[0] + p[1] * p[1] + p[2] * p[2] );
+							const float mus = ( p[0] * sunW[0] + p[1] * sunW[1] + p[2] * sunW[2] ) / rp;
+							float rs[3], ms[3], e[3], Ts[3], M[3];
+							skyMedium( rp - kRb, s.haze, oz, rs, ms, e );
+							skyTrans( T, rp, mus, Ts );
+							skyMs( T, rp, mus, M );
+							for ( int c = 0; c < 3; c++ ) {
+								const double S = double( Ts[c] ) * ( rs[c] * pr + ms[c] * pm ) + double( M[c] ) * ( rs[c] + ms[c] );
+								const double Tst = std::exp( -double( e[c] ) * dt );
+								L[c] += thr[c] * S * ( 1.0 - Tst ) / std::max( double( e[c] ), 1e-9 );
+								thr[c] *= Tst;
+							}
+						}
+						const float Tavg = float( ( thr[0] + thr[1] + thr[2] ) / 3.0 );
+						const std::size_t at = ( ( std::size_t( sl ) * std::size_t( apW ) + std::size_t( j ) ) * std::size_t( apW ) + std::size_t( i ) ) * 4u;
+						apData[at + 0] = f32ToF16( float( L[0] ) * sunK );
+						apData[at + 1] = f32ToF16( float( L[1] ) * sunK );
+						apData[at + 2] = f32ToF16( float( L[2] ) * sunK );
+						apData[at + 3] = f32ToF16( std::clamp( Tavg, 0.0f, 1.0f ) );
+					}
+				}
+			} );
+			if ( WwVkPresent::sharedTargetNative( kAp, 1, apW, apW, apN, kRgba16f, vkWhy )
+				&& WwVkPresent::sharedUploadNative( kAp, apData.data(), apData.size() * 2u, 0, -1, false, vkWhy ) ) {
+				N.apValid = true;
+				N.keys.apKey = kAp;
+				N.keys.apW = apW;
+				N.keys.apH = apW;
+				N.keys.apN = apN;
+				N.keys.apMaxKm = kApMaxKm;
+				const float sc = scene->view.scale != 0.0f ? scene->view.scale : 1.0f;
+				N.keys.apKmPerView = kUnitKm / sc;
+				N.keys.apCamR = camR;
+				N.keys.apProj[0] = P00;
+				N.keys.apProj[1] = P11;
+				N.keys.apProj[2] = P20;
+				N.keys.apProj[3] = P21;
+				N.keys.apDouble = apRed( "double" ) ? 1.0f : 0.0f;
+				N.keys.apSkyRule = apRed( "skyclamp" ) ? 0 : apRed( "apband" ) ? 1 : apRed( "bandfar" ) ? 2 : apRed( "bandfull" ) ? 3 : 4;
+			}
+		}
+	}
+
+	float discAir[2] = { 1.0f, 1.0f };
+	{
+		float med[4], layer[4], ground[2];
+		if ( !in.capture && !wwAtmoDiscRed( "airband" ) && wwVolAirMediumNow( med, layer, ground ) ) {
+			const float * lights[2] = { sunW, moonW };
+			for ( int b = 0; b < 2; b++ ) {
+				float tr[3];
+				cpuTrans( hKm, lights[b][2], s.haze, noOzone, tr, g_ozone );
+				const float tSky = ( tr[0] + tr[1] + tr[2] ) / 3.0f;
+				discAir[b] = wwmoon::discAirGain( in.camFogZ, lights[b][2], tSky, med, layer, ground );
+			}
+		}
+		s.discAirLast[0] = discAir[0];
+		s.discAirLast[1] = discAir[1];
+	}
+
+	// 3. Draw sky into native toneFrame via WwVkPresent::skyRun
+	bool ok = true;
+	if ( !in.capture && globalUboBytes ) {
+		WwVkPresent::SkyRun sr;
+		sr.w = frameW;
+		sr.h = frameH;
+		sr.vp[0] = 0;
+		sr.vp[1] = 0;
+		sr.vp[2] = frameW;
+		sr.vp[3] = frameH;
+		sr.color = 0;
+		sr.lutKey[0] = kTrans;
+		sr.lutKey[1] = kMs;
+		sr.lutKey[2] = kSun;
+		sr.lutKey[3] = kMoon;
+		sr.lutW[0] = kTransW;
+		sr.lutH[0] = kTransH;
+		sr.lutW[1] = msN;
+		sr.lutH[1] = msN;
+		sr.lutW[2] = vw;
+		sr.lutH[2] = vh;
+		sr.lutW[3] = vw;
+		sr.lutH[3] = vh;
+		std::memcpy( sr.global, globalUboBytes, sizeof( sr.global ) );
+
+		const HazeOptics & ho = hazeOptics();
+		const float * ray = rayK();
+		const float * ozK = ozoneK();
+		const float oz[3] = { noOzone ? 0.0f : ozK[0] * g_ozone, noOzone ? 0.0f : ozK[1] * g_ozone, noOzone ? 0.0f : ozK[2] * g_ozone };
+		float fl[3] = {};
+		nightFloorRgb( fl );
+		for ( int c = 0; c < 3; c++ )
+			fl[c] *= g_night.floorGain;
+		const float viewSz[2] = { float( vw ), float( vh ) };
+		const float msSz[2] = { float( msN ), float( msN ) };
+		const float rect[4] = { 0.0f, 0.0f, 1.0f / float( frameW ), 1.0f / float( frameH ) };
+		const float zero = 0.0f, one = 1.0f;
+		const float msOn = msOnOf( noMs ), gnd = noGround ? 0.0f : 1.0f;
+		const float limb = ( s.tier >= 3 || in.discs ) ? 1.0f : 0.0f;
+		const float discCap = in.disc ? ( phys ? wwphys::kDiscCap : kDiscCap ) : 0.0f;
+		const float sunSz = wwAtmoBodyScale( false );
+		const float discHue = in.discs ? 1.0f : 0.0f;
+		const float msOld = red( "msold" ) ? 1.0f : 0.0f;
+		const bool tintOn = tintNow( s ) > 0 && in.tintOk;
+		s.tintDrawn = tintOn;
+		const float tintOnF = tintOn ? 1.0f : 0.0f;
+		const bool recOn = in.tintOk && in.recNight[1] > 0.0f;
+		const float recN[2] = { recOn ? in.recNight[0] : 0.0f, recOn ? in.recNight[1] : 0.0f };
+		const bool up = sunW[2] > 0.0f;
+		const float key = up ? sunK : moonK;
+		const float ins[3] = { sunK * ho.inscatter[0], sunK * ho.inscatter[1], sunK * ho.inscatter[2] };
+		const float dirIns[3] = { key * ho.dir[0], key * ho.dir[1], key * ho.dir[2] };
+		const float * dirL = up ? sunW : moonW;
+		const float mieS = kMieS, mieE = kMieE;
+
+		packSkyField( sr.loose, "atHaze", s.haze, 3 );
+		packSkyField( sr.loose, "atRay", ray, 3 );
+		packSkyField( sr.loose, "atMieS", &mieS, 1 );
+		packSkyField( sr.loose, "atHazeSpec", ho.spec, 3 );
+		packSkyField( sr.loose, "atHazeAlbedo", ho.albedo, 3 );
+		packSkyField( sr.loose, "atMieE", &mieE, 1 );
+		packSkyField( sr.loose, "atOzone", oz, 3 );
+		packSkyField( sr.loose, "atMsOld", &msOld, 1 );
+		packSkyField( sr.loose, "atG", &ho.g, 1 );
+		packSkyField( sr.loose, "sceneExposure", &in.exposure, 1 );
+		packSkyField( sr.loose, "viewTransform", &in.viewTransform, 1 );
+		packSkyField( sr.loose, "atCamR", &camR, 1 );
+		packSkyField( sr.loose, "atViewSize", viewSz, 2 );
+		for ( int i = 0; i < kTintN; i++ )
+			std::memcpy( sr.loose + 112 + i * 16, in.tint[i], 12 );
+		packSkyField( sr.loose, "atRect", rect, 4 );
+		packSkyField( sr.loose, "atPerPixel", &zero, 1 );
+		packSkyField( sr.loose, "atSunK", &sunK, 1 );
+		packSkyField( sr.loose, "atMsSize", msSz, 2 );
+		packSkyField( sr.loose, "atMsOn", &msOn, 1 );
+		packSkyField( sr.loose, "atGround", &gnd, 1 );
+		packSkyField( sr.loose, "atSunW", sunW, 3 );
+		packSkyField( sr.loose, "atMoonK", &moonK, 1 );
+		packSkyField( sr.loose, "atMoonW", moonW, 3 );
+		packSkyField( sr.loose, "atFloor", fl, 3 );
+		packSkyField( sr.loose, "atRecNight", recN, 2 );
+		packSkyField( sr.loose, "atTintOn", &tintOnF, 1 );
+		packSkyField( sr.loose, "atInscatter", ins, 3 );
+		packSkyField( sr.loose, "atDirIns", dirIns, 3 );
+		packSkyField( sr.loose, "atDirL", dirL, 3 );
+		packSkyField( sr.loose, "atDirExp", &ho.dirExp, 1 );
+		packSkyField( sr.loose, "atSunSize", &sunSz, 1 );
+		packSkyField( sr.loose, "atLimb", &limb, 1 );
+		packSkyField( sr.loose, "atDiscAir", &discAir[0], 1 );
+		packSkyField( sr.loose, "atDiscHue", &discHue, 1 );
+		packSkyField( sr.loose, "atDiscCap", &discCap, 1 );
+		(void)one;
+		ok = WwVkPresent::skyRun( sr, vkWhy );
+		skyVkSay( true, nullptr );
+	}
+
+	N.keys.valid = ok;
+	N.keys.transKey = kTrans;
+	N.keys.msKey = kMs;
+	N.keys.sunViewKey = kSun;
+	N.keys.moonViewKey = kMoon;
+	N.keys.viewW = vw;
+	N.keys.viewH = vh;
+
+	if ( !in.capture ) {
+		WwAtmoFrame & f = g_frame;
+		f.valid = ok;
+		std::copy( sunW, sunW + 3, f.sunW );
+		std::copy( moonW, moonW + 3, f.moonW );
+		f.sunK = sunK;
+		f.moonK = moonK;
+		f.moonKey = moonKey;
+		f.camR = camR;
+		std::copy( s.haze, s.haze + 3, f.haze );
+		f.trans = 0;
+		f.sunView = 0;
+		f.moonView = 0;
+		f.viewW = vw;
+		f.viewH = vh;
+		f.frame = s.frame;
+		f.moonDiscAir = discAir[1];
+		f.tintOn = s.tintDrawn && ok;
+		const bool recOn = ok && in.tintOk && in.recNight[1] > 0.0f;
+		f.recNight[0] = recOn ? in.recNight[0] : 0.0f;
+		f.recNight[1] = recOn ? in.recNight[1] : 0.0f;
+		if ( f.tintOn || recOn )
+			std::copy( &in.tint[0][0], &in.tint[0][0] + kTintN * 3, &f.tint[0][0] );
+	}
+	s.last = ok ? QStringLiteral( "physical(native-vk,view=%1x%2,ms=%3)" ).arg( vw ).arg( vh ).arg( msN )
+		: QStringLiteral( "physical:refused(%1)" ).arg( QString::fromStdString( vkWhy ) );
+	if ( line )
+		*line = s.last;
+	return ok;
 }

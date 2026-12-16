@@ -78,6 +78,8 @@ struct RowAudit
 	quint32 maxOffset = 0;  //!< the largest row offset read
 };
 RowAudit rowAudit( const CellMeshInst & d, bool bindlessProgram, quint32 ringRows = 65536, bool uniformRow = false );
+//! Wave 150D.3C: pure-CPU tile frustum cull for zero-GL native Vulkan far-LOD rings (returns surviving cmd indices into CellFarHide::view(d).cmds)
+int cullNative( const CellMeshInst & d, const Transform & viewTrans, const Matrix4 & proj, std::vector<int> & outCmdIndices );
 }
 
 #endif

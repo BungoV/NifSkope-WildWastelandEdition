@@ -27,13 +27,17 @@ struct TaReactiveDraw
 	std::vector<float> uv;                //!< 2 a vertex (location 7); empty: 0
 	std::vector<std::uint32_t> idx;       //!< triangles
 	WaterSlot base;                       //!< useTex: BaseMap (unit 0) and its sampling state (waterCensusOf)
+	std::uint64_t directTexHandle = 0;    //!< Wave 150D.3B: native directTexUpload handle (zero GL)
+	std::uintptr_t texShareKey = 0;       //!< Wave 150D.3B: native sharedTarget key (zero GL)
 };
 
-//! the pass's targets (GL names) and the gate's knobs
+//! the pass's targets (GL names or native sharedTarget keys) and the gate's knobs
 struct TaReactiveRun
 {
 	unsigned mask = 0;                    //!< RGBA8 one-sample colour (GL's g.mask): copied in, drawn, copied back
 	unsigned depth = 0;                   //!< the frame's depth (g.depth) in dsFormat: copied in, read only
+	std::uintptr_t maskKey = 0;           //!< Wave 150D.3B: native RGBA8 target key (rendered directly, zero copies)
+	std::uintptr_t depthKey = 0;          //!< Wave 150D.3B: native depth target key (read directly, zero copies)
 	unsigned dsFormat = 0;
 	int w = 0, h = 0;
 	int maxPer = 0;                       //!< draws a crossing (0: as many as the names allow); gates: 1 = singles

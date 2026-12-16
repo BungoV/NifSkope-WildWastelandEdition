@@ -724,9 +724,10 @@ bool precipAdmits( const PrecipRun & t, std::string & why )
 		return refuse( "an empty viewport" );
 	if ( t.n < 1 || t.first < 0 )
 		return refuse( "no particles" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the atlas' copy into its shared twin)" );
 	return true;
 }
@@ -752,6 +753,7 @@ bool precipRun( const PrecipRun & t, std::string & why )
 		D.brokenWhy = "rain / snow on Vulkan broke: " + w;
 		return refuse( D.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( !precipAdmits( t, why ) )  // (counted there)
 		return false;
 	if ( t.lit ) {  // the packed block must say what litIn said (a backstop: the same refusals on the bytes the pass reads)
@@ -802,7 +804,7 @@ bool precipRun( const PrecipRun & t, std::string & why )
 			return refuse( std::string( "the packed light block: " ) + w );
 		if ( ( b.terms & 8 ) && b.envKeep >= 0.5f && !t.global )
 			return refuse( "the packed light block: the ambient's keep with no globalUniforms bytes" );
-		if ( b.terms & 2 ) {  // the lamps: GL's lights a float buffer holding every counted light (8 texels each)
+		if ( !native && ( b.terms & 2 ) ) {  // the lamps: GL's lights a float buffer holding every counted light (8 texels each)
 			const long long need = std::max( litI( "cellLightCount" ), 0 ) * 8LL * 16LL;
 			if ( t.lights.tex && t.lights.glFmt != 0x8814u )
 				return refuse( "the lamps' cellLights is not RGBA32F" );
@@ -843,7 +845,7 @@ bool precipRun( const PrecipRun & t, std::string & why )
 	}
 	std::string w;
 	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !precipStatic( w ) || !precipPipe( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fxPasses( samples, w ) || !precipStatic( w ) || !precipPipe( w ) )
 		return breakOff( w );
 	if ( F.airSamples != T.samples )
 		return breakOff( "rain / snow's pipeline is not at the frame's sample count" );
@@ -854,28 +856,33 @@ bool precipRun( const PrecipRun & t, std::string & why )
 	if ( !precipRecords( VkDeviceSize( t.n ) * recStride, t.recOut != nullptr, w ) )
 		return breakOff( w );
 	FxNames names;
-	names.add( T.colorTex );
-	names.add( T.dsTex );
+	if ( !native ) {
+		names.add( T.colorTex );
+		names.add( T.dsTex );
+	}
 	VkImageView views[16] = {};
 	int smp[16] = {};
 	const int slotType[16] = { 0, 0, 1, 1, 0, 2, 0, 0, 2, 1, 2, 0, 1, 3, 0, 0 };  // an empty slot binds the zero texture of the shader's type (13: D.litCube)
-	if ( t.lit && t.tex[10].tex && !D.csmLinear )
+	auto hasSlot = [&]( int k ) {
+		return t.tex[k].tex != 0 || t.tex[k].shared != 0 || t.tex[k].directTexHandle != 0;
+	};
+	if ( t.lit && hasSlot( 10 ) && !D.csmLinear )
 		return refuse( "the sun's shadow map: no D16 linear filtering on the present device" );
-	if ( t.lit && t.litIn.drift > 0.0f && !t.tex[12].tex )  // L8 term 4: GL reads the drift's noise; Vulkan has none to read
+	if ( t.lit && t.litIn.drift > 0.0f && !hasSlot( 12 ) )  // L8 term 4: GL reads the drift's noise; Vulkan has none to read
 		return refuse( "the air's drift with no volAirNoise in GL's program" );
 	// L8 term 5: the lamps' shadow cubes read (not in GL's ReSTIR variant, L8 route lift 3: the traced ratio replaces them)
 	const bool cubes = t.lit && ( t.litIn.terms & 2 ) && t.litIn.shadow > 0 && t.litIn.restir < 0;
-	if ( cubes && !t.tex[13].tex )
+	if ( cubes && !hasSlot( 13 ) )
 		return refuse( "the lamps' shadows on with no cellShadow in GL's program" );
 	if ( cubes && !D.csmLinear )
 		return refuse( "the lamps' shadow cubes: no D16 linear filtering on the present device" );
-	if ( t.roofOn && !t.tex[0].tex )  // L8 term 7: GL drops particles under its map; Vulkan has none to read
+	if ( t.roofOn && !hasSlot( 0 ) )  // L8 term 7: GL drops particles under its map; Vulkan has none to read
 		return refuse( "the roof map on with no pcRoof in GL's program" );
 	// L8 route lift 2: the composition's terrain / contact tiers read GL's maps; a tier on with none bound has nothing to read
 	const bool uss = t.lit && t.litIn.csm > 0 && t.litIn.interior == 0 && t.litIn.uss > 0;
-	if ( uss && t.litIn.ussTerr > 0 && !t.tex[14].tex )
+	if ( uss && t.litIn.ussTerr > 0 && !hasSlot( 14 ) )
 		return refuse( "the shadow set's terrain tier on with no ussTerrMap on GL's unit" );
-	if ( uss && t.litIn.ussContact > 0 && !t.tex[15].tex )
+	if ( uss && t.litIn.ussContact > 0 && !hasSlot( 15 ) )
 		return refuse( "the shadow set's contact tier on with no ussContactMap on GL's unit" );
 	for ( int k = 0; k < 16; k++ ) {
 		FxTex x = t.tex[k];
@@ -886,22 +893,32 @@ bool precipRun( const PrecipRun & t, std::string & why )
 			x = FxTex();
 			x.sampler = t.tex[k].sampler;
 		}
-		if ( !x.tex && !x.shared )
+		if ( !x.tex && !x.shared && !x.directTexHandle )
 			x.type = slotType[k];
-		if ( !x.shared && x.tex )
+		if ( !native && !x.shared && x.tex )
 			x.shared = farSharedOf( x.tex );
-		if ( k == 10 && x.tex && !x.shared )  // L8 term 3: the cascades are read where they are, never copied a run
+		if ( !native && k == 10 && x.tex && !x.shared )  // L8 term 3: the cascades are read where they are, never copied a run
 			return refuse( "the sun's shadow map is GL's own (not shared with the present device)" );
 		if ( k == 13 ) {  // L8 term 5: the lamps' cubes, read where they are (never copied a run); none: the zero cube array
-			if ( x.tex && !x.shared )
+			if ( !native && x.tex && !x.shared )
 				return refuse( "the lamps' shadow cubes are GL's own (not shared with the present device)" );
-			if ( !x.tex ) {
+			if ( !x.tex && !x.shared ) {
 				views[k] = D.litCube;
 				smp[k] = 0;
 				continue;
 			}
+			if ( native && x.shared ) {
+				const Shared * cs = farTwinFind( x.shared );
+				if ( !cs )
+					cs = sharedFind( x.shared );
+				if ( !cs || !cs->view )
+					return refuse( "the lamps' shadow cubes: native key not found" );
+				views[k] = cs->view;
+				smp[k] = std::clamp( x.sampler, 0, int( kFxSamplers ) - 1 );
+				continue;
+			}
 		}
-		const bool bc = ( k == 1 || k == 7 ) && x.tex && !x.shared && x.type == 0 && fcFormat( GLenum( x.glFmt ) ).block != 0;
+		const bool bc = !native && ( k == 1 || k == 7 ) && x.tex && !x.shared && x.type == 0 && fcFormat( GLenum( x.glFmt ) ).block != 0;
 		if ( bc ? !precipAtlas( x, views[k], names, S.copies, w ) : !fxSlot( x, views[k], names, S.copies, w ) )
 			return refuse( "rain / snow's input t" + std::to_string( k ) + ": " + w );
 		smp[k] = std::clamp( x.sampler, 0, int( kFxSamplers ) - 1 );
@@ -1139,7 +1156,7 @@ bool precipRun( const PrecipRun & t, std::string & why )
 		// (L8 term 3: t31 csmMap GL's shared cascades, else the zero D16 array; t34 ussCloudMap; L8 term 4: t30 volAirNoise)
 		const bool cubeIn = views[13] != D.litCube;  // L8 term 5: t6 GL's shared lamp cubes, else the zero cube array
 		const VkImageView liv[15] = { views[13], views[8], views[9], views[2], views[3], views[4], views[5], views[6], views[12],
-			t.tex[10].tex && ( t.red & 65536 ) == 0 ? views[10] : D.litD2a, views[14], views[15], views[11], views[1], views[0] };  // (L8 route lift 2: t32 / t33 GL's terrain / contact maps)  // kPrecipLitImg's order (L8 term 7: t47 the roof map)
+			hasSlot( 10 ) && ( t.red & 65536 ) == 0 ? views[10] : D.litD2a, views[14], views[15], views[11], views[1], views[0] };  // (L8 route lift 2: t32 / t33 GL's terrain / contact maps)  // kPrecipLitImg's order (L8 term 7: t47 the roof map)
 		for ( int k = 0; k < 15; k++ ) {
 			li[k].imageView = liv[k];
 			li[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1171,6 +1188,15 @@ bool precipRun( const PrecipRun & t, std::string & why )
 		VkBufferView tbv[2] = { D.litTbF, D.litTbI };
 		static char litBufKeys[2];
 		for ( int k = 0; k < 2 && ( t.red & 256 ) == 0; k++ ) {
+			if ( native ) {
+				const std::uintptr_t bk = k ? t.clusterBufKey : t.lightsBufKey;
+				if ( !bk || ( k == 1 && ( t.litIn.cluster == 0 || ( t.red & 1024 ) ) ) )
+					continue;
+				auto it = farCards().bufs.find( bk );
+				if ( it != farCards().bufs.end() && it->second.view )
+					tbv[k] = it->second.view;
+				continue;
+			}
 			const PrecipRun::TexBuf & b = k ? t.cluster : t.lights;
 			if ( !b.tex || ( k == 1 && ( t.litIn.cluster == 0 || ( t.red & 1024 ) ) ) )
 				continue;
@@ -1189,7 +1215,20 @@ bool precipRun( const PrecipRun & t, std::string & why )
 		// L8 route lift 3: GL's cellRestir (the lamps' traced ratio, RG32F) copied a run; the zero one otherwise or for red 2^40
 		VkBufferView rtv = D.litTbF;
 		static char restirKey;
-		if ( t.restirBuf.tex && t.litIn.restir >= 0 && ( t.red & 1099511627776LL ) == 0 ) {
+		if ( native ) {
+			if ( t.litIn.restir >= 0 && ( t.red & 1099511627776LL ) == 0 ) {
+				if ( t.restirBufKey ) {
+					auto it = farCards().bufs.find( t.restirBufKey );
+					if ( it != farCards().bufs.end() && it->second.view )
+						rtv = it->second.view;
+				} else {
+					WwVkPresent::RtBuf rb;
+					std::string rw;
+					if ( WwVkPresent::rtBufOf( "cellRestir", rb, rw ) && rb.view )
+						rtv = reinterpret_cast<VkBufferView>( static_cast<std::uintptr_t>( rb.view ) );
+				}
+			}
+		} else if ( t.restirBuf.tex && t.litIn.restir >= 0 && ( t.red & 1099511627776LL ) == 0 ) {
 			if ( !g.copyNamedBufferSubData )
 				return refuse( "no glCopyNamedBufferSubData (the lamps' ReSTIR ratio)" );
 			const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &restirKey );

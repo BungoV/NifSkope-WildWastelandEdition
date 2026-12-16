@@ -46,6 +46,9 @@ struct FcDraw
 	void( WINAPI * clearTex )( GLuint, GLint, GLenum, GLenum, const void * ) = nullptr;                     // glClearTexImage
 	// this run's job (the drawing thread writes it before the hand, the worker records it)
 	VkPipeline pipe = VK_NULL_HANDLE;
+	VkRenderPass viewPass = VK_NULL_HANDLE;  // Wave 150D.4: native RGBA8+D24S8 view-slot pass when !toneFrameIsNative()
+	int viewPassSamples = 0;
+	VkRenderPass activePass = VK_NULL_HANDLE;
 	int v = 0;  // lane VKFLIGHT17: the run's twin (its layout and sets)
 	std::vector<int> counts;
 	std::uint32_t stencilRef = 0;
@@ -82,19 +85,21 @@ bool fcStatic( std::string & why )
 {
 	Vk & v = vk();
 	FcDraw & D = fcDraw();
-	void * ctx = reinterpret_cast<void *>( wglGetCurrentContext() );
-	if ( D.glCtx != ctx ) {
-		auto ld = []( auto & p, const char * n ) { p = reinterpret_cast<std::remove_reference_t<decltype( p )>>( wglGetProcAddress( n ) ); };
-		ld( D.copyBuffer, "glCopyNamedBufferSubData" );
-		ld( D.bufferSub, "glNamedBufferSubData" );
-		ld( D.clearTex, "glClearTexImage" );
-		D.glCtx = ctx;
-		D.copied.clear();
-		D.zeroCube = VK_NULL_HANDLE;
-	}
-	if ( !D.copyBuffer || !D.bufferSub || !D.clearTex ) {
-		why = "GL has no glCopyNamedBufferSubData / glNamedBufferSubData / glClearTexImage in this context";
-		return false;
+	if ( !view().native ) {
+		void * ctx = reinterpret_cast<void *>( wglGetCurrentContext() );
+		if ( D.glCtx != ctx ) {
+			auto ld = []( auto & p, const char * n ) { p = reinterpret_cast<std::remove_reference_t<decltype( p )>>( wglGetProcAddress( n ) ); };
+			ld( D.copyBuffer, "glCopyNamedBufferSubData" );
+			ld( D.bufferSub, "glNamedBufferSubData" );
+			ld( D.clearTex, "glClearTexImage" );
+			D.glCtx = ctx;
+			D.copied.clear();
+			D.zeroCube = VK_NULL_HANDLE;
+		}
+		if ( !D.copyBuffer || !D.bufferSub || !D.clearTex ) {
+			why = "GL has no glCopyNamedBufferSubData / glNamedBufferSubData / glClearTexImage in this context";
+			return false;
+		}
 	}
 	if ( D.made )
 		return true;
@@ -146,22 +151,67 @@ VkStencilOp fcStencilOp( int op )
 	}
 }
 
-// GL's state at the draw: depth LEQUAL with write (red 1: no write), no blend, no cull, GL's stencil
-bool fcPipe( const WwVkPresent::FarCardsStencil & s, int red, int tw, VkPipeline & out, std::string & why )
+// Wave 150D.4: RGBA8_UNORM + D24S8 LOAD/STORE pass for native non-HDR Cell View far cards
+bool fcViewPass( int samples, std::string & why )
 {
 	Vk & v = vk();
-	Fx & F = fx();
+	FcDraw & D = fcDraw();
+	if ( D.viewPass && D.viewPassSamples == samples )
+		return true;
+	if ( D.viewPass ) {
+		for ( auto & kv : D.pipes )
+			v.vkDestroyPipeline( v.dev, kv.second, nullptr );
+		D.pipes.clear();
+		D.pipePass = VK_NULL_HANDLE;
+		D.pipeSamples = 0;
+		v.vkDestroyRenderPass( v.dev, D.viewPass, nullptr );
+		D.viewPass = VK_NULL_HANDLE;
+		D.viewPassSamples = 0;
+	}
+	const VkSampleCountFlagBits sc = VkSampleCountFlagBits( std::max( samples, 1 ) );
+	VkAttachmentDescription at[2] = {};
+	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	for ( VkAttachmentDescription & a : at ) {
+		a.samples = sc;
+		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+		a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+	}
+	const VkAttachmentReference cr { 0, VK_IMAGE_LAYOUT_GENERAL }, dr { 1, VK_IMAGE_LAYOUT_GENERAL };
+	VkSubpassDescription sp {};
+	sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sp.colorAttachmentCount = 1;
+	sp.pColorAttachments = &cr;
+	sp.pDepthStencilAttachment = &dr;
+	VkRenderPassCreateInfo rci { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+	rci.attachmentCount = 2;
+	rci.pAttachments = at;
+	rci.subpassCount = 1;
+	rci.pSubpasses = &sp;
+	if ( v.vkCreateRenderPass( v.dev, &rci, nullptr, &D.viewPass ) != VK_SUCCESS ) {
+		why = "vkCreateRenderPass (far cards view pass) failed";
+		return false;
+	}
+	D.viewPassSamples = samples;
+	return true;
+}
+
+// GL's state at the draw: depth LEQUAL with write (red 1: no write), no blend, no cull, GL's stencil
+bool fcPipe( const WwVkPresent::FarCardsStencil & s, int red, int tw, VkRenderPass pass, int samples, VkPipeline & out, std::string & why )
+{
+	Vk & v = vk();
 	FarCards & C = farCards();
 	FcDraw & D = fcDraw();
 	const std::string key = std::to_string( s.on ) + "," + std::to_string( s.func ) + "," + std::to_string( s.mask ) + ","
 		+ std::to_string( s.write ) + "," + std::to_string( s.sfail ) + "," + std::to_string( s.zfail ) + "," + std::to_string( s.zpass )
 		+ "," + std::to_string( red & 1 ) + ",v" + std::to_string( tw );
-	if ( D.pipePass != F.airPass || D.pipeSamples != F.airSamples ) {
+	if ( D.pipePass != pass || D.pipeSamples != samples ) {
 		for ( auto & kv : D.pipes )
 			v.vkDestroyPipeline( v.dev, kv.second, nullptr );
 		D.pipes.clear();
-		D.pipePass = F.airPass;
-		D.pipeSamples = F.airSamples;
+		D.pipePass = pass;
+		D.pipeSamples = samples;
 	}
 	auto it = D.pipes.find( key );
 	if ( it != D.pipes.end() ) {
@@ -198,7 +248,7 @@ bool fcPipe( const WwVkPresent::FarCardsStencil & s, int red, int tw, VkPipeline
 	rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
 	rs.lineWidth = 1.0f;
 	VkPipelineMultisampleStateCreateInfo ms { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-	ms.rasterizationSamples = VkSampleCountFlagBits( F.airSamples );
+	ms.rasterizationSamples = VkSampleCountFlagBits( std::max( samples, 1 ) );
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = ( red & 1 ) ? VK_FALSE : VK_TRUE;
@@ -232,7 +282,7 @@ bool fcPipe( const WwVkPresent::FarCardsStencil & s, int red, int tw, VkPipeline
 	gp.pColorBlendState = &cbs;
 	gp.pDynamicState = &dy;
 	gp.layout = C.var[tw].pipeLayout;
-	gp.renderPass = F.airPass;
+	gp.renderPass = pass;
 	if ( v.vkCreateGraphicsPipelines( v.dev, tone().cache, 1, &gp, nullptr, &out ) != VK_SUCCESS ) {
 		why = "vkCreateGraphicsPipelines (the far cards) failed";
 		return false;
@@ -318,6 +368,26 @@ bool fcTexel( int slot, const WwVkPresent::FarCardTex & t, bool isInt, VkBufferV
 {
 	FcDraw & D = fcDraw();
 	FarCards & C = farCards();
+	if ( t.bufKey ) {
+		const FcBuf * b = farTexelBufFind( t.bufKey );
+		if ( !b || !b->view ) {
+			why = "native texel buffer t" + std::to_string( slot ) + " not found";
+			return false;
+		}
+		view = b->view;
+		return true;
+	}
+	if ( WwVkPresent::viewIsNative() ) {
+		const unsigned fmt = isInt ? kFcRgba32i : kFcRgba32f;
+		const std::uintptr_t key = kFcBufKey + 64 + ( isInt ? 1 : 0 );
+		if ( !C.bufs.count( key ) ) {
+			static const float zero[4] = {};
+			if ( !WwVkPresent::farTexelBufferSetNative( key, zero, 16, fmt, why ) )
+				return false;
+		}
+		view = C.bufs[key].view;
+		return true;
+	}
 	unsigned glBuf = 0, glTex = 0;
 	if ( !t.tex || !t.buf || t.bufBytes < 16 ) {  // GL's unbound buffer texture reads 0: a zeroed buffer of the slot's format
 		const unsigned fmt = isInt ? kFcRgba32i : kFcRgba32f;
@@ -354,6 +424,32 @@ bool fcSheet( const WwVkPresent::FarCardTex & t, int red, VkImageView & view, Fx
 {
 	Gl & g = gl();
 	FcDraw & D = fcDraw();
+	if ( t.twinKey ) {
+		const Shared * s = farTwinFind( t.twinKey );
+		if ( !s || !s->view ) {
+			why = "a native sheet twin has no view";
+			return false;
+		}
+		view = s->view;
+		return true;
+	}
+	if ( t.sharedKey ) {
+		const Shared * s = sharedFind( t.sharedKey );
+		if ( !s || !s->view ) {
+			why = "a native sheet shared target has no view";
+			return false;
+		}
+		view = s->view;
+		return true;
+	}
+	if ( t.directTexHandle ) {
+		view = directTexViewOf( t.directTexHandle );
+		if ( !view ) {
+			why = "a native sheet direct texture has no view";
+			return false;
+		}
+		return true;
+	}
 	if ( !t.tex ) {
 		view = fx().d2;
 		return true;
@@ -387,6 +483,43 @@ bool fcCube( const WwVkPresent::FarCardTex & t, VkImageView & view, FxNames & na
 {
 	Gl & g = gl();
 	FcDraw & D = fcDraw();
+	if ( t.twinKey ) {
+		const Shared * s = farTwinFind( t.twinKey );
+		if ( !s || !s->view ) {
+			why = "a native cube twin has no view";
+			return false;
+		}
+		view = s->view;
+		return true;
+	}
+	if ( t.sharedKey ) {
+		const Shared * s = sharedFind( t.sharedKey );
+		if ( !s || !s->view ) {
+			why = "a native cube shared target has no view";
+			return false;
+		}
+		view = s->view;
+		return true;
+	}
+	if ( WwVkPresent::viewIsNative() && !t.tex ) {
+		if ( !WwVkPresent::farTwinNative( kFcCubeKey + 1, 3, 1, 1, 6, kFcDepth16, why, 1 ) )
+			return false;
+		const Shared * s = farTwinFind( kFcCubeKey + 1 );
+		if ( !s || !s->view ) {
+			why = "the native zero cube has no view";
+			return false;
+		}
+		const std::uint64_t made = farCards().twinGen[kFcCubeKey + 1];
+		if ( D.zeroCube != s->img || D.zeroGen != made ) {
+			const std::uint16_t maxD = 0xFFFFu;
+			for ( int layer = 0; layer < 6; layer++ )
+				WwVkPresent::farTwinUploadNative( kFcCubeKey + 1, 0, layer, &maxD, sizeof( maxD ), why );
+			D.zeroCube = s->img;
+			D.zeroGen = made;
+		}
+		view = s->view;
+		return true;
+	}
 	unsigned twin = 0;
 	if ( !t.tex ) {
 		if ( !WwVkPresent::farTwin( kFcCubeKey + 1, 3, 1, 1, 6, kFcDepth16, twin, why, 1 ) )
@@ -424,6 +557,15 @@ bool fcCube( const WwVkPresent::FarCardTex & t, VkImageView & view, FxNames & na
 // an image slot other than the sheets and the cubes: a shared target read as is, or a per-slot twin copied every run
 bool fcImage( int slot, const WwVkPresent::FarCardTex & t, int wantType, VkImageView & view, FxNames & names, int & copies, std::string & why )
 {
+	if ( t.twinKey ) {
+		const Shared * s = farTwinFind( t.twinKey );
+		if ( !s || !s->view ) {
+			why = "t" + std::to_string( slot ) + ": native farTwin has no view";
+			return false;
+		}
+		view = s->view;
+		return true;
+	}
 	WwVkPresent::FxTex x;
 	x.tex = t.tex;
 	x.type = wantType;
@@ -433,8 +575,9 @@ bool fcImage( int slot, const WwVkPresent::FarCardTex & t, int wantType, VkImage
 	x.levels = std::max( t.levels, 1 );
 	x.glFmt = t.glFmt;
 	x.twin = kFcSlotKey + std::uintptr_t( slot );
-	x.shared = farSharedOf( t.tex );
-	if ( x.shared ) {
+	x.shared = t.sharedKey ? t.sharedKey : farSharedOf( t.tex );
+	x.directTexHandle = t.directTexHandle;
+	if ( x.shared && !t.sharedKey ) {
 		const Shared * s = sharedFind( x.shared );
 		if ( s && s->levels != x.levels ) {
 			why = "t" + std::to_string( slot ) + ": the shared target has " + std::to_string( s->levels ) + " levels, GL samples "
@@ -457,7 +600,7 @@ bool fcRecord( std::string & why )
 		return false;
 	}
 	VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-	rbi.renderPass = F.airPass;
+	rbi.renderPass = D.activePass ? D.activePass : F.airPass;
 	rbi.framebuffer = F.fbAir;
 	rbi.renderArea = { { 0, 0 }, { std::uint32_t( F.w ), std::uint32_t( F.h ) } };
 	v.vkCmdBeginRenderPass( F.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
@@ -482,6 +625,25 @@ bool fcRecord( std::string & why )
 	}
 	v.vkCmdEndRenderPass( F.cmd );
 	return true;
+}
+
+void fcDrawDrop()
+{
+	Vk & v = vk();
+	FcDraw & D = fcDraw();
+	if ( !v.dev )
+		return;
+	for ( auto & kv : D.pipes )
+		if ( kv.second ) v.vkDestroyPipeline( v.dev, kv.second, nullptr );
+	D.pipes.clear();
+	D.pipePass = VK_NULL_HANDLE;
+	D.pipeSamples = 0;
+	if ( D.viewPass ) {
+		v.vkDestroyRenderPass( v.dev, D.viewPass, nullptr );
+		D.viewPass = VK_NULL_HANDLE;
+		D.viewPassSamples = 0;
+	}
+	D.activePass = VK_NULL_HANDLE;
 }
 }  // namespace
 
@@ -510,19 +672,27 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !toneFrameIs( t.color ) || !T.colorView || !T.dsView )
-		return refuse( "the draw target is not the shared tone frame" );
-	if ( T.w != t.w || T.h != t.h )
-		return refuse( "the far cards' size is not the tone frame's" );
+	const bool useTone = toneFrameIs( t.color ) && T.colorView && T.dsView;
+	const View & V = view();
+	const bool useView = !useTone && V.native && V.cur >= 0 && V.cur < kViewSlots && V.slot[V.cur].colorView && V.slot[V.cur].dsView;
+	if ( !useTone && !useView )
+		return refuse( "the draw target is not the shared tone frame or an active native view slot" );
+	const int tgtW = useTone ? T.w : V.w;
+	const int tgtH = useTone ? T.h : V.h;
+	const int tgtSamples = std::max( useTone ? T.samples : V.samples, 1 );
+	const VkImageView tgtColorView = useTone ? T.colorView : V.slot[V.cur].colorView;
+	const VkImageView tgtDsView = useTone ? T.dsView : V.slot[V.cur].dsView;
+	if ( tgtW != t.w || tgtH != t.h )
+		return refuse( "the far cards' size is not the target frame's" );
 	if ( t.vp[2] < 1 || t.vp[3] < 1 )
 		return refuse( "an empty viewport" );
 	if ( t.sets.empty() )
 		return refuse( "no card sets" );
 	if ( t.sets.size() > kFcSets )
 		return refuse( std::to_string( t.sets.size() ) + " card sets, the view's descriptor sets hold " + std::to_string( kFcSets ) );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !V.native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !V.native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their twins)" );
 	// the last crossing is done before its command buffer, sets and buffers are written again. Lane VKFAR4: through
 	// fenceDone (site farcards); a failed wait keeps F.pending and leaves this frame to GL
@@ -533,15 +703,24 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 	F.pending = false;
 	std::string w;
 	FarSetCounts counts;
-	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
 	if ( t.v < 0 || t.v > 2 )
 		return refuse( "no far-card twin " + std::to_string( t.v ) + " (0 base, 1 RT, 2 DG)" );
 	const int vi = t.v;
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxPasses( samples, w ) || !farCardsSet( counts, w, vi ) || !fcStatic( w ) )
+	if ( !fxStatic( w ) || ( !V.native && !fxSems( w ) ) || !farCardsSet( counts, w, vi ) || !fcStatic( w ) )
 		return breakOff( w );
-	if ( F.airSamples != T.samples )
-		return breakOff( "the far cards' pipelines are not at the frame's sample count" );
-	if ( !fcPipe( t.stencil, t.red, vi, D.pipe, w ) )
+	VkRenderPass rp = VK_NULL_HANDLE;
+	if ( useTone ) {
+		if ( !fxPasses( tgtSamples, w ) )
+			return breakOff( w );
+		if ( F.airSamples != tgtSamples )
+			return breakOff( "the far cards' pipelines are not at the frame's sample count" );
+		rp = F.airPass;
+	} else {
+		if ( !fcViewPass( tgtSamples, w ) )
+			return breakOff( w );
+		rp = D.viewPass;
+	}
+	if ( !fcPipe( t.stencil, t.red, vi, rp, tgtSamples, D.pipe, w ) )
 		return breakOff( w );
 	const FarCards::FcVar & P = C.var[vi];
 	FxNames names;
@@ -719,9 +898,10 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 	}
 	if ( names.full )
 		return refuse( "more GL names than a crossing hands over (" + std::to_string( t.sets.size() ) + " card sets)" );
-	const VkImageView att[2] = { T.colorView, T.dsView };
-	if ( !fxFb( F.fbAir, F.airPass, att, 2, T.w, T.h ) )
-		return breakOff( "the far cards' framebuffer over the tone frame failed" );
+	const VkImageView att[2] = { tgtColorView, tgtDsView };
+	if ( !fxFb( F.fbAir, rp, att, 2, tgtW, tgtH ) )
+		return breakOff( "the far cards' framebuffer over the target frame failed" );
+	D.activePass = rp;
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
 	D.stencilRef = std::uint32_t( t.stencil.ref ) & 0xFFu;
 	D.v = vi;

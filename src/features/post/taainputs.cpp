@@ -358,12 +358,33 @@ unsigned wwTaaInputsMaskTex( Scene * scene, int & w, int & h )
 bool wwTaaInputsCamera( Scene * scene, float reproj[16], float & jitX, float & jitY )
 {
 	int w = 0, h = 0;
-	if ( !wwTaaInputsVelocityTex( scene, w, h ) )
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !wwTaaInputsNativeKeys( scene ).valid )
+			return false;
+	} else if ( !wwTaaInputsVelocityTex( scene, w, h ) ) {
 		return false;
+	}
 	std::memcpy( reproj, st().camReproj.data(), 16 * sizeof( float ) );
 	jitX = st().camJit[0];
 	jitY = st().camJit[1];
 	return true;
+}
+
+WwTaaInputsNativeKeys wwTaaInputsNativeKeys( Scene * scene )
+{
+	WwTaaInputsNativeKeys out;
+	if ( !scene || !WwVkPresent::viewIsNative() )
+		return out;
+	auto it = gpus().constFind( nullptr );
+	if ( it == gpus().constEnd() || !it->ok || !it->vkKey )
+		return out;
+	out.valid = true;
+	out.velKey = it->vkKey + 0;
+	out.maskKey = it->vkKey + 1;
+	out.depthKey = it->vkKey + 2;
+	out.w = it->w;
+	out.h = it->h;
+	return out;
 }
 
 QString wwTaaInputsEcho()
@@ -374,8 +395,162 @@ QString wwTaaInputsEcho()
 void wwTaaInputsPass( Scene * scene )
 {
 	InState & s = st();
-	if ( !scene || !scene->renderer || scene->selecting )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || ( !native && !scene->renderer ) || scene->selecting )
 		return;
+	if ( native ) {
+		InGpu & g = gpus()[nullptr];
+		g.ok = false;
+		const bool want = s.pin == 1 || ( s.pin != 0 && ( s.requested > 0 || s.view || !s.dumpDir.isEmpty() ) );
+		if ( s.requested > 0 )
+			s.requested--;
+		const QVector<Node *> blended = s.blended.take( scene );
+		if ( !want ) {
+			s.last = QStringLiteral( "off" );
+			s.haveKey = false;
+			if ( !s.redStaleStep )
+				s.haveVP = false;
+			s.shapes.clear();
+			return;
+		}
+		int W = 0, H = 0;
+		if ( !WwVkPresent::viewSize( W, H ) || W < 2 || H < 2 )
+			return;
+		const FloatVector4 * pm = scene->activeProjection();
+		if ( !pm )
+			return;
+		const Matrix4 Pjit( &pm[0][0] );
+		Matrix4 Pun = Pjit;
+		float jx = 0.0f, jy = 0.0f;
+		if ( !( wwGameTaaUnjittered( Pun ) && wwGameTaaJitter( jx, jy ) ) ) {
+			Pun = Pjit;
+			jx = jy = 0.0f;
+		}
+		const Dmat curVP = fromColumnMajor( Pun.data() ) * fromTransform( scene->view );
+		int taaFrame = -1;
+		const bool haveFrame = !s.redStaleStep && wwGameTaaFrame( taaFrame );
+		const bool sameCam = s.haveKey && std::memcmp( s.keyP, Pun.data(), sizeof( s.keyP ) ) == 0
+			&& sameTransform( s.keyView, scene->view ) && s.keyTime == scene->time;
+		const bool repeat = sameCam && ( !haveFrame || taaFrame == s.keyFrame );
+		const bool cut = haveFrame && s.haveKey && !repeat && s.keyFrame >= 0 && taaFrame != s.keyFrame + 1;
+		std::memcpy( s.keyP, Pun.data(), sizeof( s.keyP ) );
+		s.keyView = scene->view;
+		s.keyTime = scene->time;
+		s.keyFrame = haveFrame ? taaFrame : -1;
+		const bool hadKey = s.haveKey;
+		s.haveKey = true;
+		if ( !repeat ) {
+			s.step += cut ? 2 : 1;
+			s.prevVP = s.haveVP && ( s.redStaleStep || ( hadKey && !cut ) ) ? s.curVP : curVP;
+		}
+		const bool camOk = hadKey && s.haveVP;
+		s.curVP = curVP;
+		s.haveVP = true;
+
+		if ( !g.vkKey ) {
+			static char kNativeTag[16];
+			g.vkKey = reinterpret_cast<std::uintptr_t>( kNativeTag );
+		}
+		std::string why;
+		if ( g.w != W || g.h != H || !g.vk || !WwVkPresent::sharedTargetIs( g.vkKey, 0 ) ) {
+			const GLenum fmts[3] = { GL_RG16F, GL_RGBA8, GL_DEPTH24_STENCIL8 };
+			bool okAlloc = true;
+			for ( int i = 0; i < 3 && okAlloc; i++ )
+				okAlloc = WwVkPresent::sharedTargetNative( g.vkKey + std::uintptr_t( i ), 0, W, H, 1, fmts[i], why );
+			if ( !okAlloc )
+				return;
+			g.w = W;
+			g.h = H;
+			g.dsFormat = GL_DEPTH24_STENCIL8;
+			g.vk = true;
+		}
+		if ( !WwVkPresent::sharedCopyOrResolveNative( 0, g.vkKey + 2, true, why ) )
+			return;
+		const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		WwVkPresent::sharedClearNative( g.vkKey + 0, zero, why );
+		WwVkPresent::sharedClearNative( g.vkKey + 1, zero, why );
+
+		Dmat invCur, reproj = Dmat::identity();
+		if ( camOk && invert( curVP, invCur ) )
+			reproj = s.prevVP * invCur;
+		s.camReproj = toMatrix4( reproj );
+		s.camJit[0] = jx;
+		s.camJit[1] = jy;
+		WwVkPresent::CamVelRun cv;
+		std::memcpy( cv.reproj, s.camReproj.data(), sizeof( cv.reproj ) );
+		cv.jitterNdc[0] = jx;
+		cv.jitterNdc[1] = jy;
+		cv.invSize[0] = 1.0f / float( W );
+		cv.invSize[1] = 1.0f / float( H );
+		cv.velKey = g.vkKey + 0;
+		cv.depthKey = g.vkKey + 2;
+		cv.w = W;
+		cv.h = H;
+		if ( !WwVkPresent::camVelRun( cv, why ) )
+			return;
+
+		if ( !s.redNoReactive && !blended.isEmpty() ) {
+			const Matrix4 viewM = scene->view.toMatrix4();
+			const Vector3 fwd( -scene->view.rotation( 2, 0 ), -scene->view.rotation( 2, 1 ), -scene->view.rotation( 2, 2 ) );
+			QVector<Vector3> tris;
+			QVector<Vector2> uvs;
+			QVector<Color4> cols;
+			std::vector<std::uint32_t> pidx;
+			for ( Node * node : blended ) {
+				if ( Particles * p = dynamic_cast<Particles *>( node ) ) {
+					if ( !p->bakeSprites( fwd, tris, uvs, cols ) || tris.isEmpty() )
+						continue;
+					pidx.resize( size_t( tris.size() ) );
+					for ( size_t i = 0; i < pidx.size(); i++ )
+						pidx[i] = std::uint32_t( i );
+					const Matrix4 clip = Pjit * viewM;
+					WwVkPresent::TaReactiveDraw d;
+					std::memcpy( d.clipJit, clip.data(), sizeof( d.clipJit ) );
+					d.hasColor = 1;
+					d.outRG[0] = 1.0f;
+					d.pos.assign( &( tris.constFirst()[0] ), &( tris.constFirst()[0] ) + size_t( tris.size() ) * 3 );
+					d.col.assign( &( cols.constFirst()[0] ), &( cols.constFirst()[0] ) + size_t( cols.size() ) * 4 );
+					d.idx = pidx;
+					WwVkPresent::taReactiveAdd( std::move( d ), why );
+					continue;
+				}
+				const Shape * sh = dynamic_cast<const Shape *>( node );
+				if ( !sh || sh->verts.isEmpty() || sh->triangles.isEmpty() || sh->wwDecalDrawsFirst() )
+					continue;
+				const Matrix4 clip = Pjit * sh->viewTrans().toMatrix4();
+				const bool water = sh->wwWaterDraws();
+				const BSLightingShaderProperty * lsp = sh->wwLightingShader();
+				const auto * esp = dynamic_cast<const BSEffectShaderProperty *>( sh->wwShaderLighting() );
+				WwVkPresent::TaReactiveDraw d;
+				std::memcpy( d.clipJit, clip.data(), sizeof( d.clipJit ) );
+				d.useTex = 0;
+				d.hasColor = !water && sh->colors.size() >= sh->verts.size() ? 1 : 0;
+				d.matAlpha = water ? 1.0f : ( lsp ? lsp->alpha : esp ? esp->getAlpha() : 1.0f );
+				d.outRG[0] = water ? 0.0f : 1.0f;
+				d.outRG[1] = water ? 1.0f : ( lsp ? 1.0f : 0.0f );
+				const size_t nv = size_t( sh->verts.size() );
+				d.pos.assign( &( sh->verts.constFirst()[0] ), &( sh->verts.constFirst()[0] ) + nv * 3 );
+				if ( size_t( sh->colors.size() ) >= nv )
+					d.col.assign( &( sh->colors.constFirst()[0] ), &( sh->colors.constFirst()[0] ) + nv * 4 );
+				const auto * ti = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+				d.idx.assign( ti, ti + size_t( sh->triangles.size() ) * 3 );
+				WwVkPresent::taReactiveAdd( std::move( d ), why );
+			}
+			if ( WwVkPresent::taReactiveQueued() > 0 ) {
+				WwVkPresent::TaReactiveRun run;
+				run.maskKey = g.vkKey + 1;
+				run.depthKey = g.vkKey + 2;
+				run.dsFormat = GL_DEPTH24_STENCIL8;
+				run.w = W;
+				run.h = H;
+				WwVkPresent::taReactiveFlush( run, why );
+			}
+		}
+		s.passes++;
+		g.ok = true;
+		note( s, QStringLiteral( "%1x%2 native Vulkan" ).arg( W ).arg( H ), QStringLiteral( "native %1x%2" ).arg( W ).arg( H ) );
+		return;
+	}
 	Renderer * r = scene->renderer;
 	{
 		auto it = gpus().find( r );
@@ -1248,7 +1423,7 @@ void wwTaaInputsPass( Scene * scene )
 void wwTaaInputsView( Scene * scene )
 {
 	InState & s = st();
-	if ( !s.view || !scene || !scene->renderer || scene->selecting )
+	if ( WwVkPresent::viewIsNative() || !s.view || !scene || !scene->renderer || scene->selecting )
 		return;
 	Renderer * r = scene->renderer;
 	auto it = gpus().find( r );

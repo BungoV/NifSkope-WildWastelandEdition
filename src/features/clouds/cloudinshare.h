@@ -39,9 +39,60 @@ inline int chainLevels( int n )
 /* a noise volume (n^3 R8, trilinear repeat, every level) at tex. Kept while its share state holds and the shared one
  * is live; else (re)made and filled from bytes. Shared: sharedTarget with the whole chain, level 0 by glTexSubImage3D,
  * the rest by glGenerateMipmap (glTexImage is invalid on a shared name). false: no texture. */
+//! Wave 150D.3B: pure-Vulkan native 3D noise volume (R8 + full mip chain via CPU 2x2x2 mipgen, zero GL)
+inline bool ensureVolNative( Vol & v, std::uintptr_t key, const std::uint8_t * bytes, int n, const char * name )
+{
+	const bool live = v.shared && WwVkPresent::sharedTargetIs( key, 0 );
+	if ( live )
+		return true;
+	v.tex = 0;
+	v.shared = false;
+	std::string why;
+	const int levels = chainLevels( n );
+	if ( !WwVkPresent::sharedTargetNative( key, 1, n, n, n, 0x8229u /* GL_R8 */, why, levels ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudvol: native %s refused: %s\n", name, why.c_str() );
+		return false;
+	}
+	if ( bytes && !WwVkPresent::sharedUploadNative( key, bytes, std::size_t( n ) * std::size_t( n ) * std::size_t( n ), 0, -1, true, why ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudvol: native %s upload failed: %s\n", name, why.c_str() );
+		return false;
+	}
+	v.shared = true;
+	v.made++;
+	return true;
+}
+
+//! Wave 150D.3B: pure-Vulkan native 2D cloud map target (zero GL)
+inline bool ensureMapNative( Vol & v, int & size, std::uintptr_t key, int n, unsigned glFmt, bool & remade )
+{
+	remade = false;
+	const bool live = v.shared && WwVkPresent::sharedTargetIs( key, 0 );
+	if ( live && size == n )
+		return true;
+	if ( v.shared && WwVkPresent::sharedTargetIs( key, 0 ) )
+		WwVkPresent::sharedTargetDrop( key );
+	v.tex = 0;
+	v.shared = false;
+	std::string why;
+	if ( !WwVkPresent::sharedTargetNative( key, 0, n, n, 1, glFmt, why, 1 ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudmap: native %dx%d map refused: %s\n", n, n, why.c_str() );
+		return false;
+	}
+	v.shared = true;
+	v.made++;
+	size = n;
+	remade = true;
+	return true;
+}
+
 template <class Fn> bool ensureVol( Fn * fn, Vol & v, std::uintptr_t key, const std::uint8_t * bytes, int n, bool want,
 	const char * name, unsigned red = 0 )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return ensureVolNative( v, key, bytes, n, name );
 	if ( !want )
 		v.refused = false;  // asked again later: one more try
 	want = want && !v.refused && !( red & kRedUnshared );
@@ -105,6 +156,8 @@ template <class Fn> bool ensureVol( Fn * fn, Vol & v, std::uintptr_t key, const 
 template <class Fn> bool ensureMap( Fn * fn, Vol & v, int & size, unsigned fbo, std::uintptr_t key, int n, unsigned glFmt, bool want,
 	bool & remade, unsigned red = 0 )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return ensureMapNative( v, size, key, n, glFmt, remade );
 	remade = false;
 	if ( !want )
 		v.refused = false;

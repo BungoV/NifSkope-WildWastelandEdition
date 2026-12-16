@@ -2115,7 +2115,7 @@ bool wwShadowCascadePreset( WwCascadePreset & p )
 
 void wwShadowSetFrame( Scene * scene )
 {
-	if ( !scene || !scene->renderer || scene->selecting )
+	if ( !scene || !scene->renderer || WwVkPresent::viewIsNative() || scene->selecting )
 		return;
 	SetState & s = ss();
 	s.frame++;
@@ -2497,7 +2497,7 @@ void wwContactShadowPass( Scene * scene )
 	SetState & s = ss();
 	Contact & c = s.c;
 	c.valid = false;
-	if ( !scene || !scene->renderer || scene->selecting )
+	if ( !scene || !scene->renderer || WwVkPresent::viewIsNative() || scene->selecting )
 		return;
 	if ( !s.contact || !wwLookdevActive() ) {
 		c.last = QStringLiteral( "off" );

@@ -1515,14 +1515,83 @@ int twinFor( const void * nif, int block )
 	const auto it = docs().constFind( nif );
 	if ( it == docs().constEnd() || block < it->first || block >= it->last )
 		return 0;
-	if ( it->gpu.ctx != QOpenGLContext::currentContext() )
+	if ( !WwVkPresent::viewIsNative() && it->gpu.ctx != QOpenGLContext::currentContext() )
 		return 0;
 	return it->gpu.ready;
 }
 
+NativeKeys nativeKeys( const void * nif )
+{
+	NativeKeys k;
+	const auto it = docs().constFind( nif );
+	if ( it == docs().constEnd() || !it->gpu.ready || it->gpu.vkSlot < 0 )
+		return k;
+	const Doc & d = *it;
+	k.mode = d.gpu.ready;
+	k.nx = d.nx; k.ny = d.ny; k.ncx = d.ncx; k.ncy = d.ncy;
+	k.gx0 = d.gx0; k.gy0 = d.gy0; k.spc = d.spc;
+	k.ox = d.ox; k.oy = d.oy;
+	if ( d.gpu.vkShared & ( 1 << 0 ) ) k.gridKey = vkKeyOf( d.gpu, 0 );
+	if ( d.gpu.vkShared & ( 1 << 1 ) ) k.ltexKey = vkKeyOf( d.gpu, 1 );
+	if ( d.gpu.vkShared & ( 1 << 2 ) ) k.atlasKey = vkKeyOf( d.gpu, 2 );
+	if ( d.gpu.vkShared & ( 1 << 3 ) ) k.cellTabKey = vkKeyOf( d.gpu, 3 );
+	if ( d.gpu.vkShared & ( 1 << 4 ) ) k.poolNearKey = vkKeyOf( d.gpu, 4 );
+	if ( d.gpu.vkShared & ( 1 << 5 ) ) k.poolFarKey = vkKeyOf( d.gpu, 5 );
+	if ( !d.recs.empty() ) k.recsBufKey = vkKeyOf( d.gpu, 0 ) + 0x10000u;
+	if ( !d.ids.empty() ) k.idsBufKey = vkKeyOf( d.gpu, 1 ) + 0x10000u;
+	if ( !d.binTex.empty() ) k.binKey = vkKeyOf( d.gpu, 2 ) + 0x10000u;
+	return k;
+}
+
 void pass( Scene * scene )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene )
+		return;
+	if ( WwVkPresent::viewIsNative() ) {
+		auto it = docs().find( scene->nifModel );
+		if ( it == docs().end() )
+			return;
+		Doc & d = *it;
+		const State & s = st();
+		const int want = s.redBaked ? 0 : s.mode;
+		if ( !want ) {
+			d.gpu.ready = 0;
+			return;
+		}
+		if ( d.gpu.vkSlot < 0 ) {
+			for ( int i = 0; i < kVkSlots; i++ )
+				if ( !g_vkUsed[i] ) {
+					g_vkUsed[i] = true;
+					d.gpu.vkSlot = i;
+					break;
+				}
+		}
+		if ( d.gpu.vkSlot < 0 )
+			return;
+		std::string why;
+		if ( !( d.gpu.vkShared & ( 1 << 0 ) ) && !d.grid.empty() && d.nx > 0 && d.ny > 0 ) {
+			const std::uintptr_t k0 = vkKeyOf( d.gpu, 0 );
+			if ( WwVkPresent::sharedTargetNative( k0, 0, d.nx, d.ny, 1, GL_RGBA32UI, why, 1 )
+				&& WwVkPresent::sharedUploadNative( k0, d.grid.data(), d.grid.size() * sizeof( quint32 ), 0, 0, false, why ) )
+				d.gpu.vkShared |= ( 1 << 0 );
+		}
+		if ( !d.recs.empty() ) {
+			const std::uintptr_t kr = vkKeyOf( d.gpu, 0 ) + 0x10000u;
+			WwVkPresent::farTexelBufferSetNative( kr, d.recs.data(), d.recs.size() * sizeof( float ), GL_RGBA32F, why );
+		}
+		if ( !d.ids.empty() ) {
+			const std::uintptr_t ki = vkKeyOf( d.gpu, 1 ) + 0x10000u;
+			WwVkPresent::farTexelBufferSetNative( ki, d.ids.data(), d.ids.size() * sizeof( float ), GL_RGBA32F, why );
+		}
+		if ( !d.binTex.empty() && d.binNx > 0 && d.binNy > 0 ) {
+			const std::uintptr_t kb = vkKeyOf( d.gpu, 2 ) + 0x10000u;
+			if ( WwVkPresent::sharedTargetNative( kb, 0, d.binNx, d.binNy, 1, GL_RG32F, why, 1 ) )
+				WwVkPresent::sharedUploadNative( kb, d.binTex.data(), d.binTex.size() * sizeof( float ), 0, 0, false, why );
+		}
+		d.gpu.ready = ( d.gpu.vkShared & ( 1 << 0 ) ) ? 1 : 0;
+		return;
+	}
+	if ( !scene->renderer )
 		return;
 	QOpenGLContext * ctx = QOpenGLContext::currentContext();
 	auto fn = scene->renderer->fn;

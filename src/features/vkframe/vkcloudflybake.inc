@@ -376,7 +376,8 @@ bool flyBakeRunN( const FlyBakeRun * t, int n, std::string & why )
 		}
 		return true;
 	}
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	std::string w;
 	const Shared * dsts[kFlyBakePasses] = {};
@@ -390,7 +391,7 @@ bool flyBakeRunN( const FlyBakeRun * t, int n, std::string & why )
 		F.pending = false;
 	}
 	flyBFreeSlices();
-	if ( !fxStatic( w ) || !fxSems( w ) || !flyBStatic( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !flyBStatic( w ) )
 		return breakOff( w );
 	FxNames names;
 	const bool oneSet = ( t[0].red & 32 ) != 0;  // red 32 (gates): every run records with run 0's set and b31 slots
@@ -398,14 +399,15 @@ bool flyBakeRunN( const FlyBakeRun * t, int n, std::string & why )
 	const FlyBakeRun & r = t[b];
 	const Shared * dst = dsts[b];
 	const Shared * src = srcs[b];
-	names.add( dst->tex );
+	if ( !native )
+		names.add( dst->tex );
 	VkImageView views[3] = { F.d3, F.d3, F.d2 };
 	int smp[3] = {};
 	if ( r.pass == 0 ) {
 		for ( int k = 0; k < kFlyBakeTex; k++ ) {
 			// lane VKCLOUD9: an input already on the present device is read in place (as cloudRun); red 8 skips the lookup
 			FxTex x = r.tex[k];
-			if ( !x.shared && x.tex && !( r.red & 8 ) ) {
+			if ( !native && !x.shared && x.tex && !( r.red & 8 ) ) {
 				const std::uintptr_t sk = farSharedOf( x.tex );
 				const Shared * s = sk ? sharedFind( sk ) : nullptr;
 				if ( s && s->type == x.type && s->samples == 1 && s->levels == std::max( x.levels, 1 ) )
@@ -419,7 +421,8 @@ bool flyBakeRunN( const FlyBakeRun * t, int n, std::string & why )
 		}
 	} else {
 		views[0] = src->view;
-		names.add( src->tex );
+		if ( !native )
+			names.add( src->tex );
 	}
 	// red 4: the other pass's program, b31 zero but cfLayer
 	const int prog = ( r.pass == 0 ? 0 : 1 ) ^ ( ( r.red & 4 ) ? 1 : 0 );

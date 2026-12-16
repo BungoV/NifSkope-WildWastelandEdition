@@ -1,7 +1,8 @@
 #include "features/post/cellbloom.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 
-#include "features/exposure/physunits.h"	// lane PHYSUNITS1: energy-conserving glare (wwPhysBloomK)
+#include "features/exposure/physunits.h"	// lane PHYSUNITS1: energy-conserving glare
+#include "gl/lookdevstage.h"	// Wave 150D.3B: wwLookdevImageSpace for native exposure (wwPhysBloomK)
 #include "features/post/gametaa.h"	// MODULES1 R8-2: the frame's jitter (the level-0 hold)
 #include "features/post/cellfogbloom.h"	// lane PERFFIX3: the per-pixel combine stands down when the fog's gain picks the lod per sample
 #include "features/vkframe/vkframe.h"	// lane VKFRAME1: the chain's down / hold / up on Vulkan (WW_VKPOST_RED)
@@ -573,7 +574,8 @@ bool wwCellBloomRun( Scene * scene, unsigned hdrColor, unsigned ds, int W, int H
 		note( s, QStringLiteral( "vanilla (the imagespace's bloom)" ) );
 		return false;
 	}
-	if ( !scene || !scene->renderer || !hdrColor || !ds || W < 2 || H < 2 )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || ( !native && ( !scene->renderer || !hdrColor || !ds ) ) || W < 2 || H < 2 )
 		return false;
 	const WwCellBloomSettings & set = s.set;
 	const float weight = wwBloomWeight( set );
@@ -585,6 +587,83 @@ bool wwCellBloomRun( Scene * scene, unsigned hdrColor, unsigned ds, int W, int H
 	}
 	if ( mipCount == 0 ) {
 		note( s, QStringLiteral( "fo4cs refused (no mip chain for %1x%2)" ).arg( W ).arg( H ) );
+		return false;
+	}
+	if ( native ) {
+		if ( !s.presentAllow || wwEnvInt( "WW_VKVIEW_BLOOM_RED" ) == 1 || mipCount > WwVkPresent::kToneBloomMips
+			|| !WwVkPresent::toneBloomReady() )
+			return false;
+		const float perPixelPlan = !wwLookOn( WwLook::BloomMip ) ? 0.0f
+			: wwEnvStr( "WW_CELL_BLOOM_PERPIX_RED" ) == QLatin1String( "wide" ) ? -1.0f : 1.0f;
+		const float dispersionPlan = set.glare ? std::clamp( set.glareDispersion, 0.0f, 2.0f ) : 0.0f;
+		if ( dispersionPlan <= 0.0f || perPixelPlan < 0.0f )
+			return false;
+		BloomGpu & g = bloomGpus()[nullptr];
+		WwVkPresent::ToneBloom & j = s.presentJob;
+		s.ecK = wwPhysBloomK();
+		const bool ec = s.ecK > 0.0f;
+		j = WwVkPresent::ToneBloom();
+		j.perPixel = perPixelPlan;
+		j.mips = mipCount;
+		for ( int i = 0; i < mipCount; i++ ) {
+			j.dims[i][0] = dims[i][0];
+			j.dims[i][1] = dims[i][1];
+		}
+		j.thr = ec ? 0.0f : std::clamp( set.threshold, 0.0f, 64.0f );
+		j.knee = ec ? 0.0f : std::clamp( set.softKnee, 0.0f, 1.0f );
+		j.red = s.red;
+		const std::uint64_t runs = WwVkPresent::toneBloomRuns();
+		if ( !g.ringPresent || runs != g.presentRuns + 1 )
+			g.ringN = 0;
+		g.ringPresent = true;
+		float jx = 0.0f, jy = 0.0f;
+		Matrix4 holdProj;
+		j.hold = !s.holdRed && s.impulse <= 0.0f && wwGameTaaJitter( jx, jy );
+		if ( j.hold ) {
+			const bool hasProj = wwGameTaaUnjittered( holdProj );
+			const bool still = g.ringN > 0 && hasProj && g.ringProj == holdProj
+				&& g.ringRot == scene->view.rotation && g.ringPos == scene->view.translation;
+			j.holdN = still ? std::min( g.ringN + 1, kHoldFrames ) : 1;
+			j.holdK = ( g.ringK + 1 ) % kHoldFrames;
+			g.ringN = j.holdN;
+			g.ringK = j.holdK;
+			g.ringProj = holdProj;
+			g.ringRot = scene->view.rotation;
+			g.ringPos = scene->view.translation;
+		} else {
+			g.ringN = 0;
+		}
+		g.presentRuns = runs;
+		j.radius = wwBloomRadius( set );
+		j.dispersion = dispersionPlan;
+		for ( int offset = mipCount - 1; offset > 0; offset-- )
+			bandWeights( set, offset - 1, offset, mipCount, j.srcW[offset - 1], j.accW[offset - 1] );
+		j.on = wwCellImageSpaceWanted( scene );
+		const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
+		WwLookdevIs ldis;
+		const bool haveLd = !L || !L->interior ? wwLookdevImageSpace( ldis ) : false;
+		const float * hdr = haveLd ? ldis.hdr : ( L && L->hasImageSpace ? L->isHdr : nullptr );
+		const float adapted = wwCellImageSpaceAdapted( scene );
+		if ( wwPhysSkyOn() )
+			j.exposure = 1.0f / ( 1.2f * std::exp2( wwPhysLastEvApplied() ) );
+		else if ( hdr && adapted >= 0.0f )
+			j.exposure = wwCellExposure( hdr, adapted );
+		else
+			j.exposure = 1.0f;
+		j.impulseX = float( W / 2 );
+		j.impulseY = float( H / 2 );
+		j.impulse = s.impulse > 0.0f ? s.impulse : 0.0f;
+		s.replacing = true;
+		s.present = true;
+		s.w = W;
+		s.h = H;
+		s.radius = j.radius;
+		s.dispersion = j.dispersion;
+		s.perPixel = perPixelPlan;
+		s.finalWeight = finalWeightOf( s, set, weight, mipCount, ec );
+		note( s, QStringLiteral( "fo4cs native Vulkan in tone pass: mips=%1 (%2x%3..%4x%5) weight=%6" )
+			.arg( mipCount ).arg( dims[0][0] ).arg( dims[0][1] ).arg( dims[mipCount - 1][0] ).arg( dims[mipCount - 1][1] )
+			.arg( f6( s.finalWeight ) ) );
 		return false;
 	}
 	Renderer * r = scene->renderer;
@@ -1232,6 +1311,8 @@ bool wwCellBloomRun( Scene * scene, unsigned hdrColor, unsigned ds, int W, int H
 
 void wwCellBloomFinal( Renderer * r, int unit, int knownActive )
 {
+	if ( WwVkPresent::viewIsNative() || !r )
+		return;
 	BloomState & s = bs();
 	auto prog = r ? r->getCurrentProgram() : nullptr;
 	if ( !prog )

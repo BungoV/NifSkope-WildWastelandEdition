@@ -535,7 +535,8 @@ bool tonePostQueue( const PostRun & p, std::string & why )
 		return refuse( "the post passes were already queued into this tone pass" );
 	if ( !p.dof && !p.lens && !p.mb && !p.ob )
 		return refuse( "no post pass is on" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !v.storageExt )
 		return refuse( "the device stores no RG16F / R16F (shaderStorageImageExtendedFormats)" );
@@ -551,7 +552,7 @@ bool tonePostQueue( const PostRun & p, std::string & why )
 	const bool game = p.dof && !p.lens;
 	if ( game && ( p.radius < 1 || p.radius > 7 || p.row < 0 || p.row > 6 ) )
 		return refuse( "blur radius " + std::to_string( p.radius ) + " row " + std::to_string( p.row ) + " (1..7, 0..6)" );
-	if ( p.ob && ( !p.obVel || !p.obMask || !g.copyImageSubData || !p.gp ) )
+	if ( p.ob && ( native ? ( !p.obVelKey || !p.obMaskKey ) : ( !p.obVel || !p.obMask || !g.copyImageSubData || !p.gp ) ) )
 		return refuse( "the object blur without its velocity, mask, glCopyImageSubData or GL's entry points" );
 	if ( p.ob && ( p.tile < 1 || p.samples < 1 ) )
 		return refuse( "object blur tile " + std::to_string( p.tile ) + " samples " + std::to_string( p.samples ) );
@@ -560,40 +561,47 @@ bool tonePostQueue( const PostRun & p, std::string & why )
 	const double hadMs = P.buildMs;
 	if ( !p7Static( w ) || !p7CopyPipe( w ) || !p7Images( p.w, p.h, V.samples, w ) || ( p.ob && !p7ObTiles( p.tile, w ) ) )
 		return breakOff( w );
-	// the object blur's inputs: GL's velocity and mask copied into shared twins (the crossing's names)
+	// the object blur's inputs: native sharedTarget keys in place, or GL's velocity and mask copied into shared twins
 	const Shared * sVel = nullptr, * sMask = nullptr;
 	GLuint twin[2] = {};
 	if ( p.ob ) {
-		int newNames = 0;
-		using LevelParam = void( WINAPI * )( GLuint, GLint, GLenum, GLint * );
-		const auto lp = reinterpret_cast<LevelParam>( p.gp( "glGetTextureLevelParameteriv" ) );
-		if ( !lp )
-			return refuse( "no glGetTextureLevelParameteriv (the object vectors' formats)" );
-		const unsigned src[2] = { p.obVel, p.obMask };
-		GLint fmt[2] = {};
-		for ( int k = 0; k < 2; k++ ) {
-			GLint tw = 0, th = 0;
-			lp( GLuint( src[k] ), 0, 0x1003, &fmt[k] );  // GL_TEXTURE_INTERNAL_FORMAT
-			lp( GLuint( src[k] ), 0, 0x1000, &tw );      // GL_TEXTURE_WIDTH
-			lp( GLuint( src[k] ), 0, 0x1001, &th );      // GL_TEXTURE_HEIGHT
-			if ( !fmt[k] || tw != p.w || th != p.h )
-				return refuse( std::string( k ? "the mask" : "the velocity" ) + " is " + std::to_string( tw ) + " x " + std::to_string( th )
-					+ " format " + std::to_string( fmt[k] ) + " (the frame's size wanted)" );
+		if ( native ) {
+			sVel = sharedFind( p.obVelKey );
+			sMask = sharedFind( p.obMaskKey );
+			if ( !sVel || !sVel->view || !sMask || !sMask->view || sVel->w != p.w || sVel->h != p.h || sMask->w != p.w || sMask->h != p.h )
+				return refuse( "the object vectors' native targets are missing or wrong size" );
+		} else {
+			int newNames = 0;
+			using LevelParam = void( WINAPI * )( GLuint, GLint, GLenum, GLint * );
+			const auto lp = reinterpret_cast<LevelParam>( p.gp( "glGetTextureLevelParameteriv" ) );
+			if ( !lp )
+				return refuse( "no glGetTextureLevelParameteriv (the object vectors' formats)" );
+			const unsigned src[2] = { p.obVel, p.obMask };
+			GLint fmt[2] = {};
+			for ( int k = 0; k < 2; k++ ) {
+				GLint tw = 0, th = 0;
+				lp( GLuint( src[k] ), 0, 0x1003, &fmt[k] );  // GL_TEXTURE_INTERNAL_FORMAT
+				lp( GLuint( src[k] ), 0, 0x1000, &tw );      // GL_TEXTURE_WIDTH
+				lp( GLuint( src[k] ), 0, 0x1001, &th );      // GL_TEXTURE_HEIGHT
+				if ( !fmt[k] || tw != p.w || th != p.h )
+					return refuse( std::string( k ? "the mask" : "the velocity" ) + " is " + std::to_string( tw ) + " x " + std::to_string( th )
+						+ " format " + std::to_string( fmt[k] ) + " (the frame's size wanted)" );
+			}
+			for ( int k = 0; k < 2; k++ ) {
+				if ( !sharedTarget( p7VelKey() + std::uintptr_t( k ), 0, p.w, p.h, 1, unsigned( fmt[k] ), twin[k], w ) )
+					return refuse( std::string( k ? "the mask's" : "the velocity's" ) + " shared twin: " + w );
+				newNames += std::find( T.defTex, T.defTex + T.defN, twin[k] ) == T.defTex + T.defN ? 1 : 0;
+			}
+			if ( T.defN + GLuint( newNames ) > GLuint( kToneDefMax ) )
+				return refuse( "the crossing's texture list is full" );
+			sVel = sharedFind( p7VelKey() );
+			sMask = sharedFind( p7VelKey() + 1 );
+			if ( !sVel || !sVel->view || !sMask || !sMask->view )
+				return refuse( "the object vectors' twins have no view" );
+			for ( int k = 0; k < 2; k++ )
+				g.copyImageSubData( GLuint( src[k] ), kTexture2D, 0, 0, 0, 0, twin[k], kTexture2D, 0, 0, 0, 0, p.w, p.h, 1 );
+			S.copies += 2;
 		}
-		for ( int k = 0; k < 2; k++ ) {
-			if ( !sharedTarget( p7VelKey() + std::uintptr_t( k ), 0, p.w, p.h, 1, unsigned( fmt[k] ), twin[k], w ) )
-				return refuse( std::string( k ? "the mask's" : "the velocity's" ) + " shared twin: " + w );
-			newNames += std::find( T.defTex, T.defTex + T.defN, twin[k] ) == T.defTex + T.defN ? 1 : 0;
-		}
-		if ( T.defN + GLuint( newNames ) > GLuint( kToneDefMax ) )
-			return refuse( "the crossing's texture list is full" );
-		sVel = sharedFind( p7VelKey() );
-		sMask = sharedFind( p7VelKey() + 1 );
-		if ( !sVel || !sVel->view || !sMask || !sMask->view )
-			return refuse( "the object vectors' twins have no view" );
-		for ( int k = 0; k < 2; k++ )
-			g.copyImageSubData( GLuint( src[k] ), kTexture2D, 0, 0, 0, 0, twin[k], kTexture2D, 0, 0, 0, 0, p.w, p.h, 1 );
-		S.copies += 2;
 	}
 
 	// the ops and their sets (no tone pass is in flight: toneRun waited its fence)
@@ -804,9 +812,11 @@ bool tonePostQueue( const PostRun & p, std::string & why )
 	}
 	P.copySet = setOf( { picture->view }, VK_NULL_HANDLE, VK_NULL_HANDLE );
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( nw ), ws, 0, nullptr );
-	for ( int k = 0; k < 2; k++ )
-		if ( twin[k] )
-			flDefAdd( twin[k] );
+	if ( !native ) {
+		for ( int k = 0; k < 2; k++ )
+			if ( twin[k] )
+				flDefAdd( twin[k] );
+	}
 	P.nOps = nOps;
 	P.slot = T.slot;
 	std::memcpy( P.vp, p.vp, sizeof( P.vp ) );

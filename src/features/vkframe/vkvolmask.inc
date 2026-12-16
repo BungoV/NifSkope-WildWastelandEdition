@@ -371,13 +371,15 @@ bool vmWork( std::string & why )
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !view().native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (volmask) returned " + std::to_string( int( r ) );
@@ -396,13 +398,13 @@ std::string volMaskRefusal()
 	if ( S.broken )
 		return S.brokenWhy;
 	Vk & v = vk();
-	if ( !v.ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !view().native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	if ( !v.clipControl )
 		return "no depthClipControl on the present device (GL's -1..1 clip z)";
 	if ( !v.depthClamp )
 		return "no depthClamp on the present device (the hulls' GL_DEPTH_CLAMP)";
-	if ( !gl().copyImageSubData )
+	if ( !view().native && !gl().copyImageSubData )
 		return "no glCopyImageSubData (the g-buffer twin)";
 	return std::string();
 }
@@ -433,19 +435,20 @@ bool volMaskRun( const VolMaskRun & r, std::string & why )
 	if ( n > kVmMaxShapes )
 		return refuse( std::to_string( n ) + " shapes (the route takes " + std::to_string( kVmMaxShapes ) + ")" );
 	// the targets: the owner's shared D24S8 and volMask at the pass's size
+	const bool native = view().native;
 	const Shared * tg = sharedFind( r.target );
 	const Shared * dsT = sharedFind( r.ds );
-	if ( !tg || !tg->tex || tg->fmt != VK_FORMAT_R32_SFLOAT )
+	if ( !tg || ( !native && !tg->tex ) || tg->fmt != VK_FORMAT_R32_SFLOAT )
 		return refuse( "the volume mask is not a shared R32F" );
-	if ( !dsT || !dsT->tex || dsT->fmt != VK_FORMAT_D24_UNORM_S8_UINT )
+	if ( !dsT || ( !native && !dsT->tex ) || dsT->fmt != VK_FORMAT_D24_UNORM_S8_UINT )
 		return refuse( "the opaque depth is not a shared D24S8" );
 	if ( tg->w != r.w || tg->h != r.h || dsT->w != r.w || dsT->h != r.h || tg->samples != 1 || dsT->samples != 1 || tg->type != 0
 		|| dsT->type != 0 )
 		return refuse( "the shared targets are not the pass's size (single-sample 2D)" );
-	if ( !r.gbuf )
+	if ( !r.gbuf && !r.gbufKey )
 		return refuse( "no g-buffer" );
 	std::string w;
-	if ( !fxStatic( w ) || !vmStatic( w ) || !vmSems( w ) )
+	if ( !fxStatic( w ) || !vmStatic( w ) || ( !native && !vmSems( w ) ) )
 		return breakOff( w );
 	const int pipe = ( ( r.red & 1 ) ? 1 : 0 ) | ( ( r.red & 2 ) ? 2 : 0 ) | ( ( r.red & 8 ) ? 4 : 0 ) | ( ( r.red & 16 ) ? 8 : 0 );
 	if ( !vmPipe( pipe, w ) )
@@ -453,14 +456,21 @@ bool volMaskRun( const VolMaskRun & r, std::string & why )
 	if ( std::string fw; !fenceDone( S.fence, S.pending, "volmask", fw ) )
 		return refuse( fw );
 	S.pending = false;
-	// the g-buffer's twin (a GL command, before the signal)
-	unsigned gbTex = 0;
-	if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &g_vmGbufKey ), 0, r.w, r.h, 1, kRgba32f, gbTex, w ) )
-		return refuse( "the g-buffer twin: " + w );
-	g.copyImageSubData( r.gbuf, kTexture2D, 0, 0, 0, 0, gbTex, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
-	const Shared * gb = sharedFind( reinterpret_cast<std::uintptr_t>( &g_vmGbufKey ) );
-	if ( !gb )
-		return refuse( "the g-buffer twin is gone" );
+	// the g-buffer's twin (native sharedTarget directly, else a GL copy before the signal)
+	const Shared * gb = nullptr;
+	if ( r.gbufKey ) {
+		gb = sharedFind( r.gbufKey );
+		if ( !gb || !gb->view )
+			return refuse( "the native g-buffer target is gone" );
+	} else {
+		unsigned gbTex = 0;
+		if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &g_vmGbufKey ), 0, r.w, r.h, 1, kRgba32f, gbTex, w ) )
+			return refuse( "the g-buffer twin: " + w );
+		g.copyImageSubData( r.gbuf, kTexture2D, 0, 0, 0, 0, gbTex, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
+		gb = sharedFind( reinterpret_cast<std::uintptr_t>( &g_vmGbufKey ) );
+		if ( !gb )
+			return refuse( "the g-buffer twin is gone" );
+	}
 	const VkDeviceSize shapeBytes = VkDeviceSize( r.shapes.size() * sizeof( float ) );
 	// csmBuf frees and remakes a buffer that grows: a new VkBuffer may reuse the old handle, so drop its view first
 	// (the fence above was waited: nothing reads it)
@@ -510,15 +520,20 @@ bool volMaskRun( const VolMaskRun & r, std::string & why )
 	S.jobPipe = pipe;
 	S.jobInstances = std::uint32_t( ( r.red & 4 ) ? n - 1 : n );
 	// GL's targets and the twin signalled -> the worker's job -> GL waits
-	std::vector<GLuint> texNames { tg->tex, dsT->tex, gb->tex };
-	std::sort( texNames.begin(), texNames.end() );
-	texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	std::vector<GLuint> texNames;
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		texNames = { tg->tex, dsT->tex, gb->tex };
+		std::sort( texNames.begin(), texNames.end() );
+		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+		lay.assign( texNames.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	if ( !opWorkerRun( vmWork, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the mask
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

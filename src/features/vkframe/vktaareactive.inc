@@ -349,7 +349,7 @@ bool taReactiveAdd( TaReactiveDraw && d, std::string & why )
 	for ( std::uint32_t i : d.idx )
 		if ( i >= n )
 			return why = "an index past the vertices", false;
-	if ( d.useTex && d.base.tex ) {
+	if ( d.useTex && !view().native && d.base.tex ) {
 		if ( d.base.kind != 0 )
 			return why = "BaseMap is not a 2D texture", false;
 		if ( d.base.baseLevel != 0 )
@@ -403,13 +403,14 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 		return refuse( D.brokenWhy );
 	if ( q.empty() )
 		return true;
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the mask, depth and base maps into their twins)" );
 	if ( !v.clipControl )
 		return refuse( "no VK_EXT_depth_clip_control (GL's clip z in [-w, w])" );
-	if ( !r.mask || !r.depth || r.w < 1 || r.h < 1 )
+	if ( ( native ? ( !r.maskKey || !r.depthKey ) : ( !r.mask || !r.depth ) ) || r.w < 1 || r.h < 1 )
 		return refuse( "no mask / depth target" );
 	bool isDepth = false;
 	const VkFormat dsFmt = vkFormatOf( GLenum( r.dsFormat ), isDepth );
@@ -420,21 +421,32 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 	if ( !fenceDone( F.fence, F.pending, "taareactive", w ) )
 		return refuse( w );
 	F.pending = false;
-	if ( !fxStatic( w ) || !fxSems( w ) || !taStatic( w ) || !taPipe( dsFmt, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !taStatic( w ) || !taPipe( dsFmt, w ) )
 		return breakOff( w );
 	unsigned maskTwin = 0, depthTwin = 0;
-	if ( !sharedTarget( taKey( 0 ), 0, r.w, r.h, 1, kRgba8, maskTwin, w, 1, 1 )
-		|| !sharedTarget( taKey( 1 ), 0, r.w, r.h, 1, r.dsFormat, depthTwin, w, 1, 1 ) )
-		return refuse( "the reactive pass's twins: " + w );
-	const Shared * mt = sharedFind( taKey( 0 ) );
-	const Shared * dt = sharedFind( taKey( 1 ) );
-	if ( !mt || !mt->view || !dt || !dt->img )
-		return refuse( "the reactive pass's twins have no view" );
+	const Shared * mt = nullptr;
+	const Shared * dt = nullptr;
+	if ( native ) {
+		mt = sharedFind( r.maskKey );
+		dt = sharedFind( r.depthKey );
+		if ( !mt || !mt->view || !dt || !dt->img )
+			return refuse( "the reactive pass's native targets have no view" );
+	} else {
+		if ( !sharedTarget( taKey( 0 ), 0, r.w, r.h, 1, kRgba8, maskTwin, w, 1, 1 )
+			|| !sharedTarget( taKey( 1 ), 0, r.w, r.h, 1, r.dsFormat, depthTwin, w, 1, 1 ) )
+			return refuse( "the reactive pass's twins: " + w );
+		mt = sharedFind( taKey( 0 ) );
+		dt = sharedFind( taKey( 1 ) );
+		if ( !mt || !mt->view || !dt || !dt->img )
+			return refuse( "the reactive pass's twins have no view" );
+	}
 	if ( !taFb( *mt, *dt, w ) )
 		return breakOff( w );
 	D.depthTwin = depthTwin;
-	g.copyImageSubData( r.mask, kTexture2D, 0, 0, 0, 0, maskTwin, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
-	g.copyImageSubData( r.depth, kTexture2D, 0, 0, 0, 0, depthTwin, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
+	if ( !native ) {
+		g.copyImageSubData( r.mask, kTexture2D, 0, 0, 0, 0, maskTwin, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
+		g.copyImageSubData( r.depth, kTexture2D, 0, 0, 0, 0, depthTwin, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
+	}
 	const int n = int( q.size() );
 	int i0 = 0, crossings = 0;
 	while ( i0 < n ) {
@@ -448,7 +460,7 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 		int i1 = i0;
 		while ( i1 < n && ( r.maxPer < 1 || i1 - i0 < r.maxPer ) ) {
 			const TaReactiveDraw & d = q[size_t( i1 )];
-			if ( d.useTex && d.base.tex && std::find( texs.begin(), texs.end(), d.base.tex ) == texs.end() ) {
+			if ( !native && d.useTex && d.base.tex && std::find( texs.begin(), texs.end(), d.base.tex ) == texs.end() ) {
 				if ( int( texs.size() ) >= kTaTexMax )
 					break;
 				texs.push_back( d.base.tex );
@@ -471,11 +483,13 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 				| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w ) || !taSets( m, w ) )
 			return breakOff( w );
 		FxNames names;
-		names.add( maskTwin );
-		names.add( depthTwin );
+		if ( !native ) {
+			names.add( maskTwin );
+			names.add( depthTwin );
+		}
 		// the base maps: read in place when already shared, else copied (every level) into this crossing's twin j
 		std::vector<VkImageView> texView( texs.size(), VK_NULL_HANDLE );
-		for ( size_t j = 0; j < texs.size(); j++ ) {
+		for ( size_t j = 0; !native && j < texs.size(); j++ ) {
 			const TaReactiveDraw * src = nullptr;
 			for ( int k = i0; k < i1 && !src; k++ )
 				if ( q[size_t( k )].useTex && q[size_t( k )].base.tex == texs[j] )
@@ -500,7 +514,7 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 			S.copies++;
 			names.add( twin );
 		}
-		if ( names.full )
+		if ( !native && names.full )
 			return refuse( "more GL names than a crossing hands over" );
 		D.recs.assign( size_t( m ), TaRec() );
 		std::vector<VkDescriptorBufferInfo> bi( size_t( 2 * m ) );
@@ -544,9 +558,23 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 			rc.set = D.sets[size_t( k )];
 			// the descriptors: b31 x 2, the base map (or GL's zero texture) and its sampler
 			VkImageView view = F.d2;
-			if ( d.useTex && d.base.tex )
-				view = texView[size_t( std::find( texs.begin(), texs.end(), d.base.tex ) - texs.begin() )];
-			VkSampler sm = waterSampler( d.base, false, false, w );  // the water draw's VkSampler per GL sampling state
+			VkSampler sm = VK_NULL_HANDLE;
+			if ( native ) {
+				if ( d.useTex && d.directTexHandle ) {
+					if ( VkImageView dv = directTexViewOf( d.directTexHandle ) )
+						view = dv;
+					sm = directTexSamplerOf( 3 );  // 3 = REPEAT
+				} else if ( d.useTex && d.texShareKey ) {
+					if ( const Shared * sh = sharedFind( d.texShareKey ); sh && sh->view )
+						view = sh->view;
+				}
+				if ( !sm )
+					sm = waterSampler( d.base, false, false, w );
+			} else {
+				if ( d.useTex && d.base.tex )
+					view = texView[size_t( std::find( texs.begin(), texs.end(), d.base.tex ) - texs.begin() )];
+				sm = waterSampler( d.base, false, false, w );  // the water draw's VkSampler per GL sampling state
+			}
 			if ( !sm )
 				return breakOff( w );
 			bi[size_t( 2 * k )] = { D.host.buf, o, kTaVsBytes };
@@ -587,7 +615,8 @@ bool taReactiveFlush( const TaReactiveRun & r, std::string & why )
 		S.draws += m;
 		i0 = i1;
 	}
-	g.copyImageSubData( maskTwin, kTexture2D, 0, 0, 0, 0, r.mask, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
+	if ( !native )
+		g.copyImageSubData( maskTwin, kTexture2D, 0, 0, 0, 0, r.mask, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
 	S.crossings += crossings;
 	const double ms = nowMs() - t0;
 	S.cpuMs += ms;

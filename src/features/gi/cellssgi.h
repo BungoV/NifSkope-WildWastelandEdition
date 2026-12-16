@@ -7,6 +7,8 @@ BSD License - see nifskope.h
 #ifndef CELLSSGI_H
 #define CELLSSGI_H
 
+#include <cstdint>
+
 class Scene;
 
 /*! Lane SSGI1: SCREEN-SPACE GI for the cell view, the method of our FO4CS's SSGI (notes/ssgi1/FO4CS_METHOD.md) in our
@@ -35,5 +37,7 @@ void wwCellSsgiDraw( Scene * scene, bool cellProgram );
 const char * wwCellSsgiEcho();
 //! lane SSGI2FRAMES: the camera path's frame index (-1 after the path); harness runs pin the temporal state to it
 void wwCellSsgiSetPath( int frame );
+//! Native Vulkan (Wave 150D.3A): sharedTarget key of this frame's SSGI result (0 if not ready).
+std::uintptr_t wwCellSsgiNativeKey( Scene * scene );
 
 #endif

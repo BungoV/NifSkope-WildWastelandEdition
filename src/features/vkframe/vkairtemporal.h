@@ -52,6 +52,7 @@ struct AirTemporalRun
 	/* lane VKAIR21: the near grid's stage 1 with temporal off: the far shape (far set, base 0, k 0..slices) in its own instance,
 	 * so the near and far grids keep their pipelines and stats apart; plain without far is refused */
 	bool plain = false;
+	AirNativeIn native;
 };
 
 struct AirTemporalStat

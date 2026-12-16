@@ -41,6 +41,10 @@ struct WaterSlot
 	unsigned srgbDecode = 0x8A49;  //!< lane VKFLIGHT7: GL_TEXTURE_SRGB_DECODE_EXT (0x8A4A: GL skips the decode)
 	unsigned dataBuf = 0;
 	long long bufBytes = 0;
+	std::uintptr_t sharedKey = 0;      //!< native Vulkan (viewIsNative): sharedTarget key
+	std::uintptr_t farTwinKey = 0;     //!< native Vulkan (viewIsNative): farTwin key
+	std::uintptr_t bufKey = 0;         //!< native Vulkan (viewIsNative): farTexelBuffer key
+	std::uint64_t directTexHandle = 0; //!< native Vulkan (viewIsNative): directTexUpload handle
 };
 
 //! why an input cannot move (0: it takes a twin)
@@ -336,6 +340,7 @@ struct WaterAttrib
 	long long bufBytes = 0;
 	int divisor = 0;
 	float cur[4] = { 0, 0, 0, 1 };  //!< GL's current value (a disabled array)
+	const void * cpuPtr = nullptr;  //!< native Vulkan (viewIsNative): CPU vertex buffer data (bufBytes = size)
 };
 //! one uniform block's range as GL's indexed binding holds it (buf 0: no block / nothing bound)
 struct WaterUbo
@@ -343,6 +348,7 @@ struct WaterUbo
 	unsigned buf = 0;
 	long long off = 0, size = 0, bufBytes = 0;
 	int need = 0;  //!< the block's size in the program (GL_UNIFORM_BLOCK_DATA_SIZE)
+	const void * cpuPtr = nullptr;  //!< native Vulkan (viewIsNative): CPU UBO data (size/bufBytes = size)
 };
 /* lane VKWATER3 item 4: the water programs with Vulkan twins (cellwater.cpp wwCellWaterProgram's names), their pixel
  * stage's tables. Every one takes water_view_vs; a tessellated one adds water_view_hs + water_view_ds (fo4_waterdisp).
@@ -459,11 +465,14 @@ struct WaterRun
 	unsigned color = 0;             //!< the tone frame's colour (toneFrameIs), or the ray target's (rayDepth set)
 	unsigned rayDepth = 0;          //!< lane VKWATER4: the water ray pass's depth twin (waterRayDepth); 0: the tone frame
 	                                //!< lane VKFLIGHT10 (twinRun): the obscurance g-buffer's depth-stencil (color its RGBA32F)
+	std::uintptr_t colorKey = 0;    //!< native Vulkan (viewIsNative): ray/gbuf color sharedTarget key (0: tone frame)
+	std::uintptr_t rayDepthKey = 0; //!< native Vulkan (viewIsNative): ray/gbuf depth sharedTarget key (0: tone frame)
 	int variant = kWaterLook;       //!< the caller's (waterVariantOf GL's program), before waterStateOf
 	WaterCensus census;
 	WaterAttrib attr[kWaterAttribs];
 	unsigned ebo = 0;
 	long long eboBytes = 0;
+	const void * eboCpuPtr = nullptr; //!< native Vulkan (viewIsNative): CPU uint16 index buffer data (eboBytes = size)
 	long long idxOff = 0;           //!< bytes into the element buffer
 	int count = 0, baseVertex = 0;
 	WaterUbo global, shadow, skin;  //!< globalUniforms (vs b41 + ps b1), wwShadowFrame (ps b0), skinningUniforms (vs b40)

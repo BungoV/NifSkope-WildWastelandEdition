@@ -138,4 +138,19 @@ struct WwWaterInfoHit
 //! The baked water at world (x, y) for this document; false when its tables are not built (or the info red is off).
 bool wwCellWaterInfoAt( const void * nif, float x, float y, WwWaterInfoHit & hit );
 
+//! Native Vulkan (Wave 150D.3A): sharedTarget keys + grid/layout uniforms for cellwater & vkcell_scene (zero GL).
+struct WwWaterInfoNative
+{
+	bool ready = false, flowReady = false, skyOn = false, landOn = false;
+	std::uintptr_t infoIndexKey = 0, infoAtlasKey = 0, infoBodiesKey = 0;
+	std::uintptr_t flowIndexKey = 0, flowAtlasKey = 0;
+	std::uintptr_t landIndexKey = 0, landAtlasKey = 0;
+	std::uintptr_t skyIndexKey = 0, skyAtlasKey = 0;
+	float infoGrid[4] = {}, infoLayout[4] = {};
+	float flowGrid[4] = {}, flowLayout[4] = {};
+	float skyGrid[4] = {}, skyLayout[4] = {};
+	float landGrid[4] = {}, landLayout[4] = {};
+};
+bool wwCellWaterInfoNative( const void * nif, WwWaterInfoNative & out );
+
 #endif

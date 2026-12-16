@@ -7,6 +7,8 @@ BSD License - see nifskope.h
 #ifndef CELLREFLPROBE_H
 #define CELLREFLPROBE_H
 
+#include <cstdint>
+
 class Scene;
 class QString;
 
@@ -36,5 +38,8 @@ void wwCellReflProbeDraw( Scene * scene, bool cellProgram );
 
 //! a material's number for the cube probe (WW_CELL_CUBE_DUMP set), else 0
 int wwCellCubeTag( const QString & material );
+
+//! Wave 150D.4: Native Vulkan CellSpecMap reflection probe atlas key (0 when off/unallocated)
+std::uintptr_t wwCellReflProbeNativeKey( Scene * scene );
 
 #endif

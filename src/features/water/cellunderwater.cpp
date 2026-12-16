@@ -14,12 +14,14 @@
 #include "features/water/esmwater.h"
 #include "features/vkframe/vkpresent.h"	// lane VKWATER4 (L7): the fog on the Vulkan view
 #include "features/vkframe/vkunder.h"
+#include "features/vkframe/vkdepthmax.h"
 
 #include <QDebug>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace
 {
@@ -220,7 +222,8 @@ void wwCellUnderwaterPass( Scene * scene )
 		ust().echo = QStringLiteral( "underwater: off" );
 		return;
 	}
-	if ( !scene || !scene->renderer || scene->selecting || !wwCellHdrActive() || !wwCellLightsWanted( scene )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || ( !native && !scene->renderer ) || scene->selecting || !wwCellHdrActive() || !wwCellLightsWanted( scene )
 		|| wwCellProbePass( scene ) || !wwCellWaterOn() )
 		return;
 	Renderer * r = scene->renderer;
@@ -229,7 +232,9 @@ void wwCellUnderwaterPass( Scene * scene )
 	double row[3][4], eye[3];
 	eyeOf( scene, row, eye );
 	// clip -> view (projectionMatrix is column-major: pm[col][row])
-	const auto & pm = r->globalUniforms->projectionMatrix;
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
+		return;
 	double P[4][4], Pi[4][4];
 	for ( int i = 0; i < 4; i++ )
 		for ( int j = 0; j < 4; j++ )
@@ -261,6 +266,109 @@ void wwCellUnderwaterPass( Scene * scene )
 	// lane PERFFIX3: the pass's GPU time in the pass table (`sub underwater`), from here to every return below
 	PassTime::subBegin( PassTime::UnderwaterSub );
 	struct SubEnd { ~SubEnd() { PassTime::subEnd( PassTime::UnderwaterSub ); } } subEnd;
+
+	if ( WwVkPresent::viewIsNative() ) {
+		float uw[3], hor[3], lo[3], up[3];
+		for ( int c = 0; c < 3; c++ )
+			uw[c] = wwWaterLin( rec.underwater[c] );
+		if ( !wwLookdevWaterSky( hor, lo, up ) )
+			for ( int c = 0; c < 3; c++ )
+				hor[c] = wwWaterLin( rec.reflection[c] );
+		QString redS;
+		const int red = uwRed( &redS );
+		float fogCol[3], mult[3] = { 1.0f, 1.0f, 1.0f };
+		if ( red == 32 ) {
+			for ( int c = 0; c < 3; c++ )
+				fogCol[c] = 0.5f * ( hor[c] + uw[c] );
+		} else {
+			const WwCellLighting * cl = wwCellLightsFor( scene->nifModel );
+			const bool sky = !cl || !cl->interior || cl->showSky;
+			if ( sky )
+				wwLookdevWaterMult( mult );
+			for ( int c = 0; c < 3; c++ )
+				fogCol[c] = uw[c] * mult[c];
+		}
+		int fw = 0, fh = 0;
+		wwCellHdrFrameSize( fw, fh );
+		if ( fw < 1 || fh < 1 )
+			WwVkPresent::viewSize( fw, fh );
+		const int samples = std::max( WwVkPresent::viewSamples(), 1 );
+		if ( fw < 1 || fh < 1 || samples < 2 ) {
+			note( QStringLiteral( "underwater: native vk skipped (size %1x%2, samples %3)" ).arg( fw ).arg( fh ).arg( samples ) );
+			return;
+		}
+		std::string why;
+		WwVkPresent::DepthMaxRun dmr;
+		dmr.w = fw;
+		dmr.h = fh;
+		dmr.samples = samples;
+		unsigned dmTex = 0;
+		if ( !WwVkPresent::depthMaxRun( dmr, dmTex, why ) ) {
+			note( QStringLiteral( "underwater: native depthMax failed (%1)" ).arg( QString::fromStdString( why ) ) );
+			return;
+		}
+		float inv[16];
+		for ( int i = 0; i < 4; i++ )
+			for ( int j = 0; j < 4; j++ )
+				inv[j * 4 + i] = float( Pi[i][j] );
+		float rowsF[12];
+		for ( int i = 0; i < 3; i++ )
+			for ( int j = 0; j < 4; j++ )
+				rowsF[i * 4 + j] = float( row[i][j] );
+		const float vpF[4] = { 0.0f, 0.0f, float( fw ), float( fh ) };
+		const float eyeF[3] = { ex, ey, ez };
+		const float fogF[4] = { rec.uwFogAmount, rec.uwFogNear, rec.uwFogFar, H };
+		const QByteArray lr = lightRed();
+		const int lred = ( lr.contains( "nomeniscus" ) ? 2 : 0 ) | ( lr.contains( "nocolor" ) ? 4 : 0 );
+		float skyH[3], skyL[3], skyU[3];
+		if ( !wwLookdevWaterSky( skyH, skyL, skyU ) )
+			for ( int c = 0; c < 3; c++ )
+				skyH[c] = skyU[c] = wwWaterLin( rec.reflection[c] );
+		float sunTo[3], sunCol[3];
+		wwCellUnderwaterSun( scene, sunTo, sunCol );
+		const float sunCos = std::max( sunTo[2], 0.0f );
+		const float sunF[4] = { sunCol[0], sunCol[1], sunCol[2], sunCos };
+		const float skyF[3] = { 0.5f * ( skyH[0] + skyU[0] ), 0.5f * ( skyH[1] + skyU[1] ), 0.5f * ( skyH[2] + skyU[2] ) };
+		const float menK[2] = { 1.5f, 0.6f };
+		const int lightI = light ? 1 : 0;
+
+		WwVkPresent::UnderRun ur;
+		ur.w = fw;
+		ur.h = fh;
+		ur.depthKey = WwVkPresent::depthMaxDefaultOutKey();
+		ur.depthW = fw;
+		ur.depthH = fh;
+		ur.samples = samples;
+		ur.vp[0] = 0; ur.vp[1] = 0; ur.vp[2] = fw; ur.vp[3] = fh;
+		auto putF = [&]( const char * nm, const void * src, std::size_t bytes ) {
+			for ( const WwVkPresent::FxField & f : WwVkPresent::kT_waterUw )
+				if ( std::strcmp( f.name, nm ) == 0 ) {
+					std::memcpy( ur.loose[0] + f.offset, src, bytes );
+					return;
+				}
+		};
+		putF( "uwSamples", &samples, 4 );
+		putF( "uwInvProj", inv, sizeof( inv ) );
+		putF( "uwRow", rowsF, sizeof( rowsF ) );
+		putF( "uwVp", vpF, sizeof( vpF ) );
+		putF( "uwEye", eyeF, sizeof( eyeF ) );
+		putF( "uwFog", fogF, sizeof( fogF ) );
+		putF( "uwColor", fogCol, sizeof( fogCol ) );
+		putF( "uwTint", uw, sizeof( uw ) );
+		putF( "uwRed", &red, 4 );
+		putF( "uwLight", &lightI, 4 );
+		putF( "uwLightRed", &lred, 4 );
+		putF( "uwSun", sunF, sizeof( sunF ) );
+		putF( "uwSky", skyF, sizeof( skyF ) );
+		putF( "uwClass", &cls, 4 );
+		putF( "uwMenK", menK, sizeof( menK ) );
+		std::memcpy( ur.loose[1], ur.loose[0], sizeof( ur.loose[0] ) );
+		const bool ok = WwVkPresent::underRun( ur, why );
+		ust().cloudsHidden = ez < H;
+		note( ok ? QStringLiteral( "underwater: native vk %1, surface z %2" ).arg( via ).arg( double( H ), 0, 'f', 1 )
+			: QStringLiteral( "underwater: native vk refused (%1)" ).arg( QString::fromStdString( why ) ) );
+		return;
+	}
 
 	const unsigned int depthTex = wwCellHdrDepthMax( scene );
 	auto prog = depthTex ? r->useProgram( "cell_underwater.prog" ) : nullptr;

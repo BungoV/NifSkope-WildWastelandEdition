@@ -12,6 +12,7 @@
  * notes/cloud1/INTERFACE.md. */
 
 #include <QtGlobal>
+#include <cstdint>
 
 enum WwCloudBand { WwCloudLow = 0, WwCloudMid = 1, WwCloudHigh = 2, WwCloudBandCount = 3 };
 
@@ -80,5 +81,7 @@ class Scene;
 /*! Builds the map for this frame if its inputs moved (weather, hour, scroll, tier, camera); idempotent within a frame,
  *  so the sky pass (CLOUD1) and a reader (CLOUD2) may both call it. Needs the GL context current. */
 const WwCloudMap & wwCloudMapUpdate( Scene * scene );
+//! Wave 150D.3B: pure-Vulkan native sharedTarget key of the RGBA8 cloud map (0 when inactive)
+std::uintptr_t wwCloudMapNativeKey();
 
 #endif

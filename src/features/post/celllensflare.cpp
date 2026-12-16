@@ -5,12 +5,15 @@
 #include "wwswitch.h"
 
 #include "features/vkframe/vkpresent.h"	// lane VKPOST2: a deferred tone pass crosses before the flare draws into the view
+#include "features/vkframe/vkobjmesh.h"	// Wave 150D.3B: directTexUpload for native lens-flare sprites
 #include "features/weather/esmweather.h"
+#include "features/weather/precipmath.h"	// Wave 150D.3B: ddsParse / ddsMipBytes
 #include "gl/celllights.h"
 #include "gl/celllooks.h"
 #include "gl/glscene.h"
 #include "gl/lookdevstage.h"
 #include "gl/renderer.h"
+#include "model/nifmodel.h"
 
 #include <QDebug>
 #include <QHash>
@@ -34,6 +37,8 @@ constexpr float kSlack = 10.0f;				// game units a surface may stand before the 
 struct LfState
 {
 	QHash<quint32, WwLens> lens;	// LENS form -> record; a form read and refused maps to no sprites
+	QHash<QString, std::uint64_t> nativeTex;	// Wave 150D.3B: cached directTexUpload handles (keyed by path)
+	std::uint64_t nativeTexGen = 0;
 	int lastLights = 0, lastSprites = 0;
 	bool grabbed = false;
 	QString sunLens;	// lane LIGHTS4: the weather's sun flare (EDID), empty = none
@@ -134,7 +139,8 @@ void wwCellLensFlareGrab( Scene * scene )
 {
 	LfState & s = st();
 	s.grabbed = false;
-	if ( !scene || !flareOn() || !scene->renderer )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || !flareOn() || ( !native && !scene->renderer ) )
 		return;
 	const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
 	const WwLens * sun = nullptr;
@@ -142,6 +148,10 @@ void wwCellLensFlareGrab( Scene * scene )
 	if ( !L || ( !std::any_of( L->lights.cbegin(), L->lights.cend(), []( const WwCellLight & l ) { return l.lens != 0; } )
 	             && !wwLookdevSunLens( sun, sd, sc ) ) )
 		return;
+	if ( native ) {
+		s.grabbed = WwVkPresent::toneFrameDsKey() != 0;
+		return;
+	}
 	s.grabbed = scene->grabEffectDepth();	// the opaque depth (translucent draws write none), viewport-sized
 }
 
@@ -149,7 +159,8 @@ int wwCellLensFlareDraw( Scene * scene )
 {
 	LfState & s = st();
 	s.lastLights = s.lastSprites = 0;
-	if ( !scene || !flareOn() || !scene->renderer )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || !flareOn() || ( !native && !scene->renderer ) )
 		return 0;
 	const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
 	if ( !L )
@@ -157,7 +168,7 @@ int wwCellLensFlareDraw( Scene * scene )
 	WW_SWITCH_STATIC( int, red, wwEnv( "WW_CELL_LENSFLARE_RED" ).trimmed() == "noocclude" ? 1 : 0 );
 	const int redNow = s.grabbed ? red : 1;	// no depth kept: drawn unoccluded rather than read garbage
 
-	Renderer * r = scene->renderer;
+	Renderer * r = native ? nullptr : scene->renderer;
 	const Transform & vt = scene->view;
 	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
 	float cam[3], fwd[3];
@@ -168,9 +179,20 @@ int wwCellLensFlareDraw( Scene * scene )
 		cam[j] = w / sc;
 		fwd[j] = -vt.rotation( 2, j );	// the view looks down its -Z
 	}
-	const auto & pm = r->globalUniforms->projectionMatrix;
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
+		return 0;
 	GLint vp[4] = { 0, 0, 1, 1 };
-	glGetIntegerv( GL_VIEWPORT, vp );
+	if ( native ) {
+		int vw = 0, vh = 0;
+		WwVkPresent::viewSize( vw, vh );
+		vp[0] = 0;
+		vp[1] = 0;
+		vp[2] = vw;
+		vp[3] = vh;
+	} else {
+		glGetIntegerv( GL_VIEWPORT, vp );
+	}
 	if ( vp[2] < 2 || vp[3] < 2 )
 		return 0;
 	const float aspectHW = float( vp[3] ) / float( vp[2] );
@@ -292,6 +314,109 @@ int wwCellLensFlareDraw( Scene * scene )
 	 * tone pass crosses first and GL draws them as before. Each sprite map is named for the twin before its first bind */
 	WW_SWITCH_STATIC( bool, vkRed, wwEnvInt( "WW_VKVIEW_LENS_RED" ) == 1 );
 	std::string vkWhy = vkRed ? "red WW_VKVIEW_LENS_RED=1" : "no deferred tone pass (the view is not on Vulkan, or a GL pass crossed first)";
+	if ( native ) {
+		if ( vkRed || !WwVkPresent::tonePending() )
+			return 0;
+		const std::uint64_t cg = WwVkPresent::directCacheGen();
+		if ( s.nativeTexGen != cg ) {
+			s.nativeTex.clear();
+			s.nativeTexGen = cg;
+		}
+		auto loadNativeSprite = [&]( const QString & path ) -> std::uint64_t {
+			const QString k = lensTexKey( path );
+			auto it = s.nativeTex.constFind( k );
+			if ( it != s.nativeTex.constEnd() )
+				return *it;
+			std::uint64_t handle = 0;
+			QByteArray bytes;
+			if ( scene->nifModel ) {
+				const QByteArray u8 = path.toUtf8();
+				scene->nifModel->getResourceFile( bytes, std::string_view( u8.constData(), size_t( u8.size() ) ) );
+			}
+			WwPrecip::DdsInfo info;
+			if ( !bytes.isEmpty() && WwPrecip::ddsParse( reinterpret_cast<const unsigned char *>( bytes.constData() ), size_t( bytes.size() ), info ) ) {
+				std::uint32_t vkFmt = 0;
+				switch ( info.dxgi ) {
+				case 71: vkFmt = 133u; break;
+				case 72: vkFmt = 134u; break;
+				case 77: vkFmt = 137u; break;
+				case 78: vkFmt = 138u; break;
+				case 98: vkFmt = 145u; break;
+				case 99: vkFmt = 146u; break;
+				default: break;
+				}
+				if ( vkFmt ) {
+					std::vector<WwVkPresent::DirectTexMip> mips;
+					size_t off = info.dataOffset;
+					bool valid = true;
+					for ( int m = 0; m < info.mips; m++ ) {
+						const size_t n = WwPrecip::ddsMipBytes( info.width, info.height, m, info.blockBytes );
+						if ( off + n > size_t( bytes.size() ) ) {
+							valid = false;
+							break;
+						}
+						mips.push_back( { bytes.constData() + off, n, std::max( 1, info.width >> m ), std::max( 1, info.height >> m ) } );
+						off += n;
+					}
+					if ( valid && !mips.empty() ) {
+						std::uint64_t h = 0xcbf29ce484222325ull;
+						const QByteArray ku = k.toUtf8();
+						for ( char ch : ku ) {
+							h ^= std::uint8_t( ch );
+							h *= 0x100000001b3ull;
+						}
+						std::string why;
+						handle = WwVkPresent::directTexUpload(
+							h, vkFmt, info.width, info.height, info.mips, false, mips.data(), mips.size(), nullptr, false, why );
+					}
+				}
+			}
+			s.nativeTex.insert( k, handle );
+			return handle;
+		};
+		static std::vector<float> rows;
+		static std::vector<unsigned> texs;
+		static std::vector<std::uint64_t> dtexs;
+		rows.clear();
+		texs.clear();
+		dtexs.clear();
+		for ( const Pick & p : picks ) {
+			for ( const WwLensSprite & sp : p.lens->sprites ) {
+				float pos[16], col[16], uv[16], lit[16];
+				if ( dtexs.size() >= size_t( WwVkPresent::kFlareMaxSprites ) || !spriteOf( p, sp, pos, col, uv, lit ) )
+					continue;
+				const std::uint64_t dh = loadNativeSprite( texPath( sp.texture ) );
+				if ( !dh )
+					continue;
+				for ( int v = 0; v < 4; v++ )
+					for ( const float * a : { pos, col, uv, lit } )
+						rows.insert( rows.end(), a + v * 4, a + v * 4 + 4 );
+				texs.push_back( 0u );
+				dtexs.push_back( dh );
+			}
+		}
+		if ( dtexs.empty() ) {
+			s.lastLights = int( picks.size() );
+			return 0;
+		}
+		WwVkPresent::FlareRun f;
+		f.n = int( dtexs.size() );
+		f.rows = rows.data();
+		f.tex = texs.data();
+		f.directTex = dtexs.data();
+		std::memcpy( f.proj, &pm[0][0], sizeof( f.proj ) );
+		f.slack = kSlack * sc;
+		f.red = redNow;
+		f.depthKey = s.grabbed ? WwVkPresent::toneFrameDsKey() : 0;
+		std::memcpy( f.vp, vp, sizeof( f.vp ) );
+		if ( WwVkPresent::toneFlareQueue( f, vkWhy ) ) {
+			s.lastLights = int( picks.size() );
+			s.lastSprites = f.n;
+			lensVkSay( true );
+			return f.n;
+		}
+		return 0;
+	}
 	if ( !vkRed && WwVkPresent::tonePending() ) {
 		static std::vector<float> rows;
 		static std::vector<unsigned> texs;

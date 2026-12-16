@@ -3,6 +3,8 @@
 
 #include <QString>
 
+#include <cstdint>
+
 class Matrix4;
 class Scene;
 class Transform;
@@ -107,6 +109,8 @@ bool wwGameTaaWantsSettle();
 
 //! lane VRS1: the last resolve's vectors (RG32F, previous minus current, texture units) and their size; 0 when none
 unsigned wwGameTaaMotionTex( Scene * scene, int & w, int & h );
+//! Wave 150D.3B: native Vulkan sharedTarget key for the last resolve's motion vectors (RG32F).
+std::uintptr_t wwGameTaaMotionNativeKey( Scene * scene, int & w, int & h );
 
 //! One line for the notes / the path log: the last frame's index, n, offsets, or why it did not run.
 QString wwGameTaaEcho();

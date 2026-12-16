@@ -361,14 +361,17 @@ bool lampWork( std::string & why )
 		return false;
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const bool native = view().native;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the lamp cubes) returned " + std::to_string( int( r ) );
@@ -488,9 +491,10 @@ std::string lampRefusal()
 	Gl & g = gl();
 	if ( lampS().broken )
 		return lampS().brokenWhy;
-	if ( !v.ok || !g.ok )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
-	if ( !g.texStorageMem3D )
+	if ( !native && !g.texStorageMem3D )
 		return "no glTexStorageMem3DEXT (the shared cube array)";
 	if ( !v.firstInstance )
 		return "no drawIndirectFirstInstance (the casters' matrices by baseInstance)";
@@ -504,6 +508,7 @@ bool lampRun( const LampRun & t, std::string & why )
 	Lamp & S = lampS();
 	Gl & g = gl();
 	Vk & v = vk();
+	const bool native = view().native;
 	const double t0 = nowMs();
 	auto refuse = [&]( const std::string & w ) {
 		why = w;
@@ -518,13 +523,13 @@ bool lampRun( const LampRun & t, std::string & why )
 	};
 	if ( S.broken )
 		return refuse( S.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = lampRefusal(); !no.empty() )
 		return refuse( no );
 	if ( t.ops.empty() )
 		return true;
-	if ( !t.tex || !t.key || !sharedTargetIs( t.key, t.tex ) )
+	if ( !t.key || ( !native && !t.tex ) || !sharedTargetIs( t.key, native ? 0u : t.tex ) )
 		return refuse( "the lamp target is not a live shared target" );
 	const Shared * sh = sharedFind( t.key );
 	if ( !sh || sh->w != t.face || sh->h != t.face || sh->d != t.layers )
@@ -557,7 +562,7 @@ bool lampRun( const LampRun & t, std::string & why )
 		return refuse( fw );
 	S.pending = false;
 	std::string w;
-	if ( !lampStatic( w ) || !lampSems( w ) )
+	if ( !lampStatic( w ) || ( !native && !lampSems( w ) ) )
 		return breakOff( w );
 	if ( S.fbGen != sharedGen() ) {
 		lampFbsDrop();
@@ -611,11 +616,13 @@ bool lampRun( const LampRun & t, std::string & why )
 		v.vkUpdateDescriptorSets( v.dev, 1, &wr, 0, nullptr );
 		S.setBuf = S.faces.buf;
 	}
-	// GL's pass so far -> the worker -> GL's readers (and GL's alpha-tested casters after it)
+	// GL's pass so far -> the worker -> GL's readers (native: zero GL semaphores)
 	GLuint tex[1] = { GLuint( t.tex ) };
 	GLenum lay[1] = { kLayoutGeneral };
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, 1, tex, lay );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, 1, tex, lay );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -635,7 +642,8 @@ bool lampRun( const LampRun & t, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the pass
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, 1, tex, lay );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, 1, tex, lay );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

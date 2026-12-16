@@ -4,6 +4,7 @@
 #include <QString>
 #include <QVector>
 
+#include <cstdint>
 #include <string_view>
 
 class Node;
@@ -43,5 +44,14 @@ bool wwCellFxResDrawing();
 void wwCellFxResDrawHook( Shape * mesh, const std::string_view & program );
 //! One line for the notes: what the last pass did, or why it did not.
 QString wwCellFxResEcho();
+
+/*! Wave 150D.3B: native Vulkan sharedTarget keys for FXRes soft-effect layer (zero-GL path). */
+struct WwFxResNativeKeys
+{
+	bool valid = false;
+	std::uintptr_t zKey = 0, depthKey = 0, cKey = 0, tKey = 0, covKey = 0;
+	int w = 0, h = 0, scale = 2;
+};
+WwFxResNativeKeys wwCellFxResNativeKeys( Scene * scene );
 
 #endif

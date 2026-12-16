@@ -291,14 +291,17 @@ bool rrWork( std::string & why )
 		return false;
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const bool native = view().native;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	if ( !native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the reflection relight) returned " + std::to_string( int( r ) );
@@ -324,7 +327,8 @@ std::string reflRelightRefusal()
 	reflrelight::Rr & S = reflrelight::rrS();
 	if ( S.broken )
 		return S.brokenWhy;
-	if ( !vk().ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !vk().ok || ( !native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	return std::string();
 }
@@ -357,13 +361,19 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 			+ reflRelightKey( r.rt ) + "\"" );
 	if ( r.tiles.empty() )
 		return true;
+	const bool native = view().native;
 	const Shared * sh = sharedFind( r.atlasKey );
-	if ( !sh || !sh->img || !sh->tex || sh->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || sh->type != 0 )
+	if ( !sh || !sh->img || ( !native && !sh->tex ) || !sh->view || sh->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || sh->type != 0 )
 		return refuse( "the probe atlas is not a shared B10G11R11 2D target" );
 	const GLuint atlasTex = sh->tex;
 	// the G-buffer cubes are read in place: never copied (a copy of 64 x 64 x 6 x 33 x 2 cubes a run)
 	for ( const char * nm : { "rpAlb", "rpNd" } ) {
 		const std::uintptr_t key = std::strcmp( nm, "rpAlb" ) == 0 ? r.albKey : r.ndKey;
+		if ( native ) {
+			if ( !key || !sharedFind( key ) )
+				return refuse( std::string( nm ) + ": not a live native G-buffer cube array" );
+			continue;
+		}
 		const WaterSlot * hit = nullptr;
 		for ( const WaterSlot & c : s.census.inputs )
 			if ( c.name == nm )
@@ -379,7 +389,7 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 	if ( atLayer < 0 || atTile < 0 || atPos < 0 )
 		return breakOff( "the relight table has no rpLayer / rpTile / rpPos" );
 	std::string w;
-	if ( !fxStatic( w ) || !rrStatic( w ) || !rrSems( w ) || !farlod::twinStatic( S.D[k], P, w ) || !farlodrun::twinPoolN( S.D[k], w )
+	if ( !fxStatic( w ) || !rrStatic( w ) || ( !native && !rrSems( w ) ) || !farlod::twinStatic( S.D[k], P, w ) || !farlodrun::twinPoolN( S.D[k], w )
 		|| !rrPipe( k, w ) )
 		return breakOff( w );
 	farlod::WaterDraw & D = S.D[k];
@@ -401,7 +411,7 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 			const WaterUbo & u = *ubos[b];
 			uboHost[b] = !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 );
 		}
-		if ( !csmBuf( D.geo, 1024, true, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the reflection relight's blocks" )
+		if ( !csmBuf( D.geo, 1024, !native, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the reflection relight's blocks" )
 			|| !csmBuf( D.host, kHostBytes * VkDeviceSize( n ), false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the reflection relight's slices" ) )
 			return breakOff( w );
 		std::uint8_t * host = static_cast<std::uint8_t *>( D.host.ptr );
@@ -469,7 +479,29 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 			if ( !nm )
 				return breakOff( "the twin reads an image at b" + std::to_string( b.binding ) + " no census name maps" );
 			const std::uintptr_t key = keyBase + b.binding;
-			if ( b.kind == 2 ) {  // a texel buffer: GL's data store into the twin, or a zero one
+			if ( b.kind == 2 ) {  // a texel buffer: native lookup or GL data store copy
+				if ( native ) {
+					VkBufferView bv = VK_NULL_HANDLE;
+					if ( c && c->bufKey ) {
+						if ( const FcBuf * fb = farTexelBufFind( c->bufKey ); fb && fb->view )
+							bv = fb->view;
+					}
+					if ( !bv ) {
+						RtBuf rb {};
+						std::string rtw;
+						if ( rtBufOf( nm, rb, rtw ) && rb.view )
+							bv = reinterpret_cast<VkBufferView>( rb.view );
+					}
+					if ( !bv ) {
+						const unsigned zeroFmt = std::strcmp( nm, "cellCluster" ) == 0 ? 0x8D82u : 0x8814u;
+						if ( !farTexelBufferNative( key, zeroFmt, 16u, w ) )
+							return refuse( std::string( nm ) + ": " + w );
+						bv = farCards().bufs[key].view;
+					}
+					tv[i] = bv;
+					ty[i] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+					continue;
+				}
 				const bool bound = c && c->tex && c->dataBuf && c->bufBytes > 0;
 				unsigned tb = 0, tt = 0;
 				const unsigned zeroFmt = std::strcmp( nm, "cellCluster" ) == 0 ? 0x8D82u : 0x8814u;  // Buffer<int4>: RGBA32I
@@ -483,10 +515,43 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 				continue;
 			}
 			VkImageView view = VK_NULL_HANDLE;
-			if ( !c || !c->tex ) {
+			if ( native ) {
+				if ( std::strcmp( nm, "rpAlb" ) == 0 && r.albKey ) {
+					if ( const Shared * s = sharedFind( r.albKey ); s && s->view )
+						view = s->view;
+				} else if ( std::strcmp( nm, "rpNd" ) == 0 && r.ndKey ) {
+					if ( const Shared * s = sharedFind( r.ndKey ); s && s->view )
+						view = s->view;
+				}
+				if ( !view && c ) {
+					if ( c->sharedKey ) {
+						if ( const Shared * s = sharedFind( c->sharedKey ); s && s->view )
+							view = s->view;
+					}
+					if ( !view && c->farTwinKey ) {
+						if ( const Shared * s = farTwinFind( c->farTwinKey ); s && s->view )
+							view = s->view;
+					}
+					if ( !view && c->directTexHandle )
+						view = directTexViewOf( c->directTexHandle );
+				}
+				if ( !view ) {
+					RtImg ri {};
+					std::string rtw;
+					if ( rtImgOf( nm, ri, rtw ) && ri.view )
+						view = reinterpret_cast<VkImageView>( ri.view );
+				}
+				if ( !view ) {
+					if ( b.dim == 3 && !( b.arrayed && D.zeroCubeView ) )
+						return refuse( std::string( nm ) + ": an unbound cube input (no zero cube view)" );
+					view = b.dim == 3 ? D.zeroCubeView : b.dim == 2 ? F.d3
+					: b.arrayed ? ( ( std::strcmp( nm, "csmMap" ) == 0 && D.zeroDepth2DArrView ) ? D.zeroDepth2DArrView : F.d2a ) : F.d2;
+				}
+			} else if ( !c || !c->tex ) {
 				if ( b.dim == 3 && !( b.arrayed && D.zeroCubeView ) )
 					return refuse( std::string( nm ) + ": an unbound cube input (no zero cube view)" );
-				view = b.dim == 3 ? D.zeroCubeView : b.dim == 2 ? F.d3 : b.arrayed ? F.d2a : F.d2;
+				view = b.dim == 3 ? D.zeroCubeView : b.dim == 2 ? F.d3
+					: b.arrayed ? ( ( std::strcmp( nm, "csmMap" ) == 0 && D.zeroDepth2DArrView ) ? D.zeroDepth2DArrView : F.d2a ) : F.d2;
 			} else if ( c->tex == atlasTex ) {
 				return refuse( std::string( nm ) + ": samples the atlas it draws into" );
 			} else if ( c->baseLevel != 0 ) {
@@ -543,19 +608,24 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 			}
 		}
 		v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
-		for ( int b = 0; b < 2; b++ )
-			if ( !uboHost[b] )
-				g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), D.geo.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
-					std::intptr_t( std::min<long long>( ubos[b]->size, static_cast<long long>( need[b] ) ) ) );
+		if ( !native ) {
+			for ( int b = 0; b < 2; b++ )
+				if ( !uboHost[b] )
+					g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), D.geo.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
+						std::intptr_t( std::min<long long>( ubos[b]->size, static_cast<long long>( need[b] ) ) ) );
+		}
 		S.cur = k;
-		// GL's work so far signalled (the atlas, the inputs, the copies; each name once) -> the worker's job -> GL waits
-		std::sort( texNames.begin(), texNames.end() );
-		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-		std::sort( bufNames.begin(), bufNames.end() );
-		bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
-		std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-		g.signalSemaphore( S.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
-		g.flush();
+		// GL's work so far signalled (native: zero GL semaphores)
+		std::vector<GLenum> lay;
+		if ( !native ) {
+			std::sort( texNames.begin(), texNames.end() );
+			texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+			std::sort( bufNames.begin(), bufNames.end() );
+			bufNames.erase( std::unique( bufNames.begin(), bufNames.end() ), bufNames.end() );
+			lay.assign( texNames.size(), kLayoutGeneral );
+			g.signalSemaphore( S.glDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+			g.flush();
+		}
 		Worker & W = wk();
 		std::uint64_t want = 0;
 		{
@@ -575,7 +645,8 @@ bool reflRelightRunState( const ReflRelightRun & r, WaterRun & s, std::string & 
 		}
 		if ( !ok )
 			return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the tiles
-		g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+		if ( !native )
+			g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
 		S.pending = true;
 		S.st.crossings++;
 		S.st.copies += copies;

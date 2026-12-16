@@ -434,4 +434,46 @@ bool wwCellSortedMemo();
  *  called per draw after wwCellAoDraw. Red WW_CELL_WATER_PRTP_RED=1: it reads the GI as before. */
 void wwCellGiWaterDraw( Scene * scene, int block, bool cellProgram );
 
+//! Wave 150D.4: Zero-GL native Cell View lighting/DALC/fog/imagespace state & native farTexelBuffer keys
+struct WwCellLightsNative
+{
+	std::uintptr_t lightsBufKey = 0;
+	std::uintptr_t farSlotsBufKey = 0;
+	std::uintptr_t farRecsBufKey = 0;
+	int lightCount = 0;
+	bool cellOn = false;
+	bool cellInterior = false;
+	bool cellHasDir = false;
+	bool cellHasDalc = false;
+	bool cellExtDalc = false;
+	bool cellIsOn = false;
+	bool cellIsLinear = true;
+	bool cellIsLutOn = false;
+	bool cellIsVanCurve = false;
+	float cellIsExposure = 1.0f;
+	float cellIsE = 7.0f;
+	float cellIsAdapted = 0.25f;
+	float cellIsCine[3] = { 1.0f, 1.0f, 1.0f };
+	float cellIsTint[4] = { 0.0f, 1.0f, 1.0f, 1.0f };
+	int cellIsRed = 0;
+	float cellIsWbD[3] = { 0.0f, 0.0f, 0.0f };
+	float cellSunScale = 1.0f;
+	float cellSkyVis = 1.0f;
+	int cellRed = 0;
+	float cellFxEmitK = 0.0f;
+	float cellFxUnlitK = 0.0f;
+	float cellLightPhys[4] = {};
+	float cellLightPhysB[4] = {};
+	float cellDirTo[3] = { 0.0f, 0.0f, 1.0f };
+	float cellDirColor[3] = { 1.0f, 1.0f, 1.0f };
+	float cellDalc[12] = {};
+	float cellCenter[3] = {};
+	bool fogOn = false;
+	float fogUnit = 1.0f;
+	float fogK[24] = {};
+	float fogSun[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+	float fogSunColour[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+};
+bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out );
+
 #endif

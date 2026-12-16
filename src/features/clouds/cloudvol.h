@@ -12,6 +12,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <cstdint>
+
 class Scene;
 
 //! the row: 0 Off / 1 Low / 2 Medium / 3 High / 4 Ultra
@@ -120,5 +122,20 @@ void wwCloudVolFront( Scene * scene );
 /*! lane CLOUD2C: the frames outside the cell HDR frame (single-NIF lookdev): after the scene drew, its opaque depth
  *  (Scene::grabEffectDepth) ends the march and the clouds draw over the geometry they are in front of. */
 void wwCloudVolLookdevFront( Scene * scene );
+
+/*! Wave 150D.3B: native Vulkan sharedTarget keys for volumetric clouds (zero-GL path). */
+struct WwCloudVolNativeKeys
+{
+	bool valid = false;
+	std::uintptr_t shapeKey = 0;   //!< 3D R8 shape noise
+	std::uintptr_t detailKey = 0;  //!< 3D R8 detail noise
+	std::uintptr_t blueKey = 0;    //!< 2D RG8 FAST blue noise
+	std::uintptr_t histColKey = 0; //!< 2D RGBA16F resolved cloud history colour
+	std::uintptr_t histDepKey = 0; //!< 2D RG32F resolved cloud history depth/age
+	int histW = 0, histH = 0;
+};
+WwCloudVolNativeKeys wwCloudVolNativeKeys();
+//! Wave 150D.3B: native Vulkan clouds-in-front pass over the scene using a native shared depth key.
+void wwCloudVolSceneDepthNative( Scene * scene, std::uintptr_t sceneDepthKey, int w, int h );
 
 #endif

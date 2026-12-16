@@ -25,6 +25,8 @@
 
 #include <QString>
 
+#include <cstdint>
+
 class Scene;
 
 //! inside the linear frame, after the opaque scene and the far cards: the particles; returns how many were drawn
@@ -53,5 +55,10 @@ float wwCellRainWetAmount( Scene * scene );
 //! the current program's rainWet uniform; custom porosity from the material (BGSM bCustomPorosity / fPorosityValue)
 void wwCellRainWetUniforms( Scene * scene, float customPorosity, bool useCustom );
 QString wwCellRainWetEcho();
+
+//! Wave 150D.3B: native Vulkan sharedTarget key for the rain cover map (R32F, zero-GL path).
+std::uintptr_t wwCellPrecipRainCoverNativeKey( Scene * scene, float outGrid[4] = nullptr );
+//! Wave 150D.3B: native Vulkan precipitation draw into the active HDR tone frame (zero-GL path).
+int wwCellPrecipDrawNative( Scene * scene, const void * globalUboBytes, const void * shadowUboBytes = nullptr );
 
 #endif // CELLPRECIP_H

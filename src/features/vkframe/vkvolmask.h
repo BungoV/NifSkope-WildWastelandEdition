@@ -16,6 +16,7 @@ struct VolMaskRun
 {
 	int w = 0, h = 0;
 	unsigned gbuf = 0;                     //!< GL RGBA32F 2D (view normal, linear depth), copied into a route-owned twin every run
+	std::uintptr_t gbufKey = 0;            //!< Wave 150D.3C: optional native sharedTarget key for g-buffer (skips GL copy)
 	std::uintptr_t ds = 0, target = 0;     //!< sharedTarget keys: the opaque D24S8, the R32F volMask
 	std::vector<float> shapes;             //!< 12 floats a shape: (centre, type), (size, room), (rotation degrees, 0)
 	float clip[4][4] = {}, row[3][4] = {};  //!< volClip (world -> clip rows), volRow (view -> world rows)

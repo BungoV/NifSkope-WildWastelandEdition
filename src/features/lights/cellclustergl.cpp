@@ -8,11 +8,13 @@ BSD License - see nifskope.h
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 
 #include "cellcluster.h"
+#include "gl/celllights.h"
 #include "gl/cellunits.h"
 #include "gl/celluniform.h"	// lane CELLUNI1
 #include "gl/glscene.h"
 #include "gl/renderer.h"
 #include "features/near/cellbindless.h"     // lane VKOBJ4: WwBl::vkShadeOn
+#include "features/vkframe/vkfarcards.h"    // Wave 150D.2: farTexelBufferSetNative
 #include "features/vkframe/vkobjpipe.h"     // lane VKOBJ4: the cluster lists as stores (objBlTexelFill)
 
 #include <QElapsedTimer>
@@ -240,6 +242,15 @@ bool rebuild( Renderer * r, ClusterGpu & c, Slot & sl, const Key & k, const std:
 	data.insert( data.end(), sl.grid.cells.begin(), sl.grid.cells.end() );
 	data.insert( data.end(), sl.grid.index.begin(), sl.grid.index.end() );
 	data.push_back( 0 );    // a buffer texture must have a store
+	if ( WwVkPresent::viewIsNative() ) {
+		static char sNativeClusterKey = 0;
+		std::string why;
+		WwVkPresent::farTexelBufferSetNative( reinterpret_cast<std::uintptr_t>( &sNativeClusterKey ),
+			data.data(), data.size() * sizeof( std::int32_t ), 0x8235u /* GL_R32I */, why );
+		sl.attached = true;
+		echo( sl.grid, count );
+		return true;
+	}
 	auto fn = r->fn;
 	if ( !sl.tex )
 		fn->glGenTextures( 1, &sl.tex );
@@ -391,4 +402,82 @@ void wwCellClusterUniforms( Scene * scene, const std::vector<float> * texels, in
 QString wwCellClusterEcho()
 {
 	return lastEcho();
+}
+
+bool wwCellClusterNativeUpdate( Scene * scene, WwCellClusterNative & out )
+{
+	out = WwCellClusterNative {};
+	if ( !scene || !scene->nifModel || !settings().on )
+		return false;
+	const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
+	if ( !L || L->lights.isEmpty() )
+		return false;
+	int vw = 0, vh = 0;
+	if ( !WwVkPresent::viewSize( vw, vh ) || vw < 1 || vh < 1 )
+		return false;
+
+	float projArr[16] = {};
+	if ( const FloatVector4 * ap = scene->activeProjection() )
+		std::memcpy( projArr, ap, sizeof( projArr ) );
+	else if ( scene->renderer && scene->renderer->globalUniforms )
+		std::memcpy( projArr, &scene->renderer->globalUniforms->projectionMatrix[0][0], sizeof( projArr ) );
+	else
+		return false;
+	const int vp[4] = { 0, 0, vw, vh };
+
+	std::vector<WwClusterLight> lights;
+	lights.reserve( std::size_t( L->lights.size() ) );
+	const Transform & vt = scene->view;
+	for ( int i = 0; i < L->lights.size(); i++ ) {
+		const WwCellLight & src = L->lights[i];
+		WwClusterLight cl {};
+		const Vector3 pv = vt * Vector3( src.pos[0], src.pos[1], src.pos[2] );
+		cl.pos[0] = pv[0]; cl.pos[1] = pv[1]; cl.pos[2] = pv[2];
+		cl.radius = std::max( src.radius, 1.0f ) * vt.scale;
+		const Vector3 dv = vt.rotation * Vector3( src.dir[0], src.dir[1], src.dir[2] );
+		cl.dir[0] = dv[0]; cl.dir[1] = dv[1]; cl.dir[2] = dv[2];
+		cl.shape = src.shape;
+		cl.cosOuter = src.cosOuter;
+		lights.push_back( cl );
+	}
+	static WwClusterGrid sNativeGrid;
+	static WwClusterScratch sNativeScratch;
+	if ( !wwClusterBuild( projArr, vp, lights, settings().params, sNativeGrid, settings().keep ? &sNativeScratch : nullptr ) )
+		return false;
+
+	std::vector<std::int32_t> data;
+	data.reserve( sNativeGrid.cells.size() + sNativeGrid.index.size() + 1 );
+	data.insert( data.end(), sNativeGrid.cells.begin(), sNativeGrid.cells.end() );
+	data.insert( data.end(), sNativeGrid.index.begin(), sNativeGrid.index.end() );
+	data.push_back( 0 );
+
+	static char sNativeClusterKey = 0;
+	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &sNativeClusterKey );
+	std::string why;
+	if ( !WwVkPresent::farTexelBufferSetNative( key, data.data(), data.size() * sizeof( std::int32_t ), 0x8235u /* GL_R32I */, why ) )
+		return false;
+	out.bufKey = key;
+	out.on = true;
+	out.dims[0] = float( sNativeGrid.tilesX );
+	out.dims[1] = float( sNativeGrid.tilesY );
+	out.dims[2] = float( sNativeGrid.slices );
+	out.dims[3] = float( sNativeGrid.tilePx );
+	out.origin[0] = float( sNativeGrid.vp[0] );
+	out.origin[1] = float( sNativeGrid.vp[1] );
+	out.depth[0] = -vt.scale * vt.rotation( 2, 0 );
+	out.depth[1] = -vt.scale * vt.rotation( 2, 1 );
+	out.depth[2] = -vt.scale * vt.rotation( 2, 2 );
+	out.depth[3] = -vt.translation[2];
+	out.log[0] = sNativeGrid.logNear;
+	out.log[1] = sNativeGrid.sliceScale;
+	out.base = int( sNativeGrid.cells.size() );
+	return true;
+}
+
+std::uintptr_t wwCellClusterNativeUpdate( Scene * scene, bool & outOn )
+{
+	WwCellClusterNative cn {};
+	wwCellClusterNativeUpdate( scene, cn );
+	outOn = cn.on;
+	return cn.bufKey;
 }

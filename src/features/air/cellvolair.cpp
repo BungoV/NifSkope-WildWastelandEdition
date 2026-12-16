@@ -2033,7 +2033,7 @@ static void vaAlSayLine( bool wanted )
 
 static void vaPassInner( Scene * scene, bool run )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return;
 	VaState & s = vs();
 	Renderer * r = scene->renderer;
@@ -4037,7 +4037,7 @@ static int vaAirFlagsOf( Scene * scene, const VaState & s, const VaGpu & g, bool
 
 void wwVolAirUniforms( Scene * scene )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return;
 	VaState & s = vs();
 	if ( s.inPass )
@@ -4201,19 +4201,20 @@ void wwVolAirUniforms( Scene * scene )
 bool wwVolAirShareOf( Scene * scene, WwVolAirShare & o )
 {
 	o = WwVolAirShare();
-	if ( !scene || !scene->renderer )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( !scene || ( !native && !scene->renderer ) )
 		return false;
 	VaState & s = vs();
-	auto it = vaGpus().find( scene->renderer );
+	auto it = vaGpus().find( native ? nullptr : scene->renderer );
 	if ( it == vaGpus().end() )
 		return false;
 	VaGpu & g = it.value();
-	o.on = s.on && g.ready && g.doc == scene->nifModel && g.unitsOk > 0 && g.integ != 0;
+	o.on = s.on && g.ready && g.doc == scene->nifModel && ( native || ( g.unitsOk > 0 && g.integ != 0 ) );
 	if ( !o.on )
 		return false;
 	o.integKey = g.vkKeys.at( VaVkKeys::Integ );
-	o.integTex = g.integ;
-	o.integShared = WwVkPresent::sharedTargetIs( o.integKey, g.integ );
+	o.integTex = native ? 0u : g.integ;
+	o.integShared = WwVkPresent::sharedTargetIs( o.integKey, native ? 0u : g.integ );
 	o.half = g.half;
 	o.texW = g.texW;
 	o.texH = g.texH;
@@ -4427,7 +4428,7 @@ bool vaSkyOnVulkan( Renderer * r, NifSkopeOpenGLContext::Program * prog, VaGpu &
 
 void wwVolAirSkyDraw( Scene * scene, bool probes )
 {
-	if ( !scene || !scene->renderer || scene->selecting )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || scene->selecting )
 		return;
 	VaState & s = vs();
 	if ( s.inPass )
@@ -4697,7 +4698,7 @@ int wwVolPartRed()
 
 bool wwVolPartUniforms( Scene * scene )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return false;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * prog = r->getCurrentProgram();
@@ -4714,7 +4715,7 @@ bool wwVolPartUniforms( Scene * scene )
 
 void wwVolPartMediumUniforms( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !scene->renderer->getCurrentProgram() )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer || !scene->renderer->getCurrentProgram() )
 		return;
 	Renderer * r = scene->renderer;
 	NifSkopeOpenGLContext::Program * prog = r->getCurrentProgram();
@@ -4776,4 +4777,403 @@ QString wwVolPartSummary()
 	const VpState & s = vps();
 	return QStringLiteral( "volpart=%1%2 red=%3" ).arg( s.on ? QStringLiteral( "on" ) : QStringLiteral( "off" ) )
 		.arg( s.pinned ? QStringLiteral( "(pinned)" ) : QString() ).arg( s.red );
+}
+
+WwVolAirNativeKeys wwVolAirNativeKeys( Scene * scene )
+{
+	WwVolAirNativeKeys out;
+	if ( !scene )
+		return out;
+	const VaState & s = vs();
+	auto it = vaGpus().constFind( nullptr );
+	if ( it == vaGpus().constEnd() )
+		return out;
+	const VaGpu & g = *it;
+	if ( !( s.on && g.ready && g.doc == scene->nifModel ) )
+		return out;
+	const std::uintptr_t integK = g.vkKeys.at( VaVkKeys::Integ );
+	if ( !WwVkPresent::sharedTargetIs( integK, 0 ) )
+		return out;
+	out.on = true;
+	out.integKey = integK;
+	out.farClamp = g.tileValid && !( s.red & 2097152 );
+	out.tileKey = out.farClamp && WwVkPresent::sharedTargetIs( g.vkKeys.at( VaVkKeys::Tile ), 0 ) ? g.vkKeys.at( VaVkKeys::Tile ) : 0;
+	out.terrKey = g.terrOn && WwVkPresent::sharedTargetIs( g.vkKeys.at( VaVkKeys::Terr ), 0 ) ? g.vkKeys.at( VaVkKeys::Terr ) : 0;
+	out.rainKey = g.rfTail.on ? wwCloudMapNativeKey() : 0;
+	out.noiseKey = WwVkPresent::sharedTargetIs( g.vkKeys.at( VaVkKeys::Noise ), 0 ) ? g.vkKeys.at( VaVkKeys::Noise ) : 0;
+	out.envHistKey = 0;
+	out.cols = g.cols;
+	out.rows = g.rows;
+	out.slices = g.slices;
+	out.texW = g.texW;
+	out.texH = g.texH;
+	out.texD = g.texD;
+	out.half = g.half;
+	return out;
+}
+
+bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void * shadowUboBytes,
+	std::uintptr_t depthKey, bool run )
+{
+	if ( !scene || !globalUboBytes )
+		return false;
+	VaState & s = vs();
+	VaGpu & g = vaGpus()[nullptr];
+	g.ready = false;
+	if ( !s.on ) {
+		s.last = QStringLiteral( "off" );
+		return false;
+	}
+	if ( !run )
+		return false;
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm || pm[3][3] == 1.0f ) {
+		s.last = QStringLiteral( "refused(orthographic)" );
+		return false;
+	}
+	int W = 0, H = 0;
+	WwVkPresent::toneFrameSize( W, H );
+	if ( W <= 0 || H <= 0 )
+		WwVkPresent::viewSize( W, H );
+	if ( W <= 0 || H <= 0 )
+		return false;
+
+	WwFog fog;
+	const WwCellLighting * L = wwCellLightsWanted( scene ) ? wwCellLightsFor( scene->nifModel ) : nullptr;
+	const bool haveFog = wwLookdevFogNow( fog );
+	if ( !haveFog || !( fog.K[0][0] > 0.0f ) ) {
+		s.last = QStringLiteral( "refused(no fog records)" );
+		return false;
+	}
+	const float apHazeKm = wwAtmoApActive() && wwAtmoFrame().valid ? wwAtmoFrame().haze[0] : 0.0f;
+	VaMedium M = vaFit( fog.K, ( s.red & 32 ) != 0, ( s.red & 128 ) != 0,
+		s.apStackRed ? 0.0f : apHazeKm / kUnitsPerKm );
+	{
+		const WwWeatherRecx & wr = wwWeatherRecx();
+		M.sigma0 = WwRecxWire::volExtinction( M.sigma0, wr.volExtinctionScale );
+		M.farD = WwRecxWire::volViewDistance( M.farD, wr.volViewDistanceM, kUnitsPerKm / 1000.0f );
+		const float unitsPerM = kUnitsPerKm / 1000.0f;
+		M.sigma0 = wwWxOv( WwWx::AirDensity, M.sigma0 * kUnitsPerKm ) / kUnitsPerKm;
+		const float hM = wwWxOv( WwWx::AirHeightScale, M.invH > 0.0f ? 1.0f / ( M.invH * unitsPerM ) : 0.0f );
+		M.invH = hM > 0.0f ? 1.0f / ( hM * unitsPerM ) : 0.0f;
+	}
+	const float nearD = kNearMin;
+	const float farD = std::max( M.farD, kNearMin * 4.0f );
+	const float logRatio = std::log( farD / nearD );
+
+	const Transform & vt = scene->view;
+	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+	float camZw = 0.0f;
+	for ( int j = 0; j < 3; j++ )
+		camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
+	const float fogView[4] = { vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw };
+	const float distScale = 1.0f / sc;
+	const BoundSphere bs = scene->bounds();
+	const float topW = s.sphereTop ? bs.center[2] + bs.radius : vaShapesTop( scene, bs );
+	const float zTop = topW;
+	WW_SWITCH_STATIC( bool, topFallRed, wwEnv( "WW_CELL_AIR_TOPFALL_RED" ).trimmed() == "1" );
+	const float invTopH = topFallRed || ( L && L->interior ) ? 0.0f : 1.0f / ( 0.120f * kUnitsPerKm );
+
+	float medRec[12] = { 0.60f, 1.52f, 3.31f, 2, 2, 2, 1, 1, 1, 0.75f, 0, 1 };
+	if ( L && L->interior )
+		std::copy( L->godRay, L->godRay + 12, medRec );
+	else
+		wwLookdevGodRays( medRec, nullptr );
+	const bool recordHue = ( s.red & 524288 ) != 0 || vaPhaseRecordHue();
+	VaPhase ph = vaPhase( medRec, recordHue );
+	VaLayer G;
+	if ( !( s.red & 16384 ) ) {
+		vaNearShare( fog.K, M, G );
+		vaGround( fog.K, M, L && L->interior, ( s.red & 32768 ) != 0, G );
+		vaKeepStreet( M, G );
+	}
+	const VaGrid grid = vaGridOf( s.grid );
+	const int cols = std::max( 1, ( W + grid.px - 1 ) / grid.px );
+	const int rows = std::max( 1, ( H + grid.px - 1 ) / grid.px );
+	const int slices = grid.slices;
+	const bool half = !s.f32;
+	const std::uintptr_t injectKey = g.vkKeys.at( VaVkKeys::Inject );
+	const std::uintptr_t integKey = g.vkKeys.at( VaVkKeys::Integ );
+	const std::uintptr_t tileKey = g.vkKeys.at( VaVkKeys::Tile );
+
+	std::string why;
+	if ( !WwVkPresent::sharedTargetIs( injectKey, 0 ) || g.texW != cols || g.texH != rows || g.texD != slices || g.half != half ) {
+		if ( !WwVkPresent::sharedTargetNative( injectKey, 1, cols, rows, slices, GL_RGBA32F, why ) ) {
+			s.last = QStringLiteral( "refused(native inject: %1)" ).arg( QString::fromStdString( why ) );
+			return false;
+		}
+		if ( !WwVkPresent::sharedTargetNative( integKey, 1, cols, rows, slices, half ? GL_RGBA16F : GL_RGBA32F, why ) ) {
+			s.last = QStringLiteral( "refused(native integ: %1)" ).arg( QString::fromStdString( why ) );
+			return false;
+		}
+	}
+	const bool haveTile = depthKey != 0 && WwVkPresent::sharedTargetNative( tileKey, 0, cols, rows, 1, GL_RG32F, why );
+
+	float sunDir[3] = { 0, 0, 1 }, sunDiff[4] = { 1, 1, 1, 1 }, sunAmb[4] = {};
+	wwLookdevLight( sunDir, sunDiff, sunAmb );
+	float sunView[3] = {};
+	for ( int i = 0; i < 3; i++ )
+		sunView[i] = vt.rotation( i, 0 ) * sunDir[0] + vt.rotation( i, 1 ) * sunDir[1] + vt.rotation( i, 2 ) * sunDir[2];
+	const float airMedV[4] = { M.sigma0, M.zb, M.invH, zTop };
+	const float airLayerV[4] = { G.w, G.zn, G.invHn, G.s };
+	const float airGroundV[4] = { G.zg, G.invHg, invTopH, vaSunDifRed() ? 0.0f : 1.0f + ph.gi[3] };
+	const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+
+	auto packCommon = [&]( WwVkPresent::FxNativePack & pk, int stage ) {
+		pk.i1( "fogOn", 1 );
+		pk.f4v( "fogK", &fog.K[0][0], 6 );
+		pk.f4( "fogView", fogView[0], fogView[1], fogView[2], fogView[3] );
+		pk.f1( "fogDistScale", distScale );
+		pk.f4( "fogSun", sunView[0], sunView[1], sunView[2], 0.0f );
+		pk.f4( "fogSunColour", sunDiff[0], sunDiff[1], sunDiff[2], 0.0f );
+		pk.f1( "fogUnit", 1.0f );
+		pk.f4( "airMed", airMedV[0], airMedV[1], airMedV[2], airMedV[3] );
+		pk.f4( "airLayer", airLayerV[0], airLayerV[1], airLayerV[2], airLayerV[3] );
+		pk.f4( "airGround", airGroundV[0], airGroundV[1], airGroundV[2], airGroundV[3] );
+		pk.i1( "airSunLayer", s.sunColumn ? 0 : 1 );
+		pk.i1( "airEnvFogHue", s.envHue ? 0 : 1 );
+		pk.i1( "volRed", s.red & ~1 );
+		pk.f4v( "volPhase", &ph.w[0][0], 3 );
+		pk.f4( "volGi", ph.gi[0], ph.gi[1], ph.gi[2], ph.gi[3] );
+		pk.i1( "volStage", stage );
+		pk.i1( "volLayer", 0 );
+		const int dims[3] = { cols, rows, slices };
+		pk.setIv( "volDims", dims, 3 );
+		pk.f2( "volProj", pm[0][0], pm[1][1] );
+		pk.f2( "volProjZ", pm[2][2], pm[3][2] );
+		pk.f4( "volSlices", nearD, logRatio, float( slices ), 1.0f );
+		pk.i1( "volTerms", s.terms );
+		pk.i1( "volCsm", 0 );
+		pk.i1( "volDepthSkip", haveTile ? 1 : 0 );
+		pk.i1( "volGbufZ", 1 );
+		pk.i2( "volGbufSize", W, H );
+		pk.i1( "cellOn", 1 );
+		pk.i1( "cellInterior", L && L->interior ? 1 : 0 );
+		pk.i1( "cellHasDir", 1 );
+		pk.f3( "cellDirColor", sunDiff[0], sunDiff[1], sunDiff[2] );
+		pk.f3( "cellDirTo", sunView[0], sunView[1], sunView[2] );
+		pk.f1( "cellSunScale", wwLookdevSunlightScale() );
+		float dalc[6][3] = {};
+		if ( wwLookdevDalc( dalc ) ) {
+			pk.i1( "cellHasDalc", 1 );
+			float fl[18];
+			for ( int a = 0; a < 6; a++ )
+				for ( int c = 0; c < 3; c++ )
+					fl[a * 3 + c] = dalc[a][c];
+			pk.f3v( "volFlat", fl, 6 );
+		}
+		for ( int k = 0; k < 3; k++ ) {
+			float wv = 0.0f;
+			for ( int j = 0; j < 3; j++ )
+				wv -= vt.rotation( j, k ) * vt.translation[j];
+			pk.f4( "cellRow", vt.rotation( 0, k ) / sc, vt.rotation( 1, k ) / sc, vt.rotation( 2, k ) / sc, wv / sc, k );
+		}
+	};
+
+	if ( haveTile ) {
+		WwVkPresent::AirInjectRun ir;
+		ir.rt = false;
+		ir.wwDefs = WwVkPresent::airInjectKey( false );
+		ir.cols = cols;
+		ir.rows = rows;
+		ir.tileKey = tileKey;
+		ir.native.globalUbo = globalUboBytes;
+		ir.native.globalBytes = WwVkPresent::kFxGlobalBytes;
+		ir.native.shadowUbo = shadowUboBytes;
+		ir.native.shadowBytes = shadowUboBytes ? 256 : 0;
+		ir.native.addImg( "volGbuf", depthKey, 0x2600, 0x2600 );
+		WwVkPresent::WaterRun & wr = WwVkPresent::airInjectScratch();
+		wr = WwVkPresent::WaterRun();
+		std::memset( wr.psLoose, 0, sizeof( wr.psLoose ) );
+		wr.psBytes = WwVkPresent::kT_airinjectPsBytes;
+		WwVkPresent::FxNativePack pk( WwVkPresent::kT_airinjectPs, int( std::size( WwVkPresent::kT_airinjectPs ) ),
+			wr.psLoose, wr.psBytes );
+		packCommon( pk, 0 );
+		g.tileValid = WwVkPresent::airInjectRunState( ir, wr, why );
+	} else {
+		g.tileValid = false;
+	}
+
+	{
+		WwVkPresent::AirTemporalRun tr;
+		tr.rt = false;
+		tr.wwDefs = WwVkPresent::airTemporalKey( false );
+		tr.cols = cols;
+		tr.rows = rows;
+		tr.slices = slices;
+		tr.strata = 0;
+		tr.injectKey = injectKey;
+		tr.far = true;
+		tr.plain = true;
+		tr.base = 0;
+		tr.k0 = 0;
+		tr.k1 = slices;
+		tr.native.globalUbo = globalUboBytes;
+		tr.native.globalBytes = WwVkPresent::kFxGlobalBytes;
+		tr.native.shadowUbo = shadowUboBytes;
+		tr.native.shadowBytes = shadowUboBytes ? 256 : 0;
+		if ( g.tileValid )
+			tr.native.addImg( "volTile", tileKey, 0x2600, 0x2600 );
+		if ( ak.transKey )
+			tr.native.addImg( "atSkyTransTex", ak.transKey );
+		WwVkPresent::WaterRun & wr = WwVkPresent::airTemporalScratch( true, true );
+		wr = WwVkPresent::WaterRun();
+		std::memset( wr.psLoose, 0, sizeof( wr.psLoose ) );
+		wr.psBytes = WwVkPresent::kT_airinjectPsBytes;
+		WwVkPresent::FxNativePack pk( WwVkPresent::kT_airinjectPs, int( std::size( WwVkPresent::kT_airinjectPs ) ),
+			wr.psLoose, wr.psBytes );
+		packCommon( pk, 1 );
+		if ( !WwVkPresent::airTemporalRunState( tr, wr, why ) ) {
+			s.last = QStringLiteral( "refused(native stage1: %1)" ).arg( QString::fromStdString( why ) );
+			return false;
+		}
+	}
+
+	{
+		WwVkPresent::FogIntegRun fi;
+		fi.inject = injectKey;
+		fi.integ = integKey;
+		fi.f32 = !half;
+		fi.grid[0] = { cols, rows, 0, slices };
+		if ( !WwVkPresent::fogIntegRun( fi, why ) ) {
+			s.last = QStringLiteral( "refused(native integ: %1)" ).arg( QString::fromStdString( why ) );
+			return false;
+		}
+	}
+
+	g.cols = cols;
+	g.rows = rows;
+	g.slices = slices;
+	g.texW = cols;
+	g.texH = rows;
+	g.texD = slices;
+	g.farOn = false;
+	g.farCols = g.farRows = g.farSlices = 0;
+	g.half = half;
+	g.near = nearD;
+	g.logRatio = logRatio;
+	std::copy( airMedV, airMedV + 4, g.med );
+	std::copy( airLayerV, airLayerV + 4, g.layer );
+	std::copy( airGroundV, airGroundV + 4, g.ground );
+	for ( int k = 0; k < 3; k++ )
+		std::copy( ph.w[k], ph.w[k] + 4, g.phase[k] );
+	std::copy( ph.gi, ph.gi + 4, g.gi );
+	g.csm = false;
+	g.doc = scene->nifModel;
+	g.ready = true;
+	g.frame++;
+
+	VaPub & pub = vaPub();
+	std::copy( g.med, g.med + 4, pub.med );
+	std::copy( g.layer, g.layer + 4, pub.layer );
+	std::copy( g.ground, g.ground + 2, pub.ground );
+	pub.t.start();
+
+	s.last = QStringLiteral( "on(native,%1x%2x%3)" ).arg( cols ).arg( rows ).arg( slices );
+	return true;
+}
+
+bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool probes )
+{
+	if ( !scene || !globalUboBytes || scene->selecting || probes )
+		return false;
+	VaState & s = vs();
+	if ( s.inPass || !s.on || ( s.red & 1 ) || ( s.red & 65536 ) || !wwLookdevFogWanted( scene ) || !wwCellHdrActive() )
+		return false;
+	auto it = vaGpus().find( nullptr );
+	if ( it == vaGpus().end() )
+		return false;
+	VaGpu & g = *it;
+	if ( !g.ready || g.doc != scene->nifModel )
+		return false;
+	int w = 0, h = 0;
+	WwVkPresent::toneFrameSize( w, h );
+	if ( w <= 0 || h <= 0 )
+		return false;
+
+	WwFog fog;
+	if ( !wwLookdevFogNow( fog ) )
+		return false;
+	const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+	const WwVolAirNativeKeys vk = wwVolAirNativeKeys( scene );
+	if ( !vk.on )
+		return false;
+
+	WwVkPresent::VolSkyRun t;
+	t.w = w;
+	t.h = h;
+	t.vp[0] = 0;
+	t.vp[1] = 0;
+	t.vp[2] = w;
+	t.vp[3] = h;
+	t.overSky = wwCellHdrSkyIn();
+	std::memcpy( t.global, globalUboBytes, sizeof( t.global ) );
+
+	auto setSlot = []( WwVkPresent::FxTex & x, std::uintptr_t key, int type, int sampler ) {
+		x = WwVkPresent::FxTex();
+		x.type = type;
+		x.shared = key;
+		x.sampler = sampler;
+	};
+	setSlot( t.tex[0], ak.apKey, 1, WwVkPresent::kFxLinearClamp );
+	setSlot( t.tex[1], vk.terrKey, 2, WwVkPresent::kFxLinearClamp );
+	setSlot( t.tex[2], vk.rainKey, 0, WwVkPresent::kFxLinearClamp );
+	setSlot( t.tex[3], vk.integKey, 1, WwVkPresent::kFxLinearClamp );
+	setSlot( t.tex[4], vk.tileKey, 0, WwVkPresent::kFxNearestClamp );
+	setSlot( t.tex[5], ak.transKey, 0, WwVkPresent::kFxLinearClamp );
+	setSlot( t.tex[6], vk.noiseKey, 1, WwVkPresent::kFxLinearRepeat );
+
+	const Transform & vt = scene->view;
+	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+	float camZw = 0.0f;
+	for ( int j = 0; j < 3; j++ )
+		camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
+	float sunDir[3] = { 0, 0, 1 }, sunDiff[4] = { 1, 1, 1, 1 }, sunAmb[4] = {};
+	wwLookdevLight( sunDir, sunDiff, sunAmb );
+	float sunView[3] = {};
+	for ( int i = 0; i < 3; i++ )
+		sunView[i] = vt.rotation( i, 0 ) * sunDir[0] + vt.rotation( i, 1 ) * sunDir[1] + vt.rotation( i, 2 ) * sunDir[2];
+
+	WwVkPresent::FxNativePack pk( WwVkPresent::kT_volsky, int( std::size( WwVkPresent::kT_volsky ) ), t.loose );
+	pk.i1( "fogOn", 1 );
+	pk.f4v( "fogK", &fog.K[0][0], 6 );
+	pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw );
+	pk.f1( "fogDistScale", 1.0f / sc );
+	pk.f4( "fogSun", sunView[0], sunView[1], sunView[2], 0.0f );
+	pk.f4( "fogSunColour", sunDiff[0], sunDiff[1], sunDiff[2], 0.0f );
+	pk.f1( "fogUnit", 1.0f );
+	pk.i1( "volOn", 1 );
+	pk.f4( "volRect", 0.0f, 0.0f, 1.0f / float( w ), 1.0f / float( h ) );
+	pk.i1( "volFarClamp", vk.farClamp ? 1 : 0 );
+	pk.f4( "volSlices", g.near, g.logRatio, float( g.slices ), 1.0f );
+	pk.i1( "volProbe", s.probe );
+	pk.i1( "volFogBlend", s.fogBlend );
+	pk.f4( "volFar", g.farStart, g.farLog, float( g.farSlices ), g.farOn ? 1.0f : 0.0f );
+	const float tw = float( std::max( g.texW, 1 ) ), th = float( std::max( g.texH, 1 ) );
+	pk.f4( "volPack", float( g.cols ) / tw, float( g.rows ) / th, float( g.farCols ) / tw, float( g.farRows ) / th );
+	pk.f4( "volPackDims", tw, th, float( std::max( g.texD, 1 ) ), float( g.slices ) );
+	pk.f4( "volAirMed", g.med[0], g.med[1], g.med[2], g.med[3] );
+	pk.f4( "volAirLayer", g.layer[0], g.layer[1], g.layer[2], g.layer[3] );
+	pk.f4( "volAirGround", g.ground[0], g.ground[1], g.ground[2], g.ground[3] );
+	pk.i1( "volAirFlags", vaAirFlagsOf( scene, s, g, false ) );
+	pk.i1( "volSkyMode", 0 );
+	pk.i1( "volSkyOn", 1 );
+	pk.i1( "volSkySea", wwEndlessSeaReach( scene ) > 0.0f && wwEndlessSeaAirFlat() ? 1 : 0 );
+	const WwAtmoFrame & af = wwAtmoFrame();
+	if ( af.valid ) {
+		const float * ray = WwAtmoMath::rayK(), * oz = WwAtmoMath::ozoneK();
+		const WwAtmoMath::HazeOptics & ho = WwAtmoMath::hazeOptics();
+		pk.f1( "atSkyCamR", af.camR );
+		pk.f3( "atRay", ray[0], ray[1], ray[2] );
+		pk.f1( "atMieS", WwAtmoMath::kMieS );
+		pk.f1( "atMieE", WwAtmoMath::kMieE );
+		pk.f3( "atHaze", af.haze[0], af.haze[1], af.haze[2] );
+		pk.f3( "atOzone", oz[0], oz[1], oz[2] );
+		pk.f1( "atG", ho.g );
+		pk.f3( "atHazeAlbedo", ho.albedo[0], ho.albedo[1], ho.albedo[2] );
+		pk.f3( "atHazeSpec", ho.spec[0], ho.spec[1], ho.spec[2] );
+		pk.f1( "atMsOld", 0.0f );
+	}
+	std::string why;
+	return WwVkPresent::volSkyRun( t, why );
 }

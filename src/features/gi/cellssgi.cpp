@@ -285,7 +285,7 @@ bool wwCellSsgiPinned()
 
 bool wwCellSsgiWantsScene( Scene * scene )
 {
-	return scene && scene->renderer && st().on && wwCellLightsWanted( scene ) && wwCellLightsFor( scene->nifModel );
+	return scene && ( scene->renderer || WwVkPresent::viewIsNative() ) && st().on && wwCellLightsWanted( scene ) && wwCellLightsFor( scene->nifModel );
 }
 
 bool wwCellSsgiWantsEmission( Scene * scene )
@@ -301,9 +301,82 @@ const char * wwCellSsgiEcho()
 
 void wwCellSsgiPass( Scene * scene, bool run )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene )
 		return;
 	SsgiState & s = st();
+	if ( WwVkPresent::viewIsNative() ) {
+		SsgiGpu & g = gpus()[nullptr];
+		g.ready = false;
+		if ( !run || !wwCellSsgiWantsScene( scene ) )
+			return;
+		WwCellAoNativeKeys ao;
+		WwCellSsrNativeKeys ssr;
+		if ( !wwCellAoNativeKeys( scene, ao ) || !ao.gbufKey || !wwCellSsrNativeKeys( scene, ssr ) || !ssr.sceneKey )
+			return;
+		const WwCellLighting * cellL = scene->nifModel ? wwCellLightsFor( scene->nifModel ) : nullptr;
+		const float radius = wwSsgiRadius( kRadius, cellL && !wwCellAsOutdoor( cellL ), rtddgiCellReadSpacing( scene ), s.red );
+		const WwSsgiTier tier = wwSsgiTier( s.quality, s.red );
+		const int W = ao.w, H = ao.h;
+		const int ww = wwSsgiWorkDim( W, tier.div ), wh = wwSsgiWorkDim( H, tier.div );
+		const std::uintptr_t finKey = reinterpret_cast<std::uintptr_t>( g.finKey.get() );
+		static int g_ssgiNoiseKey = 0;
+		const std::uintptr_t noiseKey = reinterpret_cast<std::uintptr_t>( &g_ssgiNoiseKey );
+		std::string why;
+		if ( !WwVkPresent::sharedTargetNative( finKey, 0, ww, wh, 1, 0x881Au, why ) )  // GL_RGBA16F
+			return;
+		bool blue = false;
+		if ( !( s.red & 16 ) ) {
+			if ( !WwVkPresent::sharedTargetIs( noiseKey, 0 ) ) {
+				QFile f( QStringLiteral( ":/ssgi/fast_2uges.rg8" ) );
+				if ( f.open( QIODevice::ReadOnly ) ) {
+					const QByteArray b = f.readAll();
+					if ( b.size() == 128 * 8192 * 2
+						&& WwVkPresent::sharedTargetNative( noiseKey, 0, 128, 8192, 1, 0x822Bu, why ) )  // GL_RG8
+						WwVkPresent::sharedUploadNative( noiseKey, b.constData(), std::size_t( b.size() ), 0, 0, false, why );
+				}
+			}
+			blue = WwVkPresent::sharedTargetIs( noiseKey, 0 );
+		}
+		const FloatVector4 * pm = scene->activeProjection();
+		if ( !pm )
+			return;
+		const int emitMode = wwSsgiEmissive( s.red, rtddgiCellEmissiveTraced( scene ) );
+		const bool emisOff = emitMode == WwSsgiEmitOff && ssr.emitKey != 0;
+		WwVkPresent::LightRun t;
+		t.pass = WwVkPresent::LightSsgi;
+		auto shImg = [&]( std::uintptr_t key, unsigned fmt, int iw, int ih, int levels ) {
+			WwVkPresent::LightImage i;
+			i.share = key;
+			i.glFmt = fmt;
+			i.w = iw;
+			i.h = ih;
+			i.levels = levels;
+			t.img.push_back( i );
+			return int( t.img.size() ) - 1;
+		};
+		WwVkPresent::LightDispatch d;
+		d.kernel = WwVkPresent::LightSsgiK;
+		d.t[0] = shImg( ao.gbufKey, 0x8814u, W, H, 1 );
+		d.t[1] = shImg( ssr.sceneKey, 0x8814u, W, H, 1 );
+		d.t[2] = blue ? shImg( noiseKey, 0x822Bu, 128, 8192, 1 ) : -1;
+		d.t[3] = emisOff ? shImg( ssr.emitKey, 0x881Au, W, H, 1 ) : -1;
+		d.out0 = shImg( finKey, 0x881Au, ww, wh, 1 );
+		const float c[3][4] = { { float( W ), float( H ), float( ww ), float( wh ) },
+			{ pm[0][0], pm[1][1], radius, kThickness }, { kSource, kSaturation, 0.0f, 0.0f } };
+		const int i[4] = { tier.slices, tier.steps, g.frame & 63,
+			( blue ? 1 : 0 ) | ( wwSsgiFullBreak( s.red ) ? 2 : 0 ) | ( emisOff ? 4 : 0 ) };
+		std::memcpy( d.pc, c, sizeof( c ) );
+		std::memcpy( d.pc + 112, i, sizeof( i ) );
+		t.d.push_back( d );
+		if ( WwVkPresent::lightRun( t, why ) ) {
+			g.ready = true;
+			g.doc = scene->nifModel;
+			g.frame++;
+		}
+		return;
+	}
+	if ( !scene->renderer )
+		return;
 	Renderer * r = scene->renderer;
 	SsgiGpu & g = gpus()[r];
 	g.ready = false;
@@ -742,6 +815,8 @@ void wwCellSsgiPass( Scene * scene, bool run )
 
 void wwCellSsgiDraw( Scene * scene, bool cellProgram )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return;
 	if ( !scene || !scene->renderer || !cellProgram )
 		return;
 	Renderer * r = scene->renderer;
@@ -776,4 +851,14 @@ void wwCellSsgiDraw( Scene * scene, bool cellProgram )
 void wwCellSsgiSetPath( int frame )
 {
 	st().pathFrame = frame;
+}
+
+std::uintptr_t wwCellSsgiNativeKey( Scene * scene )
+{
+	if ( !WwVkPresent::viewIsNative() || !scene )
+		return 0;
+	const auto it = gpus().constFind( nullptr );
+	if ( it == gpus().constEnd() || !it->ready || it->doc != scene->nifModel )
+		return 0;
+	return reinterpret_cast<std::uintptr_t>( it->finKey.get() );
 }

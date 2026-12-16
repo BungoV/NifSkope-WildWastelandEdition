@@ -164,6 +164,21 @@ void Scene::borrowRenderer( Renderer * shared )
 	rendererBorrowed = true;
 }
 
+void Scene::setPureProjection( const Matrix4 & m )
+{
+	std::memcpy( &( pureProjectionMatrix[0][0] ), m.data(), sizeof( FloatVector4 ) * 4 );
+	hasPureProjection = true;
+}
+
+const FloatVector4 * Scene::activeProjection() const
+{
+	if ( renderer && renderer->globalUniforms )
+		return renderer->globalUniforms->projectionMatrix;
+	if ( hasPureProjection )
+		return pureProjectionMatrix;
+	return nullptr;
+}
+
 void Scene::updateShaders()
 {
 	if ( renderer )

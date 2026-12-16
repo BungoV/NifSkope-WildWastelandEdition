@@ -519,6 +519,10 @@ bool wwCloudFlyBandPin( float & baseM, float & topM )
 void wwCloudFlyPrepare( Scene * scene, const float camKm[3], double secs )
 {
 	FlState & s = cs();
+	if ( WwVkPresent::viewIsNative() ) {
+		s.last = s.tier <= 0 ? QStringLiteral( "off" ) : QStringLiteral( "idle(native-vk)" );
+		return;
+	}
 	if ( !scene || !scene->renderer )
 		return;
 	Renderer * r = scene->renderer;
@@ -667,14 +671,26 @@ void wwCloudFlyPrepare( Scene * scene, const float camKm[3], double secs )
 
 bool wwCloudFlyActive( Renderer * r )
 {
-	if ( cs().tier <= 0 || !r )
+	if ( WwVkPresent::viewIsNative() || cs().tier <= 0 || !r )
 		return false;
 	const auto it = gpus().constFind( r );
 	return it != gpus().constEnd() && it->active;
 }
 
+std::uintptr_t wwCloudFlyNativeKey()
+{
+	return 0;
+}
+
+bool wwCloudFlyNativeActive()
+{
+	return false;
+}
+
 void wwCloudFlyUniforms( Renderer * r, NifSkopeOpenGLContext::Program * prog, int unit )
 {
+	if ( WwVkPresent::viewIsNative() || !r )
+		return;
 	FlGpu & g = gpus()[r];
 	const F::Preset & p = F::preset( cs().tier );
 	auto fn = r->fn;
@@ -695,6 +711,8 @@ void wwCloudFlyUniforms( Renderer * r, NifSkopeOpenGLContext::Program * prog, in
 
 void wwCloudFlyRelease( Renderer * r, int unit )
 {
+	if ( WwVkPresent::viewIsNative() || !r )
+		return;
 	auto fn = r->fn;
 	fn->glActiveTexture( GLenum( GL_TEXTURE0 + unit ) );
 	fn->glBindTexture( GL_TEXTURE_3D, 0 );

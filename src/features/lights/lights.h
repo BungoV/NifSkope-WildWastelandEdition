@@ -6,6 +6,7 @@
 #include <QString>
 #include <QtGlobal>
 
+#include <cstdint>
 #include <vector>
 
 class Scene;
@@ -46,5 +47,8 @@ void wwCellShadowKick( const void * nif );
 //! lane LIVESET1: a section of the document was rebuilt live: every held slot and the lamp store start over
 void wwCellShadowsForget( const void * nif );
 QString wwCellShadowEcho( Scene * scene );
+
+//! Wave 150D.4: Native Vulkan lamp shadow cube-array key (0 when off/unallocated)
+std::uintptr_t wwCellShadowCubeNativeKey( Scene * scene, bool & outOn, float & outTexel );
 
 #endif

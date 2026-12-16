@@ -59,6 +59,9 @@ BSD License - see nifskope.h
 
 #include <QString>
 
+#include <cstddef>
+#include <cstdint>
+
 class Scene;
 
 //! true while this draw receives: the map was built this frame for this view
@@ -80,5 +83,20 @@ void wwSunShadowForget();
  *  penumbra and the air tail rotate by the screen pixel) and offbias (32: Cascade Quality Off on CSM1's spec bias);
  *  old / all = 63. */
 int wwSunShadowStableRed();
+
+//! Wave 150D.4: Zero-GL native sun shadow & shadow-set state + b1 wwShadowFrame UBO pointer
+struct WwSunShadowNative
+{
+	bool csmOn = false;
+	std::uintptr_t csmMapKey = 0;
+	bool ussOn = false;
+	bool ussCsmOn = false;
+	bool ussContactOn = false;
+	std::uintptr_t ussTerrKey = 0;
+	std::uintptr_t ussContactKey = 0;
+	const void * shadowFrameUbo = nullptr;
+	std::size_t shadowFrameBytes = 0;
+};
+bool wwSunShadowNativeState( Scene * scene, WwSunShadowNative & out );
 
 #endif

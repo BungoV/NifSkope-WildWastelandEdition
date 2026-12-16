@@ -9,6 +9,7 @@
 #include "features/shared/cellpasstime.h"
 #include "features/air/cellvolair.h"
 #include "gl/glscene.h"
+#include "features/weather/esmweather.h"	// Wave 150D.3B: WwFog for wwCellPrecipDrawNative
 #include "gl/lookdevstage.h"
 #include "features/weather/precipmath.h"
 #include "features/weather/preciproof.h"	// lane INTSKY1: rain only under open sky in a sunlit interior
@@ -25,6 +26,9 @@
 #include "gl/renderer.h"
 #include "features/shadows/sunshadow.h"
 #include "features/vkframe/vkpresent.h"	// lane VKFAR2 (row L8): the run on the Vulkan view (WW_VKVIEW=1)
+#include "features/vkframe/vkairinject.h"	// Wave 150D.3B: FxNativePack
+#include "features/vkframe/vkobjmesh.h"	// Wave 150D.3B: directTexUpload
+#include "features/sky/atmosphere.h"	// Wave 150D.3B: wwAtmoNativeKeys
 
 #include <QElapsedTimer>
 #include <QJsonArray>
@@ -70,6 +74,8 @@ namespace
 struct PcTex
 {
 	GLuint id = 0;
+	std::uint64_t directHandle = 0;	// Wave 150D.3B: native directTexUpload handle
+	std::uint64_t directGen = 0;
 	int width = 0, height = 0, mips = 0;
 	QString file;	// the file it came from; empty: none found (the soft-dot fallback)
 };
@@ -98,6 +104,7 @@ struct PcState
 	GLuint vaoGpu = 0;	// lane PERFFIX3 D: the GPU field reads no attribute (core profile still needs a bound VAO)
 	GLuint roofTex = 0;	// lane BUGS1102B: the roof map for the GPU field (R32F), uploaded once per map (roofTexGen)
 	long roofTexGen = -1;
+	long roofNativeGen = -1;	// Wave 150D.3B: native sharedTarget roof map gen
 	std::vector<float> buf;
 };
 
@@ -255,6 +262,61 @@ bool loadDds( NifSkopeOpenGLContext::GLFunctions * fn, const QString & path, PcT
 		return false;
 	}
 	t.id = id;
+	t.width = info.width;
+	t.height = info.height;
+	t.mips = info.mips;
+	t.file = path;
+	return true;
+}
+
+//! Wave 150D.3B: pure-Vulkan DDS atlas upload via directTexUpload (zero GL calls)
+bool loadDdsNative( const QString & path, PcTex & t )
+{
+	QFile f( path );
+	if ( !f.open( QIODevice::ReadOnly ) )
+		return false;
+	const QByteArray b = f.readAll();
+	DdsInfo info;
+	if ( !ddsParse( reinterpret_cast<const unsigned char *>( b.constData() ), size_t( b.size() ), info ) )
+		return false;
+	std::uint32_t vkFmt = 0;
+	switch ( info.dxgi ) {
+	case 71: vkFmt = 133u; break;	// VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+	case 72: vkFmt = 134u; break;	// VK_FORMAT_BC1_RGBA_SRGB_BLOCK
+	case 77: vkFmt = 137u; break;	// VK_FORMAT_BC3_UNORM_BLOCK
+	case 78: vkFmt = 138u; break;	// VK_FORMAT_BC3_SRGB_BLOCK
+	case 98: vkFmt = 145u; break;	// VK_FORMAT_BC7_UNORM_BLOCK
+	case 99: vkFmt = 146u; break;	// VK_FORMAT_BC7_SRGB_BLOCK
+	default: return false;
+	}
+	std::vector<WwVkPresent::DirectTexMip> mips;
+	mips.reserve( size_t( info.mips ) );
+	size_t off = info.dataOffset;
+	for ( int m = 0; m < info.mips; m++ ) {
+		const size_t n = ddsMipBytes( info.width, info.height, m, info.blockBytes );
+		if ( off + n > size_t( b.size() ) )
+			return false;
+		WwVkPresent::DirectTexMip dm;
+		dm.data = b.constData() + off;
+		dm.bytes = n;
+		dm.w = std::max( 1, info.width >> m );
+		dm.h = std::max( 1, info.height >> m );
+		mips.push_back( dm );
+		off += n;
+	}
+	std::uint64_t h = 0xcbf29ce484222325ull;
+	const QByteArray pb = path.toUtf8();
+	for ( char ch : pb ) {
+		h ^= std::uint8_t( ch );
+		h *= 0x100000001b3ull;
+	}
+	std::string why;
+	const std::uint64_t handle = WwVkPresent::directTexUpload(
+		h, vkFmt, info.width, info.height, info.mips, false, mips.data(), mips.size(), nullptr, false, why );
+	if ( !handle )
+		return false;
+	t.directHandle = handle;
+	t.directGen = WwVkPresent::directCacheGen();
 	t.width = info.width;
 	t.height = info.height;
 	t.mips = info.mips;
@@ -444,6 +506,7 @@ struct RcState
 	long gen = 0;
 	GLuint tex = 0;
 	long texGen = 0;
+	long nativeGen = 0;	// Wave 150D.3B: native sharedTarget cover map gen
 };
 
 RcState & rc()
@@ -619,7 +682,7 @@ float wwCellRainWetAmount( Scene * scene )
 
 void wwCellRainWetUniforms( Scene * scene, float customPorosity, bool useCustom )
 {
-	if ( !scene || !scene->renderer )
+	if ( WwVkPresent::viewIsNative() || !scene || !scene->renderer )
 		return;
 	NifSkopeOpenGLContext::Program * prog = scene->renderer->getCurrentProgram();
 	if ( !prog || prog->uniLocation( "rainWet" ) < 0 )
@@ -740,6 +803,8 @@ const WwRoofMap & pcRoofFor( Scene * scene )
 
 int wwCellPrecipDraw( Scene * scene )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return 0;
 	PcState & s = st();
 	s.lastDrawn = 0;
 	if ( !wwLookOn( WwLook::Precip ) ) {
@@ -1170,6 +1235,308 @@ int wwCellPrecipDraw( Scene * scene )
 		fn->glDisable( GL_BLEND );
 	if ( wasCull )
 		fn->glEnable( GL_CULL_FACE );
+	s.lastDrawn = drawn;
+	return drawn;
+}
+
+std::uintptr_t wwCellPrecipRainCoverNativeKey( Scene * scene, float outGrid[4] )
+{
+	if ( outGrid )
+		outGrid[0] = outGrid[1] = outGrid[2] = outGrid[3] = 0.0f;
+	if ( !scene )
+		return 0;
+	const float a = wwCellRainWetAmount( scene );
+	RcState & R = rc();
+	if ( !rw().cover || !R.map.valid() || !( a > 0.0f ) )
+		return 0;
+	static char kCoverTag;
+	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &kCoverTag );
+	std::string why;
+	if ( R.nativeGen != R.gen || !WwVkPresent::sharedTargetIs( key, 0 ) ) {
+		std::vector<float> z( R.map.z.size() );
+		std::transform( R.map.z.begin(), R.map.z.end(), z.begin(), wwRoofTexel );
+		if ( !WwVkPresent::sharedTargetNative( key, 0, R.map.nx, R.map.ny, 1, GL_R32F, why )
+			|| !WwVkPresent::sharedUploadNative( key, z.data(), z.size() * sizeof( float ), 0, 0, false, why ) )
+			return 0;
+		R.nativeGen = R.gen;
+	}
+	if ( outGrid ) {
+		outGrid[0] = R.map.x0;
+		outGrid[1] = R.map.y0;
+		outGrid[2] = 1.0f / R.map.cell;
+		outGrid[3] = R.map.cell;
+	}
+	return key;
+}
+
+int wwCellPrecipDrawNative( Scene * scene, const void * globalUboBytes, const void * shadowUboBytes )
+{
+	(void)shadowUboBytes;
+	PcState & s = st();
+	s.lastDrawn = 0;
+	if ( !wwLookOn( WwLook::Precip ) ) {
+		s.echo = QStringLiteral( "precip: off" );
+		return 0;
+	}
+	if ( !scene || !globalUboBytes || !wwCellLightsWanted( scene ) || !wwCellHdrActive() )
+		return 0;
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
+		return 0;
+	int vw = 0, vh = 0;
+	WwVkPresent::toneFrameSize( vw, vh );
+	if ( vw <= 0 || vh <= 0 )
+		return 0;
+	const WwCellLighting * CL = wwCellLightsFor( scene->nifModel );
+	if ( CL && CL->interior && !wwCellSkyLitNow( CL ) ) {
+		s.echo = QStringLiteral( "precip: none (interior)" );
+		return 0;
+	}
+	const bool roofTest = CL && CL->interior && !( wwIntSkyRed() & 16 );
+	const WwRoofMap * roof = roofTest ? &pcRoofFor( scene ) : nullptr;
+	redBits() = redFromEnv();
+
+	quint32 formID = 0;
+	QString edid, owner, dataDir;
+	QStringList files;
+	if ( !wwLookdevWeatherId( formID, edid, owner, files, dataDir ) ) {
+		s.echo = QStringLiteral( "precip: none (no weather)" );
+		return 0;
+	}
+	unsigned flags = 0, thunder = 0;
+	wwLookdevWeatherClass( flags, thunder );
+	quint32 oldID = 0;
+	QString oldEdid, oldOwner;
+	unsigned oldFlags = 0;
+	float pct = 1.0f;
+	const bool leaving = wwLookdevWeatherLeaving( oldID, oldEdid, oldOwner, oldFlags, pct );
+	const QString rk = files.join( QLatin1Char( ';' ) ) + QLatin1Char( '|' ) + dataDir;
+	if ( rk != s.rootsFor ) {
+		s.rootsFor = rk;
+		s.roots = wwRecxRoots( files, dataDir );
+		QStringList tn;
+		wwPrecipLoadTypes( s.roots, tn );
+	}
+	WW_SWITCH_STATIC( int, spgdRed, WwPrecip::spgdRedBits( wwEnv( "WW_PRECIP_SPGD" ).trimmed().toLower().constData(),
+		wwEnv( "WW_PRECIP_SPGD_RED" ).trimmed().toLower().constData() ) );
+	int ptype[2] = { -2, -2 };
+	float pdens[2] = { -1.0f, -1.0f };
+	unsigned pflags[2] = { 0u, 0u };
+	bool pblend = false;
+	float ppct = 1.0f;
+	wwLookdevWeatherPrecip( ptype, pdens, pflags, pblend, ppct );
+	const QString key = QStringLiteral( "%1|%2|%3|%4" ).arg( formID ).arg( leaving ? oldID : 0u ).arg( rk ).arg( spgdRed );
+	if ( key != s.specKey || !s.specAge.isValid() || s.specAge.elapsed() > 500 ) {
+		QStringList notes;
+		s.specCur = layersOf( s.roots, files, formID, edid, owner, flags, ptype[0], double( pdens[0] ), spgdRed, notes );
+		s.specOld = leaving ? layersOf( s.roots, files, oldID, oldEdid, oldOwner, oldFlags, ptype[1], double( pdens[1] ), spgdRed, notes )
+							: QVector<PcLayer>();
+		s.specKey = key;
+		s.specAge.start();
+	}
+	if ( s.specCur.isEmpty() && s.specOld.isEmpty() )
+		return 0;
+
+	const bool gpuRoof = roof != nullptr && roof->valid() && !gpuRoofRedFromEnv();
+	static char kRoofTag;
+	const std::uintptr_t roofKey = reinterpret_cast<std::uintptr_t>( &kRoofTag );
+	if ( gpuRoof && ( s.roofNativeGen != pcRoof().gen || !WwVkPresent::sharedTargetIs( roofKey, 0 ) ) ) {
+		std::string why;
+		std::vector<float> z( roof->z.size() );
+		std::transform( roof->z.begin(), roof->z.end(), z.begin(), wwRoofTexel );
+		if ( WwVkPresent::sharedTargetNative( roofKey, 0, roof->nx, roof->ny, 1, GL_R32F, why )
+			&& WwVkPresent::sharedUploadNative( roofKey, z.data(), z.size() * sizeof( float ), 0, 0, false, why ) )
+			s.roofNativeGen = pcRoof().gen;
+	}
+
+	WW_SWITCH_STATIC( QByteArray, timePin, wwEnv( "WW_CELL_PRECIP_TIME" ).trimmed() );
+	bool okT = false;
+	const double tPin = timePin.toDouble( &okT );
+	s.timePinned = okT;
+	if ( !s.clock.isValid() )
+		s.clock.start();
+	const double t = okT ? tPin : double( s.clock.nsecsElapsed() ) * 1e-9;
+
+	float wvArr[5] = { 0, 0, 0, 0, 0 };
+	double wv[2] = { 0.0, 0.0 };
+	if ( wwLookdevWind( wvArr ) )
+		windVelocity( double( wvArr[0] ), double( wwGameWindAngle( quint8( std::clamp( wvArr[1], 0.0f, 255.0f ) ), wvArr[4] ) ), wv );
+
+	const Transform & vt = scene->view;
+	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+	double cam[3];
+	for ( int j = 0; j < 3; j++ ) {
+		float acc = 0.0f;
+		for ( int k = 0; k < 3; k++ )
+			acc -= vt.rotation( k, j ) * vt.translation[k];
+		cam[j] = double( acc / sc );
+	}
+
+	QVector<const PcLayer *> all;
+	QVector<double> weights;
+	for ( const PcLayer & L : s.specCur ) {
+		all.append( &L );
+		weights.append( blendWeight( false, leaving ? double( pct ) : 1.0 ) );
+	}
+	for ( const PcLayer & L : s.specOld ) {
+		all.append( &L );
+		weights.append( blendWeight( true, double( pct ) ) );
+	}
+
+	const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+	const WwVolAirNativeKeys vk = wwVolAirNativeKeys( scene );
+	WwVolAirShare airShare;
+	const bool airOn = wwVolAirShareOf( scene, airShare );
+	WwFog fog;
+	const bool fogOn = wwLookdevFogNow( fog );
+
+	const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
+	int drawn = 0;
+	for ( int li = 0; li < all.size(); li++ ) {
+		const PcLayer & L = *all.at( li );
+		const TypeInfo & ti = typeInfo( L.spec.type );
+		const double dens = L.spec.densityM3();
+		const Box nb = nearBox( dens ), fb = farBox( dens, nb );
+		const int cols = std::max( 1, L.spec.cols ), rows = std::max( 1, L.spec.rows );
+		Layer field = L.field;
+		prepare( field );
+
+		PcTex & tx = s.tex[L.spec.texture];
+		if ( ( !tx.directHandle || tx.directGen != cacheGen ) && tx.file != QLatin1String( "-" ) ) {
+			const QString path = findTexture( s.roots, L.spec.texture );
+			if ( path.isEmpty() || !loadDdsNative( path, tx ) )
+				tx.file = QStringLiteral( "-" );
+		}
+		const bool hasTex = tx.directHandle != 0;
+		const bool ownAtlas = texKey( L.spec.texture ) == texKey( QLatin1String( ti.texture ) );
+		const float cellPx = hasTex ? float( tx.width ) / float( cols ) : 1.0f;
+		const float maxLod = hasTex ? std::min( float( tx.mips - 1 ), ownAtlas ? float( ti.maxMip )
+			: std::max( 0.0f, std::log2( cellPx / 16.0f ) ) ) : 0.0f;
+		const float oneLod = hasTex ? std::min( float( tx.mips - 1 ), std::max( 0.0f, std::log2( cellPx ) ) ) : 0.0f;
+
+		for ( int tier = 0; tier < 2; tier++ ) {
+			const Box & b = tier ? fb : nb;
+			const long n = drawCount( b.count, weights.at( li ) );
+			if ( n <= 0 )
+				continue;
+			const GpuRun g = gpuRun( field, b, tier != 0, t, cam, wv, n );
+			WwVkPresent::PrecipRun pr;
+			pr.w = vw;
+			pr.h = vh;
+			pr.vp[0] = 0;
+			pr.vp[1] = 0;
+			pr.vp[2] = vw;
+			pr.vp[3] = vh;
+			pr.first = 0;
+			pr.n = int( n );
+			pr.lit = false;
+			pr.fogged = airOn || fogOn;
+			pr.roofOn = gpuRoof;
+			pr.look = false;
+			pr.global = globalUboBytes;
+			if ( gpuRoof ) {
+				pr.tex[0].type = 0;
+				pr.tex[0].shared = roofKey;
+				pr.tex[0].sampler = WwVkPresent::kFxNearestClamp;
+			}
+			if ( hasTex ) {
+				pr.tex[1].type = 0;
+				pr.tex[1].directTexHandle = tx.directHandle;
+				pr.tex[1].sampler = tx.mips > 1 ? WwVkPresent::kFxMipClamp : WwVkPresent::kFxLinearClamp;
+			}
+			pr.tex[2].type = 1;
+			pr.tex[2].shared = ak.apKey;
+			pr.tex[2].sampler = WwVkPresent::kFxLinearClamp;
+			pr.tex[3].type = 1;
+			pr.tex[3].shared = vk.integKey;
+			pr.tex[3].sampler = WwVkPresent::kFxLinearClamp;
+			pr.tex[4].type = 0;
+			pr.tex[4].shared = vk.tileKey;
+			pr.tex[4].sampler = WwVkPresent::kFxNearestClamp;
+			pr.tex[5].type = 2;
+			pr.tex[5].shared = vk.terrKey;
+			pr.tex[5].sampler = WwVkPresent::kFxLinearClamp;
+			pr.tex[6].type = 0;
+			pr.tex[6].shared = vk.rainKey;
+			pr.tex[6].sampler = WwVkPresent::kFxLinearClamp;
+
+			WwVkPresent::FxNativePack cs( WwVkPresent::kT_precipcs, int( std::size( WwVkPresent::kT_precipcs ) ), pr.cs );
+			float offZ[16], fallU[16], halfU[16];
+			for ( int k = 0; k < 16; k++ ) {
+				offZ[k] = float( g.offZ[k] );
+				fallU[k] = float( g.fallU[k] );
+				halfU[k] = float( g.halfU[k] );
+			}
+			cs.i1( "pcSeedS", int( g.seedS ) );
+			cs.f1( "pcL", float( g.L ) );
+			cs.f1( "pcInner", float( g.inner ) );
+			cs.f1( "pcThin", float( g.thin ) );
+			cs.f2( "pcOffXY", float( g.offXY[0] ), float( g.offXY[1] ) );
+			cs.f1v( "pcOffZ", offZ, 16 );
+			cs.i1( "pcNCand", g.nCand );
+			cs.i1( "pcBest", g.best );
+			cs.i1v( "pcCand", g.cand, 16 );
+			cs.f1v( "pcFallU", fallU, 16 );
+			cs.f1v( "pcHalfU", halfU, 16 );
+			cs.f2( "pcWind", float( g.wind[0] ), float( g.wind[1] ) );
+			cs.f1( "pcSway", float( g.sway ) );
+			cs.f1( "pcSpin", float( g.spin ) );
+			cs.f1( "pcT", float( t ) );
+			cs.i1( "pcCols", cols );
+			cs.i1( "pcCells", std::max( 1, cols * rows ) );
+			cs.f2( "pcCellUv", 1.0f / float( cols ), 1.0f / float( rows ) );
+			cs.i1( "pcRoofOn", gpuRoof ? 1 : 0 );
+			if ( gpuRoof ) {
+				float rcam[3];
+				wwRoofCam( *roof, cam, rcam );
+				cs.f3( "pcRoofCam", rcam[0], rcam[1], rcam[2] );
+				cs.f1( "pcRoofInv", 1.0f / roof->cell );
+			}
+			for ( int j = 0; j < 3; j++ )
+				cs.f4( "pcRow", vt.rotation( j, 0 ) * sc, vt.rotation( j, 1 ) * sc, vt.rotation( j, 2 ) * sc, vt.translation[j], j );
+			cs.m4( "pcProj", &pm[0][0] );
+			cs.f1( "pcFocal", pm[1][1] * 0.5f * float( vh ) );
+			cs.f1( "pcMinPx", 0.75f );
+			cs.f1( "pcShutter", float( kShutter ) );
+			cs.f4( "pcAtlas", 1.0f / float( cols ), 1.0f / float( rows ), maxLod, oneLod );
+			cs.f2( "pcInset", hasTex ? 0.5f * std::exp2( maxLod ) / float( tx.width ) : 0.0f,
+				hasTex ? 0.5f * std::exp2( maxLod ) / float( tx.height ) : 0.0f );
+			cs.i1( "pcFar", tier ? 1 : 0 );
+			cs.i1( "pcHasTex", hasTex ? 1 : 0 );
+			cs.f4( "pcViewport", 0.0f, 0.0f, float( vw ), float( vh ) );
+			if ( fogOn ) {
+				cs.i1( "fogOn", 1 );
+				cs.f4v( "fogK", &fog.K[0][0], 6 );
+				cs.f1( "fogDistScale", 1.0f / sc );
+				cs.f1( "fogUnit", 1.0f );
+			}
+			if ( airOn ) {
+				cs.i1( "volOn", 1 );
+				cs.f4( "volRect", 0.0f, 0.0f, 1.0f / float( vw ), 1.0f / float( vh ) );
+				cs.i1( "volFarClamp", airShare.volFarClamp ? 1 : 0 );
+				cs.f4( "volSlices", airShare.volSlices[0], airShare.volSlices[1], airShare.volSlices[2], airShare.volSlices[3] );
+				cs.i1( "volProbe", airShare.volProbe );
+				cs.i1( "volFogBlend", airShare.volFogBlend );
+				cs.f4( "volFar", airShare.volFar[0], airShare.volFar[1], airShare.volFar[2], airShare.volFar[3] );
+				cs.f4( "volPack", airShare.volPack[0], airShare.volPack[1], airShare.volPack[2], airShare.volPack[3] );
+				cs.f4( "volPackDims", airShare.volPackDims[0], airShare.volPackDims[1], airShare.volPackDims[2], airShare.volPackDims[3] );
+				cs.f4( "volAirMed", airShare.volAirMed[0], airShare.volAirMed[1], airShare.volAirMed[2], airShare.volAirMed[3] );
+				cs.f4( "volAirLayer", airShare.volAirLayer[0], airShare.volAirLayer[1], airShare.volAirLayer[2], airShare.volAirLayer[3] );
+				cs.f4( "volAirGround", airShare.volAirGround[0], airShare.volAirGround[1], airShare.volAirGround[2], airShare.volAirGround[3] );
+				cs.i1( "volAirFlags", airShare.volAirFlags );
+			}
+
+			WwVkPresent::FxNativePack ps( WwVkPresent::kT_precipps, int( std::size( WwVkPresent::kT_precipps ) ), pr.ps );
+			ps.i1( "pcHasTex", hasTex ? 1 : 0 );
+			ps.i1( "pcFar", tier ? 1 : 0 );
+			ps.f4( "pcAtlas", 1.0f / float( cols ), 1.0f / float( rows ), maxLod, oneLod );
+			ps.f2( "pcNear", 8.0f * sc, 40.0f * sc );
+
+			std::string why;
+			if ( WwVkPresent::precipRun( pr, why ) )
+				drawn += int( n );
+		}
+	}
 	s.lastDrawn = drawn;
 	return drawn;
 }

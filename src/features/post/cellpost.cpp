@@ -660,7 +660,8 @@ void postApply( Scene * scene, bool linear )
 	const bool linRan = !linear && s.linRan;	// the linear stage already took the depth of field and motion blur
 	if ( !linear )
 		s.linRan = false;
-	if ( linear && ( !s.lin || ( !s.dof && !s.mb ) || !scene || !scene->renderer || scene->selecting ) )
+	const bool native = WwVkPresent::viewIsNative();
+	if ( linear && ( native || !s.lin || ( !s.dof && !s.mb ) || !scene || !scene->renderer || scene->selecting ) )
 		return;
 	const bool wantDof = s.dof && !linRan, wantMb = s.mb && !linRan, wantOb = s.ob && !linear;
 	if ( !linear ) {
@@ -671,13 +672,15 @@ void postApply( Scene * scene, bool linear )
 		if ( !s.ob )
 			s.lastOb = QStringLiteral( "off" );
 	}
-	if ( ( !wantDof && !wantMb && !wantOb ) || !scene || !scene->renderer || scene->selecting )
+	if ( ( !wantDof && !wantMb && !wantOb ) || !scene || ( !native && !scene->renderer ) || scene->selecting )
 		return;
 	if ( wantOb )
 		wwTaaInputsRequest();	// lane POSTFX1: the object vectors of the NEXT frame (the inputs ran before this pass)
-	Renderer * r = scene->renderer;
-	auto fn = r->fn;
-	while ( fn->glGetError() != GL_NO_ERROR ) {
+	Renderer * r = native ? nullptr : scene->renderer;
+	auto fn = r ? r->fn : nullptr;
+	if ( fn ) {
+		while ( fn->glGetError() != GL_NO_ERROR ) {
+		}
 	}
 
 	// this frame's index and time, taken once a frame (by the linear stage when it ran)
@@ -705,15 +708,27 @@ void postApply( Scene * scene, bool linear )
 	const QString where = linear ? QStringLiteral( " in the linear frame" ) : QString();
 
 	GLint prevDraw = 0, prevRead = 0, vp[4] = { 0, 0, 1, 1 };
-	fn->glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw );
-	fn->glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &prevRead );
-	fn->glGetIntegerv( GL_VIEWPORT, vp );
+	if ( native ) {
+		int vw = 0, vh = 0;
+		WwVkPresent::viewSize( vw, vh );
+		vp[0] = 0;
+		vp[1] = 0;
+		vp[2] = vw;
+		vp[3] = vh;
+	} else {
+		fn->glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw );
+		fn->glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &prevRead );
+		fn->glGetIntegerv( GL_VIEWPORT, vp );
+	}
 	const int W = vp[2], H = vp[3];
 	if ( W < 2 || H < 2 )
 		return;
 
 	// the camera: the projection as uploaded (column-major), near and far from its depth row
-	const float * P = &( r->globalUniforms->projectionMatrix[0][0] );
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
+		return;
+	const float * P = &( pm[0][0] );
 	const bool perspective = P[11] < -0.5f && std::fabs( P[15] ) < 1e-6f;
 	float zNear = 0.0f, zFar = 0.0f;
 	if ( perspective ) {
@@ -882,15 +897,26 @@ void postApply( Scene * scene, bool linear )
 	// lane POSTFX1: the object blur's verdict: this frame's object vectors and the camera they were drawn with
 	bool runOb = false;
 	GLuint obVel = 0, obMask = 0;
+	std::uintptr_t obVelKey = 0, obMaskKey = 0;
 	float obReproj[16] = {};
 	float obJx = 0.0f, obJy = 0.0f;
 	if ( wantOb ) {
 		int vw = 0, vh = 0, mw = 0, mh = 0;
-		obVel = wwTaaInputsVelocityTex( scene, vw, vh );
-		obMask = wwTaaInputsMaskTex( scene, mw, mh );
+		if ( native ) {
+			const WwTaaInputsNativeKeys nk = wwTaaInputsNativeKeys( scene );
+			if ( nk.valid ) {
+				obVelKey = nk.velKey;
+				obMaskKey = nk.maskKey;
+				vw = mw = nk.w;
+				vh = mh = nk.h;
+			}
+		} else {
+			obVel = wwTaaInputsVelocityTex( scene, vw, vh );
+			obMask = wwTaaInputsMaskTex( scene, mw, mh );
+		}
 		if ( !perspective ) {
 			noteOb( s, QStringLiteral( "refused (an orthographic view)" ), QStringLiteral( "ortho" ) );
-		} else if ( !obVel || !obMask || !wwTaaInputsCamera( scene, obReproj, obJx, obJy ) ) {
+		} else if ( ( native ? ( !obVelKey || !obMaskKey ) : ( !obVel || !obMask ) ) || !wwTaaInputsCamera( scene, obReproj, obJx, obJy ) ) {
 			noteOb( s, QStringLiteral( "waiting (no object vectors this frame)" ), QStringLiteral( "waiting" ) );
 		} else if ( vw != W || vh != H || mw != W || mh != H ) {
 			noteOb( s, QStringLiteral( "refused (vectors %1x%2, frame %3x%4)" ).arg( vw ).arg( vh ).arg( W ).arg( H ),
@@ -904,6 +930,58 @@ void postApply( Scene * scene, bool linear )
 	}
 	if ( !runDof && !runMb && !runOb )
 		return;
+	if ( native ) {
+		WW_SWITCH_STATIC( bool, vkRed, wwEnvInt( "WW_VKVIEW_POST_RED" ) == 1 );
+		if ( vkRed || !WwVkPresent::tonePending() )
+			return;
+		WwVkPresent::PostRun p;
+		p.w = W;
+		p.h = H;
+		for ( int k = 0; k < 4; k++ )
+			p.vp[k] = vp[k];
+		p.dof = runDof;
+		p.lens = runLens;
+		p.mb = runMb;
+		p.ob = runOb;
+		p.fuse = !s.redFuse;
+		p.radius = radius;
+		p.row = s.redBlurRow ? ( radius < kBlurMaxRadius ? radius : radius - 2 ) : radius - 1;
+		FloatVector4 dcs[4] = { dc0, dc1, dc2, dc3 };
+		for ( int k = 0; k < 4; k++ ) {
+			for ( int c = 0; c < 4; c++ ) {
+				p.dc[k][c] = dcs[k][c];
+				p.lz[c] = lz[c];
+				p.lensP[c] = lensP[c];
+				p.lensQ[c] = lensQ[c];
+				p.mc[0][c] = mc0[c];
+				p.mc[1][c] = mc1[c];
+			}
+		}
+		p.farOnly = farOnly ? 1 : 0;
+		p.dofRed = s.redNoCoc ? 1 : 0;
+		const Matrix4 rp = toMatrix4( reproj ), op = Matrix4( obReproj );
+		std::memcpy( p.reproj, rp.data(), sizeof( p.reproj ) );
+		p.jitter[0] = s.redNoJitter ? 0.0f : jitX;
+		p.jitter[1] = s.redNoJitter ? 0.0f : jitY;
+		p.noVelocity = s.redNoVelocity;
+		p.obVelKey = obVelKey;
+		p.obMaskKey = obMaskKey;
+		std::memcpy( p.obReproj, op.data(), sizeof( p.obReproj ) );
+		p.obJitter[0] = obJx;
+		p.obJitter[1] = obJy;
+		p.shutter = kObShutter;
+		p.maxPx = kObMaxPx;
+		p.tile = kObTile;
+		p.samples = kObSamples;
+		p.objRed = s.redObCamera ? 1 : 0;
+		p.zNear = zNear;
+		p.zFar = zFar;
+		p.seed = float( frame % 8 ) * 0.125f;
+		std::string vkWhy;
+		if ( WwVkPresent::tonePostQueue( p, vkWhy ) )
+			postVkSay( true, runDof, runLens, runMb, runOb );
+		return;
+	}
 
 	// the frame's depth format: the depth goes over by a blit, which needs the same format both sides
 	GLint depthBits = 0, stencilBits = 0, compType = 0;

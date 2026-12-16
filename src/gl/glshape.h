@@ -294,9 +294,11 @@ protected:
 	mutable NifSkopeOpenGLContext::ShapeDataHash	dataHash;
 
 public:
+	mutable std::uint64_t wwDataGen = 0u;
 	inline void clearHash()
 	{
 		dataHash.attrMask = 0;
+		++wwDataGen;
 	}
 	//! lane FARHOLE2: the far mask changed (cellfarhide.h); the next transform takes the arrays again
 	inline void wwRefreshData()

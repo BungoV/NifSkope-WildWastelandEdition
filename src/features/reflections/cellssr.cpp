@@ -18,6 +18,7 @@ BSD License - see nifskope.h
 #include "features/exposure/cellhdr.h"	// lane FRAMEFMT1: the frame's colour format for the previous-frame copy
 #include "features/vkframe/vkpresent.h"	// lane VKLIGHT2: the full-screen stages on the present device
 #include "features/vkframe/vkwater.h"	// lane VKWATER4: the water ray pass's depth twin
+extern bool wwVkCellRenderSsrScene( Scene * scene, std::uintptr_t sceneKey, std::uintptr_t depthKey, int w, int h, std::string & why );
 #include "features/water/cellwater.h"
 #include "gl/celllooks.h"	// lane WATERREFL1: the Water reflections row picks the water march's twin
 #include "gl/glnode.h"
@@ -356,7 +357,7 @@ void wwCellSsrExteriorSetOn( bool on )
 
 bool wwCellSsrWantsTargets( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !wwCellLightsWanted( scene ) )
+	if ( !scene || ( !WwVkPresent::viewIsNative() && !scene->renderer ) || !wwCellLightsWanted( scene ) )
 		return false;
 	const SsrState & s = ssr();
 	const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
@@ -379,8 +380,44 @@ bool wwCellSsrFlagged()
 	return ssr().flagged;
 }
 
+static int g_ssrNatTags[10] = {};
+static WwCellSsrNativeKeys g_ssrNatKeys;
+static const void * g_ssrNatDoc = nullptr;
+
 void wwCellSsrKeepFrame( Scene * scene, unsigned int hdrFbo, int w, int h )
 {
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !ssrPrevOn() || !scene || w <= 0 || h <= 0 )
+			return;
+		SsrGpu & g = ssrGpus()[nullptr];
+		if ( !ssr().on && !g.waterPart && !( !wwCellReflPrevRed() && wwCellSsgiWantsScene( scene ) ) )
+			return;
+		const std::uintptr_t srcKey = WwVkPresent::toneFrameColorKey();
+		if ( !srcKey )
+			return;
+		const std::uintptr_t kPrev = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[0] );
+		std::string why;
+		if ( !WwVkPresent::sharedTargetNative( kPrev, 0, w, h, 1, 0x881Au, why )
+			|| !WwVkPresent::sharedCopyOrResolveNative( srcKey, kPrev, false, why ) )
+			return;
+		g.prev.w = w;
+		g.prev.h = h;
+		const Transform & vt = scene->view;
+		for ( int j = 0; j < 3; j++ ) {
+			for ( int k = 0; k < 3; k++ )
+				g.prevRot[j * 3 + k] = vt.rotation( j, k );
+			g.prevT[j] = vt.translation[j];
+		}
+		g.prevSc = vt.scale != 0.0f ? vt.scale : 1.0f;
+		if ( const FloatVector4 * pm = scene->activeProjection() ) {
+			g.prevP00 = pm[0][0];
+			g.prevP11 = pm[1][1];
+		}
+		g.prevValid = true;
+		g.prevDoc = scene->nifModel;
+		g_ssrNatKeys.prevKey = kPrev;
+		return;
+	}
 	if ( !ssrPrevOn() || !scene || !scene->renderer || !hdrFbo || w <= 0 || h <= 0 )
 		return;
 	Renderer * r = scene->renderer;
@@ -421,9 +458,119 @@ void wwCellSsrKeepFrame( Scene * scene, unsigned int hdrFbo, int w, int h )
 
 void wwCellSsrPass( Scene * scene, bool run )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene )
 		return;
 	SsrState & s = ssr();
+	if ( WwVkPresent::viewIsNative() ) {
+		SsrGpu & g = ssrGpus()[nullptr];
+		g.ready = false;
+		g.sceneReady = false;
+		g.waterPart = false;
+		g_ssrNatKeys.sceneKey = g_ssrNatKeys.emitKey = g_ssrNatKeys.rawKey = g_ssrNatKeys.finKey = 0;
+		g_ssrNatDoc = nullptr;
+		if ( !run || !wwCellLightsWanted( scene ) )
+			return;
+		const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
+		WwCellAoNativeKeys ao;
+		const bool aoHave = L && wwCellAoNativeKeys( scene, ao );
+		const WwSsrVerdictIn vin = ssrVerdictIn( s, L, wwCellWaterSsrWanted( scene ), aoHave );
+		const bool waterSsr = wwSsrWaterPart( vin );
+		const int verdict = wwSsrVerdict( vin );
+		const bool passOn = verdict == 4 || verdict == 5 || verdict == 6;
+		const bool sceneOnly = !passOn && L && wwCellSsgiWantsScene( scene ) && aoHave;
+		if ( !passOn && !sceneOnly )
+			return;
+		g.waterOnly = wwSsrWaterOnly( vin );
+		g.waterPart = waterSsr && passOn;
+		g.haveWater = false;
+		const int W = ao.w, H = ao.h;
+		const int hw = std::max( ( W + 1 ) / 2, 1 ), hh = std::max( ( H + 1 ) / 2, 1 );
+		const std::uintptr_t kPrev = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[0] );
+		const std::uintptr_t kAtlas = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[1] );
+		const std::uintptr_t kScene = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[2] );
+		const std::uintptr_t kWray = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[3] );
+		const std::uintptr_t kRay = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[4] );
+		const std::uintptr_t kRaw = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[5] );
+		const std::uintptr_t kAcross = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[6] );
+		const std::uintptr_t kFin = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[7] );
+		std::string why;
+		// ssr_vk.hlsl writes rgba32f storage images (LightBindingsVk.hlsli default): match exact VK_FORMAT_R32G32B32A32_SFLOAT!
+		if ( !WwVkPresent::sharedTargetNative( kScene, 0, W, H, 1, 0x8814u, why )
+			|| !WwVkPresent::sharedTargetNative( kWray, 0, W, H, 1, 0x8814u, why )
+			|| !WwVkPresent::sharedTargetNative( kRay, 0, hw, hh, 1, 0x8814u, why )
+			|| !WwVkPresent::sharedTargetNative( kRaw, 0, hw, hh, 1, 0x8814u, why )
+			|| !WwVkPresent::sharedTargetNative( kAcross, 0, hw, hh, 1, 0x8814u, why )
+			|| !WwVkPresent::sharedTargetNative( kFin, 0, hw, hh, 1, 0x8814u, why ) )
+			return;
+		// Always build linear kScene (rgb = linear lit scene, a = per-material cellSsrMat flag) via z-reused probe 60 pass
+		if ( !ao.depthKey || !wwVkCellRenderSsrScene( scene, kScene, ao.depthKey, W, H, why ) )
+			return;
+		float p00 = 1.0f, p11 = 1.0f, farZ = 100000.0f;
+		if ( const FloatVector4 * pm = scene->activeProjection() ) {
+			p00 = pm[0][0];
+			p11 = pm[1][1];
+			if ( std::fabs( pm[2][2] + 1.0f ) > 1e-6f )
+				farZ = pm[3][2] / ( pm[2][2] + 1.0f );
+		}
+		const Transform & vt = scene->view;
+		float rot[9];
+		for ( int j = 0; j < 3; j++ )
+			for ( int k = 0; k < 3; k++ )
+				rot[j * 3 + k] = vt.rotation( j, k );
+		WwVkPresent::SsrRun v;
+		v.W = W; v.H = H; v.hw = hw; v.hh = hh;
+		v.gbufKey = ao.gbufKey;
+		for ( int m = 1; m < 5; m++ ) {
+			v.mipKey[m] = ao.mipKey[m];
+			v.mipW[m] = ao.mipW[m];
+			v.mipH[m] = ao.mipH[m];
+		}
+		v.atlasKey = kAtlas;
+		v.prevKey = 0;
+		v.prevFmt = 0;
+		v.sceneKey = kScene;
+		v.wrayKey = kWray;
+		v.rayKey = kRay;
+		v.rawKey = kRaw;
+		v.acrossKey = kAcross;
+		v.finKey = kFin;
+		v.haveWater = g.haveWater;
+		v.waterLook = wwLookOn( WwLook::WaterRefl ) || wwCellSsrWaterAll();
+		v.prevOn = false;
+		v.stage5 = false;
+		v.march = !sceneOnly;
+		const float c0[4] = { float( W ), float( H ), float( hw ), float( hh ) };
+		const float c1[4] = { p00, p11, kSsrNear, farZ };
+		for ( int k = 0; k < 4; k++ ) {
+			v.c[0][k] = c0[k];
+			v.c[1][k] = c1[k];
+			v.c[2][k] = kSsrK[k];
+		}
+		for ( int j = 0; j < 3; j++ )
+			for ( int k = 0; k < 3; k++ )
+				v.c[3 + j][k] = rot[j * 3 + k];
+		v.i[0] = s.red | ( s.waterRed ? 8 : 0 );
+		v.i[1] = g.haveWater ? 1 : 0;
+		v.i[2] = g.waterOnly ? 0 : 1;
+		const bool ssrOk = sceneOnly || WwVkPresent::ssrRun( v, why );
+		if ( ssrOk ) {
+			g_ssrNatKeys.sceneKey = kScene;
+			g_ssrNatKeys.rawKey = sceneOnly ? 0 : kRaw;
+			g_ssrNatKeys.finKey = sceneOnly ? 0 : kFin;
+			g_ssrNatKeys.prevKey = kPrev;
+			g_ssrNatKeys.w = W;
+			g_ssrNatKeys.h = H;
+			g_ssrNatDoc = scene->nifModel;
+			g.sceneReady = true;
+			if ( !sceneOnly ) {
+				g.ready = true;
+				g.doc = scene->nifModel;
+			}
+		}
+		return;
+	}
+	if ( !scene->renderer )
+		return;
 	Renderer * r = scene->renderer;
 	SsrGpu & g = ssrGpus()[r];
 	g.ready = false;
@@ -1077,6 +1224,8 @@ void wwCellSsrPass( Scene * scene, bool run )
 
 void wwCellSsrDraw( Scene * scene, bool cellProgram )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return;
 	PassTime::DrawCpuScope cpuT( PassTime::CpuSsrDraw );	// lane PERF2
 	if ( !scene || !scene->renderer )
 		return;
@@ -1220,4 +1369,13 @@ bool wwCellSsrWaterTextures( Scene * scene, unsigned int & raw, unsigned int & f
 	raw = it->raw.tex;
 	fin = it->fin.tex;
 	return raw && fin;
+}
+
+bool wwCellSsrNativeKeys( Scene * scene, WwCellSsrNativeKeys & out )
+{
+	out = WwCellSsrNativeKeys();
+	if ( !WwVkPresent::viewIsNative() || !scene || g_ssrNatDoc != scene->nifModel )
+		return false;
+	out = g_ssrNatKeys;
+	return out.finKey != 0 || out.sceneKey != 0;
 }

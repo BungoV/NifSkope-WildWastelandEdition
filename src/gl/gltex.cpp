@@ -732,8 +732,10 @@ void TexCache::flush()
 	grave.sweep( []( void * ) { return true; }, [this]( std::uint32_t a, std::uint32_t b ) {
 		WwBl::texGone( a );	// lane VKOBJ3: a BC twin's table entries and Vulkan half
 		WwBl::texGone( b );
-		const GLuint ids[2] = { a, b };
-		glDeleteTextures( b ? 2 : 1, ids );
+		if ( fn ) {
+			const GLuint ids[2] = { a, b };
+			glDeleteTextures( b ? 2 : 1, ids );
+		}
 	}, [this]( void * f ) {
 		if ( f && fn )
 			fn->glDeleteSync( static_cast<GLsync>( f ) );
@@ -744,7 +746,8 @@ void TexCache::flush()
 			PassTime::texResidentDrop( tx.id[0] );	// lane STREAM1
 			WwBl::texGone( tx.id[0] );	// lane VKOBJ3
 			WwBl::texGone( tx.id[1] );
-			glDeleteTextures( ( !tx.id[1] ? 1 : 2 ), tx.id );
+			if ( fn )
+				glDeleteTextures( ( !tx.id[1] ? 1 : 2 ), tx.id );
 		}
 		if ( tx.imageInfo )
 			delete tx.imageInfo;
@@ -758,7 +761,8 @@ void TexCache::flush()
 			PassTime::texResidentDrop( tx.id[0] );	// lane STREAM1
 			WwBl::texGone( tx.id[0] );	// lane VKOBJ3
 			WwBl::texGone( tx.id[1] );
-			glDeleteTextures( ( !tx.id[1] ? 1 : 2 ), tx.id );
+			if ( fn )
+				glDeleteTextures( ( !tx.id[1] ? 1 : 2 ), tx.id );
 		}
 		if ( tx.imageInfo )
 			delete tx.imageInfo;
@@ -852,7 +856,8 @@ void TexCache::freeLoaded( Tex & tx, bool fenced )
 	}
 	WwBl::forget( tx.id[0] );	// lane BINDLESS2
 	WwBl::forget( tx.id[1] );
-	glDeleteTextures( ( !tx.id[1] ? 1 : 2 ), tx.id );
+	if ( fn )
+		glDeleteTextures( ( !tx.id[1] ? 1 : 2 ), tx.id );
 	tx.id[0] = tx.id[1] = 0;
 	tx.mipmaps = 0;
 	tx.target = 0;
@@ -860,7 +865,7 @@ void TexCache::freeLoaded( Tex & tx, bool fenced )
 
 int TexCache::wwPump( const NifModel * nif, qint64 budgetBytes )
 {
-	if ( draining || !CellTexAhead::armedFor( nif ) )
+	if ( !fn || draining || !CellTexAhead::armedFor( nif ) )
 		return 0;
 	const QStringList names = CellTexAhead::ready( nif, 512 );
 	if ( names.isEmpty() )

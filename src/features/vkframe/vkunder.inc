@@ -274,15 +274,16 @@ std::string underRefusal()
 {
 	Vk & v = vk();
 	Gl & g = gl();
+	const bool native = view().native;
 	if ( underD().broken )
 		return underD().brokenWhy;
-	if ( !v.ok || !g.ok )
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
 	if ( !v.dualSrcBlend )
 		return "no dualSrcBlend on the present device (GL's SRC1_COLOR blend)";
 	if ( !v.sampleShading )
 		return "no sampleRateShading on the present device (the per-sample draw)";
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return "no glCopyImageSubData (uwDepth's copy)";
 	return std::string();
 }
@@ -327,21 +328,27 @@ bool underRun( const UnderRun & r, std::string & why )
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = underRefusal(); !no.empty() )
 		return refuse( no );
-	if ( !toneFrameIs( r.color ) || !T.colorView || !T.ds )
+	if ( !toneFrameIs( native ? 0u : r.color ) || !T.colorView || !T.ds )
 		return refuse( "the draw target is not the shared tone frame" );
 	if ( T.w != r.w || T.h != r.h )
 		return refuse( "the underwater draw's size is not the tone frame's" );
 	// GL's per-pixel draw alone (uwSamples 0: one sample, red maxdepth, no per-sample program) reads no depth per sample
 	if ( r.samples < 2 || T.samples < 2 )
 		return refuse( "GL draws one fog per pixel (uwSamples 0): the per-sample twin pair needs the frame's samples" );
-	if ( r.samples != T.samples || r.depthMs != T.dsTex )
+	if ( r.samples != T.samples || ( !native && r.depthMs != T.dsTex ) )
 		return refuse( "uwDepthMs is not the tone frame's own depth at its samples" );
-	if ( !r.depth || r.depthFmt != 0x822E || r.depthW != T.w || r.depthH != T.h )  // GL_R32F
-		return refuse( "uwDepth is not an R32F texture at the frame's size" );
+	if ( native ) {
+		if ( !r.depthKey || r.depthW != T.w || r.depthH != T.h )
+			return refuse( "native uwDepthKey is not an R32F texture at the frame's size" );
+	} else {
+		if ( !r.depth || r.depthFmt != 0x822E || r.depthW != T.w || r.depthH != T.h )  // GL_R32F
+			return refuse( "uwDepth is not an R32F texture at the frame's size" );
+	}
 	if ( r.vp[2] < 1 || r.vp[3] < 1 )
 		return refuse( "no viewport" );
 	// the last crossing (any fx pass) is done before its command buffer, sets and framebuffer are written again
@@ -349,35 +356,42 @@ bool underRun( const UnderRun & r, std::string & why )
 		return refuse( fw );
 	F.pending = false;
 	std::string w;
-	if ( !fxStatic( w ) || !fxSems( w ) || !underStatic( w ) || !underPass( T.samples, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !underStatic( w ) || !underPass( T.samples, w ) )
 		return breakOff( w );
 	D.pipe[0] = underPipe( 0, ( r.red & 2 ) != 0, w );
 	D.pipe[1] = underPipe( 1, ( r.red & 2 ) != 0, w );
 	if ( !D.pipe[0] || !D.pipe[1] )
 		return breakOff( w );
-	// uwDepth: GL's R32F into its shared twin (every run: GL makes it again each frame)
-	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &D );
+	// uwDepth: native uses r.depthKey directly; hybrid copies GL's R32F into its shared twin
 	unsigned twin = 0;
-	if ( !sharedTarget( key, 0, r.depthW, r.depthH, 1, 0x822E, twin, w ) || !twin )
-		return refuse( "uwDepth's twin: " + w );
-	const Shared * tw = sharedFind( key );
-	if ( !tw || !tw->view )
-		return refuse( "uwDepth's twin has no view" );
-	if ( !( r.red & 4 ) ) {
-		static unsigned checked = 0;
-		static int checkedW = 0, checkedH = 0;  // the copy's GL error read once a new twin or size
-		const bool ask = twin != checked || r.depthW != checkedW || r.depthH != checkedH;
-		if ( ask )
-			while ( g.getError() != 0 ) {}
-		g.copyImageSubData( r.depth, 0x0DE1, 0, 0, 0, 0, twin, 0x0DE1, 0, 0, 0, 0, r.depthW, r.depthH, 1 );
-		if ( ask ) {
-			if ( const GLenum e = g.getError() )
-				return refuse( "glCopyImageSubData of uwDepth: GL error " + std::to_string( e ) );
-			checked = twin;
-			checkedW = r.depthW;
-			checkedH = r.depthH;
+	const Shared * tw = nullptr;
+	if ( native ) {
+		tw = sharedFind( r.depthKey );
+		if ( !tw || !tw->view )
+			return refuse( "native uwDepthKey has no view" );
+	} else {
+		const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &D );
+		if ( !sharedTarget( key, 0, r.depthW, r.depthH, 1, 0x822E, twin, w ) || !twin )
+			return refuse( "uwDepth's twin: " + w );
+		tw = sharedFind( key );
+		if ( !tw || !tw->view )
+			return refuse( "uwDepth's twin has no view" );
+		if ( !( r.red & 4 ) ) {
+			static unsigned checked = 0;
+			static int checkedW = 0, checkedH = 0;  // the copy's GL error read once a new twin or size
+			const bool ask = twin != checked || r.depthW != checkedW || r.depthH != checkedH;
+			if ( ask )
+				while ( g.getError() != 0 ) {}
+			g.copyImageSubData( r.depth, 0x0DE1, 0, 0, 0, 0, twin, 0x0DE1, 0, 0, 0, 0, r.depthW, r.depthH, 1 );
+			if ( ask ) {
+				if ( const GLenum e = g.getError() )
+					return refuse( "glCopyImageSubData of uwDepth: GL error " + std::to_string( e ) );
+				checked = twin;
+				checkedW = r.depthW;
+				checkedH = r.depthH;
+			}
+			S.copies++;
 		}
-		S.copies++;
 	}
 	// uwDepthMs: the tone frame's depth read in place through a depth-aspect view (T.dsView is depth + stencil)
 	if ( T.ds != D.msImg || D.msGen != sharedGen() ) {
@@ -448,8 +462,10 @@ bool underRun( const UnderRun & r, std::string & why )
 	// GL's work so far signalled (the frame, its depth, the twin and its copy) -> the worker's job -> GL waits
 	const GLuint texNames[3] = { T.colorTex, T.dsTex, GLuint( twin ) };
 	const GLenum lay[3] = { kLayoutGeneral, kLayoutGeneral, kLayoutGeneral };
-	g.signalSemaphore( F.glDoneGl, 0, nullptr, 3, texNames, lay );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( F.glDoneGl, 0, nullptr, 3, texNames, lay );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -469,7 +485,8 @@ bool underRun( const UnderRun & r, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the fog this frame
-	g.waitSemaphore( F.vkDoneGl, 0, nullptr, 3, texNames, lay );
+	if ( !native )
+		g.waitSemaphore( F.vkDoneGl, 0, nullptr, 3, texNames, lay );
 	F.pending = true;
 	const double ms = nowMs() - t0;
 	S.runs++;

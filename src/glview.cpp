@@ -41,6 +41,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/vkframe/vkpick.h"	// Wave 150B.2: pure-Vulkan R32_UINT picking
 #include "features/vkframe/vkobjmesh.h"	// Wave 150C: pure-Vulkan direct mesh/scene renderer
 #include "features/vkframe/vkdirect_scene.h"	// Wave 150C.2: pure-Vulkan direct Single-NIF / .BTO scene bridge
+#include "features/vkframe/vkcell_scene.h"	// Wave 150D.2: pure-Vulkan Cell View scene, G-buffer & near geometry bridge
 #include "features/near/cellbindless.h"	// lane EMPTY240 R3-4: the `near draws:` line's bindless and multi-draw verdict
 #include "features/ao/ao.h"	// lane EMPTY240 R3-4: and the depth prepass's note
 #include "wwflyfix.h"	// FLYFIX1's free-camera rules (their old way is a test twin now)
@@ -365,23 +366,12 @@ void wwStartupMark( const char * stage );	// main.cpp (lane STARTSPEED1)
 GLView::GLView( QWindow * p )
 	: QWindow( p )
 {
-	// Wave 150C: default-ON Pure-Vulkan 1.2 for Single-NIF / .BTO (zero QOpenGLContext, zero GLSL compile).
-	// Opt-out via WW_VK_PURE=0 or WW_VKVIEW=0/red, or when launching directly into a Cell View (.wwcell / WW_CELL_OPEN).
-	bool pureBlocked = ( wwEnv( "WW_VK_PURE" ).trimmed() == "0"
+	// Wave 150D.4: default-ON Pure-Vulkan 1.2 EVERYWHERE (Single-NIF, .BTO, AND Cell View — zero QOpenGLContext, zero GLSL compile).
+	// Opt-out strictly via WW_VK_PURE=0 or WW_VKVIEW=0/red for A/B diagnostic baselines only.
+	const bool pureBlocked = ( wwEnv( "WW_VK_PURE" ).trimmed() == "0"
 		|| wwEnv( "WW_VKVIEW" ).trimmed() == "0"
 		|| wwEnvInt( "WW_VKVIEW_RED" ) == 1
-		|| wwEnvInt( "WW_VKPRESENT_RED" ) == 1
-		|| wwEnvIsSet( "WW_CELL_OPEN" ) );
-	if ( !pureBlocked ) {
-		for ( const QString & a : QCoreApplication::arguments() ) {
-			if ( a.endsWith( QLatin1String( ".wwcell" ), Qt::CaseInsensitive )
-				|| a.compare( QLatin1String( "--cell" ), Qt::CaseInsensitive ) == 0 )
-			{
-				pureBlocked = true;
-				break;
-			}
-		}
-	}
+		|| wwEnvInt( "WW_VKPRESENT_RED" ) == 1 );
 	vkPureMode = !pureBlocked;
 	// Keep OpenGLSurface capability on the native HWND (creates NO QOpenGLContext unless ensureGlInitialized() is called)
 	// so opening a Cell View dynamically inside a Pure-Vulkan window transitions seamlessly without recreating the HWND.
@@ -571,17 +561,8 @@ void GLView::paintFrameNow()
 {
 	if ( !isExposed() || width() < 1 || height() < 1 )
 		return;
-	if ( vkPureMode && scene && scene->nifModel
-		&& ( wwCellLightsFor( scene->nifModel ) || cellCamBoundsIsCell( model ) ) )
-	{
-		// Dynamic transition from Single-NIF Pure-Vulkan to Cell View hybrid Vulkan 1.2 pipeline
-		WwVkPresent::viewDrop();
-		wwVkDirectSceneClearCache();
-		WwVkPresent::directFree();
-		vkPureMode = false;
-	}
 	if ( vkPureMode ) {
-		// Wave 150C: pure-Vulkan zero-GL path (no QOpenGLContext created)
+		// Wave 150D.4: pure-Vulkan zero-GL path for both Single-NIF and Cell View (no QOpenGLContext created)
 		if ( WwVkPresent::frame( this, [this]() { paintGL(); }, nullptr ) )
 			emit frameSwapped();
 		return;
@@ -3205,9 +3186,11 @@ void GLView::updateSettings()
 void GLView::update3D()
 {
 	updateSettings();
-	auto	prvContext = pushGLContext();
-	glClearColor( cfg.background.red(), cfg.background.green(), cfg.background.blue(), cfg.background.alpha() );
-	popGLContext( prvContext );
+	if ( !vkPureMode && glCtx && isValid() ) {
+		auto	prvContext = pushGLContext();
+		glClearColor( cfg.background.red(), cfg.background.green(), cfg.background.blue(), cfg.background.alpha() );
+		popGLContext( prvContext );
+	}
 	update();
 }
 
@@ -3256,8 +3239,9 @@ bool GLView::selectPBRCubeMapForGame( quint32 bsVersion )
 void GLView::selectPBRCubeMap()
 {
 	if ( model && selectPBRCubeMapForGame( model->getBSVersion() ) ) {
-		if ( scene && scene->renderer ) {
-			scene->renderer->updateSettings();
+		if ( scene ) {
+			if ( scene->renderer )
+				scene->renderer->updateSettings();
 			updateScene();
 		}
 	}
@@ -3364,7 +3348,7 @@ void GLView::initializeGL()
 
 void GLView::updateShaders()
 {
-	if ( !isValid() )
+	if ( vkPureMode || !glCtx || !isValid() )
 		return;
 	auto	prvContext = pushGLContext();
 	scene->updateShaders();
@@ -3373,7 +3357,7 @@ void GLView::updateShaders()
 }
 
 static Matrix4 wwComputePureProjection( Scene * scene, float axis, float sc, bool persp, double fovDeg,
-	double zoom, float dist, double aspect )
+	double zoom, float dist, double aspect, bool applyJitter = false )
 {
 	BoundSphere bs = scene ? ( scene->view * scene->bounds() ) : BoundSphere();
 	if ( scene && scene->hasOption( Scene::ShowAxes ) )
@@ -3382,18 +3366,47 @@ static Matrix4 wwComputePureProjection( Scene * scene, float axis, float sc, boo
 	GLdouble nr = std::fabs( bs.center[2] ) - bounds * 1.5;
 	GLdouble fr = std::fabs( bs.center[2] ) + bounds * 1.5;
 	const double asp = ( aspect > 1.0e-6 ) ? aspect : 1.0;
+	Matrix4 P;
 	if ( persp ) {
 		if ( nr > fr )
 			std::swap( nr, fr );
 		nr = std::max<GLdouble>( nr, sc );
 		fr = std::max<GLdouble>( fr, nr + sc );
+		if ( scene && scene->nifModel && wwCellLightsFor( scene->nifModel ) ) {
+			const GLdouble raw = fr;
+			fr = std::ceil( fr / 8192.0 ) * 8192.0;
+			static GLdouble said = -1.0;
+			if ( fr != said ) {
+				said = fr;
+				qInfo().noquote() << QStringLiteral( "cell projection: far %1 (bounds gave %2)" ).arg( fr, 0, 'f', 0 ).arg( raw, 0, 'f', 1 );
+			}
+		}
+		if ( scene ) {
+			if ( const float farReach = wwCellFarLodReach( scene ); farReach > 0.0f ) {
+				const Vector3 o = scene->view * wwCellFarLodOrigin( scene );
+				fr = std::max<GLdouble>( fr, GLdouble( o.length() ) + GLdouble( farReach ) * 1.05 );
+				fr = std::max<GLdouble>( fr, GLdouble( wwEndlessSeaReach( scene ) ) * 1.05 );
+				nr = wwCellFarLodNear( nr );
+				nr = wwCellFarLodNearCap( scene, nr, std::tan( fovDeg / 360.0 * M_PI ), asp );
+				fr = std::max<GLdouble>( fr, nr + sc );
+				wwCellFarLodPlanes( nr, fr );
+			}
+		}
 		const GLdouble h2 = std::tan( fovDeg / 360.0 * M_PI ) * nr;
 		const GLdouble w2 = h2 * asp;
-		return Matrix4::fromFrustum( -w2, +w2, -h2, +h2, nr, fr );
+		P = Matrix4::fromFrustum( -w2, +w2, -h2, +h2, nr, fr );
+		cellSurfaceNotePlanes( nr, fr, true );
+	} else {
+		const GLdouble h2 = dist / std::max( zoom, 1.0e-6 );
+		const GLdouble w2 = h2 * asp;
+		P = Matrix4::fromOrtho( -w2, +w2, -h2, +h2, nr, fr );
+		cellSurfaceNotePlanes( nr, fr, false );
 	}
-	const GLdouble h2 = dist / std::max( zoom, 1.0e-6 );
-	const GLdouble w2 = h2 * asp;
-	return Matrix4::fromOrtho( -w2, +w2, -h2, +h2, nr, fr );
+	if ( applyJitter && scene )
+		wwGameTaaJitterProjection( scene, P );
+	if ( scene )
+		scene->setPureProjection( P );
+	return P;
 }
 
 void GLView::glProjection( [[maybe_unused]] int x, [[maybe_unused]] int y )
@@ -4339,13 +4352,39 @@ void GLView::paintGL()
 	CellTexAhead::Frame texAheadFrame;   // a frame that loads no texture ends the read-ahead
 	wwPaintCounter++;
 	if ( vkPureMode && !glCtx ) {
-		// Wave 150C.2: complete zero-GL Pure-Vulkan 1.2 Single-NIF / .BTO paint path
+		// Wave 150D.4: complete zero-GL Pure-Vulkan 1.2 Single-NIF, .BTO & Cell View paint path
 		struct WwPureFirstFrame {
 			bool first;
 			~WwPureFirstFrame() { if ( first ) wwStartupMark( "first frame" ); }
 		} wwPureFirstFrame{ wwPaintCounter == 1 };
 		QElapsedTimer wwPureClock;
 		wwPureClock.start();
+		WwUp::Paint wwPureUpPaint( &PassTime::cacheCounts().texBytes );
+		{
+			PassTime::Zone wwZone( "stream evict" );
+			wwCellStreamEvict();
+		}
+		PassTime::stream1PaintBegin();
+		struct WwPureStream1End {
+			GLView * v;
+			QElapsedTimer & clock;
+			~WwPureStream1End() {
+				bool ready = false;
+				if ( !PassTime::stream1Loaded() && v->model )
+					ready = !cellStreamBusy( v->model ) && ( !cellStreamOn( v->model ) || cellStreamStats( v->model, false ).match );
+				PassTime::stream1PaintEnd( ready, double( clock.nsecsElapsed() ) / 1.0e6 );
+			}
+		} wwPureStream1End{ this, wwPureClock };
+		wwEnvChanged();
+		PassTime::frameBegin();
+		struct WwPurePassFrame {
+			~WwPurePassFrame() {
+				PassTime::frameEnd();
+				extern bool wwStderrFrameFlush;
+				if ( wwStderrFrameFlush )
+					std::fflush( stderr );
+			}
+		} wwPurePassFrame;
 		updatePending = 0;
 
 		struct PureCleanViewMask {
@@ -4412,16 +4451,24 @@ void GLView::paintGL()
 		applyWorkspaceSkeleton( viewTrans );
 		wwDoorLiveTick( scene, this );
 		wwCellWorldAnimFrame( scene, time );
+		wwEndlessSeaFollow( scene, viewTrans );
 		scene->transform( viewTrans, time );
+		wwCellCamDump( scene );
 
 		const int pw = pixelWidth > 0 ? pixelWidth : std::max( int( devicePixelRatioF() * width() + 0.5 ), 1 );
 		const int ph = pixelHeight > 0 ? pixelHeight : std::max( int( devicePixelRatioF() * height() + 0.5 ), 1 );
 		if ( ph > 0 )
 			aspect = GLdouble( pw ) / GLdouble( ph );
 
+		const bool shView = wwShadowViewPass( scene );
+		const bool dvView = wwDebugViewId() != 0;
+		wwDebugViewFrame();
 		const bool isPersp = ( perspectiveMode || view == ViewWalk || wwPathActive );
 		const double fovDeg = wwPathActive ? double( wwPathFov ) : double( cfg.fov / Zoom );
-		const Matrix4 proj = wwComputePureProjection( scene, axis, scale(), isPersp, fovDeg, Zoom, Dist, aspect );
+		wwGameTaaArmJitter( !shView && !dvView );
+		const Matrix4 proj = wwComputePureProjection( scene, axis, scale(), isPersp, fovDeg, Zoom, Dist, aspect, true );
+		wwGameTaaArmJitter( false );
+		scene->setPureProjection( proj );
 
 		// Populate exact GlobalUniforms (zero GL calls — mirrors NifSkopeOpenGLContext::setViewTransform + paintGL)
 		NifSkopeOpenGLContext::GlobalUniforms globalUbo {};
@@ -4535,9 +4582,25 @@ void GLView::paintGL()
 		if ( scene->hasVisMode( Scene::VisSilhouette ) )
 			clearRgba[0] = clearRgba[1] = clearRgba[2] = clearRgba[3] = 1.0f;
 
+		wwCellCullFrame();
+		wwCellCullCameraView( scene->view );
+		wwCellUnderwaterFrame( scene );
+		wwCellFlickerFrame( scene );
+		wwCellXemiLightsFrame( scene );
+		scene->objSelActive = !editMode;
+		scene->hideAll = primaryHidden;
+		scene->ghostAll = primaryGhosted;
+		wwCellFarLodFrame( scene );
+
+		const bool isCellScene = wwCellLightsWanted( scene );
 		std::string pureWhy;
-		if ( !wwVkDirectPaintScene( scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, pureWhy ) && !pureWhy.empty() )
+		const bool painted = isCellScene
+			? wwVkCellPaintScene( this, scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, shView, dvView, pureWhy )
+			: wwVkDirectPaintScene( scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, pureWhy );
+		if ( !painted && !pureWhy.empty() )
 			std::fprintf( stderr, "vk pure paint: %s\n", pureWhy.c_str() );
+		if ( isCellScene )
+			wwCellGrassFrameEnd();
 
 		// 2D QPainter HUD onto pure-Vulkan CPU overlay image (vkoverlay.inc, zero GL)
 		WW_SWITCH_STATIC( bool, purePassTimeClean, wwEnvInt( "WW_RENDER_CLEAN" ) == 1 );
@@ -6065,9 +6128,11 @@ void GLView::setVisMode( Scene::VisMode mode, bool checked )
 		scene->visMode |= mode;
 	} else {
 		if ( mode & scene->visMode & Scene::VisSilhouette ) {
-			auto	prvContext = pushGLContext();
-			glClearColor( cfg.background.red(), cfg.background.green(), cfg.background.blue(), cfg.background.alpha() );
-			popGLContext( prvContext );
+			if ( !vkPureMode && glCtx ) {
+				auto	prvContext = pushGLContext();
+				glClearColor( cfg.background.red(), cfg.background.green(), cfg.background.blue(), cfg.background.alpha() );
+				popGLContext( prvContext );
+			}
 		}
 		scene->visMode &= ~mode;
 	}
@@ -22601,14 +22666,6 @@ QString GLView::wwFlyRefocusCheck()
 
 QImage GLView::grabFramebuffer()
 {
-	if ( vkPureMode && scene && scene->nifModel
-		&& ( wwCellLightsFor( scene->nifModel ) || cellCamBoundsIsCell( model ) ) )
-	{
-		WwVkPresent::viewDrop();
-		wwVkDirectSceneClearCache();
-		WwVkPresent::directFree();
-		vkPureMode = false;
-	}
 	const bool vkWanted = vkPureMode || ( WwVkPresent::viewFbo() != 0 )
 		|| ( wwEnv( "WW_VKVIEW" ).trimmed() != "0" && wwEnvInt( "WW_VKVIEW_RED" ) != 1 && wwEnvInt( "WW_VKPRESENT_RED" ) != 1 );
 	if ( vkWanted ) {
@@ -22657,7 +22714,7 @@ QImage GLView::grabFramebuffer()
 QImage GLView::grabSupersampled( int shift )
 {
 	shift = qBound( 0, shift, 3 );
-	if ( shift == 0 )
+	if ( shift == 0 || vkPureMode )
 		return grabFramebuffer();
 
 	const int w = width();
@@ -22761,8 +22818,9 @@ void GLView::saveImage()
 
 
 	// Get max viewport size for platform
-	GLint	dims[2];
-	glGetIntegerv( GL_MAX_VIEWPORT_DIMS, dims );
+	GLint	dims[2] = { 16384, 16384 };
+	if ( !vkPureMode && glCtx )
+		glGetIntegerv( GL_MAX_VIEWPORT_DIMS, dims );
 
 	// Disable any of these that would exceed the max viewport size of the platform
 	int	w = width();
@@ -22865,6 +22923,12 @@ void GLView::saveImage()
 
 			QImage	rgbImg;
 			const Color4 & c = cfg.background;
+			if ( vkPureMode ) {
+				if ( haveAlpha )
+					scene->options = savedSceneOptions & ~( Scene::ShowAxes | Scene::ShowGrid );
+				rgbImg = grabFramebuffer();
+				scene->options = savedSceneOptions;
+			} else {
 			try {
 				QOpenGLFramebufferObjectFormat fboFmt;
 				fboFmt.setTextureTarget( GL_TEXTURE_2D );
@@ -22894,6 +22958,7 @@ void GLView::saveImage()
 			glClearColor( c.red(), c.green(), c.blue(), c.alpha() );
 			if ( ss > 0 )
 				resizeGL( int( p * w + 0.5 ), int( p * h + 0.5 ) );
+			}
 
 			popGLContext( prvContext );
 
@@ -24605,6 +24670,14 @@ void GLView::mouseReleaseEvent( QMouseEvent * event )
 
 		} else if ( isColorPicker ) {
 			// Color Picker / Eyedrop tool
+			if ( vkPureMode ) {
+				QImage img = grabFramebuffer();
+				const QPoint pt = ( evtPos * devicePixelRatioF() ).toPoint();
+				if ( !img.isNull() && img.rect().contains( pt ) ) {
+					QColor what = QColor( img.pixel( pt ) );
+					setBackground( Color4( what.redF(), what.greenF(), what.blueF(), what.alphaF() ) );
+				}
+			} else {
 			auto	prvContext = pushGLContext();
 			{
 				QOpenGLFramebufferObjectFormat fboFmt;
@@ -24628,6 +24701,7 @@ void GLView::mouseReleaseEvent( QMouseEvent * event )
 				// qDebug() << what;
 			}
 			popGLContext( prvContext );
+			}
 		}
 
 		update();
@@ -24790,3 +24864,4 @@ const char * GLView::getGLErrorString( int err )
 }
 
 #include "features/vkframe/vkdirect_scene.inc"	// Wave 150C.2: pure-Vulkan direct Single-NIF / .BTO scene bridge
+#include "features/vkframe/vkcell_scene.inc"	// Wave 150D.2: pure-Vulkan Cell View scene, G-buffer & near geometry bridge

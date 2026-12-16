@@ -356,6 +356,20 @@ bool fxrSource( FxresOwner & O, int W, int H, unsigned src, unsigned srcFmt, std
 	FxresVk & D = fxresVk();
 	view = VK_NULL_HANDLE;
 	name = 0;
+	const bool native = WwVkPresent::viewIsNative();
+	if ( native ) {
+		if ( !srcKey ) {
+			why = "no native opaque depth key (fxrSrc)";
+			return false;
+		}
+		const Shared * s = sharedFind( srcKey );
+		if ( !s || !s->view || s->w != W || s->h != H || s->samples != 1 ) {
+			why = "fxrSrc's native key does not hold it at the frame's size";
+			return false;
+		}
+		view = s->view;
+		return true;
+	}
 	if ( !src ) {
 		why = "no opaque depth (fxrSrc)";
 		return false;
@@ -461,13 +475,14 @@ std::string fxresRefusal()
 	FxresVk & D = fxresVk();
 	Vk & v = vk();
 	Gl & g = gl();
+	const bool native = view().native;
 	if ( D.broken )
 		return D.brokenWhy;
-	if ( !v.ok || !g.ok )
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
 	if ( !v.dualSrcBlend )
 		return "the device has no dualSrcBlend (the composite's SRC1 blend)";
-	if ( !g.copyImageSubData || !g.getError )
+	if ( !native && ( !g.copyImageSubData || !g.getError ) )
 		return "no glCopyImageSubData (fxrSrc's twin)";
 	return std::string();
 }
@@ -486,15 +501,20 @@ bool fxresTargets( const void * owner, int w, int h, FxresTargets & out, std::st
 	}
 	FxresOwner & O = D.owners[owner];
 	const std::uintptr_t base = fxrBase( O );
+	const bool native = view().native;
 	unsigned * dst[5] = { &out.z, &out.depth, &out.c, &out.t, &out.cov };
+	std::uintptr_t * dstK[5] = { &out.zKey, &out.depthKey, &out.cKey, &out.tKey, &out.covKey };
 	for ( int i = 0; i < 5; i++ ) {
 		std::string w2;
-		if ( !sharedTarget( base + std::uintptr_t( i ), 0, w, h, 1, kFxrFmt[i], *dst[i], w2 ) || !*dst[i] ) {
+		const std::uintptr_t k = base + std::uintptr_t( i );
+		const bool ok = native ? sharedTargetNative( k, 0, w, h, 1, kFxrFmt[i], w2 ) : ( sharedTarget( k, 0, w, h, 1, kFxrFmt[i], *dst[i], w2 ) && *dst[i] );
+		if ( !ok ) {
 			fxresTargetsDrop( owner );
 			out = FxresTargets();
 			why = "the layer's shared target " + std::to_string( i ) + ": " + w2;
 			return false;
 		}
+		*dstK[i] = k;
 	}
 	O.t = out;
 	O.w = w;
@@ -509,8 +529,14 @@ bool fxresTargetsAre( const void * owner, const FxresTargets & t )
 	if ( !owner || it == D.owners.end() )
 		return false;
 	const FxresTargets & o = it->second.t;
-	const unsigned mine[5] = { o.z, o.depth, o.c, o.t, o.cov }, theirs[5] = { t.z, t.depth, t.c, t.t, t.cov };
 	const std::uintptr_t base = fxrBase( it->second );
+	if ( view().native ) {
+		for ( int i = 0; i < 5; i++ )
+			if ( !sharedFind( base + std::uintptr_t( i ) ) )
+				return false;
+		return true;
+	}
+	const unsigned mine[5] = { o.z, o.depth, o.c, o.t, o.cov }, theirs[5] = { t.z, t.depth, t.c, t.t, t.cov };
 	for ( int i = 0; i < 5; i++ )
 		if ( mine[i] != theirs[i] || !sharedTargetIs( base + std::uintptr_t( i ), theirs[i] ) )
 			return false;
@@ -550,9 +576,10 @@ bool fxresDownRun( const FxresDown & r, std::string & why )
 		D.brokenWhy = "the soft-effect layer on Vulkan broke: " + w;
 		return refuse( D.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( std::string rf = fxresRefusal(); !rf.empty() )
 		return refuse( rf );
-	if ( g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !native && g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
 		return refuse( "GL's context is not the present device's" );
 	std::string w;
 	FxresOwner * O = fxrOwner( r.owner, r.W, r.H, r.scale, w );
@@ -562,7 +589,7 @@ bool fxresDownRun( const FxresDown & r, std::string & why )
 	if ( std::string fw; !fenceDone( F.fence, F.pending, "fxres", fw ) )
 		return refuse( fw );
 	F.pending = false;
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxrStatic( w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fxrStatic( w ) )
 		return breakOff( w );
 	VkPipeline pipe = D.downPipe;
 	if ( r.red & 4 ) {
@@ -610,9 +637,11 @@ bool fxresDownRun( const FxresDown & r, std::string & why )
 	F.h = O->h;
 	std::memcpy( F.vp, vp, sizeof( F.vp ) );
 	FxNames names;
-	names.add( sname );
-	names.add( O->t.z );
-	names.add( O->t.depth );
+	if ( !native ) {
+		names.add( sname );
+		names.add( O->t.z );
+		names.add( O->t.depth );
+	}
 	if ( !fxCross( names, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws its own pass this frame
 	const double ms = nowMs() - t0;
@@ -642,13 +671,14 @@ bool fxresCompRun( const FxresComp & r, std::string & why )
 		D.brokenWhy = "the soft-effect layer on Vulkan broke: " + w;
 		return refuse( D.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( std::string rf = fxresRefusal(); !rf.empty() )
 		return refuse( rf );
-	if ( g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !native && g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
 		return refuse( "GL's context is not the present device's" );
 	if ( !toneFrameIs( r.color ) )
 		return refuse( "the composite's draw target is not the shared tone frame" );
-	if ( !T.colorView || !T.dsView || !T.dsTex || T.w != r.W || T.h != r.H )
+	if ( !T.colorView || !T.dsView || ( !native && !T.dsTex ) || T.w != r.W || T.h != r.H )
 		return refuse( "the tone frame's colour / stencil or size is not the composite's" );
 	std::string w;
 	FxresOwner * O = fxrOwner( r.owner, r.W, r.H, r.scale, w );
@@ -657,7 +687,7 @@ bool fxresCompRun( const FxresComp & r, std::string & why )
 	if ( std::string fw; !fenceDone( F.fence, F.pending, "fxres", fw ) )
 		return refuse( fw );
 	F.pending = false;
-	if ( !fxStatic( w ) || !fxSems( w ) || !fxrStatic( w ) || !fxrCompPass( std::max( T.samples, 1 ), w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !fxrStatic( w ) || !fxrCompPass( std::max( T.samples, 1 ), w ) )
 		return breakOff( w );
 	const VkPipeline pipe = fxrCompPipe( r.red & 3 );
 	if ( !pipe )
@@ -711,13 +741,15 @@ bool fxresCompRun( const FxresComp & r, std::string & why )
 	F.h = T.h;
 	std::memcpy( F.vp, r.vp, sizeof( F.vp ) );
 	FxNames names;
-	names.add( T.colorTex );
-	names.add( T.dsTex );
-	names.add( O->t.c );
-	names.add( O->t.t );
-	names.add( O->t.cov );
-	names.add( O->t.z );
-	names.add( sname );
+	if ( !native ) {
+		names.add( T.colorTex );
+		names.add( T.dsTex );
+		names.add( O->t.c );
+		names.add( O->t.t );
+		names.add( O->t.cov );
+		names.add( O->t.z );
+		names.add( sname );
+	}
 	if ( !fxCross( names, w ) )
 		return breakOff( w );
 	const double ms = nowMs() - t0;

@@ -318,76 +318,104 @@ bool toneFlareQueue( const FlareRun & f, std::string & why )
 		F.brokenWhy = "the lens flare on Vulkan broke: " + w;
 		return refuse( F.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( F.broken )
 		return refuse( F.brokenWhy );
 	if ( !T.deferred || T.pending )
 		return refuse( "no deferred tone pass to record the sprites into" );
 	if ( F.n > 0 )
 		return refuse( "the sprites were already queued into this tone pass" );
-	if ( f.n < 1 || f.n > kFlareMaxSprites || !f.rows || !f.tex || !f.gp )
-		return refuse( "sprites " + std::to_string( f.n ) + " (1.." + std::to_string( kFlareMaxSprites ) + " with rows, maps and GL's entry points)" );
+	if ( f.n < 1 || f.n > kFlareMaxSprites || !f.rows || ( native ? !f.directTex : ( !f.tex || !f.gp ) ) )
+		return refuse( "sprites " + std::to_string( f.n ) + " (1.." + std::to_string( kFlareMaxSprites ) + " with rows, maps and entry points)" );
 	if ( f.vp[2] < 1 || f.vp[3] < 1 )
 		return refuse( "an empty viewport" );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	std::string w;
 	if ( !flStatic( w ) || !flPipe( w ) )
 		return breakOff( w );
 	// the maps: one set per distinct map, at most kFlareTexMax
 	unsigned names[kFlareTexMax] = {};
+	std::uint64_t directNames[kFlareTexMax] = {};
 	VkImageView views[kFlareTexMax] = {};
 	VkSampler smps[kFlareTexMax] = {};
 	int nNames = 0;
 	std::uint8_t setOf[kFlareMaxSprites];
 	for ( int k = 0; k < f.n; k++ ) {
-		int at = 0;
-		while ( at < nNames && names[at] != f.tex[k] )
-			at++;
-		if ( at == nNames ) {
-			if ( nNames == kFlareTexMax )
-				return refuse( "more than " + std::to_string( kFlareTexMax ) + " sprite maps in one frame" );
-			if ( !flTex( f.tex[k], f.gp, views[at], smps[at], w ) )
-				return refuse( w );
-			names[nNames++] = f.tex[k];
+		if ( native ) {
+			const std::uint64_t dh = f.directTex[k];
+			int at = 0;
+			while ( at < nNames && directNames[at] != dh )
+				at++;
+			if ( at == nNames ) {
+				if ( nNames == kFlareTexMax )
+					return refuse( "more than " + std::to_string( kFlareTexMax ) + " sprite maps in one frame" );
+				views[at] = directTexViewOf( dh );
+				smps[at] = directTexSamplerOf( 0 );  // 0 = CLAMP_TO_EDGE
+				if ( !views[at] || !smps[at] )
+					return refuse( "native lens flare sprite directTex handle has no view/sampler" );
+				directNames[nNames++] = dh;
+			}
+			setOf[k] = std::uint8_t( at );
+		} else {
+			int at = 0;
+			while ( at < nNames && names[at] != f.tex[k] )
+				at++;
+			if ( at == nNames ) {
+				if ( nNames == kFlareTexMax )
+					return refuse( "more than " + std::to_string( kFlareTexMax ) + " sprite maps in one frame" );
+				if ( !flTex( f.tex[k], f.gp, views[at], smps[at], w ) )
+					return refuse( w );
+				names[nNames++] = f.tex[k];
+			}
+			setOf[k] = std::uint8_t( at );
 		}
-		setOf[k] = std::uint8_t( at );
 	}
-	// the crossing's names: what is new to it must fit
-	int newNames = 0;
-	for ( int k = 0; k < nNames; k++ )
-		newNames += std::find( T.defTex, T.defTex + T.defN, GLuint( names[k] ) ) == T.defTex + T.defN ? 1 : 0;
 	int red = f.red;
 	unsigned depthTex = 0;
-	if ( !f.depth )
+	if ( native ? !f.depthKey : !f.depth )
 		red |= 1;  // no depth kept: unoccluded, as GL's
 	if ( flareRedTest == 2 )
 		red |= 1;  // the red: the depth ignored
-	if ( T.defN + GLuint( newNames + ( ( red & 1 ) ? 0 : 1 ) ) > GLuint( kToneDefMax ) )
-		return refuse( "the crossing's texture list is full" );
-	if ( !( red & 1 ) ) {
-		if ( !g.copyImageSubData )
-			return refuse( "no glCopyImageSubData (the opaque depth's copy into its shared twin)" );
-		if ( F.depthName != f.depth || F.depthW != f.vp[2] || F.depthH != f.vp[3] ) {
-			using LevelParam = void( WINAPI * )( GLuint, GLint, GLenum, GLint * );
-			const auto lp = reinterpret_cast<LevelParam>( f.gp( "glGetTextureLevelParameteriv" ) );
-			GLint fmt = 0;
-			if ( lp )
-				lp( GLuint( f.depth ), 0, 0x1003, &fmt );  // GL_TEXTURE_INTERNAL_FORMAT
-			if ( !fmt )
-				return refuse( "the opaque depth's GL format could not be read" );
-			F.depthName = GLuint( f.depth );
-			F.depthW = f.vp[2];
-			F.depthH = f.vp[3];
-			F.depthFmt = fmt;
+	const Shared * ds = nullptr;
+	if ( native ) {
+		if ( !( red & 1 ) ) {
+			ds = sharedFind( f.depthKey );
+			if ( !ds || !ds->view )
+				return refuse( "the native opaque depth key has no view" );
 		}
-		if ( !sharedTarget( flDepthKey(), 0, f.vp[2], f.vp[3], 1, unsigned( F.depthFmt ), depthTex, w ) )
-			return refuse( "the opaque depth's twin: " + w );
-		g.copyImageSubData( GLuint( f.depth ), kTexture2D, 0, 0, 0, 0, GLuint( depthTex ), kTexture2D, 0, 0, 0, 0, f.vp[2], f.vp[3], 1 );
-		S.copies++;
+	} else {
+		// the crossing's names: what is new to it must fit
+		int newNames = 0;
+		for ( int k = 0; k < nNames; k++ )
+			newNames += std::find( T.defTex, T.defTex + T.defN, GLuint( names[k] ) ) == T.defTex + T.defN ? 1 : 0;
+		if ( T.defN + GLuint( newNames + ( ( red & 1 ) ? 0 : 1 ) ) > GLuint( kToneDefMax ) )
+			return refuse( "the crossing's texture list is full" );
+		if ( !( red & 1 ) ) {
+			if ( !g.copyImageSubData )
+				return refuse( "no glCopyImageSubData (the opaque depth's copy into its shared twin)" );
+			if ( F.depthName != f.depth || F.depthW != f.vp[2] || F.depthH != f.vp[3] ) {
+				using LevelParam = void( WINAPI * )( GLuint, GLint, GLenum, GLint * );
+				const auto lp = reinterpret_cast<LevelParam>( f.gp( "glGetTextureLevelParameteriv" ) );
+				GLint fmt = 0;
+				if ( lp )
+					lp( GLuint( f.depth ), 0, 0x1003, &fmt );  // GL_TEXTURE_INTERNAL_FORMAT
+				if ( !fmt )
+					return refuse( "the opaque depth's GL format could not be read" );
+				F.depthName = GLuint( f.depth );
+				F.depthW = f.vp[2];
+				F.depthH = f.vp[3];
+				F.depthFmt = fmt;
+			}
+			if ( !sharedTarget( flDepthKey(), 0, f.vp[2], f.vp[3], 1, unsigned( F.depthFmt ), depthTex, w ) )
+				return refuse( "the opaque depth's twin: " + w );
+			g.copyImageSubData( GLuint( f.depth ), kTexture2D, 0, 0, 0, 0, GLuint( depthTex ), kTexture2D, 0, 0, 0, 0, f.vp[2], f.vp[3], 1 );
+			S.copies++;
+		}
+		ds = depthTex ? sharedFind( flDepthKey() ) : nullptr;
+		if ( depthTex && ( !ds || !ds->view ) )
+			return refuse( "the opaque depth's twin has no view" );
 	}
-	const Shared * ds = depthTex ? sharedFind( flDepthKey() ) : nullptr;
-	if ( depthTex && ( !ds || !ds->view ) )
-		return refuse( "the opaque depth's twin has no view" );
 	// the table's rows, the push block, the sets (no tone pass is in flight: toneRun waited its fence)
 	std::memcpy( F.stagePtr, f.rows, size_t( f.n ) * 4 * size_t( kFlareRowBytes ) );
 	float c[7][4] = {};
@@ -422,10 +450,12 @@ bool toneFlareQueue( const FlareRun & f, std::string & why )
 		}
 	}
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( nw ), ws, 0, nullptr );
-	for ( int k = 0; k < nNames; k++ )
-		flDefAdd( GLuint( names[k] ) );
-	if ( depthTex )
-		flDefAdd( GLuint( depthTex ) );
+	if ( !native ) {
+		for ( int k = 0; k < nNames; k++ )
+			flDefAdd( GLuint( names[k] ) );
+		if ( depthTex )
+			flDefAdd( GLuint( depthTex ) );
+	}
 	std::memcpy( F.setOf, setOf, size_t( f.n ) );
 	std::memcpy( F.vp, f.vp, sizeof( F.vp ) );
 	F.n = f.n;

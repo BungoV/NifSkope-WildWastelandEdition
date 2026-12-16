@@ -177,10 +177,12 @@ bool adStatic( std::string & why )
 		why = "vkCreateRenderPass (aodecal) failed";
 		return false;
 	}
-	S.getNamedBufferSubData = reinterpret_cast<decltype( S.getNamedBufferSubData )>( wglGetProcAddress( "glGetNamedBufferSubData" ) );
-	if ( !S.getNamedBufferSubData ) {
-		why = "no glGetNamedBufferSubData (the decal vertices' read)";
-		return false;
+	if ( !view().native ) {
+		S.getNamedBufferSubData = reinterpret_cast<decltype( S.getNamedBufferSubData )>( wglGetProcAddress( "glGetNamedBufferSubData" ) );
+		if ( !S.getNamedBufferSubData ) {
+			why = "no glGetNamedBufferSubData (the decal vertices' read)";
+			return false;
+		}
 	}
 	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
@@ -436,13 +438,15 @@ bool adWork( std::string & why )
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
+	if ( !view().native ) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &S.glDone;
+		si.pWaitDstStageMask = &waitAt;
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &S.vkDone;
+	}
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (aodecal) returned " + std::to_string( int( r ) );
@@ -461,7 +465,8 @@ std::string aoDecalRefusal()
 	if ( S.broken )
 		return S.brokenWhy;
 	Vk & v = vk();
-	if ( !v.ok || !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	const bool native = view().native;
+	if ( !v.ok || ( !native && ( !gl().ok || gl().ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return "the present device or GL's entry points are not ready in this context";
 	if ( !v.clipControl )
 		return "no depthClipControl on the present device (GL's -1..1 clip z)";
@@ -469,7 +474,7 @@ std::string aoDecalRefusal()
 		return "no depthClamp on the present device (the AO box's GL_DEPTH_CLAMP)";
 	if ( !v.independentBlend )
 		return "no independentBlend on the present device (the per-attachment write masks)";
-	if ( !gl().copyImageSubData )
+	if ( !native && !gl().copyImageSubData )
 		return "no glCopyImageSubData (the g-buffer / volume twins)";
 	return std::string();
 }
@@ -498,25 +503,28 @@ bool aoDecalRun( const AoDecalRun & r, std::string & why )
 	if ( n > kAdMaxCopies )
 		return refuse( std::to_string( n ) + " copies (the route takes " + std::to_string( kAdMaxCopies ) + ")" );
 	// the targets: the owner's shared D24S8, target and selfId at the pass's size
+	const bool native = view().native;
 	const Shared * tg = sharedFind( r.target );
 	const Shared * id = sharedFind( r.selfId );
 	const Shared * dsT = sharedFind( r.ds );
-	if ( !tg || !tg->tex || tg->fmt != VK_FORMAT_R32_SFLOAT || !id || !id->tex || id->fmt != VK_FORMAT_R32_SFLOAT )
+	if ( !tg || !tg->view || ( !native && !tg->tex ) || tg->fmt != VK_FORMAT_R32_SFLOAT
+		|| !id || !id->view || ( !native && !id->tex ) || id->fmt != VK_FORMAT_R32_SFLOAT )
 		return refuse( "the decal target / selfId are not shared R32F" );
-	if ( !dsT || !dsT->tex || dsT->fmt != VK_FORMAT_D24_UNORM_S8_UINT )
+	if ( !dsT || !dsT->attView || ( !native && !dsT->tex ) || dsT->fmt != VK_FORMAT_D24_UNORM_S8_UINT )
 		return refuse( "the opaque depth is not a shared D24S8" );
 	if ( tg->w != r.w || tg->h != r.h || id->w != r.w || id->h != r.h || dsT->w != r.w || dsT->h != r.h || tg->samples != 1
 		|| dsT->samples != 1 || tg->type != 0 || id->type != 0 || dsT->type != 0 )
 		return refuse( "the shared targets are not the pass's size (single-sample 2D)" );
-	if ( !r.gbuf )
+	if ( native ? !r.gbufKey : !r.gbuf )
 		return refuse( "no g-buffer" );
 	for ( int c = 0; c < n; c++ ) {
 		const AoDecalCopy & x = r.copies[std::size_t( c )];
-		if ( !x.vol || !x.vbo || x.maskVerts < 0 || x.dims[0] < 1 || x.dims[1] < 1 || x.dims[2] < 1 )
+		const bool okSrc = native ? ( x.volKey != 0 && x.pos != nullptr ) : ( x.vol != 0 && x.vbo != 0 );
+		if ( !okSrc || x.maskVerts < 0 || x.dims[0] < 1 || x.dims[1] < 1 || x.dims[2] < 1 )
 			return refuse( "copy " + std::to_string( c ) + ": no volume, vertices or dims" );
 	}
 	std::string w;
-	if ( !fxStatic( w ) || !adStatic( w ) || !adSems( w ) )
+	if ( !fxStatic( w ) || !adStatic( w ) || ( !native && !adSems( w ) ) )
 		return breakOff( w );
 	const bool add = r.add != ( ( r.red & 2 ) != 0 );
 	const int aoPipe = 2 + ( add ? 1 : 0 ) + ( ( r.red & 8 ) ? 2 : 0 ) + ( ( r.red & 16 ) ? 4 : 0 );
@@ -525,69 +533,85 @@ bool aoDecalRun( const AoDecalRun & r, std::string & why )
 	if ( std::string fw; !fenceDone( S.fence, S.pending, "aodecal", fw ) )
 		return refuse( fw );
 	S.pending = false;
-	// the inputs' twins (GL commands, before the signal): the g-buffer every run, a volume when its generation moves
-	unsigned gbTex = 0;
-	if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &g_adGbufKey ), 0, r.w, r.h, 1, kRgba32f, gbTex, w ) )
-		return refuse( "the g-buffer twin: " + w );
-	g.copyImageSubData( r.gbuf, kTexture2D, 0, 0, 0, 0, gbTex, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
-	int twinCopies = 1;
+	// the inputs: native reads sharedFind(key) + x.pos directly; hybrid copies GL gbuf/volumes/VBOs
+	int twinCopies = 0;
 	std::vector<int> volOf( std::size_t( n ), -1 );
-	for ( int c = 0; c < n; c++ ) {
-		const AoDecalCopy & x = r.copies[std::size_t( c )];
-		int slot = -1, freeSlot = -1;
-		for ( int i = 0; i < kAdMaxVols && slot < 0; i++ ) {
-			if ( S.vols[i].gl == x.vol )
-				slot = i;
-			else if ( freeSlot < 0 && !S.vols[i].gl )
-				freeSlot = i;
-		}
-		if ( slot < 0 ) {
-			if ( freeSlot < 0 )
-				return refuse( "more than " + std::to_string( kAdMaxVols ) + " decal volumes" );
-			slot = freeSlot;
-			S.vols[slot] = AdVol();
-			S.vols[slot].gl = x.vol;
-		}
-		AdVol & vo = S.vols[slot];
-		unsigned tex = 0;
-		if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &g_adVolKeys[slot] ), 1, x.dims[0], x.dims[1], 3 * x.dims[2], kRgba32f, tex, w ) ) {
-			vo = AdVol();
-			return refuse( "a volume twin: " + w );
-		}
-		const bool same = vo.tex == tex && x.volGen != 0 && vo.gen == x.volGen && std::equal( x.dims, x.dims + 3, vo.dims );
-		if ( !same ) {
-			g.copyImageSubData( x.vol, kTexture3D, 0, 0, 0, 0, tex, kTexture3D, 0, 0, 0, 0, x.dims[0], x.dims[1], 3 * x.dims[2] );
-			twinCopies++;
-			vo.tex = tex;
-			vo.gen = x.volGen;
-			std::copy( x.dims, x.dims + 3, vo.dims );
-		}
-		volOf[std::size_t( c )] = slot;
-	}
-	// the vertices: GL's buffers read when their generation moves (vec3: the mask's, then the box's 36)
 	std::size_t geoNeed = 48;
-	for ( int c = 0; c < n; c++ ) {
-		const AoDecalCopy & x = r.copies[std::size_t( c )];
-		const int verts = x.maskVerts + 36;
-		AdVbo & b = S.vbos[x.vbo];
-		if ( x.volGen == 0 || b.gen != x.volGen || b.verts != verts ) {
-			b.pos.assign( std::size_t( verts ) * 3, 0.0f );
-			while ( g.getError() != 0 ) {
-			}
-			S.getNamedBufferSubData( x.vbo, 0, std::ptrdiff_t( b.pos.size() * 4 ), b.pos.data() );
-			if ( g.getError() != 0 ) {
-				S.vbos.erase( x.vbo );
-				return refuse( "copy " + std::to_string( c ) + ": the vertex buffer read failed (" + std::to_string( verts ) + " vertices)" );
-			}
-			b.gen = x.volGen;
-			b.verts = verts;
+	const Shared * gb = nullptr;
+	if ( native ) {
+		gb = sharedFind( r.gbufKey );
+		if ( !gb || !gb->view )
+			return refuse( "native g-buffer key is not a live shared target" );
+		for ( int c = 0; c < n; c++ ) {
+			const AoDecalCopy & x = r.copies[std::size_t( c )];
+			const Shared * vt = sharedFind( x.volKey );
+			if ( !vt || !vt->view )
+				return refuse( "copy " + std::to_string( c ) + ": native volume key is not a live shared target" );
+			const int verts = x.maskVerts + 36;
+			geoNeed += ( std::size_t( verts ) * 12 + 15 ) / 16 * 16;
 		}
-		geoNeed += ( std::size_t( verts ) * 12 + 15 ) / 16 * 16;
+	} else {
+		unsigned gbTex = 0;
+		if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &g_adGbufKey ), 0, r.w, r.h, 1, kRgba32f, gbTex, w ) )
+			return refuse( "the g-buffer twin: " + w );
+		g.copyImageSubData( r.gbuf, kTexture2D, 0, 0, 0, 0, gbTex, kTexture2D, 0, 0, 0, 0, r.w, r.h, 1 );
+		twinCopies = 1;
+		for ( int c = 0; c < n; c++ ) {
+			const AoDecalCopy & x = r.copies[std::size_t( c )];
+			int slot = -1, freeSlot = -1;
+			for ( int i = 0; i < kAdMaxVols && slot < 0; i++ ) {
+				if ( S.vols[i].gl == x.vol )
+					slot = i;
+				else if ( freeSlot < 0 && !S.vols[i].gl )
+					freeSlot = i;
+			}
+			if ( slot < 0 ) {
+				if ( freeSlot < 0 )
+					return refuse( "more than " + std::to_string( kAdMaxVols ) + " decal volumes" );
+				slot = freeSlot;
+				S.vols[slot] = AdVol();
+				S.vols[slot].gl = x.vol;
+			}
+			AdVol & vo = S.vols[slot];
+			unsigned tex = 0;
+			if ( !sharedTarget( reinterpret_cast<std::uintptr_t>( &g_adVolKeys[slot] ), 1, x.dims[0], x.dims[1], 3 * x.dims[2], kRgba32f, tex, w ) ) {
+				vo = AdVol();
+				return refuse( "a volume twin: " + w );
+			}
+			const bool same = vo.tex == tex && x.volGen != 0 && vo.gen == x.volGen && std::equal( x.dims, x.dims + 3, vo.dims );
+			if ( !same ) {
+				g.copyImageSubData( x.vol, kTexture3D, 0, 0, 0, 0, tex, kTexture3D, 0, 0, 0, 0, x.dims[0], x.dims[1], 3 * x.dims[2] );
+				twinCopies++;
+				vo.tex = tex;
+				vo.gen = x.volGen;
+				std::copy( x.dims, x.dims + 3, vo.dims );
+			}
+			volOf[std::size_t( c )] = slot;
+		}
+		// the vertices: GL's buffers read when their generation moves (vec3: the mask's, then the box's 36)
+		for ( int c = 0; c < n; c++ ) {
+			const AoDecalCopy & x = r.copies[std::size_t( c )];
+			const int verts = x.maskVerts + 36;
+			AdVbo & b = S.vbos[x.vbo];
+			if ( x.volGen == 0 || b.gen != x.volGen || b.verts != verts ) {
+				b.pos.assign( std::size_t( verts ) * 3, 0.0f );
+				while ( g.getError() != 0 ) {
+				}
+				S.getNamedBufferSubData( x.vbo, 0, std::ptrdiff_t( b.pos.size() * 4 ), b.pos.data() );
+				if ( g.getError() != 0 ) {
+					S.vbos.erase( x.vbo );
+					return refuse( "copy " + std::to_string( c ) + ": the vertex buffer read failed (" + std::to_string( verts ) + " vertices)" );
+				}
+				b.gen = x.volGen;
+				b.verts = verts;
+			}
+			geoNeed += ( std::size_t( verts ) * 12 + 15 ) / 16 * 16;
+		}
+		gb = sharedFind( reinterpret_cast<std::uintptr_t>( &g_adGbufKey ) );
+		if ( !gb )
+			return refuse( "the g-buffer twin is gone" );
 	}
 	const int nSlices = 2 * n + 1;
-	const Shared * gb = sharedFind( reinterpret_cast<std::uintptr_t>( &g_adGbufKey ) );
-	if ( !gb )
-		return refuse( "the g-buffer twin is gone" );
 	if ( !adFb( tg, id, dsT, w ) || !adSets( nSlices, w ) || !csmBuf( S.geo, VkDeviceSize( geoNeed ), false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, w )
 		|| !csmBuf( S.ubo, kAdSlice * VkDeviceSize( nSlices ), false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w ) )
 		return breakOff( w );
@@ -613,10 +637,16 @@ bool aoDecalRun( const AoDecalRun & r, std::string & why )
 	int draws = 1;
 	for ( int c = 0; c < n; c++ ) {
 		const AoDecalCopy & x = r.copies[std::size_t( c )];
-		const AdVbo & b = S.vbos[x.vbo];
 		const VkDeviceSize off = at;
-		std::memcpy( geo + off, b.pos.data(), b.pos.size() * 4 );
-		at += VkDeviceSize( ( b.pos.size() * 4 + 15 ) / 16 * 16 );
+		if ( native ) {
+			const std::size_t bytes = std::size_t( x.maskVerts + 36 ) * 12;
+			std::memcpy( geo + off, x.pos, bytes );
+			at += VkDeviceSize( ( bytes + 15 ) / 16 * 16 );
+		} else {
+			const AdVbo & b = S.vbos[x.vbo];
+			std::memcpy( geo + off, b.pos.data(), b.pos.size() * 4 );
+			at += VkDeviceSize( ( b.pos.size() * 4 + 15 ) / 16 * 16 );
+		}
 		for ( int k = 0; k < 2; k++ ) {
 			const int s = 1 + 2 * c + k;
 			std::uint8_t * sl = ubo + kAdSlice * VkDeviceSize( s );
@@ -658,7 +688,10 @@ bool aoDecalRun( const AoDecalRun & r, std::string & why )
 		bi[q * 2 + 1] = { S.ubo.buf, sl + kAdPsAt, VkDeviceSize( kT_aodecalPsBytes ) };
 		VkImageView volView = F.d3;
 		if ( s > 0 ) {
-			const Shared * vt = sharedFind( reinterpret_cast<std::uintptr_t>( &g_adVolKeys[volOf[std::size_t( ( s - 1 ) / 2 )]] ) );
+			const int ci = ( s - 1 ) / 2;
+			const Shared * vt = native
+				? sharedFind( r.copies[std::size_t( ci )].volKey )
+				: sharedFind( reinterpret_cast<std::uintptr_t>( &g_adVolKeys[volOf[std::size_t( ci )]] ) );
 			if ( !vt )
 				return refuse( "a volume twin is gone" );
 			volView = vt->view;
@@ -686,17 +719,22 @@ bool aoDecalRun( const AoDecalRun & r, std::string & why )
 	S.clearImg[0] = tg->img;
 	S.clearImg[1] = id->img;
 	// GL's targets and the twins signalled -> the worker's job -> GL waits
-	std::vector<GLuint> texNames { tg->tex, id->tex, dsT->tex, gb->tex };
-	for ( int c = 0; c < n; c++ )
-		texNames.push_back( S.vols[volOf[std::size_t( c )]].tex );
-	std::sort( texNames.begin(), texNames.end() );
-	texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
-	std::vector<GLenum> lay( texNames.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
-	g.flush();
+	std::vector<GLuint> texNames;
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		texNames = { tg->tex, id->tex, dsT->tex, gb->tex };
+		for ( int c = 0; c < n; c++ )
+			texNames.push_back( S.vols[volOf[std::size_t( c )]].tex );
+		std::sort( texNames.begin(), texNames.end() );
+		texNames.erase( std::unique( texNames.begin(), texNames.end() ), texNames.end() );
+		lay.assign( texNames.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+		g.flush();
+	}
 	if ( !opWorkerRun( adWork, w ) )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the decals
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( texNames.size() ), texNames.data(), lay.data() );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

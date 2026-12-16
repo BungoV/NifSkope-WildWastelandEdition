@@ -22,6 +22,17 @@ namespace WwVkPresent
  * layer sched.commit gave; encodeOnly (gate arm E): no page draw, the route's scratch (fgPaintPageTex) as the gate filled it
  * is encoded; red (route reds, the gate's): 1 the blocks into layer + 1 (wrong page), 2 the blocks never copied into the
  * pool (a stale page), 4 the encode skipped (the blocks cleared to 0 and copied) */
+struct FgPaintNativeInput
+{
+	std::string name;
+	std::uintptr_t sharedKey = 0;
+	std::uintptr_t twinKey = 0;
+	std::uintptr_t bufKey = 0;
+	std::uint64_t directTexHandle = 0;
+	unsigned magF = 0x2601, minF = 0x2601, wrap[3] = { 0x2901, 0x2901, 0x2901 };
+	float aniso = 1.0f;
+};
+
 struct FgPaintRun
 {
 	unsigned prog = 0;
@@ -30,6 +41,7 @@ struct FgPaintRun
 	std::uintptr_t poolKey = 0;
 	bool encodeOnly = false;
 	int red = 0;
+	std::vector<FgPaintNativeInput> nativeInputs;  //!< Wave 150D.3C: native zero-GL inputs when viewIsNative()
 };
 
 struct FgPaintStat

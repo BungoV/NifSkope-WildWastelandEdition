@@ -79,6 +79,7 @@ BSD License - see nifskope.h
 #include "gl/dalcfit.h"	// lane SKYLIGHT1: the up / down poles read exactly
 #include "features/overlays/debugview.h"	// lane DEBUGVIEW1: a debug view is a probe pass
 #include "features/vkframe/vkpresent.h"	// lane VKFAR1 (row G3): the far dots on the Vulkan view
+#include "features/vkframe/vkfarcards.h"	// Wave 150D.2: farTexelBufferSetNative
 #include "features/vkframe/vkobjpipe.h"	// lane VKOBJ4: the light buffers as stores (objBlTexelFill)
 #include "features/near/cellbindless.h"	// lane VKOBJ4: WwBl::vkShadeOn
 
@@ -499,9 +500,12 @@ int wwCellLightsVersion( const void * nif )
 
 quint64 wwCellLightsStateKey( Scene * scene )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene )
 		return 0;
-	const auto it = gpus().constFind( scene->renderer );
+	Renderer * rk = WwVkPresent::viewIsNative() ? nullptr : scene->renderer;
+	if ( !WwVkPresent::viewIsNative() && !rk )
+		return 0;
+	const auto it = gpus().constFind( rk );
 	if ( it == gpus().constEnd() )
 		return 0;
 	const Gpu & g = *it;
@@ -671,6 +675,8 @@ int wwCellFarDotsDraw( Scene * scene )
 	if ( !Fr || Fr->dots.size() < 8 )
 		return 0;
 	Renderer * r = scene->renderer;
+	if ( !r )
+		return 0;
 	NifSkopeOpenGLContext::Program * prog = r->useProgram( "cell_fardots.prog" );
 	if ( !prog ) {
 		s.dotsLast = 0;
@@ -761,13 +767,16 @@ void wwCellLightsSetOn( bool on )
 
 bool wwCellLightsWanted( Scene * scene )
 {
-	if ( !scene || !scene->renderer || !scene->nifModel || scene->selecting )
+	if ( !scene || !scene->nifModel || scene->selecting )
+		return false;
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
 		return false;
 	// a Pass other than Combined draws through the cell program with the Cell lights row off too
 	if ( !( st().on || wwCellPassFor( scene->nifModel ) > 0 ) || !wwCellLightsFor( scene->nifModel ) )
 		return false;
 	// an orthographic camera has no eye position to measure light distances from
-	return scene->hasOption( Scene::DoLighting ) && scene->renderer->globalUniforms->projectionMatrix[3][3] != 1.0f;
+	return scene->hasOption( Scene::DoLighting ) && pm[3][3] != 1.0f;
 }
 
 /* The effect program takes no cell uniforms, so in a probe pass a see-through effect would write its own color
@@ -1367,26 +1376,37 @@ void wwCellLightsUniforms( Scene * scene )
 			g.spheres.insert( g.spheres.end(), t.begin() + std::ptrdiff_t( o ), t.begin() + std::ptrdiff_t( o + 4 ) );
 		if ( t.empty() )
 			t.assign( kTexelsPerLight * 4, 0.0f );	// a buffer texture must have a store
-		if ( !g.tex )
-			fn->glGenTextures( 1, &g.tex );
-		// lane VKOBJ4: under WW_VKOBJ_SHADE a store (exported Vulkan memory GL writes; the Vulkan runs read it in place)
-		bool moved = false;
-		const bool stored = WwVkPresent::objBlTexelFill( g.buf, g.bufStored, WwBl::vkShadeOn(),
-			{ { t.data(), t.size() * sizeof( float ) }, { x.data(), x.size() * sizeof( float ) } }, moved );
-		if ( moved )
-			g.texAttached = false;
-		if ( !stored ) {
-			if ( !g.buf )
-				fn->glGenBuffers( 1, &g.buf );
-			fn->glBindBuffer( GL_TEXTURE_BUFFER, g.buf );
-			if ( x.empty() ) {
-				fn->glBufferData( GL_TEXTURE_BUFFER, GLsizeiptr( t.size() * sizeof( float ) ), t.data(), GL_STATIC_DRAW );
-			} else {	// lane LIGHTS5: the lights, then the patterns and fog scales
-				fn->glBufferData( GL_TEXTURE_BUFFER, GLsizeiptr( ( t.size() + x.size() ) * sizeof( float ) ), nullptr, GL_STATIC_DRAW );
-				fn->glBufferSubData( GL_TEXTURE_BUFFER, 0, GLsizeiptr( t.size() * sizeof( float ) ), t.data() );
-				fn->glBufferSubData( GL_TEXTURE_BUFFER, GLintptr( t.size() * sizeof( float ) ), GLsizeiptr( x.size() * sizeof( float ) ), x.data() );
+		if ( WwVkPresent::viewIsNative() ) {
+			static char sNativeLightsKey = 0;
+			std::vector<float> combined = t;
+			if ( !x.empty() )
+				combined.insert( combined.end(), x.begin(), x.end() );
+			std::string why;
+			WwVkPresent::farTexelBufferSetNative( reinterpret_cast<std::uintptr_t>( &sNativeLightsKey ),
+				combined.data(), combined.size() * sizeof( float ), 0x8814u /* GL_RGBA32F */, why );
+			g.texAttached = true;
+		} else {
+			if ( !g.tex )
+				fn->glGenTextures( 1, &g.tex );
+			// lane VKOBJ4: under WW_VKOBJ_SHADE a store (exported Vulkan memory GL writes; the Vulkan runs read it in place)
+			bool moved = false;
+			const bool stored = WwVkPresent::objBlTexelFill( g.buf, g.bufStored, WwBl::vkShadeOn(),
+				{ { t.data(), t.size() * sizeof( float ) }, { x.data(), x.size() * sizeof( float ) } }, moved );
+			if ( moved )
+				g.texAttached = false;
+			if ( !stored ) {
+				if ( !g.buf )
+					fn->glGenBuffers( 1, &g.buf );
+				fn->glBindBuffer( GL_TEXTURE_BUFFER, g.buf );
+				if ( x.empty() ) {
+					fn->glBufferData( GL_TEXTURE_BUFFER, GLsizeiptr( t.size() * sizeof( float ) ), t.data(), GL_STATIC_DRAW );
+				} else {	// lane LIGHTS5: the lights, then the patterns and fog scales
+					fn->glBufferData( GL_TEXTURE_BUFFER, GLsizeiptr( ( t.size() + x.size() ) * sizeof( float ) ), nullptr, GL_STATIC_DRAW );
+					fn->glBufferSubData( GL_TEXTURE_BUFFER, 0, GLsizeiptr( t.size() * sizeof( float ) ), t.data() );
+					fn->glBufferSubData( GL_TEXTURE_BUFFER, GLintptr( t.size() * sizeof( float ) ), GLsizeiptr( x.size() * sizeof( float ) ), x.data() );
+				}
+				fn->glBindBuffer( GL_TEXTURE_BUFFER, 0 );
 			}
-			fn->glBindBuffer( GL_TEXTURE_BUFFER, 0 );
 		}
 		g.doc = scene->nifModel;
 		g.version = s.version.value( scene->nifModel );
@@ -1658,7 +1678,12 @@ void wwCellLightsUniforms( Scene * scene )
 	 * this draw uses them; a GPU with fewer than 23 units never draws far light */
 	const WwCellFar * Fr = on && s.farOn && pass == 0 && g.units > kFarPlacedUnit ? wwCellFarFor( scene->nifModel ) : nullptr;
 	if ( Fr && !Fr->slotTab.empty() && ( g.farDoc != scene->nifModel || g.farVersion != s.farVersion.value( scene->nifModel ) ) ) {
-		auto upBuf = [&]( GLuint & buf, GLuint & tex, GLuint & att, bool & stored, const void * data, size_t bytes ) {
+		auto upBuf = [&]( GLuint & buf, GLuint & tex, GLuint & att, bool & stored, const void * data, size_t bytes, char * nativeTag ) {
+			if ( WwVkPresent::viewIsNative() ) {
+				std::string why;
+				WwVkPresent::farTexelBufferSetNative( reinterpret_cast<std::uintptr_t>( nativeTag ), data, bytes, 0x8814u /* GL_RGBA32F */, why );
+				return;
+			}
 			if ( !tex )
 				fn->glGenTextures( 1, &tex );
 			bool moved = false;	// lane VKOBJ4: under WW_VKOBJ_SHADE a store (the Vulkan runs read it in place)
@@ -1673,9 +1698,10 @@ void wwCellLightsUniforms( Scene * scene )
 			fn->glBufferData( GL_TEXTURE_BUFFER, GLsizeiptr( bytes ), data, GL_STATIC_DRAW );
 			fn->glBindBuffer( GL_TEXTURE_BUFFER, 0 );
 		};
-		upBuf( g.farSlotBuf, g.farSlotTex, g.farSlotAtt, g.farSlotStored, Fr->slotTab.data(), Fr->slotTab.size() * sizeof( float ) );
-		upBuf( g.farRecBuf, g.farRecTex, g.farRecAtt, g.farRecStored, Fr->recs.data(), Fr->recs.size() * sizeof( float ) );
-		if ( !Fr->placed.empty() ) {
+		static char sNativeFarSlotsKey = 0, sNativeFarRecsKey = 0;
+		upBuf( g.farSlotBuf, g.farSlotTex, g.farSlotAtt, g.farSlotStored, Fr->slotTab.data(), Fr->slotTab.size() * sizeof( float ), &sNativeFarSlotsKey );
+		upBuf( g.farRecBuf, g.farRecTex, g.farRecAtt, g.farRecStored, Fr->recs.data(), Fr->recs.size() * sizeof( float ), &sNativeFarRecsKey );
+		if ( !Fr->placed.empty() && !WwVkPresent::viewIsNative() ) {
 			if ( !g.farPlacedTex )
 				fn->glGenTextures( 1, &g.farPlacedTex );
 			u.raw( kFarPlacedUnit );
@@ -2762,4 +2788,299 @@ void wwCellGiWaterDraw( Scene * scene, int block, bool cellProgram )
 bool wwCellLitProbePicture()
 {
 	return ( st().measuring ? 6 : st().probe ) != 0;
+}
+
+bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
+{
+	out = WwCellLightsNative {};
+	if ( !scene || !scene->nifModel )
+		return false;
+	if ( !wwCellLightsWanted( scene ) )
+		return false;
+	ClState & s = st();
+	if ( !s.nifx.isEmpty() )
+		nifxTick( scene->nifModel );
+	physTick( scene->nifModel );
+	const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
+	if ( !L )
+		return false;
+
+	static char sNativeLightsKey = 0;
+	static char sNativeFarSlotsKey = 0;
+	static char sNativeFarRecsKey = 0;
+
+	const bool outdoor = wwCellAsOutdoor( L );
+	out.cellOn = true;
+	out.cellInterior = !outdoor;
+	out.cellSkyVis = wwCellSkyVis();
+	out.cellRed = s.red;
+	const wwlp::Params phys = wwLightPhysParams();
+	out.cellLightPhys[0] = float( phys.mode );
+	out.cellLightPhys[1] = phys.anchor;
+	out.cellLightPhys[2] = phys.sourceFraction;
+	out.cellLightPhys[3] = phys.advNumerator;
+	out.cellLightPhysB[0] = phys.advMinMetres;
+	out.cellLightPhysB[1] = phys.areaWorld;
+	out.cellLightPhysB[2] = float( phys.red );
+	out.cellLightPhysB[3] = 0.0f;
+	{
+		const bool ps = wwPhysSkyOn();
+		out.cellFxEmitK = ps ? wwPhysEmitScale() : 0.0f;
+		out.cellFxUnlitK = !ps ? 0.0f : ( L->interior && !outdoor ) ? physInteriorK( L ) : wwLookdevPhysLight();
+	}
+	for ( int i = 0; i < 3; i++ )
+		out.cellCenter[i] = L->center[i];
+
+	// Directional light + Sunlight Scale (matches wwCellLightsUniforms:2094-2120)
+	bool hasDir = L->hasDirectional;
+	float dirTo[3] = { L->dirTo[0], L->dirTo[1], L->dirTo[2] };
+	float dirColor[3] = { L->dirColor[0], L->dirColor[1], L->dirColor[2] };
+	for ( int c = 0; c < 3 && !outdoor; c++ )
+		dirColor[c] *= physInteriorK( L );
+	const float sunScale = ( outdoor && wwLookdevActive() ) ? wwLookdevSunlightScale() : 1.0f;
+	out.cellSunScale = sunScale;
+	if ( outdoor && wwLookdevActive() ) {
+		float dalcW[6][3], dif[4] = {}, amb[4] = {};
+		if ( wwLookdevDalc( dalcW ) ) {
+			wwLookdevLight( dirTo, dif, amb );
+			for ( int c = 0; c < 3; c++ )
+				dirColor[c] = dif[c] * sunScale;
+			hasDir = dirColor[0] > 0.0f || dirColor[1] > 0.0f || dirColor[2] > 0.0f;
+		}
+	}
+	out.cellHasDir = hasDir;
+	for ( int c = 0; c < 3; c++ ) {
+		out.cellDirTo[c] = dirTo[c];
+		out.cellDirColor[c] = dirColor[c];
+	}
+
+	// DALC ambient (exact match with wwCellLightsUniforms:2037-2062 & 2290-2322)
+	const float ( *D )[3] = L->dalc;
+	float skyD[6][3];
+	bool skyLitAmb = false;
+	if ( wwCellSkyLitNow( L ) ) {
+		float lin[6][3];
+		if ( wwLookdevDalc( lin ) ) {
+			const bool flip = wwLookdevRed( "dalcflip" );
+			for ( int a = 0; a < 6; a++ )
+				for ( int c = 0; c < 3; c++ )
+					skyD[a][c] = std::pow( std::max( lin[flip ? a : ( a ^ 1 )][c], 0.0f ), 1.0f / 2.2f );
+			D = skyD;
+			skyLitAmb = true;
+		}
+	}
+	const bool dalc = ( L->hasDalc || skyLitAmb ) && !( s.red & 4 );
+	out.cellHasDalc = dalc;
+	const float dk = skyLitAmb ? 1.0f : std::pow( physInteriorK( L ), 1.0f / 2.2f );
+	if ( dalc ) {
+		for ( int c = 0; c < 3; c++ ) {
+			float mean = 0.0f;
+			for ( int a = 0; a < 6; a++ )
+				mean += D[a][c] / 6.0f;
+			out.cellDalc[c * 4 + 0] = ( D[0][c] - D[1][c] ) * 0.5f * dk;
+			out.cellDalc[c * 4 + 1] = ( D[2][c] - D[3][c] ) * 0.5f * dk;
+			out.cellDalc[c * 4 + 2] = ( D[4][c] - D[5][c] ) * 0.5f * dk;
+			out.cellDalc[c * 4 + 3] = mean * dk;
+		}
+	}
+	bool extDalc = false;
+	float ambLum = -1.0f;
+	if ( outdoor && hasDir && wwLookdevActive() ) {
+		WW_SWITCH_STATIC( QByteArray, extRed, wwEnv( "WW_CELL_EXTAMB_RED" ).trimmed() );
+		float w[6][3];
+		if ( extRed != "flat" && wwLookdevDalc( w ) ) {
+			float flash[6][3];
+			if ( wwLightningGround( flash ) )
+				for ( int a = 0; a < 6; a++ )
+					for ( int c = 0; c < 3; c++ )
+						w[a][c] += flash[a][c];
+			const bool flip = extRed == "flip";
+			WW_SWITCH_STATIC( bool, fitRed, wwEnvStr( "WW_CELL_DALC_FIT_RED" ).trimmed() == QLatin1StringView( "1" ) );
+			float gv[6][3];
+			for ( int a = 0; a < 6; a++ )
+				for ( int c = 0; c < 3; c++ )
+					gv[a][c] = std::pow( std::max( w[a][c], 0.0f ), 1.0f / 2.2f );
+			for ( int c = 0; c < 3; c++ ) {
+				float mean = 0.0f;
+				for ( int a = 0; a < 6; a++ )
+					mean += gv[a][c] / 6.0f;
+				ambLum = std::max( ambLum, 0.0f ) + mean * mean * ( c == 0 ? 0.2126f : c == 1 ? 0.7152f : 0.0722f );
+				const float sgn = flip ? 0.5f : -0.5f;
+				const float gc[6] = { gv[0][c], gv[1][c], gv[2][c], gv[3][c], gv[4][c], gv[5][c] };
+				float e[4];
+				WwDalcFit::encode( gc, sgn, fitRed, e );
+				out.cellDalc[c * 4 + 0] = e[0];
+				out.cellDalc[c * 4 + 1] = e[1];
+				out.cellDalc[c * 4 + 2] = e[2];
+				out.cellDalc[c * 4 + 3] = e[3];
+			}
+			extDalc = true;
+		}
+	}
+	out.cellExtDalc = extDalc;
+	if ( ambLum >= 0.0f ) {
+		const float sunLum = 0.2126f * dirColor[0] + 0.7152f * dirColor[1] + 0.0722f * dirColor[2];
+		wwShadowSetAirAmbientShare( ambLum / std::max( ambLum + 0.25f * sunLum, 1e-6f ) );
+	}
+
+	// ImageSpace & grading LUT (mirrors wwCellLightsUniforms:1862-1993 so wwCellHdrEnd has live LUT + exposure)
+	int isStamp = 0;
+	const WwCellLighting * LI = isLighting( scene->nifModel, &isStamp );
+	float adapted = s.adapted.value( scene->nifModel, -1.0f );
+	if ( adapted < 0.0f && LI && wwCellImageSpaceWanted( scene ) ) {
+		adapted = 0.25f;
+		s.adapted.insert( scene->nifModel, adapted );
+	}
+	const bool isDraw = LI && !s.measuring && adapted >= 0.0f && wwCellImageSpaceWanted( scene );
+	out.cellIsOn = isDraw;
+	out.cellIsLinear = isDraw && wwCellHdrActive();
+	out.cellIsRed = s.isRed;
+	out.cellIsVanCurve = wwCellTonemapVanilla();
+	{
+		float wb[3];
+		wwAtmoWbGain( wb );
+		out.cellIsWbD[0] = wb[0] - 1.0f;
+		out.cellIsWbD[1] = wb[1] - 1.0f;
+		out.cellIsWbD[2] = wb[2] - 1.0f;
+	}
+	Gpu & g = gpus()[nullptr];
+	if ( isDraw ) {
+		const float * h = LI->isHdr;
+		if ( wwCellHdrActive() )
+			wwPhysNoteCellFrame();
+		wwPhysNoteOutdoor( !L->interior || outdoor );
+		out.cellIsExposure = wwPhysSkyOn() ? wwPhysExposure( h, adapted ) : wwCellExposure( h, adapted );
+		out.cellIsE = h[1];
+		out.cellIsAdapted = adapted;
+		for ( int c = 0; c < 3; c++ )
+			out.cellIsCine[c] = LI->isCine[c];
+		for ( int c = 0; c < 4; c++ )
+			out.cellIsTint[c] = LI->isTint[c];
+		const bool hasLut = ( LI->isLut.size() == 16 * 16 * 16 * 3 );
+		if ( hasLut && ( g.lutDoc != scene->nifModel || g.lutVersion != s.version.value( scene->nifModel ) || g.lutStamp != isStamp ) ) {
+			g.lutDoc = scene->nifModel;
+			g.lutVersion = s.version.value( scene->nifModel );
+			g.lutStamp = isStamp;
+			toneInputs().lutGen++;
+		}
+		out.cellIsLutOn = hasLut;
+		toneInputs().lut = hasLut ? LI->isLut.data() : nullptr;
+	} else {
+		toneInputs().lut = nullptr;
+	}
+
+	// Fog (interior L->fogK or exterior Lookdev weather fog)
+	if ( L->hasFog ) {
+		out.fogOn = true;
+		float fK[6][4];
+		std::memcpy( fK, L->fogK, sizeof( fK ) );
+		WwFog wf;
+		const bool skyFog = wwCellSkyLitNow( L ) && wwLookdevFogNow( wf );
+		if ( skyFog )
+			for ( int k = 1; k <= 4; k++ )
+				for ( int c = 0; c < 3; c++ )
+					fK[k][c] = wf.K[k][c];
+		const float fu = !wwPhysSkyOn() ? 1.0f : skyFog ? wwLookdevPhysLight() : physInteriorK( L );
+		for ( int k = 1; k <= 4; k++ )
+			for ( int c = 0; c < 3; c++ )
+				fK[k][c] *= fu;
+		out.fogUnit = fu;
+		std::memcpy( out.fogK, fK, sizeof( out.fogK ) );
+	} else if ( outdoor && wwLookdevActive() && wwLookdevFog() ) {
+		WwFog wf;
+		if ( wwLookdevFogNow( wf ) ) {
+			out.fogOn = true;
+			const float fu = wwPhysSkyOn() ? wwLookdevPhysLight() : 1.0f;
+			float fK[6][4];
+			std::memcpy( fK, wf.K, sizeof( fK ) );
+			for ( int k = 1; k <= 4; k++ )
+				for ( int c = 0; c < 3; c++ )
+					fK[k][c] *= fu;
+			out.fogUnit = fu;
+			std::memcpy( out.fogK, fK, sizeof( out.fogK ) );
+			const Transform & vt = scene->view;
+			float vs[3] = {
+				vt.rotation( 0, 0 ) * dirTo[0] + vt.rotation( 0, 1 ) * dirTo[1] + vt.rotation( 0, 2 ) * dirTo[2],
+				vt.rotation( 1, 0 ) * dirTo[0] + vt.rotation( 1, 1 ) * dirTo[1] + vt.rotation( 1, 2 ) * dirTo[2],
+				vt.rotation( 2, 0 ) * dirTo[0] + vt.rotation( 2, 1 ) * dirTo[1] + vt.rotation( 2, 2 ) * dirTo[2]
+			};
+			const float vl = std::sqrt( vs[0] * vs[0] + vs[1] * vs[1] + vs[2] * vs[2] );
+			if ( vl > 0.0f ) {
+				vs[0] /= vl;
+				vs[1] /= vl;
+				vs[2] /= vl;
+			}
+			out.fogSun[0] = vs[0];
+			out.fogSun[1] = vs[1];
+			out.fogSun[2] = vs[2];
+			out.fogSun[3] = 1.0f;
+			const float invSun = sunScale > 1e-6f ? ( 1.0f / sunScale ) : 1.0f;
+			out.fogSunColour[0] = dirColor[0] * invSun;
+			out.fogSunColour[1] = dirColor[1] * invSun;
+			out.fogSunColour[2] = dirColor[2] * invSun;
+			out.fogSunColour[3] = 8.0f;
+		}
+	}
+
+	// Pack & upload placed lights buffer to native farTexelBuffer + populate gpus()[nullptr] for clusters & volair
+	const int nL = int( L->lights.size() );
+	std::vector<float> & t = g.texels;
+	t.clear();
+	t.reserve( std::size_t( std::max( nL, 1 ) ) * std::size_t( kTexelsPerLight * 4 ) );
+	g.spheres.clear();
+	g.spheres.reserve( std::size_t( nL ) * 4u );
+	for ( int i = 0; i < nL; i++ ) {
+		const WwCellLight & l = L->lights[i];
+		float dim = 1.0f, off[3] = { 0.0f, 0.0f, 0.0f };
+		wwCellFlickerOf( scene->nifModel, i, &dim, off );
+		const float px = l.pos[0] + off[0];
+		const float py = l.pos[1] + off[1];
+		const float pz = l.pos[2] + off[2];
+		g.spheres.push_back( px );
+		g.spheres.push_back( py );
+		g.spheres.push_back( pz );
+		g.spheres.push_back( l.radius );
+		const float shape = l.spot ? l.cosOuter : l.shape == 1 ? -3.0f : l.shape == 2 ? -4.0f : -2.0f;
+		int slot = -1;
+		for ( int si = 0; si < kShadowSlots; si++ ) {
+			if ( g.shSlot[si] == i ) {
+				slot = si;
+				break;
+			}
+		}
+		const float tex[kTexelsPerLight * 4] = {
+			px, py, pz, l.radius,
+			l.color[0] * dim, l.color[1] * dim, l.color[2] * dim, shape,
+			l.dir[0], l.dir[1], l.dir[2], l.cone,
+			l.bias, l.scale, l.exponent,
+			float( ( l.noSpecular ? 1 : 0 ) | ( l.noRim ? 2 : 0 ) | ( l.ignoreRoughness ? 4 : 0 ) | ( l.flicker ? 8 : 0 ) ),
+			float( slot ), float( l.shadow ), l.nearClip, l.shadowBias,
+			l.box[0][0], l.box[0][1], l.box[0][2], l.box[0][3],
+			l.box[1][0], l.box[1][1], l.box[1][2], l.box[1][3],
+			l.box[2][0], l.box[2][1], l.box[2][2], l.box[2][3] };
+		t.insert( t.end(), tex, tex + kTexelsPerLight * 4 );
+	}
+	if ( t.empty() )
+		t.assign( std::size_t( kTexelsPerLight * 4 ), 0.0f );
+	g.doc = scene->nifModel;
+	g.version = s.version.value( scene->nifModel );
+	g.count = nL;
+	g.texelStamp++;
+
+	std::string why;
+	const std::uintptr_t lk = reinterpret_cast<std::uintptr_t>( &sNativeLightsKey );
+	if ( WwVkPresent::farTexelBufferSetNative( lk, t.data(), t.size() * sizeof( float ), 0x8814u /* GL_RGBA32F */, why ) ) {
+		out.lightsBufKey = lk;
+		out.lightCount = PassTime::lightLoopOff() ? 0 : nL;
+	}
+
+	if ( const WwCellFar * Fr = wwCellFarFor( scene->nifModel ); Fr && !Fr->slotTab.empty() && !Fr->recs.empty() ) {
+		const std::uintptr_t sk = reinterpret_cast<std::uintptr_t>( &sNativeFarSlotsKey );
+		const std::uintptr_t rk = reinterpret_cast<std::uintptr_t>( &sNativeFarRecsKey );
+		if ( WwVkPresent::farTexelBufferSetNative( sk, Fr->slotTab.data(), Fr->slotTab.size() * sizeof( float ), 0x8814u, why ) )
+			out.farSlotsBufKey = sk;
+		if ( WwVkPresent::farTexelBufferSetNative( rk, Fr->recs.data(), Fr->recs.size() * sizeof( float ), 0x8814u, why ) )
+			out.farRecsBufKey = rk;
+	}
+	return true;
 }

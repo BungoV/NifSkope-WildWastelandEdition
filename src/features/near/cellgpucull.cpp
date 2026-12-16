@@ -578,18 +578,29 @@ void restore( G43 * g, const GlSaved & s )
 bool target( G43 * g, Gpu & G, int w, int h, int samples, GLenum fmt, bool share )
 {
 	const std::uintptr_t key = reinterpret_cast<std::uintptr_t>( &G.shareKey );
+	const bool native = WwVkPresent::viewIsNative();
 	if ( !share )
 		G.vkWhy.clear();
-	const bool keep = G.shared ? ( share && WwVkPresent::sharedTargetIs( key, G.depthTex ) ) : ( !share || !G.vkWhy.empty() );
-	if ( G.fbo && G.w == w && G.h == h && G.samples == samples && G.depthFmt == fmt && keep )
+	const bool keep = G.shared ? ( share && WwVkPresent::sharedTargetIs( key, native ? 0u : G.depthTex ) ) : ( !share || !G.vkWhy.empty() );
+	if ( ( G.fbo || ( native && G.shared ) ) && G.w == w && G.h == h && G.samples == samples && G.depthFmt == fmt && keep )
 		return true;
 	if ( G.shared )
 		WwVkPresent::sharedTargetDrop( key );	// a shutdown already dropped a name that is not live
-	else if ( G.depthTex )
+	else if ( G.depthTex && g )
 		g->glDeleteTextures( 1, &G.depthTex );
 	G.depthTex = 0;
 	G.shared = false;
 	G.vkWhy.clear();
+	if ( native ) {
+		std::string why;
+		if ( WwVkPresent::sharedTargetNative( key, 0, w, h, 1, fmt, why, 1, std::max( 1, samples ) ) ) {
+			G.shared = true;
+			G.w = w; G.h = h; G.samples = samples; G.depthFmt = fmt;
+			return true;
+		}
+		G.vkWhy = why.empty() ? std::string( "no native shared target" ) : why;
+		return false;
+	}
 	if ( !G.fbo )
 		g->glGenFramebuffers( 1, &G.fbo );
 	if ( share ) {

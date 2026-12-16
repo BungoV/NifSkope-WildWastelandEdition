@@ -49,8 +49,11 @@ BSD License - see nifskope.h
 #include "features/weather/weatherrecxwire.h"	// lane WEATHERRECX4: the wired .recx keys
 #include "features/weather/wxoverride.h"	// lane MODULES1 item 12: live weather overrides
 #include "features/vkframe/vkskybody.h"	// lane VKFAR2 G2: the stars and the moon globe in the sky's Vulkan pass
+#include "features/vkframe/vkairinject.h"	// Wave 150D.4: FxNativePack for native sky body uniforms
+#include "features/vkframe/vkobjmesh.h"	// Wave 150D.4: directTexUpload for native sky body textures
 
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QElapsedTimer>
@@ -1748,11 +1751,14 @@ bool wwLookdevGodRays( float m[12], QString * note )
 
 bool wwLookdevFogWanted( Scene * scene )
 {
-	if ( !scene || !scene->renderer )
+	if ( !scene )
+		return false;
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
 		return false;
 	LdState & s = st();
 	const bool leak = !s.fog && wwLookdevRed( "fogleak" );
-	const bool perspective = scene->renderer->globalUniforms->projectionMatrix[3][3] != 1.0f;
+	const bool perspective = pm[3][3] != 1.0f;
 	bool on = ( s.fog || leak ) && wwLookdevActive() && perspective && !scene->selecting;
 	if ( on ) {
 		resolve();
@@ -4742,4 +4748,556 @@ bool wwLookdevCaptureSky( Scene * scene, int n, const float * flatRgb, WwSkyPict
 	if ( !flatRgb && !out.drew.contains( QStringLiteral( "sky:dome(" ) ) && !out.drew.contains( QStringLiteral( "sky:physical(" ) ) )
 		return fail( QStringLiteral( "the dome did not draw (%1)" ).arg( out.drew ) );
 	return true;
+}
+
+namespace
+{
+struct SkyDdsNative
+{
+	int w = 0, h = 0, mips = 1;
+	std::uint32_t vkFmt = 0;
+	int blockBytes = 0;  // 0 = uncompressed (4 bytes per pixel)
+	std::size_t dataOff = 0;
+};
+
+bool parseSkyDdsNative( const unsigned char * b, std::size_t n, SkyDdsNative & o )
+{
+	o = SkyDdsNative();
+	if ( !b || n < 128 || std::memcmp( b, "DDS ", 4 ) != 0 )
+		return false;
+	auto rd32 = []( const unsigned char * p ) -> std::uint32_t {
+		return std::uint32_t( p[0] ) | ( std::uint32_t( p[1] ) << 8 )
+			| ( std::uint32_t( p[2] ) << 16 ) | ( std::uint32_t( p[3] ) << 24 );
+	};
+	if ( rd32( b + 4 ) != 124u )
+		return false;
+	o.h = int( rd32( b + 12 ) );
+	o.w = int( rd32( b + 16 ) );
+	o.mips = std::max( 1, int( rd32( b + 28 ) ) );
+	if ( o.w <= 0 || o.h <= 0 || o.w > 16384 || o.h > 16384 || o.mips > 15 )
+		return false;
+	const std::uint32_t pfFlags = rd32( b + 80 );
+	const std::uint32_t four = rd32( b + 84 );
+	auto cc = []( const char * s ) -> std::uint32_t {
+		return std::uint32_t( s[0] ) | ( std::uint32_t( s[1] ) << 8 )
+			| ( std::uint32_t( s[2] ) << 16 ) | ( std::uint32_t( s[3] ) << 24 );
+	};
+	o.dataOff = 128;
+	std::uint32_t dxgi = 0;
+	if ( ( pfFlags & 0x4u ) && four == cc( "DX10" ) ) {
+		if ( n < 148 )
+			return false;
+		dxgi = rd32( b + 128 );
+		o.dataOff = 148;
+	} else if ( pfFlags & 0x4u ) {
+		if ( four == cc( "DXT1" ) ) dxgi = 71;
+		else if ( four == cc( "DXT3" ) ) dxgi = 74;
+		else if ( four == cc( "DXT5" ) ) dxgi = 77;
+		else if ( four == cc( "ATI1" ) || four == cc( "BC4U" ) ) dxgi = 80;
+		else if ( four == cc( "ATI2" ) || four == cc( "BC5U" ) ) dxgi = 83;
+		else return false;
+	} else if ( ( pfFlags & 0x40u ) && rd32( b + 88 ) == 32u ) {
+		const std::uint32_t rMask = rd32( b + 92 );
+		dxgi = ( rMask == 0x00FF0000u ) ? 87u : 28u;  // BGRA8 vs RGBA8
+	} else {
+		return false;
+	}
+	switch ( dxgi ) {
+	case 71: o.vkFmt = 133u; o.blockBytes = 8; break;   // BC1_RGBA_UNORM
+	case 72: o.vkFmt = 134u; o.blockBytes = 8; break;   // BC1_RGBA_SRGB
+	case 74: o.vkFmt = 135u; o.blockBytes = 16; break;  // BC2_UNORM
+	case 75: o.vkFmt = 136u; o.blockBytes = 16; break;  // BC2_SRGB
+	case 77: o.vkFmt = 137u; o.blockBytes = 16; break;  // BC3_UNORM
+	case 78: o.vkFmt = 138u; o.blockBytes = 16; break;  // BC3_SRGB
+	case 80: o.vkFmt = 139u; o.blockBytes = 8; break;   // BC4_UNORM
+	case 83: o.vkFmt = 141u; o.blockBytes = 16; break;  // BC5_UNORM
+	case 98: o.vkFmt = 145u; o.blockBytes = 16; break;  // BC7_UNORM
+	case 99: o.vkFmt = 146u; o.blockBytes = 16; break;  // BC7_SRGB
+	case 28: o.vkFmt = 37u;  o.blockBytes = 0; break;   // R8G8B8A8_UNORM
+	case 29: o.vkFmt = 43u;  o.blockBytes = 0; break;   // R8G8B8A8_SRGB
+	case 87: o.vkFmt = 44u;  o.blockBytes = 0; break;   // B8G8R8A8_UNORM
+	case 91: o.vkFmt = 50u;  o.blockBytes = 0; break;   // B8G8R8A8_SRGB
+	default: return false;
+	}
+	return true;
+}
+
+std::uint64_t loadSkyTexNative( Scene * scene, const QString & path )
+{
+	struct Cache
+	{
+		std::uint64_t gen = 0;
+		QHash<QString, std::uint64_t> handles;
+	};
+	static Cache cache;
+	const std::uint64_t gen = WwVkPresent::directCacheGen();
+	if ( cache.gen != gen ) {
+		cache.gen = gen;
+		cache.handles.clear();
+	}
+	const QString key = path.toLower();
+	const auto it = cache.handles.constFind( key );
+	if ( it != cache.handles.constEnd() )
+		return *it;
+
+	QByteArray bytes;
+	bool found = false;
+	if ( scene && scene->nifModel )
+		found = scene->nifModel->getResourceFile( bytes, path, "textures", ".dds" );
+	if ( !found )
+		found = Game::GameManager::get_file( bytes, Game::FALLOUT_4, path, "textures", ".dds" );
+	if ( !found && !wwLookdevRed( "nostacksky" ) && lodgenStackIndexWarm() )
+		found = lodgenReadModelBytes( QString(), path, bytes ) && !bytes.isEmpty();
+	if ( !found ) {
+		QStringList dirs = Game::GameManager::folders( Game::FALLOUT_4 ) + lodgenResourceSearchPaths();
+		const QString appDir = QCoreApplication::applicationDirPath();
+		if ( !appDir.isEmpty() ) {
+			dirs.append( QDir( appDir ).filePath( QStringLiteral( "Data" ) ) );
+			dirs.append( appDir );
+		}
+		for ( const QString & f : dirs ) {
+			if ( !QFileInfo( f ).isDir() )
+				continue;
+			for ( const QString & root : { f, QDir::cleanPath( f + QStringLiteral( "/.." ) ) } ) {
+				QFile file( QDir( root ).filePath( path ) );
+				if ( file.open( QIODevice::ReadOnly ) ) {
+					bytes = file.readAll();
+					found = !bytes.isEmpty();
+					if ( found )
+						break;
+				}
+			}
+			if ( found )
+				break;
+		}
+	}
+
+	std::uint64_t handle = 0;
+	SkyDdsNative info;
+	if ( found && parseSkyDdsNative( reinterpret_cast<const unsigned char *>( bytes.constData() ), std::size_t( bytes.size() ), info ) ) {
+		std::vector<WwVkPresent::DirectTexMip> mips;
+		std::size_t off = info.dataOff;
+		bool valid = true;
+		for ( int m = 0; m < info.mips; m++ ) {
+			const int mw = std::max( 1, info.w >> m ), mh = std::max( 1, info.h >> m );
+			const std::size_t nb = info.blockBytes > 0
+				? std::size_t( ( mw + 3 ) / 4 ) * std::size_t( ( mh + 3 ) / 4 ) * std::size_t( info.blockBytes )
+				: std::size_t( mw ) * std::size_t( mh ) * 4u;
+			if ( off + nb > std::size_t( bytes.size() ) ) {
+				if ( m == 0 )
+					valid = false;
+				break;
+			}
+			mips.push_back( { bytes.constData() + off, nb, mw, mh } );
+			off += nb;
+		}
+		if ( valid && !mips.empty() ) {
+			std::uint64_t h = 0xcbf29ce484222325ull;
+			const QByteArray u8 = key.toUtf8();
+			for ( char ch : u8 ) {
+				h ^= std::uint8_t( ch );
+				h *= 0x100000001b3ull;
+			}
+			std::string why;
+			handle = WwVkPresent::directTexUpload(
+				h, info.vkFmt, info.w, info.h, int( mips.size() ), false, mips.data(), mips.size(), nullptr, false, why );
+		}
+	}
+	if ( handle || found )
+		cache.handles.insert( key, handle );
+	return handle;
+}
+
+bool drawAtmoNative( Scene * scene, const void * globalUboBytes, const float viewMat[9], const float projMat[16], QStringList & drew )
+{
+	LdState & s = st();
+	if ( wwAtmoTier() <= 0 || !s.haveWeather )
+		return false;
+	WwAtmoInputs in;
+	const WwSkyClock raw = wwSkyClock( s.hour, s.tnam, s.gmst );
+	const bool night = s.hour < raw.A || s.hour > raw.D;
+	sunBodyDir( s, in.sunW );
+	if ( night ) {
+		for ( int c = 0; c < 3; c++ )
+			in.moonW[c] = raw.sunPos[c];
+		in.moonUp = raw.sunPos[2] > 0.0f;
+		if ( wwAtmoDiscs() ) {
+			const MoonGeo g = moonGeo( s, raw.sunPos );
+			for ( int c = 0; c < 3; c++ )
+				in.moonW[c] = float( g.D[c] );
+			in.moonUp = g.D[2] > 0.0;
+		}
+	}
+	auto keyLum = [&]( int tod ) {
+		WwTodKeys k;
+		k.a = k.b = tod;
+		k.t = 0.0f;
+		float rgb[3];
+		EsmWeather::blendRowLab( s.w, WwRowSunlight, k, rgb );
+		return 0.2126f * lin( rgb[0] ) + 0.7152f * lin( rgb[1] ) + 0.0722f * lin( rgb[2] );
+	};
+	const float scale = wwLookdevSunlightScale();
+	const bool phys = wwPhysSkyOn();
+	in.sunLum = phys ? sunToaLux() / wwphys::kPi : keyLum( WwTodDay ) * scale;
+	in.moonLum = ( phys ? wwphys::kMoonToaLux / wwphys::kPi : keyLum( WwTodNight ) * scale ) * moonLightFactor( s );
+	if ( wwWeatherRecx().on && wwWeatherRecx().moonlight >= 0.0f )
+		in.moonLum *= wwWeatherRecx().moonlight;
+	const WwFog fog = currentFog();
+	if ( !fog.effOff ) {
+		in.fogFar = fog.fogFar;
+		in.fogMax = fog.maxv;
+		in.fogMid = fog.fMid;
+		in.fogRange = fog.fRange;
+	}
+	const Transform & vt = scene->view;
+	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+	for ( int j = 0; j < 3; j++ )
+		in.camZ -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
+	in.camFogZ = in.camZ - s.groundZ;
+	in.disc = s.sun;
+	in.capture = false;
+	in.discs = wwAtmoDiscs();
+	in.exposure = skyExposure();
+	in.viewTransform = skyViewTransform();
+	{
+		const LdLight nl = currentLight();
+		in.recNight[0] = phys ? 0.0f : nl.nightW;
+		in.recNight[1] = nl.nightW;
+	}
+	{
+		const SkyFrame gf = skyFrame();
+		const float * u = gf.up;
+		wwAtmoSetGlowSky( u[1] > 0.0f && u[1] >= u[0] && u[1] >= u[2] && u[2] < 0.75f * u[1] && u[2] < u[0] );
+	}
+	if ( wwAtmoTintDrawn() > 0 || in.recNight[1] > 0.0f ) {
+		QString why;
+		const SkyMesh * m = domeMesh( scene, &why );
+		const int cs = m && m->nv > 0 ? int( m->col.size() ) / int( m->nv ) : 0;
+		if ( m && cs >= 3 && m->pos.size() >= int( m->nv ) * 3 ) {
+			static const void * ringsFor = nullptr;
+			static quint32 ringsNv = 0;
+			static std::vector<float> ringEl, ringW;
+			if ( ringsFor != m || ringsNv != m->nv ) {
+				std::vector<float> el( m->nv ), w( std::size_t( m->nv ) * 3 );
+				for ( quint32 i = 0; i < m->nv; i++ ) {
+					const float * p = m->pos.constData() + std::size_t( i ) * 3;
+					el[i] = std::atan2( p[2], std::hypot( p[0], p[1] ) ) * 57.2957795f;
+					for ( int c = 0; c < 3; c++ )
+						w[std::size_t( i ) * 3 + std::size_t( c )] = m->col[int( i ) * cs + c];
+				}
+				WwAtmoMath::tintRings( el.data(), reinterpret_cast<const float ( * )[3]>( w.data() ), int( m->nv ), ringEl, ringW );
+				ringsFor = m;
+				ringsNv = m->nv;
+			}
+			const SkyFrame f = skyFrame();
+			WwAtmoMath::tintTable( ringEl, ringW, f.hz, f.lo, f.up, f.skyScale, wwAtmoTintRedFlat(), in.tint );
+			in.tintOk = true;
+		}
+	}
+	QString line;
+	const bool ok = wwAtmoDrawSkyNative( scene, in, globalUboBytes, viewMat, projMat, &line );
+	drew << QStringLiteral( "sky:" ) + line;
+	return ok;
+}
+
+void drawStarsNative( Scene * scene, const SkyFrame & f, const void * globalUboBytes, const int vp[4], QStringList & drew )
+{
+	LdState & s = st();
+	if ( !s.haveWeather ) {
+		drew << QString( "stars:refused(%1)" ).arg( s.weatherRefusal );
+		return;
+	}
+	if ( wwLookdevRed( "nostars" ) || !globalUboBytes || !WwVkPresent::skyBodiesHeld() )
+		return;
+	const float a = f.c.starsAlpha;
+	const bool black = f.stars[0] <= 0.0f && f.stars[1] <= 0.0f && f.stars[2] <= 0.0f;
+	if ( a <= 0.0f || black ) {
+		drew << QString( "stars:hidden(alpha=%1%2)" ).arg( f3( a ), black ? QStringLiteral( ",stars row black" ) : QString() );
+		return;
+	}
+	QString tex, why;
+	const SkyMesh * m = starsMesh( scene, &tex, &why );
+	if ( !m ) {
+		drew << QString( "stars:refused(%1)" ).arg( why );
+		return;
+	}
+	const QString path = skyTexPath( tex );
+	const std::uint64_t texH = loadSkyTexNative( scene, path );
+	if ( !texH ) {
+		drew << QString( "stars:refused(%1 did not resolve)" ).arg( path );
+		return;
+	}
+	constexpr double kTau = 6.283185307179586;
+	const float rotDays = s.gmst.starsRotDays > 1e-6f ? s.gmst.starsRotDays : 4.0f;
+	const double days = std::floor( s.gameDay ) + s.hour / 24.0;
+	const float ang = float( kTau * std::fmod( days, double( rotDays ) ) / double( rotDays ) );
+	float ax[3] = { s.gmst.starsAxis[0], s.gmst.starsAxis[1], s.gmst.starsAxis[2] };
+	const float al = std::sqrt( ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2] );
+	if ( al < 1e-6f ) {
+		ax[0] = ax[1] = 0.0f;
+		ax[2] = 1.0f;
+	} else {
+		for ( float & c : ax )
+			c /= al;
+	}
+	const float cs = std::cos( ang ), sn = std::sin( ang );
+	QVector<float> pos( m->pos.size() );
+	for ( int k = 0; k + 2 < m->pos.size(); k += 3 ) {
+		const float v[3] = { m->pos[k], m->pos[k + 1], m->pos[k + 2] };
+		const float d = ax[0] * v[0] + ax[1] * v[1] + ax[2] * v[2];
+		const float x[3] = { ax[1] * v[2] - ax[2] * v[1], ax[2] * v[0] - ax[0] * v[2], ax[0] * v[1] - ax[1] * v[0] };
+		for ( int c = 0; c < 3; c++ )
+			pos[k + c] = v[c] * cs + x[c] * sn + ax[c] * d * ( 1.0f - cs );
+	}
+	QVector<float> colExt;
+	if ( wwAtmoNightOn() && m->nv > 0 && m->col.size() == int( m->nv ) * 4 && pos.size() == int( m->nv ) * 3 ) {
+		colExt = m->col;
+		for ( int v = 0; v < int( m->nv ); v++ ) {
+			const float * p = pos.constData() + v * 3;
+			const float l = std::sqrt( p[0] * p[0] + p[1] * p[1] + p[2] * p[2] );
+			float ext[3];
+			wwAtmoStarExtinction( l > 0.0f ? p[2] / l : 1.0f, ext );
+			for ( int c = 0; c < 3; c++ )
+				colExt[v * 4 + c] *= ext[c];
+		}
+	}
+
+	const WwWeatherRecx & wx = wwWeatherRecx();
+	const float starK = wx.on && wx.stars >= 0.0f ? wx.stars : 1.0f;
+	WwVkPresent::SkyStars ss;
+	ss.nv = int( m->nv );
+	ss.ni = int( m->idx.size() );
+	ss.pos = pos.constData();
+	ss.col = colExt.isEmpty() ? m->col.constData() : colExt.constData();
+	ss.uv = m->uv.constData();
+	ss.idx = m->idx.constData();
+	ss.directTex[0] = texH;
+	std::memcpy( ss.vp, vp, sizeof( ss.vp ) );
+	std::memcpy( ss.global, globalUboBytes, sizeof( ss.global ) );
+	{
+		WwVkPresent::FxNativePack vs( WwVkPresent::kT_skyStarsVs, int( std::size( WwVkPresent::kT_skyStarsVs ) ), ss.vs );
+		vs.f2( "uvOffset", 0.0f, 0.0f );
+		vs.i1( "probe", 0 );
+		vs.f2( "probeUV", 0.0f, 0.0f );
+		vs.f2( "uvOffset2", 0.0f, 0.0f );
+	}
+	{
+		WwVkPresent::FxNativePack ps( WwVkPresent::kT_skyStarsPs, int( std::size( WwVkPresent::kT_skyStarsPs ) ), ss.ps );
+		ps.f3( "colLin", f.stars[0] * starK, f.stars[1] * starK, f.stars[2] * starK );
+		ps.f1( "alpha", a );
+		ps.f1( "skyScale", f.skyScale );
+		ps.i1( "probe", 0 );
+		ps.f1( "sceneExposure", skyExposure() );
+		ps.i1( "viewTransform", skyViewTransform() );
+		ps.i1( "ldFsOn", 0 );
+		ps.i1( "ldLtOn", 0 );
+		ps.i1( "ldApOn", 0 );
+	}
+	std::string vkWhy;
+	if ( WwVkPresent::skyStars( ss, vkWhy ) ) {
+		drew << QString( "stars:%1(native-vk,alpha=%2,turn=%3deg,level=%4)" ).arg( path, f3( a ) )
+			.arg( double( ang ) * 360.0 / kTau, 0, 'f', 1 )
+			.arg( double( ( 0.2126f * f.stars[0] + 0.7152f * f.stars[1] + 0.0722f * f.stars[2] ) * starK * f.skyScale ), 0, 'g', 3 );
+	} else {
+		drew << QString( "stars:refused(%1)" ).arg( QString::fromStdString( vkWhy ) );
+	}
+}
+
+bool drawMoonGlobeNative( Scene * scene, const SkyFrame & f, float mul, const void * globalUboBytes,
+	const float projMat[16], const int vp[4], QStringList & drew )
+{
+	LdState & s = st();
+	if ( !s.haveWeather ) {
+		drew << QString( "moon:refused(%1)" ).arg( s.weatherRefusal );
+		return true;
+	}
+	const unsigned char moons = s.clim.tnam[5];
+	if ( !( moons & 0xC0 ) ) {
+		drew << QString( "moon:none(the climate's moons byte 0x%1 names neither moon)" ).arg( moons, 2, 16, QChar( '0' ) );
+		return true;
+	}
+	const WwAtmoFrame & af = wwAtmoFrame();
+	const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+	if ( !af.valid || !ak.valid || !globalUboBytes || !WwVkPresent::skyBodiesHeld() ) {
+		drew << QStringLiteral( "moon:globe:refused(no physical sky this frame)" );
+		return true;
+	}
+	const WwSkyClock rawClock = wwSkyClock( s.hour, s.tnam, s.gmst );
+	const MoonGeo g = moonGeo( s, wwSkyBodyDirRed() ? f.c.sunPos : rawClock.sunPos );
+	const bool masser = moons & 0x80;
+	float alpha = g.real ? 1.0f : wwMoonAlpha( f.c, s.gmst, masser ? s.gmst.masserFadeStart : s.gmst.secundaFadeStart,
+		masser ? s.gmst.masserFadeEnd : s.gmst.secundaFadeEnd );
+	const bool black = f.moonGlare[0] <= 0.0f && f.moonGlare[1] <= 0.0f && f.moonGlare[2] <= 0.0f;
+	const bool full = mul >= 1.0f;
+	if ( full && ( black || alpha <= 0.0f || g.D[2] < -0.01 ) ) {
+		drew << QString( "moon:globe:hidden(alpha=%1%2)" ).arg( f3( alpha ), black ? QStringLiteral( ",moonglare black" ) : QString() );
+		return true;
+	}
+	alpha = full ? alpha : mul;
+	static const QString texD = QStringLiteral( "textures/sky/moon/moon_d.dds" );
+	static const QString texN = QStringLiteral( "textures/sky/moon/moon_n.dds" );
+	const std::uint64_t hD = loadSkyTexNative( scene, texD );
+	const std::uint64_t hN = loadSkyTexNative( scene, texN );
+	if ( !hD || !hN ) {
+		drew << QString( "moon:refused(%1 not found)" ).arg( !hD ? texD : texN );
+		return false;
+	}
+	double ex[3], ey[3], ez[3];
+	if ( !wwskydisc::bodyFrame( g.D, g.P, g.lDeg, ex, ey, ez ) ) {
+		ez[0] = ez[1] = 0.0, ez[2] = 1.0;
+		ex[0] = 1.0, ex[1] = ex[2] = 0.0;
+		ey[0] = 0.0, ey[1] = 1.0, ey[2] = 0.0;
+	}
+	const FloatVector4 * pm = scene->activeProjection();
+	const float p11 = projMat ? projMat[5] : ( pm ? pm[1][1] : 1.0f );
+	const double pxAng = 2.0 / ( double( p11 > 1e-6f ? p11 : 1.0f ) * double( std::max( vp[3], 1 ) ) );
+	const double moonTan = std::tan( wwskydisc::kMoonHalfDeg * wwskydisc::kRad ) * double( wwAtmoBodyScale( true ) );
+	const double sinR = std::sin( std::atan( moonTan ) );
+	const float exposure = skyExposure();
+	const wwskydisc::MoonTerms t = wwskydisc::moonTerms( g.alphaDeg, af.sunK, exposure );
+
+	WwVkPresent::SkyMoon mm;
+	mm.directTex[0] = hD;
+	mm.directTex[1] = hN;
+	mm.sharedKey[2] = ak.transKey;
+	mm.sharedKey[3] = ak.sunViewKey;
+	mm.sharedKey[4] = ak.moonViewKey;
+	std::memcpy( mm.vp, vp, sizeof( mm.vp ) );
+	std::memcpy( mm.global, globalUboBytes, sizeof( mm.global ) );
+	{
+		WwVkPresent::FxNativePack vs( WwVkPresent::kT_skyMoonVs, int( std::size( WwVkPresent::kT_skyMoonVs ) ), mm.vs );
+		vs.f3( "centerWorld", float( g.D[0] ), float( g.D[1] ), float( g.D[2] ) );
+		vs.f1( "halfSize", float( moonTan * 1.5 + 2.0 * pxAng ) );
+	}
+	{
+		WwVkPresent::FxNativePack ps( WwVkPresent::kT_skyMoonPs, int( std::size( WwVkPresent::kT_skyMoonPs ) ), mm.ps );
+		ps.f2( "atViewSize", float( af.viewW ), float( af.viewH ) );
+		ps.f4( "atRect", float( vp[0] ), float( vp[1] ),
+			1.0f / float( std::max( vp[2], 1 ) ), 1.0f / float( std::max( vp[3], 1 ) ) );
+		ps.f1( "atCamR", af.camR );
+		ps.f3( "atSunW", af.sunW[0], af.sunW[1], af.sunW[2] );
+		ps.f3( "atMoonW", af.moonW[0], af.moonW[1], af.moonW[2] );
+		ps.f1( "atSunK", af.sunK );
+		ps.f1( "atMoonK", af.moonK );
+		ps.f1( "atTintOn", af.tintOn ? 1.0f : 0.0f );
+		if ( af.tintOn || af.recNight[1] > 0.0f )
+			ps.f3v( "atTint", &af.tint[0][0], 17 );
+		ps.f2( "atRecNight", af.recNight[0], af.recNight[1] );
+		ps.f1( "atDomeAir", wwNightAirRed() ? 0.0f : af.recNight[0] );
+		ps.f3( "moonD", float( g.D[0] ), float( g.D[1] ), float( g.D[2] ) );
+		ps.f3( "moonS", float( g.S[0] ), float( g.S[1] ), float( g.S[2] ) );
+		ps.f3( "bodyX", float( ex[0] ), float( ex[1] ), float( ex[2] ) );
+		ps.f3( "bodyY", float( ey[0] ), float( ey[1] ), float( ey[2] ) );
+		ps.f3( "bodyZ", float( ez[0] ), float( ez[1] ), float( ez[2] ) );
+		ps.f1( "sinR", float( sinR ) );
+		ps.f1( "pxAng", float( pxAng ) );
+		ps.f1( "albedoInv", float( 1.0 / wwskydisc::kAlbedoMean ) );
+		ps.f1( "sunTerm", float( t.sunTerm ) * af.moonDiscAir );
+		ps.f1( "earthTerm", float( t.earthTerm ) * af.moonDiscAir );
+		ps.f1( "alpha", alpha );
+		ps.f1( "sceneExposure", exposure );
+		ps.i1( "viewTransform", skyViewTransform() );
+	}
+	std::string vkWhy;
+	if ( WwVkPresent::skyMoon( mm, vkWhy ) ) {
+		drew << QString( "moon:globe(native-vk,alpha=%1,phase=%2deg,lit=%3,lib=%4,%5%6)" ).arg( f3( alpha ) )
+			.arg( g.alphaDeg, 0, 'f', 1 ).arg( 0.5 * ( 1.0 + std::cos( g.alphaDeg * wwskydisc::kRad ) ), 0, 'f', 3 )
+			.arg( g.lDeg, 0, 'f', 2 ).arg( g.real ? QStringLiteral( "real" ) : QStringLiteral( "game" ) )
+			.arg( wwAtmoDiscRed( "nophase" ) ? QStringLiteral( ",DISC_RED=nophase" ) : QString() );
+		return true;
+	}
+	drew << QString( "moon:globe:refused(%1)" ).arg( QString::fromStdString( vkWhy ) );
+	return false;
+}
+}	// namespace
+
+bool wwLookdevDrawBackgroundNative( Scene * scene, const void * globalUboBytes, const float viewMat[9],
+	const float projMat[16], bool linearFrame )
+{
+	if ( !WwVkPresent::viewIsNative() )
+		return false;
+	wwAtmoApFrame();
+	wwLightningFrameBegin();
+	if ( !scene || scene->selecting || scene->hasVisMode( Scene::VisSilhouette ) )
+		return false;
+	LdState & sx = st();
+	const WwCellLighting * icl = scene->nifModel ? wwCellLightsFor( scene->nifModel ) : nullptr;
+	sx.interior = icl && icl->interior;
+	if ( sx.interior && wwCellSkyLitNow( icl ) && !( wwIntSkyRed() & 1 ) )
+		sx.interior = false;
+	if ( scene->nifModel != sx.lastDoc ) {
+		if ( sx.lastDoc ) {
+			sx.snapFlags |= WwSnapPassTime;
+			sx.regionDoc = scene->nifModel;
+		}
+		sx.lastDoc = scene->nifModel;
+		sx.walk = WwRegionWalk();
+	}
+	regionWalk( sx, scene->nifModel );
+	const bool anyPart = sx.sky || sx.sun || sx.clouds || sx.moon
+		|| wwLookdevRed( "skyleak" ) || wwLookdevRed( "sunleak" ) || wwLookdevRed( "cloudleak" ) || wwLookdevRed( "moonleak" );
+	const FloatVector4 * pm = scene->activeProjection();
+	const bool perspective = projMat ? ( projMat[15] != 1.0f ) : ( pm ? ( pm[3][3] != 1.0f ) : false );
+	if ( !anyPart || !perspective )
+		return false;
+
+	resolve();
+	const WwCellLighting * cl = scene->nifModel ? wwCellLightsFor( scene->nifModel ) : nullptr;
+	if ( sx.sky && cl && cl->interior && !cl->showSky && !wwCellSunlitNow( cl ) && !wwLookdevRed( "interiorsky" ) ) {
+		const QString line = QStringLiteral( "sky:none(interior without Show Sky)" );
+		if ( sx.skyLast != line )
+			fprintf( stderr, "lookdev sky: %s\n", qPrintable( line ) );
+		sx.skyLast = line;
+		return false;
+	}
+
+	struct LinearScope
+	{
+		bool prev = false;
+		explicit LinearScope( bool v ) : prev( g_skyLinear ) { g_skyLinear = v; }
+		~LinearScope() { g_skyLinear = prev; }
+	} linearScope( linearFrame );
+
+	int frameW = 0, frameH = 0;
+	WwVkPresent::viewSize( frameW, frameH );
+	const int vp[4] = { 0, 0, frameW, frameH };
+	const SkyFrame f = skyFrame();
+	QStringList drew;
+	bool physical = false;
+	if ( sx.sky ) {
+		WwVkPresent::skyBodiesArm( WwVkPresent::shareWanted( "WW_VKVIEW_SKYBODY_RED" ) );
+		physical = drawAtmoNative( scene, globalUboBytes, viewMat, projMat, drew );
+		WwVkPresent::skyBodiesArm( false );
+	}
+	if ( physical ) {
+		drawStarsNative( scene, f, globalUboBytes, vp, drew );
+		const float moonMul = sx.moon ? 1.0f : ( wwLookdevRed( "moonleak" ) ? 0.02f : 0.0f );
+		if ( moonMul > 0.0f && wwAtmoDiscs() )
+			drawMoonGlobeNative( scene, f, moonMul, globalUboBytes, projMat, vp, drew );
+		std::string flushWhy;
+		WwVkPresent::skyBodiesFlush( flushWhy );
+	} else if ( WwVkPresent::skyBodiesHeld() ) {
+		std::string flushWhy;
+		WwVkPresent::skyBodiesFlush( flushWhy );
+	}
+
+	bool volume = false;
+	const float cloudMul = sx.clouds ? 1.0f : ( wwLookdevRed( "cloudleak" ) ? 0.02f : 0.0f );
+	if ( cloudMul >= 1.0f && wwCloudVolTier() > 0 )
+		volume = wwCloudVolDraw( scene, { skyExposure(), skyViewTransform(), wwLookdevCloudSeconds(), false }, drew );
+	skyBodiesLine( f );
+	if ( wwCloudMapTier() > 0 )
+		wwCloudMapUpdate( scene );
+
+	const bool drewAny = physical || volume;
+	if ( linearFrame && drewAny ) {
+		wwCellHdrNoteSkyIn();
+		drew << QStringLiteral( "linear frame(one tone map)" );
+	}
+	const QString line = drew.isEmpty() ? QStringLiteral( "nothing" ) : drew.join( QChar( '|' ) );
+	static const QRegularExpression clock( QStringLiteral( " t=[0-9.]+" ) );
+	if ( QString( sx.skyLast ).remove( clock ) != QString( line ).remove( clock ) )
+		fprintf( stderr, "lookdev sky: %s\n", qPrintable( line ) );
+	sx.skyLast = line;
+	return drewAny;
 }
