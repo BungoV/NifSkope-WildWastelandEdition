@@ -86,13 +86,23 @@ QMenu::item:selected { background: ${bgActive}; color: ${textBright}; }
 QMenu::item:disabled { color: ${textDisabled}; background: transparent; }
 QMenu::separator { height: 1px; background: ${borderDim}; margin: 4px 6px; }
 
-/* Top toolbars read as PBRM Editor's #2d2f33 TopBar strip over #141517 canvas */
+/* Top workspace toolbars sit as 6px-rounded #2d2f33 TopBar plates on #141517 */
 QToolBar {
     background: ${bgPanel};
     color: ${text};
     border: 1px solid ${borderPanel};
     border-radius: 6px;
     padding: 1px 4px;
+    margin: 0px 3px 3px 3px;
+    spacing: 2px;
+}
+/* Viewport-internal toolbars (tMode, tRender) stay flat inside the single centralwidget panel */
+QWidget#centralwidget QToolBar {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 1px 4px;
+    margin: 0px;
     spacing: 2px;
 }
 
@@ -109,15 +119,20 @@ QStatusBar::item { border: none; }
 /* -------------------------------------------------------- docks & splitters */
 
 QDockWidget {
+    background: ${bgWin};
+    border: none;
     titlebar-close-icon: url(:/wnd/close);
     titlebar-normal-icon: url(:/wnd/undock);
     color: ${textBright};
 }
 QDockWidget::title {
-    background: ${bgBar};
+    background: ${bgPanel};
     color: ${textBright};
-    border-bottom: 1px solid ${borderPanel};
-    padding: 5px 8px;
+    border: 1px solid ${borderPanel};
+    border-bottom: 1px solid ${borderDim};
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 4px 8px;
     font-weight: 600;
     text-align: left;
 }
@@ -504,25 +519,20 @@ QCheckBox, QRadioButton { spacing: 7px; background: transparent; outline: none; 
 QCheckBox:disabled, QRadioButton:disabled { color: ${textDisabled}; }
 
 QCheckBox::indicator, QGroupBox::indicator,
-QTreeView::indicator, QTreeWidget::indicator,
-QRadioButton::indicator {
+QTreeView::indicator, QTreeWidget::indicator {
     width: 14px;
     height: 14px;
+    border-radius: 3px;
     background: ${checkBg};
     border: 1px solid ${checkBorder};
 }
-QCheckBox::indicator, QGroupBox::indicator,
-QTreeView::indicator, QTreeWidget::indicator { border-radius: 3px; }
-QRadioButton::indicator { border-radius: 7px; }
 QCheckBox::indicator:unchecked:hover, QGroupBox::indicator:unchecked:hover,
-QTreeView::indicator:unchecked:hover, QTreeWidget::indicator:unchecked:hover,
-QRadioButton::indicator:unchecked:hover {
+QTreeView::indicator:unchecked:hover, QTreeWidget::indicator:unchecked:hover {
     background: ${checkBgHover};
     border-color: ${checkBorderHover};
 }
 QCheckBox::indicator:disabled, QGroupBox::indicator:disabled,
-QTreeView::indicator:disabled, QTreeWidget::indicator:disabled,
-QRadioButton::indicator:disabled {
+QTreeView::indicator:disabled, QTreeWidget::indicator:disabled {
     background: ${checkDisabledBg};
     border-color: ${checkDisabledBorder};
 }
@@ -541,12 +551,41 @@ QTreeView::indicator:indeterminate, QTreeWidget::indicator:indeterminate {
     background: ${toggleDisabled};
     border: 1px solid ${focus};
 }
-QRadioButton::indicator:checked { background: ${toggle}; border: 1px solid ${toggleBorder}; image: url(:/wnd/radio.png); }
 QCheckBox::indicator:checked:disabled, QGroupBox::indicator:checked:disabled,
-QTreeView::indicator:checked:disabled, QTreeWidget::indicator:checked:disabled,
-QRadioButton::indicator:checked:disabled {
+QTreeView::indicator:checked:disabled, QTreeWidget::indicator:checked:disabled {
     background: ${toggleDisabled};
     border-color: ${checkDisabledBorder};
     image: url(:/wnd/check.xpm);
+}
+
+/* Radio buttons: clean circular 14x14 dot, never inheriting checkbox tick */
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border-radius: 7px;
+    background: ${checkBg};
+    border: 1px solid ${checkBorder};
+}
+QRadioButton::indicator:unchecked:hover {
+    background: ${checkBgHover};
+    border-color: ${checkBorderHover};
+}
+QRadioButton::indicator:checked {
+    background: ${toggle};
+    border: 1px solid ${toggleBorder};
+    image: url(:/wnd/radio.png);
+}
+QRadioButton::indicator:checked:hover {
+    background: ${toggleHover};
+    border: 1px solid ${toggleBorderHover};
+}
+QRadioButton::indicator:disabled {
+    background: ${checkDisabledBg};
+    border-color: ${checkDisabledBorder};
+}
+QRadioButton::indicator:checked:disabled {
+    background: ${toggleDisabled};
+    border-color: ${checkDisabledBorder};
+    image: url(:/wnd/radio.png);
 }
 QLabel { background: transparent; }

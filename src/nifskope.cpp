@@ -10737,6 +10737,7 @@ void NifSkope::load()
 			} else {
 				addDockWidget( Qt::LeftDockWidgetArea, dLodh );
 			}
+			resizeDocks( { dLodh }, { 340 }, Qt::Horizontal );
 		}
 		if ( lodhInspector )
 			lodhInspector->loadLodh( fname, nif );

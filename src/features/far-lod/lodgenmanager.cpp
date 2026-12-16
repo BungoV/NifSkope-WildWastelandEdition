@@ -548,7 +548,7 @@ public:
 			const int idx = w->findData( settings.value( QStringLiteral( "LodGeneration/" ) + key, dflt ).toInt() );
 			w->setCurrentIndex( idx < 0 ? qMax( 0, w->findData( dflt ) ) : idx );
 			w->setToolTip( tip );
-			wwMatchFieldStyle( w );
+			wwGuardWheel( w );
 			xReg( key, w, dflt, f.add( page, label, w ) );
 		};
 		// a ticked box, Blender's kind: the whole row is the box and its words
@@ -598,7 +598,7 @@ public:
 			"Mod Organizer 2 profile reads a profile's modlist.txt and plugins.txt off\n"
 			"disk, with no Mod Organizer running: each plugin from its own mod folder, the\n"
 			"enabled mods stacked in its priority order, disabled mods left out." ) );
-		wwMatchFieldStyle( sourceBox );
+		wwGuardWheel( sourceBox );
 		src.add( page, tr( "Mode" ), sourceBox );
 
 		// THE PROFILE, OFF DISK. The same reader as the command line's --mo2-profile / --mo2-mods
@@ -767,7 +767,7 @@ public:
 		wsBox = new QComboBox( page );
 		wsBox->setObjectName( QStringLiteral( "LodgenWorldspaceBox" ) );
 		wsBox->setToolTip( tr( "Every worldspace the plugins define. Interiors are not worldspaces." ) );
-		wwMatchFieldStyle( wsBox );
+		wwGuardWheel( wsBox );
 		src.add( page, tr( "Worldspace" ), wsBox );
 		connect( wsBox, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
 			[this]( int ) { worldChanged(); } );
@@ -817,7 +817,7 @@ public:
 				"shadow heightmap and the identity channels; the stock engine reads only the\n"
 				"object and legacy terrain chunks. Choosing sets the outputs below." ) );
 			targetBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/target" ), 0 ).toInt() == 1 ? 1 : 0 );
-			wwMatchFieldStyle( targetBox );
+			wwGuardWheel( targetBox );
 			f.add( page, tr( "Target" ), targetBox );
 			genLay->addLayout( f.g );
 		}
@@ -886,7 +886,7 @@ public:
 			heightmapSizeBox->addItem( QStringLiteral( "8192" ), 8192 );
 			heightmapSizeBox->setToolTip( tr( "Native is 32 texels a cell (6144 for the Commonwealth) and reproduces the\n"
 				"reference map byte for byte. A fixed size resamples." ) );
-			wwMatchFieldStyle( heightmapSizeBox );
+			wwGuardWheel( heightmapSizeBox );
 			QLabel * sizeLabel = f.add( page, tr( "Size" ), heightmapSizeBox );
 			heightmapSection->body()->setLayout( f.g );
 			connect( heightmapCheck, &QCheckBox::toggled, heightmapSizeBox, &QWidget::setEnabled );
@@ -1078,7 +1078,7 @@ public:
 			impostorLevelBox->setCurrentIndex( qBound( 0,
 				settings.value( QStringLiteral( "LodGeneration/impostorFromLevel" ), -1 ).toInt() + 1, 4 ) );
 			impostorLevelBox->setToolTip( tr( "From this ring on a tree stands on its card even where the ring has a mesh; no other object is touched." ) );
-			wwMatchFieldStyle( impostorLevelBox );
+			wwGuardWheel( impostorLevelBox );
 			// trees only in effect since 2026-09-11, and the label says so
 			impostorLevelLabel = f.add( page, tr( "Tree cards from ring" ), impostorLevelBox );
 
@@ -1099,7 +1099,7 @@ public:
 				"fewer means a sharper view for the same bytes. This row and the two below it\n"
 				"multiply, so the sheet they produce is spelled out beneath them. A run refuses if\n"
 				"the cards in the directory above were baked at a different grid." ) );
-			wwMatchFieldStyle( cardFramesBox );
+			wwGuardWheel( cardFramesBox );
 			cardFramesLabel = f.add( page, tr( "Card frames" ), cardFramesBox );
 
 			// THE RESOLUTION IS THE LARGEST BASE'S.
@@ -1122,7 +1122,7 @@ public:
 				"size, half the side, three rungs at most - and a thin tree gets a narrower frame\n"
 				"again from its silhouette. Cost grows with the square of this and with the square\n"
 				"of the frame count. A run refuses if the cards above were baked at another size." ) );
-			wwMatchFieldStyle( cardResBox );
+			wwGuardWheel( cardResBox );
 			cardResLabel = f.add( page, tr( "Card resolution" ), cardResBox );
 
 			// The base colour is the one sheet that cannot come down: its ALPHA is the coverage, so it is the
@@ -1307,7 +1307,7 @@ public:
 					QStringLiteral( "hybrid" ) ).toString(), &o );
 				terrainBox->setCurrentIndex( qMax( 0, terrainBox->findData( int( o ) ) ) );
 			}
-			wwMatchFieldStyle( terrainBox );
+			wwGuardWheel( terrainBox );
 			terrainLabel = f.add( page, tr( "Terrain" ), terrainBox );
 			// THE RULE PAINT OUTSIDE: Vanilla (the default) or Rule. Label and control only.
 			outsideBox = new QComboBox( page );
@@ -1316,7 +1316,7 @@ public:
 			outsideBox->addItem( tr( "Rule" ), 1 );
 			outsideBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/outsidePaint" ),
 				QStringLiteral( "vanilla" ) ).toString() == QLatin1String( "rule" ) ? 1 : 0 );
-			wwMatchFieldStyle( outsideBox );
+			wwGuardWheel( outsideBox );
 			outsideLabel = f.add( page, tr( "Outside paint" ), outsideBox );
 			vtFinestBox = new QComboBox( page );
 			vtFinestBox->setObjectName( QStringLiteral( "LodgenVtFinestBox" ) );
@@ -1334,7 +1334,7 @@ public:
 				"16 is twice that on each side (about 6.4 GB), 8 is the upscaled normal\n"
 				"sheets' own density (about 26 GB).\n"
 				"Command line: --vt-density" ) );
-			wwMatchFieldStyle( vtFinestBox );
+			wwGuardWheel( vtFinestBox );
 			vtFinestLabel = f.add( page, tr( "Finest texel size" ), vtFinestBox );
 			// The rest of the pyramid's own numbers: they were command-line switches with no row, and they
 			// live here rather than in a section of their own because they only mean anything while the
@@ -1936,7 +1936,7 @@ public:
 			for ( int d : { 4, 8, 16, 32 } )
 				dimBox->addItem( QString::number( d ) );
 			dimBox->setToolTip( tr( "Which LOD ring to write. A ring is the chunk size in cells; the engine\nshows the wider rings further away." ) );
-			wwMatchFieldStyle( dimBox );
+			wwGuardWheel( dimBox );
 			f.add( rangeBox, tr( "Chunk size" ), dimBox );
 			wholeButton = new QPushButton( tr( "Whole worldspace" ), rangeBox );
 			wholeButton->setObjectName( QStringLiteral( "LodgenWholeWorldButton" ) );
@@ -2003,7 +2003,7 @@ public:
 			previewBox->addItem( tr( "Terrain material class (R, hashed)" ), 5 );
 			previewBox->addItem( tr( "Terrain wetness (G)" ), 6 );
 			previewBox->setToolTip( tr( "Draw one generated vertex channel flat, with no textures or lighting.\nOnly for an open .bto or .btr - on any other mesh these channels mean\nsomething else." ) );
-			wwMatchFieldStyle( previewBox );
+			wwGuardWheel( previewBox );
 			f.g->addWidget( previewLabel, f.row, 0 );
 			f.g->addWidget( previewBox, f.row++, 1 );
 			pl->addLayout( f.g );

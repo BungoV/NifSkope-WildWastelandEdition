@@ -245,6 +245,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/shared/wwtelemetry.h"	// lane MODULES1
 #include "features/exposure/physunits.h"	// lane PHYSUNITS1: wwPhysEcho on the path's side file
 #include <QLibrary>
+#include <QStatusBar>
 #include <QWindow>
 #include <vector>
 #ifdef Q_OS_WIN
@@ -23785,6 +23786,9 @@ void NifSkope::setLeftColumnMode( LeftColumnMode mode )
 
 void NifSkope::initDockWidgets()
 {
+	// Wave 162C: Tabbed docks (e.g. Left Editor | HLOD Inspector) place seamless rounded-top tabs at the TOP
+	setTabPosition( Qt::AllDockWidgetAreas, QTabWidget::North );
+
 	dRefr = ui->RefrDock;
 	dInsp = ui->InspectDock;
 	dKfm = ui->KfmDock;
@@ -29748,6 +29752,16 @@ void NifSkope::initToolBars()
 	 * transient sentence moved to showTransientMessage's viewport line, which
 	 * ensureTransientLine re-parents `progress` into on first use. */
 	ensureTransientLine();
+
+	// Wave 162C: PBRMaterialEditorQt 24px #141517 status bar with right-aligned amber build/engine badge
+	if ( QStatusBar * sb = statusBar() ) {
+		sb->setSizeGripEnabled( false );
+		sb->setFixedHeight( 24 );
+		auto * verBadge = new QLabel( QStringLiteral( "Vulkan 1.2 \u2022 Reverse-Z \u2022 NifSkope WW 0.3.5" ), sb );
+		verBadge->setObjectName( QStringLiteral( "VersionBadge" ) );
+		sb->addPermanentWidget( verBadge );
+		sb->show();
+	}
 
 
 	// Render

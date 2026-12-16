@@ -37,19 +37,19 @@ struct DdsHeaderInfo
 QString dxgiFormatName( std::uint32_t fmt )
 {
 	switch ( fmt ) {
-	case 28: return QStringLiteral( "R8G8B8A8_UNORM" );
-	case 29: return QStringLiteral( "R8G8B8A8_UNORM_SRGB" );
-	case 71: return QStringLiteral( "BC1_UNORM" );
-	case 72: return QStringLiteral( "BC1_UNORM_SRGB" );
-	case 74: return QStringLiteral( "BC2_UNORM" );
-	case 77: return QStringLiteral( "BC3_UNORM" );
-	case 78: return QStringLiteral( "BC3_UNORM_SRGB" );
-	case 80: return QStringLiteral( "BC4_UNORM" );
-	case 83: return QStringLiteral( "BC5_UNORM" );
-	case 84: return QStringLiteral( "BC5_SNORM" );
-	case 95: return QStringLiteral( "BC6H_UF16" );
-	case 98: return QStringLiteral( "BC7_UNORM" );
-	case 99: return QStringLiteral( "BC7_UNORM_SRGB" );
+	case 28: return QStringLiteral( "RGBA8" );
+	case 29: return QStringLiteral( "RGBA8 sRGB" );
+	case 71: return QStringLiteral( "BC1" );
+	case 72: return QStringLiteral( "BC1 sRGB" );
+	case 74: return QStringLiteral( "BC2" );
+	case 77: return QStringLiteral( "BC3" );
+	case 78: return QStringLiteral( "BC3 sRGB" );
+	case 80: return QStringLiteral( "BC4" );
+	case 83: return QStringLiteral( "BC5" );
+	case 84: return QStringLiteral( "BC5s" );
+	case 95: return QStringLiteral( "BC6H" );
+	case 98: return QStringLiteral( "BC7" );
+	case 99: return QStringLiteral( "BC7 sRGB" );
 	default: return QStringLiteral( "DXGI_%1" ).arg( fmt );
 	}
 }
@@ -85,13 +85,13 @@ DdsHeaderInfo probeDdsHeader( const QString & absPath )
 		if ( fourCc == 0x30315844u && hdr.size() >= 148 ) { // "DX10"
 			info.format = dxgiFormatName( u32( 128 ) );
 		} else if ( fourCc == 0x31545844u ) {
-			info.format = QStringLiteral( "BC1 (DXT1)" );
+			info.format = QStringLiteral( "BC1" );
 		} else if ( fourCc == 0x33545844u ) {
-			info.format = QStringLiteral( "BC2 (DXT3)" );
+			info.format = QStringLiteral( "BC2" );
 		} else if ( fourCc == 0x35545844u ) {
-			info.format = QStringLiteral( "BC3 (DXT5)" );
+			info.format = QStringLiteral( "BC3" );
 		} else if ( fourCc == 0x32495441u ) {
-			info.format = QStringLiteral( "BC5 (ATI2)" );
+			info.format = QStringLiteral( "BC5" );
 		} else {
 			char cc[5] = {};
 			std::memcpy( cc, &fourCc, 4 );
@@ -278,16 +278,13 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 
 	auto * pbrmRow = new QHBoxLayout;
 	pbrmRow->setSpacing( 6 );
-	auto * pbrmLbl = new QLabel( QStringLiteral( "PBRM:" ), matCard );
-	pbrmLbl->setObjectName( QStringLiteral( "Muted" ) );
 	m_pbrmName = new QLabel( QStringLiteral( "-" ), matCard );
 	m_pbrmName->setTextInteractionFlags( Qt::TextSelectableByMouse );
-	m_pbrmName->setWordWrap( true );
+	m_pbrmName->setWordWrap( false );
 	m_pbrmName->setMinimumWidth( 0 );
 	m_pbrmName->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 	m_pbrmBadge = new QLabel( QStringLiteral( "Absent" ), matCard );
 	m_pbrmBadge->setObjectName( QStringLiteral( "PathBadge" ) );
-	pbrmRow->addWidget( pbrmLbl );
 	pbrmRow->addWidget( m_pbrmName, 1 );
 	pbrmRow->addWidget( m_pbrmBadge );
 	matLay->addLayout( pbrmRow );
@@ -399,8 +396,8 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 		const bool inv = ( grp.xespKey & 1u ) != 0u;
 		const QString label = isXesp
 			? ( inv
-				? QStringLiteral( "XESP 0x%1 [inv]" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).toUpper()
-				: QStringLiteral( "XESP 0x%1" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).toUpper() )
+				? QStringLiteral( "XESP %1 [inv]" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).toUpper()
+				: QStringLiteral( "XESP %1" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).toUpper() )
 			: QStringLiteral( "Static" );
 		const QString shapeName = isXesp
 			? QStringLiteral( "xesp_%1_%2" ).arg( formId, 8, 16, QLatin1Char( '0' ) ).arg( inv ? 1 : 0 )
@@ -423,23 +420,26 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 	const QString pbrmAbs = resolveSiblingAsset( lodhDir, chunk.pbrmPath,
 		fi.completeBaseName() + QStringLiteral( ".pbrm" ) );
 	if ( !pbrmAbs.isEmpty() ) {
-		m_pbrmName->setText( QFileInfo( pbrmAbs ).fileName() );
+		const QString pbrmFile = QFileInfo( pbrmAbs ).fileName();
+		m_pbrmName->setText( pbrmFile );
+		m_pbrmName->setToolTip( pbrmAbs );
 		m_pbrmBadge->setText( QStringLiteral( "PBRM v6" ) );
 		m_pbrmBadge->setProperty( "badgeKind", QString() );
 	} else {
 		m_pbrmName->setText( QStringLiteral( "(none)" ) );
+		m_pbrmName->setToolTip( QString() );
 		m_pbrmBadge->setText( QStringLiteral( "Absent" ) );
 		m_pbrmBadge->setProperty( "badgeKind", QStringLiteral( "warn" ) );
 	}
 	m_pbrmBadge->style()->unpolish( m_pbrmBadge );
 	m_pbrmBadge->style()->polish( m_pbrmBadge );
 
-	struct MapEntry { const char * label; QString path; };
+	struct MapEntry { const char * label; const char * fullName; QString path; };
 	const MapEntry maps[4] = {
-		{ "BaseColor (_d)", chunk.diffPath },
-		{ "Normal+Bent (_n)", chunk.nrmPath },
-		{ "RMAOS (_rmaos)", chunk.rmaosPath },
-		{ "Emissive (_e)", chunk.emisPath },
+		{ "_d", "BaseColor (_d)", chunk.diffPath },
+		{ "_n", "Normal+Bent (_n)", chunk.nrmPath },
+		{ "_rmaos", "RMAOS (_rmaos)", chunk.rmaosPath },
+		{ "_e", "Emissive (_e)", chunk.emisPath },
 	};
 	for ( const MapEntry & me : maps ) {
 		const QString abs = resolveSiblingAsset( lodhDir, me.path );
@@ -450,11 +450,12 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 			it->setText( 1, QStringLiteral( "%1x%2" ).arg( dds.width ).arg( dds.height ) );
 			it->setText( 2, dds.format );
 			it->setText( 3, formatMb( dds.fileBytes ) );
-			it->setToolTip( 0, abs );
+			it->setToolTip( 0, QStringLiteral( "%1\n%2" ).arg( QLatin1String( me.fullName ), abs ) );
 		} else {
 			it->setText( 1, QStringLiteral( "-" ) );
 			it->setText( 2, me.path.isEmpty() ? QStringLiteral( "Absent" ) : QStringLiteral( "Missing" ) );
 			it->setText( 3, QStringLiteral( "-" ) );
+			it->setToolTip( 0, QLatin1String( me.fullName ) );
 		}
 		it->setTextAlignment( 1, Qt::AlignRight | Qt::AlignVCenter );
 		it->setTextAlignment( 3, Qt::AlignRight | Qt::AlignVCenter );
