@@ -13,7 +13,6 @@ BSD License - see nifskope.h
 
 #include <QDir>
 #include <QFileInfo>
-#include <QHash>
 
 #include <algorithm>
 #include <cmath>
@@ -64,7 +63,7 @@ QString resolveLodhAsset( const QString & dataRoot, const QString & lodhDir, con
 	return QDir::toNativeSeparators( storedPath );
 }
 
-void attachLodhMaterial( NifModel * nif, const QModelIndex & iRoot, const QModelIndex & iShape,
+qint32 createSharedLodhShader( NifModel * nif,
 	const QString & pbrmResolved, const QString & diffResolved, const QString & nrmResolved,
 	const QString & rmaosResolved, const QString & emisResolved )
 {
@@ -96,8 +95,7 @@ void attachLodhMaterial( NifModel * nif, const QModelIndex & iRoot, const QModel
 	if ( !rmaosResolved.isEmpty() )
 		nif->set<QString>( nif->getIndex( iArr, 7 ), rmaosResolved );
 
-	nif->setLink( iShape, "Shader Property", nif->getBlockNumber( iShader ) );
-	addLink( nif, iRoot, QStringLiteral( "Children" ), nif->getBlockNumber( iShape ) );
+	return nif->getBlockNumber( iShader );
 }
 
 }  // namespace
@@ -158,6 +156,13 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 	nif->set<quint32>( iRoot, "Flags", 14 );
 	nif->set<float>( iRoot, "Scale", 1.0f );
 
+	// Reusable O(1) vertex remap table + batch scratch buffers (0 QHash allocs / 0 per-batch reallocation churn)
+	std::vector<std::int32_t> vertRemap( chunk.vertices.size(), -1 );
+	std::vector<std::uint32_t> batchVerts;
+	batchVerts.reserve( std::min<std::size_t>( chunk.vertices.size(), kMaxBatchVerts ) );
+	QVector<Triangle> batchTris;
+	QVector<qint32> rootChildren;
+
 	int shapeCount = 0;
 	std::size_t totalTris = 0u;
 	std::size_t totalVertsOut = 0u;
@@ -179,11 +184,9 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 		std::size_t tCursor = 0u;
 		int part = 0;
 		while ( tCursor < triCount ) {
-			QHash<std::uint32_t, quint16> remap;
-			std::vector<std::uint32_t> batchVerts;
-			std::vector<Triangle> batchTris;
-			batchVerts.reserve( std::min<std::size_t>( triCount * 3u, kMaxBatchVerts ) );
-			batchTris.reserve( triCount - tCursor );
+			batchVerts.clear();
+			batchTris.clear();
+			batchTris.reserve( int( std::min<std::size_t>( triCount - tCursor, kMaxBatchVerts * 2u ) ) );
 
 			for ( ; tCursor < triCount; tCursor++ ) {
 				if ( batchVerts.size() + 3u > kMaxBatchVerts )
@@ -202,25 +205,29 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 				}
 				quint16 dstIdx[3];
 				for ( int k = 0; k < 3; k++ ) {
-					auto it = remap.constFind( srcIdx[k] );
-					if ( it != remap.constEnd() ) {
-						dstIdx[k] = it.value();
-					} else {
-						const quint16 nv = quint16( batchVerts.size() );
-						remap.insert( srcIdx[k], nv );
-						batchVerts.push_back( srcIdx[k] );
-						dstIdx[k] = nv;
+					const std::uint32_t sv = srcIdx[k];
+					std::int32_t mapped = vertRemap[sv];
+					if ( mapped < 0 ) {
+						mapped = std::int32_t( batchVerts.size() );
+						vertRemap[sv] = mapped;
+						batchVerts.push_back( sv );
 					}
+					dstIdx[k] = quint16( mapped );
 				}
-				batchTris.push_back( Triangle( dstIdx[0], dstIdx[1], dstIdx[2] ) );
+				batchTris.append( Triangle( dstIdx[0], dstIdx[1], dstIdx[2] ) );
 			}
-			if ( batchVerts.empty() || batchTris.empty() )
+
+			// Reset only touched remap entries in O(batchVerts.size())
+			for ( const std::uint32_t sv : batchVerts )
+				vertRemap[sv] = -1;
+
+			if ( batchVerts.empty() || batchTris.isEmpty() )
 				continue;
 
 			part++;
 			shapeCount++;
 			totalVertsOut += batchVerts.size();
-			totalTris += batchTris.size();
+			totalTris += std::size_t( batchTris.size() );
 
 			QModelIndex iShape = nif->insertNiBlock( QStringLiteral( "BSTriShape" ) );
 			nif->set<QString>( iShape, "Name",
@@ -237,6 +244,23 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			nif->setState( BaseModel::Processing );
 			QModelIndex iVertexData = nif->getIndex( iShape, "Vertex Data" );
 			nif->updateArraySize( iVertexData );
+			NifItem * vDataItem = nif->getItem( iVertexData );
+
+			// Cache child field row indices ONCE per batch (eliminates 8 string-name lookups per vertex)
+			int idxVertex = -1, idxUv = -1, idxNormal = -1, idxTangent = -1;
+			int idxBitX = -1, idxBitY = -1, idxBitZ = -1, idxColors = -1;
+			if ( vDataItem && vDataItem->childCount() > 0 ) {
+				const NifItem * row0 = vDataItem->child( 0 );
+				idxVertex = nif->getIndex( row0, "Vertex" ).row();
+				idxUv = nif->getIndex( row0, "UV" ).row();
+				idxNormal = nif->getIndex( row0, "Normal" ).row();
+				idxTangent = nif->getIndex( row0, "Tangent" ).row();
+				idxBitX = nif->getIndex( row0, "Bitangent X" ).row();
+				idxBitY = nif->getIndex( row0, "Bitangent Y" ).row();
+				idxBitZ = nif->getIndex( row0, "Bitangent Z" ).row();
+				idxColors = nif->getIndex( row0, "Vertex Colors" ).row();
+			}
+
 			Vector3 lo( 3.4e38f, 3.4e38f, 3.4e38f );
 			Vector3 hi( -3.4e38f, -3.4e38f, -3.4e38f );
 			for ( std::size_t v = 0u; v < batchVerts.size(); v++ ) {
@@ -254,20 +278,22 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 				lodhUnpackTangentRoll( nx, ny, nz, lv.tang, tx, ty, tz, bx, by, bz );
 				const float ao = float( lv.ao ) * ( 1.0f / 255.0f );
 
-				const QModelIndex row = nif->index( int( v ), 0, iVertexData );
-				nif->set<Vector3>( row, "Vertex", pos );
-				nif->set<HalfVector2>( row, "UV", HalfVector2( uv ) );
-				nif->set<ByteVector3>( row, "Normal", ByteVector3( Vector3( nx, ny, nz ) ) );
-				nif->set<ByteVector3>( row, "Tangent", ByteVector3( Vector3( tx, ty, tz ) ) );
-				nif->set<float>( row, "Bitangent X", bx );
-				nif->set<float>( row, "Bitangent Y", by );
-				nif->set<float>( row, "Bitangent Z", bz );
-				nif->set<ByteColor4>( row, "Vertex Colors", ByteColor4( FloatVector4( ao, ao, ao, 1.0f ) ) );
+				if ( vDataItem ) {
+					const NifItem * rowItem = vDataItem->child( int( v ) );
+					if ( idxVertex >= 0 ) nif->set<Vector3>( rowItem, idxVertex, pos );
+					if ( idxUv >= 0 ) nif->set<HalfVector2>( rowItem, idxUv, HalfVector2( uv ) );
+					if ( idxNormal >= 0 ) nif->set<ByteVector3>( rowItem, idxNormal, ByteVector3( Vector3( nx, ny, nz ) ) );
+					if ( idxTangent >= 0 ) nif->set<ByteVector3>( rowItem, idxTangent, ByteVector3( Vector3( tx, ty, tz ) ) );
+					if ( idxBitX >= 0 ) nif->set<float>( rowItem, idxBitX, bx );
+					if ( idxBitY >= 0 ) nif->set<float>( rowItem, idxBitY, by );
+					if ( idxBitZ >= 0 ) nif->set<float>( rowItem, idxBitZ, bz );
+					if ( idxColors >= 0 ) nif->set<ByteColor4>( rowItem, idxColors, ByteColor4( FloatVector4( ao, ao, ao, 1.0f ) ) );
+				}
 			}
 
 			QModelIndex iTris = nif->getIndex( iShape, "Triangles" );
 			nif->updateArraySize( iTris );
-			nif->setArray<Triangle>( iTris, QVector<Triangle>( batchTris.begin(), batchTris.end() ) );
+			nif->setArray<Triangle>( iTris, batchTris );
 
 			QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
 			if ( iBound.isValid() ) {
@@ -277,9 +303,15 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			}
 			nif->restoreState();
 
-			attachLodhMaterial( nif, iRoot, iShape, pbrmResolved, diffResolved, nrmResolved, rmaosResolved, emisResolved );
+			const qint32 shaderBlock = createSharedLodhShader(
+				nif, pbrmResolved, diffResolved, nrmResolved, rmaosResolved, emisResolved );
+			nif->setLink( iShape, "Shader Property", shaderBlock );
+			rootChildren.append( nif->getBlockNumber( iShape ) );
 		}
 	}
+
+	for ( const qint32 childBlock : rootChildren )
+		addLink( nif, iRoot, QStringLiteral( "Children" ), childBlock );
 
 	nif->holdUpdates( false );
 	nif->updateModel();

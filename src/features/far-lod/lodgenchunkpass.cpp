@@ -11,6 +11,7 @@ BSD License - see nifskope.h
 #include "lodgenparallel.h"
 #include "lodbfile.h"
 #include "lodgenlayout.h"
+#include "lodhfile.h"
 #include "lodofile.h"
 #include "model/nifmodel.h"
 #include "nativeemit.h"
@@ -179,12 +180,105 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 		const QString btoDir = opts.btoScratchDir.isEmpty() ? opts.meshDir : opts.btoScratchDir;
 		QString path = btoDir + QStringLiteral( "/" ) + stem + QStringLiteral( ".BTO" );
 		if ( willRemeshBto ) {
-			// Wave 149B: Direct in-memory geometry handoff — skips NifModel DOM, fp16 quantization, and raw BTO disk round-trip!
+			// Wave 149B + 158: Direct in-memory geometry handoff — skips NifModel DOM, fp16 quantization, and raw BTO disk round-trip!
+			// Wave 158 Cascaded Tier Baking: for dim >= 16 native .lodh chunks, load existing child (dim/2) .lodh
+			// chunks directly into HlodRawSource instead of re-reading 256/1,024 raw ESM cells!
 			HlodRawSource rawSource;
 			QElapsedTimer tObj;
 			tObj.start();
-			out.btoBuilt = lodgenBuildObjectChunk( nullptr, *w.world, job.cx, job.cy, object, &manifest, &cerr,
-				&chunkProtoGroups, &rawSource );
+			bool usedCascade = false;
+			int cascadeChildren = 0;
+			quint64 cascadeTris = 0;
+			if ( nativeLodh && job.dim >= 16 ) {
+				const QString modFolder = QFileInfo( opts.btoScratchDir ).absolutePath();
+				const QString hlodDir = lodgenFo4csHlodDir( modFolder, opts.worldEdid );
+				const int childDim = job.dim / 2;
+				rawSource.dim = job.dim;
+				rawSource.chunkOrigin[0] = float( job.cx ) * 4096.0f;
+				rawSource.chunkOrigin[1] = float( job.cy ) * 4096.0f;
+				rawSource.chunkOrigin[2] = 0.0f;
+				for ( int dy = 0; dy < 2; dy++ ) {
+					for ( int dx = 0; dx < 2; dx++ ) {
+						const int ccx = job.cx + dx * childDim;
+						const int ccy = job.cy + dy * childDim;
+						const QString childPath = hlodDir + QStringLiteral( "/" )
+							+ opts.worldEdid + QString( ".%1.%2.%3.lodh" ).arg( childDim ).arg( ccx ).arg( ccy );
+						if ( !QFileInfo::exists( childPath ) )
+							continue;
+						LodhChunkData childData;
+						QString childErr;
+						if ( !lodhRead( childPath, childData, &childErr ) || childData.vertices.empty() || childData.indices.size() < 3 )
+							continue;
+						cascadeChildren++;
+						auto resolveChildAsset = [&]( const QString & relPath ) -> QString {
+							if ( relPath.isEmpty() )
+								return QString();
+							const QString sib = hlodDir + QStringLiteral( "/" ) + QFileInfo( QString( relPath ).replace( QChar( '\\' ), QChar( '/' ) ) ).fileName();
+							return QFileInfo::exists( sib ) ? sib : relPath;
+						};
+						const QString cDiff = resolveChildAsset( childData.diffPath );
+						const QString cNrm = resolveChildAsset( childData.nrmPath );
+						const QString cRmaos = resolveChildAsset( childData.rmaosPath );
+						const QString cEmis = resolveChildAsset( childData.emisPath );
+						const QString cPbrm = resolveChildAsset( childData.pbrmPath );
+						std::vector<int> vRemap( childData.vertices.size(), -1 );
+						for ( const LodhGroup & grp : childData.groups ) {
+							if ( grp.indexCount < 3 )
+								continue;
+							HlodRawBucket b;
+							b.xespKey = grp.xespKey;
+							b.category = QStringLiteral( "arch" );
+							b.tex0 = cDiff;
+							b.tex1 = cNrm;
+							b.tex7 = cRmaos;
+							b.matName = cPbrm;
+							b.glowTex = cEmis;
+							b.glowFlag = !cEmis.isEmpty();
+							b.idx.reserve( grp.indexCount );
+							std::vector<quint32> touchedVerts;
+							const std::uint32_t endIdx = grp.firstIndex + grp.indexCount;
+							for ( std::uint32_t k = grp.firstIndex; k < endIdx; k++ ) {
+								const std::uint32_t sv = childData.indices[k];
+								if ( vRemap[sv] < 0 ) {
+									const int lv = int( b.pos.size() / 3 );
+									vRemap[sv] = lv;
+									touchedVerts.push_back( sv );
+									const LodhVertex & v = childData.vertices[sv];
+									b.pos.push_back( v.pos[0] + childData.chunkOrigin[0] );
+									b.pos.push_back( v.pos[1] + childData.chunkOrigin[1] );
+									b.pos.push_back( v.pos[2] + childData.chunkOrigin[2] );
+									float nx, ny, nz, tx, ty, tz, bx, by, bz;
+									lodhUnpackNormalOct12( v.nrm, nx, ny, nz );
+									lodhUnpackTangentRoll( nx, ny, nz, v.tang, tx, ty, tz, bx, by, bz );
+									b.nrm.push_back( nx ); b.nrm.push_back( ny ); b.nrm.push_back( nz );
+									b.tan.push_back( tx ); b.tan.push_back( ty ); b.tan.push_back( tz );
+									b.uv.push_back( float( v.uv[0] ) * ( 1.0f / 65535.0f ) );
+									b.uv.push_back( float( v.uv[1] ) * ( 1.0f / 65535.0f ) );
+								}
+								b.idx.push_back( static_cast<quint32>( vRemap[sv] ) );
+							}
+							for ( quint32 sv : touchedVerts )
+								vRemap[sv] = -1;
+							if ( b.idx.size() >= 3 ) {
+								cascadeTris += quint64( b.idx.size() / 3 );
+								rawSource.buckets.push_back( std::move( b ) );
+							}
+						}
+					}
+				}
+				if ( cascadeChildren > 0 && !rawSource.buckets.empty() ) {
+					usedCascade = true;
+					out.btoBuilt = true;
+					fprintf( stdout, "  %s: w158_cascade(dim=%d children=%d tris=%llu)\n",
+						stem.toLocal8Bit().constData(), job.dim, cascadeChildren,
+						static_cast<unsigned long long>( cascadeTris ) );
+					fflush( stdout );
+				}
+			}
+			if ( !usedCascade ) {
+				out.btoBuilt = lodgenBuildObjectChunk( nullptr, *w.world, job.cx, job.cy, object, &manifest, &cerr,
+					&chunkProtoGroups, &rawSource );
+			}
 			w.msMeshes += tObj.elapsed();
 			if ( !out.btoBuilt ) {
 				out.btoError = cerr;
@@ -912,7 +1006,12 @@ bool lodgenRunChunkPass( const QVector<LodgenChunkJob> & jobs,
 		return true;
 	}
 
-	const int threads = qBound( 1, lodgenChunkThreadCount(), int( jobs.size() ) );
+	// Wave 158: HLOD chunk remeshing peaks ~2.5-3.0 GB/worker; cap concurrent HLOD workers to <= 2
+	// (and honor 3.0 GB/worker physical RAM budget) so multi-chunk / --hlod-ladder bakes never OOM!
+	int maxThreads = lodgenChunkThreadCount();
+	if ( opts.object.hlodFromNear )
+		maxThreads = qMin( maxThreads, qMin( 2, lodgenChunkThreadMemoryCap( qint64( 3072 ) << 20 ) ) );
+	const int threads = qBound( 1, maxThreads, int( jobs.size() ) );
 	g_lastWorkers = threads;
 
 	// WARM the process-wide lazy singletons on THIS thread before anything fans out -- the resource-stack

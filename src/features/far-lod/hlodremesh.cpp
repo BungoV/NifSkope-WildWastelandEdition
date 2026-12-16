@@ -14,6 +14,7 @@ BSD License - see nifskope.h
 #include "ba2file.hpp"
 #include "ddstxt16.hpp"
 #include "data/niftypes.h"
+#include "gamemanager.h"
 #include "io/material.h"
 #include "io/pbrmfile.h"
 #include "meshoptimizer/src/meshoptimizer.h"
@@ -37,13 +38,16 @@ BSD License - see nifskope.h
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <map>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <queue>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -55,22 +59,113 @@ static inline bool isFiniteVec3( const Vector3 & v )
 }
 
 // ============================================================================
-// 1. Minimal Resource Stack (Loose DataRoot + BA2 Archives)
+// 1. Minimal Resource Stack (Loose DataRoot + BA2 Archives) + Cross-Chunk LRU
 // ============================================================================
+struct GlobalHlodTexLru
+{
+	static constexpr size_t kMaxBytes = 1024ULL * 1024ULL * 1024ULL; // 1 GB bounded cross-chunk LRU
+	struct Entry {
+		std::shared_ptr<DDSTexture16> tex;
+		size_t bytes = 0;
+		std::list<std::string>::iterator lruIt;
+	};
+	std::mutex mtx;
+	std::list<std::string> lru;
+	std::unordered_map<std::string, Entry> map;
+	size_t totalBytes = 0;
+
+	static size_t estimateBytes( const std::shared_ptr<DDSTexture16> & tex )
+	{
+		if ( !tex )
+			return 0;
+		const size_t w = size_t( std::max( 1, tex->getWidth() ) );
+		const size_t h = size_t( std::max( 1, tex->getHeight() ) );
+		return ( w * h * 8ULL * 4ULL ) / 3ULL + 4096ULL;
+	}
+
+	bool get( const std::string & key, std::shared_ptr<DDSTexture16> & out )
+	{
+		std::lock_guard<std::mutex> lk( mtx );
+		auto it = map.find( key );
+		if ( it == map.end() )
+			return false;
+		lru.splice( lru.begin(), lru, it->second.lruIt );
+		out = it->second.tex;
+		return true;
+	}
+
+	void put( const std::string & key, const std::shared_ptr<DDSTexture16> & tex )
+	{
+		const size_t bytes = estimateBytes( tex );
+		std::lock_guard<std::mutex> lk( mtx );
+		auto it = map.find( key );
+		if ( it != map.end() ) {
+			totalBytes -= it->second.bytes;
+			it->second.tex = tex;
+			it->second.bytes = bytes;
+			totalBytes += bytes;
+			lru.splice( lru.begin(), lru, it->second.lruIt );
+		} else {
+			lru.push_front( key );
+			map.emplace( key, Entry{ tex, bytes, lru.begin() } );
+			totalBytes += bytes;
+		}
+		while ( totalBytes > kMaxBytes && lru.size() > 1 ) {
+			const std::string & victim = lru.back();
+			auto vit = map.find( victim );
+			if ( vit != map.end() ) {
+				totalBytes -= vit->second.bytes;
+				map.erase( vit );
+			}
+			lru.pop_back();
+		}
+	}
+};
+
+static GlobalHlodTexLru & globalHlodTexLru()
+{
+	static GlobalHlodTexLru inst;
+	return inst;
+}
+
+static inline quint8 classifyMacroSurfaceClass( const QString & matPath, const QString & tex0,
+	bool isMetal, quint8 shapeCat )
+{
+	if ( shapeCat == 1 )
+		return 3U; // rock
+	if ( isMetal )
+		return 2U; // metal
+	const QString mp = ( matPath + QChar( ' ' ) + tex0 ).toLower();
+	if ( mp.contains( QLatin1String( "rock" ) ) || mp.contains( QLatin1String( "cliff" ) )
+		|| mp.contains( QLatin1String( "boulder" ) ) || mp.contains( QLatin1String( "rubble" ) ) )
+		return 3U; // rock
+	if ( mp.contains( QLatin1String( "wood" ) ) || mp.contains( QLatin1String( "plank" ) )
+		|| mp.contains( QLatin1String( "shack" ) ) || mp.contains( QLatin1String( "barn" ) )
+		|| mp.contains( QLatin1String( "timber" ) ) || mp.contains( QLatin1String( "lumber" ) )
+		|| mp.contains( QLatin1String( "plywood" ) ) || mp.contains( QLatin1String( "shingle" ) )
+		|| mp.contains( QLatin1String( "crate" ) ) )
+		return 1U; // wood
+	return 0U; // masonry / arch default
+}
+
 struct AssetStack
 {
 	QStringList dirs;
 	std::vector<std::unique_ptr<BA2File>> ba2s;
 	QHash<QString, std::shared_ptr<DDSTexture16>> texCache;
+	QString cacheScopeKey;
 
 	void init( const QString & dataRoot, const QStringList & resources )
 	{
+		QStringList scopeParts;
 		auto addPath = [&]( const QString & p ) {
 			if ( p.isEmpty() )
 				return;
 			QFileInfo fi( p );
 			if ( fi.isDir() ) {
-				dirs.append( QDir::cleanPath( p ) );
+				const QString clean = QDir::cleanPath( p );
+				dirs.append( clean );
+				scopeParts.append( clean.toLower() );
 				QDir d( p );
 				const QStringList archives = d.entryList( QStringList() << QStringLiteral( "*.ba2" ), QDir::Files, QDir::Name );
 				for ( const QString & a : archives ) {
@@ -78,7 +173,8 @@ struct AssetStack
 					if ( lo.contains( QLatin1String( "texture" ) ) || lo.contains( QLatin1String( "material" ) )
 						|| lo.contains( QLatin1String( "misc" ) ) ) {
 						try {
-							const QByteArray u8 = d.filePath( a ).toUtf8();
+							const QString fullA = d.filePath( a );
+							const QByteArray u8 = fullA.toUtf8();
 							ba2s.push_back( std::make_unique<BA2File>( u8.constData() ) );
 						} catch ( ... ) {
 						}
@@ -86,6 +182,7 @@ struct AssetStack
 				}
 			} else if ( fi.isFile() && p.endsWith( QLatin1String( ".ba2" ), Qt::CaseInsensitive ) ) {
 				try {
+					scopeParts.append( QDir::cleanPath( p ).toLower() );
 					const QByteArray u8 = p.toUtf8();
 					ba2s.push_back( std::make_unique<BA2File>( u8.constData() ) );
 				} catch ( ... ) {
@@ -96,6 +193,16 @@ struct AssetStack
 			addPath( r );
 		if ( !dataRoot.isEmpty() )
 			addPath( dataRoot );
+		// Wave 158C: If --data-root was omitted or points to a non-existent default (e.g. DataUnpacked),
+		// automatically pull all active GameManager folders/archives (registered via --resource or settings)!
+		if ( dirs.isEmpty() && ba2s.empty() ) {
+			QStringList gmFolders = Game::GameManager::folders( Game::FALLOUT_4 );
+			if ( gmFolders.isEmpty() )
+				gmFolders = Game::GameManager::folders( Game::FALLOUT_76 );
+			for ( const QString & f : gmFolders )
+				addPath( f );
+		}
+		cacheScopeKey = scopeParts.join( QChar( ';' ) );
 	}
 
 	static QString normalizeRel( QString p, const char * prefix, const char * ext )
@@ -118,6 +225,16 @@ struct AssetStack
 	{
 		if ( relPath.trimmed().isEmpty() )
 			return false;
+		// Wave 158: Support direct absolute paths (e.g. cascaded child .lodh sibling .pbrm/.dds atlases!)
+		const QString trimmed = relPath.trimmed();
+		if ( QFileInfo( trimmed ).isAbsolute() ) {
+			QFile af( trimmed );
+			if ( af.exists() && af.open( QIODevice::ReadOnly ) ) {
+				out = af.readAll();
+				return !out.isEmpty();
+			}
+			return false;
+		}
 		const QString rel = normalizeRel( relPath, prefix, ext );
 		for ( const QString & dir : dirs ) {
 			const QString full = dir + QChar( '/' ) + rel;
@@ -149,20 +266,24 @@ struct AssetStack
 
 	// Pass noSRGBExpand=true for diffuse/palette textures so BC1_UNORM_SRGB output never double-darkens!
 	// Cap non-palette textures at <= 256px via DDS mipOffset (64x RAM cut: 40 GB -> < 600 MB in Boston!).
-	std::shared_ptr<DDSTexture16> loadTexture( const QString & texPath, bool noSRGBExpand, bool isPalette = false )
+	// Wave 158: Thread-safe lookup + bounded <= 1 GB cross-chunk LRU cache!
+	std::shared_ptr<DDSTexture16> loadTextureThreadSafe( const QString & texPath, bool noSRGBExpand, bool isPalette = false ) const
 	{
 		if ( texPath.trimmed().isEmpty() )
 			return {};
-		const QString rel = normalizeRel( texPath, "textures", ".dds" ).toLower();
-		const QString key = rel
+		const QString trimmed = texPath.trimmed();
+		const bool isAbs = QFileInfo( trimmed ).isAbsolute();
+		const QString rel = isAbs ? QDir::cleanPath( trimmed ).toLower() : normalizeRel( trimmed, "textures", ".dds" ).toLower();
+		const QString qKey = ( isAbs ? QStringLiteral( "abs|" ) : ( cacheScopeKey + QChar( '|' ) ) ) + rel
 			+ ( noSRGBExpand ? QStringLiteral( "|raw" ) : QStringLiteral( "|lin" ) )
 			+ ( isPalette ? QStringLiteral( "|pal" ) : QString() );
-		auto it = texCache.constFind( key );
-		if ( it != texCache.constEnd() )
-			return it.value();
-		QByteArray bytes;
+		const std::string key = qKey.toStdString();
 		std::shared_ptr<DDSTexture16> tex;
-		if ( readFile( rel, "textures", ".dds", bytes ) && bytes.size() > 128 ) {
+		if ( globalHlodTexLru().get( key, tex ) )
+			return tex;
+		QByteArray bytes;
+		const QString readTarget = isAbs ? trimmed : rel;
+		if ( readFile( readTarget, "textures", ".dds", bytes ) && bytes.size() > 128 ) {
 			int mipOffset = 0;
 			const auto * raw = reinterpret_cast<const unsigned char *>( bytes.constData() );
 			if ( !isPalette && std::memcmp( raw, "DDS ", 4 ) == 0 ) {
@@ -173,8 +294,9 @@ struct AssetStack
 				const quint32 h = le32( 12 );
 				const quint32 w = le32( 16 );
 				const quint32 mipCount = std::max<quint32>( 1U, le32( 28 ) );
+				const quint32 maxDim = isAbs ? 1024U : 256U; // Keep cascaded child chunk atlases sharp (<=1024px)
 				quint32 dim = std::max( w, h );
-				while ( dim > 256U && mipOffset + 1 < int( mipCount ) ) {
+				while ( dim > maxDim && mipOffset + 1 < int( mipCount ) ) {
 					dim >>= 1;
 					mipOffset++;
 				}
@@ -186,8 +308,14 @@ struct AssetStack
 				tex.reset();
 			}
 		}
-		texCache.insert( key, tex );
+		if ( tex || !dirs.isEmpty() || !ba2s.empty() )
+			globalHlodTexLru().put( key, tex );
 		return tex;
+	}
+
+	std::shared_ptr<DDSTexture16> loadTexture( const QString & texPath, bool noSRGBExpand, bool isPalette = false )
+	{
+		return loadTextureThreadSafe( texPath, noSRGBExpand, isPalette );
 	}
 };
 
@@ -223,6 +351,7 @@ struct SrcMaterial
 	float aoConst = 1.0f;
 	float specWConst = 1.0f;
 	bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+	quint8 macroClass = 0; // Wave 158: 0=masonry/arch, 1=wood, 2=metal, 3=rock
 };
 
 struct SrcTri
@@ -1099,10 +1228,11 @@ static bool writeDdsDx10( const QString & path, int w, int h, quint32 dxgiFmt, i
 	return true;
 }
 
-// Wave 123 + 145B: Chart-aware coverage-masked mipmap downsampling (with optional linear-space sRGB filtering
-// so distant _d.dds / _e.dds mips never darken!) + 3-pass gutter dilation per mip level.
+// Wave 123 + 145B + 158B: Chart-aware coverage-masked mipmap downsampling (with optional linear-space sRGB
+// + premultiplied-alpha filtering so transparent gutters never bleed dark halos into fences/railings!) + 3-pass dilation.
 static void downsampleArgbMasked( const std::vector<quint32> & src, const std::vector<quint8> * srcCov,
-	int cw, int ch, std::vector<quint32> & dst, std::vector<quint8> & dstCov, int nw, int nh, bool srgb = false )
+	int cw, int ch, std::vector<quint32> & dst, std::vector<quint8> & dstCov, int nw, int nh,
+	bool srgb = false, bool premulAlpha = false )
 {
 	static const std::array<float, 256> kSrgbToLin = []() {
 		std::array<float, 256> lut{};
@@ -1125,6 +1255,8 @@ static void downsampleArgbMasked( const std::vector<quint32> & src, const std::v
 			int r = 0, g = 0, b = 0, a = 0, n = 0;
 			int rAll = 0, gAll = 0, bAll = 0, aAll = 0;
 			float lr = 0.0f, lg = 0.0f, lb = 0.0f, lrAll = 0.0f, lgAll = 0.0f, lbAll = 0.0f;
+			float lrPrem = 0.0f, lgPrem = 0.0f, lbPrem = 0.0f, wPrem = 0.0f;
+			float lrPremAll = 0.0f, lgPremAll = 0.0f, lbPremAll = 0.0f, wPremAll = 0.0f;
 			for ( int dy = 0; dy < 2; dy++ ) {
 				const int sy = std::min( ch - 1, y * 2 + dy );
 				for ( int dx = 0; dx < 2; dx++ ) {
@@ -1135,16 +1267,25 @@ static void downsampleArgbMasked( const std::vector<quint32> & src, const std::v
 					const int pr = int( ( p >> 16 ) & 0xFF );
 					const int pg = int( ( p >> 8 ) & 0xFF );
 					const int pb = int( p & 0xFF );
+					const float af = float( pa ) * ( 1.0f / 255.0f );
 					aAll += pa;
 					if ( srgb ) {
-						lrAll += kSrgbToLin[size_t( pr )]; lgAll += kSrgbToLin[size_t( pg )]; lbAll += kSrgbToLin[size_t( pb )];
+						const float sr = kSrgbToLin[size_t( pr )], sg = kSrgbToLin[size_t( pg )], sb = kSrgbToLin[size_t( pb )];
+						lrAll += sr; lgAll += sg; lbAll += sb;
+						if ( premulAlpha ) {
+							lrPremAll += sr * af; lgPremAll += sg * af; lbPremAll += sb * af; wPremAll += af;
+						}
 					} else {
 						rAll += pr; gAll += pg; bAll += pb;
 					}
 					if ( !useMask || (*srcCov)[si] ) {
 						a += pa;
 						if ( srgb ) {
-							lr += kSrgbToLin[size_t( pr )]; lg += kSrgbToLin[size_t( pg )]; lb += kSrgbToLin[size_t( pb )];
+							const float sr = kSrgbToLin[size_t( pr )], sg = kSrgbToLin[size_t( pg )], sb = kSrgbToLin[size_t( pb )];
+							lr += sr; lg += sg; lb += sb;
+							if ( premulAlpha ) {
+								lrPrem += sr * af; lgPrem += sg * af; lbPrem += sb * af; wPrem += af;
+							}
 						} else {
 							r += pr; g += pg; b += pb;
 						}
@@ -1155,11 +1296,15 @@ static void downsampleArgbMasked( const std::vector<quint32> & src, const std::v
 			const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
 			if ( n > 0 ) {
 				if ( srgb ) {
-					const float invN = 1.0f / float( n );
+					const bool useP = premulAlpha && ( wPrem > 1e-4f );
+					const float invW = useP ? ( 1.0f / wPrem ) : ( 1.0f / float( n ) );
+					const float fr = ( useP ? lrPrem : lr ) * invW;
+					const float fg = ( useP ? lgPrem : lg ) * invW;
+					const float fb = ( useP ? lbPrem : lb ) * invW;
 					dst[di] = ( quint32( ( a + n / 2 ) / n ) << 24 )
-						| ( linToSrgbByte( lr * invN ) << 16 )
-						| ( linToSrgbByte( lg * invN ) << 8 )
-						| linToSrgbByte( lb * invN );
+						| ( linToSrgbByte( fr ) << 16 )
+						| ( linToSrgbByte( fg ) << 8 )
+						| linToSrgbByte( fb );
 				} else {
 					dst[di] = ( quint32( ( a + n / 2 ) / n ) << 24 )
 						| ( quint32( ( r + n / 2 ) / n ) << 16 )
@@ -1169,10 +1314,15 @@ static void downsampleArgbMasked( const std::vector<quint32> & src, const std::v
 				dstCov[di] = 1;
 			} else {
 				if ( srgb ) {
+					const bool useP = premulAlpha && ( wPremAll > 1e-4f );
+					const float invW = useP ? ( 1.0f / wPremAll ) : 0.25f;
+					const float fr = ( useP ? lrPremAll : lrAll ) * invW;
+					const float fg = ( useP ? lgPremAll : lgAll ) * invW;
+					const float fb = ( useP ? lbPremAll : lbAll ) * invW;
 					dst[di] = ( quint32( ( aAll + 2 ) / 4 ) << 24 )
-						| ( linToSrgbByte( lrAll * 0.25f ) << 16 )
-						| ( linToSrgbByte( lgAll * 0.25f ) << 8 )
-						| linToSrgbByte( lbAll * 0.25f );
+						| ( linToSrgbByte( fr ) << 16 )
+						| ( linToSrgbByte( fg ) << 8 )
+						| linToSrgbByte( fb );
 				} else {
 					dst[di] = ( quint32( ( aAll + 2 ) / 4 ) << 24 )
 						| ( quint32( ( rAll + 2 ) / 4 ) << 16 )
@@ -1218,14 +1368,335 @@ static void downsampleArgbMasked( const std::vector<quint32> & src, const std::v
 	}
 }
 
+// Wave 158B (#10): Alpha-coverage-preserving scaling (clamped 1.0..1.45x) + mild 3x3 Kaiser-like sharpening
+// on _d.dds mips 1..2 (strictly inside covered interior texels so chart gutters never ring!).
+static void buildCutoutRegionMask( const std::vector<quint32> & argb, const std::vector<quint8> * cov,
+	int w, int h, std::vector<quint8> & outMask, float & outRefFrac )
+{
+	outRefFrac = 0.0f;
+	const size_t nPix = size_t( w ) * size_t( h );
+	const bool useCov = ( cov && cov->size() == nPix );
+	bool anyCutout = false;
+	for ( size_t i = 0; i < nPix; i++ ) {
+		if ( useCov && !(*cov)[i] ) continue;
+		const quint8 a = quint8( ( argb[i] >> 24 ) & 0xFF );
+		if ( a < 250 ) { anyCutout = true; break; }
+	}
+	if ( !anyCutout ) {
+		outMask.clear();
+		return;
+	}
+	std::vector<quint8> seed( nPix, 0 );
+	for ( size_t i = 0; i < nPix; i++ ) {
+		if ( useCov && !(*cov)[i] ) continue;
+		if ( ( ( argb[i] >> 24 ) & 0xFF ) < 250 )
+			seed[i] = 1;
+	}
+	outMask.assign( nPix, 0 );
+	quint64 passCnt = 0, totCnt = 0;
+	for ( int y = 0; y < h; y++ ) {
+		for ( int x = 0; x < w; x++ ) {
+			const size_t i = size_t( y ) * size_t( w ) + size_t( x );
+			if ( useCov && !(*cov)[i] ) continue;
+			bool nearCut = ( seed[i] != 0 );
+			for ( int dy = -2; !nearCut && dy <= 2; dy++ ) {
+				const int sy = y + dy;
+				if ( sy < 0 || sy >= h ) continue;
+				for ( int dx = -2; dx <= 2; dx++ ) {
+					const int sx = x + dx;
+					if ( sx < 0 || sx >= w ) continue;
+					if ( seed[size_t( sy ) * size_t( w ) + size_t( sx )] ) { nearCut = true; break; }
+				}
+			}
+			if ( nearCut ) {
+				outMask[i] = 1;
+				totCnt++;
+				if ( ( ( argb[i] >> 24 ) & 0xFF ) >= 128 )
+					passCnt++;
+			}
+		}
+	}
+	if ( totCnt == 0 ) {
+		outMask.clear();
+		return;
+	}
+	outRefFrac = float( double( passCnt ) / double( totCnt ) );
+}
+
+static void downsampleMask2x( const std::vector<quint8> & src, int cw, int ch,
+	std::vector<quint8> & dst, int nw, int nh )
+{
+	if ( src.empty() ) { dst.clear(); return; }
+	dst.assign( size_t( nw ) * size_t( nh ), 0 );
+	for ( int y = 0; y < nh; y++ ) {
+		for ( int x = 0; x < nw; x++ ) {
+			quint8 v = 0;
+			for ( int dy = 0; dy < 2 && !v; dy++ ) {
+				const int sy = std::min( ch - 1, y * 2 + dy );
+				for ( int dx = 0; dx < 2; dx++ ) {
+					const int sx = std::min( cw - 1, x * 2 + dx );
+					if ( src[size_t( sy ) * size_t( cw ) + size_t( sx )] ) { v = 1; break; }
+				}
+			}
+			dst[size_t( y ) * size_t( nw ) + size_t( x )] = v;
+		}
+	}
+}
+
+static void applyDiffuseMipPolish( std::vector<quint32> & img, const std::vector<quint8> * cov,
+	const std::vector<quint8> & cutoutMask, float refCutoutFrac, int w, int h )
+{
+	const size_t nPix = size_t( w ) * size_t( h );
+	const bool useCov = ( cov && cov->size() == nPix );
+	// 1. Alpha-coverage preservation (1.0..1.45x) on cutout texels so thin fences/railings never vanish at mips 1..2
+	if ( cutoutMask.size() == nPix && refCutoutFrac > 0.01f ) {
+		std::vector<size_t> cutIdx;
+		cutIdx.reserve( nPix / 32 + 64 );
+		for ( size_t i = 0; i < nPix; i++ ) {
+			if ( cutoutMask[i] && ( !useCov || (*cov)[i] ) )
+				cutIdx.push_back( i );
+		}
+		if ( !cutIdx.empty() ) {
+			auto evalFrac = [&]( float sc ) -> float {
+				quint64 pass = 0;
+				for ( size_t i : cutIdx ) {
+					const int a = int( ( img[i] >> 24 ) & 0xFF );
+					if ( int( float( a ) * sc + 0.5f ) >= 128 )
+						pass++;
+				}
+				return float( double( pass ) / double( cutIdx.size() ) );
+			};
+			if ( evalFrac( 1.0f ) < refCutoutFrac ) {
+				float lo = 1.0f, hi = 1.45f;
+				for ( int it = 0; it < 6; it++ ) {
+					const float mid = 0.5f * ( lo + hi );
+					if ( evalFrac( mid ) < refCutoutFrac ) lo = mid;
+					else hi = mid;
+				}
+				const float bestSc = qBound( 1.0f, 0.5f * ( lo + hi ), 1.45f );
+				for ( size_t i : cutIdx ) {
+					const int a = int( ( img[i] >> 24 ) & 0xFF );
+					if ( a > 0 && a < 255 ) {
+						const quint32 na = quint32( qBound( 0, int( float( a ) * bestSc + 0.5f ), 255 ) );
+						img[i] = ( img[i] & 0x00FFFFFFU ) | ( na << 24 );
+					}
+				}
+			}
+		}
+	}
+	// 2. Mild 3x3 Kaiser-like sharpening tap (center=1.32, 4-cardinal=-0.08 in linear sRGB) on covered interior pixels
+	if ( w >= 8 && h >= 8 ) {
+		static const std::array<float, 256> kS2L = []() {
+			std::array<float, 256> lut{};
+			for ( int i = 0; i < 256; i++ ) {
+				const float c = float( i ) * ( 1.0f / 255.0f );
+				lut[size_t( i )] = ( c <= 0.04045f ) ? ( c / 12.92f ) : std::pow( ( c + 0.055f ) / 1.055f, 2.4f );
+			}
+			return lut;
+		}();
+		auto l2s = []( float v ) -> quint32 {
+			v = qBound( 0.0f, v, 1.0f );
+			const float s = ( v <= 0.0031308f ) ? ( v * 12.92f ) : ( 1.055f * std::pow( v, 1.0f / 2.4f ) - 0.055f );
+			return quint32( qBound( 0, int( s * 255.0f + 0.5f ), 255 ) );
+		};
+		std::vector<quint32> sharp = img;
+		constexpr float kTap = 0.08f;
+		constexpr float kCenter = 1.0f + 4.0f * kTap;
+		for ( int y = 1; y < h - 1; y++ ) {
+			const size_t row = size_t( y ) * size_t( w );
+			for ( int x = 1; x < w - 1; x++ ) {
+				const size_t i = row + size_t( x );
+				const size_t iL = i - 1, iR = i + 1, iU = i - size_t( w ), iD = i + size_t( w );
+				if ( useCov && ( !(*cov)[i] || !(*cov)[iL] || !(*cov)[iR] || !(*cov)[iU] || !(*cov)[iD] ) )
+					continue;
+				const quint32 pC = img[i], pL = img[iL], pR = img[iR], pU = img[iU], pD = img[iD];
+				const float r = kCenter * kS2L[( pC >> 16 ) & 0xFF] - kTap * ( kS2L[( pL >> 16 ) & 0xFF] + kS2L[( pR >> 16 ) & 0xFF] + kS2L[( pU >> 16 ) & 0xFF] + kS2L[( pD >> 16 ) & 0xFF] );
+				const float g = kCenter * kS2L[( pC >> 8 ) & 0xFF]  - kTap * ( kS2L[( pL >> 8 ) & 0xFF]  + kS2L[( pR >> 8 ) & 0xFF]  + kS2L[( pU >> 8 ) & 0xFF]  + kS2L[( pD >> 8 ) & 0xFF] );
+				const float b = kCenter * kS2L[pC & 0xFF]           - kTap * ( kS2L[pL & 0xFF]           + kS2L[pR & 0xFF]           + kS2L[pU & 0xFF]           + kS2L[pD & 0xFF] );
+				sharp[i] = ( pC & 0xFF000000U ) | ( l2s( r ) << 16 ) | ( l2s( g ) << 8 ) | l2s( b );
+			}
+		}
+		img.swap( sharp );
+	}
+}
+
+// Wave 158B (#9): 3D unit-vector normal + bent-normal mip downsampling with exact per-mip Toksvig sig2 output!
+static void downsampleNormalBent3d( const std::vector<quint32> & src, const std::vector<quint8> * srcCov,
+	int cw, int ch, std::vector<quint32> & dst, std::vector<quint8> & dstCov,
+	std::vector<float> & outSig2, int nw, int nh )
+{
+	const size_t nDst = size_t( nw ) * size_t( nh );
+	dst.resize( nDst );
+	dstCov.assign( nDst, 0 );
+	outSig2.assign( nDst, 0.0f );
+	const bool useMask = ( srcCov != nullptr && srcCov->size() == size_t( cw ) * size_t( ch ) );
+	auto unpack2DTo3D = []( quint8 cx, quint8 cy, float & ox, float & oy, float & oz ) {
+		ox = float( cx ) * ( 2.0f / 255.0f ) - 1.0f;
+		oy = float( cy ) * ( 2.0f / 255.0f ) - 1.0f;
+		const float l2 = ox * ox + oy * oy;
+		if ( l2 > 0.99f ) {
+			const float inv = std::sqrt( 0.99f / l2 );
+			ox *= inv; oy *= inv;
+			oz = std::sqrt( 0.01f );
+		} else {
+			oz = std::sqrt( std::max( 0.0f, 1.0f - l2 ) );
+		}
+	};
+	auto packXY = []( float x, float y, quint8 & ox, quint8 & oy ) {
+		const float l2 = x * x + y * y;
+		if ( l2 > 0.99f ) {
+			const float inv = std::sqrt( 0.99f / l2 );
+			x *= inv; y *= inv;
+		}
+		ox = quint8( qBound( 0, int( ( x * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+		oy = quint8( qBound( 0, int( ( y * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+	};
+	for ( int y = 0; y < nh; y++ ) {
+		for ( int x = 0; x < nw; x++ ) {
+			float nxS = 0, nyS = 0, nzS = 0, bxS = 0, byS = 0, bzS = 0;
+			float nxA = 0, nyA = 0, nzA = 0, bxA = 0, byA = 0, bzA = 0;
+			int n = 0;
+			for ( int dy = 0; dy < 2; dy++ ) {
+				const int sy = std::min( ch - 1, y * 2 + dy );
+				for ( int dx = 0; dx < 2; dx++ ) {
+					const int sx = std::min( cw - 1, x * 2 + dx );
+					const size_t si = size_t( sy ) * size_t( cw ) + size_t( sx );
+					const quint32 p = src[si];
+					float nx, ny, nz, bx, by, bz;
+					unpack2DTo3D( quint8( ( p >> 16 ) & 0xFF ), quint8( ( p >> 8 ) & 0xFF ), nx, ny, nz );
+					unpack2DTo3D( quint8( p & 0xFF ), quint8( ( p >> 24 ) & 0xFF ), bx, by, bz );
+					nxA += nx; nyA += ny; nzA += nz;
+					bxA += bx; byA += by; bzA += bz;
+					if ( !useMask || (*srcCov)[si] ) {
+						nxS += nx; nyS += ny; nzS += nz;
+						bxS += bx; byS += by; bzS += bz;
+						n++;
+					}
+				}
+			}
+			const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
+			const float inv = ( n > 0 ) ? ( 1.0f / float( n ) ) : 0.25f;
+			const float anx = ( n > 0 ? nxS : nxA ) * inv;
+			const float any = ( n > 0 ? nyS : nyA ) * inv;
+			const float anz = ( n > 0 ? nzS : nzA ) * inv;
+			const float lenN = std::sqrt( anx * anx + any * any + anz * anz );
+			const float invLenN = 1.0f / std::max( lenN, 1e-4f );
+			const float unx = anx * invLenN, uny = any * invLenN;
+			const float sig2 = std::max( 0.0f, ( 1.0f - std::min( 1.0f, lenN ) ) / std::max( lenN, 0.05f ) );
+			outSig2[di] = sig2;
+
+			const float abx = ( n > 0 ? bxS : bxA ) * inv;
+			const float aby = ( n > 0 ? byS : byA ) * inv;
+			const float abz = ( n > 0 ? bzS : bzA ) * inv;
+			const float lenB = std::sqrt( abx * abx + aby * aby + abz * abz );
+			const float invLenB = 1.0f / std::max( lenB, 1e-4f );
+			const float ubx = abx * invLenB, uby = aby * invLenB;
+
+			quint8 r8, g8, b8, a8;
+			packXY( unx, uny, r8, g8 );
+			packXY( ubx, uby, b8, a8 );
+			dst[di] = ( quint32( a8 ) << 24 ) | ( quint32( r8 ) << 16 ) | ( quint32( g8 ) << 8 ) | quint32( b8 );
+			if ( n > 0 )
+				dstCov[di] = 1;
+		}
+	}
+	if ( useMask && nw > 1 && nh > 1 ) {
+		std::vector<quint8> filled = dstCov;
+		for ( int pass = 0; pass < 3; pass++ ) {
+			std::vector<quint8> nextFilled = filled;
+			bool any = false;
+			for ( int y = 0; y < nh; y++ ) {
+				for ( int x = 0; x < nw; x++ ) {
+					const size_t i = size_t( y ) * size_t( nw ) + size_t( x );
+					if ( filled[i] ) continue;
+					int a = 0, r = 0, g = 0, b = 0, cnt = 0;
+					float s2 = 0.0f;
+					const int offs[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+					for ( const auto & o : offs ) {
+						const int sx = x + o[0], sy = y + o[1];
+						if ( sx < 0 || sx >= nw || sy < 0 || sy >= nh ) continue;
+						const size_t j = size_t( sy ) * size_t( nw ) + size_t( sx );
+						if ( !filled[j] ) continue;
+						const quint32 p = dst[j];
+						a += int( ( p >> 24 ) & 0xFF ); r += int( ( p >> 16 ) & 0xFF );
+						g += int( ( p >> 8 ) & 0xFF ); b += int( p & 0xFF );
+						s2 += outSig2[j];
+						cnt++;
+					}
+					if ( cnt > 0 ) {
+						dst[i] = ( quint32( ( a + cnt / 2 ) / cnt ) << 24 )
+							| ( quint32( ( r + cnt / 2 ) / cnt ) << 16 )
+							| ( quint32( ( g + cnt / 2 ) / cnt ) << 8 )
+							| quint32( ( b + cnt / 2 ) / cnt );
+						outSig2[i] = s2 / float( cnt );
+						nextFilled[i] = 1;
+						any = true;
+					}
+				}
+			}
+			filled.swap( nextFilled );
+			if ( !any ) break;
+		}
+	}
+}
+
+// Wave 158B (#11): Downsample HDR perceptual-encoded emissive (enc = sqrt(lin / 4.0)) in true linear HDR space!
+static void downsampleHdrEmisMasked( const std::vector<quint32> & src, const std::vector<quint8> * srcCov,
+	int cw, int ch, std::vector<quint32> & dst, std::vector<quint8> & dstCov, int nw, int nh )
+{
+	dst.resize( size_t( nw ) * size_t( nh ) );
+	dstCov.assign( size_t( nw ) * size_t( nh ), 0 );
+	const bool useMask = ( srcCov != nullptr && srcCov->size() == size_t( cw ) * size_t( ch ) );
+	auto decLin = []( quint8 b ) -> float {
+		const float f = float( b ) * ( 1.0f / 255.0f );
+		return f * f * 4.0f;
+	};
+	auto encByte = []( float lin ) -> quint32 {
+		const float e = std::sqrt( qBound( 0.0f, lin * 0.25f, 1.0f ) );
+		return quint32( qBound( 0, int( e * 255.0f + 0.5f ), 255 ) );
+	};
+	for ( int y = 0; y < nh; y++ ) {
+		for ( int x = 0; x < nw; x++ ) {
+			float lr = 0, lg = 0, lb = 0, lrA = 0, lgA = 0, lbA = 0;
+			int n = 0;
+			for ( int dy = 0; dy < 2; dy++ ) {
+				const int sy = std::min( ch - 1, y * 2 + dy );
+				for ( int dx = 0; dx < 2; dx++ ) {
+					const int sx = std::min( cw - 1, x * 2 + dx );
+					const size_t si = size_t( sy ) * size_t( cw ) + size_t( sx );
+					const quint32 p = src[si];
+					const float r = decLin( quint8( ( p >> 16 ) & 0xFF ) );
+					const float g = decLin( quint8( ( p >> 8 ) & 0xFF ) );
+					const float b = decLin( quint8( p & 0xFF ) );
+					lrA += r; lgA += g; lbA += b;
+					if ( !useMask || (*srcCov)[si] ) {
+						lr += r; lg += g; lb += b; n++;
+					}
+				}
+			}
+			const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
+			const float inv = ( n > 0 ) ? ( 1.0f / float( n ) ) : 0.25f;
+			dst[di] = 0xFF000000U
+				| ( encByte( ( n > 0 ? lr : lrA ) * inv ) << 16 )
+				| ( encByte( ( n > 0 ? lg : lgA ) * inv ) << 8 )
+				| encByte( ( n > 0 ? lb : lbA ) * inv );
+			if ( n > 0 ) dstCov[di] = 1;
+		}
+	}
+}
+
 static bool writeDdsBc1( const QString & path, int w, int h, const std::vector<quint32> & argb, bool srgb,
-	const std::vector<quint8> * covered = nullptr )
+	const std::vector<quint8> * covered = nullptr, bool hdrPerceptualEmis = false )
 {
 	std::vector<std::vector<quint8>> mips;
 	std::vector<quint32> cur = argb;
 	std::vector<quint8> curCov;
 	if ( covered && covered->size() == argb.size() ) curCov = *covered;
-	int cw = w, ch = h;
+	std::vector<quint8> curCutoutMask;
+	float refCutoutFrac = 0.0f;
+	if ( srgb && !hdrPerceptualEmis )
+		buildCutoutRegionMask( cur, curCov.empty() ? nullptr : &curCov, w, h, curCutoutMask, refCutoutFrac );
+	int cw = w, ch = h, mipIdx = 0;
 	while ( true ) {
 		const int bw = std::max( 1, ( cw + 3 ) / 4 );
 		const int bh = std::max( 1, ( ch + 3 ) / 4 );
@@ -1250,12 +1721,22 @@ static bool writeDdsBc1( const QString & path, int w, int h, const std::vector<q
 		const int nh = std::max( 1, ch / 2 );
 		std::vector<quint32> next;
 		std::vector<quint8> nextCov;
-		downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh, srgb );
+		if ( hdrPerceptualEmis ) {
+			downsampleHdrEmisMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh );
+		} else {
+			downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh, srgb, srgb );
+			if ( srgb && mipIdx < 2 ) {
+				std::vector<quint8> nextCutout;
+				downsampleMask2x( curCutoutMask, cw, ch, nextCutout, nw, nh );
+				curCutoutMask.swap( nextCutout );
+				applyDiffuseMipPolish( next, nextCov.empty() ? nullptr : &nextCov, curCutoutMask, refCutoutFrac, nw, nh );
+			}
+		}
 		cur.swap( next );
 		if ( !curCov.empty() ) curCov.swap( nextCov );
-		cw = nw; ch = nh;
+		cw = nw; ch = nh; mipIdx++;
 	}
-	return writeDdsDx10( path, w, h, srgb ? 72U : 71U, 8, mips );
+	return writeDdsDx10( path, w, h, ( srgb && !hdrPerceptualEmis ) ? 72U : 71U, 8, mips );
 }
 
 // Wave 123: BC3_UNORM (DXT5) encoder for packed RGBA RMAOS maps (8B BC4 alpha + 8B BC1 RGB)
@@ -1310,17 +1791,25 @@ enum class Bc7Kind { NormalBent, BaseColorSrgb, LinearRgba };
 
 static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<quint32> & argb,
 	const std::vector<quint8> * covered = nullptr, Bc7Kind kind = Bc7Kind::NormalBent,
-	qint64 * outMs = nullptr, bool * outUsedVk = nullptr )
+	qint64 * outMs = nullptr, bool * outUsedVk = nullptr,
+	std::vector<std::vector<float>> * outToksvigMips = nullptr,
+	const std::vector<std::vector<float>> * inToksvigMips = nullptr )
 {
 	QElapsedTimer tBc7;
 	tBc7.start();
 	const bool srgb = ( kind == Bc7Kind::BaseColorSrgb );
-	const bool renormDisk = ( kind == Bc7Kind::NormalBent );
+	const bool renorm3d = ( kind == Bc7Kind::NormalBent );
+	if ( outToksvigMips )
+		outToksvigMips->clear();
 	std::vector<std::vector<quint8>> mips;
 	std::vector<quint32> cur = argb;
 	std::vector<quint8> curCov;
 	if ( covered && covered->size() == argb.size() ) curCov = *covered;
-	int cw = w, ch = h;
+	std::vector<quint8> curCutoutMask;
+	float refCutoutFrac = 0.0f;
+	if ( srgb )
+		buildCutoutRegionMask( cur, curCov.empty() ? nullptr : &curCov, w, h, curCutoutMask, refCutoutFrac );
+	int cw = w, ch = h, mipIdx = 0;
 	static constexpr int kNormWt[4] = { 2, 2, 1, 1 };
 	static constexpr int kColorWt[4] = { 2, 3, 1, 2 };
 	static constexpr int kLinearWt[4] = { 2, 2, 2, 1 };
@@ -1379,33 +1868,35 @@ static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<q
 		const int nh = std::max( 1, ch / 2 );
 		std::vector<quint32> next;
 		std::vector<quint8> nextCov;
-		downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh, srgb );
-		if ( renormDisk ) {
-			// Wave 142C: Clamp/renormalize both RG (normal) and BA (bent normal) inside unit disk at every mip!
-			auto clampDiskPair = []( quint8 & c0, quint8 & c1 ) {
-				float x = float( c0 ) * ( 2.0f / 255.0f ) - 1.0f;
-				float y = float( c1 ) * ( 2.0f / 255.0f ) - 1.0f;
-				const float l2 = x * x + y * y;
-				if ( l2 > 0.99f ) {
-					const float inv = std::sqrt( 0.99f / l2 );
-					x *= inv; y *= inv;
-					c0 = quint8( qBound( 0, int( ( x * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
-					c1 = quint8( qBound( 0, int( ( y * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+		if ( renorm3d ) {
+			// Wave 158B (#9): 3D unit-vector normal + bent-normal downsample & Toksvig sig2 pyramid!
+			std::vector<float> sig2Mip;
+			downsampleNormalBent3d( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, sig2Mip, nw, nh );
+			if ( outToksvigMips )
+				outToksvigMips->push_back( std::move( sig2Mip ) );
+		} else {
+			downsampleArgbMasked( cur, curCov.empty() ? nullptr : &curCov, cw, ch, next, nextCov, nw, nh, srgb, srgb );
+			if ( srgb && mipIdx < 2 ) {
+				std::vector<quint8> nextCutout;
+				downsampleMask2x( curCutoutMask, cw, ch, nextCutout, nw, nh );
+				curCutoutMask.swap( nextCutout );
+				applyDiffuseMipPolish( next, nextCov.empty() ? nullptr : &nextCov, curCutoutMask, refCutoutFrac, nw, nh );
+			} else if ( kind == Bc7Kind::LinearRgba && inToksvigMips && size_t( mipIdx ) < inToksvigMips->size() ) {
+				// Wave 158B (#9): Fold per-mip Toksvig/LEAN normal variance into _rmaos.dds R channel (roughness)!
+				const std::vector<float> & sig2 = (*inToksvigMips)[size_t( mipIdx )];
+				if ( sig2.size() == next.size() ) {
+					for ( size_t i = 0; i < next.size(); i++ ) {
+						const float rM = float( ( next[i] >> 16 ) & 0xFF ) * ( 1.0f / 255.0f );
+						const float roughNew = std::sqrt( qBound( 0.04f, rM * rM + 0.5f * sig2[i], 1.0f ) );
+						const quint32 rByte = quint32( qBound( 0, int( roughNew * 255.0f + 0.5f ), 255 ) );
+						next[i] = ( next[i] & 0xFF00FFFFU ) | ( rByte << 16 );
+					}
 				}
-			};
-			for ( quint32 & p : next ) {
-				quint8 r = quint8( ( p >> 16 ) & 0xFF );
-				quint8 g = quint8( ( p >> 8 ) & 0xFF );
-				quint8 b = quint8( p & 0xFF );
-				quint8 a = quint8( ( p >> 24 ) & 0xFF );
-				clampDiskPair( r, g );
-				clampDiskPair( b, a );
-				p = ( quint32( a ) << 24 ) | ( quint32( r ) << 16 ) | ( quint32( g ) << 8 ) | quint32( b );
 			}
 		}
 		cur.swap( next );
 		if ( !curCov.empty() ) curCov.swap( nextCov );
-		cw = nw; ch = nh;
+		cw = nw; ch = nh; mipIdx++;
 	}
 	const bool ok = writeDdsDx10( path, w, h, srgb ? 99U : 98U, 16, mips ); // DXGI_FORMAT_BC7_UNORM_SRGB (99) / BC7_UNORM (98)
 	if ( outMs ) *outMs += tBc7.elapsed();
@@ -1582,18 +2073,20 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 		float emitMult = 0.0f;
 		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
 		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+		quint8 macroClass = 0;
 	};
 	auto getOrAddMat = [&]( const MatDesc & md ) -> int {
 		const QString key = md.tex0.toLower() + QChar( '|' ) + md.tex1.toLower() + QChar( '|' )
 			+ md.texSpecOrL.toLower() + QChar( '|' ) + md.texRefl.toLower()
 			+ QChar( '|' ) + ( md.g2pFlag ? md.g2pTex.toLower() : QString() )
 			+ QChar( '|' ) + md.texRmaos.toLower() + QChar( '|' ) + md.texGlow.toLower()
-			+ QString( "|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10" )
+			+ QString( "|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10|%11" )
 				.arg( md.g2pFlag ? 1 : 0 ).arg( double( md.g2pScale ), 0, 'f', 3 )
 				.arg( double( md.smooth ), 0, 'f', 2 ).arg( md.isFo76L ? 1 : 0 )
 				.arg( md.isPbrm ? 1 : 0 ).arg( md.isLegacyMetal ? 1 : 0 )
 				.arg( md.isDecal ? 1 : 0 ).arg( md.isAlphaTest ? 1 : 0 )
-				.arg( md.ownEmit ? 1 : 0 ).arg( double( md.emitMult ), 0, 'f', 2 );
+				.arg( md.ownEmit ? 1 : 0 ).arg( double( md.emitMult ), 0, 'f', 2 )
+				.arg( int( md.macroClass ) );
 		auto it = matMap.constFind( key );
 		if ( it != matMap.constEnd() )
 			return it.value();
@@ -1627,6 +2120,7 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 		m.ovMetal = md.ovMetal;
 		m.ovAo = md.ovAo;
 		m.ovSpecW = md.ovSpecW;
+		m.macroClass = md.macroClass;
 		const int id = int( materials.size() );
 		materials.push_back( std::move( m ) );
 		matMap.insert( key, id );
@@ -1856,6 +2350,7 @@ static bool loadSourceNif( const QString & nifPath, AssetStack & assets,
 		md.roughConst = roughConst; md.metalConst = metalConst;
 		md.aoConst = aoConst; md.specWConst = specWConst;
 		md.ovRough = ovRough; md.ovMetal = ovMetal; md.ovAo = ovAo; md.ovSpecW = ovSpecW;
+		md.macroClass = classifyMacroSurfaceClass( matPath, tex0, isLegacyMetal || ( isPbrmMat && metalConst >= 0.45f ), shapeCat );
 		const int matId = getOrAddMat( md );
 
 		const QModelIndex iVD = nif.getIndex( iShape, "Vertex Data" );
@@ -1984,18 +2479,20 @@ static bool loadSourceFromRaw( HlodRawSource & raw, AssetStack & assets,
 		float emitMult = 0.0f;
 		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
 		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
+		quint8 macroClass = 0;
 	};
 	auto getOrAddMat = [&]( const MatDesc & md ) -> int {
 		const QString key = md.tex0.toLower() + QChar( '|' ) + md.tex1.toLower() + QChar( '|' )
 			+ md.texSpecOrL.toLower() + QChar( '|' ) + md.texRefl.toLower()
 			+ QChar( '|' ) + ( md.g2pFlag ? md.g2pTex.toLower() : QString() )
 			+ QChar( '|' ) + md.texRmaos.toLower() + QChar( '|' ) + md.texGlow.toLower()
-			+ QString( "|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10" )
+			+ QString( "|%1|%2|%3|%4|%5|%6|%7|%8|%9|%10|%11" )
 				.arg( md.g2pFlag ? 1 : 0 ).arg( double( md.g2pScale ), 0, 'f', 3 )
 				.arg( double( md.smooth ), 0, 'f', 2 ).arg( md.isFo76L ? 1 : 0 )
 				.arg( md.isPbrm ? 1 : 0 ).arg( md.isLegacyMetal ? 1 : 0 )
 				.arg( md.isDecal ? 1 : 0 ).arg( md.isAlphaTest ? 1 : 0 )
-				.arg( md.ownEmit ? 1 : 0 ).arg( double( md.emitMult ), 0, 'f', 2 );
+				.arg( md.ownEmit ? 1 : 0 ).arg( double( md.emitMult ), 0, 'f', 2 )
+				.arg( int( md.macroClass ) );
 		auto it = matMap.constFind( key );
 		if ( it != matMap.constEnd() )
 			return it.value();
@@ -2028,6 +2525,7 @@ static bool loadSourceFromRaw( HlodRawSource & raw, AssetStack & assets,
 		m.ovMetal = md.ovMetal;
 		m.ovAo = md.ovAo;
 		m.ovSpecW = md.ovSpecW;
+		m.macroClass = md.macroClass;
 		const int id = int( materials.size() );
 		materials.push_back( std::move( m ) );
 		matMap.insert( key, id );
@@ -2067,13 +2565,24 @@ static bool loadSourceFromRaw( HlodRawSource & raw, AssetStack & assets,
 		float roughConst = 0.82f, metalConst = 0.0f, aoConst = 1.0f, specWConst = 1.0f;
 		bool ovRough = false, ovMetal = false, ovAo = false, ovSpecW = false;
 
+		const QString matPath = rb.matName.trimmed();
+		const bool matIsAbs = QFileInfo( matPath ).isAbsolute();
+		const QString matDir = matIsAbs ? QFileInfo( matPath ).absolutePath() : QString();
+		auto resolvePbrmTex = [&]( const QString & lp ) -> QString {
+			if ( matIsAbs && !lp.isEmpty() ) {
+				const QString sib = matDir + QChar( '/' ) + QFileInfo( QString( lp ).replace( QChar( '\\' ), QChar( '/' ) ) ).fileName();
+				if ( QFileInfo::exists( sib ) )
+					return sib;
+			}
+			return lp;
+		};
 		auto applyPbrmMat = [&]( const PbrmMaterial & pm ) {
 			isPbrmMat = true;
-			if ( pm.baseColor.enabled && pm.baseColor.pathValid ) tex0 = pm.baseColor.lookupPath;
-			if ( pm.normal.enabled && pm.normal.pathValid ) tex1 = pm.normal.lookupPath;
-			if ( pm.rmaos.enabled && pm.rmaos.pathValid ) texRmaos = pm.rmaos.lookupPath;
+			if ( pm.baseColor.enabled && pm.baseColor.pathValid ) tex0 = resolvePbrmTex( pm.baseColor.lookupPath );
+			if ( pm.normal.enabled && pm.normal.pathValid ) tex1 = resolvePbrmTex( pm.normal.lookupPath );
+			if ( pm.rmaos.enabled && pm.rmaos.pathValid ) texRmaos = resolvePbrmTex( pm.rmaos.lookupPath );
 			if ( pm.emissive.enabled && pm.emissive.pathValid ) {
-				tex2 = pm.emissive.lookupPath;
+				tex2 = resolvePbrmTex( pm.emissive.lookupPath );
 				ownEmit = true;
 				emitColor = Vector3( pm.emissiveRGB[0], pm.emissiveRGB[1], pm.emissiveRGB[2] );
 				emitMult = std::max( 0.0f, pm.emissiveIntensity );
@@ -2084,7 +2593,6 @@ static bool loadSourceFromRaw( HlodRawSource & raw, AssetStack & assets,
 			specWConst = pm.specularWeight; ovSpecW = pm.overrideSpecularWeight;
 		};
 
-		const QString matPath = rb.matName.trimmed();
 		if ( matPath.endsWith( QLatin1String( ".pbrm" ), Qt::CaseInsensitive ) ) {
 			QByteArray pbytes;
 			if ( assets.readFile( matPath, "materials", ".pbrm", pbytes ) ) {
@@ -2143,6 +2651,7 @@ static bool loadSourceFromRaw( HlodRawSource & raw, AssetStack & assets,
 		md.roughConst = roughConst; md.metalConst = metalConst;
 		md.aoConst = aoConst; md.specWConst = specWConst;
 		md.ovRough = ovRough; md.ovMetal = ovMetal; md.ovAo = ovAo; md.ovSpecW = ovSpecW;
+		md.macroClass = classifyMacroSurfaceClass( matPath, tex0, isLegacyMetal || ( isPbrmMat && metalConst >= 0.45f ), shapeCat );
 		const int matId = getOrAddMat( md );
 
 		const bool hasNrm = ( rb.nrm.size() == nv * 3 );
@@ -2302,7 +2811,7 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 	}
 
 	// Save original surface voxels so Stage 1c NEVER erases real wall/window/step voxels!
-	const std::vector<quint8> origSurf = grid;
+	std::vector<quint8> origSurf = grid;
 
 	// Wave 116C + 151D Stage 1a: 6-Direction Ray-Enclosure Solid Interior Fill (O(totalVox) prefix scan).
 	// A voxel is strictly interior when enclosed from above (+Z, bit 0) AND >= 3 of 4 horizontal rays (+/-X, +/-Y),
@@ -2550,6 +3059,9 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 			}
 		}
 	}
+	// Wave 158: Free Stage 1 dense grid & BFS queue immediately before Stage 2 (-45% voxel RAM!)
+	std::vector<quint8>().swap( grid );
+	std::vector<quint32>().swap( q );
 
 	// Stage 1c: Pre-QEM voxel checkerboard repair (4 passes) so no 2x2 face has diagonally-opposite
 	// solid voxels that would cause Dual Contouring to emit 4-way non-manifold quad edges.
@@ -2746,8 +3258,14 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 				evalSdfList( newBandVerts );
 		}
 	}
+	const size_t initBandCount = bandVerts.size();
+	// Wave 158: Release Stage 1/trim buffers immediately before Stage 2 DC allocates shell.pos/idx
+	std::vector<quint8>().swap( origSurf );
+	std::vector<quint8>().swap( dilatedOnly );
+	std::vector<quint8>().swap( bandMask );
+	std::vector<quint32>().swap( bandVerts );
 	if ( sdfVertsOut )
-		*sdfVertsOut = quint64( bandVerts.size() );
+		*sdfVertsOut = quint64( initBandCount );
 	if ( sdfTrimmedOut )
 		*sdfTrimmedOut = sdfTrimmed;
 
@@ -3397,6 +3915,15 @@ struct SymQuadric
 		areaW += w;
 	}
 
+	void addWeightedPlane( double nx, double ny, double nz, double d, double w, double areaInc )
+	{
+		q[0] += w * nx * nx; q[1] += w * nx * ny; q[2] += w * nx * nz; q[3] += w * nx * d;
+		q[4] += w * ny * ny; q[5] += w * ny * nz; q[6] += w * ny * d;
+		q[7] += w * nz * nz; q[8] += w * nz * d;
+		q[9] += w * d * d;
+		areaW += areaInc;
+	}
+
 	SymQuadric operator+( const SymQuadric & o ) const
 	{
 		SymQuadric r;
@@ -3545,6 +4072,34 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 		}
 	}
 
+	// Wave 158: Tag skyline / convex rooftop ridge vertices (z >= colMaxZ - 2*voxelSize) for soft 4x QEM silhouette weight
+	std::vector<quint8> vSkyline( nv, 0 );
+	{
+		const double invCol = 1.0 / std::max( 1.0, 2.0 * double( voxelSize ) );
+		QHash<quint64, double> colMaxZ;
+		colMaxZ.reserve( int( std::min<size_t>( nv, 65536 ) ) );
+		auto colKey = [&]( double lx, double ly ) -> quint64 {
+			const quint64 gx = quint64( quint32( qint32( std::floor( lx * invCol ) ) ) );
+			const quint64 gy = quint64( quint32( qint32( std::floor( ly * invCol ) ) ) );
+			return ( gx << 32 ) | gy;
+		};
+		for ( size_t v = 0; v < nv; v++ ) {
+			const quint64 ck = colKey( verts[v].x, verts[v].y );
+			auto it = colMaxZ.find( ck );
+			if ( it == colMaxZ.end() )
+				colMaxZ.insert( ck, verts[v].z );
+			else if ( verts[v].z > it.value() )
+				it.value() = verts[v].z;
+		}
+		const double skyBand = 2.0 * double( voxelSize );
+		for ( size_t v = 0; v < nv; v++ ) {
+			const quint64 ck = colKey( verts[v].x, verts[v].y );
+			auto it = colMaxZ.constFind( ck );
+			if ( it != colMaxZ.constEnd() && verts[v].z >= it.value() - skyBand )
+				vSkyline[v] = 1;
+		}
+	}
+
 	// Build unique undirected edges & add strong crease/boundary constraint quadrics (> 45-deg corners)
 	struct EdgeInit { quint64 key; int tri; bool operator<( const EdgeInit & o ) const { return key < o.key; } };
 	std::vector<EdgeInit> eList;
@@ -3604,9 +4159,23 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 						if ( cl > 1e-10 ) {
 							cxn /= cl; cyn /= cl; czn /= cl;
 							const double dc = -( cxn * pa.x + cyn * pa.y + czn * pa.z );
-							const double w = 0.75 * eLen;
-							verts[size_t( a )].Q.addPlane( cxn, cyn, czn, dc, w );
-							verts[size_t( b )].Q.addPlane( cxn, cyn, czn, dc, w );
+							const double baseW = 0.75 * eLen;
+							double w = baseW;
+							// Wave 158: Soft 4x quadric weight on convex rooftop/skyline ridges (NEVER hard-pinned!)
+							if ( dd < 0.35 && vSkyline[size_t( a )] && vSkyline[size_t( b )] ) {
+								const QTri & tr0 = tris[size_t( t0 )];
+								int w0 = -1;
+								for ( int k = 0; k < 3; k++ )
+									if ( tr0.v[k] != a && tr0.v[k] != b ) { w0 = tr0.v[k]; break; }
+								if ( w0 >= 0 ) {
+									const QVert & pw0 = verts[size_t( w0 )];
+									const double side = ( pw0.x - pa.x ) * n1.nx + ( pw0.y - pa.y ) * n1.ny + ( pw0.z - pa.z ) * n1.nz;
+									if ( side < -1e-4 )
+										w = 4.0 * baseW;
+								}
+							}
+							verts[size_t( a )].Q.addWeightedPlane( cxn, cyn, czn, dc, w, baseW );
+							verts[size_t( b )].Q.addWeightedPlane( cxn, cyn, czn, dc, w, baseW );
 						}
 					}
 				}
@@ -3644,14 +4213,21 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 		bool operator>( const CollapseCand & o ) const { return cost > o.cost; }
 	};
 
+	// Wave 158: Reusable scratch vectors outside evalCollapse & collapse loop (eliminates 43M+ heap allocs in Boston!)
+	std::vector<int> scratchNbU, scratchNbV, scratchRingNb;
+	scratchNbU.reserve( 64 );
+	scratchNbV.reserve( 64 );
+	scratchRingNb.reserve( 64 );
+
 	auto evalCollapse = [&]( int u, int v, double minFlipDot, CollapseCand & out ) -> bool {
 		if ( u == v || !verts[size_t( u )].alive || !verts[size_t( v )].alive )
 			return false;
 		// 1. Collect alive triangles incident to edge (u, v) and 1-ring neighbors of u and v
 		int edgeTriCount = 0;
-		std::vector<int> nbU, nbV;
-		nbU.reserve( 16 );
-		nbV.reserve( 16 );
+		auto & nbU = scratchNbU;
+		auto & nbV = scratchNbV;
+		nbU.clear();
+		nbV.clear();
 		for ( int ti : verts[size_t( u )].tris ) {
 			if ( !tris[size_t( ti )].alive ) continue;
 			const QTri & tr = tris[size_t( ti )];
@@ -3960,8 +4536,8 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 			// Compact dead tris in verts[u].tris & collect unique 1-ring neighbors to re-score
 			auto & ut = verts[size_t( u )].tris;
 			size_t wOut = 0;
-			std::vector<int> ringNb;
-			ringNb.reserve( 16 );
+			auto & ringNb = scratchRingNb;
+			ringNb.clear();
 			for ( size_t k = 0; k < ut.size(); k++ ) {
 				const int ti = ut[k];
 				if ( !tris[size_t( ti )].alive ) continue;
@@ -4980,18 +5556,37 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				const float visScore = ( totalRays > 0 ) ? ( float( openRays ) / float( totalRays ) ) : 1.0f;
 				sv += double( visScore );
 				cv++;
-				// Wave 151D: never collapse non-trivial charts (>= 8 tris or non-zero world area) to fixedTiny (1 fp16 texel!)
+				// Wave 151D + 158: steeper visibility allocation + facade boost (1.25x) + skirt/underside down-weight (0.30x)
 				const bool canCollapseTiny = ( ch.tris.size() < 8 && ( ch.wWorld * ch.hWorld ) <= 0.0f );
 				if ( visScore <= 0.0f && ch.dir != 4 && canCollapseTiny ) {
 					ch.fixedTiny = true;
 					ch.packWeight = 0.0f;
 					oc++;
 				} else if ( visScore <= 0.0f && ch.dir != 4 ) {
-					ch.packWeight = 0.25f;
+					ch.packWeight = 0.15f;
 					oc++;
 				} else {
-					const float areaW = qBound( 0.15f, 0.15f + 0.85f * std::sqrt( visScore ), 1.0f );
-					ch.packWeight = std::max( 0.25f, std::sqrt( areaW ) );
+					float pw = 0.18f + 0.82f * std::pow( qBound( 0.0f, visScore, 1.0f ), 0.75f );
+					if ( ch.dir >= 0 && ch.dir <= 3 && visScore > 0.15f )
+						pw *= 1.25f;
+					ch.packWeight = pw;
+				}
+				if ( !ch.fixedTiny ) {
+					if ( ch.dir == 5 ) {
+						ch.packWeight *= 0.30f;
+					} else if ( terrainZFn && *terrainZFn && !ch.tris.empty() ) {
+						const int nChk = std::min<int>( 8, int( ch.tris.size() ) );
+						int skirtHits = 0;
+						for ( int si = 0; si < nChk; si++ ) {
+							const int sti = ch.tris[( si * int( ch.tris.size() ) ) / nChk];
+							const Vector3 & sc = shellBvh.tris[size_t( sti )].centroid;
+							float stz = 0.0f;
+							if ( (*terrainZFn)( sc[0], sc[1], stz ) && sc[2] < stz + 16.0f )
+								skirtHits++;
+						}
+						if ( skirtHits * 5 >= nChk * 3 )
+							ch.packWeight *= 0.30f;
+					}
 				}
 			}
 			sumVis[tid] = sv;
@@ -5778,21 +6373,21 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 							co.roundnessWeight = 0.005f;
 							co.straightnessWeight = 0.0f;
 							co.normalSeamWeight = 0.0f;
-							co.maxCost = 256.0f;
+							co.maxCost = 384.0f;
 						} else if ( isDirect ) {
-							// Wave 153: Simplygon/InstaLOD Chart Aggregation — merge adjacent raw FO4 bevels/trims
-							// into clean large charts instead of tens of thousands of 1-2px gutter-eating micro-charts!
-							co.normalDeviationWeight = 0.12f;
-							co.roundnessWeight = 0.01f;
-							co.straightnessWeight = 0.04f;
-							co.normalSeamWeight = 2.0f;
-							co.maxCost = 256.0f;
-						} else {
-							co.normalDeviationWeight = 0.5f;
+							// Wave 153 + 158: Simplygon/InstaLOD Chart Aggregation — collapse micro-charts across bevels/trims!
+							co.normalDeviationWeight = 0.15f;
 							co.roundnessWeight = 0.005f;
-							co.straightnessWeight = 0.25f;
+							co.straightnessWeight = 0.05f;
 							co.normalSeamWeight = 0.0f;
-							co.maxCost = 96.0f;
+							co.maxCost = 384.0f;
+						} else {
+							// Wave 158: Relaxed Arch Chart Aggregation (41k -> ~8-12k charts, slashes gutter waste!)
+							co.normalDeviationWeight = 0.15f;
+							co.roundnessWeight = 0.005f;
+							co.straightnessWeight = 0.05f;
+							co.normalSeamWeight = 0.0f;
+							co.maxCost = 384.0f;
 						}
 						co.maxBoundaryLength = 0.0f;
 						xatlas::ComputeCharts( xa, co );
@@ -6482,18 +7077,86 @@ static bool unwrapAndPackAuto( ShellMesh & m, int atlasW, int atlasH,
 	return unwrapAndPackPlanarCharts( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, error, triClusterId, terrainZFn, visStatsOut, activeClusterCats, baseVox, ioTriXesp, ioTriSrcCluster, activeClusterUvBoost, activeClusterHeroProp, activeClusterDirect );
 }
 
-// Wave 145B: Deferred DDSTexture16 hydration & immediate post-bake release (cuts Boston peak RAM ~3x!)
+// Wave 145B + 158: Parallel DDSTexture16 hydration backed by <= 1 GB cross-chunk LRU cache!
 static void hydrateMaterialTextures( std::vector<SrcMaterial> & materials, AssetStack & assets )
 {
-	for ( SrcMaterial & m : materials ) {
-		if ( m.texLoaded ) continue;
-		m.diff = assets.loadTexture( m.tex0Path, true );
-		m.nrm = assets.loadTexture( m.tex1Path, false );
-		m.spec = assets.loadTexture( m.texSpecPath, false );
-		if ( !m.texReflPath.isEmpty() ) m.refl = assets.loadTexture( m.texReflPath, true );
-		if ( !m.texRmaosPath.isEmpty() ) m.rmaos = assets.loadTexture( m.texRmaosPath, false );
-		if ( !m.texGlowPath.isEmpty() ) m.glow = assets.loadTexture( m.texGlowPath, true );
-		if ( m.g2pFlag && !m.g2pTexPath.isEmpty() ) m.g2p = assets.loadTexture( m.g2pTexPath, true, true );
+	struct TexReq {
+		QString path;
+		bool noSrgb = false;
+		bool isPal = false;
+		std::shared_ptr<DDSTexture16> tex;
+	};
+	std::vector<TexReq> reqs;
+	reqs.reserve( materials.size() * 4 );
+	QHash<QString, int> reqMap;
+	reqMap.reserve( int( materials.size() * 4 ) );
+	auto addReq = [&]( const QString & p, bool noSrgb, bool isPal ) -> int {
+		if ( p.trimmed().isEmpty() )
+			return -1;
+		const QString k = p.trimmed().toLower() + ( noSrgb ? QStringLiteral( "|r" ) : QStringLiteral( "|l" ) )
+			+ ( isPal ? QStringLiteral( "|p" ) : QString() );
+		auto it = reqMap.constFind( k );
+		if ( it != reqMap.constEnd() )
+			return it.value();
+		const int id = int( reqs.size() );
+		reqMap.insert( k, id );
+		reqs.push_back( { p, noSrgb, isPal, {} } );
+		return id;
+	};
+
+	struct MatSlots { int diff = -1, nrm = -1, spec = -1, refl = -1, rmaos = -1, glow = -1, g2p = -1; };
+	std::vector<MatSlots> matSlots( materials.size() );
+	for ( size_t i = 0; i < materials.size(); i++ ) {
+		const SrcMaterial & m = materials[i];
+		if ( m.texLoaded )
+			continue;
+		matSlots[i].diff = addReq( m.tex0Path, true, false );
+		matSlots[i].nrm = addReq( m.tex1Path, false, false );
+		matSlots[i].spec = addReq( m.texSpecPath, false, false );
+		if ( !m.texReflPath.isEmpty() ) matSlots[i].refl = addReq( m.texReflPath, true, false );
+		if ( !m.texRmaosPath.isEmpty() ) matSlots[i].rmaos = addReq( m.texRmaosPath, false, false );
+		if ( !m.texGlowPath.isEmpty() ) matSlots[i].glow = addReq( m.texGlowPath, true, false );
+		if ( m.g2pFlag && !m.g2pTexPath.isEmpty() ) matSlots[i].g2p = addReq( m.g2pTexPath, true, true );
+	}
+
+	const size_t nReqs = reqs.size();
+	if ( nReqs > 0 ) {
+		const unsigned int hw = std::max( 1U, std::thread::hardware_concurrency() );
+		const unsigned int nThreads = std::min<unsigned int>( std::min( hw, 12U ), unsigned( nReqs ) );
+		if ( nThreads <= 1U || nReqs < 4 ) {
+			for ( size_t i = 0; i < nReqs; i++ )
+				reqs[i].tex = assets.loadTextureThreadSafe( reqs[i].path, reqs[i].noSrgb, reqs[i].isPal );
+		} else {
+			std::atomic<size_t> nextReq{ 0 };
+			std::vector<std::thread> workers;
+			workers.reserve( nThreads );
+			for ( unsigned int t = 0; t < nThreads; t++ ) {
+				workers.emplace_back( [&]() {
+					for ( ;; ) {
+						const size_t idx = nextReq.fetch_add( 1 );
+						if ( idx >= nReqs )
+							break;
+						reqs[idx].tex = assets.loadTextureThreadSafe( reqs[idx].path, reqs[idx].noSrgb, reqs[idx].isPal );
+					}
+				} );
+			}
+			for ( auto & w : workers )
+				w.join();
+		}
+	}
+
+	for ( size_t i = 0; i < materials.size(); i++ ) {
+		SrcMaterial & m = materials[i];
+		if ( m.texLoaded )
+			continue;
+		const MatSlots & s = matSlots[i];
+		if ( s.diff >= 0 ) m.diff = reqs[size_t( s.diff )].tex;
+		if ( s.nrm >= 0 ) m.nrm = reqs[size_t( s.nrm )].tex;
+		if ( s.spec >= 0 ) m.spec = reqs[size_t( s.spec )].tex;
+		if ( s.refl >= 0 ) m.refl = reqs[size_t( s.refl )].tex;
+		if ( s.rmaos >= 0 ) m.rmaos = reqs[size_t( s.rmaos )].tex;
+		if ( s.glow >= 0 ) m.glow = reqs[size_t( s.glow )].tex;
+		if ( s.g2p >= 0 ) m.g2p = reqs[size_t( s.g2p )].tex;
 		m.texLoaded = true;
 	}
 }
@@ -6505,6 +7168,7 @@ static void releaseMaterialTextures( std::vector<SrcMaterial> & materials, Asset
 		m.refl.reset(); m.g2p.reset(); m.rmaos.reset(); m.glow.reset();
 		m.texLoaded = false;
 	}
+	// Keep process-wide bounded <= 1 GB LRU (globalHlodTexLru) warm across chunks!
 	assets.texCache.clear();
 }
 
@@ -6546,7 +7210,11 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	const std::vector<quint8> * clusterIsDirect = nullptr,
 	quint64 * outToksvigPx = nullptr,
 	quint64 * outFrontRej = nullptr,
-	quint64 * outMatSsaaPx = nullptr )
+	quint64 * outMatSsaaPx = nullptr,
+	std::vector<quint8> * outMacroClass = nullptr,
+	quint64 * outVkRtRays = nullptr,
+	quint64 * outVkRtHits = nullptr,
+	qint64 * outVkRtMs = nullptr )
 {
 	const float outerOffset = voxelSize * 2.25f;
 	const float inwardMaxT = voxelSize * 4.25f;
@@ -6565,6 +7233,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	outFo76R.assign( nPix, 0xFF3C3C3CU );
 	if ( outRmaos ) outRmaos->assign( nPix, 0xFFD100FFU ); // A=specW(1.0), R=rough(0.82), G=metal(0.0), B=ao(1.0)
 	if ( outEmis ) outEmis->assign( nPix, 0xFF000000U );
+	if ( outMacroClass ) outMacroClass->assign( nPix, 0U );
 	if ( outHasEmis ) *outHasEmis = false;
 	std::atomic<bool> anyEmis{ false };
 	std::vector<quint8> covered( nPix, 0 );
@@ -6625,14 +7294,21 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	const bool evalLights = ( outEmis && chunkLights && !chunkLights->empty() );
 	const bool evalBent = ( emitPbrm && outBentX && outBentY && outRmaos );
 	const bool useVkBent = ( vkScene != nullptr && evalBent );
-	std::vector<int> vkTexSlot;
 	std::vector<std::vector<HlodVkTexelIn>> bandVkIn;
 	std::vector<std::vector<quint32>> bandVkPix;
 	if ( useVkBent ) {
-		vkTexSlot.assign( nPix, -1 );
 		bandVkIn.resize( nThreads );
 		bandVkPix.resize( nThreads );
 	}
+	// Wave 158B (#11): HDR perceptual emissive helpers matching HLODCommon.hlsli LodhDecodeEmissive (enc*enc*4.0)
+	auto encodeHdrEmis = []( float lin ) -> quint8 {
+		const float enc = std::sqrt( qBound( 0.0f, lin * 0.25f, 1.0f ) );
+		return quint8( qBound( 0, int( enc * 255.0f + 0.5f ), 255 ) );
+	};
+	auto decodeHdrEmis = []( quint8 b ) -> float {
+		const float f = float( b ) * ( 1.0f / 255.0f );
+		return f * f * 4.0f;
+	};
 	// Wave 142A: 24-ray Fibonacci golden-angle cosine-weighted hemisphere directions in local tangent space
 	float hemiDirs[24][3];
 	for ( int k = 0; k < 24; k++ ) {
@@ -6644,52 +7320,163 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		hemiDirs[k][2] = std::sqrt( std::max( 0.0f, 1.0f - r2 ) );
 	}
 
-	auto bandWorker = [&]( unsigned int bandId, int yStart, int yEnd ) {
-		quint64 localCov = 0, localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0, localToksvigPx = 0, localFrontRej = 0, localMatSsaaPx = 0;
-		double localBentAoSum = 0.0;
-		qint64 localLightMs = 0, localBentNs = 0;
-		for ( size_t t = 0; t < nt; t++ ) {
-			const TriUvBox & b = boxes[t];
-			if ( b.maxY < yStart || b.minY >= yEnd )
-				continue;
-			const unsigned int i0 = shell.idx[t * 3], i1 = shell.idx[t * 3 + 1], i2 = shell.idx[t * 3 + 2];
-			const int py0 = std::max( b.minY, yStart );
-			const int py1 = std::min( b.maxY, yEnd - 1 );
-			// Wave 128: Conservative centroid texel stamp for sub-texel xatlas parapet/cornice strips
-			// so a <1px tall island can never miss all texel centers and bake pure black (0,0,0)!
-			const int cPx = qBound( 0, int( std::floor( ( b.x0 + b.x1 + b.x2 ) * ( 1.0f / 3.0f ) ) ), atlasW - 1 );
-			const int cPy = qBound( 0, int( std::floor( ( b.y0 + b.y1 + b.y2 ) * ( 1.0f / 3.0f ) ) ), atlasH - 1 );
-
-			for ( int py = py0; py <= py1; py++ ) {
-				const float fyC = float( py ) + 0.5f;
-				for ( int px = b.minX; px <= b.maxX; px++ ) {
-					const float fxC = float( px ) + 0.5f;
-					bool inside = false;
-					if ( b.valid ) {
-						const float wc0 = ( ( b.x1 - fxC ) * ( b.y2 - fyC ) - ( b.y1 - fyC ) * ( b.x2 - fxC ) ) * b.invA;
-						const float wc1 = ( ( b.x2 - fxC ) * ( b.y0 - fyC ) - ( b.y2 - fyC ) * ( b.x0 - fxC ) ) * b.invA;
-						const float wc2 = 1.0f - wc0 - wc1;
-						inside = ( wc0 >= -0.05f && wc1 >= -0.05f && wc2 >= -0.05f );
+	// Wave 158B (#8): Per-vertex adaptive auto-cage distance (Marmoset-style anti-bleed in tight alleys/courtyards).
+	// Cast 1 outward probe ray per shell vertex along +cageN; if it hits an opposing wall (dot(hitN, cageN) < -0.25),
+	// clamp cageMaxOut[v] = clamp(0.45 * oppHitDist, 0.35 * voxelSize, outerOffset).
+	const float minCageOut = voxelSize * 0.35f;
+	std::vector<float> cageMaxOut( nShellVerts, outerOffset );
+	const bool vkRtReady = ( vkScene != nullptr && hlodVkHasRt() );
+	if ( nShellVerts > 0 ) {
+		const float probeStartOff = voxelSize * 0.25f;
+		const float probeMaxT = outerOffset * 2.5f;
+		bool didVkProbe = false;
+		if ( vkRtReady ) {
+			std::vector<HlodVkPrimaryRay> pRays( nShellVerts );
+			std::vector<HlodVkPrimaryHit> pHits( nShellVerts );
+			for ( size_t v = 0; v < nShellVerts; v++ ) {
+				Vector3 cn = hasCageNrm ? shell.cageNrm[v] : shell.nrm[v];
+				const float cl = cn.length();
+				if ( cl > 1e-6f ) cn *= ( 1.0f / cl ); else cn = Vector3( 0, 0, 1 );
+				const Vector3 po = shell.pos[v] + cn * probeStartOff;
+				pRays[v] = { po[0], po[1], po[2], 0.0f, cn[0], cn[1], cn[2], probeMaxT };
+			}
+			if ( hlodVkTracePrimaryBatch( vkScene, pRays.data(), int( nShellVerts ), pHits.data() ) ) {
+				didVkProbe = true;
+				for ( size_t v = 0; v < nShellVerts; v++ ) {
+					const int ti = pHits[v].triIdx;
+					if ( ti >= 0 && size_t( ti ) < bvh.tris.size() ) {
+						const Vector3 cn( pRays[v].dx, pRays[v].dy, pRays[v].dz );
+						if ( Vector3::dotproduct( bvh.tris[size_t( ti )].faceN, cn ) < -0.25f ) {
+							const float oppDist = pHits[v].t + probeStartOff;
+							cageMaxOut[v] = qBound( minCageOut, 0.45f * oppDist, outerOffset );
+						}
 					}
-					const size_t idx = size_t( py ) * size_t( atlasW ) + size_t( px );
-					const bool centroidStamp = ( !inside && px == cPx && py == cPy && !covered[idx] );
-					if ( !inside && !centroidStamp )
-						continue;
+				}
+			}
+		}
+		if ( !didVkProbe ) {
+			auto probeRange = [&]( size_t v0, size_t v1 ) {
+				for ( size_t v = v0; v < v1; v++ ) {
+					Vector3 cn = hasCageNrm ? shell.cageNrm[v] : shell.nrm[v];
+					const float cl = cn.length();
+					if ( cl > 1e-6f ) cn *= ( 1.0f / cl ); else cn = Vector3( 0, 0, 1 );
+					const Vector3 po = shell.pos[v] + cn * probeStartOff;
+					int ti = -1; float ht = 0.0f, hu = 0.0f, hv = 0.0f;
+					if ( bvh.intersectRay( po, cn, probeMaxT, ti, ht, hu, hv ) && ti >= 0 && size_t( ti ) < bvh.tris.size() ) {
+						if ( Vector3::dotproduct( bvh.tris[size_t( ti )].faceN, cn ) < -0.25f ) {
+							const float oppDist = ht + probeStartOff;
+							cageMaxOut[v] = qBound( minCageOut, 0.45f * oppDist, outerOffset );
+						}
+					}
+				}
+			};
+			if ( nThreads <= 1U || nShellVerts < 512 ) {
+				probeRange( 0, nShellVerts );
+			} else {
+				std::vector<std::thread> pw;
+				pw.reserve( nThreads );
+				for ( unsigned int ti = 0; ti < nThreads; ti++ ) {
+					const size_t v0 = nShellVerts * ti / nThreads;
+					const size_t v1 = nShellVerts * ( ti + 1 ) / nThreads;
+					if ( v0 < v1 ) pw.emplace_back( probeRange, v0, v1 );
+				}
+				for ( auto & th : pw ) th.join();
+			}
+		}
+	}
 
-					localCov++;
+	QElapsedTimer tBake;
+	tBake.start();
 
-					// Wave 131: Rotated-Grid 8x N-rooks stratified SSAA (sharp thin mullions, brick mortar & lettering)
-					static const float kSub[8][2] = {
-						{ 0.0625f, 0.4375f }, { 0.1875f, 0.8125f }, { 0.3125f, 0.1875f }, { 0.4375f, 0.5625f },
-						{ 0.5625f, 0.9375f }, { 0.6875f, 0.3125f }, { 0.8125f, 0.6875f }, { 0.9375f, 0.0625f }
-					};
-					struct SubSample {
-						float r, g, bl, a, nx, ny, nz, tokNx, tokNy, tokNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
-						bool ok = false;
-					};
-					SubSample subs[8];
-					float maxSubLuma = 0.0f;
+	// Wave 158B (#7): Phase A — Parallel row-band triangle coverage rasterization (exact last-triangle-wins!)
+	std::vector<int> pixTri( nPix, -1 );
+	{
+		auto rastBand = [&]( int yStart, int yEnd ) {
+			for ( size_t t = 0; t < nt; t++ ) {
+				const TriUvBox & b = boxes[t];
+				if ( b.maxY < yStart || b.minY >= yEnd )
+					continue;
+				const int py0 = std::max( b.minY, yStart );
+				const int py1 = std::min( b.maxY, yEnd - 1 );
+				const int cPx = qBound( 0, int( std::floor( ( b.x0 + b.x1 + b.x2 ) * ( 1.0f / 3.0f ) ) ), atlasW - 1 );
+				const int cPy = qBound( 0, int( std::floor( ( b.y0 + b.y1 + b.y2 ) * ( 1.0f / 3.0f ) ) ), atlasH - 1 );
+				for ( int py = py0; py <= py1; py++ ) {
+					const float fyC = float( py ) + 0.5f;
+					for ( int px = b.minX; px <= b.maxX; px++ ) {
+						const float fxC = float( px ) + 0.5f;
+						bool inside = false;
+						if ( b.valid ) {
+							const float wc0 = ( ( b.x1 - fxC ) * ( b.y2 - fyC ) - ( b.y1 - fyC ) * ( b.x2 - fxC ) ) * b.invA;
+							const float wc1 = ( ( b.x2 - fxC ) * ( b.y0 - fyC ) - ( b.y2 - fyC ) * ( b.x0 - fxC ) ) * b.invA;
+							const float wc2 = 1.0f - wc0 - wc1;
+							inside = ( wc0 >= -0.05f && wc1 >= -0.05f && wc2 >= -0.05f );
+						}
+						const size_t idx = size_t( py ) * size_t( atlasW ) + size_t( px );
+						const bool centroidStamp = ( !inside && px == cPx && py == cPy && pixTri[idx] < 0 );
+						if ( inside || centroidStamp )
+							pixTri[idx] = int( t );
+					}
+				}
+			}
+		};
+		std::vector<std::thread> rWorkers;
+		rWorkers.reserve( nThreads );
+		for ( unsigned int i = 0; i < nThreads; i++ ) {
+			const int y0 = int( ( size_t( atlasH ) * i ) / nThreads );
+			const int y1 = int( ( size_t( atlasH ) * ( i + 1 ) ) / nThreads );
+			if ( y0 < y1 ) rWorkers.emplace_back( rastBand, y0, y1 );
+		}
+		for ( auto & w : rWorkers ) w.join();
+	}
 
+	std::vector<quint32> covPixels;
+	covPixels.reserve( nPix * 3 / 4 );
+	for ( size_t idx = 0; idx < nPix; idx++ ) {
+		if ( pixTri[idx] >= 0 )
+			covPixels.push_back( quint32( idx ) );
+	}
+	covCount.store( quint64( covPixels.size() ), std::memory_order_relaxed );
+
+	// Wave 131: Rotated-Grid 8x N-rooks stratified SSAA (sharp thin mullions, brick mortar & lettering)
+	static const float kSub[8][2] = {
+		{ 0.0625f, 0.4375f }, { 0.1875f, 0.8125f }, { 0.3125f, 0.1875f }, { 0.4375f, 0.5625f },
+		{ 0.5625f, 0.9375f }, { 0.6875f, 0.3125f }, { 0.8125f, 0.6875f }, { 0.9375f, 0.0625f }
+	};
+	constexpr float kMaxSkewCos = 0.9510565f; // cos(18 deg)
+	constexpr float kMaxSkewSin = 0.3090170f; // sin(18 deg)
+
+	// Wave 158B (#7): Phase B — Process covered pixels in 128K-pixel slices (1M rays/slice = <=48 MB RAM)
+	// using Vulkan 1.2 VK_KHR_ray_query (hlodVkTracePrimaryBatch) for primary closest-hit queries + lossless CPU fallback!
+	quint64 vkRtRaysTotal = 0;
+	std::atomic<quint64> vkRtHitsTotal{ 0 };
+	qint64 vkRtMsTotal = 0;
+	constexpr size_t kSlicePix = 131072ULL; // 128K pixels * 8 SSAA = 1,048,576 rays (1 exact GPU batch!)
+	std::vector<HlodVkPrimaryRay> sliceRays;
+	std::vector<HlodVkPrimaryHit> sliceHits;
+	bool useVkPrimary = vkRtReady;
+	if ( useVkPrimary && !covPixels.empty() ) {
+		const size_t cap = std::min( kSlicePix, covPixels.size() ) * 8ULL;
+		sliceRays.resize( cap );
+		sliceHits.resize( cap );
+	}
+
+	for ( size_t sStart = 0; sStart < covPixels.size(); sStart += kSlicePix ) {
+		const size_t sCnt = std::min( kSlicePix, covPixels.size() - sStart );
+		bool sliceHasVk = false;
+		if ( useVkPrimary ) {
+			const size_t nSliceRays = sCnt * 8ULL;
+			auto buildRaysRange = [&]( size_t k0, size_t k1 ) {
+				for ( size_t k = k0; k < k1; k++ ) {
+					const size_t idx = size_t( covPixels[sStart + k] );
+					const int py = int( idx / size_t( atlasW ) );
+					const int px = int( idx % size_t( atlasW ) );
+					const size_t t = size_t( pixTri[idx] );
+					const TriUvBox & b = boxes[t];
+					const unsigned int i0 = shell.idx[t * 3], i1 = shell.idx[t * 3 + 1], i2 = shell.idx[t * 3 + 2];
+					const int wantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
+					const bool isDirectTri = ( clusterIsDirect && wantCl >= 0
+						&& size_t( wantCl ) < clusterIsDirect->size()
+						&& (*clusterIsDirect)[size_t( wantCl )] != 0 );
 					for ( int sIdx = 0; sIdx < 8; sIdx++ ) {
 						float w0 = 1.0f / 3.0f, w1 = 1.0f / 3.0f, w2 = 1.0f / 3.0f;
 						if ( b.valid ) {
@@ -6701,33 +7488,14 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							w1 = qBound( 0.0f, w1, 1.0f - w0 );
 							w2 = std::max( 0.0f, 1.0f - w0 - w1 );
 						}
-
 						const Vector3 P = shell.pos[i0] * w0 + shell.pos[i1] * w1 + shell.pos[i2] * w2;
 						Vector3 N = shell.nrm[i0] * w0 + shell.nrm[i1] * w1 + shell.nrm[i2] * w2;
 						if ( N.length() > 1e-6f ) N.normalize(); else N = Vector3( 0, 0, 1 );
-						Vector3 B = shell.bitan[i0] * w0 + shell.bitan[i1] * w1 + shell.bitan[i2] * w2;
-						B = B - N * Vector3::dotproduct( B, N );
-						if ( B.length() > 1e-6f ) B.normalize();
-						else {
-							const Vector3 up = ( std::fabs( N[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
-							B = Vector3::crossproduct( up, N ); B.normalize();
-						}
-						Vector3 T = shell.tang[i0] * w0 + shell.tang[i1] * w1 + shell.tang[i2] * w2;
-						T = T - N * Vector3::dotproduct( T, N ) - B * Vector3::dotproduct( T, B );
-						if ( T.length() > 1e-6f ) T.normalize();
-						else { T = Vector3::crossproduct( N, B ); T.normalize(); }
-
 						Vector3 cageN = hasCageNrm
 							? ( shell.cageNrm[i0] * w0 + shell.cageNrm[i1] * w1 + shell.cageNrm[i2] * w2 )
 							: N;
 						if ( cageN.length() > 1e-6f ) cageN.normalize(); else cageN = N;
-
-						// Wave 146: Marmoset Auto Anti-Skew — clamp welded cageN within 18 deg of flat face normal N
-						// near sharp 90-deg building corners so windows/frames/signs stop warping diagonally while
-						// preserving smooth watertight bevel rays!
 						Vector3 rayN = cageN;
-						constexpr float kMaxSkewCos = 0.9510565f; // cos(18 deg)
-						constexpr float kMaxSkewSin = 0.3090170f; // sin(18 deg)
 						const float dotNC = Vector3::dotproduct( N, cageN );
 						if ( dotNC < kMaxSkewCos ) {
 							Vector3 tang = cageN - N * dotNC;
@@ -6738,27 +7506,145 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							} else {
 								rayN = N;
 							}
-							localSkewClamped++;
 						}
+						const float adaptOut = cageMaxOut[i0] * w0 + cageMaxOut[i1] * w1 + cageMaxOut[i2] * w2;
+						const float useOut = isDirectTri ? std::min( 4.0f, adaptOut ) : adaptOut;
+						const float useMaxT = isDirectTri ? 12.0f : inwardMaxT;
+						const Vector3 ro = P + rayN * useOut;
+						sliceRays[k * 8ULL + size_t( sIdx )] = { ro[0], ro[1], ro[2], 0.0f, -rayN[0], -rayN[1], -rayN[2], useMaxT };
+					}
+				}
+			};
+			if ( nThreads <= 1U || sCnt < 512 ) {
+				buildRaysRange( 0, sCnt );
+			} else {
+				std::vector<std::thread> bw;
+				bw.reserve( nThreads );
+				for ( unsigned int ti = 0; ti < nThreads; ti++ ) {
+					const size_t k0 = sCnt * ti / nThreads;
+					const size_t k1 = sCnt * ( ti + 1 ) / nThreads;
+					if ( k0 < k1 ) bw.emplace_back( buildRaysRange, k0, k1 );
+				}
+				for ( auto & th : bw ) th.join();
+			}
+			QElapsedTimer tVkP;
+			tVkP.start();
+			if ( hlodVkTracePrimaryBatch( vkScene, sliceRays.data(), int( nSliceRays ), sliceHits.data() ) ) {
+				sliceHasVk = true;
+				vkRtRaysTotal += quint64( nSliceRays );
+				vkRtMsTotal += tVkP.elapsed();
+			} else {
+				useVkPrimary = false;
+			}
+		}
 
-						int hitTri = -1;
-						float hu = 0.0f, hv = 0.0f;
-						bool usedDecalPrio = false;
-						bool usedBakeOnly = false;
-						bool usedIso = false;
-						int blendTri = -1;
-						float blendU = 0.0f, blendV = 0.0f, blendA = 0.0f;
-						const int wantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
-						const quint64 wantXk = hasTriXesp ? (*triXesp)[t] : 0ULL;
-						const bool isDirectTri = ( clusterIsDirect && wantCl >= 0
-							&& size_t( wantCl ) < clusterIsDirect->size()
-							&& (*clusterIsDirect)[size_t( wantCl )] != 0 );
-						// Wave 131 + 137 + 145B + 146 + 152: Cast along anti-skewed rayN with Marmoset Match-by-Name
-						// cross-cluster & XESP isolation. Direct-simplified clusters use a tight Simplygon/Marmoset cage
-						// (localOuter=4u, localInward=12u) so rays never overshoot through feed horn struts or behind-dish pipes!
-						bool got = false;
+		auto shadeRange = [&]( unsigned int bandId, size_t k0, size_t k1 ) {
+			quint64 localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0, localToksvigPx = 0, localFrontRej = 0, localMatSsaaPx = 0, localVkRtHits = 0;
+			double localBentAoSum = 0.0;
+			qint64 localLightMs = 0, localBentNs = 0;
+			for ( size_t k = k0; k < k1; k++ ) {
+				const size_t idx = size_t( covPixels[sStart + k] );
+				const int py = int( idx / size_t( atlasW ) );
+				const int px = int( idx % size_t( atlasW ) );
+				const float fxC = float( px ) + 0.5f;
+				const float fyC = float( py ) + 0.5f;
+				const size_t t = size_t( pixTri[idx] );
+				const TriUvBox & b = boxes[t];
+				const unsigned int i0 = shell.idx[t * 3], i1 = shell.idx[t * 3 + 1], i2 = shell.idx[t * 3 + 2];
+
+				struct SubSample {
+					float r, g, bl, a, nx, ny, nz, tokNx, tokNy, tokNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
+					quint8 macroCls = 0;
+					bool ok = false;
+				};
+				SubSample subs[8];
+				float maxSubLuma = 0.0f;
+
+				for ( int sIdx = 0; sIdx < 8; sIdx++ ) {
+					float w0 = 1.0f / 3.0f, w1 = 1.0f / 3.0f, w2 = 1.0f / 3.0f;
+					if ( b.valid ) {
+						const float fx = float( px ) + kSub[sIdx][0];
+						const float fy = float( py ) + kSub[sIdx][1];
+						w0 = ( ( b.x1 - fx ) * ( b.y2 - fy ) - ( b.y1 - fy ) * ( b.x2 - fx ) ) * b.invA;
+						w1 = ( ( b.x2 - fx ) * ( b.y0 - fy ) - ( b.y2 - fy ) * ( b.x0 - fx ) ) * b.invA;
+						w0 = qBound( 0.0f, w0, 1.0f );
+						w1 = qBound( 0.0f, w1, 1.0f - w0 );
+						w2 = std::max( 0.0f, 1.0f - w0 - w1 );
+					}
+
+					const Vector3 P = shell.pos[i0] * w0 + shell.pos[i1] * w1 + shell.pos[i2] * w2;
+					Vector3 N = shell.nrm[i0] * w0 + shell.nrm[i1] * w1 + shell.nrm[i2] * w2;
+					if ( N.length() > 1e-6f ) N.normalize(); else N = Vector3( 0, 0, 1 );
+					Vector3 B = shell.bitan[i0] * w0 + shell.bitan[i1] * w1 + shell.bitan[i2] * w2;
+					B = B - N * Vector3::dotproduct( B, N );
+					if ( B.length() > 1e-6f ) B.normalize();
+					else {
+						const Vector3 up = ( std::fabs( N[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+						B = Vector3::crossproduct( up, N ); B.normalize();
+					}
+					Vector3 T = shell.tang[i0] * w0 + shell.tang[i1] * w1 + shell.tang[i2] * w2;
+					T = T - N * Vector3::dotproduct( T, N ) - B * Vector3::dotproduct( T, B );
+					if ( T.length() > 1e-6f ) T.normalize();
+					else { T = Vector3::crossproduct( N, B ); T.normalize(); }
+
+					Vector3 cageN = hasCageNrm
+						? ( shell.cageNrm[i0] * w0 + shell.cageNrm[i1] * w1 + shell.cageNrm[i2] * w2 )
+						: N;
+					if ( cageN.length() > 1e-6f ) cageN.normalize(); else cageN = N;
+
+					// Wave 146: Marmoset Auto Anti-Skew — clamp welded cageN within 18 deg of flat face normal N
+					Vector3 rayN = cageN;
+					const float dotNC = Vector3::dotproduct( N, cageN );
+					if ( dotNC < kMaxSkewCos ) {
+						Vector3 tang = cageN - N * dotNC;
+						const float tl = tang.length();
+						if ( tl > 1e-6f ) {
+							rayN = N * kMaxSkewCos + tang * ( kMaxSkewSin / tl );
+							rayN.normalize();
+						} else {
+							rayN = N;
+						}
+						localSkewClamped++;
+					}
+
+					int hitTri = -1;
+					float hu = 0.0f, hv = 0.0f;
+					bool usedDecalPrio = false;
+					bool usedBakeOnly = false;
+					bool usedIso = false;
+					int blendTri = -1;
+					float blendU = 0.0f, blendV = 0.0f, blendA = 0.0f;
+					const int wantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
+					const quint64 wantXk = hasTriXesp ? (*triXesp)[t] : 0ULL;
+					const bool isDirectTri = ( clusterIsDirect && wantCl >= 0
+						&& size_t( wantCl ) < clusterIsDirect->size()
+						&& (*clusterIsDirect)[size_t( wantCl )] != 0 );
+					const float adaptOut = cageMaxOut[i0] * w0 + cageMaxOut[i1] * w1 + cageMaxOut[i2] * w2;
+					bool got = false;
+
+					// Wave 158B (#7): Fast GPU RT primary-hit acceptance (zero CPU BVH walk when clean opaque front hit!)
+					if ( sliceHasVk ) {
+						const HlodVkPrimaryHit & gh = sliceHits[k * 8ULL + size_t( sIdx )];
+						if ( gh.triIdx >= 0 && size_t( gh.triIdx ) < bvh.tris.size() ) {
+							const SrcTri & gtr = bvh.tris[size_t( gh.triIdx )];
+							const SrcMaterial & gsm = mats[size_t( gtr.matId )];
+							const bool frontOk = ( Vector3::dotproduct( rayN, gtr.faceN ) > 0.20f );
+							const bool isoOk = ( wantCl < 0 || gtr.clusterId == wantCl ) && ( wantXk == 0ULL || gtr.xespKey == wantXk );
+							const bool opaqueDirectOk = !gsm.isAlphaTest && !gsm.isDecal && gtr.category != 3;
+							if ( frontOk && isoOk && opaqueDirectOk ) {
+								hitTri = gh.triIdx;
+								hu = qBound( 0.0f, gh.u, 1.0f );
+								hv = qBound( 0.0f, gh.v, 1.0f - hu );
+								got = true;
+								localVkRtHits++;
+								if ( wantCl >= 0 )
+									localIsoHits++;
+							}
+						}
+					}
+					if ( !got ) {
 						if ( isDirectTri ) {
-							constexpr float localOuter = 4.0f;
+							const float localOuter = std::min( 4.0f, adaptOut );
 							constexpr float localInward = 12.0f;
 							got = bvh.intersectRayCastFromOutside( P, rayN, localOuter, localInward, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA, true, &localFrontRej );
 							if ( !got ) {
@@ -6766,32 +7652,28 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								if ( got )
 									localBidir++;
 							}
-							if ( usedDecalPrio )
-								localDecalPrio++;
-							if ( usedBakeOnly )
-								localBakeOnlyHits++;
-							if ( usedIso )
-								localIsoHits++;
+							if ( usedDecalPrio ) localDecalPrio++;
+							if ( usedBakeOnly ) localBakeOnlyHits++;
+							if ( usedIso ) localIsoHits++;
 							if ( !got )
 								got = bvh.nearestTriangleFrontBiased( P, rayN, 12.0f, hitTri, hu, hv );
 						} else {
-							got = bvh.intersectRayCastFromOutside( P, rayN, outerOffset, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
+							got = bvh.intersectRayCastFromOutside( P, rayN, adaptOut, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
 							if ( !got ) {
 								got = bvh.intersectRayCastFromOutside( P, rayN, 4.0f, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, true, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
 								if ( got )
 									localBidir++;
 							}
-							if ( usedDecalPrio )
-								localDecalPrio++;
-							if ( usedBakeOnly )
-								localBakeOnlyHits++;
-							if ( usedIso )
-								localIsoHits++;
+							if ( usedDecalPrio ) localDecalPrio++;
+							if ( usedBakeOnly ) localBakeOnlyHits++;
+							if ( usedIso ) localIsoHits++;
 							if ( !got )
 								got = bvh.nearestTriangleFrontBiased( P, rayN, inwardMaxT, hitTri, hu, hv );
 						}
-						if ( !got || hitTri < 0 )
-							continue;
+					}
+					if ( !got || hitTri < 0 ) {
+						continue;
+					}
 
 						const SrcTri & st = bvh.tris[size_t( hitTri )];
 						const SrcMaterial & sm = mats[size_t( st.matId )];
@@ -6896,9 +7778,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								const FloatVector4 gc = sm.glow->getPixelT( su, sv, sampleMip );
 								gr = gc[0]; gg = gc[1]; gb = gc[2];
 							}
-							er = qBound( 0.0f, gr * sm.emitColor[0] * sm.emitMult, 1.0f );
-							eg = qBound( 0.0f, gg * sm.emitColor[1] * sm.emitMult, 1.0f );
-							eb = qBound( 0.0f, gb * sm.emitColor[2] * sm.emitMult, 1.0f );
+							er = qBound( 0.0f, gr * sm.emitColor[0] * sm.emitMult, 4.0f );
+							eg = qBound( 0.0f, gg * sm.emitColor[1] * sm.emitMult, 4.0f );
+							eb = qBound( 0.0f, gb * sm.emitColor[2] * sm.emitMult, 4.0f );
 						}
 						if ( sm.refl ) {
 							const FloatVector4 rc = sm.refl->getPixelT( su, sv, sampleMip );
@@ -6920,7 +7802,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							}
 						}
 						const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
-						subs[sIdx] = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, true };
+						quint8 subMacroCls = ( st.category == 1 ) ? 3U : ( ( metal >= 0.40f ) ? 2U : sm.macroClass );
+						subs[sIdx] = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, subMacroCls, true };
 						maxSubLuma = std::max( maxSubLuma, luma );
 					}
 
@@ -6932,6 +7815,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					float accRr = 0, accRg = 0, accRb = 0;
 					// Wave 157: Material-Aware 8x SSAA (separate glossy < 0.35 vs matte >= 0.35 material accumulators)
 					int gHits = 0, mHits = 0;
+					int macroVotes[4] = { 0, 0, 0, 0 };
 					float gRough = 0, gMetal = 0, gSpecW = 0, gSpec = 0, gNx = 0, gNy = 0, gNz = 0, gTokNx = 0, gTokNy = 0, gTokNz = 0;
 					float mRough = 0, mMetal = 0, mSpecW = 0, mSpec = 0, mNx = 0, mNy = 0, mNz = 0, mTokNx = 0, mTokNy = 0, mTokNz = 0;
 					int subHits = 0;
@@ -6941,6 +7825,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						// Reject near-black grazing/seam outliers when neighbor sub-samples are bright
 						if ( maxSubLuma > 0.12f && subs[sIdx].luma < 0.04f )
 							continue;
+						macroVotes[subs[sIdx].macroCls & 3U]++;
 						accR += subs[sIdx].r; accG += subs[sIdx].g; accBl += subs[sIdx].bl; accA += subs[sIdx].a;
 						accNx += subs[sIdx].nx; accNy += subs[sIdx].ny; accNz += subs[sIdx].nz;
 						accTokNx += subs[sIdx].tokNx; accTokNy += subs[sIdx].tokNy; accTokNz += subs[sIdx].tokNz;
@@ -6970,6 +7855,14 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						| ( quint32( qBound( 0, int( accR * invH * 255.0f + 0.5f ), 255 ) ) << 16 )
 						| ( quint32( qBound( 0, int( accG * invH * 255.0f + 0.5f ), 255 ) ) << 8 )
 						| quint32( qBound( 0, int( accBl * invH * 255.0f + 0.5f ), 255 ) );
+					if ( outMacroClass ) {
+						quint8 winCls = 0;
+						int bestV = macroVotes[0];
+						for ( int mc = 1; mc < 4; mc++ ) {
+							if ( macroVotes[mc] > bestV ) { bestV = macroVotes[mc]; winCls = quint8( mc ); }
+						}
+						(*outMacroClass)[idx] = winCls;
+					}
 
 					float matNx = accNx, matNy = accNy, matNz = accNz;
 					float matTokNx = accTokNx, matTokNy = accTokNy, matTokNz = accTokNz;
@@ -7098,14 +7991,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						tin.pad = 0.0f;
 						auto & myIn = bandVkIn[bandId];
 						auto & myPix = bandVkPix[bandId];
-						const int slot = vkTexSlot[idx];
-						if ( slot < 0 ) {
-							vkTexSlot[idx] = int( myIn.size() );
-							myIn.push_back( tin );
-							myPix.push_back( quint32( idx ) );
-						} else {
-							myIn[size_t( slot )] = tin; // Exact last-triangle-wins match with CPU!
-						}
+						myIn.push_back( tin );
+						myPix.push_back( quint32( idx ) );
 					} else if ( evalBent ) {
 						// Wave 142A + 148: 24-ray R2-jittered Fibonacci cosine-weighted hemisphere with smooth
 						// distance-falloff AO & bent normal (strictly self-cluster rays for shared-UV prototypes!).
@@ -7184,61 +8071,68 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								lB += albB * L.b * att;
 							}
 							if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
-								eRf = std::min( 1.0f, eRf + lR );
-								eGf = std::min( 1.0f, eGf + lG );
-								eBf = std::min( 1.0f, eBf + lB );
+								eRf = std::min( 4.0f, eRf + lR );
+								eGf = std::min( 4.0f, eGf + lG );
+								eBf = std::min( 4.0f, eBf + lB );
 								localLitPx++;
 							}
 						}
-						const quint8 eR = quint8( qBound( 0, int( eRf * 255.0f + 0.5f ), 255 ) );
-						const quint8 eG = quint8( qBound( 0, int( eGf * 255.0f + 0.5f ), 255 ) );
-						const quint8 eB = quint8( qBound( 0, int( eBf * 255.0f + 0.5f ), 255 ) );
+						const quint8 eR = encodeHdrEmis( eRf );
+						const quint8 eG = encodeHdrEmis( eGf );
+						const quint8 eB = encodeHdrEmis( eBf );
 						if ( eR > 2 || eG > 2 || eB > 2 )
 							anyEmis.store( true, std::memory_order_relaxed );
 						(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
 					}
 					covered[idx] = 1;
 					texChartId[idx] = triChartId[t];
-				}
 			}
+			hitCount.fetch_add( localHit, std::memory_order_relaxed );
+			decalPrioCount.fetch_add( localDecalPrio, std::memory_order_relaxed );
+			bidirCount.fetch_add( localBidir, std::memory_order_relaxed );
+			bakeOnlyHitCount.fetch_add( localBakeOnlyHits, std::memory_order_relaxed );
+			litPxCount.fetch_add( localLitPx, std::memory_order_relaxed );
+			bentPxCount.fetch_add( localBentPx, std::memory_order_relaxed );
+			metalPxCount.fetch_add( localMetalPx, std::memory_order_relaxed );
+			isoHitCount.fetch_add( localIsoHits, std::memory_order_relaxed );
+			blendPxCount.fetch_add( localBlendPx, std::memory_order_relaxed );
+			skewClampCount.fetch_add( localSkewClamped, std::memory_order_relaxed );
+			toksvigPxCount.fetch_add( localToksvigPx, std::memory_order_relaxed );
+			frontRejCount.fetch_add( localFrontRej, std::memory_order_relaxed );
+			matSsaaPxCount.fetch_add( localMatSsaaPx, std::memory_order_relaxed );
+			vkRtHitsTotal.fetch_add( localVkRtHits, std::memory_order_relaxed );
+			bentAoFixedSum.fetch_add( quint64( localBentAoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
+			bentNsTotal.fetch_add( localBentNs, std::memory_order_relaxed );
+			( void ) localLightMs;
+		};
+		if ( nThreads <= 1U || sCnt < 512 ) {
+			shadeRange( 0, 0, sCnt );
+		} else {
+			std::vector<std::thread> workers;
+			workers.reserve( nThreads );
+			for ( unsigned int i = 0; i < nThreads; i++ ) {
+				const size_t k0 = sCnt * i / nThreads;
+				const size_t k1 = sCnt * ( i + 1 ) / nThreads;
+				if ( k0 < k1 ) workers.emplace_back( shadeRange, i, k0, k1 );
+			}
+			for ( auto & w : workers ) w.join();
 		}
-		covCount.fetch_add( localCov, std::memory_order_relaxed );
-		hitCount.fetch_add( localHit, std::memory_order_relaxed );
-		decalPrioCount.fetch_add( localDecalPrio, std::memory_order_relaxed );
-		bidirCount.fetch_add( localBidir, std::memory_order_relaxed );
-		bakeOnlyHitCount.fetch_add( localBakeOnlyHits, std::memory_order_relaxed );
-		litPxCount.fetch_add( localLitPx, std::memory_order_relaxed );
-		bentPxCount.fetch_add( localBentPx, std::memory_order_relaxed );
-		metalPxCount.fetch_add( localMetalPx, std::memory_order_relaxed );
-		isoHitCount.fetch_add( localIsoHits, std::memory_order_relaxed );
-		blendPxCount.fetch_add( localBlendPx, std::memory_order_relaxed );
-		skewClampCount.fetch_add( localSkewClamped, std::memory_order_relaxed );
-		toksvigPxCount.fetch_add( localToksvigPx, std::memory_order_relaxed );
-		frontRejCount.fetch_add( localFrontRej, std::memory_order_relaxed );
-		matSsaaPxCount.fetch_add( localMatSsaaPx, std::memory_order_relaxed );
-		bentAoFixedSum.fetch_add( quint64( localBentAoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
-		bentNsTotal.fetch_add( localBentNs, std::memory_order_relaxed );
-		( void ) localLightMs;
-	};
-
-	QElapsedTimer tBake;
-	tBake.start();
-	std::vector<std::thread> workers;
-	for ( unsigned int i = 0; i < nThreads; i++ ) {
-		const int y0 = int( ( size_t( atlasH ) * i ) / nThreads );
-		const int y1 = int( ( size_t( atlasH ) * ( i + 1 ) ) / nThreads );
-		workers.emplace_back( bandWorker, i, y0, y1 );
 	}
-	for ( auto & w : workers ) w.join();
+	std::vector<int>().swap( pixTri );
+	std::vector<quint32>().swap( covPixels );
+	std::vector<HlodVkPrimaryRay>().swap( sliceRays );
+	std::vector<HlodVkPrimaryHit>().swap( sliceHits );
 	const qint64 bakeWallMs = tBake.elapsed();
 	if ( outSsaaMs ) *outSsaaMs = bakeWallMs;
+	if ( outVkRtRays ) *outVkRtRays = vkRtRaysTotal;
+	if ( outVkRtHits ) *outVkRtHits = vkRtHitsTotal.load( std::memory_order_relaxed );
+	if ( outVkRtMs ) *outVkRtMs = vkRtMsTotal;
 	( void ) lightNsTotal;
 
 	// Wave 149A: Execute batched Vulkan 1.2 + Hardware RT 24-ray bent normal + AO + chunkLights shadow rays!
 	qint64 vkBentMs = 0;
 	bool usedVkBent = false;
 	if ( useVkBent ) {
-		std::vector<int>().swap( vkTexSlot );
 		size_t totalVk = 0;
 		for ( const auto & v : bandVkIn ) totalVk += v.size();
 		std::vector<HlodVkTexelIn> allIn;
@@ -7280,12 +8174,12 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					aoSum += double( finalAo );
 					if ( outEmis && evalLights && tin.isSharedP == 0 && to.litFlag > 0.5f ) {
 						const quint32 ep = (*outEmis)[idx];
-						const float eRf = std::min( 1.0f, float( ( ep >> 16 ) & 0xFF ) * ( 1.0f / 255.0f ) + to.lightR );
-						const float eGf = std::min( 1.0f, float( ( ep >> 8 ) & 0xFF ) * ( 1.0f / 255.0f ) + to.lightG );
-						const float eBf = std::min( 1.0f, float( ep & 0xFF ) * ( 1.0f / 255.0f ) + to.lightB );
-						const quint8 eR = quint8( qBound( 0, int( eRf * 255.0f + 0.5f ), 255 ) );
-						const quint8 eG = quint8( qBound( 0, int( eGf * 255.0f + 0.5f ), 255 ) );
-						const quint8 eB = quint8( qBound( 0, int( eBf * 255.0f + 0.5f ), 255 ) );
+						const float eRf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 16 ) & 0xFF ) ) + to.lightR );
+						const float eGf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 8 ) & 0xFF ) ) + to.lightG );
+						const float eBf = std::min( 4.0f, decodeHdrEmis( quint8( ep & 0xFF ) ) + to.lightB );
+						const quint8 eR = encodeHdrEmis( eRf );
+						const quint8 eG = encodeHdrEmis( eGf );
+						const quint8 eB = encodeHdrEmis( eBf );
 						if ( eR > 2 || eG > 2 || eB > 2 )
 							anyEmis.store( true, std::memory_order_relaxed );
 						(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
@@ -7373,12 +8267,12 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							}
 							if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
 								const quint32 ep = (*outEmis)[idx];
-								const float eRf = std::min( 1.0f, float( ( ep >> 16 ) & 0xFF ) * ( 1.0f / 255.0f ) + lR );
-								const float eGf = std::min( 1.0f, float( ( ep >> 8 ) & 0xFF ) * ( 1.0f / 255.0f ) + lG );
-								const float eBf = std::min( 1.0f, float( ep & 0xFF ) * ( 1.0f / 255.0f ) + lB );
-								const quint8 eR = quint8( qBound( 0, int( eRf * 255.0f + 0.5f ), 255 ) );
-								const quint8 eG = quint8( qBound( 0, int( eGf * 255.0f + 0.5f ), 255 ) );
-								const quint8 eB = quint8( qBound( 0, int( eBf * 255.0f + 0.5f ), 255 ) );
+								const float eRf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 16 ) & 0xFF ) ) + lR );
+								const float eGf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 8 ) & 0xFF ) ) + lG );
+								const float eBf = std::min( 4.0f, decodeHdrEmis( quint8( ep & 0xFF ) ) + lB );
+								const quint8 eR = encodeHdrEmis( eRf );
+								const quint8 eG = encodeHdrEmis( eGf );
+								const quint8 eB = encodeHdrEmis( eBf );
 								if ( eR > 2 || eG > 2 || eB > 2 ) anyEmis.store( true, std::memory_order_relaxed );
 								(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
 								locLit++;
@@ -7425,7 +8319,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	if ( outFrontRej ) *outFrontRej = frontRejCount.load( std::memory_order_relaxed );
 	if ( outMatSsaaPx ) *outMatSsaaPx = matSsaaPxCount.load( std::memory_order_relaxed );
 
-	// Wave 142A: 3x3 chart-aware bilateral denoise on bent normal (BA) + AO (_RMAOS.b) BEFORE dilation!
+	// Wave 142A + 158: Parallel 3x3 chart-aware bilateral denoise on bent normal (BA) + AO (_RMAOS.b) BEFORE dilation!
 	qint64 denoiseMs = 0;
 	if ( evalBent ) {
 		QElapsedTimer tDen;
@@ -7434,42 +8328,57 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		std::vector<quint8> dBy = *outBentY;
 		std::vector<quint32> dRmaos = *outRmaos;
 		static constexpr float kGauss[3][3] = { { 1.0f, 2.0f, 1.0f }, { 2.0f, 4.0f, 2.0f }, { 1.0f, 2.0f, 1.0f } };
-		for ( int y = 0; y < atlasH; y++ ) {
-			for ( int x = 0; x < atlasW; x++ ) {
-				const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
-				if ( !covered[i] ) continue;
-				const int cid = texChartId[i];
-				const float nx0 = float( texGeomN[i * 3 + 0] ) * ( 1.0f / 127.0f );
-				const float ny0 = float( texGeomN[i * 3 + 1] ) * ( 1.0f / 127.0f );
-				const float nz0 = float( texGeomN[i * 3 + 2] ) * ( 1.0f / 127.0f );
-				float wSum = 0.0f, bxSum = 0.0f, bySum = 0.0f, aoSum = 0.0f;
-				for ( int dy = -1; dy <= 1; dy++ ) {
-					const int sy = y + dy;
-					if ( sy < 0 || sy >= atlasH ) continue;
-					for ( int dx = -1; dx <= 1; dx++ ) {
-						const int sx = x + dx;
-						if ( sx < 0 || sx >= atlasW ) continue;
-						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
-						if ( !covered[j] || texChartId[j] != cid ) continue;
-						const float nd = nx0 * float( texGeomN[j * 3 + 0] )
-							+ ny0 * float( texGeomN[j * 3 + 1] )
-							+ nz0 * float( texGeomN[j * 3 + 2] );
-						if ( nd < 0.85f * 127.0f ) continue;
-						const float w = kGauss[dy + 1][dx + 1];
-						wSum += w;
-						bxSum += w * float( (*outBentX)[j] );
-						bySum += w * float( (*outBentY)[j] );
-						aoSum += w * float( (*outRmaos)[j] & 0xFF );
+		auto denoiseBand = [&]( int y0, int y1 ) {
+			for ( int y = y0; y < y1; y++ ) {
+				for ( int x = 0; x < atlasW; x++ ) {
+					const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
+					if ( !covered[i] ) continue;
+					const int cid = texChartId[i];
+					const float nx0 = float( texGeomN[i * 3 + 0] ) * ( 1.0f / 127.0f );
+					const float ny0 = float( texGeomN[i * 3 + 1] ) * ( 1.0f / 127.0f );
+					const float nz0 = float( texGeomN[i * 3 + 2] ) * ( 1.0f / 127.0f );
+					float wSum = 0.0f, bxSum = 0.0f, bySum = 0.0f, aoSum = 0.0f;
+					for ( int dy = -1; dy <= 1; dy++ ) {
+						const int sy = y + dy;
+						if ( sy < 0 || sy >= atlasH ) continue;
+						for ( int dx = -1; dx <= 1; dx++ ) {
+							const int sx = x + dx;
+							if ( sx < 0 || sx >= atlasW ) continue;
+							const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+							if ( !covered[j] || texChartId[j] != cid ) continue;
+							const float nd = nx0 * float( texGeomN[j * 3 + 0] )
+								+ ny0 * float( texGeomN[j * 3 + 1] )
+								+ nz0 * float( texGeomN[j * 3 + 2] );
+							if ( nd < 0.85f * 127.0f ) continue;
+							const float w = kGauss[dy + 1][dx + 1];
+							wSum += w;
+							bxSum += w * float( (*outBentX)[j] );
+							bySum += w * float( (*outBentY)[j] );
+							aoSum += w * float( (*outRmaos)[j] & 0xFF );
+						}
+					}
+					if ( wSum > 0.0f ) {
+						const float invW = 1.0f / wSum;
+						dBx[i] = quint8( qBound( 0, int( bxSum * invW + 0.5f ), 255 ) );
+						dBy[i] = quint8( qBound( 0, int( bySum * invW + 0.5f ), 255 ) );
+						const quint32 aoB = quint32( qBound( 0, int( aoSum * invW + 0.5f ), 255 ) );
+						dRmaos[i] = ( (*outRmaos)[i] & 0xFFFFFF00U ) | aoB;
 					}
 				}
-				if ( wSum > 0.0f ) {
-					const float invW = 1.0f / wSum;
-					dBx[i] = quint8( qBound( 0, int( bxSum * invW + 0.5f ), 255 ) );
-					dBy[i] = quint8( qBound( 0, int( bySum * invW + 0.5f ), 255 ) );
-					const quint32 aoB = quint32( qBound( 0, int( aoSum * invW + 0.5f ), 255 ) );
-					dRmaos[i] = ( (*outRmaos)[i] & 0xFFFFFF00U ) | aoB;
-				}
 			}
+		};
+		if ( nThreads <= 1U || atlasH < 64 ) {
+			denoiseBand( 0, atlasH );
+		} else {
+			std::vector<std::thread> denW;
+			denW.reserve( nThreads );
+			for ( unsigned int t = 0; t < nThreads; t++ ) {
+				const int y0 = int( ( qint64( atlasH ) * t ) / nThreads );
+				const int y1 = int( ( qint64( atlasH ) * ( t + 1 ) ) / nThreads );
+				if ( y0 < y1 )
+					denW.emplace_back( denoiseBand, y0, y1 );
+			}
+			for ( auto & th : denW ) th.join();
 		}
 		outBentX->swap( dBx );
 		outBentY->swap( dBy );
@@ -7478,7 +8387,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	}
 	if ( outDenoiseMs ) *outDenoiseMs = denoiseMs;
 
-	// 24-pass full-bleed multi-channel dilation (Wave 142C: strict chartId-locked normals & bent normals!)
+	// 24-pass full-bleed multi-channel dilation (Wave 142C + 158: parallel row-band ping-pong, strict chartId-locked!)
 	quint64 accR = 0, accG = 0, accB = 0, accN = 0;
 	for ( size_t i = 0; i < nPix; i++ ) {
 		if ( covered[i] ) {
@@ -7493,87 +8402,122 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 
 	std::vector<quint8> filled = covered;
 	std::vector<int> dilChart = texChartId;
+	std::vector<quint8> nextFilled( nPix, 0 );
+	std::vector<int> nextChart( nPix, -1 );
 	for ( int pass = 0; pass < 24; pass++ ) {
-		bool changed = false;
-		std::vector<quint8> nextFilled = filled;
-		std::vector<int> nextChart = dilChart;
-		for ( int y = 0; y < atlasH; y++ ) {
-			for ( int x = 0; x < atlasW; x++ ) {
-				const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
-				if ( filled[i] ) continue;
-				// Pick dominant chartId among filled 3x3 neighbors so normals NEVER mix across chart seams!
-				int domCid = -1;
-				int bestCidW = 0;
-				int nbCids[9];
-				int nbCnt = 0;
-				for ( int dy = -1; dy <= 1; dy++ ) {
-					const int sy = y + dy;
-					if ( sy < 0 || sy >= atlasH ) continue;
-					for ( int dx = -1; dx <= 1; dx++ ) {
-						const int sx = x + dx;
-						if ( sx < 0 || sx >= atlasW ) continue;
-						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
-						if ( !filled[j] ) continue;
-						nbCids[nbCnt++] = dilChart[j];
+		std::atomic<bool> changed{ false };
+		auto dilateBand = [&]( int y0, int y1 ) {
+			bool localChanged = false;
+			for ( int y = y0; y < y1; y++ ) {
+				for ( int x = 0; x < atlasW; x++ ) {
+					const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
+					if ( filled[i] ) {
+						nextFilled[i] = 1;
+						nextChart[i] = dilChart[i];
+						continue;
 					}
-				}
-				if ( nbCnt == 0 ) continue;
-				for ( int a = 0; a < nbCnt; a++ ) {
-					int cW = 0;
-					for ( int b = 0; b < nbCnt; b++ )
-						if ( nbCids[b] == nbCids[a] ) cW++;
-					if ( cW > bestCidW ) { bestCidW = cW; domCid = nbCids[a]; }
-				}
-				quint32 da = 0, dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sr = 0, sg = 0;
-				quint32 lr = 0, lg = 0, lb = 0, rr = 0, rg = 0, rb = 0;
-				quint32 mr = 0, mg = 0, mb = 0, ma = 0, er = 0, eg = 0, eb = 0, n = 0;
-				for ( int dy = -1; dy <= 1; dy++ ) {
-					const int sy = y + dy;
-					if ( sy < 0 || sy >= atlasH ) continue;
-					for ( int dx = -1; dx <= 1; dx++ ) {
-						const int sx = x + dx;
-						if ( sx < 0 || sx >= atlasW ) continue;
-						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
-						// Wave 146: Strict chartId-locked multi-channel gutter dilation (Marmoset/Simplygon Padding)
-						// prevents cross-chart albedo/metallic/roughness/emissive mipmap bleeding across seams!
-						if ( !filled[j] || dilChart[j] != domCid ) continue;
-						da += ( outDiff[j] >> 24 ) & 0xFF; dr += ( outDiff[j] >> 16 ) & 0xFF; dg += ( outDiff[j] >> 8 ) & 0xFF; db += outDiff[j] & 0xFF;
-						nx += outNrmX[j]; ny += outNrmY[j];
-						if ( outBentX && outBentY ) { bnx += (*outBentX)[j]; bny += (*outBentY)[j]; }
-						sr += ( outSpec[j] >> 16 ) & 0xFF; sg += ( outSpec[j] >> 8 ) & 0xFF;
-						lr += ( outFo76L[j] >> 16 ) & 0xFF; lg += ( outFo76L[j] >> 8 ) & 0xFF; lb += outFo76L[j] & 0xFF;
-						rr += ( outFo76R[j] >> 16 ) & 0xFF; rg += ( outFo76R[j] >> 8 ) & 0xFF; rb += outFo76R[j] & 0xFF;
-						if ( outRmaos ) {
-							const quint32 mp = (*outRmaos)[j];
-							ma += ( mp >> 24 ) & 0xFF; mr += ( mp >> 16 ) & 0xFF; mg += ( mp >> 8 ) & 0xFF; mb += mp & 0xFF;
+					nextFilled[i] = 0;
+					nextChart[i] = -1;
+					// Pick dominant chartId among filled 3x3 neighbors so normals NEVER mix across chart seams!
+					int domCid = -1;
+					int bestCidW = 0;
+					int nbCids[9];
+					int nbCnt = 0;
+					for ( int dy = -1; dy <= 1; dy++ ) {
+						const int sy = y + dy;
+						if ( sy < 0 || sy >= atlasH ) continue;
+						for ( int dx = -1; dx <= 1; dx++ ) {
+							const int sx = x + dx;
+							if ( sx < 0 || sx >= atlasW ) continue;
+							const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+							if ( !filled[j] ) continue;
+							nbCids[nbCnt++] = dilChart[j];
 						}
-						if ( outEmis ) {
-							const quint32 ep = (*outEmis)[j];
-							er += ( ep >> 16 ) & 0xFF; eg += ( ep >> 8 ) & 0xFF; eb += ep & 0xFF;
-						}
-						n++;
 					}
-				}
-				if ( n > 0 ) {
-					outDiff[i] = ( ( da / n ) << 24 ) | ( ( dr / n ) << 16 ) | ( ( dg / n ) << 8 ) | ( db / n );
-					outNrmX[i] = quint8( nx / n ); outNrmY[i] = quint8( ny / n );
-					if ( outBentX && outBentY ) { (*outBentX)[i] = quint8( bnx / n ); (*outBentY)[i] = quint8( bny / n ); }
-					outSpec[i] = 0xFF000000U | ( ( sr / n ) << 16 ) | ( ( sg / n ) << 8 ) | 0x80U;
-					outFo76L[i] = 0xFF000000U | ( ( lr / n ) << 16 ) | ( ( lg / n ) << 8 ) | ( lb / n );
-					outFo76R[i] = 0xFF000000U | ( ( rr / n ) << 16 ) | ( ( rg / n ) << 8 ) | ( rb / n );
-					if ( outRmaos )
-						(*outRmaos)[i] = ( ( ma / n ) << 24 ) | ( ( mr / n ) << 16 ) | ( ( mg / n ) << 8 ) | ( mb / n );
-					if ( outEmis )
-						(*outEmis)[i] = 0xFF000000U | ( ( er / n ) << 16 ) | ( ( eg / n ) << 8 ) | ( eb / n );
-					nextFilled[i] = 1;
-					nextChart[i] = domCid;
-					changed = true;
+					if ( nbCnt == 0 ) continue;
+					for ( int a = 0; a < nbCnt; a++ ) {
+						int cW = 0;
+						for ( int b = 0; b < nbCnt; b++ )
+							if ( nbCids[b] == nbCids[a] ) cW++;
+						if ( cW > bestCidW ) { bestCidW = cW; domCid = nbCids[a]; }
+					}
+					quint32 da = 0, dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sr = 0, sg = 0;
+					quint32 lr = 0, lg = 0, lb = 0, rr = 0, rg = 0, rb = 0;
+					quint32 mr = 0, mg = 0, mb = 0, ma = 0, er = 0, eg = 0, eb = 0, n = 0;
+					int mcVotes[4] = { 0, 0, 0, 0 };
+					for ( int dy = -1; dy <= 1; dy++ ) {
+						const int sy = y + dy;
+						if ( sy < 0 || sy >= atlasH ) continue;
+						for ( int dx = -1; dx <= 1; dx++ ) {
+							const int sx = x + dx;
+							if ( sx < 0 || sx >= atlasW ) continue;
+							const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+							// Wave 146: Strict chartId-locked multi-channel gutter dilation (Marmoset/Simplygon Padding)
+							// prevents cross-chart albedo/metallic/roughness/emissive mipmap bleeding across seams!
+							if ( !filled[j] || dilChart[j] != domCid ) continue;
+							da += ( outDiff[j] >> 24 ) & 0xFF; dr += ( outDiff[j] >> 16 ) & 0xFF; dg += ( outDiff[j] >> 8 ) & 0xFF; db += outDiff[j] & 0xFF;
+							nx += outNrmX[j]; ny += outNrmY[j];
+							if ( outBentX && outBentY ) { bnx += (*outBentX)[j]; bny += (*outBentY)[j]; }
+							sr += ( outSpec[j] >> 16 ) & 0xFF; sg += ( outSpec[j] >> 8 ) & 0xFF;
+							lr += ( outFo76L[j] >> 16 ) & 0xFF; lg += ( outFo76L[j] >> 8 ) & 0xFF; lb += outFo76L[j] & 0xFF;
+							rr += ( outFo76R[j] >> 16 ) & 0xFF; rg += ( outFo76R[j] >> 8 ) & 0xFF; rb += outFo76R[j] & 0xFF;
+							if ( outRmaos ) {
+								const quint32 mp = (*outRmaos)[j];
+								ma += ( mp >> 24 ) & 0xFF; mr += ( mp >> 16 ) & 0xFF; mg += ( mp >> 8 ) & 0xFF; mb += mp & 0xFF;
+							}
+							if ( outEmis ) {
+								const quint32 ep = (*outEmis)[j];
+								er += ( ep >> 16 ) & 0xFF; eg += ( ep >> 8 ) & 0xFF; eb += ep & 0xFF;
+							}
+							if ( outMacroClass )
+								mcVotes[(*outMacroClass)[j] & 3U]++;
+							n++;
+						}
+					}
+					if ( n > 0 ) {
+						outDiff[i] = ( ( da / n ) << 24 ) | ( ( dr / n ) << 16 ) | ( ( dg / n ) << 8 ) | ( db / n );
+						outNrmX[i] = quint8( nx / n ); outNrmY[i] = quint8( ny / n );
+						if ( outBentX && outBentY ) { (*outBentX)[i] = quint8( bnx / n ); (*outBentY)[i] = quint8( bny / n ); }
+						outSpec[i] = 0xFF000000U | ( ( sr / n ) << 16 ) | ( ( sg / n ) << 8 ) | 0x80U;
+						outFo76L[i] = 0xFF000000U | ( ( lr / n ) << 16 ) | ( ( lg / n ) << 8 ) | ( lb / n );
+						outFo76R[i] = 0xFF000000U | ( ( rr / n ) << 16 ) | ( ( rg / n ) << 8 ) | ( rb / n );
+						if ( outRmaos )
+							(*outRmaos)[i] = ( ( ma / n ) << 24 ) | ( ( mr / n ) << 16 ) | ( ( mg / n ) << 8 ) | ( mb / n );
+						if ( outEmis )
+							(*outEmis)[i] = 0xFF000000U | ( ( er / n ) << 16 ) | ( ( eg / n ) << 8 ) | ( eb / n );
+						if ( outMacroClass ) {
+							quint8 winMc = 0;
+							int bestMc = mcVotes[0];
+							for ( int mc = 1; mc < 4; mc++ ) {
+								if ( mcVotes[mc] > bestMc ) { bestMc = mcVotes[mc]; winMc = quint8( mc ); }
+							}
+							(*outMacroClass)[i] = winMc;
+						}
+						nextFilled[i] = 1;
+						nextChart[i] = domCid;
+						localChanged = true;
+					}
 				}
 			}
+			if ( localChanged )
+				changed.store( true, std::memory_order_relaxed );
+		};
+		if ( nThreads <= 1U || atlasH < 64 ) {
+			dilateBand( 0, atlasH );
+		} else {
+			std::vector<std::thread> dilW;
+			dilW.reserve( nThreads );
+			for ( unsigned int t = 0; t < nThreads; t++ ) {
+				const int y0 = int( ( qint64( atlasH ) * t ) / nThreads );
+				const int y1 = int( ( qint64( atlasH ) * ( t + 1 ) ) / nThreads );
+				if ( y0 < y1 )
+					dilW.emplace_back( dilateBand, y0, y1 );
+			}
+			for ( auto & th : dilW ) th.join();
 		}
 		filled.swap( nextFilled );
 		dilChart.swap( nextChart );
-		if ( !changed ) break;
+		if ( !changed.load( std::memory_order_relaxed ) ) break;
 	}
 	for ( size_t i = 0; i < nPix; i++ ) {
 		if ( !filled[i] )
@@ -8935,7 +9879,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// + repeated shared-UV prototypes in Tier 0 alongside Arch so instanced landmarks are never evicted!
 	const double minClusterArea = 64.0 * double( baseVox ) * double( baseVox );
 	const double minArchArea = ( tier <= 8 ) ? minClusterArea : ( 32.0 * double( baseVox ) * double( baseVox ) );
-	const size_t maxClusters = ( tier == 4 ) ? 384 : ( tier == 8 ) ? 512 : ( tier == 16 ) ? 768 : 1024;
+	const size_t maxClusters = ( tier == 4 ) ? 384 : ( tier == 8 ) ? 1024 : ( tier == 16 ) ? 768 : 1024;
 	struct RankedCluster { size_t idx; double area; quint8 cat; bool isHero; int protoId; };
 	std::vector<RankedCluster> ranked;
 	ranked.reserve( clusters.size() );
@@ -9070,7 +10014,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	};
 	std::vector<ClusterOut> clusterOuts( ranked.size() );
 	const int closeRadius = ( tier <= 8 ) ? 1 : 0;
-	const float baseDevMult = ( tier == 4 ) ? 0.45f : ( tier == 8 ) ? 0.65f : ( tier == 16 ) ? 0.85f : 1.20f;
+	const float baseDevMult = ( tier == 4 ) ? 0.55f : ( tier == 8 ) ? 0.88f : ( tier == 16 ) ? 1.05f : 1.35f;
 	const unsigned int maxWorkerCap = ( inTris > 4000000ULL ) ? 8U : 12U;
 	const unsigned int nClusterWorkers = std::max( 1U, std::min<unsigned int>( maxWorkerCap,
 		std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( std::max<size_t>( 1, ranked.size() ) ) ) ) );
@@ -9106,12 +10050,16 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				std::unordered_map<WeldKey, unsigned int, WeldHash> weldMap;
 				weldMap.reserve( cTris.size() * 2 );
 				std::vector<double> sumX, sumY, sumZ;
+				std::vector<float> sumNx, sumNy, sumNz;
 				std::vector<unsigned int> cntV;
 				sumX.reserve( cTris.size() );
 				sumY.reserve( cTris.size() );
 				sumZ.reserve( cTris.size() );
+				sumNx.reserve( cTris.size() );
+				sumNy.reserve( cTris.size() );
+				sumNz.reserve( cTris.size() );
 				cntV.reserve( cTris.size() );
-				auto getWelded = [&]( const Vector3 & p ) -> unsigned int {
+				auto getWelded = [&]( const Vector3 & p, const Vector3 & wn, float wArea ) -> unsigned int {
 					const WeldKey wk{
 						qint64( std::llround( double( p[0] ) * 2.0 ) ),
 						qint64( std::llround( double( p[1] ) * 2.0 ) ),
@@ -9123,6 +10071,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 						sumX[vi] += double( p[0] );
 						sumY[vi] += double( p[1] );
 						sumZ[vi] += double( p[2] );
+						sumNx[vi] += wn[0] * wArea;
+						sumNy[vi] += wn[1] * wArea;
+						sumNz[vi] += wn[2] * wArea;
 						cntV[vi]++;
 						return vi;
 					}
@@ -9131,6 +10082,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					sumX.push_back( double( p[0] ) );
 					sumY.push_back( double( p[1] ) );
 					sumZ.push_back( double( p[2] ) );
+					sumNx.push_back( wn[0] * wArea );
+					sumNy.push_back( wn[1] * wArea );
+					sumNz.push_back( wn[2] * wArea );
 					cntV.push_back( 1U );
 					return vi;
 				};
@@ -9138,9 +10092,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				rawIdx.reserve( cTris.size() * 3 );
 				for ( int ti : cTris ) {
 					const SrcTri & tr = bvh.tris[size_t( ti )];
-					const unsigned int i0 = getWelded( tr.p[0] );
-					const unsigned int i1 = getWelded( tr.p[1] );
-					const unsigned int i2 = getWelded( tr.p[2] );
+					const float tArea = std::max( 1e-4f, 0.5f * Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] ).length() );
+					const unsigned int i0 = getWelded( tr.p[0], tr.n[0], tArea );
+					const unsigned int i1 = getWelded( tr.p[1], tr.n[1], tArea );
+					const unsigned int i2 = getWelded( tr.p[2], tr.n[2], tArea );
 					if ( i0 == i1 || i1 == i2 || i2 == i0 )
 						continue;
 					rawIdx.push_back( i0 );
@@ -9153,29 +10108,69 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				const size_t nv = cntV.size();
 				std::vector<Vector3> weldPos( nv );
 				double cx = 0.0, cy = 0.0, cz = 0.0;
+				Vector3 pMin( 3.4e38f, 3.4e38f, 3.4e38f ), pMax( -3.4e38f, -3.4e38f, -3.4e38f );
 				for ( size_t v = 0; v < nv; v++ ) {
 					const double inv = 1.0 / double( cntV[v] );
 					weldPos[v] = Vector3( float( sumX[v] * inv ), float( sumY[v] * inv ), float( sumZ[v] * inv ) );
 					cx += double( weldPos[v][0] );
 					cy += double( weldPos[v][1] );
 					cz += double( weldPos[v][2] );
+					for ( int k = 0; k < 3; k++ ) {
+						pMin[k] = std::min( pMin[k], weldPos[v][k] );
+						pMax[k] = std::max( pMax[k], weldPos[v][k] );
+					}
 				}
 				cx /= double( nv ); cy /= double( nv ); cz /= double( nv );
+				const Vector3 pSpan = pMax - pMin;
+				const float diag = std::sqrt( pSpan[0] * pSpan[0] + pSpan[1] * pSpan[1] + pSpan[2] * pSpan[2] );
 				std::vector<float> posF( nv * 3 );
+				std::vector<float> nrmF( nv * 3 );
 				for ( size_t v = 0; v < nv; v++ ) {
 					posF[v * 3] = float( double( weldPos[v][0] ) - cx );
 					posF[v * 3 + 1] = float( double( weldPos[v][1] ) - cy );
 					posF[v * 3 + 2] = float( double( weldPos[v][2] ) - cz );
+					const float nl = std::sqrt( sumNx[v] * sumNx[v] + sumNy[v] * sumNy[v] + sumNz[v] * sumNz[v] );
+					if ( nl > 1e-6f ) {
+						const float invN = 1.0f / nl;
+						nrmF[v * 3] = sumNx[v] * invN;
+						nrmF[v * 3 + 1] = sumNy[v] * invN;
+						nrmF[v * 3 + 2] = sumNz[v] * invN;
+					} else {
+						nrmF[v * 3] = 0.0f; nrmF[v * 3 + 1] = 0.0f; nrmF[v * 3 + 2] = 1.0f;
+					}
 				}
 				const size_t origIdx = rawIdx.size();
-				const double keepFrac = ( co.cat == 1 )
-					? ( ( tier == 4 ) ? 0.35 : ( tier == 8 ) ? 0.20 : 0.10 )
-					: ( ( tier == 4 ) ? 0.40 : ( tier == 8 ) ? 0.25 : 0.12 );
-				const size_t targetIdx = std::min( origIdx, std::max<size_t>( 36, ( size_t( double( origIdx ) * keepFrac ) / 3 ) * 3 ) );
-				const float targetErr = ( tier == 4 ) ? 0.008f : ( tier == 8 ) ? 0.015f : 0.03f;
+				const size_t inT = origIdx / 3;
+				// Wave 158C: 1080p screen-space triangle density & error budget at actual tier switch distance!
+				const float pxWorld = ( tier <= 4 ) ? 20.7f : ( tier <= 8 ) ? 41.5f : ( tier <= 16 ) ? 83.0f : 166.0f;
+				const float targetErr = qBound( 0.005f, pxWorld * 0.40f / std::max( diag, 1.0f ), 0.12f );
+				const bool isLargeLandmark = ( diag >= 500.0f );
+				const double capTris = isLargeLandmark
+					? ( ( tier <= 4 ) ? std::min( double( inT ) * 0.35, 1400.0 )
+						: ( tier <= 8 ) ? std::min( double( inT ) * 0.20, 650.0 )
+						: std::min( double( inT ) * 0.10, 260.0 ) )
+					: ( ( tier <= 4 ) ? std::min( double( inT ) * 0.25, 420.0 )
+						: ( tier <= 8 ) ? std::min( double( inT ) * 0.12, 160.0 )
+						: std::min( double( inT ) * 0.06, 80.0 ) );
+				const size_t targetIdx = std::min( origIdx, std::max<size_t>( 72, size_t( capTris ) * 3 ) );
+				const float attrWeights[3] = { 0.5f, 0.5f, 0.5f };
 				std::vector<unsigned int> simpIdx( origIdx );
-				const size_t outCnt = meshopt_simplify( simpIdx.data(), rawIdx.data(), origIdx,
-					posF.data(), nv, 12, targetIdx, targetErr, meshopt_SimplifyLockBorder, nullptr );
+				size_t outCnt = meshopt_simplifyWithAttributes( simpIdx.data(), rawIdx.data(), origIdx,
+					posF.data(), nv, sizeof( float ) * 3,
+					nrmF.data(), sizeof( float ) * 3, attrWeights, 3, nullptr,
+					targetIdx, targetErr, meshopt_SimplifyLockBorder, nullptr );
+				// If LockBorder froze open seams on multi-piece props well above the 1080p budget, relax border lock cleanly
+				if ( outCnt > targetIdx * 2 && outCnt > 192 ) {
+					std::vector<unsigned int> simp2( origIdx );
+					const size_t outCnt2 = meshopt_simplifyWithAttributes( simp2.data(), rawIdx.data(), origIdx,
+						posF.data(), nv, sizeof( float ) * 3,
+						nrmF.data(), sizeof( float ) * 3, attrWeights, 3, nullptr,
+						targetIdx, std::min( 0.15f, targetErr * 1.25f ), 0U, nullptr );
+					if ( outCnt2 >= 36 && ( outCnt2 % 3 ) == 0 && outCnt2 < outCnt ) {
+						simpIdx.swap( simp2 );
+						outCnt = outCnt2;
+					}
+				}
 				if ( outCnt >= 3 && ( outCnt % 3 ) == 0 ) {
 					simpIdx.resize( outCnt );
 				} else {
@@ -9235,8 +10230,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			co.edgeFlips += coplanarEdgeFlip( co.shell, 2 );
 			simplifyShellManifoldQem( co.shell, 12, cVox, maxDevWorld, &co.qem, cTerrainZ, chunkBoundsXY, nullptr );
 			co.edgeFlips += coplanarEdgeFlip( co.shell, 2 );
-			if ( co.cat == 0 )
-				projectShellToSourcePlanes( co.shell, localBvh, cVox, &co.snap, 1U, chunkBoundsXY );
+			// Wave 124 + 158: Source-plane vertex snap on Arch (full cVox) & lighter snap on voxelized Rock/Prop (0.65*cVox)
+			projectShellToSourcePlanes( co.shell, localBvh, ( co.cat == 0 ) ? cVox : ( cVox * 0.65f ), &co.snap, 1U, chunkBoundsXY );
 			co.qemNm = countNonManifoldEdges( co.shell );
 			co.valid = true;
 		}
@@ -9422,6 +10417,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				break;
 		}
 	}
+	// Wave 158: Unlock 4096x2048 (rung 7) on dense urban LOD8 chunks (e.g., Downtown Boston arch > 250)
+	if ( tier == 8 && catClusters[0] > 250 && maxRung >= 7 && chosenRung < 7 )
+		chosenRung = 7;
 	// Minimum Po2 quadtree capacity floor: ensure every active cluster fits at least a 16x16/8x8 tile
 	while ( chosenRung < maxRung
 		&& quint64( kLadder[chosenRung].w ) * quint64( kLadder[chosenRung].h ) < quint64( activeClusters ) * 256ULL )
@@ -9448,12 +10446,17 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Stage 5: Marmoset-grade CastFromOutside 8x rotated-grid SSAA PBR atlas bake + 24-pass dilation + masked mipmaps
 	// Wave 145B: Hydrate source DDSTexture16s ONLY here (after NifModel & voxel grids are freed!) and release right after bake!
 	hydrateMaterialTextures( materials, assets );
+	int hydratedDiffCnt = 0, hydratedSpecCnt = 0;
+	for ( const SrcMaterial & m : materials ) {
+		if ( m.diff ) hydratedDiffCnt++;
+		if ( m.spec || m.rmaos ) hydratedSpecCnt++;
+	}
 	std::vector<quint32> diffPx, specPx, fo76LPx, fo76RPx, rmaosPx, emisPx;
-	std::vector<quint8> nrmX, nrmY, bentX, bentY, covMask;
+	std::vector<quint8> nrmX, nrmY, bentX, bentY, covMask, macroClassPx;
 	float hitPct = 0.0f, avgBentAo = 1.0f;
 	bool hasEmis = false;
-	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0, bakeToksvigPx = 0, bakeFrontRej = 0, bakeMatSsaaPx = 0;
-	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0, bakeSsaaMs = 0;
+	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0, bakeToksvigPx = 0, bakeFrontRej = 0, bakeMatSsaaPx = 0, bakeVkRtRays = 0, bakeVkRtHits = 0;
+	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0, bakeSsaaMs = 0, bakeVkRtMs = 0;
 	bool usedVkBent = false;
 	const bool wantEmis = emitPbrm || !chunkLights.empty();
 	bakePbrAtlas( combined, bvh, materials, atlasW, atlasH, baseVox, texelWorldSize, bsVer >= 155U,
@@ -9464,7 +10467,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		emitPbrm ? &bentX : nullptr, emitPbrm ? &bentY : nullptr,
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
 		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
-		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej, &bakeMatSsaaPx );
+		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej, &bakeMatSsaaPx, &macroClassPx,
+		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs );
 	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
@@ -9583,6 +10587,153 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const double protoSavedUvPct = ( protoTotalWorldArea > 1.0 )
 		? ( 100.0 * ( 1.0 - protoCanonWorldArea / protoTotalWorldArea ) ) : 0.0;
 
+	// Wave 158: 4-view 1080p screen-space triangle density & overdraw census at actual tier switch distance
+	// (rasterized at 1/4-res 480x270 with exact x16 1080p pixel-area scaling, <15 ms on 4 threads!)
+	float w158TriPxMed = 0.0f, w158Sub2PxPct = 0.0f, w158OverdrawAvg = 0.0f, w158OverdrawP95 = 0.0f;
+	{
+		const size_t nFinalTris = combined.idx.size() / 3;
+		const size_t nFinalVerts = combined.pos.size();
+		if ( nFinalTris > 0 && nFinalVerts > 0 ) {
+			Vector3 cMin( 3.4e38f, 3.4e38f, 3.4e38f ), cMax( -3.4e38f, -3.4e38f, -3.4e38f );
+			for ( size_t v = 0; v < nFinalVerts; v++ ) {
+				const Vector3 & vp = combined.pos[v];
+				for ( int k = 0; k < 3; k++ ) {
+					cMin[k] = std::min( cMin[k], vp[k] );
+					cMax[k] = std::max( cMax[k], vp[k] );
+				}
+			}
+			const Vector3 center = ( cMin + cMax ) * 0.5f;
+			const float switchDist = ( tier == 4 ) ? 16384.0f : ( tier == 8 ) ? 32768.0f : ( tier == 16 ) ? 65536.0f : 131072.0f;
+			constexpr int kRW = 480;
+			constexpr int kRH = 270;
+			constexpr float kAreaScale1080 = 16.0f; // (1920/480) * (1080/270) = 16
+			const float tanHalfV = std::tan( 35.0f * 3.14159265f / 180.0f ); // 70 deg vFOV
+			const float tanHalfH = tanHalfV * ( 1920.0f / 1080.0f );
+			const float invTanH = 1.0f / tanHalfH;
+			const float invTanV = 1.0f / tanHalfV;
+			static const Vector3 kViewDirs[4] = {
+				Vector3( 1.0f, 0.0f, 0.0f ), Vector3( -1.0f, 0.0f, 0.0f ),
+				Vector3( 0.0f, 1.0f, 0.0f ), Vector3( 0.0f, -1.0f, 0.0f )
+			};
+			struct ViewCensus {
+				std::vector<float> areas;
+				quint64 sub2Count = 0;
+				quint64 fragSum = 0;
+				quint64 coveredPx = 0;
+				quint64 hist[256] = {};
+			};
+			ViewCensus vc[4];
+			auto evalView = [&]( int vi ) {
+				const Vector3 eye = center + kViewDirs[vi] * switchDist;
+				const Vector3 fwd = kViewDirs[vi] * -1.0f;
+				const Vector3 upW( 0.0f, 0.0f, 1.0f );
+				const Vector3 right = Vector3::crossproduct( fwd, upW );
+				const Vector3 camUp = Vector3::crossproduct( right, fwd );
+				std::vector<quint16> fragBuf( size_t( kRW ) * size_t( kRH ), 0U );
+				auto & out = vc[vi];
+				out.areas.reserve( nFinalTris / 2 );
+				for ( size_t t = 0; t < nFinalTris; t++ ) {
+					const Vector3 & p0 = combined.pos[combined.idx[t * 3 + 0]];
+					const Vector3 & p1 = combined.pos[combined.idx[t * 3 + 1]];
+					const Vector3 & p2 = combined.pos[combined.idx[t * 3 + 2]];
+					const Vector3 fn = Vector3::crossproduct( p1 - p0, p2 - p0 );
+					if ( Vector3::dotproduct( fn, eye - p0 ) <= 0.0f )
+						continue; // backface culled
+					const Vector3 d0 = p0 - eye, d1 = p1 - eye, d2 = p2 - eye;
+					const float z0 = Vector3::dotproduct( d0, fwd );
+					const float z1 = Vector3::dotproduct( d1, fwd );
+					const float z2 = Vector3::dotproduct( d2, fwd );
+					if ( z0 <= 64.0f || z1 <= 64.0f || z2 <= 64.0f )
+						continue;
+					const float sx0 = ( 0.5f + 0.5f * ( Vector3::dotproduct( d0, right ) * invTanH / z0 ) ) * float( kRW );
+					const float sy0 = ( 0.5f - 0.5f * ( Vector3::dotproduct( d0, camUp ) * invTanV / z0 ) ) * float( kRH );
+					const float sx1 = ( 0.5f + 0.5f * ( Vector3::dotproduct( d1, right ) * invTanH / z1 ) ) * float( kRW );
+					const float sy1 = ( 0.5f - 0.5f * ( Vector3::dotproduct( d1, camUp ) * invTanV / z1 ) ) * float( kRH );
+					const float sx2 = ( 0.5f + 0.5f * ( Vector3::dotproduct( d2, right ) * invTanH / z2 ) ) * float( kRW );
+					const float sy2 = ( 0.5f - 0.5f * ( Vector3::dotproduct( d2, camUp ) * invTanV / z2 ) ) * float( kRH );
+					const float minX = std::min( sx0, std::min( sx1, sx2 ) );
+					const float maxX = std::max( sx0, std::max( sx1, sx2 ) );
+					const float minY = std::min( sy0, std::min( sy1, sy2 ) );
+					const float maxY = std::max( sy0, std::max( sy1, sy2 ) );
+					if ( maxX < 0.0f || minX >= float( kRW ) || maxY < 0.0f || minY >= float( kRH ) )
+						continue;
+					const float area2 = ( sx1 - sx0 ) * ( sy2 - sy0 ) - ( sx2 - sx0 ) * ( sy1 - sy0 );
+					const float absA2 = std::fabs( area2 );
+					const float area1080 = 0.5f * absA2 * kAreaScale1080;
+					out.areas.push_back( area1080 );
+					if ( area1080 < 2.0f )
+						out.sub2Count++;
+					if ( absA2 <= 1e-6f )
+						continue;
+					const int ix0 = std::max( 0, int( std::floor( minX ) ) );
+					const int ix1 = std::min( kRW - 1, int( std::floor( maxX ) ) );
+					const int iy0 = std::max( 0, int( std::floor( minY ) ) );
+					const int iy1 = std::min( kRH - 1, int( std::floor( maxY ) ) );
+					const float sign = ( area2 > 0.0f ) ? 1.0f : -1.0f;
+					for ( int py = iy0; py <= iy1; py++ ) {
+						const float fy = float( py ) + 0.5f;
+						const size_t rowOff = size_t( py ) * size_t( kRW );
+						for ( int px = ix0; px <= ix1; px++ ) {
+							const float fx = float( px ) + 0.5f;
+							const float e0 = ( ( sx1 - sx0 ) * ( fy - sy0 ) - ( sy1 - sy0 ) * ( fx - sx0 ) ) * sign;
+							if ( e0 < 0.0f ) continue;
+							const float e1 = ( ( sx2 - sx1 ) * ( fy - sy1 ) - ( sy2 - sy1 ) * ( fx - sx1 ) ) * sign;
+							if ( e1 < 0.0f ) continue;
+							const float e2 = ( ( sx0 - sx2 ) * ( fy - sy2 ) - ( sy0 - sy2 ) * ( fx - sx2 ) ) * sign;
+							if ( e2 < 0.0f ) continue;
+							quint16 & fc = fragBuf[rowOff + size_t( px )];
+							if ( fc < 65535U ) fc++;
+						}
+					}
+				}
+				for ( quint16 fc : fragBuf ) {
+					if ( fc > 0 ) {
+						out.coveredPx++;
+						out.fragSum += quint64( fc );
+						out.hist[std::min<quint16>( fc, 255U )]++;
+					}
+				}
+			};
+			std::thread vThreads[4];
+			for ( int vi = 0; vi < 4; vi++ )
+				vThreads[vi] = std::thread( evalView, vi );
+			for ( int vi = 0; vi < 4; vi++ )
+				vThreads[vi].join();
+			size_t totalVis = 0;
+			quint64 totalSub2 = 0, totalFrag = 0, totalCov = 0;
+			quint64 totalHist[256] = {};
+			for ( int vi = 0; vi < 4; vi++ ) {
+				totalVis += vc[vi].areas.size();
+				totalSub2 += vc[vi].sub2Count;
+				totalFrag += vc[vi].fragSum;
+				totalCov += vc[vi].coveredPx;
+				for ( int b = 0; b < 256; b++ ) totalHist[b] += vc[vi].hist[b];
+			}
+			if ( totalVis > 0 ) {
+				std::vector<float> allAreas;
+				allAreas.reserve( totalVis );
+				for ( int vi = 0; vi < 4; vi++ )
+					allAreas.insert( allAreas.end(), vc[vi].areas.begin(), vc[vi].areas.end() );
+				const size_t mid = allAreas.size() / 2;
+				std::nth_element( allAreas.begin(), allAreas.begin() + ptrdiff_t( mid ), allAreas.end() );
+				w158TriPxMed = allAreas[mid];
+				w158Sub2PxPct = float( double( totalSub2 ) * 100.0 / double( totalVis ) );
+			}
+			if ( totalCov > 0 ) {
+				w158OverdrawAvg = float( double( totalFrag ) / double( totalCov ) );
+				const quint64 target95 = ( totalCov * 95ULL + 99ULL ) / 100ULL;
+				quint64 runC = 0;
+				for ( int b = 1; b < 256; b++ ) {
+					runC += totalHist[b];
+					if ( runC >= target95 ) {
+						w158OverdrawP95 = float( b );
+						break;
+					}
+				}
+			}
+		}
+	}
+
 	const QString dPath = atlasBaseOut + QStringLiteral( "_d.dds" );
 	const QString nPath = atlasBaseOut + QStringLiteral( "_n.dds" );
 	const QString sPath = atlasBaseOut + QStringLiteral( "_s.dds" );
@@ -9601,8 +10752,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			return false;
 		}
 	}
+	std::vector<std::vector<float>> toksvigSig2Mips;
 	if ( emitPbrm ) {
-		// Wave 141A: Unified .pbrm v6 BC7 _n.dds carrying RG (Tangent Normal) + BA (Ray-Traced Bent Normal)
+		// Wave 141A + 158B (#9): Unified .pbrm v6 BC7 _n.dds with paired 3D normal mip renormalization & Toksvig sig2 pyramid!
 		const size_t nPix = size_t( atlasW ) * size_t( atlasH );
 		std::vector<quint32> normRgba( nPix );
 		for ( size_t i = 0; i < nPix; i++ ) {
@@ -9611,7 +10763,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				| ( quint32( nrmY[i] ) << 8 )
 				| quint32( bentX[i] );
 		}
-		if ( !writeDdsBc7( nPath, atlasW, atlasH, normRgba, &covMask, Bc7Kind::NormalBent, &bc7TotalMs, &usedVkBc7 ) ) {
+		if ( !writeDdsBc7( nPath, atlasW, atlasH, normRgba, &covMask, Bc7Kind::NormalBent, &bc7TotalMs, &usedVkBc7, &toksvigSig2Mips ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
 			return false;
 		}
@@ -9665,7 +10817,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		return norm;
 	};
 
-	// Wave 138: Quarter-res BC1 _e.dds lightmap/emissive export (omitted = 0 bytes when hasEmis == false!)
+	// Wave 138 + 158B (#11): Quarter-res BC1_UNORM _e.dds with HDR perceptual curve sqrt(lin/4.0) (0 bytes when hasEmis==false!)
 	const QString emisPath = atlasBaseOut + QStringLiteral( "_e.dds" );
 	int emisW = 0, emisH = 0;
 	if ( hasEmis && !emisPx.empty() ) {
@@ -9678,13 +10830,13 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			std::vector<quint8> cNext;
 			const int nw = std::max( 1, emisW / 2 );
 			const int nh = std::max( 1, emisH / 2 );
-			downsampleArgbMasked( eCur, &cCur, emisW, emisH, eNext, cNext, nw, nh, true );
+			downsampleHdrEmisMasked( eCur, &cCur, emisW, emisH, eNext, cNext, nw, nh );
 			eCur.swap( eNext );
 			cCur.swap( cNext );
 			emisW = nw;
 			emisH = nh;
 		}
-		if ( !writeDdsBc1( emisPath, emisW, emisH, eCur, true, &cCur ) ) {
+		if ( !writeDdsBc1( emisPath, emisW, emisH, eCur, false, &cCur, true ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( emisPath );
 			return false;
 		}
@@ -9693,12 +10845,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	QString pbrmMatRef;
 	bool pbrmValid = false;
 	if ( emitPbrm ) {
-		// Wave 146: True BC7_UNORM (DXGI 98, 1.0 B/px) for _rmaos.dds eliminates BC3 5:6:5 RGB
-		// Roughness/Metallic/AO channel crosstalk at identical VRAM!
-		if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7 ) ) {
+		// Wave 146 + 158B (#9): True BC7_UNORM (DXGI 98) _rmaos.dds with per-mip Toksvig/LEAN roughness folded from _n.dds!
+		if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7, nullptr, &toksvigSig2Mips ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( rmaosPath );
 			return false;
 		}
+		std::vector<std::vector<float>>().swap( toksvigSig2Mips );
 		const QString normA = QDir::cleanPath( atlasBaseOut );
 		const int tIdx = normA.indexOf( QLatin1String( "/textures/" ), 0, Qt::CaseInsensitive );
 		const QString stemName = QFileInfo( normA ).fileName();
@@ -9737,9 +10889,27 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		lodhData.pbrmPath = emitPbrm ? pbrmMatRef : QString();
 
 		const size_t nv = combined.pos.size();
+		// Wave 158: Track per-vertex cluster category so rock clusters always get macro class 3
+		std::vector<quint8> vertIsRock( nv, 0 );
+		{
+			const size_t nCurTris = combined.idx.size() / 3;
+			if ( triSrcClusterIds.size() == nCurTris ) {
+				for ( size_t t = 0; t < nCurTris; t++ ) {
+					const int cl = triSrcClusterIds[t];
+					if ( cl >= 0 && size_t( cl ) < rankedCats.size() && rankedCats[size_t( cl )] == 1 ) {
+						for ( int k = 0; k < 3; k++ ) {
+							const unsigned int vi = combined.idx[t * 3 + size_t( k )];
+							if ( vi < nv ) vertIsRock[vi] = 1;
+						}
+					}
+				}
+			}
+		}
 		lodhData.vertices.resize( nv );
 		float aabbMin[3] = { 3.4e38f, 3.4e38f, 3.4e38f };
 		float aabbMax[3] = { -3.4e38f, -3.4e38f, -3.4e38f };
+		const bool hasMacroTex = ( macroClassPx.size() == size_t( atlasW ) * size_t( atlasH ) );
+		const bool hasRmaosTex = ( rmaosPx.size() == size_t( atlasW ) * size_t( atlasH ) );
 		for ( size_t v = 0; v < nv; v++ ) {
 			LodhVertex & lv = lodhData.vertices[v];
 			const Vector3 lp = combined.pos[v] - chunkOrigin;
@@ -9761,7 +10931,18 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			lv.tang = lodhPackTangentRoll( n[0], n[1], n[2], t[0], t[1], t[2], b[0], b[1], b[2] );
 			const float aoV = ( v < combined.ao.size() ) ? qBound( 0.0f, combined.ao[v], 1.0f ) : 1.0f;
 			lv.ao = std::uint8_t( qBound( 0, int( std::lround( double( aoV ) * 255.0 ) ), 255 ) );
-			lv.pad[0] = 0;
+			// Wave 158: Pack 2-bit macro surface class (0=masonry/arch, 1=wood, 2=metal, 3=rock) into pad[0]
+			std::uint8_t macroCls = vertIsRock[v] ? 3U : 0U;
+			if ( macroCls != 3U && ( hasMacroTex || hasRmaosTex ) ) {
+				const int tx = qBound( 0, int( u * float( atlasW ) ), atlasW - 1 );
+				const int ty = qBound( 0, int( vc * float( atlasH ) ), atlasH - 1 );
+				const size_t tidx = size_t( ty ) * size_t( atlasW ) + size_t( tx );
+				if ( hasMacroTex )
+					macroCls = std::uint8_t( macroClassPx[tidx] & 3U );
+				if ( macroCls != 3U && hasRmaosTex && ( ( rmaosPx[tidx] >> 8 ) & 0xFFU ) >= 96U )
+					macroCls = 2U;
+			}
+			lv.pad[0] = macroCls;
 			lv.pad[1] = 0;
 			lv.pad[2] = 0;
 		}
@@ -9913,8 +11094,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( usedRawHandoff ? 1 : 0 )
 			.arg( loadMs )
 			.arg( bakeSsaaMs );
-		*reportOut += QString( " w153(toksvig_px=%1 front_rej=%2) w154(sdf_verts=%3 border_lock=%4) w157(mat_ssaa=%5 sdf_trim=%6)" )
-			.arg( bakeToksvigPx ).arg( bakeFrontRej ).arg( totalSdfVerts ).arg( totalBorderLocked ).arg( bakeMatSsaaPx ).arg( totalSdfTrimmed );
+		*reportOut += QString( " w153(toksvig_px=%1 front_rej=%2) w154(sdf_verts=%3 border_lock=%4) w157(mat_ssaa=%5 sdf_trim=%6) w158_1080p(tri_px_med=%7 sub2px_pct=%8 overdraw_avg=%9 overdraw_p95=%10) w158_vkrt(rays=%11 hits=%12 ms=%13 tex=%14/%15/%16)" )
+			.arg( bakeToksvigPx ).arg( bakeFrontRej ).arg( totalSdfVerts ).arg( totalBorderLocked ).arg( bakeMatSsaaPx ).arg( totalSdfTrimmed )
+			.arg( double( w158TriPxMed ), 0, 'f', 1 ).arg( double( w158Sub2PxPct ), 0, 'f', 1 )
+			.arg( double( w158OverdrawAvg ), 0, 'f', 2 ).arg( double( w158OverdrawP95 ), 0, 'f', 1 )
+			.arg( bakeVkRtRays ).arg( bakeVkRtHits ).arg( bakeVkRtMs )
+			.arg( hydratedDiffCnt ).arg( hydratedSpecCnt ).arg( materials.size() );
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )

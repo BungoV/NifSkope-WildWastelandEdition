@@ -137,7 +137,11 @@ static QString g_chunkBoundBy = QStringLiteral( "cores" );
 
 int lodgenChunkThreadMemoryCap( qint64 texBudgetBytes )
 {
-	const qint64 perWorker = kWorkerWorldBytes + qMax( qint64( 64 ) << 20, texBudgetBytes );
+	// Wave 158: When called with a full per-worker HLOD budget (>= 2 GB), treat texBudgetBytes as
+	// the total worker footprint directly instead of adding kWorkerWorldBytes on top.
+	const qint64 perWorker = ( texBudgetBytes >= ( qint64( 2048 ) << 20 ) )
+		? texBudgetBytes
+		: ( kWorkerWorldBytes + qMax( qint64( 64 ) << 20, texBudgetBytes ) );
 #ifdef Q_OS_WIN32
 	MEMORYSTATUSEX	ms;
 	memset( &ms, 0, sizeof( ms ) );

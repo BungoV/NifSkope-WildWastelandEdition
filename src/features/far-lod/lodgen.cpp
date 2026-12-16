@@ -4904,7 +4904,6 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		const bool isSetDressing = lo.contains( QLatin1String( "\\setdressing\\" ) )
 			|| lo.startsWith( QLatin1String( "setdressing\\" ) );
 		if ( isSetDressing && ( lo.contains( QLatin1String( "stair" ) )
-			|| lo.contains( QLatin1String( "scaffolding" ) )
 			|| lo.contains( QLatin1String( "catwalk" ) ) ) )
 			return true;
 		// Wave 157: Preserve prominent perimeter chainlink fences & railings at LOD4/LOD8
@@ -4927,10 +4926,11 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "balconyrail" ) )
 			|| lo.contains( QLatin1String( "telephonepoleset" ) )
 			|| lo.contains( QLatin1String( "streetlamps" ) )
-			|| lo.contains( QLatin1String( "trafficlights" ) )
-			|| lo.contains( QLatin1String( "architecture\\scaffold\\" ) );
+			|| lo.contains( QLatin1String( "trafficlights" ) );
 	};
-	// Wave 116: folder-based NIF category tag so hlodremesh never merges Rock/Prop with Arch buildings.
+	// Wave 116 + 158: folder-based NIF category tag so hlodremesh never merges Rock/Prop with Arch buildings,
+	// and thin open-lattice skyline landmarks (pylons, radio towers, cranes, scaffolding, radar dishes) route
+	// to "prop" so >= 350u landmarks enter w139_heroprop_direct (meshopt_simplify) instead of voxel-bloating!
 	auto classifyHlodCategory = []( const QString & p ) -> QString {
 		QString lo = p.toLower();
 		lo.replace( QChar( '/' ), QChar( '\\' ) );
@@ -4943,7 +4943,16 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "\\furniture\\" ) ) || lo.startsWith( QLatin1String( "furniture\\" ) )
 			|| lo.contains( QLatin1String( "\\vehicles\\" ) ) || lo.startsWith( QLatin1String( "vehicles\\" ) )
 			|| lo.contains( QLatin1String( "\\clutter\\" ) ) || lo.startsWith( QLatin1String( "clutter\\" ) )
-			|| lo.contains( QLatin1String( "satellitedish" ) ) )
+			|| lo.contains( QLatin1String( "satellitedish" ) )
+			|| lo.contains( QLatin1String( "pylon" ) )
+			|| lo.contains( QLatin1String( "radiotower" ) )
+			|| lo.contains( QLatin1String( "relaytower" ) )
+			|| lo.contains( QLatin1String( "crane" ) )
+			|| lo.contains( QLatin1String( "gantry" ) )
+			|| lo.contains( QLatin1String( "transmission" ) )
+			|| lo.contains( QLatin1String( "celltower" ) )
+			|| lo.contains( QLatin1String( "truss" ) )
+			|| lo.contains( QLatin1String( "scaffold" ) ) )
 			return QStringLiteral( "prop" );
 		return QStringLiteral( "arch" );
 	};
@@ -4959,10 +4968,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "indframecat" ) );
 	};
 
-	// Wave 145A: Cross-chunk multi-piece building ownership (strictly hlodFromNear && lodLevel >= 1).
+	// Wave 145A + 158: Cross-chunk multi-piece building ownership (enabled for all HLOD remesh tiers including LOD4!).
 	// Scan +/-512u border margin around chunk edges, union-find border-adjacent arch pieces, and assign
 	// each cross-border connected component wholly to the unique chunk containing its deterministic bbox center.
-	if ( opts.hlodFromNear && lodLevel >= 1 ) {
+	if ( hlodRemeshActive ) {
 		const float chunkMinX = cwX, chunkMaxX = cwX + float( dim ) * 4096.0f;
 		const float chunkMinY = cwY, chunkMaxY = cwY + float( dim ) * 4096.0f;
 		constexpr float kBorderMargin = 512.0f;
@@ -5153,7 +5162,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	// pre-remesh .BTO and stamp N-1 instances with shared atlas UVs & rotated world TBN (0 extra draw calls!).
 	QHash<QString, int> protoPreCount;
 	QHash<QString, int> protoKeyToIdx;
-	const bool wantProtoInst = ( opts.hlodFromNear && lodLevel >= 1 && protoGroupsOut != nullptr );
+	const bool wantProtoInst = ( hlodRemeshActive && protoGroupsOut != nullptr );
 	if ( wantProtoInst ) {
 		for ( const LodPlacement & r : placements ) {
 			const EsmLodBase & b = world.lodBase( r.base );
@@ -5425,7 +5434,16 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 						|| mlSl.contains( QLatin1String( "fence" ) )
 						|| mlSl.contains( QLatin1String( "railing" ) ) )
 					&& ( localMaxDist * r.scale >= ( ( dim <= 4 ) ? 96.0f : 192.0f ) );
-				const bool isStructuralShell = isProminentFence
+				const bool isLatticeLandmark = mlSl.contains( QLatin1String( "pylon" ) )
+					|| mlSl.contains( QLatin1String( "radiotower" ) )
+					|| mlSl.contains( QLatin1String( "relaytower" ) )
+					|| mlSl.contains( QLatin1String( "crane" ) )
+					|| mlSl.contains( QLatin1String( "gantry" ) )
+					|| mlSl.contains( QLatin1String( "transmission" ) )
+					|| mlSl.contains( QLatin1String( "celltower" ) )
+					|| mlSl.contains( QLatin1String( "truss" ) )
+					|| mlSl.contains( QLatin1String( "scaffold" ) );
+				const bool isStructuralShell = isProminentFence || isLatticeLandmark
 					|| mlSl.contains( QLatin1String( "\\shell\\" ) )
 					|| mlSl.contains( QLatin1String( "corner" ) )
 					|| mlSl.contains( QLatin1String( "brickcor" ) )

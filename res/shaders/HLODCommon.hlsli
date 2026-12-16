@@ -133,4 +133,91 @@ float LodhEmissiveDuskCurve(float a_adaptedLum, bool a_exposureValid)
     return lerp(1.35f, 0.45f, day);
 }
 
+// Wave 158B (#11): Perceptual HDR emissive decode (exact inverse of baker sqrt(clamp(linearEmis / 4.0, 0, 1))).
+float3 LodhDecodeEmissive(float3 a_encEmis)
+{
+    const float3 e = saturate(a_encEmis);
+    return e * e * 4.0f;
+}
+
+// Wave 158 (#19): Procedural world-space macro-class micro-detail (zero extra texture binds).
+// a_macroClass: 0 = masonry/arch, 1 = wood, 2 = metal, 3 = rock (packed in LodhVertex::pad[0] bits [0..1]).
+// a_fade: distance weight in [0..1] (1 near LOD4/8, 0 past ~48k units so distant LOD16/32 never shimmers).
+float LodhHash31(float3 a_p)
+{
+    float3 p3 = frac(a_p * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float LodhValueNoise3(float3 a_p)
+{
+    const float3 i = floor(a_p);
+    const float3 f = frac(a_p);
+    const float3 u = f * f * (3.0f - 2.0f * f);
+    const float n000 = LodhHash31(i + float3(0.0f, 0.0f, 0.0f));
+    const float n100 = LodhHash31(i + float3(1.0f, 0.0f, 0.0f));
+    const float n010 = LodhHash31(i + float3(0.0f, 1.0f, 0.0f));
+    const float n110 = LodhHash31(i + float3(1.0f, 1.0f, 0.0f));
+    const float n001 = LodhHash31(i + float3(0.0f, 0.0f, 1.0f));
+    const float n101 = LodhHash31(i + float3(1.0f, 0.0f, 1.0f));
+    const float n011 = LodhHash31(i + float3(0.0f, 1.0f, 1.0f));
+    const float n111 = LodhHash31(i + float3(1.0f, 1.0f, 1.0f));
+    return lerp(
+        lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y),
+        lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y),
+        u.z);
+}
+
+void LodhApplyMacroDetail(
+    float3 a_worldPos,
+    uint a_macroClass,
+    float a_fade,
+    inout float3 a_worldSurfN,
+    inout float a_roughness)
+{
+    if (a_fade <= 1.0e-3f)
+    {
+        return;
+    }
+    // World-space frequency and amplitude tuned per FO4 architectural/terrain surface class.
+    float freq = 0.035f;      // masonry/arch (~28u)
+    float roughAmp = 0.045f;
+    float nrmAmp = 0.040f;
+    float3 aniso = float3(1.0f, 1.0f, 1.25f);
+    if (a_macroClass == 1u)
+    {
+        // Wood planks / siding: horizontal grain bias
+        freq = 0.045f;
+        roughAmp = 0.040f;
+        nrmAmp = 0.035f;
+        aniso = float3(0.65f, 0.65f, 2.2f);
+    }
+    else if (a_macroClass == 2u)
+    {
+        // Painted / weathered metal: subtle panel roughness break-up, minimal normal noise
+        freq = 0.025f;
+        roughAmp = 0.055f;
+        nrmAmp = 0.018f;
+        aniso = float3(1.0f, 1.0f, 1.0f);
+    }
+    else if (a_macroClass == 3u)
+    {
+        // Rock / cliff strata: stronger macro-normal grain
+        freq = 0.022f;
+        roughAmp = 0.050f;
+        nrmAmp = 0.065f;
+        aniso = float3(0.9f, 0.9f, 1.6f);
+    }
+
+    const float3 p = a_worldPos * (freq * aniso);
+    const float n0 = LodhValueNoise3(p);
+    const float nx = LodhValueNoise3(p + float3(0.35f, 0.0f, 0.0f)) - n0;
+    const float ny = LodhValueNoise3(p + float3(0.0f, 0.35f, 0.0f)) - n0;
+    const float nz = LodhValueNoise3(p + float3(0.0f, 0.0f, 0.35f)) - n0;
+
+    a_roughness = saturate(a_roughness + (n0 * 2.0f - 1.0f) * roughAmp * a_fade);
+    a_worldSurfN = LodhSafeNormalize(a_worldSurfN + float3(nx, ny, nz) * (nrmAmp * a_fade), a_worldSurfN);
+}
+
 #endif // F4FS_HLOD_COMMON_HLSLI

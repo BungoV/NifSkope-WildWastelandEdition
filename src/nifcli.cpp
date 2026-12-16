@@ -4790,51 +4790,72 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			qint64 msPassMem = 0;
 			StageTimer stMem( &msPassMem, "stage chunk pass" );   // lane BAKEMEM1: memory line only
 			QString passErr;
-			const bool passOk = lodgenRunChunkPass( jobs, pass,
-				[&]( const LodgenChunkOutcome & r ) {
-					lodgenIncrementalNoteRetired( inc, pass, r );
-					if ( lodgenMemLogOn() )	// lane BAKESPEED1: per-chunk retire time
-						lodgenMemNote( QStringLiteral( "chunk retired %1 dim %2 (%3,%4)" ).arg( r.index ).arg( r.dim ).arg( r.cx ).arg( r.cy ) );
-					if ( !r.btoBuilt )
-						retiredBto.insert( lodgenIncrementalChunkKey( inc, r.dim, r.cx, r.cy ), QString() );
-					else if ( r.btoSaved )
-						retiredBto.insert( lodgenIncrementalChunkKey( inc, r.dim, r.cx, r.cy ), r.btoPath );
-					if ( pass.wantBtr ) {
-						if ( !r.btrBuilt ) {
-							if ( r.btrNoLand )
-								skipped++;
-							else {
-								err() << "chunk (" << r.cx << "," << r.cy << "): "
-									  << r.btrError << Qt::endl;
-								failed++;
-							}
-						} else if ( !r.btrSaved ) {
-							err() << "chunk (" << r.cx << "," << r.cy << "): save failed" << Qt::endl;
-							failed++;
-						} else {
-							done++;
-							out() << "[" << done << "] "
-								  << QFileInfo( r.btrPath ).fileName() << Qt::endl;
-							out().flush();
-							if ( !r.texError.isEmpty() )
-								err() << "texture bake (" << r.cx << "," << r.cy << "): "
-									  << r.texError << Qt::endl;
-						}
-					}
-					if ( r.btoBuilt ) {
-						if ( r.btoSaved ) {
-							done++;
-							writtenBto.append( r.btoPath );
-							out() << "[" << done << "] "
-								  << QFileInfo( r.btoPath ).fileName() << Qt::endl;
-							out().flush();
-						} else {
-							err() << "objects (" << r.cx << "," << r.cy << "): save failed" << Qt::endl;
+			auto retireJob = [&]( const LodgenChunkOutcome & r ) {
+				lodgenIncrementalNoteRetired( inc, pass, r );
+				if ( lodgenMemLogOn() )	// lane BAKESPEED1: per-chunk retire time
+					lodgenMemNote( QStringLiteral( "chunk retired %1 dim %2 (%3,%4)" ).arg( r.index ).arg( r.dim ).arg( r.cx ).arg( r.cy ) );
+				if ( !r.btoBuilt )
+					retiredBto.insert( lodgenIncrementalChunkKey( inc, r.dim, r.cx, r.cy ), QString() );
+				else if ( r.btoSaved )
+					retiredBto.insert( lodgenIncrementalChunkKey( inc, r.dim, r.cx, r.cy ), r.btoPath );
+				if ( pass.wantBtr ) {
+					if ( !r.btrBuilt ) {
+						if ( r.btrNoLand )
+							skipped++;
+						else {
+							err() << "chunk (" << r.cx << "," << r.cy << "): "
+								  << r.btrError << Qt::endl;
 							failed++;
 						}
+					} else if ( !r.btrSaved ) {
+						err() << "chunk (" << r.cx << "," << r.cy << "): save failed" << Qt::endl;
+						failed++;
+					} else {
+						done++;
+						out() << "[" << done << "] "
+							  << QFileInfo( r.btrPath ).fileName() << Qt::endl;
+						out().flush();
+						if ( !r.texError.isEmpty() )
+							err() << "texture bake (" << r.cx << "," << r.cy << "): "
+								  << r.texError << Qt::endl;
 					}
-				},
-				std::function<bool()>(), &msMeshes, &msTextures, &passErr );
+				}
+				if ( r.btoBuilt ) {
+					if ( r.btoSaved ) {
+						done++;
+						writtenBto.append( r.btoPath );
+						out() << "[" << done << "] "
+							  << QFileInfo( r.btoPath ).fileName() << Qt::endl;
+						out().flush();
+					} else {
+						err() << "objects (" << r.cx << "," << r.cy << "): save failed" << Qt::endl;
+						failed++;
+					}
+				}
+			};
+			bool passOk = true;
+			if ( gLgHlodLadder || gLgHlodLadder4 ) {
+				// Wave 158: Execute HLOD ladder tiers strictly bottom-up (4 -> 8 -> 16 -> 32) with a tier barrier
+				// so dim=16/32 chunks cascade directly from their finished child .lodh files on disk!
+				const QVector<int> tierOrder = gLgHlodLadder4
+					? QVector<int>{ 4, 8, 16, 32 } : QVector<int>{ 8, 16, 32 };
+				for ( int td : tierOrder ) {
+					QVector<LodgenChunkJob> tierJobs;
+					for ( const LodgenChunkJob & j : jobs ) {
+						if ( j.dim == td )
+							tierJobs.append( j );
+					}
+					if ( tierJobs.isEmpty() )
+						continue;
+					passOk = lodgenRunChunkPass( tierJobs, pass, retireJob,
+						std::function<bool()>(), &msMeshes, &msTextures, &passErr );
+					if ( !passOk )
+						break;
+				}
+			} else {
+				passOk = lodgenRunChunkPass( jobs, pass, retireJob,
+					std::function<bool()>(), &msMeshes, &msTextures, &passErr );
+			}
 			if ( !passOk ) {
 				err() << "error: " << passErr << Qt::endl;
 				return 1;
