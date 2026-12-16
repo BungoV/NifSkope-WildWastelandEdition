@@ -8,6 +8,7 @@
 #include "cellworldanim.h"
 #include "features/water/oceanspectrum.h"
 #include "features/vkframe/vkpresent.h"
+#include "features/vkframe/vkobjmesh.h"
 #include "gl/glscene.h"
 #include "gl/renderer.h"
 
@@ -39,7 +40,10 @@ struct OceanGpu
 	std::uintptr_t vKey = 0;
 	GLuint vh0 = 0, vq = 0, vArr[2][3] = {};
 	double vU = -1.0, vSwell = -1.0;
-	bool vOn = false, vRefused = false;
+	bool vOn = false, vRefused = false, vBuilt = false;
+	float vBuiltPhase = -1.0f;
+	double vBuiltU = -1.0, vBuiltSwell = -1.0;
+	std::uint64_t vBuiltGen = 0;
 	int vRead = 0, vWrote = 0;
 };
 
@@ -170,6 +174,7 @@ void oceanShareDrop( OceanGpu & g )
 	g.vh0 = g.vq = 0;
 	std::memset( g.vArr, 0, sizeof( g.vArr ) );
 	g.vOn = false;
+	g.vBuilt = false;
 	g.vU = g.vSwell = -1.0;
 }
 
@@ -381,6 +386,7 @@ void wwCellOceanPass( Scene * scene, bool cellPasses )
 				ok = WwVkPresent::sharedTargetNative( g.vKey + 2 + std::uintptr_t( k ), 2, WwOcean::kN, WwOcean::kN,
 					WwOcean::kTiles, fm[k], why, kLevels );
 			g.vU = g.vSwell = -1.0;
+			g.vBuilt = false;
 		}
 		if ( ok && ( g.vU != s.U || g.vSwell != s.swell ) ) {
 			WwOcean::params( s.U, s.swell, s.P );
@@ -395,16 +401,33 @@ void wwCellOceanPass( Scene * scene, bool cellPasses )
 			if ( ok ) {
 				g.vU = s.U;
 				g.vSwell = s.swell;
+				g.vBuilt = false;
 			}
 		}
 		bool onVk = false;
 		if ( ok ) {
 			const double phase = wwCellWorldAnimOn() ? std::fmod( wwCellWorldSeconds(), WwOcean::kLoop ) / WwOcean::kLoop : 0.0;
-			float dk[WwOcean::kTiles];
-			for ( int t = 0; t < WwOcean::kTiles; t++ )
-				dk[t] = float( 2.0 * WwOcean::kPi / WwOcean::set( t / 3 ).L[t % 3] );
-			const std::uintptr_t keys[5] = { g.vKey, g.vKey + 1, g.vKey + 2, g.vKey + 3, g.vKey + 4 };
-			onVk = oceanVk( g, keys, float( phase ), dk, why );
+			const float phaseF = float( phase );
+			const std::uint64_t curGen = WwVkPresent::directCacheGen();
+			if ( g.vBuilt && g.vOn && g.vBuiltGen == curGen && g.vBuiltPhase == phaseF
+				&& g.vBuiltU == s.U && g.vBuiltSwell == s.swell ) {
+				onVk = true;
+			} else {
+				float dk[WwOcean::kTiles];
+				for ( int t = 0; t < WwOcean::kTiles; t++ )
+					dk[t] = float( 2.0 * WwOcean::kPi / WwOcean::set( t / 3 ).L[t % 3] );
+				const std::uintptr_t keys[5] = { g.vKey, g.vKey + 1, g.vKey + 2, g.vKey + 3, g.vKey + 4 };
+				onVk = oceanVk( g, keys, phaseF, dk, why );
+				if ( onVk ) {
+					g.vBuilt = true;
+					g.vBuiltGen = curGen;
+					g.vBuiltPhase = phaseF;
+					g.vBuiltU = s.U;
+					g.vBuiltSwell = s.swell;
+				} else {
+					g.vBuilt = false;
+				}
+			}
 		}
 		g.vOn = onVk;
 		g.vRead = 0;

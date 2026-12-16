@@ -72,6 +72,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "gl/cellgrass.h"	// lane GRASSMB1: the grass wind's clock
 #include "features/far-lod/impostorchunk.h"
 #include "features/far-lod/cellfarlod.h"		// the far field's planes, sway and cards
+#include "features/far-lod/lodpreview.h"		// Wave 151B: FarLOD ring-hide filter for Pure-Vulkan pick
 #include "features/water/cellwater.h"	// far water held until its dry mask's lookup lands
 #include "features/water/endlesssea.h"	// lane FARSEA1: the endless sea follows the camera; the far plane reaches its rim
 #include "features/far-ground/landlodspec.h"		// the land-LOD blend centre's glide
@@ -4671,6 +4672,37 @@ void GLView::paintGL()
 			}
 		}
 
+		// Wave 151B: automated Pure-Vulkan pick smoke hook (WW_PICK_CHECK=center or x,y)
+		{
+			WW_SWITCH_STATIC( QString, wwPickCheck, wwEnvStr( "WW_PICK_CHECK" ).trimmed() );
+			static bool wwPickCheckDone = false;
+			if ( !wwPickCheck.isEmpty() && !wwPickCheckDone && wwPaintCounter >= 5 && model
+				&& ( !cellStreamOn( model ) || !cellStreamBusy( model ) ) ) [[unlikely]] {
+				double px = width() * 0.5, py = height() * 0.5;
+				if ( wwPickCheck.compare( QLatin1StringView( "center" ), Qt::CaseInsensitive ) != 0 ) {
+					const QStringList parts = wwPickCheck.split( QLatin1Char( ',' ), Qt::SkipEmptyParts );
+					if ( parts.size() == 2 ) {
+						bool okX = false, okY = false;
+						const double vx = parts[0].trimmed().toDouble( &okX );
+						const double vy = parts[1].trimmed().toDouble( &okY );
+						if ( okX && okY ) {
+							px = vx;
+							py = vy;
+						}
+					}
+				}
+				wwPickCheckDone = true;
+				QTimer::singleShot( 0, this, [this, px, py]() {
+					const QModelIndex idx = indexAt( QPointF( px, py ), false );
+					const int blk = ( idx.isValid() && model ) ? model->getBlockNumber( model->getBlockIndex( idx ) ) : -1;
+					const QString nm = ( blk >= 0 && model ) ? model->get<QString>( model->getBlockIndex( blk ), "Name" ) : QString();
+					std::fprintf( stderr, "vk pickcheck: pos=(%.1f,%.1f) hit=%d block=%d name=%s\n",
+						px, py, idx.isValid() ? 1 : 0, blk, nm.toUtf8().constData() );
+					std::fflush( stderr );
+				} );
+			}
+		}
+
 		if ( postCompileRepaints > 0 ) {
 			postCompileRepaints--;
 			QTimer::singleShot( 16, this, [this]() { update(); } );
@@ -6259,7 +6291,7 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 
 	df << &Scene::drawShapes;
 
-	auto	prvContext = pushGLContext();
+	QOpenGLContext * prvContext = vkPureMode ? nullptr : pushGLContext();
 
 	// The pick render is its own render of the same scene, and it is what heals
 	// the line path, so it is worth capturing on its own.
@@ -6278,10 +6310,11 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 	QPointF	posScaled( pos );
 	posScaled *= p;
 
+	const bool allowTriMode = shiftModifier && ( !model || model->getBlockCount() <= 0x8000 );
 	int choose = -1, furn = -1;
 	bool vkPicked = false;
 	if ( vkPureMode && !glCtx ) {
-		// Wave 150C.2: pure-Vulkan zero-GL picking (no pushGLContext / no scene->renderer)
+		// Wave 151B: pure-Vulkan zero-GL picking with full Cell View filters + cursor-ray bounds cull
 		if ( hp > 0 )
 			aspect = GLdouble( wp ) / GLdouble( hp );
 		const bool isPersp = ( perspectiveMode || view == ViewWalk || wwPathActive );
@@ -6292,16 +6325,60 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 		const int py = int( posScaled.y() + 0.5 );
 		if ( WwVkPresent::pickBegin( wp, hp, px, py, pickWhy ) ) {
 			const bool selVert = scene->isSelModeVertex();
-			for ( int si = 0; si < scene->shapes.size(); si++ ) {
-				const Shape * sh = scene->shapes[si];
+			const bool showMarkers = scene->hasOption( Scene::ShowMarkers );
+			const bool fakeAirHidden = wwFakeAirHidden();
+			const float ndcX = 2.0f * ( float( px ) + 0.5f ) / float( std::max( wp, 1 ) ) - 1.0f;
+			const float ndcY = 1.0f - 2.0f * ( float( py ) + 0.5f ) / float( std::max( hp, 1 ) );
+			const float padX = 24.0f / float( std::max( wp, 1 ) );
+			const float padY = 24.0f / float( std::max( hp, 1 ) );
+			const float * pmData = projMat.data();
+			const float p00 = std::fabs( pmData[0] );
+			const float p11 = std::fabs( pmData[5] );
+			std::vector<std::uint32_t> cullRanges;
+			auto sphereHitsCursor = [&]( const Shape * sh ) -> bool {
+				const BoundSphere bs = sh->bounds();
+				if ( bs.radius <= 0.0f || !std::isfinite( bs.radius ) )
+					return true;
+				const Transform vt = sh->viewTrans();
+				const Vector3 vc = vt * bs.center;
+				const float rView = bs.radius * std::fabs( vt.scale ) * 1.05f;
+				const float cx = pmData[0] * vc[0] + pmData[4] * vc[1] + pmData[8] * vc[2] + pmData[12];
+				const float cy = pmData[1] * vc[0] + pmData[5] * vc[1] + pmData[9] * vc[2] + pmData[13];
+				const float cw = pmData[3] * vc[0] + pmData[7] * vc[1] + pmData[11] * vc[2] + pmData[15];
+				if ( !std::isfinite( cw ) || cw <= rView * 1.5f )
+					return true;
+				const float invW = 1.0f / cw;
+				const float denom = std::max( cw - rView, 1e-4f );
+				const float rx = ( p00 * rView ) / denom + padX;
+				const float ry = ( p11 * rView ) / denom + padY;
+				return std::fabs( ndcX - cx * invW ) <= rx && std::fabs( ndcY - cy * invW ) <= ry;
+			};
+			auto submitShape = [&]( const Shape * sh ) {
 				if ( !sh || sh->isHidden() || sh->verts.isEmpty() )
-					continue;
+					return;
+				const QString & nm = sh->getName();
+				if ( !showMarkers && nm.contains( QLatin1StringView( "EditorMarker" ) ) )
+					return;
+				if ( fakeAirHidden && nm.contains( QLatin1StringView( "FakeAir " ) ) )
+					return;
+				if ( nm.startsWith( QLatin1StringView( "FarLOD " ) ) && LodPreview::ringHides( nm ) )
+					return;
+				if ( wwCellWaterHeld( scene, sh->id() ) )
+					return;
+				cullRanges.clear();
+				if ( wwCellCullCamera( scene, const_cast<Shape *>( sh ), sh->id(), std::int64_t( sh->triangles.size() ), cullRanges ) && cullRanges.empty() )
+					return;
+				if ( !sphereHitsCursor( sh ) )
+					return;
 				const Matrix4 mvp = projMat * sh->viewTrans().toMatrix4();
 				WwVkPresent::PickMesh pm;
 				pm.verts = reinterpret_cast<const float *>( sh->verts.constData() );
 				pm.vertCount = std::size_t( sh->verts.size() );
 				std::memcpy( pm.mvp, mvp.data(), sizeof( float ) * 16 );
 				if ( selVert ) {
+					const int si = scene->shapes.indexOf( const_cast<Shape *>( sh ) );
+					if ( si < 0 || si > 0xFFFF )
+						return;
 					pm.points = true;
 					pm.triMode = true;
 					pm.pointSize = 6.0f;
@@ -6311,9 +6388,26 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 					pm.idx = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
 					pm.indexCount = std::size_t( sh->triangles.size() ) * 3;
 					pm.baseId = std::uint32_t( sh->id() );
-					pm.triMode = shiftModifier;
+					pm.triMode = allowTriMode && sh->id() >= 0 && sh->id() <= 0x7FFF;
 					WwVkPresent::pickDraw( pm );
 				}
+			};
+			if ( !scene->roots.list().isEmpty() ) {
+				auto walkPick = [&]( auto && self, const Node * node ) -> void {
+					if ( !node || node->isHidden() )
+						return;
+					if ( const auto * sh = dynamic_cast<const Shape *>( node ) ) {
+						submitShape( sh );
+						return;
+					}
+					for ( const Node * child : node->getChildren().list() )
+						self( self, child );
+				};
+				for ( const Node * root : scene->roots.list() )
+					walkPick( walkPick, root );
+			} else {
+				for ( const Shape * sh : scene->shapes )
+					submitShape( sh );
 			}
 			if ( scene->hasOption( Scene::ShowNodes ) && !selVert ) {
 				for ( const Node * nd : scene->nodes.list() ) {
@@ -6407,7 +6501,8 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 			choose = ::indexAt( model, scene, df, posScaled, /*out*/ furn, shiftModifier );
 	}
 
-	popGLContext( prvContext );
+	if ( !vkPureMode )
+		popGLContext( prvContext );
 
 	QModelIndex chooseIndex;
 
@@ -6421,8 +6516,9 @@ QModelIndex GLView::indexAt( const QPointF & pos, bool shiftModifier )
 			chooseIndex = shape->vertexAt( vert );
 	} else if ( choose >= 0 ) {
 		// Block Index
-		chooseIndex = model->getBlockIndex( !shiftModifier ? choose : ( choose & 0x7FFF ) );
-		if ( shiftModifier ) {
+		const bool decodeTri = vkPicked ? allowTriMode : shiftModifier;
+		chooseIndex = model->getBlockIndex( !decodeTri ? choose : ( choose & 0x7FFF ) );
+		if ( decodeTri ) {
 			// Triangle
 			if ( auto node = scene->getNode( scene->nifModel, chooseIndex ); node ) {
 				if ( auto shape = dynamic_cast< Shape * >( node ); shape ) {

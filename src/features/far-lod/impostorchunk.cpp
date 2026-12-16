@@ -14,6 +14,7 @@ BSD License - see nifskope.h
 
 #include "gl/glscene.h"
 #include "gl/renderer.h"
+#include "features/vkframe/vkpresent.h"	// Wave 151C: viewIsNative() for native stationary-camera far-card cache
 #include "lodgen.h"
 #include "model/nifmodel.h"
 
@@ -28,6 +29,7 @@ BSD License - see nifskope.h
 #include <QTextStream>
 
 #include <cmath>
+#include <cstring>
 
 // See impostorchunk.h for what this is and why it ships OFF:
 // THE MANIFEST IS PARSED HERE IN ONE PASS, not by calling `impostorReadManifest` and then reading the file a
@@ -536,6 +538,29 @@ quint64 wwGlPaintCount();	// glview.cpp
 void wwFarSheetRootsTake( int & sets, int & walks, double & walkMs, double & addMs );
 void wwFarSheetsIdle();
 
+struct NativeFarCardCache
+{
+	bool valid = false;
+	const void * nifModel = nullptr;
+	float viewT[3] = {}, viewR[9] = {}, viewScale = 0.0f;
+	float projCore[6] = {};	// unjittered pm[0][0], pm[1][1], pm[2][2], pm[2][3], pm[3][2], pm[3][3]
+	bool hasPm = false;
+	float shift[3] = {};
+	int forcedStep = -2;
+	bool lodTint = false, cull = false;
+	quint64 farGen = 0, hideGen = 0, previewGen = 0;
+	int placedCount = 0, setsCount = 0;
+	float swayAmplitude = 0.0f, swayPhase = 0.0f;
+	int bandFlat = 0, bandOct = 0, bandFade = 0;
+	QVector<ImpostorDraw::InstCard> instCards;
+};
+
+NativeFarCardCache & nativeFarCardCache()
+{
+	static NativeFarCardCache c;
+	return c;
+}
+
 int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt )
 {
 	CellFarState & F = farSt();
@@ -563,16 +588,59 @@ int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt
 		CellFarHide::ladderClear();
 		sinceCommit.invalidate();
 		sinceCast.invalidate();
+		nativeFarCardCache().valid = false;
 	}
 	CellFarHide::ladderFadesBegin( fadeFrame );
 	const FloatVector4 * activePm = scene ? scene->activeProjection() : nullptr;
 	const bool ladderPersp = activePm && activePm[3][3] != 1.0f;
 	const float p11 = ladderPersp ? activePm[1][1] : 0.0f;	// pm[column][row]
+	const int forcedStep = LodPreview::force();	// lane PERFLOAD1 P8: the preview's level (-1 = the ladder)
+	const bool lodTint = LodPreview::tint();
+	const bool cullFlag = wwEnv( "WW_CELL_FARLOD_RED" ) != "nocardcull" && activePm && activePm[3][3] != 1.0f;
+	const bool nativeView = WwVkPresent::viewIsNative();
+	const float curProjCore[6] = {
+		activePm ? activePm[0][0] : 0.0f, activePm ? activePm[1][1] : 0.0f,
+		activePm ? activePm[2][2] : 0.0f, activePm ? activePm[2][3] : 0.0f,
+		activePm ? activePm[3][2] : 0.0f, activePm ? activePm[3][3] : 0.0f
+	};
+	if ( nativeView && s.sheetsRegistered && opt.cellLit && ImpostorDraw::instancedOn( scene )
+		&& !CellFarHide::ladderDirty() && !CellFarHide::castDirty() ) {
+		NativeFarCardCache & nc = nativeFarCardCache();
+		if ( nc.valid && nc.nifModel == scene->nifModel
+			&& nc.viewScale == scene->view.scale
+			&& nc.viewT[0] == scene->view.translation[0] && nc.viewT[1] == scene->view.translation[1] && nc.viewT[2] == scene->view.translation[2]
+			&& std::memcmp( nc.viewR, scene->view.rotation.data(), sizeof( nc.viewR ) ) == 0
+			&& nc.hasPm == ( activePm != nullptr )
+			&& std::memcmp( nc.projCore, curProjCore, sizeof( curProjCore ) ) == 0
+			&& nc.shift[0] == F.shift[0] && nc.shift[1] == F.shift[1] && nc.shift[2] == F.shift[2]
+			&& nc.forcedStep == forcedStep && nc.lodTint == lodTint && nc.cull == cullFlag
+			&& nc.farGen == farGen() && nc.hideGen == cardHide().gen && nc.previewGen == LodPreview::gen()
+			&& nc.placedCount == s.placed.size() && nc.setsCount == s.sets.size()
+			&& nc.swayAmplitude == opt.swayAmplitude ) {
+			if ( opt.swayAmplitude != 0.0f && nc.swayPhase != opt.swayPhase ) {
+				for ( ImpostorDraw::InstCard & c : nc.instCards )
+					c.swayPhase = opt.swayPhase + c.swayOff;
+				nc.swayPhase = opt.swayPhase;
+			}
+			int drawn = 0;
+			if ( !nc.instCards.isEmpty() ) {
+				ImpostorDraw::Options io = opt;
+				if ( lodTint )
+					LodPreview::tintColour( TreeLadder::Impostor, io.lodTint );
+				ImpostorDraw::InstStats ist;
+				if ( ImpostorDraw::drawCardsInstanced( scene, nc.instCards, io, farGen(), &ist ) )
+					drawn = ist.drawn;
+			}
+			if ( lodTint )
+				LodPreview::noteCards( nc.bandFlat, nc.bandOct, nc.bandFade );
+			wwFarSheetsIdle();
+			return drawn;
+		}
+	}
 	static const TreeLadder::Thresholds ladderThr;
 	int atStep[TreeLadder::Steps] = {};
 	int ladderTrees = 0, ladderRows = 0, ladderFades = 0, ladderCards = 0, ladderCardsFading = 0;
 	int ladderHeld = 0, ladderGoing = 0, ladderMeshCast = 0;	// round 2: fades held for a commit, rows dithering out
-	const int forcedStep = LodPreview::force();	// lane PERFLOAD1 P8: the preview's level (-1 = the ladder)
 	int ladderNearest = 0;
 	if ( p11 > 0.0f ) {
 		for ( int i = 0; i < s.placed.size(); i++ ) {
@@ -646,7 +714,6 @@ int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt
 			.arg( atStep[0] ).arg( atStep[1] ).arg( atStep[2] ).arg( atStep[3] ).arg( atStep[4] ).arg( atStep[5] )
 			.arg( ladderNearest );
 	}
-	const bool lodTint = LodPreview::tint();
 	if ( !s.sheetsRegistered ) {
 		const qint64 t0 = wwSlow.nsecsElapsed();
 		s.sheetsRegistered = true;
@@ -762,12 +829,15 @@ int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt
 			firstWhy = QFileInfo( s.sets.at( p.setIndex ).lodmPath ).fileName() + QStringLiteral( ": " ) + why;
 	}
 	ImpostorDraw::batchEnd( scene );
+	const int nonInstDrawn = drawn;
 	ImpostorDraw::InstStats ist;
+	bool instDrew = false;
 	if ( !instCards.isEmpty() ) {
 		ImpostorDraw::Options io = opt;
 		if ( lodTint )	// P8
 			LodPreview::tintColour( TreeLadder::Impostor, io.lodTint );
 		if ( ImpostorDraw::drawCardsInstanced( scene, instCards, io, farGen(), &ist ) ) {
+			instDrew = true;
 			drawn += ist.drawn;
 			if ( ist.refused && !refused )
 				firstWhy = ist.firstWhy;
@@ -786,6 +856,38 @@ int ImpostorChunk::drawCellFar( Scene * scene, const ImpostorDraw::Options & opt
 			}
 			ImpostorDraw::batchEnd( scene );
 			ist.sets = -1;
+		}
+	}
+	if ( nativeView ) {
+		NativeFarCardCache & nc = nativeFarCardCache();
+		if ( s.sheetsRegistered && inst && ladderFades == 0 && ladderHeld == 0 && ladderGoing == 0
+			&& nonInstDrawn == 0 && refused == 0 && ( instCards.isEmpty() || instDrew ) ) {
+			nc.nifModel = scene->nifModel;
+			nc.viewScale = scene->view.scale;
+			nc.viewT[0] = scene->view.translation[0];
+			nc.viewT[1] = scene->view.translation[1];
+			nc.viewT[2] = scene->view.translation[2];
+			std::memcpy( nc.viewR, scene->view.rotation.data(), sizeof( nc.viewR ) );
+			nc.hasPm = ( activePm != nullptr );
+			std::memcpy( nc.projCore, curProjCore, sizeof( curProjCore ) );
+			nc.shift[0] = F.shift[0]; nc.shift[1] = F.shift[1]; nc.shift[2] = F.shift[2];
+			nc.forcedStep = forcedStep;
+			nc.lodTint = lodTint;
+			nc.cull = cullFlag;
+			nc.farGen = farGen();
+			nc.hideGen = cardHide().gen;
+			nc.previewGen = LodPreview::gen();
+			nc.placedCount = s.placed.size();
+			nc.setsCount = s.sets.size();
+			nc.swayAmplitude = opt.swayAmplitude;
+			nc.swayPhase = opt.swayPhase;
+			nc.bandFlat = bandFlat;
+			nc.bandOct = bandOct;
+			nc.bandFade = bandFade;
+			nc.instCards = instCards;
+			nc.valid = true;
+		} else {
+			nc.valid = false;
 		}
 	}
 	if ( lodTint )

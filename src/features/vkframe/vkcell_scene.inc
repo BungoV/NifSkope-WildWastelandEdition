@@ -1,4 +1,4 @@
-/* Wave 150D.2 / 150D.4: Pure-Vulkan 1.2 Cell View Scene, G-Buffer & Full Pipeline Orchestrator (zero OpenGL, zero QOpenGLContext).
+/* Wave 150D.2 / 150D.4 / 151B: Pure-Vulkan 1.2 Cell View Scene, G-Buffer & Full Pipeline Orchestrator (zero OpenGL, zero QOpenGLContext).
  * Included into src/glview.cpp right after features/vkframe/vkdirect_scene.inc. */
 #include "features/vkframe/vkcell_scene.h"
 #include "features/vkframe/vkobjmesh.h"
@@ -53,6 +53,9 @@
 #include "model/nifmodel.h"
 
 #include <algorithm>
+#include <array>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -75,22 +78,600 @@ CellSceneCtx & cellSceneCtx()
 	return s;
 }
 
-const DirectTwinLayout & cellLayoutForTwin( int twin, bool rt )
+// ============================================================================
+// Wave 151B Lane 2: Pre-Resolved Integer-Offset Uniform Layout (0 string lookups/draw)
+// ============================================================================
+
+struct CellLooseSlot
 {
-	static std::unordered_map<int, DirectTwinLayout> cache;
+	std::uint32_t off = UINT32_MAX;
+	std::uint32_t stride = 0u;
+	std::uint32_t matStride = 0u;
+	bool valid() const { return off != UINT32_MAX; }
+};
+
+inline void putFloat( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, float v )
+{
+	if ( s.off != UINT32_MAX && s.off + 4u <= buf.size() )
+		std::memcpy( buf.data() + s.off, &v, 4u );
+}
+
+inline void putInt( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, std::int32_t v )
+{
+	if ( s.off != UINT32_MAX && s.off + 4u <= buf.size() )
+		std::memcpy( buf.data() + s.off, &v, 4u );
+}
+
+inline void putBool( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, bool v )
+{
+	putInt( buf, s, v ? 1 : 0 );
+}
+
+inline void putVec2( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, float x, float y )
+{
+	if ( s.off != UINT32_MAX && s.off + 8u <= buf.size() ) {
+		const float v[2] = { x, y };
+		std::memcpy( buf.data() + s.off, v, 8u );
+	}
+}
+
+inline void putVec3( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, float x, float y, float z )
+{
+	if ( s.off != UINT32_MAX && s.off + 12u <= buf.size() ) {
+		const float v[3] = { x, y, z };
+		std::memcpy( buf.data() + s.off, v, 12u );
+	}
+}
+
+inline void putVec4( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, float x, float y, float z, float w )
+{
+	if ( s.off != UINT32_MAX && s.off + 16u <= buf.size() ) {
+		const float v[4] = { x, y, z, w };
+		std::memcpy( buf.data() + s.off, v, 16u );
+	}
+}
+
+inline void putVec4Arr( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, int idx,
+	float x, float y, float z, float w )
+{
+	if ( s.off == UINT32_MAX )
+		return;
+	const std::uint32_t elemStride = s.stride >= 16u ? s.stride : 16u;
+	const std::uint32_t off = s.off + std::uint32_t( idx ) * elemStride;
+	if ( off + 16u <= buf.size() ) {
+		const float v[4] = { x, y, z, w };
+		std::memcpy( buf.data() + off, v, 16u );
+	}
+}
+
+inline void putMat3( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, const Matrix & mat )
+{
+	if ( s.off == UINT32_MAX )
+		return;
+	const std::uint32_t colStride = s.matStride >= 12u ? s.matStride : 16u;
+	const float * d = mat.data();
+	for ( std::uint32_t c = 0u; c < 3u; c++ ) {
+		const std::uint32_t off = s.off + c * colStride;
+		if ( off + 12u <= buf.size() )
+			std::memcpy( buf.data() + off, d + c * 3u, 12u );
+	}
+}
+
+inline void putMat4( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, const Matrix4 & mat )
+{
+	if ( s.off == UINT32_MAX )
+		return;
+	const std::uint32_t colStride = s.matStride >= 16u ? s.matStride : 16u;
+	const float * d = mat.data();
+	for ( std::uint32_t c = 0u; c < 4u; c++ ) {
+		const std::uint32_t off = s.off + c * colStride;
+		if ( off + 16u <= buf.size() )
+			std::memcpy( buf.data() + off, d + c * 4u, 16u );
+	}
+}
+
+struct CellVsOff
+{
+	CellLooseSlot modelViewMatrix;
+	CellLooseSlot normalMatrix;
+	CellLooseSlot vertexColorOverride;
+	CellLooseSlot farSwayAmp;
+	CellLooseSlot farSwayTime;
+	CellLooseSlot farSwayBlock;
+	CellLooseSlot lodTreeAnim;
+};
+
+struct CellPsOff
+{
+	// Frame-global uniforms (stamped once per pass into template buffer)
+	CellLooseSlot fxDistScale;
+	CellLooseSlot cellRow;
+	CellLooseSlot fogView;
+	CellLooseSlot fogDistScale;
+	CellLooseSlot cellOn;
+	CellLooseSlot cellInterior;
+	CellLooseSlot cellHasDir;
+	CellLooseSlot cellHasDalc;
+	CellLooseSlot cellExtDalc;
+	CellLooseSlot cellDalc;
+	CellLooseSlot cellIsOn;
+	CellLooseSlot cellIsLinear;
+	CellLooseSlot cellIsLutOn;
+	CellLooseSlot cellIsVanCurve;
+	CellLooseSlot cellIsExposure;
+	CellLooseSlot cellIsE;
+	CellLooseSlot cellIsAdapted;
+	CellLooseSlot cellIsCine;
+	CellLooseSlot cellIsTint;
+	CellLooseSlot cellIsRed;
+	CellLooseSlot cellIsWbD;
+	CellLooseSlot cellSunScale;
+	CellLooseSlot cellSkyVis;
+	CellLooseSlot cellRed;
+	CellLooseSlot cellFxEmitK;
+	CellLooseSlot cellFxUnlitK;
+	CellLooseSlot cellLightPhys;
+	CellLooseSlot cellLightPhysB;
+	CellLooseSlot cellDirTo;
+	CellLooseSlot cellDirColor;
+	CellLooseSlot cellCenter;
+	CellLooseSlot cellLightCount;
+	CellLooseSlot cellClusterOn;
+	CellLooseSlot cellClusterDims;
+	CellLooseSlot cellClusterOrigin;
+	CellLooseSlot cellClusterDepth;
+	CellLooseSlot cellClusterLog;
+	CellLooseSlot cellClusterBase;
+	CellLooseSlot cellShadowOn;
+	CellLooseSlot cellShadowTexel;
+	CellLooseSlot ussOn;
+	CellLooseSlot ussCsmOn;
+	CellLooseSlot ussContactOn;
+	CellLooseSlot ussCloudOn;
+	CellLooseSlot cellAoOn;
+	CellLooseSlot cellAoRect;
+	CellLooseSlot cellAoEarly;
+	CellLooseSlot cellAoDecalOn;
+	CellLooseSlot cellAoDecalRect;
+	CellLooseSlot cellSsgiOn;
+	CellLooseSlot cellSsgiRect;
+	CellLooseSlot cellSsgiK;
+	CellLooseSlot cellSsgiRed;
+	CellLooseSlot cellSsrOn;
+	CellLooseSlot cellSsrRect;
+	CellLooseSlot cellSsrMat;
+	CellLooseSlot cellCtOn;
+	CellLooseSlot cellCtProj;
+	CellLooseSlot cellCtRect;
+	CellLooseSlot cellCtRed;
+	CellLooseSlot wwDecalGbufOn;
+	CellLooseSlot wwDecalGbufRect;
+	CellLooseSlot volRect;
+	CellLooseSlot fogOn;
+	CellLooseSlot fogUnit;
+	CellLooseSlot fogK;
+	CellLooseSlot fogSun;
+	CellLooseSlot fogSunColour;
+	CellLooseSlot volOn;
+	CellLooseSlot volFarClamp;
+	CellLooseSlot volSlices;
+	CellLooseSlot volFar;
+	CellLooseSlot volPack;
+	CellLooseSlot volPackDims;
+	CellLooseSlot volAirMed;
+	CellLooseSlot volAirLayer;
+	CellLooseSlot volAirGround;
+	CellLooseSlot volAirFlags;
+	CellLooseSlot volProbe;
+	CellLooseSlot volFogBlend;
+	CellLooseSlot atAp;
+	CellLooseSlot atApProj;
+	CellLooseSlot atApDouble;
+	CellLooseSlot atApSkyRule;
+	CellLooseSlot cellProbe;
+	CellLooseSlot cellProbeGain;
+
+	// Per-shape common uniforms
+	CellLooseSlot normalMatrix;
+	CellLooseSlot vertexColorOverride;
+	CellLooseSlot alphaFlags;
+	CellLooseSlot alphaThreshold;
+	CellLooseSlot doubleSided;
+	CellLooseSlot landSplat;
+	CellLooseSlot landSplatDbg;
+	CellLooseSlot wwMipBias;
+	CellLooseSlot wwMulDecal;
+	CellLooseSlot wwDecalPom;
+	CellLooseSlot wwDecalAngle;
+	CellLooseSlot wwDecalMapped;
+	CellLooseSlot uvScale;
+	CellLooseSlot uvOffset;
+	CellLooseSlot alpha;
+
+	// PBRM uniforms (twins 5, 6)
+	CellLooseSlot pbrFeatures;
+	CellLooseSlot pbrSpecV6;
+	CellLooseSlot pbrSpecWeight;
+	CellLooseSlot pbrF0;
+	CellLooseSlot pbrSpecTint;
+	CellLooseSlot pbrIorMax;
+	CellLooseSlot pbrDiffuseRoughness;
+	CellLooseSlot pbrBaseColor;
+	CellLooseSlot pbrOpacity;
+	CellLooseSlot pbrRoughness;
+	CellLooseSlot pbrMetallic;
+	CellLooseSlot pbrAo;
+	CellLooseSlot pbrNormalStrength;
+	CellLooseSlot hasHlodBentNormalBA;
+	CellLooseSlot pbrEmissiveColor;
+	CellLooseSlot pbrEmissiveIntensity;
+	CellLooseSlot pbrEmissiveMask;
+	CellLooseSlot pbrEmissiveMapColor;
+	CellLooseSlot pbrEmissiveMapMask;
+	CellLooseSlot pbrComposition;
+	CellLooseSlot pbrGlobalOpacity;
+	CellLooseSlot pbrAlphaThreshold;
+	CellLooseSlot pbrAlphaConst;
+	CellLooseSlot baseIsSrgbTex;
+	CellLooseSlot emissiveIsSrgbTex;
+	CellLooseSlot specIsSrgbTex;
+
+	// BSLighting uniforms (twins 2, 3)
+	CellLooseSlot hasModelSpaceNormals;
+	CellLooseSlot hasGlowMap;
+	CellLooseSlot hasEmit;
+	CellLooseSlot hasSoftlight;
+	CellLooseSlot hasBacklight;
+	CellLooseSlot hasRimlight;
+	CellLooseSlot hasTintColor;
+	CellLooseSlot hasDetailMask;
+	CellLooseSlot hasTintMask;
+	CellLooseSlot hasCubeMap;
+	CellLooseSlot hasCubeMask;
+	CellLooseSlot hasEnvMask;
+	CellLooseSlot hasSpecularMap;
+	CellLooseSlot hasHeightMap;
+	CellLooseSlot greyscaleColor;
+	CellLooseSlot useGloss;
+	CellLooseSlot specColor;
+	CellLooseSlot specGlossiness;
+	CellLooseSlot specStrength;
+	CellLooseSlot fresnelPower;
+	CellLooseSlot paletteScale;
+	CellLooseSlot subsurfaceRolloff;
+	CellLooseSlot rimPower;
+	CellLooseSlot backlightPower;
+	CellLooseSlot lightingEffect1;
+	CellLooseSlot lightingEffect2;
+	CellLooseSlot glowColor;
+	CellLooseSlot glowMult;
+	CellLooseSlot tintColor;
+	CellLooseSlot envReflection;
+	CellLooseSlot cellCubeMat;
+	CellLooseSlot editorBrdf;
+	CellLooseSlot lodTreeAnim;
+	CellLooseSlot doRefraction;
+	CellLooseSlot refractionStrength;
+	CellLooseSlot innerScale;
+	CellLooseSlot innerThickness;
+	CellLooseSlot outerRefraction;
+	CellLooseSlot outerReflection;
+
+	// BSEffect uniforms (twins 7, 8, 10)
+	CellLooseSlot hasSourceTexture;
+	CellLooseSlot hasGreyscaleMap;
+	CellLooseSlot hasNormalMap;
+	CellLooseSlot greyscaleAlpha;
+	CellLooseSlot useFalloff;
+	CellLooseSlot hasRGBFalloff;
+	CellLooseSlot hasWeaponBlood;
+	CellLooseSlot falloffParams;
+	CellLooseSlot falloffDepth;
+	CellLooseSlot lightingInfluence;
+	CellLooseSlot envMaskR;
+	CellLooseSlot envNormalAlphaRed;
+	CellLooseSlot fLumEmittance;
+
+	// TexturingProperty uniforms (twin 15)
+	CellLooseSlot tex0UvCenter;
+	CellLooseSlot tex0UvScale;
+	CellLooseSlot tex0UvOffset;
+	CellLooseSlot tex0UvRotation;
+	CellLooseSlot tex0CoordSet;
+	CellLooseSlot tex0TextureUnit;
+};
+
+struct CellTwinLayout
+{
+	bool valid = false;
+	std::uint32_t vsBytes = 0u;
+	std::uint32_t psBytes = 0u;
+	CellVsOff vs;
+	CellPsOff ps;
+};
+
+const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
+{
+	static std::unordered_map<int, CellTwinLayout> cache;
 	const int key = ( twin << 1 ) | ( rt ? 1 : 0 );
 	auto it = cache.find( key );
 	if ( it != cache.end() )
 		return it->second;
-	DirectTwinLayout lay;
-	if ( WwVkPresent::directLooseLayout( twin, lay.psMembers, lay.psBytes, &lay.vsMembers, &lay.vsBytes, rt ) ) {
+
+	CellTwinLayout lay;
+	std::vector<WwVkPresent::DirectUniformMember> psMembers, vsMembers;
+	if ( WwVkPresent::directLooseLayout( twin, psMembers, lay.psBytes, &vsMembers, &lay.vsBytes, rt ) ) {
 		lay.valid = true;
-		for ( std::size_t i = 0; i < lay.psMembers.size(); i++ )
-			lay.psIndex.emplace( lay.psMembers[i].name, i );
-		for ( std::size_t i = 0; i < lay.vsMembers.size(); i++ )
-			lay.vsIndex.emplace( lay.vsMembers[i].name, i );
+		std::unordered_map<std::string, std::size_t> vsIdx, psIdx;
+		vsIdx.reserve( vsMembers.size() );
+		psIdx.reserve( psMembers.size() );
+		for ( std::size_t i = 0; i < vsMembers.size(); i++ )
+			vsIdx.emplace( vsMembers[i].name, i );
+		for ( std::size_t i = 0; i < psMembers.size(); i++ )
+			psIdx.emplace( psMembers[i].name, i );
+
+		auto findSlot = []( const std::vector<WwVkPresent::DirectUniformMember> & members,
+			const std::unordered_map<std::string, std::size_t> & idx, const char * name ) -> CellLooseSlot {
+			auto f = idx.find( name );
+			if ( f == idx.end() )
+				return {};
+			const auto & m = members[f->second];
+			return CellLooseSlot{ m.offset, m.stride, m.matStride };
+		};
+
+		auto vsS = [&]( const char * name ) { return findSlot( vsMembers, vsIdx, name ); };
+		auto psS = [&]( const char * name ) { return findSlot( psMembers, psIdx, name ); };
+
+		lay.vs.modelViewMatrix = vsS( "modelViewMatrix" );
+		lay.vs.normalMatrix = vsS( "normalMatrix" );
+		lay.vs.vertexColorOverride = vsS( "vertexColorOverride" );
+		lay.vs.farSwayAmp = vsS( "farSwayAmp" );
+		lay.vs.farSwayTime = vsS( "farSwayTime" );
+		lay.vs.farSwayBlock = vsS( "farSwayBlock" );
+		lay.vs.lodTreeAnim = vsS( "lodTreeAnim" );
+
+		lay.ps.fxDistScale = psS( "fxDistScale" );
+		lay.ps.cellRow = psS( "cellRow" );
+		lay.ps.fogView = psS( "fogView" );
+		lay.ps.fogDistScale = psS( "fogDistScale" );
+		lay.ps.cellOn = psS( "cellOn" );
+		lay.ps.cellInterior = psS( "cellInterior" );
+		lay.ps.cellHasDir = psS( "cellHasDir" );
+		lay.ps.cellHasDalc = psS( "cellHasDalc" );
+		lay.ps.cellExtDalc = psS( "cellExtDalc" );
+		lay.ps.cellDalc = psS( "cellDalc" );
+		lay.ps.cellIsOn = psS( "cellIsOn" );
+		lay.ps.cellIsLinear = psS( "cellIsLinear" );
+		lay.ps.cellIsLutOn = psS( "cellIsLutOn" );
+		lay.ps.cellIsVanCurve = psS( "cellIsVanCurve" );
+		lay.ps.cellIsExposure = psS( "cellIsExposure" );
+		lay.ps.cellIsE = psS( "cellIsE" );
+		lay.ps.cellIsAdapted = psS( "cellIsAdapted" );
+		lay.ps.cellIsCine = psS( "cellIsCine" );
+		lay.ps.cellIsTint = psS( "cellIsTint" );
+		lay.ps.cellIsRed = psS( "cellIsRed" );
+		lay.ps.cellIsWbD = psS( "cellIsWbD" );
+		lay.ps.cellSunScale = psS( "cellSunScale" );
+		lay.ps.cellSkyVis = psS( "cellSkyVis" );
+		lay.ps.cellRed = psS( "cellRed" );
+		lay.ps.cellFxEmitK = psS( "cellFxEmitK" );
+		lay.ps.cellFxUnlitK = psS( "cellFxUnlitK" );
+		lay.ps.cellLightPhys = psS( "cellLightPhys" );
+		lay.ps.cellLightPhysB = psS( "cellLightPhysB" );
+		lay.ps.cellDirTo = psS( "cellDirTo" );
+		lay.ps.cellDirColor = psS( "cellDirColor" );
+		lay.ps.cellCenter = psS( "cellCenter" );
+		lay.ps.cellLightCount = psS( "cellLightCount" );
+		lay.ps.cellClusterOn = psS( "cellClusterOn" );
+		lay.ps.cellClusterDims = psS( "cellClusterDims" );
+		lay.ps.cellClusterOrigin = psS( "cellClusterOrigin" );
+		lay.ps.cellClusterDepth = psS( "cellClusterDepth" );
+		lay.ps.cellClusterLog = psS( "cellClusterLog" );
+		lay.ps.cellClusterBase = psS( "cellClusterBase" );
+		lay.ps.cellShadowOn = psS( "cellShadowOn" );
+		lay.ps.cellShadowTexel = psS( "cellShadowTexel" );
+		lay.ps.ussOn = psS( "ussOn" );
+		lay.ps.ussCsmOn = psS( "ussCsmOn" );
+		lay.ps.ussContactOn = psS( "ussContactOn" );
+		lay.ps.ussCloudOn = psS( "ussCloudOn" );
+		lay.ps.cellAoOn = psS( "cellAoOn" );
+		lay.ps.cellAoRect = psS( "cellAoRect" );
+		lay.ps.cellAoEarly = psS( "cellAoEarly" );
+		lay.ps.cellAoDecalOn = psS( "cellAoDecalOn" );
+		lay.ps.cellAoDecalRect = psS( "cellAoDecalRect" );
+		lay.ps.cellSsgiOn = psS( "cellSsgiOn" );
+		lay.ps.cellSsgiRect = psS( "cellSsgiRect" );
+		lay.ps.cellSsgiK = psS( "cellSsgiK" );
+		lay.ps.cellSsgiRed = psS( "cellSsgiRed" );
+		lay.ps.cellSsrOn = psS( "cellSsrOn" );
+		lay.ps.cellSsrRect = psS( "cellSsrRect" );
+		lay.ps.cellSsrMat = psS( "cellSsrMat" );
+		lay.ps.cellCtOn = psS( "cellCtOn" );
+		lay.ps.cellCtProj = psS( "cellCtProj" );
+		lay.ps.cellCtRect = psS( "cellCtRect" );
+		lay.ps.cellCtRed = psS( "cellCtRed" );
+		lay.ps.wwDecalGbufOn = psS( "wwDecalGbufOn" );
+		lay.ps.wwDecalGbufRect = psS( "wwDecalGbufRect" );
+		lay.ps.volRect = psS( "volRect" );
+		lay.ps.fogOn = psS( "fogOn" );
+		lay.ps.fogUnit = psS( "fogUnit" );
+		lay.ps.fogK = psS( "fogK" );
+		lay.ps.fogSun = psS( "fogSun" );
+		lay.ps.fogSunColour = psS( "fogSunColour" );
+		lay.ps.volOn = psS( "volOn" );
+		lay.ps.volFarClamp = psS( "volFarClamp" );
+		lay.ps.volSlices = psS( "volSlices" );
+		lay.ps.volFar = psS( "volFar" );
+		lay.ps.volPack = psS( "volPack" );
+		lay.ps.volPackDims = psS( "volPackDims" );
+		lay.ps.volAirMed = psS( "volAirMed" );
+		lay.ps.volAirLayer = psS( "volAirLayer" );
+		lay.ps.volAirGround = psS( "volAirGround" );
+		lay.ps.volAirFlags = psS( "volAirFlags" );
+		lay.ps.volProbe = psS( "volProbe" );
+		lay.ps.volFogBlend = psS( "volFogBlend" );
+		lay.ps.atAp = psS( "atAp" );
+		lay.ps.atApProj = psS( "atApProj" );
+		lay.ps.atApDouble = psS( "atApDouble" );
+		lay.ps.atApSkyRule = psS( "atApSkyRule" );
+		lay.ps.cellProbe = psS( "cellProbe" );
+		lay.ps.cellProbeGain = psS( "cellProbeGain" );
+
+		lay.ps.normalMatrix = psS( "normalMatrix" );
+		lay.ps.vertexColorOverride = psS( "vertexColorOverride" );
+		lay.ps.alphaFlags = psS( "alphaFlags" );
+		lay.ps.alphaThreshold = psS( "alphaThreshold" );
+		lay.ps.doubleSided = psS( "doubleSided" );
+		lay.ps.landSplat = psS( "landSplat" );
+		lay.ps.landSplatDbg = psS( "landSplatDbg" );
+		lay.ps.wwMipBias = psS( "wwMipBias" );
+		lay.ps.wwMulDecal = psS( "wwMulDecal" );
+		lay.ps.wwDecalPom = psS( "wwDecalPom" );
+		lay.ps.wwDecalAngle = psS( "wwDecalAngle" );
+		lay.ps.wwDecalMapped = psS( "wwDecalMapped" );
+		lay.ps.uvScale = psS( "uvScale" );
+		lay.ps.uvOffset = psS( "uvOffset" );
+		lay.ps.alpha = psS( "alpha" );
+
+		lay.ps.pbrFeatures = psS( "pbrFeatures" );
+		lay.ps.pbrSpecV6 = psS( "pbrSpecV6" );
+		lay.ps.pbrSpecWeight = psS( "pbrSpecWeight" );
+		lay.ps.pbrF0 = psS( "pbrF0" );
+		lay.ps.pbrSpecTint = psS( "pbrSpecTint" );
+		lay.ps.pbrIorMax = psS( "pbrIorMax" );
+		lay.ps.pbrDiffuseRoughness = psS( "pbrDiffuseRoughness" );
+		lay.ps.pbrBaseColor = psS( "pbrBaseColor" );
+		lay.ps.pbrOpacity = psS( "pbrOpacity" );
+		lay.ps.pbrRoughness = psS( "pbrRoughness" );
+		lay.ps.pbrMetallic = psS( "pbrMetallic" );
+		lay.ps.pbrAo = psS( "pbrAo" );
+		lay.ps.pbrNormalStrength = psS( "pbrNormalStrength" );
+		lay.ps.hasHlodBentNormalBA = psS( "hasHlodBentNormalBA" );
+		lay.ps.pbrEmissiveColor = psS( "pbrEmissiveColor" );
+		lay.ps.pbrEmissiveIntensity = psS( "pbrEmissiveIntensity" );
+		lay.ps.pbrEmissiveMask = psS( "pbrEmissiveMask" );
+		lay.ps.pbrEmissiveMapColor = psS( "pbrEmissiveMapColor" );
+		lay.ps.pbrEmissiveMapMask = psS( "pbrEmissiveMapMask" );
+		lay.ps.pbrComposition = psS( "pbrComposition" );
+		lay.ps.pbrGlobalOpacity = psS( "pbrGlobalOpacity" );
+		lay.ps.pbrAlphaThreshold = psS( "pbrAlphaThreshold" );
+		lay.ps.pbrAlphaConst = psS( "pbrAlphaConst" );
+		lay.ps.baseIsSrgbTex = psS( "baseIsSrgbTex" );
+		lay.ps.emissiveIsSrgbTex = psS( "emissiveIsSrgbTex" );
+		lay.ps.specIsSrgbTex = psS( "specIsSrgbTex" );
+
+		lay.ps.hasModelSpaceNormals = psS( "hasModelSpaceNormals" );
+		lay.ps.hasGlowMap = psS( "hasGlowMap" );
+		lay.ps.hasEmit = psS( "hasEmit" );
+		lay.ps.hasSoftlight = psS( "hasSoftlight" );
+		lay.ps.hasBacklight = psS( "hasBacklight" );
+		lay.ps.hasRimlight = psS( "hasRimlight" );
+		lay.ps.hasTintColor = psS( "hasTintColor" );
+		lay.ps.hasDetailMask = psS( "hasDetailMask" );
+		lay.ps.hasTintMask = psS( "hasTintMask" );
+		lay.ps.hasCubeMap = psS( "hasCubeMap" );
+		lay.ps.hasCubeMask = psS( "hasCubeMask" );
+		lay.ps.hasEnvMask = psS( "hasEnvMask" );
+		lay.ps.hasSpecularMap = psS( "hasSpecularMap" );
+		lay.ps.hasHeightMap = psS( "hasHeightMap" );
+		lay.ps.greyscaleColor = psS( "greyscaleColor" );
+		lay.ps.useGloss = psS( "useGloss" );
+		lay.ps.specColor = psS( "specColor" );
+		lay.ps.specGlossiness = psS( "specGlossiness" );
+		lay.ps.specStrength = psS( "specStrength" );
+		lay.ps.fresnelPower = psS( "fresnelPower" );
+		lay.ps.paletteScale = psS( "paletteScale" );
+		lay.ps.subsurfaceRolloff = psS( "subsurfaceRolloff" );
+		lay.ps.rimPower = psS( "rimPower" );
+		lay.ps.backlightPower = psS( "backlightPower" );
+		lay.ps.lightingEffect1 = psS( "lightingEffect1" );
+		lay.ps.lightingEffect2 = psS( "lightingEffect2" );
+		lay.ps.glowColor = psS( "glowColor" );
+		lay.ps.glowMult = psS( "glowMult" );
+		lay.ps.tintColor = psS( "tintColor" );
+		lay.ps.envReflection = psS( "envReflection" );
+		lay.ps.cellCubeMat = psS( "cellCubeMat" );
+		lay.ps.editorBrdf = psS( "editorBrdf" );
+		lay.ps.lodTreeAnim = psS( "lodTreeAnim" );
+		lay.ps.doRefraction = psS( "doRefraction" );
+		lay.ps.refractionStrength = psS( "refractionStrength" );
+		lay.ps.innerScale = psS( "innerScale" );
+		lay.ps.innerThickness = psS( "innerThickness" );
+		lay.ps.outerRefraction = psS( "outerRefraction" );
+		lay.ps.outerReflection = psS( "outerReflection" );
+
+		lay.ps.hasSourceTexture = psS( "hasSourceTexture" );
+		lay.ps.hasGreyscaleMap = psS( "hasGreyscaleMap" );
+		lay.ps.hasNormalMap = psS( "hasNormalMap" );
+		lay.ps.greyscaleAlpha = psS( "greyscaleAlpha" );
+		lay.ps.useFalloff = psS( "useFalloff" );
+		lay.ps.hasRGBFalloff = psS( "hasRGBFalloff" );
+		lay.ps.hasWeaponBlood = psS( "hasWeaponBlood" );
+		lay.ps.falloffParams = psS( "falloffParams" );
+		lay.ps.falloffDepth = psS( "falloffDepth" );
+		lay.ps.lightingInfluence = psS( "lightingInfluence" );
+		lay.ps.envMaskR = psS( "envMaskR" );
+		lay.ps.envNormalAlphaRed = psS( "envNormalAlphaRed" );
+		lay.ps.fLumEmittance = psS( "fLumEmittance" );
+
+		lay.ps.tex0UvCenter = psS( "textures[0].uvCenter" );
+		lay.ps.tex0UvScale = psS( "textures[0].uvScale" );
+		lay.ps.tex0UvOffset = psS( "textures[0].uvOffset" );
+		lay.ps.tex0UvRotation = psS( "textures[0].uvRotation" );
+		lay.ps.tex0CoordSet = psS( "textures[0].coordSet" );
+		lay.ps.tex0TextureUnit = psS( "textures[0].textureUnit" );
 	}
 	return cache.emplace( key, std::move( lay ) ).first->second;
+}
+
+// Interned texture slot IDs (Wave 151B Lane 1 API — 0 std::string allocs per draw)
+struct CellTexSlots
+{
+	std::uint16_t BaseMap = 0u;
+	std::uint16_t NormalMap = 0u;
+	std::uint16_t RmaosMap = 0u;
+	std::uint16_t EmissiveMap = 0u;
+	std::uint16_t SpecColorMap = 0u;
+	std::uint16_t TintMaskMap = 0u;
+	std::uint16_t GlowMap = 0u;
+	std::uint16_t LightMask = 0u;
+	std::uint16_t GreyscaleMap = 0u;
+	std::uint16_t DetailMask = 0u;
+	std::uint16_t HeightMap = 0u;
+	std::uint16_t CubeMap = 0u;
+	std::uint16_t EnvironmentMap = 0u;
+	std::uint16_t TintMask = 0u;
+	std::uint16_t InnerMap = 0u;
+	std::uint16_t SpecularMap = 0u;
+	std::uint16_t BacklightMap = 0u;
+	std::uint16_t textureUnits0 = 0u;
+};
+
+const CellTexSlots & cellTexSlots()
+{
+	static const CellTexSlots s = []() {
+		CellTexSlots t;
+		t.BaseMap = WwVkPresent::directInternTexSlot( "BaseMap" );
+		t.NormalMap = WwVkPresent::directInternTexSlot( "NormalMap" );
+		t.RmaosMap = WwVkPresent::directInternTexSlot( "RmaosMap" );
+		t.EmissiveMap = WwVkPresent::directInternTexSlot( "EmissiveMap" );
+		t.SpecColorMap = WwVkPresent::directInternTexSlot( "SpecColorMap" );
+		t.TintMaskMap = WwVkPresent::directInternTexSlot( "TintMaskMap" );
+		t.GlowMap = WwVkPresent::directInternTexSlot( "GlowMap" );
+		t.LightMask = WwVkPresent::directInternTexSlot( "LightMask" );
+		t.GreyscaleMap = WwVkPresent::directInternTexSlot( "GreyscaleMap" );
+		t.DetailMask = WwVkPresent::directInternTexSlot( "DetailMask" );
+		t.HeightMap = WwVkPresent::directInternTexSlot( "HeightMap" );
+		t.CubeMap = WwVkPresent::directInternTexSlot( "CubeMap" );
+		t.EnvironmentMap = WwVkPresent::directInternTexSlot( "EnvironmentMap" );
+		t.TintMask = WwVkPresent::directInternTexSlot( "TintMask" );
+		t.InnerMap = WwVkPresent::directInternTexSlot( "InnerMap" );
+		t.SpecularMap = WwVkPresent::directInternTexSlot( "SpecularMap" );
+		t.BacklightMap = WwVkPresent::directInternTexSlot( "BacklightMap" );
+		t.textureUnits0 = WwVkPresent::directInternTexSlot( "textureUnits[0]" );
+		return t;
+	}();
+	return s;
 }
 
 int pickCellTwin( const Shape * sh, bool csmOn )
@@ -135,24 +716,117 @@ bool cellShapeSkipped( const Scene * scene, const Shape * sh, bool & outIsWater 
 	return false;
 }
 
-struct CellCollectedLists
+// ============================================================================
+// Wave 151B Lane 2: Single-Walk Per-Frame CellFrameCache
+// ============================================================================
+
+struct CellFrameCache
 {
 	struct ShapeItem
 	{
 		Shape * sh = nullptr;
 		int twin = 2;
 		DirectAlphaState ast;
+		bool isLandSplat = false;
+		bool culled = false;
+		std::uint32_t rangeOff = 0u;
+		std::uint32_t rangeCnt = 0u;
 	};
+	Scene * scene = nullptr;
+	bool active = false;
+	bool csmOn = false;
 	std::vector<ShapeItem> opaque;
+	std::vector<ShapeItem> landSplat;
 	std::vector<ShapeItem> blended;
 	std::vector<Shape *> water;
 	std::vector<Particles *> particles;
 	std::vector<ProcLightningController *> bolts;
+	std::vector<std::uint32_t> cullRangesPool;
+	std::vector<std::uint32_t> tmpCullRanges;
+
+	void reset( Scene * sc, bool csm )
+	{
+		scene = sc;
+		csmOn = csm;
+		opaque.clear();
+		landSplat.clear();
+		blended.clear();
+		water.clear();
+		particles.clear();
+		bolts.clear();
+		cullRangesPool.clear();
+	}
 };
 
-// Walk scene->roots recursively respecting parent Node::isHidden() and presorted child order (matches Node::drawShapes)
+CellFrameCache & cellFrameCache()
+{
+	static CellFrameCache s;
+	return s;
+}
+
+// Wave 151C: Conservative 6-plane Gribb-Hartmann view-frustum planes extracted from OpenGL column-major Matrix4 proj
+struct CellFrustumPlanes
+{
+	float p[6][4] = {};
+	bool valid = false;
+
+	static CellFrustumPlanes fromProj( const Matrix4 & m )
+	{
+		CellFrustumPlanes f;
+		// Matrix4::operator()(col, row) is column-major (niftypes.cpp:377): row r is (m(0,r), m(1,r), m(2,r), m(3,r))
+		const float r0[4] = { m( 0, 0 ), m( 1, 0 ), m( 2, 0 ), m( 3, 0 ) };
+		const float r1[4] = { m( 0, 1 ), m( 1, 1 ), m( 2, 1 ), m( 3, 1 ) };
+		const float r2[4] = { m( 0, 2 ), m( 1, 2 ), m( 2, 2 ), m( 3, 2 ) };
+		const float r3[4] = { m( 0, 3 ), m( 1, 3 ), m( 2, 3 ), m( 3, 3 ) };
+		auto setPlane = [&]( int i, const float a[4], const float b[4], float signB ) {
+			const float px = a[0] + signB * b[0];
+			const float py = a[1] + signB * b[1];
+			const float pz = a[2] + signB * b[2];
+			const float pw = a[3] + signB * b[3];
+			const float len = std::sqrt( px * px + py * py + pz * pz );
+			if ( len > 1.0e-8f && std::isfinite( len ) ) {
+				const float inv = 1.0f / len;
+				f.p[i][0] = px * inv;
+				f.p[i][1] = py * inv;
+				f.p[i][2] = pz * inv;
+				f.p[i][3] = pw * inv;
+			} else {
+				f.p[i][0] = f.p[i][1] = f.p[i][2] = 0.0f;
+				f.p[i][3] = 1.0f;
+			}
+		};
+		setPlane( 0, r3, r0, +1.0f ); // left
+		setPlane( 1, r3, r0, -1.0f ); // right
+		setPlane( 2, r3, r1, +1.0f ); // bottom
+		setPlane( 3, r3, r1, -1.0f ); // top
+		setPlane( 4, r3, r2, +1.0f ); // near
+		setPlane( 5, r3, r2, -1.0f ); // far
+		f.valid = true;
+		return f;
+	}
+
+	bool sphereVisible( const BoundSphere & bs, float radiusMargin = 1.15f ) const
+	{
+		if ( !valid || !std::isfinite( bs.radius ) || bs.radius <= 0.0f || bs.radius > 1.0e6f )
+			return true;
+		const float cx = bs.center[0];
+		const float cy = bs.center[1];
+		const float cz = bs.center[2];
+		if ( !std::isfinite( cx ) || !std::isfinite( cy ) || !std::isfinite( cz ) )
+			return true;
+		const float r = bs.radius * radiusMargin;
+		for ( int i = 0; i < 6; i++ ) {
+			if ( p[i][0] * cx + p[i][1] * cy + p[i][2] * cz + p[i][3] < -r )
+				return false;
+		}
+		return true;
+	}
+};
+
+// Walk scene->roots recursively respecting parent Node::isHidden() and presorted child order (matches Node::drawShapes).
+// When preCullOpaque is true, runs wwCellCullCamera ONCE per opaque shape and drops fully culled shapes for all 3 passes.
 void walkCellNode( Scene * scene, Node * node, bool csmOn, bool wantOpaque, bool wantBlended, bool wantWater,
-	CellCollectedLists & out )
+	bool preCullOpaque, const CellFrustumPlanes * waterFrustum, CellFrameCache & out )
 {
 	if ( !node || node->isHidden() )
 		return;
@@ -161,18 +835,88 @@ void walkCellNode( Scene * scene, Node * node, bool csmOn, bool wantOpaque, bool
 		if ( cellShapeSkipped( scene, sh, isWater ) )
 			return;
 		if ( isWater ) {
-			if ( wantWater )
+			if ( wantWater ) {
+				// Wave 151C: Frustum + camera-cull offscreen water shapes so Concord skips all 66 FarLOD water quads
+				if ( waterFrustum && waterFrustum->valid ) {
+					const BoundSphere viewBs = sh->viewTrans() * sh->bounds();
+					if ( !waterFrustum->sphereVisible( viewBs, 1.15f ) )
+						return;
+				}
+				if ( preCullOpaque ) {
+					out.tmpCullRanges.clear();
+					if ( wwCellCullCamera( scene, sh, sh->id(), std::int64_t( sh->triangles.size() ), out.tmpCullRanges )
+						&& out.tmpCullRanges.empty() )
+					{
+						return;
+					}
+				}
 				out.water.push_back( sh );
+			}
 			return;
 		}
 		const int twin = pickCellTwin( sh, csmOn );
 		const int matTwin = ( twin == 5 || twin == 6 ) ? 4 : twin;
 		const DirectAlphaState ast = resolveShapeAlphaState( scene, sh, matTwin );
 		if ( ast.blendOn ) {
-			if ( wantBlended )
-				out.blended.push_back( CellCollectedLists::ShapeItem{ sh, twin, ast } );
+			// Wave 151C: Additive terrain ATXT landSplat layers MUST draw at the end of PassTime::Opaque
+			// (before PassTime::Water snapshots waterScene and writes water depth), otherwise underwater
+			// quad boundaries with differing BTXT vs ATXT weights show a 1px vertical seam.
+			const bool isLandSplat = wwCellLandIs( scene->nifModel, sh->id() );
+			if ( isLandSplat ) {
+				if ( wantOpaque ) {
+					CellFrameCache::ShapeItem item;
+					item.sh = sh;
+					item.twin = twin;
+					item.ast = ast;
+					item.isLandSplat = true;
+					if ( preCullOpaque ) {
+						out.tmpCullRanges.clear();
+						item.culled = wwCellCullCamera( scene, sh, sh->id(), std::int64_t( sh->triangles.size() ), out.tmpCullRanges );
+						if ( item.culled && out.tmpCullRanges.empty() )
+							return;
+						if ( item.culled ) {
+							item.rangeOff = std::uint32_t( out.cullRangesPool.size() );
+							item.rangeCnt = std::uint32_t( out.tmpCullRanges.size() );
+							out.cullRangesPool.insert( out.cullRangesPool.end(), out.tmpCullRanges.begin(), out.tmpCullRanges.end() );
+						}
+					}
+					out.landSplat.push_back( item );
+				}
+			} else if ( wantBlended ) {
+				CellFrameCache::ShapeItem item;
+				item.sh = sh;
+				item.twin = twin;
+				item.ast = ast;
+				if ( preCullOpaque ) {
+					out.tmpCullRanges.clear();
+					item.culled = wwCellCullCamera( scene, sh, sh->id(), std::int64_t( sh->triangles.size() ), out.tmpCullRanges );
+					if ( item.culled && out.tmpCullRanges.empty() )
+						return;
+					if ( item.culled ) {
+						item.rangeOff = std::uint32_t( out.cullRangesPool.size() );
+						item.rangeCnt = std::uint32_t( out.tmpCullRanges.size() );
+						out.cullRangesPool.insert( out.cullRangesPool.end(), out.tmpCullRanges.begin(), out.tmpCullRanges.end() );
+					}
+				}
+				out.blended.push_back( item );
+			}
 		} else if ( wantOpaque ) {
-			out.opaque.push_back( CellCollectedLists::ShapeItem{ sh, twin, ast } );
+			CellFrameCache::ShapeItem item;
+			item.sh = sh;
+			item.twin = twin;
+			item.ast = ast;
+			if ( preCullOpaque ) {
+				out.tmpCullRanges.clear();
+				item.culled = wwCellCullCamera( scene, sh, sh->id(), std::int64_t( sh->triangles.size() ), out.tmpCullRanges );
+				if ( item.culled && out.tmpCullRanges.empty() )
+					return;
+				if ( item.culled ) {
+					item.rangeOff = std::uint32_t( out.cullRangesPool.size() );
+					item.rangeCnt = std::uint32_t( out.tmpCullRanges.size() );
+					out.cullRangesPool.insert( out.cullRangesPool.end(), out.tmpCullRanges.begin(), out.tmpCullRanges.end() );
+				}
+			}
+			out.opaque.push_back( item );
 		}
 		return;
 	}
@@ -183,11 +927,285 @@ void walkCellNode( Scene * scene, Node * node, bool csmOn, bool wantOpaque, bool
 		}
 	}
 	for ( Node * child : node->getChildren().list() )
-		walkCellNode( scene, child, csmOn, wantOpaque, wantBlended, wantWater, out );
+		walkCellNode( scene, child, csmOn, wantOpaque, wantBlended, wantWater, preCullOpaque, waterFrustum, out );
 	if ( wantBlended ) {
 		if ( ProcLightningController * pl = node->lightning() )
 			out.bolts.push_back( pl );
 	}
+}
+
+void buildCellFrameCache( Scene * scene, bool csmOn, bool wantOpaque, bool wantBlended, bool wantWater,
+	bool preCull, const Matrix4 * projForWaterCull, CellFrameCache & out )
+{
+	out.reset( scene, csmOn );
+	CellFrustumPlanes waterFrustum;
+	const CellFrustumPlanes * wfPtr = nullptr;
+	if ( wantWater && projForWaterCull ) {
+		waterFrustum = CellFrustumPlanes::fromProj( *projForWaterCull );
+		wfPtr = &waterFrustum;
+	}
+	for ( Node * root : scene->roots.list() )
+		walkCellNode( scene, root, csmOn, wantOpaque, wantBlended, wantWater, preCull, wfPtr, out );
+	if ( wantBlended && out.blended.size() > 1 ) {
+		// glscene.cpp:822-875 (FXD1): decals draw first; stable_sort preserves welded cell bucket order
+		std::stable_sort( out.blended.begin(), out.blended.end(),
+			[]( const CellFrameCache::ShapeItem & a, const CellFrameCache::ShapeItem & b ) {
+				const bool da = a.sh->wwDecalDrawsFirst();
+				const bool db = b.sh->wwDecalDrawsFirst();
+				if ( da != db )
+					return da;
+				return a.sh->viewTrans().translation[2] < b.sh->viewTrans().translation[2];
+			} );
+	}
+}
+
+// ============================================================================
+// Wave 151B Lane 2: Per-Shape Material & Texture Handle Cache
+// ============================================================================
+
+struct CellShapeMatEntry
+{
+	std::uint64_t dataGen = 0u;
+	int shapeId = -1;
+	int vertCount = 0;
+	int triCount = 0;
+	const BSShaderLightingProperty * sp = nullptr;
+	std::uint32_t optionsMask = 0u;
+	int twin = -1;
+
+	std::uint64_t meshHandle = 0u;
+	FloatVector4 vco { 0.0f, 0.0f, 0.0f, 0.0f };
+	bool isDecal = false;
+	bool landSplat = false;
+	bool ssrMatFlag = false;
+	int mulDecal = 0;
+	bool hasDecalPom = false;
+	float pomSc = 0.0f;
+	float pomSteps = 0.0f;
+	bool decalAngle = false;
+	bool decalMapped = false;
+	bool hasXemi = false;
+	float xemi[3] = { 0.0f, 0.0f, 0.0f };
+
+	// Cached texture resolution flags & interned slot arrays
+	bool hasCube = false;
+	bool ownCube = false;
+	bool cubeIsSrgb = false;
+	bool specOn = false;
+	bool hasModelSpaceNormals = false;
+	bool hasSrc = false;
+	bool hasGs = false;
+	bool hasNrm = false;
+	bool hasEnvM = false;
+	bool hasTp0 = false;
+	std::uint8_t matKind = 0u; // 0=none, 1=pbrm, 2=bslighting, 3=bseffect, 4=texturing
+
+	std::array<WwVkPresent::DirectTexSlotBind, 12> fullSlots {};
+	std::uint32_t fullSlotCount = 0u;
+	std::array<WwVkPresent::DirectTexSlotBind, 4> gbufSlots {};
+	std::uint32_t gbufSlotCount = 0u;
+};
+
+struct CellShapeMatCacheStore
+{
+	const NifModel * nif = nullptr;
+	std::uint64_t gen = 0u;
+	std::unordered_map<const Shape *, CellShapeMatEntry> entries;
+
+	void sync( const NifModel * curNif, std::uint64_t curGen )
+	{
+		if ( curNif != nif || curGen != gen || entries.size() > 32768u ) {
+			entries.clear();
+			nif = curNif;
+			gen = curGen;
+		}
+	}
+};
+
+CellShapeMatCacheStore & cellShapeMatCache()
+{
+	static CellShapeMatCacheStore s;
+	return s;
+}
+
+std::uint32_t cellSceneOptionsMask( const Scene * scene )
+{
+	std::uint32_t m = 0u;
+	if ( !scene || scene->hasOption( Scene::DoLighting ) )        m |= ( 1u << 0 );
+	if ( !scene || scene->hasOption( Scene::DoSpecular ) )        m |= ( 1u << 1 );
+	if ( !scene || scene->hasOption( Scene::DoGlow ) )            m |= ( 1u << 2 );
+	if ( !scene || scene->hasOption( Scene::DoMaterialTint ) )    m |= ( 1u << 3 );
+	if ( !scene || scene->hasOption( Scene::DoDetailTextures ) )  m |= ( 1u << 4 );
+	if ( !scene || scene->hasOption( Scene::DoNormalMap ) )       m |= ( 1u << 5 );
+	if ( !scene || scene->hasOption( Scene::DoCubeMapping ) )     m |= ( 1u << 6 );
+	if ( !scene || scene->hasOption( Scene::DoParallax ) )        m |= ( 1u << 7 );
+	if ( !scene || scene->hasOption( Scene::DoGloss ) )           m |= ( 1u << 8 );
+	if ( !scene || scene->hasOption( Scene::DoBlending ) )        m |= ( 1u << 9 );
+	if ( scene && scene->editorBrdf )                             m |= ( 1u << 10 );
+	if ( scene && scene->showRefraction )                         m |= ( 1u << 11 );
+	if ( scene && scene->selecting )                              m |= ( 1u << 12 );
+	if ( wwLookOn( WwLook::DecalParallax ) )                      m |= ( 1u << 13 );
+	return m;
+}
+
+const CellShapeMatEntry & resolveCellShapeMat( Scene * scene, Shape * sh, int twin, std::uint32_t optMask, std::string & why )
+{
+	auto & store = cellShapeMatCache();
+	auto & e = store.entries[sh];
+	const BSShaderLightingProperty * sp = sh->wwShaderLighting();
+	const int sid = sh->id();
+	const int vc = sh->verts.size();
+	const int tc = sh->triangles.size();
+	if ( e.meshHandle != 0u && e.dataGen == sh->wwDataGen && e.shapeId == sid && e.vertCount == vc
+		&& e.triCount == tc && e.sp == sp && e.optionsMask == optMask && e.twin == twin )
+	{
+		return e;
+	}
+
+	e = CellShapeMatEntry{};
+	e.dataGen = sh->wwDataGen;
+	e.shapeId = sid;
+	e.vertCount = vc;
+	e.triCount = tc;
+	e.sp = sp;
+	e.optionsMask = optMask;
+	e.twin = twin;
+
+	e.meshHandle = uploadShapeMesh( sh, false, why );
+	if ( e.meshHandle == 0u )
+		return e;
+
+	const NifModel * nif = scene->nifModel;
+	const CellTexSlots & ts = cellTexSlots();
+	const std::uint8_t defClamp = sp ? clampModeByte( sp->clampMode ) : 3u;
+
+	auto pushFull = [&]( std::uint16_t slotId, std::uint64_t h, std::uint8_t clamp ) {
+		if ( h != 0u && slotId != 0u && e.fullSlotCount < e.fullSlots.size() )
+			e.fullSlots[e.fullSlotCount++] = WwVkPresent::DirectTexSlotBind{ slotId, h, clamp };
+	};
+	auto pushGbuf = [&]( std::uint16_t slotId, std::uint64_t h, std::uint8_t clamp ) {
+		if ( h != 0u && slotId != 0u && e.gbufSlotCount < e.gbufSlots.size() )
+			e.gbufSlots[e.gbufSlotCount++] = WwVkPresent::DirectTexSlotBind{ slotId, h, clamp };
+	};
+	auto addTex = [&]( std::uint16_t slotId, const QString & path, std::uint8_t clamp, bool cube = false, bool forGbuf = false ) -> bool {
+		const std::uint64_t h = directTexForPath( nif, path, cube );
+		if ( h != 0u ) {
+			pushFull( slotId, h, clamp );
+			if ( forGbuf )
+				pushGbuf( slotId, h, clamp );
+			return true;
+		}
+		return false;
+	};
+
+	const int matTwin = ( twin == 5 || twin == 6 ) ? 4 : twin;
+	e.vco = computeVertexColorOverride( scene, sh, sp, matTwin );
+	e.isDecal = ( twin == 8 || twin == 10 || sh->wwSurfaceDecal() );
+
+	const Material * shapeMat = ( sp && sp->getMaterial() && sp->getMaterial()->isValid() ) ? sp->getMaterial() : nullptr;
+	e.ssrMatFlag = shapeMat && shapeMat->isShaderMaterial() && shapeMat->hasEnvironmentMapping()
+		&& ( ( shapeMat->commonShaderFlags1() & 0x0040U ) != 0U );
+	e.landSplat = scene && wwCellLandIs( scene->nifModel, sid );
+	if ( shapeMat && shapeMat->hasAlphaBlend() && ( !scene || scene->hasOption( Scene::DoBlending ) )
+		&& shapeMat->alphaSourceBlend() == 4u )
+	{
+		e.mulDecal = shapeMat->alphaDestinationBlend() == 1u ? 1 : shapeMat->alphaDestinationBlend() == 2u ? 2 : 0;
+	}
+	if ( scene ) {
+		if ( wwLookOn( WwLook::DecalParallax ) && wwCellDecalPomFor( scene->nifModel, sid, e.pomSc, e.pomSteps ) )
+			e.hasDecalPom = true;
+		if ( wwCellDecalAngleFor( scene->nifModel, sid ) ) {
+			e.decalAngle = true;
+			e.decalMapped = wwCellDecalMappedFor( scene->nifModel, sid );
+			e.vco = FloatVector4( 0.0f, 0.0f, 0.0f, 0.0f );
+		}
+	}
+
+	const bool doLight = !scene || scene->hasOption( Scene::DoLighting );
+	const bool doNormal = doLight && ( !scene || scene->hasOption( Scene::DoNormalMap ) );
+	const bool doParallax = !scene || scene->hasOption( Scene::DoParallax );
+
+	if ( sp && ( twin == 5 || twin == 6 ) ) {
+		e.matKind = 1u;
+		const PbrmMaterial & m = sp->pbrm;
+		if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
+			addTex( ts.BaseMap, m.baseColor.lookupPath, defClamp, false, true );
+		if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
+			addTex( ts.NormalMap, m.normal.lookupPath, defClamp, false, true );
+		if ( m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() )
+			addTex( ts.RmaosMap, m.rmaos.lookupPath, defClamp );
+		if ( m.emissive.enabled && !m.emissive.lookupPath.isEmpty() )
+			addTex( ts.EmissiveMap, m.emissive.lookupPath, defClamp );
+		if ( m.specularColor.enabled && !m.specularColor.lookupPath.isEmpty() )
+			addTex( ts.SpecColorMap, m.specularColor.lookupPath, defClamp );
+		if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
+			addTex( ts.TintMaskMap, m.tintMask.lookupPath, defClamp );
+	} else if ( const auto * lsp = sh->wwLightingShader() ) {
+		e.matKind = 2u;
+		auto * lspMut = const_cast<BSLightingShaderProperty *>( lsp );
+		addTex( ts.BaseMap, lsp->fileName( 0 ), defClamp, false, true );
+		addTex( ts.NormalMap, lsp->fileName( 1 ), defClamp, false, true );
+		if ( lsp->hasGlowMap )
+			addTex( ts.GlowMap, lsp->fileName( 2 ), defClamp );
+		if ( lsp->bsVersion >= 155u )
+			addTex( ts.LightMask, lsp->fileName( 2 ), defClamp );
+		if ( lsp->greyscaleColor )
+			addTex( ts.GreyscaleMap, lsp->fileName( 3 ), 0u );
+		if ( lsp->hasDetailMask )
+			addTex( ts.DetailMask, lsp->fileName( 3 ), defClamp );
+		if ( lsp->hasHeightMap )
+			addTex( ts.HeightMap, lsp->fileName( 3 ), defClamp, false, doParallax );
+		const QString ownCubePath = lsp->fileName( 4 );
+		std::uint64_t cubeHandle = 0u;
+		if ( !ownCubePath.isEmpty() ) {
+			cubeHandle = directTexForPath( nif, ownCubePath, true );
+			e.ownCube = ( cubeHandle != 0u );
+		}
+		if ( cubeHandle == 0u && ( lsp->hasEnvironmentMap || lsp->bsVersion >= 130u ) ) {
+			const QString cubePath = defaultCubePathFor( lsp->bsVersion );
+			if ( !cubePath.isEmpty() )
+				cubeHandle = directTexForPath( nif, cubePath, true );
+		}
+		e.hasCube = ( cubeHandle != 0u );
+		if ( e.hasCube ) {
+			pushFull( ts.CubeMap, cubeHandle, 0u );
+			e.cubeIsSrgb = e.ownCube && directTexIsSrgb( cubeHandle );
+		}
+		if ( lsp->useEnvironmentMask )
+			addTex( ts.EnvironmentMap, lsp->fileName( 5 ), defClamp );
+		if ( lsp->hasTintMask )
+			addTex( ts.TintMask, lsp->fileName( 6 ), defClamp );
+		if ( lsp->hasMultiLayerParallax )
+			addTex( ts.InnerMap, lsp->fileName( 6 ), defClamp );
+		addTex( ts.SpecularMap, lsp->fileName( 7 ), defClamp );
+		if ( lsp->hasBacklight )
+			addTex( ts.BacklightMap, lsp->fileName( 7 ), defClamp );
+
+		e.hasModelSpaceNormals = doNormal && lspMut->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals );
+		e.specOn = ( shapeMat && shapeMat->isShaderMaterial() )
+			? static_cast<const ShaderMaterial *>( shapeMat )->specularEnabled()
+			: lspMut->hasSF1( ShaderFlags::SLSF1_Specular );
+		if ( scene && wwCellXemiFor( scene->nifModel, sid, e.xemi ) )
+			e.hasXemi = true;
+	} else if ( const auto * esp = dynamic_cast<const BSEffectShaderProperty *>( sp ) ) {
+		e.matKind = 3u;
+		e.hasSrc = esp->hasSourceTexture && addTex( ts.BaseMap, esp->fileName( 0 ), defClamp, false, true );
+		e.hasGs = esp->hasGreyscaleMap && addTex( ts.GreyscaleMap, esp->fileName( 1 ), 0u );
+		QString cubePath = esp->fileName( 2 );
+		if ( cubePath.isEmpty() && esp->hasEnvironmentMap )
+			cubePath = defaultCubePathFor( esp->bsVersion );
+		e.hasCube = esp->hasEnvironmentMap && !cubePath.isEmpty() && addTex( ts.CubeMap, cubePath, 0u, true );
+		e.hasNrm = esp->hasNormalMap && addTex( ts.NormalMap, esp->fileName( 3 ), defClamp, false, true );
+		e.hasEnvM = esp->hasEnvironmentMask && addTex( ts.SpecularMap, esp->fileName( 4 ), defClamp );
+	} else if ( twin == 15 ) {
+		e.matKind = 4u;
+		if ( const auto * tp = sh->findProperty<TexturingProperty>() ) {
+			const QString basePath = tp->fileName( 0 );
+			e.hasTp0 = !basePath.isEmpty() && addTex( ts.textureUnits0, basePath, 3u, false, true );
+		}
+	}
+
+	return e;
 }
 
 void pushCellFrameGlobalsToDirect( const WwVkCellFrameGlobals & g )
@@ -244,19 +1262,23 @@ void pushCellFrameGlobalsToDirect( const WwVkCellFrameGlobals & g )
 	WwVkPresent::directSetFrameGlobals( fg );
 }
 
-void stampCellFrameUniforms( LoosePacker & vsPack, LoosePacker & psPack, const Scene * scene,
-	const WwVkCellFrameGlobals & g, int probeMode, bool isBlended, bool isDecal )
+void stampCellFrameUniformsFast( const CellTwinLayout & lay,
+	std::vector<std::uint8_t> & vsBuf, std::vector<std::uint8_t> & psBuf,
+	const Scene * scene, const WwVkCellFrameGlobals & g, int probeMode, bool isBlended, bool isDecal )
 {
+	const CellPsOff & P = lay.ps;
+	const CellVsOff & V = lay.vs;
+
 	// world = R^T (posView - t) / sc (matches celllights.cpp:2022-2031 & lookdev fogView)
 	if ( scene ) {
 		const Transform & vt = scene->view;
 		const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
-		psPack.setFloat( "fxDistScale", 1.0f / sc );
+		putFloat( psBuf, P.fxDistScale, 1.0f / sc );
 		for ( int k = 0; k < 3; k++ ) {
 			float w = 0.0f;
 			for ( int j = 0; j < 3; j++ )
 				w -= vt.rotation( j, k ) * vt.translation[j];
-			psPack.setVec4Arr( "cellRow", k, vt.rotation( 0, k ) / sc,
+			putVec4Arr( psBuf, P.cellRow, k, vt.rotation( 0, k ) / sc,
 				vt.rotation( 1, k ) / sc, vt.rotation( 2, k ) / sc, w / sc );
 		}
 		float zr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -264,55 +1286,55 @@ void stampCellFrameUniforms( LoosePacker & vsPack, LoosePacker & psPack, const S
 			zr[k] = vt.rotation( k, 2 ) / sc;
 			zr[3] -= vt.rotation( k, 2 ) * vt.translation[k] / sc;
 		}
-		psPack.setVec4( "fogView", zr[0], zr[1], zr[2], zr[3] );
-		psPack.setFloat( "fogDistScale", 1.0f / sc );
+		putVec4( psBuf, P.fogView, zr[0], zr[1], zr[2], zr[3] );
+		putFloat( psBuf, P.fogDistScale, 1.0f / sc );
 	}
 
-	psPack.setBool( "cellOn", g.cellOn );
-	psPack.setBool( "cellInterior", g.cellInterior );
-	psPack.setBool( "cellHasDir", g.cellHasDir );
-	psPack.setBool( "cellHasDalc", g.cellHasDalc );
-	psPack.setBool( "cellExtDalc", g.cellExtDalc );
+	putBool( psBuf, P.cellOn, g.cellOn );
+	putBool( psBuf, P.cellInterior, g.cellInterior );
+	putBool( psBuf, P.cellHasDir, g.cellHasDir );
+	putBool( psBuf, P.cellHasDalc, g.cellHasDalc );
+	putBool( psBuf, P.cellExtDalc, g.cellExtDalc );
 	for ( int c = 0; c < 3; c++ ) {
-		psPack.setVec4Arr( "cellDalc", c,
+		putVec4Arr( psBuf, P.cellDalc, c,
 			g.cellDalc[c * 4 + 0], g.cellDalc[c * 4 + 1], g.cellDalc[c * 4 + 2], g.cellDalc[c * 4 + 3] );
 	}
-	psPack.setBool( "cellIsOn", g.cellIsOn );
-	psPack.setBool( "cellIsLinear", g.cellIsLinear );
-	psPack.setBool( "cellIsLutOn", g.cellIsLutOn );
-	psPack.setBool( "cellIsVanCurve", g.cellIsVanCurve );
-	psPack.setFloat( "cellIsExposure", g.cellIsExposure );
-	psPack.setFloat( "cellIsE", g.cellIsE );
-	psPack.setFloat( "cellIsAdapted", g.cellIsAdapted );
-	psPack.setVec3( "cellIsCine", g.cellIsCine[0], g.cellIsCine[1], g.cellIsCine[2] );
-	psPack.setVec4( "cellIsTint", g.cellIsTint[0], g.cellIsTint[1], g.cellIsTint[2], g.cellIsTint[3] );
-	psPack.setInt( "cellIsRed", g.cellIsRed );
-	psPack.setVec3( "cellIsWbD", g.cellIsWbD[0], g.cellIsWbD[1], g.cellIsWbD[2] );
-	psPack.setFloat( "cellSunScale", g.cellSunScale );
-	psPack.setFloat( "cellSkyVis", g.cellSkyVis );
-	psPack.setInt( "cellRed", g.cellRed );
-	psPack.setFloat( "cellFxEmitK", g.cellFxEmitK );
-	psPack.setFloat( "cellFxUnlitK", g.cellFxUnlitK );
-	psPack.setVec4( "cellLightPhys", g.cellLightPhys[0], g.cellLightPhys[1], g.cellLightPhys[2], g.cellLightPhys[3] );
-	psPack.setVec4( "cellLightPhysB", g.cellLightPhysB[0], g.cellLightPhysB[1], g.cellLightPhysB[2], g.cellLightPhysB[3] );
-	psPack.setVec3( "cellDirTo", g.cellDirTo[0], g.cellDirTo[1], g.cellDirTo[2] );
-	psPack.setVec3( "cellDirColor", g.cellDirColor[0], g.cellDirColor[1], g.cellDirColor[2] );
-	psPack.setVec3( "cellCenter", g.cellCenter[0], g.cellCenter[1], g.cellCenter[2] );
-	psPack.setInt( "cellLightCount", g.cellLightCount );
-	psPack.setBool( "cellClusterOn", g.cellClusterOn );
+	putBool( psBuf, P.cellIsOn, g.cellIsOn );
+	putBool( psBuf, P.cellIsLinear, g.cellIsLinear );
+	putBool( psBuf, P.cellIsLutOn, g.cellIsLutOn );
+	putBool( psBuf, P.cellIsVanCurve, g.cellIsVanCurve );
+	putFloat( psBuf, P.cellIsExposure, g.cellIsExposure );
+	putFloat( psBuf, P.cellIsE, g.cellIsE );
+	putFloat( psBuf, P.cellIsAdapted, g.cellIsAdapted );
+	putVec3( psBuf, P.cellIsCine, g.cellIsCine[0], g.cellIsCine[1], g.cellIsCine[2] );
+	putVec4( psBuf, P.cellIsTint, g.cellIsTint[0], g.cellIsTint[1], g.cellIsTint[2], g.cellIsTint[3] );
+	putInt( psBuf, P.cellIsRed, g.cellIsRed );
+	putVec3( psBuf, P.cellIsWbD, g.cellIsWbD[0], g.cellIsWbD[1], g.cellIsWbD[2] );
+	putFloat( psBuf, P.cellSunScale, g.cellSunScale );
+	putFloat( psBuf, P.cellSkyVis, g.cellSkyVis );
+	putInt( psBuf, P.cellRed, g.cellRed );
+	putFloat( psBuf, P.cellFxEmitK, g.cellFxEmitK );
+	putFloat( psBuf, P.cellFxUnlitK, g.cellFxUnlitK );
+	putVec4( psBuf, P.cellLightPhys, g.cellLightPhys[0], g.cellLightPhys[1], g.cellLightPhys[2], g.cellLightPhys[3] );
+	putVec4( psBuf, P.cellLightPhysB, g.cellLightPhysB[0], g.cellLightPhysB[1], g.cellLightPhysB[2], g.cellLightPhysB[3] );
+	putVec3( psBuf, P.cellDirTo, g.cellDirTo[0], g.cellDirTo[1], g.cellDirTo[2] );
+	putVec3( psBuf, P.cellDirColor, g.cellDirColor[0], g.cellDirColor[1], g.cellDirColor[2] );
+	putVec3( psBuf, P.cellCenter, g.cellCenter[0], g.cellCenter[1], g.cellCenter[2] );
+	putInt( psBuf, P.cellLightCount, g.cellLightCount );
+	putBool( psBuf, P.cellClusterOn, g.cellClusterOn );
 	if ( g.cellClusterOn ) {
-		psPack.setVec4( "cellClusterDims", g.cellClusterDims[0], g.cellClusterDims[1], g.cellClusterDims[2], g.cellClusterDims[3] );
-		psPack.setVec2( "cellClusterOrigin", g.cellClusterOrigin[0], g.cellClusterOrigin[1] );
-		psPack.setVec4( "cellClusterDepth", g.cellClusterDepth[0], g.cellClusterDepth[1], g.cellClusterDepth[2], g.cellClusterDepth[3] );
-		psPack.setVec2( "cellClusterLog", g.cellClusterLog[0], g.cellClusterLog[1] );
-		psPack.setInt( "cellClusterBase", g.cellClusterBase );
+		putVec4( psBuf, P.cellClusterDims, g.cellClusterDims[0], g.cellClusterDims[1], g.cellClusterDims[2], g.cellClusterDims[3] );
+		putVec2( psBuf, P.cellClusterOrigin, g.cellClusterOrigin[0], g.cellClusterOrigin[1] );
+		putVec4( psBuf, P.cellClusterDepth, g.cellClusterDepth[0], g.cellClusterDepth[1], g.cellClusterDepth[2], g.cellClusterDepth[3] );
+		putVec2( psBuf, P.cellClusterLog, g.cellClusterLog[0], g.cellClusterLog[1] );
+		putInt( psBuf, P.cellClusterBase, g.cellClusterBase );
 	}
-	psPack.setBool( "cellShadowOn", g.cellShadowOn );
-	psPack.setFloat( "cellShadowTexel", g.cellShadowTexel );
-	psPack.setBool( "ussOn", g.ussOn );
-	psPack.setBool( "ussCsmOn", g.ussCsmOn );
-	psPack.setBool( "ussContactOn", g.ussContactOn );
-	psPack.setBool( "ussCloudOn", g.ussCloudOn );
+	putBool( psBuf, P.cellShadowOn, g.cellShadowOn );
+	putFloat( psBuf, P.cellShadowTexel, g.cellShadowTexel );
+	putBool( psBuf, P.ussOn, g.ussOn );
+	putBool( psBuf, P.ussCsmOn, g.ussCsmOn );
+	putBool( psBuf, P.ussContactOn, g.ussContactOn );
+	putBool( psBuf, P.ussCloudOn, g.ussCloudOn );
 
 	const float invW = g.viewW > 0 ? 1.0f / float( g.viewW ) : 0.0f;
 	const float invH = g.viewH > 0 ? 1.0f / float( g.viewH ) : 0.0f;
@@ -320,117 +1342,191 @@ void stampCellFrameUniforms( LoosePacker & vsPack, LoosePacker & psPack, const S
 	const bool aoDecalHere = ( probeMode == 0 ) && g.cellAoDecalOn && ( !isBlended || isDecal );
 	const bool ssgiHere = ( probeMode == 0 ) && g.cellSsgiOn && !isBlended;
 	const bool ssrHere = ( probeMode == 0 ) && g.cellSsrOn && !isBlended;
-	psPack.setBool( "cellAoOn", aoHere );
-	psPack.setVec4( "cellAoRect", 0.0f, 0.0f, invW, invH );
-	psPack.setInt( "cellAoEarly", ( probeMode == 20 ) ? 1 : 0 );
-	psPack.setBool( "cellAoDecalOn", aoDecalHere );
-	psPack.setVec4( "cellAoDecalRect", 0.0f, 0.0f, 0.0f, 0.0f );
-	psPack.setBool( "cellSsgiOn", ssgiHere );
-	psPack.setVec4( "cellSsgiRect", 0.0f, 0.0f, invW, invH );
-	psPack.setVec2( "cellSsgiK", 1.0f, 1.0f );
-	psPack.setInt( "cellSsgiRed", 0 );
-	psPack.setBool( "cellSsrOn", ssrHere );
-	psPack.setVec4( "cellSsrRect", 0.0f, 0.0f, invW, invH );
-	psPack.setBool( "cellSsrMat", false );
+	putBool( psBuf, P.cellAoOn, aoHere );
+	putVec4( psBuf, P.cellAoRect, 0.0f, 0.0f, invW, invH );
+	putInt( psBuf, P.cellAoEarly, ( probeMode == 20 ) ? 1 : 0 );
+	putBool( psBuf, P.cellAoDecalOn, aoDecalHere );
+	putVec4( psBuf, P.cellAoDecalRect, 0.0f, 0.0f, 0.0f, 0.0f );
+	putBool( psBuf, P.cellSsgiOn, ssgiHere );
+	putVec4( psBuf, P.cellSsgiRect, 0.0f, 0.0f, invW, invH );
+	putVec2( psBuf, P.cellSsgiK, 1.0f, 1.0f );
+	putInt( psBuf, P.cellSsgiRed, 0 );
+	putBool( psBuf, P.cellSsrOn, ssrHere );
+	putVec4( psBuf, P.cellSsrRect, 0.0f, 0.0f, invW, invH );
+	putBool( psBuf, P.cellSsrMat, false );
 	const bool ctHere = ( probeMode == 0 ) && ( g.gbufKey != 0 ) && g.isPersp && ( !isBlended || isDecal ) && wwLookOn( WwLook::ContactLocal );
 	const bool dgHere = ( probeMode == 0 ) && isDecal && ( g.gbufKey != 0 );
 	const float gw = float( g.gbufW > 0 ? g.gbufW : g.viewW );
 	const float gh = float( g.gbufH > 0 ? g.gbufH : g.viewH );
-	psPack.setBool( "cellCtOn", ctHere );
+	putBool( psBuf, P.cellCtOn, ctHere );
 	if ( ctHere ) {
-		psPack.setVec4( "cellCtProj", g.projDiag[0], g.projDiag[1], g.projDiag[2], g.projDiag[3] );
-		psPack.setVec4( "cellCtRect", 0.0f, 0.0f, gw, gh );
-		psPack.setInt( "cellCtRed", 0 );
+		putVec4( psBuf, P.cellCtProj, g.projDiag[0], g.projDiag[1], g.projDiag[2], g.projDiag[3] );
+		putVec4( psBuf, P.cellCtRect, 0.0f, 0.0f, gw, gh );
+		putInt( psBuf, P.cellCtRed, 0 );
 	}
-	psPack.setBool( "wwDecalGbufOn", dgHere );
+	putBool( psBuf, P.wwDecalGbufOn, dgHere );
 	if ( dgHere )
-		psPack.setVec4( "wwDecalGbufRect", 0.0f, 0.0f, gw, gh );
-	psPack.setVec4( "volRect", 0.0f, 0.0f, invW, invH );
-	psPack.setBool( "fogOn", g.fogOn );
-	psPack.setFloat( "fogUnit", g.fogUnit );
+		putVec4( psBuf, P.wwDecalGbufRect, 0.0f, 0.0f, gw, gh );
+	putVec4( psBuf, P.volRect, 0.0f, 0.0f, invW, invH );
+	putBool( psBuf, P.fogOn, g.fogOn );
+	putFloat( psBuf, P.fogUnit, g.fogUnit );
 	for ( int k = 0; k < 6; k++ ) {
-		psPack.setVec4Arr( "fogK", k,
+		putVec4Arr( psBuf, P.fogK, k,
 			g.fogK[k * 4 + 0], g.fogK[k * 4 + 1], g.fogK[k * 4 + 2], g.fogK[k * 4 + 3] );
 	}
-	psPack.setVec4( "fogSun", g.fogSun[0], g.fogSun[1], g.fogSun[2], g.fogSun[3] );
-	psPack.setVec4( "fogSunColour", g.fogSunColour[0], g.fogSunColour[1], g.fogSunColour[2], g.fogSunColour[3] );
-	psPack.setBool( "volOn", g.volOn );
-	psPack.setBool( "volFarClamp", g.volFarClamp );
-	psPack.setVec4( "volSlices", g.volSlices[0], g.volSlices[1], g.volSlices[2], g.volSlices[3] );
-	psPack.setVec4( "volFar", g.volFar[0], g.volFar[1], g.volFar[2], g.volFar[3] );
-	psPack.setVec4( "volPack", g.volPack[0], g.volPack[1], g.volPack[2], g.volPack[3] );
-	psPack.setVec4( "volPackDims", g.volPackDims[0], g.volPackDims[1], g.volPackDims[2], g.volPackDims[3] );
-	psPack.setVec4( "volAirMed", g.volAirMed[0], g.volAirMed[1], g.volAirMed[2], g.volAirMed[3] );
-	psPack.setVec4( "volAirLayer", g.volAirLayer[0], g.volAirLayer[1], g.volAirLayer[2], g.volAirLayer[3] );
-	psPack.setVec4( "volAirGround", g.volAirGround[0], g.volAirGround[1], g.volAirGround[2], g.volAirGround[3] );
-	psPack.setInt( "volAirFlags", g.volAirFlags );
-	psPack.setInt( "volProbe", g.volProbe );
-	psPack.setInt( "volFogBlend", g.volFogBlend );
-	psPack.setVec4( "atAp", g.atApOn ? 1.0f : 0.0f, g.atApMaxKm, g.atApOn ? g.atApKmPerView : 0.0f,
+	putVec4( psBuf, P.fogSun, g.fogSun[0], g.fogSun[1], g.fogSun[2], g.fogSun[3] );
+	putVec4( psBuf, P.fogSunColour, g.fogSunColour[0], g.fogSunColour[1], g.fogSunColour[2], g.fogSunColour[3] );
+	putBool( psBuf, P.volOn, g.volOn );
+	putBool( psBuf, P.volFarClamp, g.volFarClamp );
+	putVec4( psBuf, P.volSlices, g.volSlices[0], g.volSlices[1], g.volSlices[2], g.volSlices[3] );
+	putVec4( psBuf, P.volFar, g.volFar[0], g.volFar[1], g.volFar[2], g.volFar[3] );
+	putVec4( psBuf, P.volPack, g.volPack[0], g.volPack[1], g.volPack[2], g.volPack[3] );
+	putVec4( psBuf, P.volPackDims, g.volPackDims[0], g.volPackDims[1], g.volPackDims[2], g.volPackDims[3] );
+	putVec4( psBuf, P.volAirMed, g.volAirMed[0], g.volAirMed[1], g.volAirMed[2], g.volAirMed[3] );
+	putVec4( psBuf, P.volAirLayer, g.volAirLayer[0], g.volAirLayer[1], g.volAirLayer[2], g.volAirLayer[3] );
+	putVec4( psBuf, P.volAirGround, g.volAirGround[0], g.volAirGround[1], g.volAirGround[2], g.volAirGround[3] );
+	putInt( psBuf, P.volAirFlags, g.volAirFlags );
+	putInt( psBuf, P.volProbe, g.volProbe );
+	putInt( psBuf, P.volFogBlend, g.volFogBlend );
+	putVec4( psBuf, P.atAp, g.atApOn ? 1.0f : 0.0f, g.atApMaxKm, g.atApOn ? g.atApKmPerView : 0.0f,
 		g.atApOn ? float( std::max( g.atApN, 1 ) ) : 1.0f );
-	psPack.setVec4( "atApProj", g.atApProj[0], g.atApProj[1], g.atApProj[2], g.atApProj[3] );
-	psPack.setFloat( "atApDouble", g.atApDouble );
-	psPack.setInt( "atApSkyRule", g.atApSkyRule );
-	psPack.setInt( "cellProbe", probeMode );
-	psPack.setFloat( "cellProbeGain", 1.0f );
+	putVec4( psBuf, P.atApProj, g.atApProj[0], g.atApProj[1], g.atApProj[2], g.atApProj[3] );
+	putFloat( psBuf, P.atApDouble, g.atApDouble );
+	putInt( psBuf, P.atApSkyRule, g.atApSkyRule );
+	putInt( psBuf, P.cellProbe, probeMode );
+	putFloat( psBuf, P.cellProbeGain, 1.0f );
 
-	vsPack.setFloat( "farSwayAmp", g.farSwayAmp );
-	vsPack.setFloat( "farSwayTime", g.farSwayTime );
-	vsPack.setVec4( "farSwayBlock", g.farSwayBlock[0], g.farSwayBlock[1], g.farSwayBlock[2], g.farSwayBlock[3] );
+	putFloat( vsBuf, V.farSwayAmp, g.farSwayAmp );
+	putFloat( vsBuf, V.farSwayTime, g.farSwayTime );
+	putVec4( vsBuf, V.farSwayBlock, g.farSwayBlock[0], g.farSwayBlock[1], g.farSwayBlock[2], g.farSwayBlock[3] );
 }
 
-void emitCellShape( Scene * scene, Shape * sh,
-	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, const WwVkCellFrameGlobals & fg,
-	const DirectAlphaState & ast, int twin, bool rtVariant, int probeMode, std::uint32_t stencilRef, std::uint32_t stencilWriteMask, std::string & why )
+// Per-pass template cache (stamped ONCE per (twin, rt, probeMode, isBlended, isDecal) per pass)
+struct CellPassTemplate
 {
-	// Run exact Cell View frustum / Previs / distance culling BEFORE touching VRAM or descriptors!
-	std::vector<std::uint32_t> cullRanges;
-	const bool culled = wwCellCullCamera( scene, sh, sh->id(), std::int64_t( sh->triangles.size() ), cullRanges );
-	if ( culled && cullRanges.empty() )
+	std::uint32_t key = UINT32_MAX;
+	std::uint32_t passStamp = 0u;
+	std::vector<std::uint8_t> vsTpl;
+	std::vector<std::uint8_t> psTpl;
+};
+
+struct CellPassScratch
+{
+	std::uint32_t passStamp = 0u;
+	std::array<CellPassTemplate, 16> tpls {};
+	std::vector<std::uint8_t> vsBuf;
+	std::vector<std::uint8_t> psBuf;
+	std::vector<FloatVector4> bonePalette;
+	std::uint32_t optionsMask = 0u;
+	float mipBias = 0.0f;
+
+	void beginPass( const Scene * scene )
+	{
+		if ( ++passStamp == 0u ) {
+			for ( auto & t : tpls )
+				t.passStamp = 0u;
+			passStamp = 1u;
+		}
+		optionsMask = cellSceneOptionsMask( scene );
+		mipBias = wwTaa2MipBias();
+	}
+
+	const CellPassTemplate & getTemplate( const CellTwinLayout & lay, int twin, bool rtVariant,
+		int probeMode, bool isBlended, bool isDecal, const Scene * scene, const WwVkCellFrameGlobals & fg )
+	{
+		const std::uint32_t key = ( std::uint32_t( twin & 0xFF ) << 12 )
+			| ( std::uint32_t( rtVariant ? 1u : 0u ) << 11 )
+			| ( std::uint32_t( probeMode & 0xFF ) << 2 )
+			| ( std::uint32_t( isBlended ? 1u : 0u ) << 1 )
+			| std::uint32_t( isDecal ? 1u : 0u );
+		CellPassTemplate * freeSlot = nullptr;
+		for ( auto & t : tpls ) {
+			if ( t.passStamp == passStamp && t.key == key )
+				return t;
+			if ( !freeSlot && t.passStamp != passStamp )
+				freeSlot = &t;
+		}
+		CellPassTemplate & dst = freeSlot ? *freeSlot : tpls[0];
+		dst.key = key;
+		dst.passStamp = passStamp;
+		dst.vsTpl.assign( lay.vsBytes, std::uint8_t( 0 ) );
+		dst.psTpl.assign( lay.psBytes, std::uint8_t( 0 ) );
+		stampCellFrameUniformsFast( lay, dst.vsTpl, dst.psTpl, scene, fg, probeMode, isBlended, isDecal );
+		return dst;
+	}
+};
+
+CellPassScratch & cellPassScratch()
+{
+	static CellPassScratch s;
+	return s;
+}
+
+void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
+	const std::vector<std::uint32_t> & cullRangesPool,
+	const WwVkCellFrameGlobals & fg, int twin, bool rtVariant, int probeMode,
+	std::uint32_t stencilRef, std::uint32_t stencilWriteMask, CellPassScratch & scratch, std::string & why )
+{
+	Shape * sh = item.sh;
+	const CellShapeMatEntry & mat = resolveCellShapeMat( scene, sh, twin, scratch.optionsMask, why );
+	if ( mat.meshHandle == 0u )
 		return;
 
-	const std::uint64_t meshHandle = uploadShapeMesh( sh, false, why );
-	if ( meshHandle == 0u )
-		return;
-
-	const DirectTwinLayout & lay = cellLayoutForTwin( twin, rtVariant );
+	const CellTwinLayout & lay = cellLayoutForTwin( twin, rtVariant );
 	if ( !lay.valid )
 		return;
 
-	LoosePacker vsPack( lay.vsMembers, lay.vsIndex, lay.vsBytes );
-	LoosePacker psPack( lay.psMembers, lay.psIndex, lay.psBytes );
+	const DirectAlphaState & ast = item.ast;
+	// Land splat layers are additive terrain surfaces drawn in PassTime::Opaque; keep opaque AO/SSGI/SSR/contact flags.
+	const bool tplBlended = ast.blendOn && !item.isLandSplat;
+	const CellPassTemplate & tpl = scratch.getTemplate( lay, twin, rtVariant, probeMode, tplBlended, mat.isDecal, scene, fg );
+
+	scratch.vsBuf.resize( tpl.vsTpl.size() );
+	if ( !tpl.vsTpl.empty() )
+		std::memcpy( scratch.vsBuf.data(), tpl.vsTpl.data(), tpl.vsTpl.size() );
+	scratch.psBuf.resize( tpl.psTpl.size() );
+	if ( !tpl.psTpl.empty() )
+		std::memcpy( scratch.psBuf.data(), tpl.psTpl.data(), tpl.psTpl.size() );
+
+	const CellVsOff & V = lay.vs;
+	const CellPsOff & P = lay.ps;
+	auto & vsBuf = scratch.vsBuf;
+	auto & psBuf = scratch.psBuf;
 
 	const Transform mvTrans = sh->viewTrans();
-	vsPack.setMat4( "modelViewMatrix", mvTrans.toMatrix4() );
-	vsPack.setMat3( "normalMatrix", mvTrans.rotation );
-	psPack.setMat3( "normalMatrix", mvTrans.rotation );
+	putMat4( vsBuf, V.modelViewMatrix, mvTrans.toMatrix4() );
+	putMat3( vsBuf, V.normalMatrix, mvTrans.rotation );
+	putMat3( psBuf, P.normalMatrix, mvTrans.rotation );
 
-	std::vector<FloatVector4> bonePalette;
+	const void * bonePtr = nullptr;
+	std::size_t boneBytes = 0u;
 	if ( sh->wwGpuSkinned() ) {
 		const auto & src = sh->wwBoneTransforms();
-		bonePalette.resize( 256u * 3u, FloatVector4( 0.0f ) );
+		auto & bp = scratch.bonePalette;
+		bp.assign( 256u * 3u, FloatVector4( 0.0f ) );
 		for ( std::size_t bi = 0; bi < 256u; bi++ ) {
-			bonePalette[bi * 3u + 0u] = FloatVector4( 1.0f, 0.0f, 0.0f, 0.0f );
-			bonePalette[bi * 3u + 1u] = FloatVector4( 0.0f, 1.0f, 0.0f, 0.0f );
-			bonePalette[bi * 3u + 2u] = FloatVector4( 0.0f, 0.0f, 1.0f, 0.0f );
+			bp[bi * 3u + 0u] = FloatVector4( 1.0f, 0.0f, 0.0f, 0.0f );
+			bp[bi * 3u + 1u] = FloatVector4( 0.0f, 1.0f, 0.0f, 0.0f );
+			bp[bi * 3u + 2u] = FloatVector4( 0.0f, 0.0f, 1.0f, 0.0f );
 		}
 		const std::size_t copyVecs = std::min<std::size_t>( src.size(), 256u * 3u );
 		if ( copyVecs > 0 )
-			std::memcpy( bonePalette.data(), src.data(), copyVecs * sizeof( FloatVector4 ) );
+			std::memcpy( bp.data(), src.data(), copyVecs * sizeof( FloatVector4 ) );
+		bonePtr = bp.data();
+		boneBytes = bp.size() * sizeof( FloatVector4 );
 	}
 
 	WwVkPresent::DirectDraw d;
 	d.twin = twin;
 	d.rtVariant = rtVariant;
-	d.meshHandle = meshHandle;
+	d.meshHandle = mat.meshHandle;
 	d.firstIndex = 0u;
 	d.indexCount = std::uint32_t( sh->triangles.size() ) * 3u;
-	d.globalUbo = &globalUbo;
-	d.globalBytes = sizeof( globalUbo );
-	if ( !bonePalette.empty() ) {
-		d.boneUbo = bonePalette.data();
-		d.boneBytes = bonePalette.size() * sizeof( FloatVector4 );
-	}
+	// Wave 151B Lane 1: pass-level GlobalUniforms bound via directSetPassGlobalUbo()
+	d.globalUbo = nullptr;
+	d.globalBytes = 0u;
+	d.boneUbo = bonePtr;
+	d.boneBytes = boneBytes;
 	d.twoSided = ast.twoSided;
 	d.depthTest = ast.depthTest;
 	d.depthWrite = ( probeMode == 20 ) ? true : ( probeMode == 60 ) ? false : ast.depthWrite;
@@ -453,281 +1549,231 @@ void emitCellShape( Scene * scene, Shape * sh,
 	std::memcpy( d.blendConst, ast.blendConst, sizeof( d.blendConst ) );
 	d.wireframe = false;
 
-	const NifModel * nif = scene->nifModel;
-	const BSShaderLightingProperty * sp = sh->wwShaderLighting();
-	const std::uint8_t defClamp = sp ? clampModeByte( sp->clampMode ) : 3u;
+	putVec4( vsBuf, V.vertexColorOverride, mat.vco[0], mat.vco[1], mat.vco[2], mat.vco[3] );
+	putVec4( psBuf, P.vertexColorOverride, mat.vco[0], mat.vco[1], mat.vco[2], mat.vco[3] );
+	putInt( psBuf, P.alphaFlags, ast.alphaFlags );
+	putFloat( psBuf, P.alphaThreshold, ast.alphaThreshold );
+	putBool( psBuf, P.doubleSided, ast.twoSided );
+	putBool( psBuf, P.landSplat, mat.landSplat );
+	putFloat( psBuf, P.wwMipBias, scratch.mipBias );
 
-	auto addTex = [&]( const char * name, const QString & path, std::uint8_t clamp, bool cube = false ) -> bool {
-		const std::uint64_t h = directTexForPath( nif, path, cube );
-		if ( h != 0u ) {
-			d.textures.push_back( WwVkPresent::DirectTexBind{ name, h, clamp } );
-			return true;
-		}
-		return false;
-	};
+	const BSShaderLightingProperty * sp = mat.sp;
+	const bool isGbuf = ( probeMode == 20 );
 
-	const int matTwin = ( twin == 5 || twin == 6 ) ? 4 : twin;
-	const FloatVector4 vco = computeVertexColorOverride( scene, sh, sp, matTwin );
-	vsPack.setVec4( "vertexColorOverride", vco[0], vco[1], vco[2], vco[3] );
-	psPack.setVec4( "vertexColorOverride", vco[0], vco[1], vco[2], vco[3] );
-	psPack.setInt( "alphaFlags", ast.alphaFlags );
-	psPack.setFloat( "alphaThreshold", ast.alphaThreshold );
-	psPack.setBool( "doubleSided", ast.twoSided );
-
-	const bool isDecal = ( twin == 8 || twin == 10 || sh->wwSurfaceDecal() );
-	stampCellFrameUniforms( vsPack, psPack, scene, fg, probeMode, ast.blendOn, isDecal );
-
-	// Per-shape Cell View parity flags (renderer.cpp:2547-2598, bsshape.cpp:769)
-	const Material * shapeMat = ( sp && sp->getMaterial() && sp->getMaterial()->isValid() ) ? sp->getMaterial() : nullptr;
-	const bool ssrMatFlag = shapeMat && shapeMat->isShaderMaterial() && shapeMat->hasEnvironmentMapping()
-		&& ( ( shapeMat->commonShaderFlags1() & 0x0040U ) != 0U );
-	psPack.setBool( "cellSsrMat", ssrMatFlag );
-	psPack.setBool( "landSplat", scene && wwCellLandIs( scene->nifModel, sh->id() ) );
-	psPack.setInt( "landSplatDbg", 0 );
-	psPack.setFloat( "wwMipBias", wwTaa2MipBias() );
-	if ( shapeMat && shapeMat->hasAlphaBlend() && ( !scene || scene->hasOption( Scene::DoBlending ) )
-		&& shapeMat->alphaSourceBlend() == 4u ) {
-		const int mulMode = shapeMat->alphaDestinationBlend() == 1u ? 1 : shapeMat->alphaDestinationBlend() == 2u ? 2 : 0;
-		psPack.setInt( "wwMulDecal", mulMode );
-	}
-	if ( scene ) {
-		float pomSc = 0.0f, pomSteps = 0.0f;
-		if ( wwLookOn( WwLook::DecalParallax ) && wwCellDecalPomFor( scene->nifModel, sh->id(), pomSc, pomSteps ) )
-			psPack.setVec2( "wwDecalPom", pomSc, pomSteps );
-		if ( wwCellDecalAngleFor( scene->nifModel, sh->id() ) ) {
-			psPack.setBool( "wwDecalAngle", true );
-			psPack.setBool( "wwDecalMapped", wwCellDecalMappedFor( scene->nifModel, sh->id() ) );
-			vsPack.setVec4( "vertexColorOverride", 0.0f, 0.0f, 0.0f, 0.0f );
-			psPack.setVec4( "vertexColorOverride", 0.0f, 0.0f, 0.0f, 0.0f );
-		}
-	}
-
-	const bool doLight = !scene || scene->hasOption( Scene::DoLighting );
-	const bool doSpec = !scene || scene->hasOption( Scene::DoSpecular );
-	const bool doGlow = !scene || scene->hasOption( Scene::DoGlow );
-
-	if ( sp && ( twin == 5 || twin == 6 ) ) {
-		const PbrmMaterial & m = sp->pbrm;
-		if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
-			addTex( "BaseMap", m.baseColor.lookupPath, defClamp );
-		if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
-			addTex( "NormalMap", m.normal.lookupPath, defClamp );
-		if ( m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() )
-			addTex( "RmaosMap", m.rmaos.lookupPath, defClamp );
-		if ( m.emissive.enabled && !m.emissive.lookupPath.isEmpty() )
-			addTex( "EmissiveMap", m.emissive.lookupPath, defClamp );
-		if ( m.specularColor.enabled && !m.specularColor.lookupPath.isEmpty() )
-			addTex( "SpecColorMap", m.specularColor.lookupPath, defClamp );
-		if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
-			addTex( "TintMaskMap", m.tintMask.lookupPath, defClamp );
-
-		psPack.setInt( "pbrFeatures", std::int32_t( m.features ) );
-		psPack.setBool( "pbrSpecV6", true );
-		psPack.setFloat( "pbrSpecWeight", m.specularWeight );
-		psPack.setFloat( "pbrF0", std::min( pbrmIorF0( m.specularIor ), 1.0f ) );
-		psPack.setVec3( "pbrSpecTint", srgbToLinearScalar( m.specularTint[0] ),
-			srgbToLinearScalar( m.specularTint[1] ), srgbToLinearScalar( m.specularTint[2] ) );
-		psPack.setFloat( "pbrIorMax", m.specularIorMax );
-		psPack.setFloat( "pbrDiffuseRoughness", m.diffuseRoughness );
-		psPack.setVec3( "pbrBaseColor", m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] );
-		psPack.setFloat( "pbrOpacity", m.opacity );
-		psPack.setFloat( "pbrRoughness", m.roughness );
-		psPack.setFloat( "pbrMetallic", m.metallic );
-		psPack.setFloat( "pbrAo", m.ao );
-		psPack.setFloat( "pbrNormalStrength", m.normalStrength );
-		psPack.setBool( "hasHlodBentNormalBA", m.hlodBentNormalInNormalBA );
-		psPack.setVec3( "pbrEmissiveColor", m.emissiveRGB[0], m.emissiveRGB[1], m.emissiveRGB[2] );
-		psPack.setFloat( "pbrEmissiveIntensity", m.emissiveIntensity );
-		psPack.setFloat( "pbrEmissiveMask", m.emissiveMask );
-		psPack.setBool( "pbrEmissiveMapColor", !m.overrideEmissiveColor );
-		psPack.setBool( "pbrEmissiveMapMask", !m.overrideEmissiveMask );
-		psPack.setInt( "pbrComposition", std::clamp( m.composition, 0, 7 ) );
-		psPack.setFloat( "pbrGlobalOpacity", m.globalOpacity );
-		psPack.setFloat( "pbrAlphaThreshold", m.alphaThreshold );
-		psPack.setBool( "pbrAlphaConst", m.alphaSourceConstant );
-		psPack.setBool( "baseIsSrgbTex", false );
-		psPack.setBool( "emissiveIsSrgbTex", false );
-		psPack.setBool( "specIsSrgbTex", false );
-		psPack.setVec2( "uvScale", sp->uvScale.x, sp->uvScale.y );
-		psPack.setVec2( "uvOffset", sp->uvOffset.x, sp->uvOffset.y );
-		const auto * lsp = sh->wwLightingShader();
-		psPack.setFloat( "alpha", lsp ? lsp->alpha : 1.0f );
-	} else if ( const auto * lsp = sh->wwLightingShader() ) {
-		auto * lspMut = const_cast<BSLightingShaderProperty *>( lsp );
-		addTex( "BaseMap", lsp->fileName( 0 ), defClamp );
-		addTex( "NormalMap", lsp->fileName( 1 ), defClamp );
-		if ( lsp->hasGlowMap )
-			addTex( "GlowMap", lsp->fileName( 2 ), defClamp );
-		if ( lsp->bsVersion >= 155u )
-			addTex( "LightMask", lsp->fileName( 2 ), defClamp );
-		if ( lsp->greyscaleColor )
-			addTex( "GreyscaleMap", lsp->fileName( 3 ), 0u );
-		if ( lsp->hasDetailMask )
-			addTex( "DetailMask", lsp->fileName( 3 ), defClamp );
-		if ( lsp->hasHeightMap )
-			addTex( "HeightMap", lsp->fileName( 3 ), defClamp );
-		const QString ownCubePath = lsp->fileName( 4 );
-		QString cubePath = ownCubePath;
-		bool ownCube = false;
-		std::uint64_t cubeHandle = 0u;
-		if ( !ownCubePath.isEmpty() ) {
-			cubeHandle = directTexForPath( nif, ownCubePath, true );
-			ownCube = ( cubeHandle != 0u );
-		}
-		if ( cubeHandle == 0u && ( lsp->hasEnvironmentMap || lsp->bsVersion >= 130u ) ) {
-			cubePath = defaultCubePathFor( lsp->bsVersion );
-			if ( !cubePath.isEmpty() )
-				cubeHandle = directTexForPath( nif, cubePath, true );
-		}
-		const bool hasCube = ( cubeHandle != 0u );
-		if ( hasCube )
-			d.textures.push_back( WwVkPresent::DirectTexBind{ "CubeMap", cubeHandle, 0u } );
-		if ( lsp->useEnvironmentMask )
-			addTex( "EnvironmentMap", lsp->fileName( 5 ), defClamp );
-		if ( lsp->hasTintMask )
-			addTex( "TintMask", lsp->fileName( 6 ), defClamp );
-		if ( lsp->hasMultiLayerParallax )
-			addTex( "InnerMap", lsp->fileName( 6 ), defClamp );
-		addTex( "SpecularMap", lsp->fileName( 7 ), defClamp );
-		if ( lsp->hasBacklight )
-			addTex( "BacklightMap", lsp->fileName( 7 ), defClamp );
-
-		const bool useMaterialTint = !scene || scene->hasOption( Scene::DoMaterialTint );
-		const bool useDetailTextures = !scene || scene->hasOption( Scene::DoDetailTextures );
-		const bool doNormal = doLight && ( !scene || scene->hasOption( Scene::DoNormalMap ) );
-		const bool doCube = doLight && ( !scene || scene->hasOption( Scene::DoCubeMapping ) );
-		const bool doParallax = !scene || scene->hasOption( Scene::DoParallax );
-		const bool doGloss = !scene || scene->hasOption( Scene::DoGloss );
-
-		psPack.setVec2( "uvScale", lsp->uvScale.x, lsp->uvScale.y );
-		psPack.setVec2( "uvOffset", lsp->uvOffset.x, lsp->uvOffset.y );
-		psPack.setBool( "hasModelSpaceNormals", doNormal && lspMut->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals ) );
-		psPack.setBool( "hasGlowMap", lsp->hasGlowMap );
-		psPack.setBool( "hasEmit", lsp->hasEmittance );
-		psPack.setBool( "hasSoftlight", lsp->hasSoftlight );
-		psPack.setBool( "hasBacklight", lsp->hasBacklight );
-		psPack.setBool( "hasRimlight", lsp->hasRimlight );
-		psPack.setBool( "hasTintColor", lsp->hasTintColor && useMaterialTint );
-		psPack.setBool( "hasDetailMask", lsp->hasDetailMask && useDetailTextures );
-		psPack.setBool( "hasTintMask", lsp->hasTintMask && useMaterialTint );
-		psPack.setBool( "hasCubeMap", hasCube && doCube && ( lsp->hasEnvironmentMap || lsp->bsVersion >= 151u ) );
-		psPack.setBool( "hasCubeMask", lsp->useEnvironmentMask );
-		psPack.setBool( "hasEnvMask", lsp->useEnvironmentMask );
-		psPack.setBool( "hasSpecularMap", lsp->hasSpecularMap );
-		psPack.setBool( "hasHeightMap", lsp->hasHeightMap && doParallax );
-		psPack.setBool( "greyscaleColor", lsp->greyscaleColor && useMaterialTint );
-		psPack.setBool( "useGloss", doGloss );
-		psPack.setVec3( "specColor", lsp->specularColor.red(), lsp->specularColor.green(), lsp->specularColor.blue() );
-		psPack.setFloat( "specGlossiness", lsp->specularGloss );
-		psPack.setFloat( "specStrength", ( doSpec && doLight ) ? lsp->specularStrength : 0.0f );
-		psPack.setFloat( "fresnelPower", lsp->fresnelPower );
-		psPack.setFloat( "paletteScale", lsp->paletteScale );
-		psPack.setFloat( "subsurfaceRolloff", lsp->lightingEffect1 );
-		psPack.setFloat( "rimPower", lsp->rimPower );
-		psPack.setFloat( "backlightPower", lsp->hasBacklight ? lsp->backlightPower : 0.0f );
-		psPack.setFloat( "lightingEffect1", lsp->lightingEffect1 );
-		psPack.setFloat( "lightingEffect2", lsp->lightingEffect2 );
-		float xemi[3];
-		if ( scene && wwCellXemiFor( scene->nifModel, sh->id(), xemi ) )
-			psPack.setVec3( "glowColor", xemi[0], xemi[1], xemi[2] );
-		else
-			psPack.setVec3( "glowColor", lsp->emissiveColor.red(), lsp->emissiveColor.green(), lsp->emissiveColor.blue() );
-		const float effGlow = ( doGlow && doLight && ( lsp->hasEmittance || lsp->bsVersion >= 151u ) ) ? lsp->emissiveMult : 0.0f;
-		psPack.setFloat( "glowMult", effGlow );
-		if ( lsp->hasTintColor && useMaterialTint )
-			psPack.setVec3( "tintColor", lsp->tintColor.red(), lsp->tintColor.green(), lsp->tintColor.blue() );
-		psPack.setFloat( "envReflection", lsp->bsVersion < 151u ? lsp->environmentReflection : 1.0f );
-		{
-			// renderer.cpp:2887 (CUBE1): cellCubeMat enables interior/exterior own-cubemap reflections
-			const bool specOn = ( shapeMat && shapeMat->isShaderMaterial() )
-				? static_cast<const ShaderMaterial *>( shapeMat )->specularEnabled()
-				: lspMut->hasSF1( ShaderFlags::SLSF1_Specular );
-			const float decodeMode = ownCube ? ( directTexIsSrgb( cubeHandle ) ? 3.0f : 1.0f ) : 0.0f;
-			psPack.setVec4( "cellCubeMat", ( specOn && doSpec && doLight ) ? lsp->specularStrength : 0.0f,
-				lsp->specularGloss, decodeMode, 0.0f );
-		}
-		psPack.setFloat( "alpha", lsp->alpha );
-		psPack.setBool( "editorBrdf", scene && scene->editorBrdf );
-		psPack.setBool( "lodTreeAnim", sh->wwTreeAnim() );
-		vsPack.setBool( "lodTreeAnim", sh->wwTreeAnim() );
-		const bool doRefr = probeMode == 0 && lsp->hasRefraction && scene && scene->showRefraction && !scene->selecting;
-		psPack.setBool( "doRefraction", doRefr );
-		if ( doRefr ) {
-			d.needsRefractionCopy = true;
-			psPack.setFloat( "refractionStrength", lsp->refractionStrength );
-		}
-		if ( lsp->hasMultiLayerParallax && useDetailTextures ) {
-			psPack.setVec2( "innerScale", lsp->innerTextureScale.x, lsp->innerTextureScale.y );
-			psPack.setFloat( "innerThickness", lsp->innerThickness );
-			psPack.setFloat( "outerRefraction", lsp->outerRefractionStrength );
-			psPack.setFloat( "outerReflection", lsp->outerReflectionStrength );
-		}
-	} else if ( const auto * esp = dynamic_cast<const BSEffectShaderProperty *>( sp ) ) {
-		const bool hasSrc = esp->hasSourceTexture && addTex( "BaseMap", esp->fileName( 0 ), defClamp );
-		const bool hasGs = esp->hasGreyscaleMap && addTex( "GreyscaleMap", esp->fileName( 1 ), 0u );
-		QString cubePath = esp->fileName( 2 );
-		if ( cubePath.isEmpty() && esp->hasEnvironmentMap )
-			cubePath = defaultCubePathFor( esp->bsVersion );
-		const bool hasCube = esp->hasEnvironmentMap && !cubePath.isEmpty() && addTex( "CubeMap", cubePath, 0u, true );
-		const bool hasNrm = esp->hasNormalMap && addTex( "NormalMap", esp->fileName( 3 ), defClamp );
-		const bool hasEnvM = esp->hasEnvironmentMask && addTex( "SpecularMap", esp->fileName( 4 ), defClamp );
-		const bool useMaterialTint = !scene || scene->hasOption( Scene::DoMaterialTint );
-		const bool doNormal = doLight && ( !scene || scene->hasOption( Scene::DoNormalMap ) );
-		const bool doCube = doLight && ( !scene || scene->hasOption( Scene::DoCubeMapping ) );
-		const WwFxEnvMask envMaskMode = wwFxEnvMaskRule( std::getenv( "WW_FX_ENVMASK_RED" ) );
-		const bool envNormAlpha = wwFxEnvNormalAlphaRule( std::getenv( "WW_FX_NORMALA_RED" ) );
-		const float effRefl = ( esp->hasEnvironmentMap && doCube && envMaskMode != WwFxEnvMask::None )
-			? esp->environmentReflection : 0.0f;
-
-		psPack.setVec2( "uvScale", esp->uvScale.x, esp->uvScale.y );
-		psPack.setVec2( "uvOffset", esp->uvOffset.x, esp->uvOffset.y );
-		psPack.setBool( "hasSourceTexture", esp->hasSourceTexture && hasSrc );
-		psPack.setBool( "hasGreyscaleMap", esp->hasGreyscaleMap && hasGs );
-		psPack.setBool( "hasCubeMap", esp->hasEnvironmentMap && hasCube );
-		psPack.setBool( "hasNormalMap", esp->hasNormalMap && doNormal && hasNrm );
-		psPack.setBool( "hasEnvMask", esp->hasEnvironmentMask && hasEnvM );
-		psPack.setBool( "greyscaleAlpha", esp->greyscaleAlpha );
-		psPack.setBool( "greyscaleColor", esp->greyscaleColor && useMaterialTint );
-		psPack.setBool( "useFalloff", esp->useFalloff );
-		psPack.setBool( "hasRGBFalloff", esp->hasRGBFalloff );
-		psPack.setBool( "hasWeaponBlood", esp->hasWeaponBlood );
-		psPack.setVec4( "glowColor", esp->emissiveColor.red(), esp->emissiveColor.green(),
-			esp->emissiveColor.blue(), esp->emissiveColor.alpha() );
-		psPack.setFloat( "glowMult", doGlow ? esp->emissiveMult : 0.0f );
-		psPack.setVec4( "falloffParams", esp->falloff.startAngle, esp->falloff.stopAngle,
-			esp->falloff.startOpacity, esp->falloff.stopOpacity );
-		psPack.setFloat( "falloffDepth", esp->falloff.softDepth );
-		psPack.setFloat( "lightingInfluence", esp->lightingInfluence );
-		psPack.setFloat( "envReflection", effRefl );
-		psPack.setBool( "envMaskR", envMaskMode == WwFxEnvMask::R );
-		psPack.setBool( "envNormalAlphaRed", !envNormAlpha );
-		psPack.setFloat( "fLumEmittance", esp->lumEmittance );
-		psPack.setFloat( "alpha", esp->getAlpha() );
-	} else if ( twin == 15 ) {
-		if ( const auto * tp = sh->findProperty<TexturingProperty>() ) {
-			const QString basePath = tp->fileName( 0 );
-			if ( !basePath.isEmpty() && addTex( "textureUnits[0]", basePath, 3u ) ) {
-				psPack.setVec2( "textures[0].uvCenter", 0.5f, 0.5f );
-				psPack.setVec2( "textures[0].uvScale", 1.0f, 1.0f );
-				psPack.setVec2( "textures[0].uvOffset", 0.0f, 0.0f );
-				psPack.setFloat( "textures[0].uvRotation", 0.0f );
-				psPack.setInt( "textures[0].coordSet", 0 );
-				psPack.setInt( "textures[0].textureUnit", 1 );
+	if ( isGbuf ) {
+		// Fast G-Buffer pass (probeMode == 20): minimal textures (BaseMap, NormalMap, HeightMap) & geometry/cutout uniforms only
+		d.texSlots = mat.gbufSlotCount ? mat.gbufSlots.data() : nullptr;
+		d.texSlotCount = mat.gbufSlotCount;
+		if ( mat.matKind == 1u && sp ) {
+			const PbrmMaterial & m = sp->pbrm;
+			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
+			putFloat( psBuf, P.pbrOpacity, m.opacity );
+			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
+			putInt( psBuf, P.pbrComposition, std::clamp( m.composition, 0, 7 ) );
+			putFloat( psBuf, P.pbrGlobalOpacity, m.globalOpacity );
+			putFloat( psBuf, P.pbrAlphaThreshold, m.alphaThreshold );
+			putBool( psBuf, P.pbrAlphaConst, m.alphaSourceConstant );
+			putVec2( psBuf, P.uvScale, sp->uvScale.x, sp->uvScale.y );
+			putVec2( psBuf, P.uvOffset, sp->uvOffset.x, sp->uvOffset.y );
+			const auto * lsp = sh->wwLightingShader();
+			putFloat( psBuf, P.alpha, lsp ? lsp->alpha : 1.0f );
+		} else if ( mat.matKind == 2u ) {
+			const auto * lsp = sh->wwLightingShader();
+			if ( lsp ) {
+				const bool doParallax = ( scratch.optionsMask & ( 1u << 7 ) ) != 0u;
+				putVec2( psBuf, P.uvScale, lsp->uvScale.x, lsp->uvScale.y );
+				putVec2( psBuf, P.uvOffset, lsp->uvOffset.x, lsp->uvOffset.y );
+				putBool( psBuf, P.hasModelSpaceNormals, mat.hasModelSpaceNormals );
+				putBool( psBuf, P.hasHeightMap, lsp->hasHeightMap && doParallax );
+				putFloat( psBuf, P.alpha, lsp->alpha );
+				const bool treeAnim = sh->wwTreeAnim();
+				putBool( psBuf, P.lodTreeAnim, treeAnim );
+				putBool( vsBuf, V.lodTreeAnim, treeAnim );
 			}
+		} else if ( mat.matKind == 4u && mat.hasTp0 ) {
+			putVec2( psBuf, P.tex0UvCenter, 0.5f, 0.5f );
+			putVec2( psBuf, P.tex0UvScale, 1.0f, 1.0f );
+			putVec2( psBuf, P.tex0UvOffset, 0.0f, 0.0f );
+			putFloat( psBuf, P.tex0UvRotation, 0.0f );
+			putInt( psBuf, P.tex0CoordSet, 0 );
+			putInt( psBuf, P.tex0TextureUnit, 1 );
+		}
+	} else {
+		// Full shading / SSR scene pass
+		d.texSlots = mat.fullSlotCount ? mat.fullSlots.data() : nullptr;
+		d.texSlotCount = mat.fullSlotCount;
+
+		putBool( psBuf, P.cellSsrMat, mat.ssrMatFlag );
+		putInt( psBuf, P.landSplatDbg, 0 );
+		if ( mat.mulDecal != 0 )
+			putInt( psBuf, P.wwMulDecal, mat.mulDecal );
+		if ( mat.hasDecalPom )
+			putVec2( psBuf, P.wwDecalPom, mat.pomSc, mat.pomSteps );
+		if ( mat.decalAngle ) {
+			putBool( psBuf, P.wwDecalAngle, true );
+			putBool( psBuf, P.wwDecalMapped, mat.decalMapped );
+		}
+
+		const bool doLight = ( scratch.optionsMask & ( 1u << 0 ) ) != 0u;
+		const bool doSpec = ( scratch.optionsMask & ( 1u << 1 ) ) != 0u;
+		const bool doGlow = ( scratch.optionsMask & ( 1u << 2 ) ) != 0u;
+		const bool useMaterialTint = ( scratch.optionsMask & ( 1u << 3 ) ) != 0u;
+		const bool useDetailTextures = ( scratch.optionsMask & ( 1u << 4 ) ) != 0u;
+		const bool doNormal = doLight && ( ( scratch.optionsMask & ( 1u << 5 ) ) != 0u );
+		const bool doCube = doLight && ( ( scratch.optionsMask & ( 1u << 6 ) ) != 0u );
+		const bool doParallax = ( scratch.optionsMask & ( 1u << 7 ) ) != 0u;
+		const bool doGloss = ( scratch.optionsMask & ( 1u << 8 ) ) != 0u;
+
+		if ( mat.matKind == 1u && sp ) {
+			const PbrmMaterial & m = sp->pbrm;
+			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
+			putBool( psBuf, P.pbrSpecV6, true );
+			putFloat( psBuf, P.pbrSpecWeight, m.specularWeight );
+			putFloat( psBuf, P.pbrF0, std::min( pbrmIorF0( m.specularIor ), 1.0f ) );
+			putVec3( psBuf, P.pbrSpecTint, srgbToLinearScalar( m.specularTint[0] ),
+				srgbToLinearScalar( m.specularTint[1] ), srgbToLinearScalar( m.specularTint[2] ) );
+			putFloat( psBuf, P.pbrIorMax, m.specularIorMax );
+			putFloat( psBuf, P.pbrDiffuseRoughness, m.diffuseRoughness );
+			putVec3( psBuf, P.pbrBaseColor, m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] );
+			putFloat( psBuf, P.pbrOpacity, m.opacity );
+			putFloat( psBuf, P.pbrRoughness, m.roughness );
+			putFloat( psBuf, P.pbrMetallic, m.metallic );
+			putFloat( psBuf, P.pbrAo, m.ao );
+			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
+			putBool( psBuf, P.hasHlodBentNormalBA, m.hlodBentNormalInNormalBA );
+			putVec3( psBuf, P.pbrEmissiveColor, m.emissiveRGB[0], m.emissiveRGB[1], m.emissiveRGB[2] );
+			putFloat( psBuf, P.pbrEmissiveIntensity, m.emissiveIntensity );
+			putFloat( psBuf, P.pbrEmissiveMask, m.emissiveMask );
+			putBool( psBuf, P.pbrEmissiveMapColor, !m.overrideEmissiveColor );
+			putBool( psBuf, P.pbrEmissiveMapMask, !m.overrideEmissiveMask );
+			putInt( psBuf, P.pbrComposition, std::clamp( m.composition, 0, 7 ) );
+			putFloat( psBuf, P.pbrGlobalOpacity, m.globalOpacity );
+			putFloat( psBuf, P.pbrAlphaThreshold, m.alphaThreshold );
+			putBool( psBuf, P.pbrAlphaConst, m.alphaSourceConstant );
+			putBool( psBuf, P.baseIsSrgbTex, false );
+			putBool( psBuf, P.emissiveIsSrgbTex, false );
+			putBool( psBuf, P.specIsSrgbTex, false );
+			putVec2( psBuf, P.uvScale, sp->uvScale.x, sp->uvScale.y );
+			putVec2( psBuf, P.uvOffset, sp->uvOffset.x, sp->uvOffset.y );
+			const auto * lsp = sh->wwLightingShader();
+			putFloat( psBuf, P.alpha, lsp ? lsp->alpha : 1.0f );
+		} else if ( mat.matKind == 2u ) {
+			const auto * lsp = sh->wwLightingShader();
+			if ( lsp ) {
+				putVec2( psBuf, P.uvScale, lsp->uvScale.x, lsp->uvScale.y );
+				putVec2( psBuf, P.uvOffset, lsp->uvOffset.x, lsp->uvOffset.y );
+				putBool( psBuf, P.hasModelSpaceNormals, mat.hasModelSpaceNormals );
+				putBool( psBuf, P.hasGlowMap, lsp->hasGlowMap );
+				putBool( psBuf, P.hasEmit, lsp->hasEmittance );
+				putBool( psBuf, P.hasSoftlight, lsp->hasSoftlight );
+				putBool( psBuf, P.hasBacklight, lsp->hasBacklight );
+				putBool( psBuf, P.hasRimlight, lsp->hasRimlight );
+				putBool( psBuf, P.hasTintColor, lsp->hasTintColor && useMaterialTint );
+				putBool( psBuf, P.hasDetailMask, lsp->hasDetailMask && useDetailTextures );
+				putBool( psBuf, P.hasTintMask, lsp->hasTintMask && useMaterialTint );
+				putBool( psBuf, P.hasCubeMap, mat.hasCube && doCube && ( lsp->hasEnvironmentMap || lsp->bsVersion >= 151u ) );
+				putBool( psBuf, P.hasCubeMask, lsp->useEnvironmentMask );
+				putBool( psBuf, P.hasEnvMask, lsp->useEnvironmentMask );
+				putBool( psBuf, P.hasSpecularMap, lsp->hasSpecularMap );
+				putBool( psBuf, P.hasHeightMap, lsp->hasHeightMap && doParallax );
+				putBool( psBuf, P.greyscaleColor, lsp->greyscaleColor && useMaterialTint );
+				putBool( psBuf, P.useGloss, doGloss );
+				putVec3( psBuf, P.specColor, lsp->specularColor.red(), lsp->specularColor.green(), lsp->specularColor.blue() );
+				putFloat( psBuf, P.specGlossiness, lsp->specularGloss );
+				putFloat( psBuf, P.specStrength, ( doSpec && doLight ) ? lsp->specularStrength : 0.0f );
+				putFloat( psBuf, P.fresnelPower, lsp->fresnelPower );
+				putFloat( psBuf, P.paletteScale, lsp->paletteScale );
+				putFloat( psBuf, P.subsurfaceRolloff, lsp->lightingEffect1 );
+				putFloat( psBuf, P.rimPower, lsp->rimPower );
+				putFloat( psBuf, P.backlightPower, lsp->hasBacklight ? lsp->backlightPower : 0.0f );
+				putFloat( psBuf, P.lightingEffect1, lsp->lightingEffect1 );
+				putFloat( psBuf, P.lightingEffect2, lsp->lightingEffect2 );
+				if ( mat.hasXemi )
+					putVec3( psBuf, P.glowColor, mat.xemi[0], mat.xemi[1], mat.xemi[2] );
+				else
+					putVec3( psBuf, P.glowColor, lsp->emissiveColor.red(), lsp->emissiveColor.green(), lsp->emissiveColor.blue() );
+				const float effGlow = ( doGlow && doLight && ( lsp->hasEmittance || lsp->bsVersion >= 151u ) ) ? lsp->emissiveMult : 0.0f;
+				putFloat( psBuf, P.glowMult, effGlow );
+				if ( lsp->hasTintColor && useMaterialTint )
+					putVec3( psBuf, P.tintColor, lsp->tintColor.red(), lsp->tintColor.green(), lsp->tintColor.blue() );
+				putFloat( psBuf, P.envReflection, lsp->bsVersion < 151u ? lsp->environmentReflection : 1.0f );
+				{
+					const float decodeMode = mat.ownCube ? ( mat.cubeIsSrgb ? 3.0f : 1.0f ) : 0.0f;
+					putVec4( psBuf, P.cellCubeMat, ( mat.specOn && doSpec && doLight ) ? lsp->specularStrength : 0.0f,
+						lsp->specularGloss, decodeMode, 0.0f );
+				}
+				putFloat( psBuf, P.alpha, lsp->alpha );
+				putBool( psBuf, P.editorBrdf, ( scratch.optionsMask & ( 1u << 10 ) ) != 0u );
+				const bool treeAnim = sh->wwTreeAnim();
+				putBool( psBuf, P.lodTreeAnim, treeAnim );
+				putBool( vsBuf, V.lodTreeAnim, treeAnim );
+				const bool doRefr = probeMode == 0 && lsp->hasRefraction
+					&& ( ( scratch.optionsMask & ( 1u << 11 ) ) != 0u )
+					&& ( ( scratch.optionsMask & ( 1u << 12 ) ) == 0u );
+				putBool( psBuf, P.doRefraction, doRefr );
+				if ( doRefr ) {
+					d.needsRefractionCopy = true;
+					putFloat( psBuf, P.refractionStrength, lsp->refractionStrength );
+				}
+				if ( lsp->hasMultiLayerParallax && useDetailTextures ) {
+					putVec2( psBuf, P.innerScale, lsp->innerTextureScale.x, lsp->innerTextureScale.y );
+					putFloat( psBuf, P.innerThickness, lsp->innerThickness );
+					putFloat( psBuf, P.outerRefraction, lsp->outerRefractionStrength );
+					putFloat( psBuf, P.outerReflection, lsp->outerReflectionStrength );
+				}
+			}
+		} else if ( mat.matKind == 3u && sp ) {
+			const auto * esp = static_cast<const BSEffectShaderProperty *>( sp );
+			static const WwFxEnvMask kEnvMaskMode = wwFxEnvMaskRule( std::getenv( "WW_FX_ENVMASK_RED" ) );
+			static const bool kEnvNormAlpha = wwFxEnvNormalAlphaRule( std::getenv( "WW_FX_NORMALA_RED" ) );
+			const float effRefl = ( esp->hasEnvironmentMap && doCube && kEnvMaskMode != WwFxEnvMask::None )
+				? esp->environmentReflection : 0.0f;
+			putVec2( psBuf, P.uvScale, esp->uvScale.x, esp->uvScale.y );
+			putVec2( psBuf, P.uvOffset, esp->uvOffset.x, esp->uvOffset.y );
+			putBool( psBuf, P.hasSourceTexture, esp->hasSourceTexture && mat.hasSrc );
+			putBool( psBuf, P.hasGreyscaleMap, esp->hasGreyscaleMap && mat.hasGs );
+			putBool( psBuf, P.hasCubeMap, esp->hasEnvironmentMap && mat.hasCube );
+			putBool( psBuf, P.hasNormalMap, esp->hasNormalMap && doNormal && mat.hasNrm );
+			putBool( psBuf, P.hasEnvMask, esp->hasEnvironmentMask && mat.hasEnvM );
+			putBool( psBuf, P.greyscaleAlpha, esp->greyscaleAlpha );
+			putBool( psBuf, P.greyscaleColor, esp->greyscaleColor && useMaterialTint );
+			putBool( psBuf, P.useFalloff, esp->useFalloff );
+			putBool( psBuf, P.hasRGBFalloff, esp->hasRGBFalloff );
+			putBool( psBuf, P.hasWeaponBlood, esp->hasWeaponBlood );
+			putVec4( psBuf, P.glowColor, esp->emissiveColor.red(), esp->emissiveColor.green(),
+				esp->emissiveColor.blue(), esp->emissiveColor.alpha() );
+			putFloat( psBuf, P.glowMult, doGlow ? esp->emissiveMult : 0.0f );
+			putVec4( psBuf, P.falloffParams, esp->falloff.startAngle, esp->falloff.stopAngle,
+				esp->falloff.startOpacity, esp->falloff.stopOpacity );
+			putFloat( psBuf, P.falloffDepth, esp->falloff.softDepth );
+			putFloat( psBuf, P.lightingInfluence, esp->lightingInfluence );
+			putFloat( psBuf, P.envReflection, effRefl );
+			putBool( psBuf, P.envMaskR, kEnvMaskMode == WwFxEnvMask::R );
+			putBool( psBuf, P.envNormalAlphaRed, !kEnvNormAlpha );
+			putFloat( psBuf, P.fLumEmittance, esp->lumEmittance );
+			putFloat( psBuf, P.alpha, esp->getAlpha() );
+		} else if ( mat.matKind == 4u && mat.hasTp0 ) {
+			putVec2( psBuf, P.tex0UvCenter, 0.5f, 0.5f );
+			putVec2( psBuf, P.tex0UvScale, 1.0f, 1.0f );
+			putVec2( psBuf, P.tex0UvOffset, 0.0f, 0.0f );
+			putFloat( psBuf, P.tex0UvRotation, 0.0f );
+			putInt( psBuf, P.tex0CoordSet, 0 );
+			putInt( psBuf, P.tex0TextureUnit, 1 );
 		}
 	}
 
-	d.vsLooseUbo = vsPack.buf.empty() ? nullptr : vsPack.buf.data();
-	d.vsLooseBytes = vsPack.buf.size();
-	d.looseUbo = psPack.buf.empty() ? nullptr : psPack.buf.data();
-	d.looseBytes = psPack.buf.size();
+	d.vsLooseUbo = vsBuf.empty() ? nullptr : vsBuf.data();
+	d.vsLooseBytes = vsBuf.size();
+	d.looseUbo = psBuf.empty() ? nullptr : psBuf.data();
+	d.looseBytes = psBuf.size();
 
-	if ( culled ) {
-		for ( std::size_t k = 0; k + 1 < cullRanges.size(); k += 2 ) {
-			if ( cullRanges[k + 1] == 0u )
+	if ( item.culled ) {
+		const std::uint32_t end = item.rangeOff + item.rangeCnt;
+		for ( std::uint32_t k = item.rangeOff; k + 1u < end; k += 2u ) {
+			if ( cullRangesPool[k + 1u] == 0u )
 				continue;
-			d.firstIndex = cullRanges[k] * 3u;
-			d.indexCount = cullRanges[k + 1] * 3u;
+			d.firstIndex = cullRangesPool[k] * 3u;
+			d.indexCount = cullRangesPool[k + 1u] * 3u;
 			WwVkPresent::directDraw( d );
 		}
 	} else {
@@ -790,6 +1836,19 @@ void drawCellWaterShapesNative( Scene * scene, const std::vector<Shape *> & wate
 	}
 }
 
+void syncCellCaches( const Scene * scene )
+{
+	static std::uint64_t sCellSeenGen = 0u;
+	const std::uint64_t curGen = WwVkPresent::directCacheGen();
+	if ( curGen != sCellSeenGen ) {
+		directTexPathCache().clear();
+		directTexSrgbCache().clear();
+		directMeshHandleCache().clear();
+		sCellSeenGen = curGen;
+	}
+	cellShapeMatCache().sync( scene ? scene->nifModel : nullptr, curGen );
+}
+
 }  // namespace
 
 void wwVkCellSetFrameContext( const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, const WwVkCellFrameGlobals & globals )
@@ -816,26 +1875,24 @@ bool wwVkCellRenderGbuf( Scene * scene, std::uintptr_t gbufKey, std::uintptr_t g
 		why = "wwVkCellRenderGbuf: frame context not initialized";
 		return false;
 	}
-	static std::uint64_t sCellSeenGen = 0u;
-	const std::uint64_t curGen = WwVkPresent::directCacheGen();
-	if ( curGen != sCellSeenGen ) {
-		directTexPathCache().clear();
-		directTexSrgbCache().clear();
-		directMeshHandleCache().clear();
-		sCellSeenGen = curGen;
-	}
+	syncCellCaches( scene );
 
-	CellCollectedLists lists;
-	for ( Node * root : scene->roots.list() )
-		walkCellNode( scene, root, false, true, false, false, lists );
+	CellFrameCache localCache;
+	CellFrameCache & fc = ( cellFrameCache().active && cellFrameCache().scene == scene ) ? cellFrameCache() : localCache;
+	if ( &fc == &localCache )
+		buildCellFrameCache( scene, false, true, false, false, true, nullptr, localCache );
 
 	if ( !WwVkPresent::directBeginGbuf( gbufKey, gbufDepthKey, w, h, C.globals.ssrPrevStencil, why, true ) )
 		return false;
+	WwVkPresent::directSetPassGlobalUbo( &C.globalUbo, sizeof( C.globalUbo ) );
 
-	for ( const CellCollectedLists::ShapeItem & it : lists.opaque ) {
+	CellPassScratch & scratch = cellPassScratch();
+	scratch.beginPass( scene );
+	for ( const CellFrameCache::ShapeItem & it : fc.opaque ) {
 		if ( it.twin == 7 || it.twin == 8 || it.twin == 10 )
 			continue;  // skip effects/decals in opaque G-buffer pass
-		emitCellShape( scene, it.sh, C.globalUbo, C.globals, it.ast, it.twin, false, 20, 0u, 0u, why );
+		const int gbufTwin = ( it.twin == 3 ) ? 2 : ( it.twin == 6 ) ? 5 : it.twin;
+		emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, gbufTwin, false, 20, 0u, 0u, scratch, why );
 	}
 
 	return WwVkPresent::directEnd( why );
@@ -852,19 +1909,31 @@ bool wwVkCellRenderSsrScene( Scene * scene, std::uintptr_t sceneKey, std::uintpt
 		why = "wwVkCellRenderSsrScene: frame context not initialized";
 		return false;
 	}
-	CellCollectedLists lists;
-	for ( Node * root : scene->roots.list() )
-		walkCellNode( scene, root, C.globals.csmOn, true, false, false, lists );
+	syncCellCaches( scene );
+
+	CellFrameCache localCache;
+	CellFrameCache & fc = ( cellFrameCache().active && cellFrameCache().scene == scene ) ? cellFrameCache() : localCache;
+	if ( &fc == &localCache )
+		buildCellFrameCache( scene, C.globals.csmOn, true, false, false, true, nullptr, localCache );
 
 	pushCellFrameGlobalsToDirect( C.globals );
 	if ( !WwVkPresent::directBeginGbuf( sceneKey, depthKey, w, h, false, why, false ) ) {
 		WwVkPresent::directClearFrameGlobals();
 		return false;
 	}
-	for ( const CellCollectedLists::ShapeItem & it : lists.opaque ) {
+	WwVkPresent::directSetPassGlobalUbo( &C.globalUbo, sizeof( C.globalUbo ) );
+
+	CellPassScratch & scratch = cellPassScratch();
+	scratch.beginPass( scene );
+	for ( const CellFrameCache::ShapeItem & it : fc.opaque ) {
 		if ( it.twin == 7 || it.twin == 8 || it.twin == 10 )
 			continue;
-		emitCellShape( scene, it.sh, C.globalUbo, C.globals, it.ast, it.twin, false, 60, 0u, 0u, why );
+		emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, it.twin, false, 60, 0u, 0u, scratch, why );
+	}
+	for ( const CellFrameCache::ShapeItem & it : fc.landSplat ) {
+		if ( it.twin == 7 || it.twin == 8 || it.twin == 10 )
+			continue;
+		emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, it.twin, false, 60, 0u, 0u, scratch, why );
 	}
 	const bool ok = WwVkPresent::directEnd( why );
 	WwVkPresent::directClearFrameGlobals();
@@ -882,30 +1951,12 @@ bool wwVkCellPaintNearGeometry( Scene * scene, bool opaquePass, bool blendedPass
 		why = "wwVkCellPaintNearGeometry: frame context not initialized";
 		return false;
 	}
-	static std::uint64_t sCellSeenGen = 0u;
-	const std::uint64_t curGen = WwVkPresent::directCacheGen();
-	if ( curGen != sCellSeenGen ) {
-		directTexPathCache().clear();
-		directTexSrgbCache().clear();
-		directMeshHandleCache().clear();
-		sCellSeenGen = curGen;
-	}
+	syncCellCaches( scene );
 
-	CellCollectedLists lists;
-	for ( Node * root : scene->roots.list() )
-		walkCellNode( scene, root, C.globals.csmOn, opaquePass, blendedPass, false, lists );
-
-	if ( blendedPass ) {
-		// glscene.cpp:822-875 (FXD1): decals draw first; stable_sort preserves welded cell bucket order
-		std::stable_sort( lists.blended.begin(), lists.blended.end(),
-			[]( const CellCollectedLists::ShapeItem & a, const CellCollectedLists::ShapeItem & b ) {
-				const bool da = a.sh->wwDecalDrawsFirst();
-				const bool db = b.sh->wwDecalDrawsFirst();
-				if ( da != db )
-					return da;
-				return a.sh->viewTrans().translation[2] < b.sh->viewTrans().translation[2];
-			} );
-	}
+	CellFrameCache localCache;
+	CellFrameCache & fc = ( cellFrameCache().active && cellFrameCache().scene == scene ) ? cellFrameCache() : localCache;
+	if ( &fc == &localCache )
+		buildCellFrameCache( scene, C.globals.csmOn, opaquePass, blendedPass, false, true, nullptr, localCache );
 
 	pushCellFrameGlobalsToDirect( C.globals );
 
@@ -918,6 +1969,7 @@ bool wwVkCellPaintNearGeometry( Scene * scene, bool opaquePass, bool blendedPass
 		WwVkPresent::directClearFrameGlobals();
 		return false;
 	}
+	WwVkPresent::directSetPassGlobalUbo( &C.globalUbo, sizeof( C.globalUbo ) );
 
 	auto cellStencilRef = []( int twin ) -> std::uint32_t {
 		// renderer.cpp:1028-1031: 1 = linear cell program or cell effect; 2 = non-cell sRGB program
@@ -926,20 +1978,26 @@ bool wwVkCellPaintNearGeometry( Scene * scene, bool opaquePass, bool blendedPass
 	};
 	const std::uint32_t stMask = hdrTarget ? 0x03u : 0u;
 
+	CellPassScratch & scratch = cellPassScratch();
+	scratch.beginPass( scene );
+
 	if ( opaquePass ) {
-		for ( const CellCollectedLists::ShapeItem & it : lists.opaque )
-			emitCellShape( scene, it.sh, C.globalUbo, C.globals, it.ast, it.twin, C.globals.rtGiOn, 0,
-				hdrTarget ? cellStencilRef( it.twin ) : 0u, stMask, why );
+		for ( const CellFrameCache::ShapeItem & it : fc.opaque )
+			emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, it.twin, C.globals.rtGiOn, 0,
+				hdrTarget ? cellStencilRef( it.twin ) : 0u, stMask, scratch, why );
+		for ( const CellFrameCache::ShapeItem & it : fc.landSplat )
+			emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, it.twin, C.globals.rtGiOn, 0,
+				hdrTarget ? cellStencilRef( it.twin ) : 0u, stMask, scratch, why );
 	}
 	if ( blendedPass ) {
-		for ( const CellCollectedLists::ShapeItem & it : lists.blended ) {
-			emitCellShape( scene, it.sh, C.globalUbo, C.globals, it.ast, it.twin, C.globals.rtGiOn, 0,
-				hdrTarget ? cellStencilRef( it.twin ) : 0u, stMask, why );
+		for ( const CellFrameCache::ShapeItem & it : fc.blended ) {
+			emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, it.twin, C.globals.rtGiOn, 0,
+				hdrTarget ? cellStencilRef( it.twin ) : 0u, stMask, scratch, why );
 		}
-		for ( Particles * p : lists.particles )
+		for ( Particles * p : fc.particles )
 			emitDirectParticles( scene, p, C.globalUbo, why, hdrTarget, C.globals.cellFxUnlitK );
 		const Matrix4 viewMat = scene->view.toMatrix4();
-		for ( ProcLightningController * pl : lists.bolts )
+		for ( ProcLightningController * pl : fc.bolts )
 			emitDirectBolt( scene, pl, viewMat, C.globalUbo, why, hdrTarget );
 		scene->pendingBolts.clear();
 	}
@@ -1066,6 +2124,16 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		std::memcpy( fg.farSwayBlock, fs.block, sizeof( fg.farSwayBlock ) );
 	}
 	wwVkCellSetFrameContext( globalUbo, fg );
+
+	// Wave 151B Lane 2 + 151C: Single scene-root walk + camera frustum cull per frame (including water), reused across G-buf, SSR, Opaque, Water & Blended
+	CellFrameCache & fc = cellFrameCache();
+	buildCellFrameCache( scene, fg.csmOn, true, true, true, true, &proj, fc );
+	fc.active = true;
+	struct FrameCacheGuard
+	{
+		CellFrameCache & c;
+		~FrameCacheGuard() { c.active = false; }
+	} fcGuard { fc };
 
 	// 3. Screen-space pre-passes (AO G-buffer via wwVkCellRenderGbuf, ReSTIR, Ocean, SSR, Contact, SSGI, VolAir, ReflProbes)
 	const bool cellPasses = !scene->selecting;
@@ -1231,15 +2299,10 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		}
 
 		// Native Vulkan Water surfaces (after opaque & far cards, before translucent effects)
-		{
-			CellCollectedLists waterList;
-			for ( Node * root : scene->roots.list() )
-				walkCellNode( scene, root, fg.csmOn, false, false, true, waterList );
-			if ( !waterList.water.empty() ) {
-				PassTime::begin( PassTime::Water );
-				drawCellWaterShapesNative( scene, waterList.water, globalUbo, fg );
-				PassTime::end( PassTime::Water );
-			}
+		if ( !fc.water.empty() ) {
+			PassTime::begin( PassTime::Water );
+			drawCellWaterShapesNative( scene, fc.water, globalUbo, fg );
+			PassTime::end( PassTime::Water );
 		}
 
 		PassTime::begin( PassTime::Sorted );
@@ -1257,6 +2320,11 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 			PassTime::begin( PassTime::FarCards );
 			wwCellFarLodCards( scene, false, false );
 			PassTime::end( PassTime::FarCards );
+		}
+		if ( !fc.water.empty() ) {
+			PassTime::begin( PassTime::Water );
+			drawCellWaterShapesNative( scene, fc.water, globalUbo, fg );
+			PassTime::end( PassTime::Water );
 		}
 		PassTime::begin( PassTime::Sorted );
 		if ( !wwVkCellPaintNearGeometry( scene, false, true, false, nullptr, why ) )

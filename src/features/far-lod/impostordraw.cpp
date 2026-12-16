@@ -23,6 +23,7 @@ BSD License - see nifskope.h
 #include "impostorcard.h"
 #include "model/nifmodel.h"
 #include "features/vkframe/vkfarcards.h"	// lane VKFAR2 (row G3): the far cards on the Vulkan view
+#include "features/vkframe/vkobjmesh.h"	// Wave 151A: directCacheGen() teardown guard for nativeSheetTwin
 
 #include <QCoreApplication>
 #include <QDir>
@@ -1400,28 +1401,45 @@ static bool nativeSheetTwin( const ImpostorSheet & sheet, int layer, WwVkPresent
 	out.minF = 0x2703;  // GL_LINEAR_MIPMAP_LINEAR
 	out.magF = 0x2601;  // GL_LINEAR
 	out.wrap[0] = out.wrap[1] = out.wrap[2] = 0x812F;  // GL_CLAMP_TO_EDGE
+	const QString & primary = !sheet.localPath.isEmpty() ? sheet.localPath : sheet.resolved;
+	if ( primary.isEmpty() )
+		return false;
+	const int effLayer = std::max( layer, 0 );
+	const QString cacheKey = primary + QChar( '#' ) + QString::number( effLayer );
+	static QHash<QString, NativeSheetEntry> sCache;
+	static std::uint64_t sCacheGen = 0;
+	static std::uintptr_t sNextKey = 0xF4C00001u;
+	const std::uint64_t gen = WwVkPresent::directCacheGen();
+	if ( sCacheGen != gen ) {
+		sCache.clear();
+		sCacheGen = gen;
+	}
+	// Wave 151B: check cache BEFORE QFileInfo::exists() to avoid 100+ Win32 stat() syscalls per frame
+	auto it = sCache.find( cacheKey );
+	if ( it != sCache.end() ) {
+		if ( it->failed || !it->twinKey )
+			return false;
+		if ( WwVkPresent::farTwinIs( it->twinKey, 0 ) ) {
+			out.twinKey = it->twinKey;
+			out.w = it->w;
+			out.h = it->h;
+			out.levels = it->levels;
+			out.glFmt = it->glFmt;
+			out.minF = 0x2703; // GL_LINEAR_MIPMAP_LINEAR
+			out.magF = 0x2601; // GL_LINEAR
+			out.wrap[0] = out.wrap[1] = out.wrap[2] = 0x812F; // GL_CLAMP_TO_EDGE
+			return true;
+		}
+		sCache.erase( it );
+	}
 	QString file = sheet.localPath;
 	if ( file.isEmpty() || !QFileInfo::exists( file ) )
 		file = ( !sheet.resolved.isEmpty() && QFileInfo( sheet.resolved ).isAbsolute() ) ? sheet.resolved : QString();
-	if ( file.isEmpty() )
+	if ( file.isEmpty() ) {
+		NativeSheetEntry e;
+		e.failed = true;
+		sCache.insert( cacheKey, e );
 		return false;
-	const int effLayer = std::max( layer, 0 );
-	const QString cacheKey = file + QChar( '#' ) + QString::number( effLayer );
-	static QHash<QString, NativeSheetEntry> sCache;
-	static std::uintptr_t sNextKey = 0xF4C00001u;
-	auto it = sCache.constFind( cacheKey );
-	if ( it != sCache.constEnd() ) {
-		if ( it->failed || !it->twinKey )
-			return false;
-		out.twinKey = it->twinKey;
-		out.w = it->w;
-		out.h = it->h;
-		out.levels = it->levels;
-		out.glFmt = it->glFmt;
-		out.minF = 0x2703; // GL_LINEAR_MIPMAP_LINEAR
-		out.magF = 0x2601; // GL_LINEAR
-		out.wrap[0] = out.wrap[1] = out.wrap[2] = 0x812F; // GL_CLAMP_TO_EDGE
-		return true;
 	}
 	NativeSheetEntry e;
 	gli::texture t;
@@ -1485,6 +1503,105 @@ static bool nativeSheetTwin( const ImpostorSheet & sheet, int layer, WwVkPresent
 	return true;
 }
 
+struct FarCardsOff
+{
+	int vsCardBase = -1, vsFrameTableBase = -1, vsCardOrtho = -1, vsCardEyeModel = -1, vsModelViewMatrix = -1, vsUseDepthOffset = -1;
+	int psModelViewMatrix = -1, psUseHeightBlend = -1, psDepthSearchSteps = -1, psAlphaThreshold = -1, psSwayAmplitude = -1;
+	int psCutRule = -1, psHasMaskSheet = -1, psHasEmissiveSheet = -1, psUseDepthOffset = -1, psDebugChannel = -1;
+	int psEmissiveScale = -1, psCellOn = -1, psCellSunScale = -1, psUseBakedAo = -1, psCellIsOn = -1;
+	int psCellIsLinear = -1, psCellIsVanCurve = -1, psCardLodTint = -1, psFamilyPbr = -1, psCardMipCap = -1;
+	int psCardCovFloor = -1, psCardCovBase = -1, psCellRow = -1, psFogView = -1, psFogDistScale = -1, psCellHasDir = -1;
+	int psCellDirTo = -1, psCellDirColor = -1, psCellHasDalc = -1, psCellExtDalc = -1, psCellDalc = -1;
+	int psCellIsExposure = -1, psCellIsE = -1, psCellIsAdapted = -1, psCellIsCine = -1, psCellIsTint = -1;
+	int psCellIsWbD = -1, psFogOn = -1, psFogUnit = -1, psFogK = -1, psFogSun = -1, psFogSunColour = -1;
+
+	static int findOff( const WwVkPresent::FxField * tab, int n, const char * name )
+	{
+		for ( int i = 0; i < n; i++ )
+			if ( std::strcmp( tab[i].name, name ) == 0 )
+				return tab[i].offset;
+		return -1;
+	}
+	static void putAt( std::uint8_t * dst, int off, const void * src, std::size_t bytes )
+	{
+		if ( off >= 0 )
+			std::memcpy( dst + off, src, bytes );
+	}
+	static const FarCardsOff & get()
+	{
+		static const FarCardsOff o = []() {
+			FarCardsOff f;
+			const int nVs = int( sizeof( WwVkPresent::kT_farcardsVs ) / sizeof( WwVkPresent::kT_farcardsVs[0] ) );
+			const int nPs = int( sizeof( WwVkPresent::kT_farcards ) / sizeof( WwVkPresent::kT_farcards[0] ) );
+			f.vsCardBase = findOff( WwVkPresent::kT_farcardsVs, nVs, "cardBase" );
+			f.vsFrameTableBase = findOff( WwVkPresent::kT_farcardsVs, nVs, "frameTableBase" );
+			f.vsCardOrtho = findOff( WwVkPresent::kT_farcardsVs, nVs, "cardOrtho" );
+			f.vsCardEyeModel = findOff( WwVkPresent::kT_farcardsVs, nVs, "cardEyeModel" );
+			f.vsModelViewMatrix = findOff( WwVkPresent::kT_farcardsVs, nVs, "modelViewMatrix" );
+			f.vsUseDepthOffset = findOff( WwVkPresent::kT_farcardsVs, nVs, "useDepthOffset" );
+			f.psModelViewMatrix = findOff( WwVkPresent::kT_farcards, nPs, "modelViewMatrix" );
+			f.psUseHeightBlend = findOff( WwVkPresent::kT_farcards, nPs, "useHeightBlend" );
+			f.psDepthSearchSteps = findOff( WwVkPresent::kT_farcards, nPs, "depthSearchSteps" );
+			f.psAlphaThreshold = findOff( WwVkPresent::kT_farcards, nPs, "alphaThreshold" );
+			f.psSwayAmplitude = findOff( WwVkPresent::kT_farcards, nPs, "swayAmplitude" );
+			f.psCutRule = findOff( WwVkPresent::kT_farcards, nPs, "cutRule" );
+			f.psHasMaskSheet = findOff( WwVkPresent::kT_farcards, nPs, "hasMaskSheet" );
+			f.psHasEmissiveSheet = findOff( WwVkPresent::kT_farcards, nPs, "hasEmissiveSheet" );
+			f.psUseDepthOffset = findOff( WwVkPresent::kT_farcards, nPs, "useDepthOffset" );
+			f.psDebugChannel = findOff( WwVkPresent::kT_farcards, nPs, "debugChannel" );
+			f.psEmissiveScale = findOff( WwVkPresent::kT_farcards, nPs, "emissiveScale" );
+			f.psCellOn = findOff( WwVkPresent::kT_farcards, nPs, "cellOn" );
+			f.psCellSunScale = findOff( WwVkPresent::kT_farcards, nPs, "cellSunScale" );
+			f.psUseBakedAo = findOff( WwVkPresent::kT_farcards, nPs, "useBakedAo" );
+			f.psCellIsOn = findOff( WwVkPresent::kT_farcards, nPs, "cellIsOn" );
+			f.psCellIsLinear = findOff( WwVkPresent::kT_farcards, nPs, "cellIsLinear" );
+			f.psCellIsVanCurve = findOff( WwVkPresent::kT_farcards, nPs, "cellIsVanCurve" );
+			f.psCardLodTint = findOff( WwVkPresent::kT_farcards, nPs, "cardLodTint" );
+			f.psFamilyPbr = findOff( WwVkPresent::kT_farcards, nPs, "familyPbr" );
+			f.psCardMipCap = findOff( WwVkPresent::kT_farcards, nPs, "cardMipCap" );
+			f.psCardCovFloor = findOff( WwVkPresent::kT_farcards, nPs, "cardCovFloor" );
+			f.psCardCovBase = findOff( WwVkPresent::kT_farcards, nPs, "cardCovBase" );
+			f.psCellRow = findOff( WwVkPresent::kT_farcards, nPs, "cellRow" );
+			f.psFogView = findOff( WwVkPresent::kT_farcards, nPs, "fogView" );
+			f.psFogDistScale = findOff( WwVkPresent::kT_farcards, nPs, "fogDistScale" );
+			f.psCellHasDir = findOff( WwVkPresent::kT_farcards, nPs, "cellHasDir" );
+			f.psCellDirTo = findOff( WwVkPresent::kT_farcards, nPs, "cellDirTo" );
+			f.psCellDirColor = findOff( WwVkPresent::kT_farcards, nPs, "cellDirColor" );
+			f.psCellHasDalc = findOff( WwVkPresent::kT_farcards, nPs, "cellHasDalc" );
+			f.psCellExtDalc = findOff( WwVkPresent::kT_farcards, nPs, "cellExtDalc" );
+			f.psCellDalc = findOff( WwVkPresent::kT_farcards, nPs, "cellDalc" );
+			f.psCellIsExposure = findOff( WwVkPresent::kT_farcards, nPs, "cellIsExposure" );
+			f.psCellIsE = findOff( WwVkPresent::kT_farcards, nPs, "cellIsE" );
+			f.psCellIsAdapted = findOff( WwVkPresent::kT_farcards, nPs, "cellIsAdapted" );
+			f.psCellIsCine = findOff( WwVkPresent::kT_farcards, nPs, "cellIsCine" );
+			f.psCellIsTint = findOff( WwVkPresent::kT_farcards, nPs, "cellIsTint" );
+			f.psCellIsWbD = findOff( WwVkPresent::kT_farcards, nPs, "cellIsWbD" );
+			f.psFogOn = findOff( WwVkPresent::kT_farcards, nPs, "fogOn" );
+			f.psFogUnit = findOff( WwVkPresent::kT_farcards, nPs, "fogUnit" );
+			f.psFogK = findOff( WwVkPresent::kT_farcards, nPs, "fogK" );
+			f.psFogSun = findOff( WwVkPresent::kT_farcards, nPs, "fogSun" );
+			f.psFogSunColour = findOff( WwVkPresent::kT_farcards, nPs, "fogSunColour" );
+			return f;
+		}();
+		return o;
+	}
+};
+
+struct NativeCardScratch
+{
+	QHash<const ImpostorCardSet *, int> groupOf;
+	QVector<const ImpostorCardSet *> sets;
+	QVector<int> count, groupOfCard, first, fill;
+	std::vector<ImpostorDraw::InstCard> prevCards;
+	bool dataValid = false;
+	std::uint64_t dataCacheGen = 0;
+	quint64 dataTabKey = 0;
+	int dataForceConv = -1;
+	bool dataDepthOffset = false;
+	float dataSlider = -1.0f;
+	float dataEye[3] = { 0.0f, 0.0f, 0.0f };
+};
+
 static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw::InstCard> & cards,
 	const ImpostorDraw::Options & opt, quint64 tableKey, ImpostorDraw::InstStats * stats )
 {
@@ -1502,65 +1619,108 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		return false;
 	}
 	static InstGl gNat;
+	static NativeCardScratch scNat;
+	static std::uint64_t sTabCacheGen = 0;
+	const std::uint64_t tabGen = WwVkPresent::directCacheGen();
+	if ( sTabCacheGen != tabGen ) {
+		sTabCacheGen = tabGen;
+		gNat.tabDirty = true;
+		scNat.dataValid = false;
+	}
 	const quint64 key = tableKey * 4 + ( opt.forceConvention ? 1 + quint64( opt.convention ) : 0 );
 	if ( gNat.tabKey != key ) {
 		gNat.tabKey = key;
 		gNat.tabBase.clear();
 		gNat.tab.clear();
 		gNat.tabDirty = true;
-	}
-	QHash<const ImpostorCardSet *, int> groupOf;
-	QVector<const ImpostorCardSet *> sets;
-	QVector<int> count;
-	QVector<int> groupOfCard( cards.size() );
-	for ( int i = 0; i < cards.size(); i++ ) {
-		auto it = groupOf.constFind( cards.at( i ).set );
-		if ( it == groupOf.constEnd() ) {
-			it = groupOf.insert( cards.at( i ).set, sets.size() );
-			sets << cards.at( i ).set;
-			count << 0;
-		}
-		count[*it]++;
-		groupOfCard[i] = *it;
-	}
-	QVector<int> first( sets.size() ), fill( sets.size() );
-	for ( int s = 0, run = 0; s < sets.size(); s++ ) {
-		first[s] = fill[s] = run;
-		run += count.at( s );
+		scNat.dataValid = false;
 	}
 	const ImpostorDraw::Resolved rs = ImpostorDraw::resolve( opt );
 	const Vector3 eye = eyeWorld( scene );
-	gNat.data.resize( size_t( cards.size() ) * kInstTexels * 4 );
-	for ( int i = 0; i < cards.size(); i++ ) {
-		const ImpostorDraw::InstCard & c = cards.at( i );
-		const ImpostorCardSet & set = *c.set;
-		ImpostorDraw::Options o = opt;
-		o.worldScale = c.scale;
-		o.swayPhase = c.swayPhase;
-		CardPick pk;
-		pickCard( scene, set, Vector3( c.offset[0], c.offset[1], c.offset[2] ), o, rs, &eye, pk );
-		frameTableBase( set, opt, gNat );
-		const float sc = pk.sc;
-		float * d = gNat.data.data() + size_t( fill[groupOfCard.at( i )]++ ) * kInstTexels * 4;
-		d[0] = pk.centre[0]; d[1] = pk.centre[1]; d[2] = pk.centre[2]; d[3] = set.depthSpan * sc;
-		d[4] = set.halfW * sc; d[5] = set.halfH * sc; d[6] = o.swayPhase; d[7] = sc;
-		d[8] = pk.rightV[0]; d[9] = pk.rightV[1]; d[10] = pk.rightV[2]; d[11] = float( pk.frameCount );
-		d[12] = pk.upV[0]; d[13] = pk.upV[1]; d[14] = pk.upV[2]; d[15] = float( pk.idx[0] );
-		d[16] = pk.fwdV[0]; d[17] = pk.fwdV[1]; d[18] = pk.fwdV[2]; d[19] = float( pk.idx[1] );
-		d[20] = pk.w[0]; d[21] = pk.w[1]; d[22] = pk.w[2]; d[23] = float( pk.idx[2] );
+	const int forceConv = opt.forceConvention ? int( opt.convention ) : -1;
+	bool cardsSame = scNat.dataValid && scNat.dataCacheGen == tabGen && scNat.dataTabKey == key
+		&& scNat.dataForceConv == forceConv && scNat.dataDepthOffset == opt.depthOffset
+		&& scNat.dataSlider == opt.slider
+		&& scNat.dataEye[0] == eye[0] && scNat.dataEye[1] == eye[1] && scNat.dataEye[2] == eye[2]
+		&& scNat.prevCards.size() == std::size_t( cards.size() );
+	if ( cardsSame ) {
+		const ImpostorDraw::InstCard * a = scNat.prevCards.data();
+		const ImpostorDraw::InstCard * b = cards.constData();
+		const std::size_t n = scNat.prevCards.size();
+		for ( std::size_t i = 0; i < n; i++ ) {
+			if ( a[i].set != b[i].set || a[i].offset[0] != b[i].offset[0] || a[i].offset[1] != b[i].offset[1]
+				|| a[i].offset[2] != b[i].offset[2] || a[i].scale != b[i].scale || a[i].swayPhase != b[i].swayPhase ) {
+				cardsSame = false;
+				break;
+			}
+		}
 	}
 	static char kDataKeyTag = 0, kTabKeyTag = 0;
 	const std::uintptr_t dataKey = reinterpret_cast<std::uintptr_t>( &kDataKeyTag );
 	const std::uintptr_t tabKey = reinterpret_cast<std::uintptr_t>( &kTabKeyTag );
 	std::string why;
-	st.bytes = qint64( gNat.data.size() * sizeof( float ) );
-	if ( !WwVkPresent::farTexelBufferSetNative( dataKey, gNat.data.data(), size_t( st.bytes ), 0x8814u, why ) )
-		return false;
+	if ( !cardsSame ) {
+		scNat.groupOf.clear();
+		scNat.sets.clear();
+		scNat.count.clear();
+		scNat.groupOfCard.resize( cards.size() );
+		for ( int i = 0; i < cards.size(); i++ ) {
+			const ImpostorCardSet * cset = cards.at( i ).set;
+			auto it = scNat.groupOf.constFind( cset );
+			if ( it == scNat.groupOf.constEnd() ) {
+				it = scNat.groupOf.insert( cset, scNat.sets.size() );
+				scNat.sets.append( cset );
+				scNat.count.append( 0 );
+			}
+			scNat.count[*it]++;
+			scNat.groupOfCard[i] = *it;
+		}
+		scNat.first.resize( scNat.sets.size() );
+		scNat.fill.resize( scNat.sets.size() );
+		for ( int s = 0, run = 0; s < scNat.sets.size(); s++ ) {
+			scNat.first[s] = scNat.fill[s] = run;
+			run += scNat.count.at( s );
+			// Wave 151B: hoist frameTableBase outside the 18,614-card inner loop (once per card set!)
+			frameTableBase( *scNat.sets.at( s ), opt, gNat );
+		}
+		gNat.data.resize( size_t( cards.size() ) * kInstTexels * 4 );
+		for ( int i = 0; i < cards.size(); i++ ) {
+			const ImpostorDraw::InstCard & c = cards.at( i );
+			const ImpostorCardSet & set = *c.set;
+			ImpostorDraw::Options o = opt;
+			o.worldScale = c.scale;
+			o.swayPhase = c.swayPhase;
+			CardPick pk;
+			pickCard( scene, set, Vector3( c.offset[0], c.offset[1], c.offset[2] ), o, rs, &eye, pk );
+			const float sc = pk.sc;
+			float * d = gNat.data.data() + size_t( scNat.fill[scNat.groupOfCard.at( i )]++ ) * kInstTexels * 4;
+			d[0] = pk.centre[0]; d[1] = pk.centre[1]; d[2] = pk.centre[2]; d[3] = set.depthSpan * sc;
+			d[4] = set.halfW * sc; d[5] = set.halfH * sc; d[6] = o.swayPhase; d[7] = sc;
+			d[8] = pk.rightV[0]; d[9] = pk.rightV[1]; d[10] = pk.rightV[2]; d[11] = float( pk.frameCount );
+			d[12] = pk.upV[0]; d[13] = pk.upV[1]; d[14] = pk.upV[2]; d[15] = float( pk.idx[0] );
+			d[16] = pk.fwdV[0]; d[17] = pk.fwdV[1]; d[18] = pk.fwdV[2]; d[19] = float( pk.idx[1] );
+			d[20] = pk.w[0]; d[21] = pk.w[1]; d[22] = pk.w[2]; d[23] = float( pk.idx[2] );
+		}
+		st.bytes = qint64( gNat.data.size() * sizeof( float ) );
+		if ( !WwVkPresent::farTexelBufferSetNative( dataKey, gNat.data.data(), size_t( st.bytes ), 0x8814u, why ) )
+			return false;
+		scNat.prevCards.assign( cards.constData(), cards.constData() + cards.size() );
+		scNat.dataCacheGen = tabGen;
+		scNat.dataTabKey = key;
+		scNat.dataForceConv = forceConv;
+		scNat.dataDepthOffset = opt.depthOffset;
+		scNat.dataSlider = opt.slider;
+		scNat.dataEye[0] = eye[0]; scNat.dataEye[1] = eye[1]; scNat.dataEye[2] = eye[2];
+		scNat.dataValid = true;
+	}
 	if ( gNat.tabDirty && !gNat.tab.empty() ) {
 		if ( !WwVkPresent::farTexelBufferSetNative( tabKey, gNat.tab.data(), gNat.tab.size() * sizeof( float ), 0x8814u, why ) )
 			return false;
 		gNat.tabDirty = false;
 	}
+	const QVector<const ImpostorCardSet *> & sets = scNat.sets;
+	const QVector<int> & count = scNat.count;
+	const QVector<int> & first = scNat.first;
 	static WwVkPresent::FarCardsRun t;
 	t = WwVkPresent::FarCardsRun();
 	t.w = vw;
@@ -1602,8 +1762,7 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 	std::memcpy( t.global, &gu, std::min<std::size_t>( sizeof( gu ), size_t( WwVkPresent::kFxGlobalBytes ) ) );
 
 	const Matrix4 mvMat = scene->view.toMatrix4();
-	const int nVs = int( sizeof( WwVkPresent::kT_farcardsVs ) / sizeof( WwVkPresent::kT_farcardsVs[0] ) );
-	const int nPs = int( sizeof( WwVkPresent::kT_farcards ) / sizeof( WwVkPresent::kT_farcards[0] ) );
+	const FarCardsOff & off = FarCardsOff::get();
 	const std::int32_t iZero = 0, iOne = 1;
 	const std::int32_t iUseDepth = opt.depthOffset ? 1 : 0;
 	const std::int32_t iHeightBlend = rs.parallax ? 1 : 0;
@@ -1644,6 +1803,53 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 	}
 	const float fogDistScale = 1.0f / sc;
 
+	// Wave 151B: stamp frame-constant VS & PS loose uniform templates ONCE per frame using pre-resolved offsets
+	std::uint8_t tmplVs[WwVkPresent::kT_farcardsVsBytes] = {};
+	FarCardsOff::putAt( tmplVs, off.vsCardOrtho, &iZero, 4 );
+	FarCardsOff::putAt( tmplVs, off.vsCardEyeModel, eyeArr, 12 );
+	FarCardsOff::putAt( tmplVs, off.vsModelViewMatrix, mvMat.data(), 64 );
+	FarCardsOff::putAt( tmplVs, off.vsUseDepthOffset, &iUseDepth, 4 );
+
+	std::uint8_t tmplPs[WwVkPresent::kFcLooseMax] = {};
+	FarCardsOff::putAt( tmplPs, off.psModelViewMatrix, mvMat.data(), 64 );
+	FarCardsOff::putAt( tmplPs, off.psUseHeightBlend, &iHeightBlend, 4 );
+	FarCardsOff::putAt( tmplPs, off.psDepthSearchSteps, &iSearch, 4 );
+	FarCardsOff::putAt( tmplPs, off.psAlphaThreshold, &alphaThr, 4 );
+	FarCardsOff::putAt( tmplPs, off.psSwayAmplitude, &opt.swayAmplitude, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCutRule, &iCut, 4 );
+	FarCardsOff::putAt( tmplPs, off.psUseDepthOffset, &iUseDepth, 4 );
+	FarCardsOff::putAt( tmplPs, off.psDebugChannel, &iDebug, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCellOn, &iCellOn, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCellSunScale, &sunScale, 4 );
+	FarCardsOff::putAt( tmplPs, off.psUseBakedAo, &iBakedAo, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCellIsOn, &iIsOn, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCellIsLinear, &iIsLinear, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCellIsVanCurve, &iVanCurve, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCardLodTint, opt.lodTint, 12 );
+	FarCardsOff::putAt( tmplPs, off.psCellRow, cellRow, 48 );
+	FarCardsOff::putAt( tmplPs, off.psFogView, fogView, 16 );
+	FarCardsOff::putAt( tmplPs, off.psFogDistScale, &fogDistScale, 4 );
+	FarCardsOff::putAt( tmplPs, off.psCellHasDir, &iHasDir, 4 );
+	if ( haveLn ) {
+		FarCardsOff::putAt( tmplPs, off.psCellDirTo, ln.cellDirTo, 12 );
+		FarCardsOff::putAt( tmplPs, off.psCellDirColor, ln.cellDirColor, 12 );
+		FarCardsOff::putAt( tmplPs, off.psCellHasDalc, &iHasDalc, 4 );
+		FarCardsOff::putAt( tmplPs, off.psCellExtDalc, &iExtDalc, 4 );
+		FarCardsOff::putAt( tmplPs, off.psCellDalc, ln.cellDalc, 48 );
+		FarCardsOff::putAt( tmplPs, off.psCellIsExposure, &ln.cellIsExposure, 4 );
+		FarCardsOff::putAt( tmplPs, off.psCellIsE, &ln.cellIsE, 4 );
+		FarCardsOff::putAt( tmplPs, off.psCellIsAdapted, &ln.cellIsAdapted, 4 );
+		FarCardsOff::putAt( tmplPs, off.psCellIsCine, ln.cellIsCine, 12 );
+		FarCardsOff::putAt( tmplPs, off.psCellIsTint, ln.cellIsTint, 16 );
+		FarCardsOff::putAt( tmplPs, off.psCellIsWbD, ln.cellIsWbD, 12 );
+		FarCardsOff::putAt( tmplPs, off.psFogOn, &iFogOn, 4 );
+		FarCardsOff::putAt( tmplPs, off.psFogUnit, &ln.fogUnit, 4 );
+		FarCardsOff::putAt( tmplPs, off.psFogK, ln.fogK, 96 );
+		FarCardsOff::putAt( tmplPs, off.psFogSun, ln.fogSun, 16 );
+		FarCardsOff::putAt( tmplPs, off.psFogSunColour, ln.fogSunColour, 16 );
+	}
+
+	t.sets.reserve( std::size_t( sets.size() ) );
 	for ( int s = 0; s < sets.size(); s++ ) {
 		const ImpostorCardSet & set = *sets.at( s );
 		WwVkPresent::FarCardsSet cs;
@@ -1657,61 +1863,22 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		cs.count = count.at( s );
 		const std::int32_t cardBase = first.at( s );
 		const std::int32_t tabBase = gNat.tabBase.value( &set );
-		WwVkPresent::fcPut( cs.vsLoose, WwVkPresent::kT_farcardsVs, nVs, "cardBase", &cardBase, 4 );
-		WwVkPresent::fcPut( cs.vsLoose, WwVkPresent::kT_farcardsVs, nVs, "frameTableBase", &tabBase, 4 );
-		WwVkPresent::fcPut( cs.vsLoose, WwVkPresent::kT_farcardsVs, nVs, "cardOrtho", &iZero, 4 );
-		WwVkPresent::fcPut( cs.vsLoose, WwVkPresent::kT_farcardsVs, nVs, "cardEyeModel", eyeArr, 12 );
-		WwVkPresent::fcPut( cs.vsLoose, WwVkPresent::kT_farcardsVs, nVs, "modelViewMatrix", mvMat.data(), 64 );
-		WwVkPresent::fcPut( cs.vsLoose, WwVkPresent::kT_farcardsVs, nVs, "useDepthOffset", &iUseDepth, 4 );
+		std::memcpy( cs.vsLoose, tmplVs, sizeof( tmplVs ) );
+		FarCardsOff::putAt( cs.vsLoose, off.vsCardBase, &cardBase, 4 );
+		FarCardsOff::putAt( cs.vsLoose, off.vsFrameTableBase, &tabBase, 4 );
 
 		const std::int32_t iMask = haveMask ? 1 : 0, iEmiss = haveEmiss ? 1 : 0, iPbr = set.pbr ? 1 : 0;
 		const float mipCap = float( set.mips );
 		const float covFloor = set.covOk() ? float( set.covFloor ) / 255.0f : 0.0f;
 		const float covBase = set.covOk() ? float( set.covBase ) / 255.0f : 0.0f;
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "modelViewMatrix", mvMat.data(), 64 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "useHeightBlend", &iHeightBlend, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "depthSearchSteps", &iSearch, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "alphaThreshold", &alphaThr, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "swayAmplitude", &opt.swayAmplitude, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cutRule", &iCut, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "hasMaskSheet", &iMask, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "hasEmissiveSheet", &iEmiss, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "useDepthOffset", &iUseDepth, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "debugChannel", &iDebug, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "emissiveScale", &set.emissiveScale, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellOn", &iCellOn, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellSunScale", &sunScale, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "useBakedAo", &iBakedAo, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsOn", &iIsOn, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsLinear", &iIsLinear, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsVanCurve", &iVanCurve, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cardLodTint", opt.lodTint, 12 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "familyPbr", &iPbr, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cardMipCap", &mipCap, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cardCovFloor", &covFloor, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cardCovBase", &covBase, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellRow", cellRow, 48 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogView", fogView, 16 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogDistScale", &fogDistScale, 4 );
-		WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellHasDir", &iHasDir, 4 );
-		if ( haveLn ) {
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellDirTo", ln.cellDirTo, 12 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellDirColor", ln.cellDirColor, 12 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellHasDalc", &iHasDalc, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellExtDalc", &iExtDalc, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellDalc", ln.cellDalc, 48 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsExposure", &ln.cellIsExposure, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsE", &ln.cellIsE, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsAdapted", &ln.cellIsAdapted, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsCine", ln.cellIsCine, 12 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsTint", ln.cellIsTint, 16 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "cellIsWbD", ln.cellIsWbD, 12 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogOn", &iFogOn, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogUnit", &ln.fogUnit, 4 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogK", ln.fogK, 96 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogSun", ln.fogSun, 16 );
-			WwVkPresent::fcPut( cs.loose, WwVkPresent::kT_farcards, nPs, "fogSunColour", ln.fogSunColour, 16 );
-		}
+		std::memcpy( cs.loose, tmplPs, sizeof( tmplPs ) );
+		FarCardsOff::putAt( cs.loose, off.psHasMaskSheet, &iMask, 4 );
+		FarCardsOff::putAt( cs.loose, off.psHasEmissiveSheet, &iEmiss, 4 );
+		FarCardsOff::putAt( cs.loose, off.psEmissiveScale, &set.emissiveScale, 4 );
+		FarCardsOff::putAt( cs.loose, off.psFamilyPbr, &iPbr, 4 );
+		FarCardsOff::putAt( cs.loose, off.psCardMipCap, &mipCap, 4 );
+		FarCardsOff::putAt( cs.loose, off.psCardCovFloor, &covFloor, 4 );
+		FarCardsOff::putAt( cs.loose, off.psCardCovBase, &covBase, 4 );
 		t.sets.push_back( cs );
 		st.draws++;
 		st.drawn += count.at( s );

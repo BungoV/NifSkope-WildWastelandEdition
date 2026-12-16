@@ -2988,7 +2988,10 @@ bool toneBloomMeasure( int qw, int qh, std::string & why )
 		v.vkGetBufferMemoryRequirements( v.dev, B.read, &br );
 		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 		ai.allocationSize = br.size;
-		ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		ai.memoryTypeIndex = memType( br.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT );
+		if ( ai.memoryTypeIndex == UINT32_MAX )
+			ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
 		void * p = nullptr;
 		ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &B.readMem ) == VK_SUCCESS
 			&& v.vkBindBufferMemory( v.dev, B.read, B.readMem, 0 ) == VK_SUCCESS
@@ -4829,7 +4832,10 @@ bool readViewFrame( std::vector<std::uint8_t> & rgbaOut, int & wOut, int & hOut,
 	v.vkGetBufferMemoryRequirements( v.dev, buf, &bmr );
 	VkMemoryAllocateInfo bai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 	bai.allocationSize = bmr.size;
-	bai.memoryTypeIndex = memType( bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+	bai.memoryTypeIndex = memType( bmr.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT );
+	if ( bai.memoryTypeIndex == UINT32_MAX )
+		bai.memoryTypeIndex = memType( bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
 	if ( bai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &bai, nullptr, &bufMem ) != VK_SUCCESS
 		|| v.vkBindBufferMemory( v.dev, buf, bufMem, 0 ) != VK_SUCCESS ) {
 		cleanup();
@@ -8767,25 +8773,28 @@ OceanWaterTally & oceanWater()
 
 struct LightPassState
 {
+	static constexpr int kLightRing = 2;
 	bool broken = false;
 	bool shares = false;  // lane VKWATER4: this run binds shared targets (a closing compute -> any-stage read barrier)
 	std::string brokenWhy;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
-	VkDescriptorSet set[kLightSets] = {};
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	VkFence fence = VK_NULL_HANDLE;
-	bool pending = false;
+	VkDescriptorSet set[kLightRing][kLightSets] = {};
+	VkCommandBuffer cmd[kLightRing] = {};
+	VkFence fence[kLightRing] = {};
+	bool pending[kLightRing] = {};
+	int ring = 0;
+	int curSlot = 0;
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr, * imgCtx = nullptr;
-	VkBuffer buf = VK_NULL_HANDLE;
-	VkDeviceMemory bufMem = VK_NULL_HANDLE;
-	void * bufPtr = nullptr;
-	VkDeviceSize bufBytes = 0;
-	VkBuffer ubo = VK_NULL_HANDLE;  // binding 31 (lane VKFAR3: GL's uniforms for LightGiHalf), host-coherent like buf
-	VkDeviceMemory uboMem = VK_NULL_HANDLE;
-	void * uboPtr = nullptr;
-	VkDeviceSize uboBytes = 0;
+	VkBuffer buf[kLightRing] = {};
+	VkDeviceMemory bufMem[kLightRing] = {};
+	void * bufPtr[kLightRing] = {};
+	VkDeviceSize bufBytes[kLightRing] = {};
+	VkBuffer ubo[kLightRing] = {};  // binding 31 (lane VKFAR3: GL's uniforms for LightGiHalf), host-coherent like buf
+	VkDeviceMemory uboMem[kLightRing] = {};
+	void * uboPtr[kLightRing] = {};
+	VkDeviceSize uboBytes[kLightRing] = {};
 	std::vector<LightImg> img;
 	std::vector<WwVkPresent::LightDispatch> d;  // what the worker records (written while the fence is done)
 	WwVkPresent::LightStat st;
@@ -9057,11 +9066,12 @@ bool lightPassMake( LightPassState & P, std::string & why )
 	Light & L = light();
 	if ( P.dpool )
 		return true;
-	const VkDescriptorPoolSize ps[6] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6 * kLightSets }, { VK_DESCRIPTOR_TYPE_SAMPLER, 2 * kLightSets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kLightSets }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kLightSets },
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kLightSets }, { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kLightSets } };
+	const std::uint32_t totalSets = LightPassState::kLightRing * kLightSets;
+	const VkDescriptorPoolSize ps[6] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6 * totalSets }, { VK_DESCRIPTOR_TYPE_SAMPLER, 2 * totalSets },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * totalSets }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, totalSets },
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, totalSets }, { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, totalSets } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = kLightSets;
+	pci.maxSets = totalSets;
 	pci.poolSizeCount = 6;
 	pci.pPoolSizes = ps;
 	VkDescriptorSetLayout lay[kLightSets];
@@ -9074,24 +9084,31 @@ bool lightPassMake( LightPassState & P, std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
+	cai.commandBufferCount = LightPassState::kLightRing;
 	if ( v.vkCreateDescriptorPool( v.dev, &pci, nullptr, &P.dpool ) != VK_SUCCESS ) {
 		why = "a light pass's descriptor pool failed";
 		return false;
 	}
 	dai.descriptorPool = P.dpool;
-	if ( v.vkAllocateDescriptorSets( v.dev, &dai, P.set ) != VK_SUCCESS || v.vkCreateFence( v.dev, &fi, nullptr, &P.fence ) != VK_SUCCESS
-		|| v.vkAllocateCommandBuffers( v.dev, &cai, &P.cmd ) != VK_SUCCESS ) {
-		why = "a light pass's sets / fence / command buffer failed";
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, P.cmd ) != VK_SUCCESS ) {
+		why = "a light pass's command buffers failed";
 		return false;
+	}
+	for ( int r = 0; r < LightPassState::kLightRing; r++ ) {
+		P.pending[r] = false;
+		if ( v.vkAllocateDescriptorSets( v.dev, &dai, P.set[r] ) != VK_SUCCESS
+			|| v.vkCreateFence( v.dev, &fi, nullptr, &P.fence[r] ) != VK_SUCCESS ) {
+			why = "a light pass's sets / fence failed";
+			return false;
+		}
 	}
 	return true;
 }
 
-// binding 9: host-coherent, mapped, grown on demand (the fence is done when called)
-bool lightBuf( LightPassState & P, VkDeviceSize bytes, std::string & why )
+// binding 9: host-coherent, mapped, grown on demand (the slot's fence is done when called)
+bool lightBuf( LightPassState & P, int rslot, VkDeviceSize bytes, std::string & why )
 {
-	if ( !lightHostBuf( P.buf, P.bufMem, P.bufPtr, P.bufBytes, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT ) ) {
+	if ( !lightHostBuf( P.buf[rslot], P.bufMem[rslot], P.bufPtr[rslot], P.bufBytes[rslot], bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT ) ) {
 		why = "a light pass's storage buffer failed";
 		return false;
 	}
@@ -9138,25 +9155,28 @@ bool lightWork( int pass, std::string & why )
 		return false;
 	}
 	LightPassState & P = L.p[pass];
-	v.vkResetFences( v.dev, 1, &P.fence );
-	v.vkResetCommandBuffer( P.cmd, 0 );
+	const int rslot = P.curSlot;
+	VkCommandBuffer cmd = P.cmd[rslot];
+	VkFence fence = P.fence[rslot];
+	v.vkResetFences( v.dev, 1, &fence );
+	v.vkResetCommandBuffer( cmd, 0 );
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	v.vkBeginCommandBuffer( P.cmd, &bi );
+	v.vkBeginCommandBuffer( cmd, &bi );
 	for ( size_t k = 0; k < P.d.size(); k++ ) {
 		const WwVkPresent::LightDispatch & d = P.d[k];
-		v.vkCmdBindPipeline( P.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe[d.kernel] );
-		v.vkCmdBindDescriptorSets( P.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, L.layout, 0, 1, &P.set[k], 0, nullptr );
-		v.vkCmdPushConstants( P.cmd, L.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 128, d.pc );
+		v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe[d.kernel] );
+		v.vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, L.layout, 0, 1, &P.set[rslot][k], 0, nullptr );
+		v.vkCmdPushConstants( cmd, L.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 128, d.pc );
 		const LightImg & o = P.img[size_t( d.out0 )];
 		if ( d.gx > 0 )
-			v.vkCmdDispatch( P.cmd, std::uint32_t( d.gx ), std::uint32_t( std::max( d.gy, 1 ) ), 1 );
+			v.vkCmdDispatch( cmd, std::uint32_t( d.gx ), std::uint32_t( std::max( d.gy, 1 ) ), 1 );
 		else
-			v.vkCmdDispatch( P.cmd, std::uint32_t( ( o.w + 7 ) / 8 ), std::uint32_t( ( o.h + 7 ) / 8 ), 1 );
+			v.vkCmdDispatch( cmd, std::uint32_t( ( o.w + 7 ) / 8 ), std::uint32_t( ( o.h + 7 ) / 8 ), 1 );
 		VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 		mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-		v.vkCmdPipelineBarrier( P.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 1, &mb, 0, nullptr, 0, nullptr );
 	}
 	const bool native = view().native;
@@ -9164,9 +9184,9 @@ bool lightWork( int pass, std::string & why )
 		VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 		mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-		v.vkCmdPipelineBarrier( P.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr );
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr );
 	}
-	if ( v.vkEndCommandBuffer( P.cmd ) != VK_SUCCESS ) {
+	if ( v.vkEndCommandBuffer( cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (a light pass) failed";
 		return false;
 	}
@@ -9176,10 +9196,10 @@ bool lightWork( int pass, std::string & why )
 	si.pWaitSemaphores = native ? nullptr : &P.glDone;
 	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
-	si.pCommandBuffers = &P.cmd;
+	si.pCommandBuffers = &cmd;
 	si.signalSemaphoreCount = native ? 0 : 1;
 	si.pSignalSemaphores = native ? nullptr : &P.vkDone;
-	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, P.fence );
+	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (a light pass) returned " + std::to_string( int( r ) );
 		return false;
@@ -9204,22 +9224,24 @@ void lightDrop()
 		for ( LightImg & x : P.img )
 			lightImgDrop( x, glOk && P.imgCtx == gl().ctx );
 		lightSemsDrop( P, glOk && P.semCtx == gl().ctx );
-		if ( P.bufMem ) {
-			v.vkUnmapMemory( v.dev, P.bufMem );
-			v.vkFreeMemory( v.dev, P.bufMem, nullptr );
+		for ( int r = 0; r < LightPassState::kLightRing; r++ ) {
+			if ( P.bufMem[r] ) {
+				v.vkUnmapMemory( v.dev, P.bufMem[r] );
+				v.vkFreeMemory( v.dev, P.bufMem[r], nullptr );
+			}
+			if ( P.buf[r] )
+				v.vkDestroyBuffer( v.dev, P.buf[r], nullptr );
+			if ( P.uboMem[r] ) {
+				v.vkUnmapMemory( v.dev, P.uboMem[r] );
+				v.vkFreeMemory( v.dev, P.uboMem[r], nullptr );
+			}
+			if ( P.ubo[r] )
+				v.vkDestroyBuffer( v.dev, P.ubo[r], nullptr );
+			if ( P.cmd[r] )
+				v.vkFreeCommandBuffers( v.dev, v.pool, 1, &P.cmd[r] );
+			if ( P.fence[r] )
+				v.vkDestroyFence( v.dev, P.fence[r], nullptr );
 		}
-		if ( P.buf )
-			v.vkDestroyBuffer( v.dev, P.buf, nullptr );
-		if ( P.uboMem ) {
-			v.vkUnmapMemory( v.dev, P.uboMem );
-			v.vkFreeMemory( v.dev, P.uboMem, nullptr );
-		}
-		if ( P.ubo )
-			v.vkDestroyBuffer( v.dev, P.ubo, nullptr );
-		if ( P.cmd )
-			v.vkFreeCommandBuffers( v.dev, v.pool, 1, &P.cmd );
-		if ( P.fence )
-			v.vkDestroyFence( v.dev, P.fence, nullptr );
 		if ( P.dpool )
 			v.vkDestroyDescriptorPool( v.dev, P.dpool, nullptr );
 	}
@@ -9323,10 +9345,21 @@ bool lightRun( const LightRun & t, std::string & why )
 		if ( !atlas )
 			return refuse( "no DDGI atlas on the present device under the key" );
 	}
-	// the last run is done before its sets, buffer, images and command buffer are touched again
-	if ( std::string fw; !fenceDone( P.fence, P.pending, "light", fw ) )
+	// 2-slot async ring: wait only on slot rslot (2 frames ago); wait on other slot too if P.img views must be destroyed
+	const int rslot = P.ring;
+	P.ring = ( P.ring + 1 ) % LightPassState::kLightRing;
+	P.curSlot = rslot;
+	if ( std::string fw; !fenceDone( P.fence[rslot], P.pending[rslot], "light", fw ) )
 		return refuse( fw );
-	P.pending = false;
+	P.pending[rslot] = false;
+	auto waitOtherLightSlot = [&]() {
+		const int other = 1 - rslot;
+		if ( P.pending[other] && P.fence[other] ) {
+			std::string fw;
+			fenceDone( P.fence[other], P.pending[other], "light other", fw );
+			P.pending[other] = false;
+		}
+	};
 	std::string w;
 	if ( !lightStatic( w ) || !lightPassMake( P, w ) || ( !native && !lightSems( P, w ) ) )
 		return breakOff( w );
@@ -9334,6 +9367,7 @@ bool lightRun( const LightRun & t, std::string & why )
 		if ( !L.pipe[d.kernel] )
 			return breakOff( "no pipeline for light kernel " + std::to_string( d.kernel ) );
 	if ( !L.dummy.img || L.dummyCtx != wantCtx ) {
+		waitOtherLightSlot();
 		lightImgDrop( L.dummy, !native && L.dummyCtx == g.ctx );
 		if ( !lightImgMake( L.dummy, 0x881A, 1, 1, 1, w ) )
 			return breakOff( "the unbound slots' image: " + w );
@@ -9341,13 +9375,17 @@ bool lightRun( const LightRun & t, std::string & why )
 	}
 	// the twins (made on first use; a size, format or level change remakes one)
 	if ( P.imgCtx != wantCtx ) {
+		waitOtherLightSlot();
 		for ( LightImg & x : P.img )
 			lightImgDrop( x, false );  // another context's names: that context went
 		P.img.clear();
 		P.imgCtx = wantCtx;
 	}
-	for ( size_t i = size_t( ni ); i < P.img.size(); i++ )
-		lightImgDrop( P.img[i], !native );
+	if ( size_t( ni ) < P.img.size() ) {
+		waitOtherLightSlot();
+		for ( size_t i = size_t( ni ); i < P.img.size(); i++ )
+			lightImgDrop( P.img[i], !native );
+	}
 	P.img.resize( size_t( ni ) );
 	P.shares = false;
 	for ( int i = 0; i < ni; i++ ) {
@@ -9362,6 +9400,7 @@ bool lightRun( const LightRun & t, std::string & why )
 			P.st.shared++;
 			if ( y.borrowed && y.img == s.img && y.gen == sharedGen() && y.level == x.outLevel && y.levels == x.levels && y.glFmt == x.glFmt )
 				continue;
+			waitOtherLightSlot();
 			lightImgDrop( y, !native );
 			const std::uint32_t n = std::uint32_t( s.type == 2 ? s.d : 1 );
 			if ( target ) {  // makeShared keeps storage use only when the device offers it with every other use
@@ -9395,6 +9434,7 @@ bool lightRun( const LightRun & t, std::string & why )
 		}
 		if ( !y.borrowed && y.img && y.w == x.w && y.h == x.h && y.levels == x.levels && y.glFmt == x.glFmt )
 			continue;
+		waitOtherLightSlot();
 		lightImgDrop( y, !native );
 		if ( target ) {  // a storage target: the format must take storage use (makeShared drops it quietly)
 			VkImageFormatProperties ip {};
@@ -9420,21 +9460,21 @@ bool lightRun( const LightRun & t, std::string & why )
 	}
 	// binding 9 (256 zero bytes when the pass has no table)
 	const VkDeviceSize bytes = std::max<VkDeviceSize>( 256, VkDeviceSize( t.buf.size() ) );
-	if ( !lightBuf( P, bytes, w ) )
+	if ( !lightBuf( P, rslot, bytes, w ) )
 		return breakOff( w );
-	std::memset( P.bufPtr, 0, size_t( bytes ) );
+	std::memset( P.bufPtr[rslot], 0, size_t( bytes ) );
 	if ( !t.buf.empty() )
-		std::memcpy( P.bufPtr, t.buf.data(), t.buf.size() );
+		std::memcpy( P.bufPtr[rslot], t.buf.data(), t.buf.size() );
 	// binding 31 (lane VKFAR3: GL's uniforms for the screen GI; 256 zero bytes otherwise)
 	const VkDeviceSize uboBytes = std::max<VkDeviceSize>( 256, VkDeviceSize( t.ubo.size() ) );
-	if ( !lightHostBuf( P.ubo, P.uboMem, P.uboPtr, P.uboBytes, uboBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT ) )
+	if ( !lightHostBuf( P.ubo[rslot], P.uboMem[rslot], P.uboPtr[rslot], P.uboBytes[rslot], uboBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT ) )
 		return breakOff( "a light pass's uniform buffer failed" );
-	std::memset( P.uboPtr, 0, size_t( uboBytes ) );
+	std::memset( P.uboPtr[rslot], 0, size_t( uboBytes ) );
 	if ( !t.ubo.empty() )
-		std::memcpy( P.uboPtr, t.ubo.data(), t.ubo.size() );
+		std::memcpy( P.uboPtr[rslot], t.ubo.data(), t.ubo.size() );
 	// one set a dispatch
-	const VkDescriptorBufferInfo sbi { P.buf, 0, VK_WHOLE_SIZE };
-	const VkDescriptorBufferInfo ubi { P.ubo, 0, VK_WHOLE_SIZE };
+	const VkDescriptorBufferInfo sbi { P.buf[rslot], 0, VK_WHOLE_SIZE };
+	const VkDescriptorBufferInfo ubi { P.ubo[rslot], 0, VK_WHOLE_SIZE };
 	for ( size_t k = 0; k < t.d.size(); k++ ) {
 		const LightDispatch & d = t.d[k];
 		const bool gi = d.kernel == LightGiHalf;
@@ -9443,7 +9483,7 @@ bool lightRun( const LightRun & t, std::string & why )
 		const VkBufferView texel = gi ? atlas : L.texelDummyView;
 		for ( std::uint32_t i = 0; i < kLightBindings; i++ ) {
 			wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-			wr[i].dstSet = P.set[k];
+			wr[i].dstSet = P.set[rslot][k];
 			wr[i].dstBinding = i < 10 ? i : i == 10 ? kLightUbo : i == 11 ? kLightAtlas : kLightGbuf;
 			wr[i].descriptorCount = 1;
 			if ( i == 10 ) {
@@ -9526,7 +9566,7 @@ bool lightRun( const LightRun & t, std::string & why )
 			}
 		}
 	}
-	P.pending = true;
+	P.pending[rslot] = true;
 	const double ms = nowMs() - t0;
 	P.st.runs++;
 	P.st.cpuMs += ms;
@@ -9582,23 +9622,26 @@ struct SsrJob
 };
 struct Ssr
 {
+	static constexpr int kSsrRing = 2;
 	bool made = false, broken = false;
 	std::string brokenWhy;
 	VkSampler linear = VK_NULL_HANDLE, point = VK_NULL_HANDLE;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
-	VkDescriptorSet set[5] = {};  // per dispatch: stage 5, 1, 2, 3, 4
+	VkDescriptorSet set[kSsrRing][5] = {};  // per ring slot x dispatch: stage 5, 1, 2, 3, 4
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkPipeline pipe[kSsrPipes] = {};
-	VkBuffer buf = VK_NULL_HANDLE;  // LpxBuf: rows 0..2 ssrPrevRot's GL columns (w ssrPrevT), row 3 (ssrPrevProj, prevOn)
+	VkBuffer buf = VK_NULL_HANDLE;  // LpxBuf: 256B per ring slot (rows 0..2 ssrPrevRot, row 3 ssrPrevProj/prevOn)
 	VkDeviceMemory bufMem = VK_NULL_HANDLE;
 	float * bufPtr = nullptr;
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	VkFence fence = VK_NULL_HANDLE;
-	bool pending = false;
+	VkCommandBuffer cmd[kSsrRing] = {};
+	VkFence fence[kSsrRing] = {};
+	bool pending[kSsrRing] = {};
+	int ring = 0;
+	int curSlot = 0;
 	int pipelines = 0;
 	double buildMs = 0.0;
 	SsrPc pc {};
@@ -9651,10 +9694,10 @@ bool ssrStatic( std::string & why )
 	VkDescriptorSetLayoutCreateInfo lci { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	lci.bindingCount = 10;
 	lci.pBindings = b;
-	VkDescriptorPoolSize ps[4] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 30 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 10 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 } };
+	VkDescriptorPoolSize ps[4] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 30 * Ssr::kSsrRing }, { VK_DESCRIPTOR_TYPE_SAMPLER, 10 * Ssr::kSsrRing },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * Ssr::kSsrRing }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * Ssr::kSsrRing } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = 5;
+	pci.maxSets = 5 * Ssr::kSsrRing;
 	pci.poolSizeCount = 4;
 	pci.pPoolSizes = ps;
 	if ( v.vkCreateDescriptorSetLayout( v.dev, &lci, nullptr, &S.dsl ) != VK_SUCCESS
@@ -9673,8 +9716,10 @@ bool ssrStatic( std::string & why )
 	plci.pSetLayouts = &S.dsl;
 	plci.pushConstantRangeCount = 1;
 	plci.pPushConstantRanges = &pr;
-	if ( v.vkAllocateDescriptorSets( v.dev, &dai, S.set ) != VK_SUCCESS
-		|| v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &S.layout ) != VK_SUCCESS ) {
+	bool setsOk = true;
+	for ( int r = 0; r < Ssr::kSsrRing; r++ )
+		setsOk = setsOk && v.vkAllocateDescriptorSets( v.dev, &dai, S.set[r] ) == VK_SUCCESS;
+	if ( !setsOk || v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &S.layout ) != VK_SUCCESS ) {
 		why = "the reflections' descriptor sets / pipeline layout failed";
 		return false;
 	}
@@ -9712,7 +9757,7 @@ bool ssrStatic( std::string & why )
 	}
 	toneCacheSave();
 	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bci.size = 64;
+	bci.size = 256u * Ssr::kSsrRing;
 	bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 	bool mapped = v.vkCreateBuffer( v.dev, &bci, nullptr, &S.buf ) == VK_SUCCESS;
 	if ( mapped ) {
@@ -9735,10 +9780,17 @@ bool ssrStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fence ) != VK_SUCCESS || v.vkAllocateCommandBuffers( v.dev, &cai, &S.cmd ) != VK_SUCCESS ) {
-		why = "the reflections' fence / command buffer failed";
+	cai.commandBufferCount = Ssr::kSsrRing;
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, S.cmd ) != VK_SUCCESS ) {
+		why = "the reflections' command buffers failed";
 		return false;
+	}
+	for ( int r = 0; r < Ssr::kSsrRing; r++ ) {
+		S.pending[r] = false;
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fence[r] ) != VK_SUCCESS ) {
+			why = "the reflections' fences failed";
+			return false;
+		}
 	}
 	S.buildMs = nowMs() - t0;
 	S.made = true;
@@ -9782,16 +9834,19 @@ bool ssrWork( std::string & why )
 {
 	Vk & v = vk();
 	Ssr & S = ssrS();
-	v.vkResetFences( v.dev, 1, &S.fence );
-	v.vkResetCommandBuffer( S.cmd, 0 );
+	const int rslot = S.curSlot;
+	VkCommandBuffer cmd = S.cmd[rslot];
+	VkFence fence = S.fence[rslot];
+	v.vkResetFences( v.dev, 1, &fence );
+	v.vkResetCommandBuffer( cmd, 0 );
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	v.vkBeginCommandBuffer( S.cmd, &bi );
+	v.vkBeginCommandBuffer( cmd, &bi );
 	if ( S.nativeAtlasCopy && S.nativeAtlasImg ) {
 		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
 		for ( int m = 0; m < 4; m++ ) {
 			if ( !S.nativeMipImg[m] )
 				continue;
@@ -9800,28 +9855,28 @@ bool ssrWork( std::string & why )
 			cp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 			cp.dstOffset = { S.nativeMipOff[m], 0, 0 };
 			cp.extent = { std::uint32_t( S.nativeMipW[m] ), std::uint32_t( S.nativeMipH[m] ), 1 };
-			v.vkCmdCopyImage( S.cmd, S.nativeMipImg[m], VK_IMAGE_LAYOUT_GENERAL, S.nativeAtlasImg, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+			v.vkCmdCopyImage( cmd, S.nativeMipImg[m], VK_IMAGE_LAYOUT_GENERAL, S.nativeAtlasImg, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
 		}
 		VkMemoryBarrier mid { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		mid.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		mid.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mid, 0, nullptr, 0, nullptr );
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mid, 0, nullptr, 0, nullptr );
 	}
-	v.vkCmdPushConstants( S.cmd, S.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::uint32_t( sizeof( SsrPc ) ), &S.pc );
+	v.vkCmdPushConstants( cmd, S.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::uint32_t( sizeof( SsrPc ) ), &S.pc );
 	for ( int k = 0; k < S.nJobs; k++ ) {
 		const SsrJob & j = S.jobs[k];
 		if ( k ) {
 			VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 			mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 			mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-			v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+			v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
 				nullptr, 0, nullptr );
 		}
-		v.vkCmdBindPipeline( S.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.pipe[j.pipe] );
-		v.vkCmdBindDescriptorSets( S.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.layout, 0, 1, &S.set[j.set], 0, nullptr );
-		v.vkCmdDispatch( S.cmd, std::uint32_t( ( j.gx + 7 ) / 8 ), std::uint32_t( ( j.gy + 7 ) / 8 ), 1 );
+		v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.pipe[j.pipe] );
+		v.vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.layout, 0, 1, &S.set[rslot][j.set], 0, nullptr );
+		v.vkCmdDispatch( cmd, std::uint32_t( ( j.gx + 7 ) / 8 ), std::uint32_t( ( j.gy + 7 ) / 8 ), 1 );
 	}
-	if ( v.vkEndCommandBuffer( S.cmd ) != VK_SUCCESS ) {
+	if ( v.vkEndCommandBuffer( cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (the reflections) failed";
 		return false;
 	}
@@ -9832,10 +9887,10 @@ bool ssrWork( std::string & why )
 	si.pWaitSemaphores = native ? nullptr : &S.glDone;
 	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
-	si.pCommandBuffers = &S.cmd;
+	si.pCommandBuffers = &cmd;
 	si.signalSemaphoreCount = native ? 0 : 1;
 	si.pSignalSemaphores = native ? nullptr : &S.vkDone;
-	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
+	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the reflections) returned " + std::to_string( int( r ) );
 		return false;
@@ -9847,11 +9902,12 @@ bool ssrWork( std::string & why )
 void ssrDrop()
 {
 	Ssr & S = ssrS();
-	if ( !S.glDone && !S.pending )
+	const bool anyPend = S.pending[0] || S.pending[1];
+	if ( !S.glDone && !anyPend )
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
-	S.pending = false;
+	S.pending[0] = S.pending[1] = false;
 	ssrSemsDrop( gl().ok && S.semCtx == gl().ctx );
 }
 }  // namespace
@@ -9895,9 +9951,12 @@ bool ssrRun( const SsrRun & t, std::string & why )
 	}
 	if ( t.prevOn && t.prevFmt != kRgba16f && t.prevFmt != kRgba32f )
 		return refuse( "the previous frame's format " + std::to_string( t.prevFmt ) + " has no twin" );
-	if ( std::string fw; !fenceDone( S.fence, S.pending, "ssr", fw ) )
+	const int rslot = S.ring;
+	S.ring = ( S.ring + 1 ) % Ssr::kSsrRing;
+	S.curSlot = rslot;
+	if ( std::string fw; !fenceDone( S.fence[rslot], S.pending[rslot], "ssr", fw ) )
 		return refuse( fw );
-	S.pending = false;
+	S.pending[rslot] = false;
 	std::string w;
 	if ( !ssrStatic( w ) || ( !native && !ssrSems( w ) ) )
 		return breakOff( w );
@@ -9984,20 +10043,21 @@ bool ssrRun( const SsrRun & t, std::string & why )
 	for ( int k = 0; k < 4; k++ )
 		S.pc.i[k] = t.i[k];
 	const bool untransposed = ( t.red & 2 ) != 0;
+	float * slotBuf = S.bufPtr + std::size_t( rslot ) * 64u;
 	for ( int k = 0; k < 3; k++ ) {
 		for ( int c = 0; c < 3; c++ )
-			S.bufPtr[k * 4 + c] = untransposed ? t.prevM[k * 3 + c] : t.prevM[c * 3 + k];
-		S.bufPtr[k * 4 + 3] = t.prevT[k];
+			slotBuf[k * 4 + c] = untransposed ? t.prevM[k * 3 + c] : t.prevM[c * 3 + k];
+		slotBuf[k * 4 + 3] = t.prevT[k];
 	}
-	S.bufPtr[12] = t.prevProj[0];
-	S.bufPtr[13] = t.prevProj[1];
-	S.bufPtr[14] = t.prevOn ? 1.0f : 0.0f;
-	S.bufPtr[15] = 0.0f;
+	slotBuf[12] = t.prevProj[0];
+	slotBuf[13] = t.prevProj[1];
+	slotBuf[14] = t.prevOn ? 1.0f : 0.0f;
+	slotBuf[15] = 0.0f;
 	// the sets: stage 5 / 1 / 2 / 3 / 4; T3 the stage before (stage 5 and 1: a dummy), an absent input the g-buffer's view
 	const VkImageView src[5] = { vGbuf, vGbuf, vRay, vRaw, vAcross };
 	const VkImageView out[5] = { vScene, vRay, vRaw, vAcross, vFin };
 	VkDescriptorImageInfo ii[5][9] = {};
-	VkDescriptorBufferInfo bi { S.buf, 0, 64 };
+	VkDescriptorBufferInfo bi { S.buf, VkDeviceSize( rslot ) * 256u, 64 };
 	VkWriteDescriptorSet ws[5 * 10] = {};
 	int nw = 0;
 	for ( int s = 0; s < 5; s++ ) {
@@ -10008,7 +10068,7 @@ bool ssrRun( const SsrRun & t, std::string & why )
 		for ( int k = 0; k < 9; k++ ) {
 			VkWriteDescriptorSet & x = ws[nw++];
 			x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-			x.dstSet = S.set[s];
+			x.dstSet = S.set[rslot][s];
 			x.descriptorCount = 1;
 			x.pImageInfo = &ii[s][k];
 			ii[s][k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -10028,7 +10088,7 @@ bool ssrRun( const SsrRun & t, std::string & why )
 		}
 		VkWriteDescriptorSet & x = ws[nw++];
 		x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		x.dstSet = S.set[s];
+		x.dstSet = S.set[rslot][s];
 		x.dstBinding = 9;
 		x.descriptorCount = 1;
 		x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -10081,7 +10141,7 @@ bool ssrRun( const SsrRun & t, std::string & why )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL runs its stages this frame
 	if ( !native )
 		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( n ), tex, lay );
-	S.pending = true;
+	S.pending[rslot] = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;
 	S.st.cpuMs += ms;

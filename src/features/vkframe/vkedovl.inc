@@ -43,14 +43,18 @@ struct EdOvlState
 	VkFramebuffer fb[kViewSlots] = {};
 	std::uint64_t fbGen = 0;
 
-	VkBuffer vb = VK_NULL_HANDLE;
-	VkDeviceMemory vbMem = VK_NULL_HANDLE;
-	std::uint8_t * vbPtr = nullptr;
-	VkDeviceSize vbCap = 0;
+	static constexpr int kEdOvlRing = 2;
 
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	VkFence fence = VK_NULL_HANDLE;
-	bool pending = false;
+	VkBuffer vb[kEdOvlRing] = {};
+	VkDeviceMemory vbMem[kEdOvlRing] = {};
+	std::uint8_t * vbPtr[kEdOvlRing] = {};
+	VkDeviceSize vbCap[kEdOvlRing] = {};
+
+	VkCommandBuffer cmd[kEdOvlRing] = {};
+	VkFence fence[kEdOvlRing] = {};
+	bool pending[kEdOvlRing] = {};
+	int ring = 0;
+	int curSlot = 0;
 
 	VkSemaphore glDone = VK_NULL_HANDLE;
 	VkSemaphore vkDone = VK_NULL_HANDLE;
@@ -202,68 +206,73 @@ bool edOvlStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fci, nullptr, &E.fence ) != VK_SUCCESS
-		|| v.vkAllocateCommandBuffers( v.dev, &cai, &E.cmd ) != VK_SUCCESS )
-	{
-		why = "edovl fence / command buffer allocation failed";
+	cai.commandBufferCount = EdOvlState::kEdOvlRing;
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, E.cmd ) != VK_SUCCESS ) {
+		why = "edovl command buffer allocation failed";
 		return false;
+	}
+	for ( int i = 0; i < EdOvlState::kEdOvlRing; i++ ) {
+		E.pending[i] = false;
+		if ( v.vkCreateFence( v.dev, &fci, nullptr, &E.fence[i] ) != VK_SUCCESS ) {
+			why = "edovl fence allocation failed";
+			return false;
+		}
 	}
 
 	E.made = true;
 	return true;
 }
 
-bool edOvlVertices( VkDeviceSize need, std::string & why )
+bool edOvlVertices( int rslot, VkDeviceSize need, std::string & why )
 {
 	Vk & v = vk();
 	EdOvlState & E = edOvl();
-	if ( E.vb && E.vbCap >= need )
+	if ( E.vb[rslot] && E.vbCap[rslot] >= need )
 		return true;
-	if ( E.vb ) {
-		v.vkDestroyBuffer( v.dev, E.vb, nullptr );
-		E.vb = VK_NULL_HANDLE;
+	if ( E.vb[rslot] ) {
+		v.vkDestroyBuffer( v.dev, E.vb[rslot], nullptr );
+		E.vb[rslot] = VK_NULL_HANDLE;
 	}
-	if ( E.vbMem ) {
-		v.vkFreeMemory( v.dev, E.vbMem, nullptr );
-		E.vbMem = VK_NULL_HANDLE;
+	if ( E.vbMem[rslot] ) {
+		v.vkFreeMemory( v.dev, E.vbMem[rslot], nullptr );
+		E.vbMem[rslot] = VK_NULL_HANDLE;
 	}
-	E.vbPtr = nullptr;
-	E.vbCap = 0;
+	E.vbPtr[rslot] = nullptr;
+	E.vbCap[rslot] = 0;
 
 	const VkDeviceSize cap = std::max<VkDeviceSize>( need + need / 2, 64u * 1024u );
 	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	bci.size = cap;
 	bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-	bool ok = ( v.vkCreateBuffer( v.dev, &bci, nullptr, &E.vb ) == VK_SUCCESS );
+	bool ok = ( v.vkCreateBuffer( v.dev, &bci, nullptr, &E.vb[rslot] ) == VK_SUCCESS );
 	if ( ok ) {
 		VkMemoryRequirements br {};
-		v.vkGetBufferMemoryRequirements( v.dev, E.vb, &br );
+		v.vkGetBufferMemoryRequirements( v.dev, E.vb[rslot], &br );
 		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 		ai.allocationSize = br.size;
 		ai.memoryTypeIndex = memType( br.memoryTypeBits,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
 		void * p = nullptr;
 		ok = ai.memoryTypeIndex != UINT32_MAX
-			&& v.vkAllocateMemory( v.dev, &ai, nullptr, &E.vbMem ) == VK_SUCCESS
-			&& v.vkBindBufferMemory( v.dev, E.vb, E.vbMem, 0 ) == VK_SUCCESS
-			&& v.vkMapMemory( v.dev, E.vbMem, 0, VK_WHOLE_SIZE, 0, &p ) == VK_SUCCESS;
-		E.vbPtr = static_cast<std::uint8_t *>( p );
+			&& v.vkAllocateMemory( v.dev, &ai, nullptr, &E.vbMem[rslot] ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, E.vb[rslot], E.vbMem[rslot], 0 ) == VK_SUCCESS
+			&& v.vkMapMemory( v.dev, E.vbMem[rslot], 0, VK_WHOLE_SIZE, 0, &p ) == VK_SUCCESS;
+		E.vbPtr[rslot] = static_cast<std::uint8_t *>( p );
 	}
-	if ( !ok || !E.vbPtr ) {
-		if ( E.vb ) {
-			v.vkDestroyBuffer( v.dev, E.vb, nullptr );
-			E.vb = VK_NULL_HANDLE;
+	if ( !ok || !E.vbPtr[rslot] ) {
+		if ( E.vb[rslot] ) {
+			v.vkDestroyBuffer( v.dev, E.vb[rslot], nullptr );
+			E.vb[rslot] = VK_NULL_HANDLE;
 		}
-		if ( E.vbMem ) {
-			v.vkFreeMemory( v.dev, E.vbMem, nullptr );
-			E.vbMem = VK_NULL_HANDLE;
+		if ( E.vbMem[rslot] ) {
+			v.vkFreeMemory( v.dev, E.vbMem[rslot], nullptr );
+			E.vbMem[rslot] = VK_NULL_HANDLE;
 		}
-		E.vbPtr = nullptr;
+		E.vbPtr[rslot] = nullptr;
 		why = "edovl vertex buffer (" + std::to_string( need ) + " bytes) allocation failed";
 		return false;
 	}
-	E.vbCap = cap;
+	E.vbCap[rslot] = cap;
 	return true;
 }
 
@@ -468,18 +477,22 @@ bool edOvlWorker( void *, std::string & why )
 {
 	Vk & v = vk();
 	EdOvlState & E = edOvl();
-	if ( E.slotIdx < 0 || E.slotIdx >= kViewSlots || !E.fb[E.slotIdx] || !E.cmd || !E.vb ) {
+	const int rslot = E.curSlot;
+	VkCommandBuffer cmd = E.cmd[rslot];
+	VkFence fence = E.fence[rslot];
+	VkBuffer vb = E.vb[rslot];
+	if ( E.slotIdx < 0 || E.slotIdx >= kViewSlots || !E.fb[E.slotIdx] || !cmd || !vb ) {
 		why = "edovl worker state not ready";
 		return false;
 	}
-	if ( v.vkResetFences( v.dev, 1, &E.fence ) != VK_SUCCESS ) {
+	if ( v.vkResetFences( v.dev, 1, &fence ) != VK_SUCCESS ) {
 		why = "vkResetFences (edovl) failed";
 		return false;
 	}
-	v.vkResetCommandBuffer( E.cmd, 0 );
+	v.vkResetCommandBuffer( cmd, 0 );
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	if ( v.vkBeginCommandBuffer( E.cmd, &bi ) != VK_SUCCESS ) {
+	if ( v.vkBeginCommandBuffer( cmd, &bi ) != VK_SUCCESS ) {
 		why = "vkBeginCommandBuffer (edovl) failed";
 		return false;
 	}
@@ -489,7 +502,7 @@ bool edOvlWorker( void *, std::string & why )
 		| VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 	mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
 		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-	v.vkCmdPipelineBarrier( E.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+	v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
 		0, 1, &mb, 0, nullptr, 0, nullptr );
 
@@ -497,17 +510,17 @@ bool edOvlWorker( void *, std::string & why )
 	rbi.renderPass = E.pass;
 	rbi.framebuffer = E.fb[E.slotIdx];
 	rbi.renderArea = { { 0, 0 }, { std::uint32_t( E.w ), std::uint32_t( E.h ) } };
-	v.vkCmdBeginRenderPass( E.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
+	v.vkCmdBeginRenderPass( cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
 
 	const VkViewport vpt { 0.0f, 0.0f, float( E.w ), float( E.h ), 0.0f, 1.0f };
 	const VkRect2D sc { { 0, 0 }, { std::uint32_t( E.w ), std::uint32_t( E.h ) } };
-	v.vkCmdSetViewport( E.cmd, 0, 1, &vpt );
-	v.vkCmdSetScissor( E.cmd, 0, 1, &sc );
+	v.vkCmdSetViewport( cmd, 0, 1, &vpt );
+	v.vkCmdSetScissor( cmd, 0, 1, &sc );
 	EdOvlPc curPc = E.pc;
-	v.vkCmdPushConstants( E.cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	v.vkCmdPushConstants( cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		0, std::uint32_t( sizeof( EdOvlPc ) ), &curPc );
 	const VkDeviceSize vbOff = 0;
-	v.vkCmdBindVertexBuffers( E.cmd, 0, 1, &E.vb, &vbOff );
+	v.vkCmdBindVertexBuffers( cmd, 0, 1, &vb, &vbOff );
 
 	int boundKind = -1;
 	bool boundBias = false;
@@ -517,7 +530,7 @@ bool edOvlWorker( void *, std::string & why )
 		const bool wantBias = ( sp.kind == WwVkPresent::EdOvlTrisAlpha ) && sp.depthBias;
 		if ( sp.kind != boundKind || wantBias != boundBias ) {
 			VkPipeline pl = wantBias ? E.pipeTrisBias : E.pipe[sp.kind];
-			v.vkCmdBindPipeline( E.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl );
+			v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl );
 			boundKind = sp.kind;
 			boundBias = wantBias;
 		}
@@ -525,21 +538,21 @@ bool edOvlWorker( void *, std::string & why )
 			&& sp.pointSize != curPc.pointSize )
 		{
 			curPc.pointSize = sp.pointSize;
-			v.vkCmdPushConstants( E.cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			v.vkCmdPushConstants( cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				0, std::uint32_t( sizeof( EdOvlPc ) ), &curPc );
 		}
-		v.vkCmdDraw( E.cmd, sp.vertCount, 1, sp.firstVert, 0 );
+		v.vkCmdDraw( cmd, sp.vertCount, 1, sp.firstVert, 0 );
 	}
 
-	v.vkCmdEndRenderPass( E.cmd );
-	if ( v.vkEndCommandBuffer( E.cmd ) != VK_SUCCESS ) {
+	v.vkCmdEndRenderPass( cmd );
+	if ( v.vkEndCommandBuffer( cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (edovl) failed";
 		return false;
 	}
 
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	si.commandBufferCount = 1;
-	si.pCommandBuffers = &E.cmd;
+	si.pCommandBuffers = &cmd;
 	const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	if ( E.waitGlSem ) {
 		si.waitSemaphoreCount = 1;
@@ -548,7 +561,7 @@ bool edOvlWorker( void *, std::string & why )
 		si.signalSemaphoreCount = 1;
 		si.pSignalSemaphores = &E.vkDone;
 	}
-	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, E.fence );
+	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (edovl) returned " + std::to_string( int( r ) );
 		return false;
@@ -661,12 +674,16 @@ bool edOvlFlush( std::string & why )
 		return false;
 	}
 
-	if ( std::string fw; !fenceDone( E.fence, E.pending, "edovl", fw ) ) {
+	const int rslot = E.ring;
+	E.ring = ( E.ring + 1 ) % EdOvlState::kEdOvlRing;
+	E.curSlot = rslot;
+
+	if ( std::string fw; !fenceDone( E.fence[rslot], E.pending[rslot], "edovl", fw ) ) {
 		clearQueues();
 		why = fw;
 		return false;
 	}
-	E.pending = false;
+	E.pending[rslot] = false;
 
 	auto breakOff = [&]( const std::string & w ) {
 		E.broken = true;
@@ -678,16 +695,22 @@ bool edOvlFlush( std::string & why )
 
 	std::string w;
 	if ( !E.made || E.pipeSamples != V.samples || E.fbGen != V.gen ) {
+		for ( int i = 0; i < EdOvlState::kEdOvlRing; i++ ) {
+			if ( E.pending[i] && E.fence[i] ) {
+				v.vkWaitForFences( v.dev, 1, &E.fence[i], VK_TRUE, 2000000000ull );
+				E.pending[i] = false;
+			}
+		}
 		drain();
 		if ( !edOvlStatic( w ) || !edOvlPipes( V.samples, w ) || !edOvlFbs( w ) )
 			return breakOff( w );
 	}
 
 	const VkDeviceSize needBytes = VkDeviceSize( totalVerts ) * VkDeviceSize( sizeof( EdOvlVert ) );
-	if ( !edOvlVertices( needBytes, w ) )
+	if ( !edOvlVertices( rslot, needBytes, w ) )
 		return breakOff( w );
 
-	std::memcpy( E.vbPtr, E.verts.data(), std::size_t( needBytes ) );
+	std::memcpy( E.vbPtr[rslot], E.verts.data(), std::size_t( needBytes ) );
 	E.jobSpans.swap( E.spans );
 	E.verts.clear();
 	E.spans.clear();
@@ -713,15 +736,10 @@ bool edOvlFlush( std::string & why )
 	if ( !onWorker( edOvlWorker, nullptr, w ) )
 		return breakOff( w );
 
-	if ( E.waitGlSem ) {
+	if ( E.waitGlSem )
 		g.waitSemaphore( E.vkDoneGl, 0, nullptr, 2, tex, lay );
-		E.pending = true;
-	} else {
-		// Pure-Vulkan zero-GL mode: wait synchronously so overlay writes are complete before presentNative / readViewFrame
-		if ( !fenceDone( E.fence, true, "edovl pure", w ) )
-			return breakOff( w );
-		E.pending = false;
-	}
+	// Async 2-slot ring: same v.queue + render-pass external dependency guarantees ordering before presentNative / readViewFrame
+	E.pending[rslot] = true;
 	return true;
 }
 
@@ -731,9 +749,13 @@ void edOvlFree()
 	Gl & g = gl();
 	EdOvlState & E = edOvl();
 
-	if ( v.ok && v.dev && E.fence && E.pending ) {
-		v.vkWaitForFences( v.dev, 1, &E.fence, VK_TRUE, 1000000000ull );
-		E.pending = false;
+	if ( v.ok && v.dev ) {
+		for ( int i = 0; i < EdOvlState::kEdOvlRing; i++ ) {
+			if ( E.fence[i] && E.pending[i] ) {
+				v.vkWaitForFences( v.dev, 1, &E.fence[i], VK_TRUE, 1000000000ull );
+				E.pending[i] = false;
+			}
+		}
 	}
 	edOvlPipesDrop();
 	const bool glAlive = g.ok && g.ctx != nullptr
@@ -741,14 +763,16 @@ void edOvlFree()
 	edOvlSemsDrop( glAlive );
 
 	if ( v.dev ) {
-		if ( E.vb )
-			v.vkDestroyBuffer( v.dev, E.vb, nullptr );
-		if ( E.vbMem )
-			v.vkFreeMemory( v.dev, E.vbMem, nullptr );
-		if ( E.cmd && v.pool )
-			v.vkFreeCommandBuffers( v.dev, v.pool, 1, &E.cmd );
-		if ( E.fence )
-			v.vkDestroyFence( v.dev, E.fence, nullptr );
+		for ( int i = 0; i < EdOvlState::kEdOvlRing; i++ ) {
+			if ( E.vb[i] )
+				v.vkDestroyBuffer( v.dev, E.vb[i], nullptr );
+			if ( E.vbMem[i] )
+				v.vkFreeMemory( v.dev, E.vbMem[i], nullptr );
+			if ( E.cmd[i] && v.pool )
+				v.vkFreeCommandBuffers( v.dev, v.pool, 1, &E.cmd[i] );
+			if ( E.fence[i] )
+				v.vkDestroyFence( v.dev, E.fence[i], nullptr );
+		}
 		if ( E.vs )
 			v.vkDestroyShaderModule( v.dev, E.vs, nullptr );
 		if ( E.ps )
@@ -756,12 +780,17 @@ void edOvlFree()
 		if ( E.layout )
 			v.vkDestroyPipelineLayout( v.dev, E.layout, nullptr );
 	}
-	E.vb = VK_NULL_HANDLE;
-	E.vbMem = VK_NULL_HANDLE;
-	E.vbPtr = nullptr;
-	E.vbCap = 0;
-	E.cmd = VK_NULL_HANDLE;
-	E.fence = VK_NULL_HANDLE;
+	for ( int i = 0; i < EdOvlState::kEdOvlRing; i++ ) {
+		E.vb[i] = VK_NULL_HANDLE;
+		E.vbMem[i] = VK_NULL_HANDLE;
+		E.vbPtr[i] = nullptr;
+		E.vbCap[i] = 0;
+		E.cmd[i] = VK_NULL_HANDLE;
+		E.fence[i] = VK_NULL_HANDLE;
+		E.pending[i] = false;
+	}
+	E.ring = 0;
+	E.curSlot = 0;
 	E.vs = VK_NULL_HANDLE;
 	E.ps = VK_NULL_HANDLE;
 	E.layout = VK_NULL_HANDLE;

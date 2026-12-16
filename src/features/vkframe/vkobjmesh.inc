@@ -2,6 +2,8 @@
  * Included at the bottom of vkpresent.cpp (pure C++ + Vulkan, no Qt headers or macros). */
 #include "features/vkframe/vkobjmesh.h"
 
+#include <array>
+#include <mutex>
 #include <unordered_map>
 
 namespace
@@ -82,11 +84,97 @@ struct DirectTransMesh
 	std::uint32_t indexCount = 0;
 };
 
+struct DirectSlotInterner
+{
+	std::mutex mtx;
+	std::unordered_map<std::string, std::uint16_t> toId;
+	std::uint16_t nextId = 1u;
+};
+
+DirectSlotInterner & dmSlotInterner()
+{
+	static DirectSlotInterner s;
+	return s;
+}
+
+std::uint16_t dmInternSlot( const char * name )
+{
+	if ( !name || !name[0] )
+		return 0u;
+	DirectSlotInterner & I = dmSlotInterner();
+	std::lock_guard<std::mutex> lk( I.mtx );
+	auto it = I.toId.find( name );
+	if ( it != I.toId.end() )
+		return it->second;
+	if ( I.nextId == 0xFFFFu )
+		return 0u;
+	const std::uint16_t id = I.nextId++;
+	I.toId.emplace( name, id );
+	return id;
+}
+
+struct DirectMatDsKey
+{
+	int layoutKey = 0;
+	std::uint8_t needsRefr = 0;
+	std::uint8_t texCnt = 0;
+	std::uint64_t sceneSigLo = 0;
+	std::uint64_t sceneSigHi = 0;
+	std::uint64_t texHash = 0;
+	std::array<WwVkPresent::DirectTexSlotBind, 12> tex {};
+	std::vector<WwVkPresent::DirectTexSlotBind> extraTex;
+
+	bool operator==( const DirectMatDsKey & o ) const
+	{
+		if ( layoutKey != o.layoutKey || needsRefr != o.needsRefr || texCnt != o.texCnt
+			|| sceneSigLo != o.sceneSigLo || sceneSigHi != o.sceneSigHi || texHash != o.texHash )
+			return false;
+		const std::size_t inl = std::min<std::size_t>( texCnt, 12u );
+		for ( std::size_t i = 0; i < inl; i++ ) {
+			if ( tex[i].slotId != o.tex[i].slotId || tex[i].handle != o.tex[i].handle || tex[i].clampMode != o.tex[i].clampMode )
+				return false;
+		}
+		if ( extraTex.size() != o.extraTex.size() )
+			return false;
+		for ( std::size_t i = 0; i < extraTex.size(); i++ ) {
+			if ( extraTex[i].slotId != o.extraTex[i].slotId || extraTex[i].handle != o.extraTex[i].handle
+				|| extraTex[i].clampMode != o.extraTex[i].clampMode )
+				return false;
+		}
+		return true;
+	}
+};
+
+struct DirectMatDsKeyHash
+{
+	std::size_t operator()( const DirectMatDsKey & k ) const noexcept
+	{
+		std::uint64_t h = k.texHash ^ ( k.sceneSigLo * 1099511628211ULL ) ^ ( k.sceneSigHi >> 13 );
+		h ^= std::uint64_t( std::uint32_t( k.layoutKey ) ) * 0x9E3779B97F4A7C15ULL;
+		h ^= std::uint64_t( k.needsRefr ) << 40;
+		h ^= std::uint64_t( k.texCnt ) << 48;
+		return std::size_t( h ^ ( h >> 33 ) );
+	}
+};
+
+struct DirectGbufFbEntry
+{
+	VkFramebuffer fb = VK_NULL_HANDLE;
+	VkImageView colV = VK_NULL_HANDLE;
+	VkImageView depV = VK_NULL_HANDLE;
+	VkFormat depFmt = VK_FORMAT_UNDEFINED;
+	int w = 0, h = 0;
+	std::uint64_t gen = 0;
+};
+
 struct DirectMergedBind
 {
 	WwVkPresent::SpvBind b;
 	std::string baseName;
 	std::vector<std::string> indexedNames;
+	std::uint16_t baseSlotId = 0;
+	std::vector<std::uint16_t> indexedSlotIds;
+	std::uint16_t baseMapSlotId = 0;
 	bool isGlobalUbo = false;
 	bool isShadowUbo = false;
 	bool isSkinningUbo = false;
@@ -112,20 +200,53 @@ struct DirectTwinLayout
 	WwVkPresent::SpvModule vm, pm;
 	std::vector<WwVkPresent::SpvBind> merged;
 	std::vector<DirectMergedBind> fastBinds;
+	std::vector<std::uint8_t> dynUboRoles;  // 0=global, 1=shadow, 2=skinning, 3=vsLoose, 4=psLoose (ascending binding order)
+	std::vector<VkDeviceSize> dynUboRanges;
 };
 
 struct DirectQueuedDraw
 {
-	WwVkPresent::DirectDraw desc;
-	std::vector<std::uint8_t> globalData;
-	std::vector<std::uint8_t> shadowData;
-	std::vector<std::uint8_t> boneData;
-	std::vector<std::uint8_t> vsLooseData;
-	std::vector<std::uint8_t> psLooseData;
+	int twin = 11;
+	bool rtVariant = false;
+	std::uint64_t meshHandle = 0;
+	std::uint32_t firstIndex = 0;
+	std::uint32_t indexCount = 0;
+
+	std::uint32_t globalOff = 0, globalLen = 0;
+	std::uint32_t shadowOff = 0, shadowLen = 0;
+	std::uint32_t boneOff = 0, boneLen = 0;
+	std::uint32_t vsLooseOff = 0, vsLooseLen = 0;
+	std::uint32_t psLooseOff = 0, psLooseLen = 0;
+	std::uint32_t texSlotOff = 0, texSlotCnt = 0;
+
+	bool twoSided = false;
+	bool depthTest = true;
+	bool depthWrite = true;
+	std::uint32_t depthFunc = 3;
+	bool depthBias = false;
+	bool stencilTest = false;
+	std::uint32_t stencilRef = 0;
+	std::uint32_t stencilWriteMask = 0;
+	std::uint32_t stencilCompareMask = 0xFFu;
+	std::uint32_t stencilCompareOp = 7u;
+	std::uint32_t stencilPassOp = 2u;
+	bool blendOn = false;
+	std::uint32_t srcColor = 6;
+	std::uint32_t dstColor = 7;
+	std::uint32_t srcAlpha = 1;
+	std::uint32_t dstAlpha = 7;
+	bool useBlendConst = false;
+	float blendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	bool wireframe = false;
+	bool needsRefractionCopy = false;
 };
 
 struct DirectState
 {
+	static constexpr int kDirectRing = 8;
+	static constexpr std::uint32_t kDpoolChunk = 4096u;
+	static constexpr VkDeviceSize kUboTailPad = 65536u;
+
 	bool baseReady = false;
 	bool active = false;
 	int targetMode = 0;       // 0=ViewSlot, 1=ToneHdr, 2=Gbuf
@@ -143,26 +264,32 @@ struct DirectState
 	PFN_vkResetDescriptorPool pfnResetDpool = nullptr;
 	PFN_vkCmdSetBlendConstants pfnCmdSetBlendConstants = nullptr;
 
-	// Upload / scene command buffers & fences
+	// Upload command buffer/fence + 8-slot async scene ring
 	VkCommandBuffer xferCmd = VK_NULL_HANDLE;
 	VkFence xferFence = VK_NULL_HANDLE;
-	VkCommandBuffer drawCmd = VK_NULL_HANDLE;
-	VkFence drawFence = VK_NULL_HANDLE;
+	VkCommandBuffer drawCmd[kDirectRing] = {};
+	VkFence drawFence[kDirectRing] = {};
+	bool drawPending[kDirectRing] = {};
+	int drawSlot = 0;
 
-	// Shared zero constant VB (for TEXCOORD9..15) + zero UBO + zero texel views
+	// Shared zero constant VB (for TEXCOORD9..15) + zero texel views
 	VkBuffer zeroBuf = VK_NULL_HANDLE;
 	VkDeviceMemory zeroMem = VK_NULL_HANDLE;
 	VkBufferView zeroTexelView[3] = {};  // float, int, uint
 
-	// Default 256 identity 3x4 row-major bone matrices (12,288 bytes) for skinningUniforms (matches glcontext.cpp:2170)
-	VkBuffer identBoneBuf = VK_NULL_HANDLE;
-	VkDeviceMemory identBoneMem = VK_NULL_HANDLE;
-
-	// Dynamic per-frame host-visible UBO arena (ring-reset each directEnd)
+	// Dynamic per-frame host-visible UBO ring arena:
+	//   [0 .. 12288)               = 256 identity 3x4 row-major bone matrices
+	//   [zeroUboOff .. identZone)  = 16 KB zero UBO fallback
+	//   [identZone .. uboCap-64KB) = bump-allocated per-pass / per-draw dynamic UBO slices
 	VkBuffer uboBuf = VK_NULL_HANDLE;
 	VkDeviceMemory uboMem = VK_NULL_HANDLE;
 	std::uint8_t * uboPtr = nullptr;
 	VkDeviceSize uboCap = 0;
+	VkDeviceSize uboAlign = 256u;
+	VkDeviceSize zeroUboOff = 12288u;
+	VkDeviceSize identZoneBytes = 28672u;
+	VkDeviceSize uboRingCursor = 28672u;
+	std::uint64_t uboBufGen = 0;
 
 	// Reusable host-visible staging buffer for uploads
 	VkBuffer stageBuf = VK_NULL_HANDLE;
@@ -178,22 +305,30 @@ struct DirectState
 	DirectTexGpu fbZeroUint, fbDepth2DArr, fbDepthCubeArr;
 	DirectTexGpu refrCopy;  // 1-sample screen-space copy of active color target for SLSF1_Refraction draws
 
-	// Per-frame transient host-visible VB/IB (reset at directBegin; zero per-frame vkAllocateMemory)
+	// Ring-suballocated transient host-visible VB/IB (zero per-frame vkAllocateMemory, disjoint across in-flight slots)
 	VkBuffer transVb = VK_NULL_HANDLE;
 	VkDeviceMemory transVbMem = VK_NULL_HANDLE;
 	std::uint8_t * transVbPtr = nullptr;
 	VkDeviceSize transVbCap = 0;
+	VkDeviceSize transVbCursor = 0;
 	VkBuffer transIb = VK_NULL_HANDLE;
 	VkDeviceMemory transIbMem = VK_NULL_HANDLE;
 	std::uint8_t * transIbPtr = nullptr;
 	VkDeviceSize transIbCap = 0;
+	VkDeviceSize transIbCursor = 0;
 	std::vector<DirectVert> transVerts;
 	std::vector<std::uint16_t> transIndices;
 	std::vector<DirectTransMesh> transMeshes;
 
-	// Descriptor pool (reset per frame)
-	VkDescriptorPool dpool = VK_NULL_HANDLE;
-	std::uint32_t dpoolCap = 0;
+	// Persistent growable descriptor pools + per-material DS cache (invalidated only on gen/view change)
+	std::vector<VkDescriptorPool> dpools;
+	std::size_t dpoolCurIdx = 0;
+	std::uint32_t dpoolCurUsed = 0;
+	std::uint64_t dsCacheDirectGen = 0;
+	std::uint64_t dsCacheSharedGen = 0;
+	std::uint64_t dsCacheUboGen = 0;
+	VkImageView dsCacheRefrView = VK_NULL_HANDLE;
+	std::unordered_map<DirectMatDsKey, VkDescriptorSet, DirectMatDsKeyHash> matDsCache;
 
 	// Render pass + framebuffers matching view() (mode 0), tone() HDR (mode 1), and G-buffer (mode 2)
 	VkRenderPass rp = VK_NULL_HANDLE;
@@ -213,10 +348,8 @@ struct DirectState
 	VkRenderPass rpGbuf = VK_NULL_HANDLE;
 	VkRenderPass rpGbufLoadDepth = VK_NULL_HANDLE;
 	VkFormat rpGbufDepthFmt = VK_FORMAT_UNDEFINED;
-	VkFramebuffer fbGbuf = VK_NULL_HANDLE;
-	VkImageView fbGbufColor = VK_NULL_HANDLE;
-	VkImageView fbGbufDs = VK_NULL_HANDLE;
-	std::uint64_t fbGbufGen = 0;
+	std::vector<DirectGbufFbEntry> fbGbufCache;
+	VkFramebuffer fbGbufCur = VK_NULL_HANDLE;
 
 	// Per-frame Cell View scene globals (set via directSetFrameGlobals; resolved on calling thread in directEnd before wk())
 	struct ResolvedSceneImg
@@ -225,11 +358,14 @@ struct DirectState
 		std::uint8_t clampMode = 0;
 		bool nearest = false;
 	};
+	std::vector<std::uint8_t> passGlobalData;
 	std::vector<std::uint8_t> frameShadowData;
 	std::vector<WwVkPresent::DirectSharedTexBind> frameSharedImages;
 	std::vector<WwVkPresent::DirectTexelBufBind> frameTexelBufs;
-	std::unordered_map<std::string, ResolvedSceneImg> resolvedSceneImgs;
-	std::unordered_map<std::string, VkBufferView> resolvedSceneTbufs;
+	std::vector<ResolvedSceneImg> resolvedSceneImgsBySlot;
+	std::vector<VkBufferView> resolvedSceneTbufsBySlot;
+	std::uint64_t sceneSigLo = 0;
+	std::uint64_t sceneSigHi = 0;
 
 	// Caches
 	std::unordered_map<std::uint64_t, DirectMeshGpu> meshes;
@@ -237,8 +373,19 @@ struct DirectState
 	std::unordered_map<int, DirectTwinLayout> layouts;
 	std::vector<std::pair<DirectPipeKey, VkPipeline>> pipes;
 
-	// Queued draws for current frame
+	// Flat bump-arena queued draws for current pass
 	std::vector<DirectQueuedDraw> queue;
+	std::vector<std::uint8_t> queueUboArena;
+	std::vector<WwVkPresent::DirectTexSlotBind> queueTexArena;
+
+	// WW_VK_CELL_PROF=1 telemetry accumulators
+	std::uint64_t profCalls = 0;
+	std::uint64_t profDraws = 0;
+	std::uint64_t profDsHits = 0;
+	std::uint64_t profDsMisses = 0;
+	std::uint64_t profUboBytes = 0;
+	double profPrepMs = 0.0;
+	double profSubmitMs = 0.0;
 };
 
 DirectState & directSt()
@@ -346,17 +493,52 @@ bool dmEnsureStage( VkDeviceSize need, std::string & why )
 	return true;
 }
 
+void dmWaitDirectSlot( int slot )
+{
+	DirectState & D = directSt();
+	Vk & v = vk();
+	if ( v.dev && slot >= 0 && slot < DirectState::kDirectRing && D.drawPending[slot] && D.drawFence[slot] ) {
+		v.vkWaitForFences( v.dev, 1, &D.drawFence[slot], VK_TRUE, 2000000000ull );
+		D.drawPending[slot] = false;
+	}
+}
+
+void dmWaitAllDirectFences()
+{
+	DirectState & D = directSt();
+	Vk & v = vk();
+	if ( !v.dev )
+		return;
+	VkFence fs[DirectState::kDirectRing];
+	std::uint32_t n = 0;
+	for ( int i = 0; i < DirectState::kDirectRing; i++ ) {
+		if ( D.drawPending[i] && D.drawFence[i] )
+			fs[n++] = D.drawFence[i];
+	}
+	if ( n > 0 ) {
+		v.vkWaitForFences( v.dev, n, fs, VK_TRUE, 2000000000ull );
+		for ( int i = 0; i < DirectState::kDirectRing; i++ )
+			D.drawPending[i] = false;
+	}
+}
+
 bool dmEnsureUboArena( VkDeviceSize need, std::string & why )
 {
 	DirectState & D = directSt();
-	if ( D.uboBuf && D.uboCap >= need )
+	const VkDeviceSize reqEnd = D.uboRingCursor + need + DirectState::kUboTailPad;
+	if ( D.uboBuf && reqEnd <= D.uboCap )
+		return true;
+	// Wait for all in-flight direct command buffers before wrapping or growing D.uboBuf
+	dmWaitAllDirectFences();
+	D.uboRingCursor = D.identZoneBytes;
+	if ( D.uboBuf && D.identZoneBytes + need + DirectState::kUboTailPad <= D.uboCap )
 		return true;
 	Vk & v = vk();
 	if ( D.uboBuf ) { v.vkDestroyBuffer( v.dev, D.uboBuf, nullptr ); D.uboBuf = VK_NULL_HANDLE; }
 	if ( D.uboMem ) { v.vkFreeMemory( v.dev, D.uboMem, nullptr ); D.uboMem = VK_NULL_HANDLE; }
 	D.uboPtr = nullptr;
 	D.uboCap = 0;
-	const VkDeviceSize alloc = std::max<VkDeviceSize>( need, 2u * 1024u * 1024u );
+	const VkDeviceSize alloc = std::max<VkDeviceSize>( D.identZoneBytes + need + DirectState::kUboTailPad, 8u * 1024u * 1024u );
 	void * p = nullptr;
 	if ( !dmAllocBuf( alloc, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -364,20 +546,41 @@ bool dmEnsureUboArena( VkDeviceSize need, std::string & why )
 		return false;
 	D.uboPtr = static_cast<std::uint8_t *>( p );
 	D.uboCap = alloc;
+	// Stamp [0..12288) = 256 identity 3x4 bone matrices, [12288..identZoneBytes) = zero UBO fallback
+	std::memset( D.uboPtr, 0, std::size_t( D.identZoneBytes ) );
+	auto * bf = reinterpret_cast<float *>( D.uboPtr );
+	for ( int bi = 0; bi < 256; bi++ ) {
+		bf[bi * 12 + 0] = 1.0f;
+		bf[bi * 12 + 5] = 1.0f;
+		bf[bi * 12 + 10] = 1.0f;
+	}
+	D.uboRingCursor = D.identZoneBytes;
+	D.uboBufGen++;
 	return true;
 }
 
-bool dmEnsureHostBuf( VkBuffer & buf, VkDeviceMemory & mem, std::uint8_t *& ptr, VkDeviceSize & cap,
-	VkDeviceSize need, VkBufferUsageFlags usage, std::string & why )
+bool dmAllocTransRing( VkBuffer & buf, VkDeviceMemory & mem, std::uint8_t *& ptr, VkDeviceSize & cap, VkDeviceSize & cursor,
+	VkDeviceSize need, VkBufferUsageFlags usage, VkDeviceSize & outOff, std::string & why )
 {
-	if ( buf && cap >= need )
+	const VkDeviceSize aligned = ( need + 15u ) & ~VkDeviceSize( 15u );
+	if ( buf && cursor + aligned <= cap ) {
+		outOff = cursor;
+		cursor += aligned;
 		return true;
+	}
+	dmWaitAllDirectFences();
+	cursor = 0;
+	if ( buf && aligned <= cap ) {
+		outOff = 0;
+		cursor = aligned;
+		return true;
+	}
 	Vk & v = vk();
 	if ( buf ) { v.vkDestroyBuffer( v.dev, buf, nullptr ); buf = VK_NULL_HANDLE; }
 	if ( mem ) { v.vkFreeMemory( v.dev, mem, nullptr ); mem = VK_NULL_HANDLE; }
 	ptr = nullptr;
 	cap = 0;
-	const VkDeviceSize alloc = std::max<VkDeviceSize>( need, 1024u * 1024u );
+	const VkDeviceSize alloc = std::max<VkDeviceSize>( aligned * 2u, 2u * 1024u * 1024u );
 	void * p = nullptr;
 	if ( !dmAllocBuf( alloc, usage,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -385,6 +588,8 @@ bool dmEnsureHostBuf( VkBuffer & buf, VkDeviceMemory & mem, std::uint8_t *& ptr,
 		return false;
 	ptr = static_cast<std::uint8_t *>( p );
 	cap = alloc;
+	outOff = 0;
+	cursor = aligned;
 	return true;
 }
 
@@ -827,20 +1032,39 @@ bool dmEnsureBase( std::string & why )
 		why = "missing Vulkan 1.2 device proc for direct renderer";
 		return false;
 	}
+	VkPhysicalDeviceProperties2 pp { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	if ( v.vkGetPhysicalDeviceProperties2 && v.phys )
+		v.vkGetPhysicalDeviceProperties2( v.phys, &pp );
+	D.uboAlign = std::max<VkDeviceSize>( 256u, pp.properties.limits.minUniformBufferOffsetAlignment );
+	auto alignUp = []( VkDeviceSize n, VkDeviceSize a ) { return ( n + a - 1 ) & ~( a - 1 ); };
+	D.zeroUboOff = alignUp( 12288u, D.uboAlign );
+	D.identZoneBytes = alignUp( D.zeroUboOff + 16384u, D.uboAlign );
+	D.uboRingCursor = D.identZoneBytes;
+
 	VkCommandBufferAllocateInfo cbai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cbai.commandPool = v.pool;
 	cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	cbai.commandBufferCount = 1;
 	VkFenceCreateInfo fci { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	if ( v.vkAllocateCommandBuffers( v.dev, &cbai, &D.xferCmd ) != VK_SUCCESS
-		|| v.vkCreateFence( v.dev, &fci, nullptr, &D.xferFence ) != VK_SUCCESS
-		|| v.vkAllocateCommandBuffers( v.dev, &cbai, &D.drawCmd ) != VK_SUCCESS
-		|| v.vkCreateFence( v.dev, &fci, nullptr, &D.drawFence ) != VK_SUCCESS ) {
-		why = "vkAllocateCommandBuffers/vkCreateFence (direct) failed";
+		|| v.vkCreateFence( v.dev, &fci, nullptr, &D.xferFence ) != VK_SUCCESS ) {
+		why = "vkAllocateCommandBuffers/vkCreateFence (direct xfer) failed";
 		return false;
 	}
+	cbai.commandBufferCount = DirectState::kDirectRing;
+	if ( v.vkAllocateCommandBuffers( v.dev, &cbai, D.drawCmd ) != VK_SUCCESS ) {
+		why = "vkAllocateCommandBuffers (direct ring) failed";
+		return false;
+	}
+	for ( int i = 0; i < DirectState::kDirectRing; i++ ) {
+		D.drawPending[i] = false;
+		if ( v.vkCreateFence( v.dev, &fci, nullptr, &D.drawFence[i] ) != VK_SUCCESS ) {
+			why = "vkCreateFence (direct ring) failed";
+			return false;
+		}
+	}
 
-	// Zero constant buffer (64 KB: serves zero VB, zero UBO, and zero texel buffers)
+	// Zero constant buffer (64 KB: serves zero VB and zero texel buffers)
 	void * zp = nullptr;
 	if ( !dmAllocBuf( 65536,
 			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
@@ -848,19 +1072,6 @@ bool dmEnsureBase( std::string & why )
 			D.zeroBuf, D.zeroMem, &zp, why ) )
 		return false;
 	std::memset( zp, 0, 65536 );
-	// Identity bone matrix palette (256 x 3x4 row-major = 12,288 bytes) so unused skinning slots never collapse vertices to 0
-	void * bp = nullptr;
-	if ( !dmAllocBuf( 12288, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-			D.identBoneBuf, D.identBoneMem, &bp, why ) )
-		return false;
-	std::memset( bp, 0, 12288 );
-	auto * bf = static_cast<float *>( bp );
-	for ( int bi = 0; bi < 256; bi++ ) {
-		bf[bi * 12 + 0] = 1.0f;
-		bf[bi * 12 + 5] = 1.0f;
-		bf[bi * 12 + 10] = 1.0f;
-	}
 	const VkFormat tfmts[3] = { VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT };
 	for ( int i = 0; i < 3; i++ ) {
 		VkBufferViewCreateInfo bvci { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
@@ -1002,13 +1213,16 @@ DirectTwinLayout * dmEnsureTwinLayout( int twin, bool rt, std::string & why )
 			itB->second.stages |= VK_SHADER_STAGE_FRAGMENT_BIT;
 		}
 	}
+	const std::uint16_t kBaseMapSlot = dmInternSlot( "BaseMap" );
 	std::vector<VkDescriptorSetLayoutBinding> vkBinds;
 	for ( const auto & kv : byBind ) {
 		L.merged.push_back( kv.second );
 		DirectMergedBind fb {};
 		fb.b = kv.second;
 		const std::uint32_t cnt = std::max<std::uint32_t>( fb.b.count, 1u );
+		VkDescriptorType descType = VkDescriptorType( kv.second.type );
 		if ( fb.b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ) {
+			descType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 			fb.isGlobalUbo = fb.b.name.find( "GlobalUniforms" ) != std::string::npos
 				|| fb.b.name.find( "globalUniforms" ) != std::string::npos;
 			fb.isShadowUbo = ( fb.b.binding == 1u )
@@ -1018,15 +1232,24 @@ DirectTwinLayout * dmEnsureTwinLayout( int twin, bool rt, std::string & why )
 				|| fb.b.name.find( "bone" ) != std::string::npos;
 			fb.isVsOnly = ( fb.b.stages & VK_SHADER_STAGE_VERTEX_BIT ) != 0
 				&& ( fb.b.stages & VK_SHADER_STAGE_FRAGMENT_BIT ) == 0;
+			const std::uint8_t role = fb.isGlobalUbo ? 0u : fb.isShadowUbo ? 1u : fb.isSkinningUbo ? 2u : fb.isVsOnly ? 3u : 4u;
+			L.dynUboRoles.push_back( role );
+			L.dynUboRanges.push_back( std::max<VkDeviceSize>( fb.b.bytes, 16u ) );
 		} else if ( fb.b.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ) {
 			fb.baseName = fb.b.name;
+			fb.baseSlotId = dmInternSlot( fb.baseName.c_str() );
 		} else if ( fb.b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ) {
 			fb.baseName = fb.b.name;
+			fb.baseSlotId = dmInternSlot( fb.baseName.c_str() );
 			fb.indexedNames.resize( cnt );
-			for ( std::uint32_t ei = 0; ei < cnt; ei++ )
+			fb.indexedSlotIds.resize( cnt );
+			for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
 				fb.indexedNames[ei] = fb.baseName + "[" + std::to_string( ei ) + "]";
+				fb.indexedSlotIds[ei] = dmInternSlot( fb.indexedNames[ei].c_str() );
+			}
 			fb.isRefrSrc = ( fb.baseName == "RefractionSrc" );
 			fb.isTexUnits = ( fb.baseName == "textureUnits" );
+			fb.baseMapSlotId = kBaseMapSlot;
 			fb.isDepthCmp = ( fb.baseName == "csmMap" || fb.baseName == "cellShadow" );
 			fb.isNormalLike = fb.baseName.find( "Normal" ) != std::string::npos
 				|| fb.baseName.find( "BacklightMap" ) != std::string::npos
@@ -1051,16 +1274,21 @@ DirectTwinLayout * dmEnsureTwinLayout( int twin, bool rt, std::string & why )
 			if ( base.size() > suf.size() && base.compare( base.size() - suf.size(), suf.size(), suf ) == 0 )
 				base.erase( base.size() - suf.size() );
 			fb.baseName = std::move( base );
+			fb.baseSlotId = dmInternSlot( fb.baseName.c_str() );
 			fb.indexedNames.resize( cnt );
-			for ( std::uint32_t ei = 0; ei < cnt; ei++ )
+			fb.indexedSlotIds.resize( cnt );
+			for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
 				fb.indexedNames[ei] = fb.baseName + "[" + std::to_string( ei ) + "]";
+				fb.indexedSlotIds[ei] = dmInternSlot( fb.indexedNames[ei].c_str() );
+			}
 			fb.isTexUnits = ( fb.baseName == "textureUnits" );
+			fb.baseMapSlotId = kBaseMapSlot;
 			fb.defClamp = ( fb.baseName == "GreyscaleMap" || fb.baseName == "RefractionSrc" ) ? 0u : 3u;
 		}
 		L.fastBinds.push_back( std::move( fb ) );
 		VkDescriptorSetLayoutBinding kb {};
 		kb.binding = kv.second.binding;
-		kb.descriptorType = VkDescriptorType( kv.second.type );
+		kb.descriptorType = descType;
 		kb.descriptorCount = cnt;
 		kb.stageFlags = kv.second.stages;
 		vkBinds.push_back( kb );
@@ -1097,6 +1325,7 @@ bool dmEnsureRefrCopy( int w, int h, VkFormat fmt, std::string & why )
 	DirectState & D = directSt();
 	if ( D.refrCopy.img && D.refrCopy.w == w && D.refrCopy.h == h && D.refrCopy.fmt == fmt )
 		return true;
+	dmWaitAllDirectFences();
 	dmDestroyTex( D.refrCopy );
 	Vk & v = vk();
 	VkImageCreateInfo ici { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -1158,6 +1387,7 @@ bool dmEnsureRenderPassAndFbs( std::string & why )
 	if ( D.rp && D.rpSamples == samples && D.fbGen == V.gen && D.fb[0] )
 		return true;
 
+	dmWaitAllDirectFences();
 	for ( int k = 0; k < kViewSlots; k++ ) {
 		if ( D.fb[k] ) { v.vkDestroyFramebuffer( v.dev, D.fb[k], nullptr ); D.fb[k] = VK_NULL_HANDLE; }
 	}
@@ -1277,6 +1507,7 @@ bool dmEnsureHdrRpAndFb( std::string & why )
 		&& D.fbHdrW == T.w && D.fbHdrH == T.h )
 		return true;
 
+	dmWaitAllDirectFences();
 	if ( D.fbHdr ) { v.vkDestroyFramebuffer( v.dev, D.fbHdr, nullptr ); D.fbHdr = VK_NULL_HANDLE; }
 	D.fbHdrColor = D.fbHdrDs = VK_NULL_HANDLE;
 	D.fbHdrW = D.fbHdrH = 0;
@@ -1387,14 +1618,27 @@ bool dmEnsureGbufRpAndFb( std::string & why )
 	const VkImageView colV = col->view;
 	const VkImageView depV = dep->attView ? dep->attView : dep->view;
 	const VkFormat depFmt = dep->fmt != VK_FORMAT_UNDEFINED ? dep->fmt : VK_FORMAT_D24_UNORM_S8_UINT;
+	const int fbW = std::max( D.gbufW > 0 ? D.gbufW : col->w, 1 );
+	const int fbH = std::max( D.gbufH > 0 ? D.gbufH : col->h, 1 );
 	const std::uint64_t sGen = sharedGen();
-	if ( D.rpGbuf && D.rpGbufDepthFmt == depFmt && D.fbGbuf && D.fbGbufColor == colV && D.fbGbufDs == depV && D.fbGbufGen == sGen )
-		return true;
+	if ( D.rpGbuf && D.rpGbufDepthFmt == depFmt ) {
+		for ( const DirectGbufFbEntry & e : D.fbGbufCache ) {
+			if ( e.colV == colV && e.depV == depV && e.depFmt == depFmt && e.w == fbW && e.h == fbH && e.gen == sGen ) {
+				D.fbGbufCur = e.fb;
+				return true;
+			}
+		}
+	}
 
-	if ( D.fbGbuf ) { v.vkDestroyFramebuffer( v.dev, D.fbGbuf, nullptr ); D.fbGbuf = VK_NULL_HANDLE; }
-	D.fbGbufColor = D.fbGbufDs = VK_NULL_HANDLE;
-	D.fbGbufGen = 0;
+	if ( !D.fbGbufCache.empty() && ( D.rpGbufDepthFmt != depFmt || D.fbGbufCache[0].gen != sGen || D.fbGbufCache.size() >= 8u ) ) {
+		dmWaitAllDirectFences();
+		for ( const DirectGbufFbEntry & e : D.fbGbufCache )
+			if ( e.fb ) v.vkDestroyFramebuffer( v.dev, e.fb, nullptr );
+		D.fbGbufCache.clear();
+		D.fbGbufCur = VK_NULL_HANDLE;
+	}
 	if ( D.rpGbuf && D.rpGbufDepthFmt != depFmt ) {
+		dmWaitAllDirectFences();
 		for ( auto & kv : D.pipes )
 			if ( kv.first.targetMode == 2 && kv.second ) { v.vkDestroyPipeline( v.dev, kv.second, nullptr ); kv.second = VK_NULL_HANDLE; }
 		D.pipes.erase( std::remove_if( D.pipes.begin(), D.pipes.end(), []( const auto & p ) { return p.second == VK_NULL_HANDLE; } ), D.pipes.end() );
@@ -1472,16 +1716,16 @@ bool dmEnsureGbufRpAndFb( std::string & why )
 	fbci.renderPass = D.rpGbuf;
 	fbci.attachmentCount = 2;
 	fbci.pAttachments = ivs;
-	fbci.width = std::uint32_t( std::max( D.gbufW > 0 ? D.gbufW : col->w, 1 ) );
-	fbci.height = std::uint32_t( std::max( D.gbufH > 0 ? D.gbufH : col->h, 1 ) );
+	fbci.width = std::uint32_t( fbW );
+	fbci.height = std::uint32_t( fbH );
 	fbci.layers = 1;
-	if ( v.vkCreateFramebuffer( v.dev, &fbci, nullptr, &D.fbGbuf ) != VK_SUCCESS ) {
+	VkFramebuffer newFb = VK_NULL_HANDLE;
+	if ( v.vkCreateFramebuffer( v.dev, &fbci, nullptr, &newFb ) != VK_SUCCESS ) {
 		why = "vkCreateFramebuffer (direct Gbuf) failed";
 		return false;
 	}
-	D.fbGbufColor = colV;
-	D.fbGbufDs = depV;
-	D.fbGbufGen = sGen;
+	D.fbGbufCache.push_back( DirectGbufFbEntry { newFb, colV, depV, depFmt, fbW, fbH, sGen } );
+	D.fbGbufCur = newFb;
 	return true;
 }
 
@@ -1625,36 +1869,67 @@ VkPipeline dmEnsurePipe( const DirectPipeKey & key, DirectTwinLayout & L, std::s
 	return pipe;
 }
 
-bool dmEnsurePool( std::uint32_t draws, std::string & why )
+void dmResetDsCacheIfNeeded()
 {
 	DirectState & D = directSt();
 	Vk & v = vk();
-	const std::uint32_t need = std::max<std::uint32_t>( draws, 64u );
-	if ( D.dpool && D.dpoolCap >= need ) {
-		D.pfnResetDpool( v.dev, D.dpool, 0 );
-		return true;
+	const std::uint64_t dg = WwVkPresent::directCacheGen();
+	const std::uint64_t sg = sharedGen();
+	const std::uint64_t ug = D.uboBufGen;
+	const VkImageView rv = D.refrCopy.view;
+	if ( D.dsCacheDirectGen == dg && D.dsCacheSharedGen == sg && D.dsCacheUboGen == ug && D.dsCacheRefrView == rv )
+		return;
+	dmWaitAllDirectFences();
+	for ( VkDescriptorPool pool : D.dpools )
+		if ( pool ) D.pfnResetDpool( v.dev, pool, 0 );
+	D.dpoolCurIdx = 0;
+	D.dpoolCurUsed = 0;
+	D.matDsCache.clear();
+	D.dsCacheDirectGen = dg;
+	D.dsCacheSharedGen = sg;
+	D.dsCacheUboGen = ug;
+	D.dsCacheRefrView = rv;
+}
+
+bool dmAllocPersistentDs( VkDescriptorSetLayout dsl, VkDescriptorSet & outDs, std::string & why )
+{
+	DirectState & D = directSt();
+	Vk & v = vk();
+	outDs = VK_NULL_HANDLE;
+	if ( D.dpoolCurIdx < D.dpools.size() && D.dpoolCurUsed >= DirectState::kDpoolChunk ) {
+		D.dpoolCurIdx++;
+		D.dpoolCurUsed = 0;
 	}
-	if ( D.dpool ) {
-		v.vkDestroyDescriptorPool( v.dev, D.dpool, nullptr );
-		D.dpool = VK_NULL_HANDLE;
-		D.dpoolCap = 0;
+	if ( D.dpoolCurIdx >= D.dpools.size() ) {
+		const std::uint32_t cap = DirectState::kDpoolChunk;
+		const VkDescriptorPoolSize sizes[4] = {
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, cap * 8u },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, cap * 64u },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, cap * 64u },
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, cap * 10u }
+		};
+		VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		pci.maxSets = cap;
+		pci.poolSizeCount = 4;
+		pci.pPoolSizes = sizes;
+		VkDescriptorPool pool = VK_NULL_HANDLE;
+		if ( v.vkCreateDescriptorPool( v.dev, &pci, nullptr, &pool ) != VK_SUCCESS ) {
+			why = "vkCreateDescriptorPool (direct persistent) failed";
+			return false;
+		}
+		D.dpools.push_back( pool );
+		D.dpoolCurIdx = D.dpools.size() - 1;
+		D.dpoolCurUsed = 0;
 	}
-	const std::uint32_t cap = std::max<std::uint32_t>( need * 2u, 256u );
-	const VkDescriptorPoolSize sizes[4] = {
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cap * 8u },
-		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, cap * 64u },
-		{ VK_DESCRIPTOR_TYPE_SAMPLER, cap * 64u },
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, cap * 10u }
-	};
-	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = cap;
-	pci.poolSizeCount = 4;
-	pci.pPoolSizes = sizes;
-	if ( v.vkCreateDescriptorPool( v.dev, &pci, nullptr, &D.dpool ) != VK_SUCCESS ) {
-		why = "vkCreateDescriptorPool (direct) failed";
+	VkDescriptorSetAllocateInfo dsai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	dsai.descriptorPool = D.dpools[D.dpoolCurIdx];
+	dsai.descriptorSetCount = 1;
+	dsai.pSetLayouts = &dsl;
+	if ( v.vkAllocateDescriptorSets( v.dev, &dsai, &outDs ) != VK_SUCCESS ) {
+		why = "vkAllocateDescriptorSets (direct persistent) failed";
 		return false;
 	}
-	D.dpoolCap = cap;
+	D.dpoolCurUsed++;
 	return true;
 }
 
@@ -1836,7 +2111,7 @@ bool dmRenderWorker( void *, std::string & why )
 		targetColorImg = col ? col->img : VK_NULL_HANDLE;
 		activeRp = D.gbufClearDepth ? D.rpGbuf : D.rpGbufLoadDepth;
 		activeRpLoad = VK_NULL_HANDLE;
-		activeFb = D.fbGbuf;
+		activeFb = D.fbGbufCur;
 	} else {
 		if ( V.cur < 0 || V.cur >= kViewSlots ) {
 			why = "no active Vulkan view slot";
@@ -1854,54 +2129,64 @@ bool dmRenderWorker( void *, std::string & why )
 		activeFb = D.fb[V.cur];
 	}
 
+	const double tPrep0 = nowMs();
+
 	bool anyRefr = false;
-	if ( D.targetMode != 2 ) {
-		for ( const DirectQueuedDraw & q : D.queue ) {
-			if ( q.desc.needsRefractionCopy ) { anyRefr = true; break; }
-		}
+	bool allOpaque = true;
+	for ( const DirectQueuedDraw & q : D.queue ) {
+		if ( q.needsRefractionCopy )
+			anyRefr = true;
+		if ( q.blendOn || q.needsRefractionCopy )
+			allOpaque = false;
 	}
+	if ( D.targetMode == 2 )
+		anyRefr = false;
 	if ( anyRefr && !dmEnsureRefrCopy( targetW, targetH, targetFmt, why ) )
 		return false;
-	if ( !dmEnsurePool( std::uint32_t( D.queue.size() ), why ) )
-		return false;
 
-	// Compute total UBO bytes needed for all queued draws (256-byte aligned slices + trailing 16 KB safety pad)
-	const VkDeviceSize uboAlign = 256;
+	// Compute total dynamic UBO bytes needed for this pass (uboAlign-aligned slices)
+	const VkDeviceSize uboAlign = D.uboAlign;
 	auto alignUp = []( VkDeviceSize n, VkDeviceSize a ) { return ( n + a - 1 ) & ~( a - 1 ); };
-	VkDeviceSize totalUbo = 16384;
+	VkDeviceSize passUboNeed = 0;
+	if ( !D.passGlobalData.empty() )
+		passUboNeed += alignUp( D.passGlobalData.size(), uboAlign );
 	if ( !D.frameShadowData.empty() )
-		totalUbo += alignUp( D.frameShadowData.size(), uboAlign );
+		passUboNeed += alignUp( D.frameShadowData.size(), uboAlign );
 	for ( const DirectQueuedDraw & q : D.queue ) {
-		if ( !q.globalData.empty() ) totalUbo += alignUp( q.globalData.size(), uboAlign );
-		if ( !q.shadowData.empty() ) totalUbo += alignUp( q.shadowData.size(), uboAlign );
-		if ( !q.boneData.empty() ) totalUbo += alignUp( q.boneData.size(), uboAlign );
-		if ( !q.vsLooseData.empty() ) totalUbo += alignUp( q.vsLooseData.size(), uboAlign );
-		if ( !q.psLooseData.empty() ) totalUbo += alignUp( q.psLooseData.size(), uboAlign );
+		if ( q.globalLen > 0 ) passUboNeed += alignUp( q.globalLen, uboAlign );
+		if ( q.shadowLen > 0 ) passUboNeed += alignUp( q.shadowLen, uboAlign );
+		if ( q.boneLen > 0 ) passUboNeed += alignUp( q.boneLen, uboAlign );
+		if ( q.vsLooseLen > 0 ) passUboNeed += alignUp( q.vsLooseLen, uboAlign );
+		if ( q.psLooseLen > 0 ) passUboNeed += alignUp( q.psLooseLen, uboAlign );
 	}
-	if ( !dmEnsureUboArena( totalUbo, why ) )
+	if ( !dmEnsureUboArena( passUboNeed, why ) )
 		return false;
 
-	// Scene-global shared images & texel buffers were pre-resolved on the calling thread in directEnd() (never call rtImgOf/rtBufOf on wk()!)
-	const auto & sceneImgs = D.resolvedSceneImgs;
-	const auto & sceneTbufs = D.resolvedSceneTbufs;
+	// Invalidate persistent DS cache ONLY when directCacheGen / sharedGen / uboBufGen / refrCopy.view changes
+	dmResetDsCacheIfNeeded();
 
-	// Upload any transient meshes queued this frame into growable host-visible ring VB+IB (0 per-frame vkAllocateMemory)
+	// Pick next ring slot & wait only if 8 passes ago is still in flight
+	const int slot = D.drawSlot;
+	D.drawSlot = ( D.drawSlot + 1 ) % DirectState::kDirectRing;
+	dmWaitDirectSlot( slot );
+
+	// Upload any transient meshes queued this pass into disjoint host-visible ring VB+IB slice
+	VkDeviceSize transVbBase = 0, transIbBase = 0;
 	if ( !D.transVerts.empty() ) {
 		const VkDeviceSize vbNeed = VkDeviceSize( D.transVerts.size() ) * sizeof( DirectVert );
-		if ( !dmEnsureHostBuf( D.transVb, D.transVbMem, D.transVbPtr, D.transVbCap, vbNeed,
-				VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, why ) )
+		if ( !dmAllocTransRing( D.transVb, D.transVbMem, D.transVbPtr, D.transVbCap, D.transVbCursor, vbNeed,
+				VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, transVbBase, why ) )
 			return false;
-		std::memcpy( D.transVbPtr, D.transVerts.data(), std::size_t( vbNeed ) );
+		std::memcpy( D.transVbPtr + transVbBase, D.transVerts.data(), std::size_t( vbNeed ) );
 	}
 	if ( !D.transIndices.empty() ) {
 		const VkDeviceSize ibNeed = VkDeviceSize( D.transIndices.size() ) * sizeof( std::uint16_t );
-		if ( !dmEnsureHostBuf( D.transIb, D.transIbMem, D.transIbPtr, D.transIbCap, ibNeed,
-				VK_BUFFER_USAGE_INDEX_BUFFER_BIT, why ) )
+		if ( !dmAllocTransRing( D.transIb, D.transIbMem, D.transIbPtr, D.transIbCap, D.transIbCursor, ibNeed,
+				VK_BUFFER_USAGE_INDEX_BUFFER_BIT, transIbBase, why ) )
 			return false;
-		std::memcpy( D.transIbPtr, D.transIndices.data(), std::size_t( ibNeed ) );
+		std::memcpy( D.transIbPtr + transIbBase, D.transIndices.data(), std::size_t( ibNeed ) );
 	}
 
-	// Prepare pipelines + descriptor sets for all draws before beginning render pass
 	struct Prepared
 	{
 		VkPipeline pipe = VK_NULL_HANDLE;
@@ -1914,31 +2199,32 @@ bool dmRenderWorker( void *, std::string & why )
 		std::uint32_t vertCount = 0;
 		std::uint32_t firstIdx = 0;
 		std::uint32_t idxCount = 0;
+		std::uint32_t dynOffCount = 0;
+		std::uint32_t dynOffs[8] = {};
 		float blendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		bool useBlendConst = false;
 		bool needsRefr = false;
 	};
 	std::vector<Prepared> preps;
 	preps.reserve( D.queue.size() );
-	VkDeviceSize uboCursor = 0;
+	const VkDeviceSize uboStart = D.uboRingCursor;
+	VkDeviceSize uboCursor = D.uboRingCursor;
 
-	auto allocUboSlice = [&]( const std::vector<std::uint8_t> & data, VkBuffer & outBuf, VkDeviceSize & outOff, VkDeviceSize & outRng ) {
-		if ( data.empty() ) {
-			outBuf = D.zeroBuf;
-			outOff = 0;
-			outRng = 65536;
-			return;
-		}
-		std::memcpy( D.uboPtr + uboCursor, data.data(), data.size() );
-		outBuf = D.uboBuf;
-		outOff = uboCursor;
-		outRng = data.size();
-		uboCursor += alignUp( data.size(), uboAlign );
+	auto allocUboBytes = [&]( const void * src, std::size_t len ) -> std::uint32_t {
+		if ( !src || len == 0 )
+			return std::uint32_t( D.zeroUboOff );
+		const VkDeviceSize off = uboCursor;
+		std::memcpy( D.uboPtr + off, src, len );
+		uboCursor += alignUp( len, uboAlign );
+		return std::uint32_t( off );
 	};
 
-	VkBuffer frameShBuf = D.zeroBuf;
-	VkDeviceSize frameShOff = 0, frameShRng = 65536;
-	if ( !D.frameShadowData.empty() )
-		allocUboSlice( D.frameShadowData, frameShBuf, frameShOff, frameShRng );
+	const std::uint32_t passGlobalOff = !D.passGlobalData.empty()
+		? allocUboBytes( D.passGlobalData.data(), D.passGlobalData.size() )
+		: std::uint32_t( D.zeroUboOff );
+	const std::uint32_t frameShOff = !D.frameShadowData.empty()
+		? allocUboBytes( D.frameShadowData.data(), D.frameShadowData.size() )
+		: std::uint32_t( D.zeroUboOff );
 
 	std::vector<VkDescriptorBufferInfo> bInfos;
 	std::vector<VkDescriptorImageInfo> iPool;
@@ -1949,31 +2235,32 @@ bool dmRenderWorker( void *, std::string & why )
 	iWriteIdx.reserve( 32 );
 	writes.reserve( 32 );
 
+	std::uint64_t dsHits = 0, dsMisses = 0;
 	constexpr std::uint64_t kTransBit = 1ULL << 63;
 
 	for ( const DirectQueuedDraw & q : D.queue ) {
 		VkBuffer meshVb = VK_NULL_HANDLE, meshIb = VK_NULL_HANDLE;
 		VkDeviceSize meshVbOff = 0, meshIbOff = 0;
 		std::uint32_t meshVertCount = 0, meshIdxCount = 0;
-		if ( ( q.desc.meshHandle & kTransBit ) != 0 ) {
-			const std::size_t tidx = std::size_t( q.desc.meshHandle & ~kTransBit );
+		if ( ( q.meshHandle & kTransBit ) != 0 ) {
+			const std::size_t tidx = std::size_t( q.meshHandle & ~kTransBit );
 			if ( tidx >= D.transMeshes.size() ) {
 				std::fprintf( stderr, "vk direct: dropped transient mesh handle=0x%llx (tidx=%zu >= %zu)\n",
-					static_cast<unsigned long long>( q.desc.meshHandle ), tidx, D.transMeshes.size() );
+					static_cast<unsigned long long>( q.meshHandle ), tidx, D.transMeshes.size() );
 				continue;
 			}
 			const DirectTransMesh & tm = D.transMeshes[tidx];
 			meshVb = D.transVb;
-			meshVbOff = VkDeviceSize( tm.firstVert ) * sizeof( DirectVert );
+			meshVbOff = transVbBase + VkDeviceSize( tm.firstVert ) * sizeof( DirectVert );
 			meshIb = tm.indexCount > 0 ? D.transIb : VK_NULL_HANDLE;
-			meshIbOff = VkDeviceSize( tm.firstIdx ) * sizeof( std::uint16_t );
+			meshIbOff = transIbBase + VkDeviceSize( tm.firstIdx ) * sizeof( std::uint16_t );
 			meshVertCount = tm.vertCount;
 			meshIdxCount = tm.indexCount;
 		} else {
-			auto mit = D.meshes.find( q.desc.meshHandle );
+			auto mit = D.meshes.find( q.meshHandle );
 			if ( mit == D.meshes.end() ) {
 				std::fprintf( stderr, "vk direct: dropped static mesh handle=0x%llx (not in cache)\n",
-					static_cast<unsigned long long>( q.desc.meshHandle ) );
+					static_cast<unsigned long long>( q.meshHandle ) );
 				continue;
 			}
 			meshVb = mit->second.vb;
@@ -1981,14 +2268,15 @@ bool dmRenderWorker( void *, std::string & why )
 			meshVertCount = mit->second.vertCount;
 			meshIdxCount = mit->second.indexCount;
 		}
-		DirectTwinLayout * L = dmEnsureTwinLayout( q.desc.twin, q.desc.rtVariant, why );
+		DirectTwinLayout * L = dmEnsureTwinLayout( q.twin, q.rtVariant, why );
 		if ( !L )
 			return false;
 		static const bool dumpLayout = ( std::getenv( "WW_VK_PURE_DUMP" ) != nullptr && std::getenv( "WW_VK_PURE_DUMP" )[0] == '1' );
 		static std::uint64_t dumpedTwins = 0;
-		if ( dumpLayout && q.desc.twin >= 0 && q.desc.twin < 64 && !( dumpedTwins & ( 1ULL << q.desc.twin ) ) ) {
-			dumpedTwins |= ( 1ULL << q.desc.twin );
-			std::fprintf( stderr, "  [vklayout] twin=%d rt=%d inputs=%zu binds=%zu\n", q.desc.twin, int( q.desc.rtVariant ), L->vm.inputs.size(), L->merged.size() );
+		if ( dumpLayout && q.twin >= 0 && q.twin < 64 && !( dumpedTwins & ( 1ULL << q.twin ) ) ) {
+			dumpedTwins |= ( 1ULL << q.twin );
+			std::fprintf( stderr, "  [vklayout] twin=%d rt=%d inputs=%zu binds=%zu dynUbos=%zu\n",
+				q.twin, int( q.rtVariant ), L->vm.inputs.size(), L->merged.size(), L->dynUboRoles.size() );
 			for ( const auto & in : L->vm.inputs )
 				std::fprintf( stderr, "    in loc=%u locs=%u name='%s'\n", in.location, in.locs, in.name.c_str() );
 			for ( const auto & b : L->merged )
@@ -1996,179 +2284,195 @@ bool dmRenderWorker( void *, std::string & why )
 					b.binding, b.type, b.stages, b.bytes, b.count, b.dim, b.name.c_str() );
 		}
 		DirectPipeKey pk {};
-		pk.twin = q.desc.twin;
-		pk.rt = q.desc.rtVariant;
+		pk.twin = q.twin;
+		pk.rt = q.rtVariant;
 		pk.targetMode = D.targetMode;
 		pk.samples = targetSamples;
-		pk.twoSided = q.desc.twoSided;
-		pk.depthTest = q.desc.depthTest;
-		pk.depthWrite = q.desc.depthWrite;
-		pk.depthFunc = q.desc.depthFunc;
-		pk.depthBias = q.desc.depthBias;
-		pk.stencilTest = q.desc.stencilTest || ( D.targetMode == 2 && D.gbufWriteSsrStencil );
-		pk.stencilRef = q.desc.stencilTest ? q.desc.stencilRef : 1u;
-		pk.stencilWriteMask = q.desc.stencilTest ? q.desc.stencilWriteMask : ( ( D.targetMode == 2 && D.gbufWriteSsrStencil ) ? 0x01u : 0u );
-		pk.stencilCompareMask = q.desc.stencilCompareMask;
-		pk.stencilCompareOp = q.desc.stencilCompareOp;
-		pk.stencilPassOp = q.desc.stencilPassOp;
-		pk.blendOn = ( D.targetMode != 2 ) && q.desc.blendOn;
-		pk.srcColor = q.desc.srcColor;
-		pk.dstColor = q.desc.dstColor;
-		pk.srcAlpha = q.desc.srcAlpha;
-		pk.dstAlpha = q.desc.dstAlpha;
-		pk.wireframe = q.desc.wireframe;
+		pk.twoSided = q.twoSided;
+		pk.depthTest = q.depthTest;
+		pk.depthWrite = q.depthWrite;
+		pk.depthFunc = q.depthFunc;
+		pk.depthBias = q.depthBias;
+		pk.stencilTest = q.stencilTest || ( D.targetMode == 2 && D.gbufWriteSsrStencil );
+		pk.stencilRef = q.stencilTest ? q.stencilRef : 1u;
+		pk.stencilWriteMask = q.stencilTest ? q.stencilWriteMask : ( ( D.targetMode == 2 && D.gbufWriteSsrStencil ) ? 0x01u : 0u );
+		pk.stencilCompareMask = q.stencilCompareMask;
+		pk.stencilCompareOp = q.stencilCompareOp;
+		pk.stencilPassOp = q.stencilPassOp;
+		pk.blendOn = ( D.targetMode != 2 ) && q.blendOn;
+		pk.srcColor = q.srcColor;
+		pk.dstColor = q.dstColor;
+		pk.srcAlpha = q.srcAlpha;
+		pk.dstAlpha = q.dstAlpha;
+		pk.wireframe = q.wireframe;
 		VkPipeline pipe = dmEnsurePipe( pk, *L, why );
 		if ( !pipe )
 			return false;
 
+		// Write per-draw dynamic UBO slices into D.uboBuf
+		const std::uint32_t gOff = q.globalLen > 0
+			? allocUboBytes( D.queueUboArena.data() + q.globalOff, q.globalLen )
+			: passGlobalOff;
+		const std::uint32_t sOff = q.shadowLen > 0
+			? allocUboBytes( D.queueUboArena.data() + q.shadowOff, q.shadowLen )
+			: frameShOff;
+		const std::uint32_t bOff = q.boneLen > 0
+			? allocUboBytes( D.queueUboArena.data() + q.boneOff, q.boneLen )
+			: 0u;  // offset 0 = 256 identity 3x4 bone matrices
+		const std::uint32_t vOff = q.vsLooseLen > 0
+			? allocUboBytes( D.queueUboArena.data() + q.vsLooseOff, q.vsLooseLen )
+			: std::uint32_t( D.zeroUboOff );
+		const std::uint32_t pOff = q.psLooseLen > 0
+			? allocUboBytes( D.queueUboArena.data() + q.psLooseOff, q.psLooseLen )
+			: std::uint32_t( D.zeroUboOff );
+
+		// Look up or build persistent per-material VkDescriptorSet
+		const int layoutKey = ( q.twin << 1 ) | ( q.rtVariant ? 1 : 0 );
+		const WwVkPresent::DirectTexSlotBind * qTex = q.texSlotCnt > 0 ? ( D.queueTexArena.data() + q.texSlotOff ) : nullptr;
+		DirectMatDsKey dsKey {};
+		dsKey.layoutKey = layoutKey;
+		dsKey.needsRefr = q.needsRefractionCopy ? 1u : 0u;
+		dsKey.texCnt = std::uint8_t( std::min<std::uint32_t>( q.texSlotCnt, 255u ) );
+		dsKey.sceneSigLo = D.sceneSigLo;
+		dsKey.sceneSigHi = D.sceneSigHi;
+		std::uint64_t th = 14695981039346656037ULL;
+		for ( std::uint32_t ti = 0; ti < q.texSlotCnt; ti++ ) {
+			const WwVkPresent::DirectTexSlotBind & tb = qTex[ti];
+			th ^= std::uint64_t( tb.slotId ) | ( std::uint64_t( tb.clampMode ) << 16 );
+			th *= 1099511628211ULL;
+			th ^= tb.handle;
+			th *= 1099511628211ULL;
+			if ( ti < 12u )
+				dsKey.tex[ti] = tb;
+			else
+				dsKey.extraTex.push_back( tb );
+		}
+		dsKey.texHash = th;
+
 		VkDescriptorSet ds = VK_NULL_HANDLE;
-		VkDescriptorSetAllocateInfo dsai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-		dsai.descriptorPool = D.dpool;
-		dsai.descriptorSetCount = 1;
-		dsai.pSetLayouts = &L->dsl;
-		if ( v.vkAllocateDescriptorSets( v.dev, &dsai, &ds ) != VK_SUCCESS ) {
-			why = "vkAllocateDescriptorSets (direct) failed";
-			return false;
-		}
-
-		VkBuffer gBuf, sBuf, bBuf, vBuf, pBuf;
-		VkDeviceSize gOff, gRng, sOff, sRng, bOff, bRng, vOff, vRng, pOff, pRng;
-		allocUboSlice( q.globalData, gBuf, gOff, gRng );
-		if ( !q.shadowData.empty() ) {
-			allocUboSlice( q.shadowData, sBuf, sOff, sRng );
+		auto dsIt = D.matDsCache.find( dsKey );
+		if ( dsIt != D.matDsCache.end() ) {
+			ds = dsIt->second;
+			dsHits++;
 		} else {
-			sBuf = frameShBuf; sOff = frameShOff; sRng = frameShRng;
-		}
-		allocUboSlice( q.boneData, bBuf, bOff, bRng );
-		allocUboSlice( q.vsLooseData, vBuf, vOff, vRng );
-		allocUboSlice( q.psLooseData, pBuf, pOff, pRng );
+			if ( !dmAllocPersistentDs( L->dsl, ds, why ) )
+				return false;
+			dsMisses++;
 
-		bInfos.clear();
-		iPool.clear();
-		iWriteIdx.clear();
-		writes.clear();
+			bInfos.clear();
+			iPool.clear();
+			iWriteIdx.clear();
+			writes.clear();
 
-		auto findTexBind = [&]( const DirectMergedBind & fb, std::uint32_t elem ) -> const WwVkPresent::DirectTexBind * {
-			const std::string & indexed = fb.indexedNames[elem];
-			for ( const auto & tb : q.desc.textures )
-				if ( tb.name == indexed )
-					return &tb;
-			if ( elem == 0 ) {
-				for ( const auto & tb : q.desc.textures )
-					if ( tb.name == fb.baseName )
-						return &tb;
-				if ( fb.isTexUnits ) {
-					for ( const auto & tb : q.desc.textures )
-						if ( tb.name == "BaseMap" )
-							return &tb;
-				}
-			}
-			return nullptr;
-		};
-
-		for ( const DirectMergedBind & fb : L->fastBinds ) {
-			const WwVkPresent::SpvBind & b = fb.b;
-			const std::uint32_t cnt = std::max<std::uint32_t>( b.count, 1u );
-			VkWriteDescriptorSet w { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-			w.dstSet = ds;
-			w.dstBinding = b.binding;
-			w.descriptorCount = cnt;
-			w.descriptorType = VkDescriptorType( b.type );
-
-			if ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ) {
-				w.descriptorCount = 1;
-				VkDescriptorBufferInfo bi {};
-				if ( fb.isGlobalUbo ) {
-					bi = { gBuf, gOff, std::max<VkDeviceSize>( gRng, b.bytes ) };
-				} else if ( fb.isShadowUbo ) {
-					bi = { sBuf, sOff, std::max<VkDeviceSize>( sRng, b.bytes ) };
-				} else if ( fb.isSkinningUbo ) {
-					if ( bBuf == D.zeroBuf )
-						bi = { D.identBoneBuf, 0, 12288u };
-					else
-						bi = { bBuf, bOff, std::max<VkDeviceSize>( bRng, b.bytes ) };
-				} else if ( fb.isVsOnly ) {
-					bi = { vBuf, vOff, std::max<VkDeviceSize>( vRng, b.bytes ) };
-				} else {
-					bi = { pBuf, pOff, std::max<VkDeviceSize>( pRng, b.bytes ) };
-				}
-				if ( bi.buffer == D.zeroBuf ) bi.range = std::min<VkDeviceSize>( std::max<VkDeviceSize>( b.bytes, 16u ), 65536u );
-				if ( bi.buffer == D.uboBuf && bi.offset + bi.range > D.uboCap )
-					bi.range = D.uboCap - bi.offset;
-				const std::size_t biOff = bInfos.size();
-				bInfos.push_back( bi );
-				w.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>( biOff + 1u );
-				writes.push_back( w );
-			} else if ( b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ) {
-				const std::size_t poolOff = iPool.size();
-				iPool.resize( poolOff + cnt );
-				for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
-					VkImageView iv = VK_NULL_HANDLE;
-					if ( q.desc.needsRefractionCopy && fb.isRefrSrc && D.refrCopy.view ) {
-						iv = D.refrCopy.view;
-					} else if ( const auto * tb = findTexBind( fb, ei ) ) {
-						auto tit = D.textures.find( tb->handle );
-						if ( tit != D.textures.end() && !b.arrayed && ( b.dim == 1 || b.dim == 3 )
-							&& tit->second.isCube == ( b.dim == 3 ) )
-							iv = tit->second.view;
-					} else if ( !sceneImgs.empty() && ei == 0 ) {
-						auto sit = sceneImgs.find( fb.baseName );
-						if ( sit != sceneImgs.end() )
-							iv = sit->second.view;
+			auto findTexSlot = [&]( const DirectMergedBind & fb, std::uint32_t elem ) -> const WwVkPresent::DirectTexSlotBind * {
+				const std::uint16_t idxSlot = fb.indexedSlotIds[elem];
+				for ( std::uint32_t ti = 0; ti < q.texSlotCnt; ti++ )
+					if ( qTex[ti].slotId == idxSlot )
+						return &qTex[ti];
+				if ( elem == 0 ) {
+					for ( std::uint32_t ti = 0; ti < q.texSlotCnt; ti++ )
+						if ( qTex[ti].slotId == fb.baseSlotId )
+							return &qTex[ti];
+					if ( fb.isTexUnits ) {
+						for ( std::uint32_t ti = 0; ti < q.texSlotCnt; ti++ )
+							if ( qTex[ti].slotId == fb.baseMapSlotId )
+								return &qTex[ti];
 					}
-					if ( !iv ) {
-						if ( b.dim == 3 ) iv = b.arrayed ? ( fb.isDepthCmp ? D.fbDepthCubeArr.view : D.fbGreyCubeArr.view ) : D.fbGreyCube.view;
-						else if ( b.dim == 2 ) iv = D.fbBlack3D.view;
-						else if ( b.arrayed ) iv = fb.isDepthCmp ? D.fbDepth2DArr.view : D.fbBlack2DArr.view;
-						else if ( b.sampled == 2u ) iv = D.fbZeroUint.view;
-						else if ( fb.isNormalLike ) iv = D.fbFlatNrm.view;
-						else if ( fb.isBaseLike ) iv = D.fbWhite.view;
-						else iv = D.fbBlack.view;
-					}
-					iPool[poolOff + ei] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL };
 				}
-				iWriteIdx.push_back( { writes.size(), poolOff } );
-				writes.push_back( w );
-			} else if ( b.type == VK_DESCRIPTOR_TYPE_SAMPLER ) {
-				const std::size_t poolOff = iPool.size();
-				iPool.resize( poolOff + cnt );
-				for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
-					VkSampler smp = D.smpCompare;
-					if ( !fb.isShadowCmp ) {
-						std::uint8_t mode = fb.defClamp;
-						bool useNearest = false;
-						if ( const auto * tb = findTexBind( fb, ei ) ) {
-							mode = tb->clampMode < 6u ? tb->clampMode : 3u;
-						} else if ( !sceneImgs.empty() && ei == 0 ) {
-							auto sit = sceneImgs.find( fb.baseName );
-							if ( sit != sceneImgs.end() ) {
-								mode = sit->second.clampMode < 6u ? sit->second.clampMode : 0u;
-								useNearest = sit->second.nearest;
-							}
+				return nullptr;
+			};
+
+			for ( const DirectMergedBind & fb : L->fastBinds ) {
+				const WwVkPresent::SpvBind & b = fb.b;
+				const std::uint32_t cnt = std::max<std::uint32_t>( b.count, 1u );
+				VkWriteDescriptorSet w { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+				w.dstSet = ds;
+				w.dstBinding = b.binding;
+				w.descriptorCount = cnt;
+				w.descriptorType = ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER )
+					? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+					: VkDescriptorType( b.type );
+
+				if ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ) {
+					w.descriptorCount = 1;
+					const VkDeviceSize rng = std::min<VkDeviceSize>( std::max<VkDeviceSize>( b.bytes, 16u ), D.uboCap );
+					VkDescriptorBufferInfo bi { D.uboBuf, 0, rng };
+					const std::size_t biOff = bInfos.size();
+					bInfos.push_back( bi );
+					w.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>( biOff + 1u );
+					writes.push_back( w );
+				} else if ( b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ) {
+					const std::size_t poolOff = iPool.size();
+					iPool.resize( poolOff + cnt );
+					for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
+						VkImageView iv = VK_NULL_HANDLE;
+						if ( q.needsRefractionCopy && fb.isRefrSrc && D.refrCopy.view ) {
+							iv = D.refrCopy.view;
+						} else if ( const auto * tb = findTexSlot( fb, ei ) ) {
+							auto tit = D.textures.find( tb->handle );
+							if ( tit != D.textures.end() && !b.arrayed && ( b.dim == 1 || b.dim == 3 )
+								&& tit->second.isCube == ( b.dim == 3 ) )
+								iv = tit->second.view;
+						} else if ( ei == 0 && fb.baseSlotId < D.resolvedSceneImgsBySlot.size()
+							&& D.resolvedSceneImgsBySlot[fb.baseSlotId].view ) {
+							iv = D.resolvedSceneImgsBySlot[fb.baseSlotId].view;
 						}
-						smp = useNearest ? D.smpNearest : D.smpWrap[mode];
+						if ( !iv ) {
+							if ( b.dim == 3 ) iv = b.arrayed ? ( fb.isDepthCmp ? D.fbDepthCubeArr.view : D.fbGreyCubeArr.view ) : D.fbGreyCube.view;
+							else if ( b.dim == 2 ) iv = D.fbBlack3D.view;
+							else if ( b.arrayed ) iv = fb.isDepthCmp ? D.fbDepth2DArr.view : D.fbBlack2DArr.view;
+							else if ( b.sampled == 2u ) iv = D.fbZeroUint.view;
+							else if ( fb.isNormalLike ) iv = D.fbFlatNrm.view;
+							else if ( fb.isBaseLike ) iv = D.fbWhite.view;
+							else iv = D.fbBlack.view;
+						}
+						iPool[poolOff + ei] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL };
 					}
-					iPool[poolOff + ei] = { smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+					iWriteIdx.push_back( { writes.size(), poolOff } );
+					writes.push_back( w );
+				} else if ( b.type == VK_DESCRIPTOR_TYPE_SAMPLER ) {
+					const std::size_t poolOff = iPool.size();
+					iPool.resize( poolOff + cnt );
+					for ( std::uint32_t ei = 0; ei < cnt; ei++ ) {
+						VkSampler smp = D.smpCompare;
+						if ( !fb.isShadowCmp ) {
+							std::uint8_t mode = fb.defClamp;
+							bool useNearest = false;
+							if ( const auto * tb = findTexSlot( fb, ei ) ) {
+								mode = tb->clampMode < 6u ? tb->clampMode : 3u;
+							} else if ( ei == 0 && fb.baseSlotId < D.resolvedSceneImgsBySlot.size()
+								&& D.resolvedSceneImgsBySlot[fb.baseSlotId].view ) {
+								const auto & si = D.resolvedSceneImgsBySlot[fb.baseSlotId];
+								mode = si.clampMode < 6u ? si.clampMode : 0u;
+								useNearest = si.nearest;
+							}
+							smp = useNearest ? D.smpNearest : D.smpWrap[mode];
+						}
+						iPool[poolOff + ei] = { smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+					}
+					iWriteIdx.push_back( { writes.size(), poolOff } );
+					writes.push_back( w );
+				} else if ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ) {
+					w.descriptorCount = 1;
+					const std::uint32_t cls = b.sampled < 3 ? b.sampled : 0u;
+					const VkBufferView bv = ( fb.baseSlotId < D.resolvedSceneTbufsBySlot.size() )
+						? D.resolvedSceneTbufsBySlot[fb.baseSlotId]
+						: VK_NULL_HANDLE;
+					w.pTexelBufferView = bv ? &D.resolvedSceneTbufsBySlot[fb.baseSlotId] : &D.zeroTexelView[cls];
+					writes.push_back( w );
 				}
-				iWriteIdx.push_back( { writes.size(), poolOff } );
-				writes.push_back( w );
-			} else if ( b.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ) {
-				w.descriptorCount = 1;
-				const std::uint32_t cls = b.sampled < 3 ? b.sampled : 0u;
-				auto tbit = sceneTbufs.find( fb.baseName );
-				w.pTexelBufferView = ( tbit != sceneTbufs.end() && tbit->second ) ? &tbit->second : &D.zeroTexelView[cls];
-				writes.push_back( w );
 			}
+			for ( auto & w : writes ) {
+				if ( w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && w.pBufferInfo )
+					w.pBufferInfo = &bInfos[reinterpret_cast<std::uintptr_t>( w.pBufferInfo ) - 1u];
+			}
+			for ( const auto & iw : iWriteIdx )
+				writes[iw.first].pImageInfo = &iPool[iw.second];
+			if ( !writes.empty() )
+				v.vkUpdateDescriptorSets( v.dev, std::uint32_t( writes.size() ), writes.data(), 0, nullptr );
+
+			D.matDsCache.emplace( std::move( dsKey ), ds );
 		}
-		// Resolve flat vector base pointers after all pushes (immune to reallocation)
-		for ( auto & w : writes ) {
-			if ( w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && w.pBufferInfo )
-				w.pBufferInfo = &bInfos[reinterpret_cast<std::uintptr_t>( w.pBufferInfo ) - 1u];
-		}
-		for ( const auto & iw : iWriteIdx )
-			writes[iw.first].pImageInfo = &iPool[iw.second];
-		if ( !writes.empty() )
-			v.vkUpdateDescriptorSets( v.dev, std::uint32_t( writes.size() ), writes.data(), 0, nullptr );
 
 		Prepared pr {};
 		pr.pipe = pipe;
@@ -2179,19 +2483,43 @@ bool dmRenderWorker( void *, std::string & why )
 		pr.ib = meshIb;
 		pr.ibOff = meshIbOff;
 		pr.vertCount = meshVertCount;
-		pr.firstIdx = q.desc.firstIndex;
-		pr.idxCount = q.desc.indexCount ? q.desc.indexCount : meshIdxCount;
-		if ( q.desc.useBlendConst )
-			std::memcpy( pr.blendConst, q.desc.blendConst, 16 );
-		pr.needsRefr = q.desc.needsRefractionCopy;
+		pr.firstIdx = q.firstIndex;
+		pr.idxCount = q.indexCount ? q.indexCount : meshIdxCount;
+		pr.dynOffCount = std::uint32_t( std::min<std::size_t>( L->dynUboRoles.size(), 8u ) );
+		for ( std::uint32_t di = 0; di < pr.dynOffCount; di++ ) {
+			switch ( L->dynUboRoles[di] ) {
+			case 0u: pr.dynOffs[di] = gOff; break;
+			case 1u: pr.dynOffs[di] = sOff; break;
+			case 2u: pr.dynOffs[di] = bOff; break;
+			case 3u: pr.dynOffs[di] = vOff; break;
+			default: pr.dynOffs[di] = pOff; break;
+			}
+		}
+		pr.useBlendConst = q.useBlendConst;
+		if ( q.useBlendConst )
+			std::memcpy( pr.blendConst, q.blendConst, 16 );
+		pr.needsRefr = q.needsRefractionCopy;
 		preps.push_back( pr );
 	}
+	D.uboRingCursor = uboCursor;
 
-	// Record ONE single render pass & ONE single vkQueueSubmit
-	v.vkResetCommandBuffer( D.drawCmd, 0 );
+	// Sort G-buffer / pure-opaque passes by (pipe, ds, vb) to minimize state changes
+	if ( ( D.targetMode == 2 || allOpaque ) && preps.size() > 1 ) {
+		std::stable_sort( preps.begin(), preps.end(), []( const Prepared & a, const Prepared & b ) {
+			if ( a.pipe != b.pipe ) return a.pipe < b.pipe;
+			if ( a.ds != b.ds ) return a.ds < b.ds;
+			return a.vb < b.vb;
+		} );
+	}
+
+	const double tSub0 = nowMs();
+
+	// Record ONE single render pass & ONE single async vkQueueSubmit on ring slot
+	VkCommandBuffer cmd = D.drawCmd[slot];
+	v.vkResetCommandBuffer( cmd, 0 );
 	VkCommandBufferBeginInfo cbi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	if ( v.vkBeginCommandBuffer( D.drawCmd, &cbi ) != VK_SUCCESS ) {
+	if ( v.vkBeginCommandBuffer( cmd, &cbi ) != VK_SUCCESS ) {
 		why = "vkBeginCommandBuffer (direct) failed";
 		return false;
 	}
@@ -2211,19 +2539,30 @@ bool dmRenderWorker( void *, std::string & why )
 	rbi.renderArea = { { 0, 0 }, { std::uint32_t( targetW ), std::uint32_t( targetH ) } };
 	rbi.clearValueCount = D.clearOnBegin ? 2u : 0u;
 	rbi.pClearValues = D.clearOnBegin ? clears : nullptr;
-	v.vkCmdBeginRenderPass( D.drawCmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
+	v.vkCmdBeginRenderPass( cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
 
 	const VkViewport vp { 0.0f, 0.0f, float( targetW ), float( targetH ), 0.0f, 1.0f };
 	const VkRect2D sc { { 0, 0 }, { std::uint32_t( targetW ), std::uint32_t( targetH ) } };
-	v.vkCmdSetViewport( D.drawCmd, 0, 1, &vp );
-	v.vkCmdSetScissor( D.drawCmd, 0, 1, &sc );
+	v.vkCmdSetViewport( cmd, 0, 1, &vp );
+	v.vkCmdSetScissor( cmd, 0, 1, &sc );
 
 	VkPipeline boundPipe = VK_NULL_HANDLE;
+	VkPipelineLayout boundPl = VK_NULL_HANDLE;
+	VkDescriptorSet boundDs = VK_NULL_HANDLE;
+	std::uint32_t boundDynCnt = 0;
+	std::uint32_t boundDynOffs[8] = {};
+	VkBuffer boundVb = VK_NULL_HANDLE;
+	VkDeviceSize boundVbOff = 0;
+	VkBuffer boundIb = VK_NULL_HANDLE;
+	VkDeviceSize boundIbOff = 0;
+	bool hasBlendConst = false;
+	float boundBlendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	bool didRefrCopy = false;
+
 	for ( const Prepared & pr : preps ) {
 		if ( pr.needsRefr && !didRefrCopy && D.refrCopy.img && activeRpLoad && targetColorImg ) {
 			didRefrCopy = true;
-			v.vkCmdEndRenderPass( D.drawCmd );
+			v.vkCmdEndRenderPass( cmd );
 			VkImageMemoryBarrier toXfer[2] = {
 				{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER },
 				{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }
@@ -2245,7 +2584,7 @@ bool dmRenderWorker( void *, std::string & why )
 			toXfer[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			toXfer[1].image = D.refrCopy.img;
 			toXfer[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-			v.vkCmdPipelineBarrier( D.drawCmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 				0, 0, nullptr, 0, nullptr, 2, toXfer );
 
 			if ( targetSamples > 1 ) {
@@ -2253,14 +2592,14 @@ bool dmRenderWorker( void *, std::string & why )
 				ir.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 				ir.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 				ir.extent = { std::uint32_t( targetW ), std::uint32_t( targetH ), 1 };
-				v.vkCmdResolveImage( D.drawCmd, targetColorImg, VK_IMAGE_LAYOUT_GENERAL,
+				v.vkCmdResolveImage( cmd, targetColorImg, VK_IMAGE_LAYOUT_GENERAL,
 					D.refrCopy.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ir );
 			} else {
 				VkImageCopy ic {};
 				ic.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 				ic.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 				ic.extent = { std::uint32_t( targetW ), std::uint32_t( targetH ), 1 };
-				v.vkCmdCopyImage( D.drawCmd, targetColorImg, VK_IMAGE_LAYOUT_GENERAL,
+				v.vkCmdCopyImage( cmd, targetColorImg, VK_IMAGE_LAYOUT_GENERAL,
 					D.refrCopy.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic );
 			}
 
@@ -2285,7 +2624,7 @@ bool dmRenderWorker( void *, std::string & why )
 			toDraw[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			toDraw[1].image = D.refrCopy.img;
 			toDraw[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-			v.vkCmdPipelineBarrier( D.drawCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 				0, 0, nullptr, 0, nullptr, 2, toDraw );
 
@@ -2293,41 +2632,90 @@ bool dmRenderWorker( void *, std::string & why )
 			rbiLoad.renderPass = activeRpLoad;
 			rbiLoad.framebuffer = activeFb;
 			rbiLoad.renderArea = { { 0, 0 }, { std::uint32_t( targetW ), std::uint32_t( targetH ) } };
-			v.vkCmdBeginRenderPass( D.drawCmd, &rbiLoad, VK_SUBPASS_CONTENTS_INLINE );
-			v.vkCmdSetViewport( D.drawCmd, 0, 1, &vp );
-			v.vkCmdSetScissor( D.drawCmd, 0, 1, &sc );
+			v.vkCmdBeginRenderPass( cmd, &rbiLoad, VK_SUBPASS_CONTENTS_INLINE );
+			v.vkCmdSetViewport( cmd, 0, 1, &vp );
+			v.vkCmdSetScissor( cmd, 0, 1, &sc );
 			boundPipe = VK_NULL_HANDLE;
+			boundPl = VK_NULL_HANDLE;
+			boundDs = VK_NULL_HANDLE;
+			boundDynCnt = 0;
+			boundVb = VK_NULL_HANDLE;
+			boundIb = VK_NULL_HANDLE;
+			hasBlendConst = false;
 		}
 		if ( pr.pipe != boundPipe ) {
-			v.vkCmdBindPipeline( D.drawCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pr.pipe );
+			v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pr.pipe );
 			boundPipe = pr.pipe;
 		}
-		D.pfnCmdSetBlendConstants( D.drawCmd, pr.blendConst );
-		v.vkCmdBindDescriptorSets( D.drawCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pr.pl, 0, 1, &pr.ds, 0, nullptr );
-		const VkBuffer vbs[2] = { pr.vb, D.zeroBuf };
-		const VkDeviceSize offs[2] = { pr.vbOff, 0 };
-		v.vkCmdBindVertexBuffers( D.drawCmd, 0, 2, vbs, offs );
+		if ( pr.useBlendConst && ( !hasBlendConst || std::memcmp( boundBlendConst, pr.blendConst, 16 ) != 0 ) ) {
+			D.pfnCmdSetBlendConstants( cmd, pr.blendConst );
+			std::memcpy( boundBlendConst, pr.blendConst, 16 );
+			hasBlendConst = true;
+		}
+		const bool dsChanged = ( pr.ds != boundDs || pr.pl != boundPl || pr.dynOffCount != boundDynCnt
+			|| ( pr.dynOffCount > 0 && std::memcmp( pr.dynOffs, boundDynOffs, pr.dynOffCount * sizeof( std::uint32_t ) ) != 0 ) );
+		if ( dsChanged ) {
+			v.vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pr.pl, 0, 1, &pr.ds, pr.dynOffCount, pr.dynOffs );
+			boundDs = pr.ds;
+			boundPl = pr.pl;
+			boundDynCnt = pr.dynOffCount;
+			if ( pr.dynOffCount > 0 )
+				std::memcpy( boundDynOffs, pr.dynOffs, pr.dynOffCount * sizeof( std::uint32_t ) );
+		}
+		if ( pr.vb != boundVb || pr.vbOff != boundVbOff ) {
+			const VkBuffer vbs[2] = { pr.vb, D.zeroBuf };
+			const VkDeviceSize offs[2] = { pr.vbOff, 0 };
+			v.vkCmdBindVertexBuffers( cmd, 0, 2, vbs, offs );
+			boundVb = pr.vb;
+			boundVbOff = pr.vbOff;
+		}
 		if ( pr.ib && pr.idxCount > 0 ) {
-			v.vkCmdBindIndexBuffer( D.drawCmd, pr.ib, pr.ibOff, VK_INDEX_TYPE_UINT16 );
-			v.vkCmdDrawIndexed( D.drawCmd, pr.idxCount, 1, pr.firstIdx, 0, 0 );
+			if ( pr.ib != boundIb || pr.ibOff != boundIbOff ) {
+				v.vkCmdBindIndexBuffer( cmd, pr.ib, pr.ibOff, VK_INDEX_TYPE_UINT16 );
+				boundIb = pr.ib;
+				boundIbOff = pr.ibOff;
+			}
+			v.vkCmdDrawIndexed( cmd, pr.idxCount, 1, pr.firstIdx, 0, 0 );
 		} else if ( pr.vertCount > 0 ) {
-			v.vkCmdDraw( D.drawCmd, pr.vertCount, 1, 0, 0 );
+			v.vkCmdDraw( cmd, pr.vertCount, 1, 0, 0 );
 		}
 	}
 
-	v.vkCmdEndRenderPass( D.drawCmd );
-	if ( v.vkEndCommandBuffer( D.drawCmd ) != VK_SUCCESS ) {
+	v.vkCmdEndRenderPass( cmd );
+	if ( v.vkEndCommandBuffer( cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (direct) failed";
 		return false;
 	}
-	v.vkResetFences( v.dev, 1, &D.drawFence );
+	v.vkResetFences( v.dev, 1, &D.drawFence[slot] );
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	si.commandBufferCount = 1;
-	si.pCommandBuffers = &D.drawCmd;
-	if ( v.vkQueueSubmit( v.queue, 1, &si, D.drawFence ) != VK_SUCCESS
-		|| v.vkWaitForFences( v.dev, 1, &D.drawFence, VK_TRUE, 2000000000ull ) != VK_SUCCESS ) {
-		why = "vkQueueSubmit/Wait (direct) failed";
+	si.pCommandBuffers = &cmd;
+	if ( v.vkQueueSubmit( v.queue, 1, &si, D.drawFence[slot] ) != VK_SUCCESS ) {
+		why = "vkQueueSubmit (direct) failed";
 		return false;
+	}
+	D.drawPending[slot] = true;
+
+	static const bool profOn = ( std::getenv( "WW_VK_CELL_PROF" ) != nullptr && std::getenv( "WW_VK_CELL_PROF" )[0] == '1' );
+	if ( profOn ) {
+		const double tEnd = nowMs();
+		D.profCalls++;
+		D.profDraws += preps.size();
+		D.profDsHits += dsHits;
+		D.profDsMisses += dsMisses;
+		D.profUboBytes += std::uint64_t( uboCursor - uboStart );
+		D.profPrepMs += ( tSub0 - tPrep0 );
+		D.profSubmitMs += ( tEnd - tSub0 );
+		if ( D.profCalls == 1 || D.profCalls == 5 || ( D.profCalls % 30 ) == 0 ) {
+			std::fprintf( stderr, "vk direct prof: calls=%llu draws=%llu dsHits=%llu dsMisses=%llu uboKB=%.1f prepMs=%.2f submitMs=%.2f\n",
+				static_cast<unsigned long long>( D.profCalls ), static_cast<unsigned long long>( D.profDraws ),
+				static_cast<unsigned long long>( D.profDsHits ), static_cast<unsigned long long>( D.profDsMisses ),
+				double( D.profUboBytes ) / 1024.0, D.profPrepMs, D.profSubmitMs );
+			if ( ( D.profCalls % 30 ) == 0 ) {
+				D.profDraws = D.profDsHits = D.profDsMisses = D.profUboBytes = 0;
+				D.profPrepMs = D.profSubmitMs = 0.0;
+			}
+		}
 	}
 	return true;
 }
@@ -2387,6 +2775,7 @@ void directMeshFreeAll()
 		return;
 	}
 	drain();
+	dmWaitAllDirectFences();
 	v.vkDeviceWaitIdle( v.dev );
 	for ( auto & kv : D.meshes ) {
 		if ( kv.second.vb ) v.vkDestroyBuffer( v.dev, kv.second.vb, nullptr );
@@ -2422,6 +2811,7 @@ void directTexFreeAll()
 		return;
 	}
 	drain();
+	dmWaitAllDirectFences();
 	v.vkDeviceWaitIdle( v.dev );
 	for ( auto & kv : D.textures )
 		dmDestroyTex( kv.second );
@@ -2504,11 +2894,29 @@ void directClearFrameGlobals()
 	D.frameTexelBufs.clear();
 }
 
+std::uint16_t directInternTexSlot( const char * name )
+{
+	return dmInternSlot( name );
+}
+
+void directSetPassGlobalUbo( const void * data, std::size_t bytes )
+{
+	DirectState & D = directSt();
+	if ( data && bytes > 0 ) {
+		const auto * p = static_cast<const std::uint8_t *>( data );
+		D.passGlobalData.assign( p, p + bytes );
+	} else {
+		D.passGlobalData.clear();
+	}
+}
+
 bool directBegin( const float clearRgba[4], std::string & why, bool clearOnBegin )
 {
 	DirectState & D = directSt();
 	D.active = false;
 	D.queue.clear();
+	D.queueUboArena.clear();
+	D.queueTexArena.clear();
 	D.targetMode = 0;
 	D.clearOnBegin = clearOnBegin;
 	if ( !vk().dev && !makeDevice( why, true ) )
@@ -2528,6 +2936,8 @@ bool directBeginHdr( bool clear, const float clearRgba[4], std::string & why )
 	DirectState & D = directSt();
 	D.active = false;
 	D.queue.clear();
+	D.queueUboArena.clear();
+	D.queueTexArena.clear();
 	D.targetMode = 1;
 	D.clearOnBegin = clear;
 	if ( !vk().dev && !makeDevice( why, true ) )
@@ -2547,6 +2957,8 @@ bool directBeginGbuf( std::uintptr_t gbufKey, std::uintptr_t gbufDepthKey, int w
 	DirectState & D = directSt();
 	D.active = false;
 	D.queue.clear();
+	D.queueUboArena.clear();
+	D.queueTexArena.clear();
 	D.targetMode = 2;
 	D.clearOnBegin = true;
 	D.gbufKey = gbufKey;
@@ -2571,29 +2983,63 @@ void directDraw( const DirectDraw & d )
 	if ( !D.active || !d.meshHandle )
 		return;
 	DirectQueuedDraw q {};
-	q.desc = d;
-	if ( d.globalUbo && d.globalBytes > 0 ) {
-		const auto * p = static_cast<const std::uint8_t *>( d.globalUbo );
-		q.globalData.assign( p, p + d.globalBytes );
+	q.twin = d.twin;
+	q.rtVariant = d.rtVariant;
+	q.meshHandle = d.meshHandle;
+	q.firstIndex = d.firstIndex;
+	q.indexCount = d.indexCount;
+
+	auto pushUbo = [&]( const void * ptr, std::size_t bytes, std::uint32_t & outOff, std::uint32_t & outLen ) {
+		if ( !ptr || bytes == 0 )
+			return;
+		outOff = std::uint32_t( D.queueUboArena.size() );
+		outLen = std::uint32_t( bytes );
+		const auto * p = static_cast<const std::uint8_t *>( ptr );
+		D.queueUboArena.insert( D.queueUboArena.end(), p, p + bytes );
+	};
+	pushUbo( d.globalUbo, d.globalBytes, q.globalOff, q.globalLen );
+	pushUbo( d.shadowUbo, d.shadowBytes, q.shadowOff, q.shadowLen );
+	pushUbo( d.boneUbo, d.boneBytes, q.boneOff, q.boneLen );
+	pushUbo( d.vsLooseUbo, d.vsLooseBytes, q.vsLooseOff, q.vsLooseLen );
+	pushUbo( d.looseUbo, d.looseBytes, q.psLooseOff, q.psLooseLen );
+
+	q.texSlotOff = std::uint32_t( D.queueTexArena.size() );
+	if ( d.texSlots && d.texSlotCount > 0 ) {
+		D.queueTexArena.insert( D.queueTexArena.end(), d.texSlots, d.texSlots + d.texSlotCount );
+		q.texSlotCnt = d.texSlotCount;
+	} else if ( !d.textures.empty() ) {
+		for ( const DirectTexBind & tb : d.textures ) {
+			const std::uint16_t sid = dmInternSlot( tb.name.c_str() );
+			if ( sid != 0u ) {
+				D.queueTexArena.push_back( DirectTexSlotBind { sid, tb.handle, tb.clampMode } );
+				q.texSlotCnt++;
+			}
+		}
 	}
-	if ( d.shadowUbo && d.shadowBytes > 0 ) {
-		const auto * p = static_cast<const std::uint8_t *>( d.shadowUbo );
-		q.shadowData.assign( p, p + d.shadowBytes );
-	}
-	if ( d.boneUbo && d.boneBytes > 0 ) {
-		const auto * p = static_cast<const std::uint8_t *>( d.boneUbo );
-		q.boneData.assign( p, p + d.boneBytes );
-	}
-	if ( d.vsLooseUbo && d.vsLooseBytes > 0 ) {
-		const auto * p = static_cast<const std::uint8_t *>( d.vsLooseUbo );
-		q.vsLooseData.assign( p, p + d.vsLooseBytes );
-	}
-	if ( d.looseUbo && d.looseBytes > 0 ) {
-		const auto * p = static_cast<const std::uint8_t *>( d.looseUbo );
-		q.psLooseData.assign( p, p + d.looseBytes );
-	}
-	q.desc.globalUbo = q.desc.shadowUbo = q.desc.boneUbo = q.desc.vsLooseUbo = q.desc.looseUbo = nullptr;
-	D.queue.push_back( std::move( q ) );
+
+	q.twoSided = d.twoSided;
+	q.depthTest = d.depthTest;
+	q.depthWrite = d.depthWrite;
+	q.depthFunc = d.depthFunc;
+	q.depthBias = d.depthBias;
+	q.stencilTest = d.stencilTest;
+	q.stencilRef = d.stencilRef;
+	q.stencilWriteMask = d.stencilWriteMask;
+	q.stencilCompareMask = d.stencilCompareMask;
+	q.stencilCompareOp = d.stencilCompareOp;
+	q.stencilPassOp = d.stencilPassOp;
+	q.blendOn = d.blendOn;
+	q.srcColor = d.srcColor;
+	q.dstColor = d.dstColor;
+	q.srcAlpha = d.srcAlpha;
+	q.dstAlpha = d.dstAlpha;
+	q.useBlendConst = d.useBlendConst;
+	if ( d.useBlendConst )
+		std::memcpy( q.blendConst, d.blendConst, 16 );
+	q.wireframe = d.wireframe;
+	q.needsRefractionCopy = d.needsRefractionCopy;
+
+	D.queue.push_back( q );
 }
 
 bool directEnd( std::string & why )
@@ -2605,8 +3051,22 @@ bool directEnd( std::string & why )
 	}
 	D.active = false;
 	// Resolve scene-global shared images & texel buffers on the calling thread BEFORE onWorker() so rtBufOf/rtImgOf fresh callbacks never deadlock on wk()!
-	D.resolvedSceneImgs.clear();
-	D.resolvedSceneTbufs.clear();
+	D.resolvedSceneImgsBySlot.clear();
+	D.resolvedSceneTbufsBySlot.clear();
+	auto putSceneImg = [&]( std::uint16_t sid, VkImageView iv, std::uint8_t clamp, bool nearest ) {
+		if ( !sid || !iv )
+			return;
+		if ( sid >= D.resolvedSceneImgsBySlot.size() )
+			D.resolvedSceneImgsBySlot.resize( std::size_t( sid ) + 1u );
+		D.resolvedSceneImgsBySlot[sid] = DirectState::ResolvedSceneImg { iv, clamp, nearest };
+	};
+	auto putSceneTbuf = [&]( std::uint16_t sid, VkBufferView bv ) {
+		if ( !sid || !bv )
+			return;
+		if ( sid >= D.resolvedSceneTbufsBySlot.size() )
+			D.resolvedSceneTbufsBySlot.resize( std::size_t( sid ) + 1u, VK_NULL_HANDLE );
+		D.resolvedSceneTbufsBySlot[sid] = bv;
+	};
 	if ( D.targetMode != 0 || !D.frameSharedImages.empty() || !D.frameTexelBufs.empty() ) {
 		for ( const auto & si : D.frameSharedImages ) {
 			VkImageView iv = VK_NULL_HANDLE;
@@ -2619,15 +3079,16 @@ bool directEnd( std::string & why )
 					iv = s->view;
 			}
 			if ( iv )
-				D.resolvedSceneImgs[si.name] = DirectState::ResolvedSceneImg { iv, si.clampMode, si.nearest };
+				putSceneImg( dmInternSlot( si.name.c_str() ), iv, si.clampMode, si.nearest );
 		}
 		for ( int rti = 0; rti < WwVkPresent::kRtImgSlots; rti++ ) {
 			const char * nm = WwVkPresent::rtImgName( rti );
-			if ( nm && !D.resolvedSceneImgs.count( nm ) ) {
+			const std::uint16_t sid = nm ? dmInternSlot( nm ) : 0u;
+			if ( sid && ( sid >= D.resolvedSceneImgsBySlot.size() || !D.resolvedSceneImgsBySlot[sid].view ) ) {
 				WwVkPresent::RtImg ri {};
 				std::string rtw;
 				if ( WwVkPresent::rtImgOf( nm, ri, rtw ) && ri.view )
-					D.resolvedSceneImgs[nm] = DirectState::ResolvedSceneImg { reinterpret_cast<VkImageView>( ri.view ), 0u, true };
+					putSceneImg( sid, reinterpret_cast<VkImageView>( ri.view ), 0u, true );
 			}
 		}
 		for ( const auto & tb : D.frameTexelBufs ) {
@@ -2645,25 +3106,56 @@ bool directEnd( std::string & why )
 				}
 			}
 			if ( bv )
-				D.resolvedSceneTbufs[tb.name] = bv;
+				putSceneTbuf( dmInternSlot( tb.name.c_str() ), bv );
 		}
 		for ( int rtb = 0; rtb < WwVkPresent::kRtBufSlots; rtb++ ) {
 			const char * nm = WwVkPresent::rtBufName( rtb );
-			if ( nm && !D.resolvedSceneTbufs.count( nm ) ) {
+			const std::uint16_t sid = nm ? dmInternSlot( nm ) : 0u;
+			if ( sid && ( sid >= D.resolvedSceneTbufsBySlot.size() || !D.resolvedSceneTbufsBySlot[sid] ) ) {
 				WwVkPresent::RtBuf rb {};
 				std::string rtw;
 				if ( WwVkPresent::rtBufOf( nm, rb, rtw ) && rb.view )
-					D.resolvedSceneTbufs[nm] = reinterpret_cast<VkBufferView>( rb.view );
+					putSceneTbuf( sid, reinterpret_cast<VkBufferView>( rb.view ) );
 			}
 		}
 	}
+	// Compute deterministic 128-bit signature of all active scene-global bindings
+	std::uint64_t hLo = 14695981039346656037ULL;
+	std::uint64_t hHi = 0x9E3779B97F4A7C15ULL;
+	auto mixSig = [&]( std::uint64_t v ) {
+		hLo ^= v;
+		hLo *= 1099511628211ULL;
+		hHi ^= ( v * 0xBF58476D1CE4E5B9ULL ) ^ ( hLo >> 29 );
+		hHi *= 0x94D049BB133111EBULL;
+	};
+	for ( std::size_t sid = 1; sid < D.resolvedSceneImgsBySlot.size(); sid++ ) {
+		const auto & si = D.resolvedSceneImgsBySlot[sid];
+		if ( !si.view )
+			continue;
+		mixSig( std::uint64_t( sid ) | ( std::uint64_t( si.clampMode ) << 16 ) | ( std::uint64_t( si.nearest ? 1u : 0u ) << 24 ) );
+		mixSig( reinterpret_cast<std::uint64_t>( si.view ) );
+	}
+	mixSig( 0x54425546534550ULL );
+	for ( std::size_t sid = 1; sid < D.resolvedSceneTbufsBySlot.size(); sid++ ) {
+		const VkBufferView bv = D.resolvedSceneTbufsBySlot[sid];
+		if ( !bv )
+			continue;
+		mixSig( std::uint64_t( sid ) );
+		mixSig( reinterpret_cast<std::uint64_t>( bv ) );
+	}
+	D.sceneSigLo = hLo;
+	D.sceneSigHi = hHi;
+
 	const bool ok = onWorker( dmRenderWorker, nullptr, why );
 	D.queue.clear();
+	D.queueUboArena.clear();
+	D.queueTexArena.clear();
+	D.passGlobalData.clear();
 	D.transVerts.clear();
 	D.transIndices.clear();
 	D.transMeshes.clear();
-	D.resolvedSceneImgs.clear();
-	D.resolvedSceneTbufs.clear();
+	D.resolvedSceneImgsBySlot.clear();
+	D.resolvedSceneTbufsBySlot.clear();
 	return ok;
 }
 
@@ -2672,6 +3164,7 @@ void directFbsDrop()
 	DirectState & D = directSt();
 	Vk & v = vk();
 	if ( v.dev ) {
+		dmWaitAllDirectFences();
 		for ( int k = 0; k < kViewSlots; k++ ) {
 			if ( D.fb[k] ) {
 				v.vkDestroyFramebuffer( v.dev, D.fb[k], nullptr );
@@ -2679,12 +3172,13 @@ void directFbsDrop()
 			}
 		}
 		if ( D.fbHdr ) { v.vkDestroyFramebuffer( v.dev, D.fbHdr, nullptr ); D.fbHdr = VK_NULL_HANDLE; }
-		if ( D.fbGbuf ) { v.vkDestroyFramebuffer( v.dev, D.fbGbuf, nullptr ); D.fbGbuf = VK_NULL_HANDLE; }
+		for ( const DirectGbufFbEntry & e : D.fbGbufCache )
+			if ( e.fb ) v.vkDestroyFramebuffer( v.dev, e.fb, nullptr );
+		D.fbGbufCache.clear();
 	}
 	D.fbHdrColor = D.fbHdrDs = VK_NULL_HANDLE;
 	D.fbHdrW = D.fbHdrH = 0;
-	D.fbGbufColor = D.fbGbufDs = VK_NULL_HANDLE;
-	D.fbGbufGen = 0;
+	D.fbGbufCur = VK_NULL_HANDLE;
 	D.fbGen = 0;
 }
 
@@ -2696,6 +3190,7 @@ void directFree()
 	Vk & v = vk();
 	if ( v.dev ) {
 		drain();
+		dmWaitAllDirectFences();
 		v.vkDeviceWaitIdle( v.dev );
 		for ( auto & kv : D.pipes )
 			if ( kv.second ) v.vkDestroyPipeline( v.dev, kv.second, nullptr );
@@ -2708,14 +3203,16 @@ void directFree()
 		for ( int k = 0; k < kViewSlots; k++ )
 			if ( D.fb[k] ) v.vkDestroyFramebuffer( v.dev, D.fb[k], nullptr );
 		if ( D.fbHdr ) v.vkDestroyFramebuffer( v.dev, D.fbHdr, nullptr );
-		if ( D.fbGbuf ) v.vkDestroyFramebuffer( v.dev, D.fbGbuf, nullptr );
+		for ( const DirectGbufFbEntry & e : D.fbGbufCache )
+			if ( e.fb ) v.vkDestroyFramebuffer( v.dev, e.fb, nullptr );
 		if ( D.rp ) v.vkDestroyRenderPass( v.dev, D.rp, nullptr );
 		if ( D.rpLoad ) v.vkDestroyRenderPass( v.dev, D.rpLoad, nullptr );
 		if ( D.rpHdr ) v.vkDestroyRenderPass( v.dev, D.rpHdr, nullptr );
 		if ( D.rpHdrLoad ) v.vkDestroyRenderPass( v.dev, D.rpHdrLoad, nullptr );
 		if ( D.rpGbuf ) v.vkDestroyRenderPass( v.dev, D.rpGbuf, nullptr );
 		if ( D.rpGbufLoadDepth ) v.vkDestroyRenderPass( v.dev, D.rpGbufLoadDepth, nullptr );
-		if ( D.dpool ) v.vkDestroyDescriptorPool( v.dev, D.dpool, nullptr );
+		for ( VkDescriptorPool pool : D.dpools )
+			if ( pool ) v.vkDestroyDescriptorPool( v.dev, pool, nullptr );
 		dmDestroyTex( D.fbWhite );
 		dmDestroyTex( D.fbBlack );
 		dmDestroyTex( D.fbFlatNrm );
@@ -2739,16 +3236,18 @@ void directFree()
 			if ( D.zeroTexelView[i] && D.pfnDestroyBv ) D.pfnDestroyBv( v.dev, D.zeroTexelView[i], nullptr );
 		if ( D.zeroBuf ) v.vkDestroyBuffer( v.dev, D.zeroBuf, nullptr );
 		if ( D.zeroMem ) v.vkFreeMemory( v.dev, D.zeroMem, nullptr );
-		if ( D.identBoneBuf ) v.vkDestroyBuffer( v.dev, D.identBoneBuf, nullptr );
-		if ( D.identBoneMem ) v.vkFreeMemory( v.dev, D.identBoneMem, nullptr );
 		if ( D.uboBuf ) v.vkDestroyBuffer( v.dev, D.uboBuf, nullptr );
 		if ( D.uboMem ) v.vkFreeMemory( v.dev, D.uboMem, nullptr );
 		if ( D.stageBuf ) v.vkDestroyBuffer( v.dev, D.stageBuf, nullptr );
 		if ( D.stageMem ) v.vkFreeMemory( v.dev, D.stageMem, nullptr );
 		if ( D.xferFence ) v.vkDestroyFence( v.dev, D.xferFence, nullptr );
-		if ( D.drawFence ) v.vkDestroyFence( v.dev, D.drawFence, nullptr );
+		for ( int i = 0; i < DirectState::kDirectRing; i++ )
+			if ( D.drawFence[i] ) v.vkDestroyFence( v.dev, D.drawFence[i], nullptr );
 		if ( D.xferCmd && v.pool ) v.vkFreeCommandBuffers( v.dev, v.pool, 1, &D.xferCmd );
-		if ( D.drawCmd && v.pool ) v.vkFreeCommandBuffers( v.dev, v.pool, 1, &D.drawCmd );
+		if ( v.pool ) {
+			for ( int i = 0; i < DirectState::kDirectRing; i++ )
+				if ( D.drawCmd[i] ) v.vkFreeCommandBuffers( v.dev, v.pool, 1, &D.drawCmd[i] );
+		}
 	}
 	D = DirectState {};
 	directCacheGenCounter()++;

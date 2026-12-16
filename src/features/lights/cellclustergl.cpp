@@ -15,6 +15,7 @@ BSD License - see nifskope.h
 #include "gl/renderer.h"
 #include "features/near/cellbindless.h"     // lane VKOBJ4: WwBl::vkShadeOn
 #include "features/vkframe/vkfarcards.h"    // Wave 150D.2: farTexelBufferSetNative
+#include "features/vkframe/vkobjmesh.h"     // Wave 151B: directCacheGen()
 #include "features/vkframe/vkobjpipe.h"     // lane VKOBJ4: the cluster lists as stores (objBlTexelFill)
 
 #include <QElapsedTimer>
@@ -424,11 +425,37 @@ bool wwCellClusterNativeUpdate( Scene * scene, WwCellClusterNative & out )
 	else
 		return false;
 	const int vp[4] = { 0, 0, vw, vh };
+	const Transform & vt = scene->view;
+	const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
+	const int nL = int( L->lights.size() );
+	const WwClusterParams & par = settings().params;
+
+	// Wave 151B: cache native cluster grid + upload when doc, lights, camera, viewport, params & device gen match
+	static struct
+	{
+		const void * doc = nullptr;
+		int nL = -1;
+		int vw = 0, vh = 0;
+		float proj[16] = {};
+		float view[16] = {};
+		WwClusterParams par {};
+		std::uint64_t gen = 0;
+		WwCellClusterNative out {};
+		bool valid = false;
+	} sClusterCache;
+	const Matrix4 vm = vt.toMatrix4();
+	if ( sClusterCache.valid && sClusterCache.doc == scene->nifModel && sClusterCache.nL == nL
+		&& sClusterCache.vw == vw && sClusterCache.vh == vh && sClusterCache.gen == cacheGen
+		&& std::memcmp( sClusterCache.proj, projArr, sizeof( projArr ) ) == 0
+		&& std::memcmp( sClusterCache.view, vm.data(), sizeof( sClusterCache.view ) ) == 0
+		&& std::memcmp( &sClusterCache.par, &par, sizeof( par ) ) == 0 ) {
+		out = sClusterCache.out;
+		return true;
+	}
 
 	std::vector<WwClusterLight> lights;
-	lights.reserve( std::size_t( L->lights.size() ) );
-	const Transform & vt = scene->view;
-	for ( int i = 0; i < L->lights.size(); i++ ) {
+	lights.reserve( std::size_t( nL ) );
+	for ( int i = 0; i < nL; i++ ) {
 		const WwCellLight & src = L->lights[i];
 		WwClusterLight cl {};
 		const Vector3 pv = vt * Vector3( src.pos[0], src.pos[1], src.pos[2] );
@@ -471,6 +498,16 @@ bool wwCellClusterNativeUpdate( Scene * scene, WwCellClusterNative & out )
 	out.log[0] = sNativeGrid.logNear;
 	out.log[1] = sNativeGrid.sliceScale;
 	out.base = int( sNativeGrid.cells.size() );
+	sClusterCache.doc = scene->nifModel;
+	sClusterCache.nL = nL;
+	sClusterCache.vw = vw;
+	sClusterCache.vh = vh;
+	std::memcpy( sClusterCache.proj, projArr, sizeof( projArr ) );
+	std::memcpy( sClusterCache.view, vm.data(), sizeof( sClusterCache.view ) );
+	sClusterCache.par = par;
+	sClusterCache.gen = cacheGen;
+	sClusterCache.out = out;
+	sClusterCache.valid = true;
 	return true;
 }
 

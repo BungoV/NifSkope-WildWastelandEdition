@@ -527,6 +527,24 @@ bool pickWorker( void * arg, std::string & wErr )
 		return false;
 	}
 	*rawIdOut = *P.stagePtr;
+	// Wave 151B: never leave huge >32 MB transient host-coherent pick buffers pinned after a large pick
+	constexpr VkDeviceSize kMaxRetainedPickBuf = 32ULL * 1024ULL * 1024ULL;
+	if ( P.vb && P.vbCap > kMaxRetainedPickBuf ) {
+		v.vkDestroyBuffer( v.dev, P.vb, nullptr );
+		v.vkFreeMemory( v.dev, P.vbMem, nullptr );
+		P.vb = VK_NULL_HANDLE;
+		P.vbMem = VK_NULL_HANDLE;
+		P.vbPtr = nullptr;
+		P.vbCap = 0;
+	}
+	if ( P.ib && P.ibCap > kMaxRetainedPickBuf ) {
+		v.vkDestroyBuffer( v.dev, P.ib, nullptr );
+		v.vkFreeMemory( v.dev, P.ibMem, nullptr );
+		P.ib = VK_NULL_HANDLE;
+		P.ibMem = VK_NULL_HANDLE;
+		P.ibPtr = nullptr;
+		P.ibCap = 0;
+	}
 	return true;
 }
 
@@ -598,7 +616,15 @@ bool pickFinish( std::int32_t & outId, std::string & why )
 		return true;
 
 	std::uint32_t rawId = 0xFFFFFFFFu;
-	if ( !onWorker( pickWorker, &rawId, why ) )
+	const bool ok = onWorker( pickWorker, &rawId, why );
+	P.verts.clear();
+	P.indices.clear();
+	P.items.clear();
+	if ( P.verts.capacity() > ( 1u << 20 ) )
+		std::vector<float>().swap( P.verts );
+	if ( P.indices.capacity() > ( 1u << 20 ) )
+		std::vector<std::uint16_t>().swap( P.indices );
+	if ( !ok )
 		return false;
 	outId = ( rawId == 0xFFFFFFFFu ) ? -1 : std::int32_t( rawId );
 	return true;

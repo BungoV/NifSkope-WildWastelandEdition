@@ -24,6 +24,7 @@ BSD License - see nifskope.h
 #include "features/shared/cellpasstime.h"	// lane PERF1: the casters' draw count
 #include "features/near/cellqueue.h"	// lane GPUDRIVEN1: the casters' render queues
 #include "features/vkframe/vkpresent.h"	// lane VKSHADOW1: the queued casters on the present device
+#include "features/vkframe/vkobjmesh.h"	// Wave 151B: directCacheGen()
 
 #include "gl/glnode.h"
 #include "gl/glproperty.h"	// lane VOLAIR1: alpha-tested casters read the base map
@@ -1201,6 +1202,34 @@ static void sunShadowPassImpl( Scene * scene )
 		std::uint64_t totalTris = 0;
 		const int nC = std::clamp( s.nCasc, 1, kCascades );
 
+		// Wave 151B: static-camera/sun/scene native CSM skip — reuse rendered D16 cascade array when inputs match
+		static struct
+		{
+			const void * doc = nullptr;
+			int nNodes = -1, nShapes = -1, nC = 0, map = 0;
+			double D = -1.0;
+			float clip[kCascades][16] = {};
+			bool bothFaces = false, decalsPass = false, noBias = false;
+			std::uint64_t gen = 0;
+			bool valid = false;
+		} sCsmNativeCache;
+		const std::uintptr_t csmKey = reinterpret_cast<std::uintptr_t>( &s.tex );
+		const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
+		const int nNodes = int( scene->nodes.list().size() );
+		const int nShapes = int( scene->shapes.size() );
+		bool clipsSame = ( sCsmNativeCache.nC == nC );
+		for ( int i = 0; i < nC && clipsSame; i++ )
+			clipsSame = ( std::memcmp( sCsmNativeCache.clip[i], s.c[i].clipFromView, sizeof( float ) * 16 ) == 0 );
+		if ( sCsmNativeCache.valid && s.valid && sCsmNativeCache.doc == scene->nifModel
+			&& sCsmNativeCache.nNodes == nNodes && sCsmNativeCache.nShapes == nShapes
+			&& sCsmNativeCache.map == s.map && sCsmNativeCache.D == s.D
+			&& sCsmNativeCache.bothFaces == bothFaces && sCsmNativeCache.decalsPass == decalsPass
+			&& sCsmNativeCache.noBias == noBias && sCsmNativeCache.gen == cacheGen
+			&& clipsSame && WwVkPresent::sharedTargetIs( csmKey, 0u ) ) {
+			s.last = QStringLiteral( "native-vk-cached" );
+			return;
+		}
+
 		for ( Node * node : scene->nodes.list() ) {
 			const Shape * sh = dynamic_cast<const Shape *>( node );
 			if ( !sh || !sh->isVisible() || !sh->wwCastsSunShadow() )
@@ -1300,7 +1329,21 @@ static void sunShadowPassImpl( Scene * scene )
 		if ( WwVkPresent::csmRun( run, vkWhy ) ) {
 			s.valid = true;
 			s.last = QStringLiteral( "native-vk" );
+			sCsmNativeCache.doc = scene->nifModel;
+			sCsmNativeCache.nNodes = nNodes;
+			sCsmNativeCache.nShapes = nShapes;
+			sCsmNativeCache.nC = nC;
+			sCsmNativeCache.map = s.map;
+			sCsmNativeCache.D = s.D;
+			for ( int i = 0; i < nC; i++ )
+				std::memcpy( sCsmNativeCache.clip[i], s.c[i].clipFromView, sizeof( float ) * 16 );
+			sCsmNativeCache.bothFaces = bothFaces;
+			sCsmNativeCache.decalsPass = decalsPass;
+			sCsmNativeCache.noBias = noBias;
+			sCsmNativeCache.gen = cacheGen;
+			sCsmNativeCache.valid = true;
 		} else {
+			sCsmNativeCache.valid = false;
 			s.last = QStringLiteral( "refused(native csmRun: %1)" ).arg( QString::fromStdString( vkWhy ) );
 		}
 		return;

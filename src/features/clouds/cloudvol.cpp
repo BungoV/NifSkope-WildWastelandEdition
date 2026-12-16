@@ -1497,6 +1497,167 @@ void ensureBlueNative( CvGpu & g )
 	g.blueKey = k;
 }
 
+struct CvFastPack
+{
+	std::uint8_t * out = nullptr;
+	int outBytes = 0;
+
+	static const WwVkPresent::FxField * findField( const WwVkPresent::FxField * tab, int n, const char * name )
+	{
+		for ( int i = 0; i < n; i++ )
+			if ( std::strcmp( tab[i].name, name ) == 0 )
+				return &tab[i];
+		return nullptr;
+	}
+	void i1( const WwVkPresent::FxField * f, int v ) const
+	{
+		if ( !f || f->offset + 4 > outBytes )
+			return;
+		if ( f->isInt ) {
+			std::int32_t x = v;
+			std::memcpy( out + f->offset, &x, 4 );
+		} else {
+			float x = float( v );
+			std::memcpy( out + f->offset, &x, 4 );
+		}
+	}
+	void f1( const WwVkPresent::FxField * f, float v ) const
+	{
+		if ( !f || f->offset + 4 > outBytes )
+			return;
+		if ( f->isInt ) {
+			std::int32_t x = int( v );
+			std::memcpy( out + f->offset, &x, 4 );
+		} else {
+			std::memcpy( out + f->offset, &v, 4 );
+		}
+	}
+	void f2( const WwVkPresent::FxField * f, float a, float b ) const
+	{
+		if ( !f || f->offset + 8 > outBytes )
+			return;
+		const float v[2] = { a, b };
+		std::memcpy( out + f->offset, v, std::size_t( std::min( 2, f->words ) ) * 4u );
+	}
+	void f3( const WwVkPresent::FxField * f, float a, float b, float c ) const
+	{
+		if ( !f || f->offset + 12 > outBytes )
+			return;
+		const float v[3] = { a, b, c };
+		std::memcpy( out + f->offset, v, std::size_t( std::min( 3, f->words ) ) * 4u );
+	}
+	void f4( const WwVkPresent::FxField * f, float a, float b, float c, float d ) const
+	{
+		if ( !f || f->offset + 16 > outBytes )
+			return;
+		const float v[4] = { a, b, c, d };
+		std::memcpy( out + f->offset, v, std::size_t( std::min( 4, f->words ) ) * 4u );
+	}
+	void fvArr( const WwVkPresent::FxField * f, const float * v, int wordsPerElem, int count ) const
+	{
+		if ( !f || !v )
+			return;
+		const int c = std::min( count, f->count );
+		const int w = std::min( wordsPerElem, f->words );
+		const int stride = 16 * ( f->cols > 0 ? f->cols : 1 );
+		for ( int e = 0; e < c; e++ ) {
+			const int off = f->offset + e * stride;
+			if ( off + w * 4 > outBytes )
+				break;
+			std::memcpy( out + off, v + e * wordsPerElem, std::size_t( w ) * 4u );
+		}
+	}
+	void m3( const WwVkPresent::FxField * f, const float * colMajor ) const
+	{
+		if ( !f || !colMajor || f->cols <= 0 )
+			return;
+		const int nc = std::min( 3, f->cols );
+		const int nr = std::min( 3, f->words );
+		for ( int c = 0; c < nc; c++ ) {
+			const int off = f->offset + 16 * c;
+			if ( off + nr * 4 > outBytes )
+				break;
+			std::memcpy( out + off, colMajor + c * 3, std::size_t( nr ) * 4u );
+		}
+	}
+};
+
+struct CvMarchFields
+{
+	const WwVkPresent::FxField *cvCal, *baseKm, *topKm, *density, *coverage, *sheet, *mapRect, *windKm;
+	const WwVkPresent::FxField *viewSize, *camR, *sunW, *moonW, *sunK, *moonK, *keyW, *keyK;
+	const WwVkPresent::FxField *cam, *proj, *camKm, *histSize, *stride, *phase, *steps, *taps, *octaves, *lightKm;
+	const WwVkPresent::FxField *blueSlice, *phasePrm, *ice, *shaft, *amb, *ambOn, *apOn, *deckAp;
+	const WwVkPresent::FxField *frame, *maxKm, *slab, *probe, *msOn, *msG, *waterK, *topOn, *ambDark;
+	const WwVkPresent::FxField *tint, *albedoD, *sceneZ;
+	const WwVkPresent::FxField *atRay, *atMieS, *atMieE, *atHaze, *atOzone, *atG, *atHazeAlbedo, *atHazeSpec, *atMsOld;
+
+	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
+	{
+		auto F = [&]( const char * nm ) { return CvFastPack::findField( tab, n, nm ); };
+		return {
+			F( "cvCal" ), F( "cvBands.baseKm" ), F( "cvBands.topKm" ), F( "cvBands.density" ), F( "cvBands.coverage" ),
+			F( "cvBands.sheet" ), F( "cvBands.mapRect" ), F( "cvBands.windKm" ),
+			F( "cvViewSize" ), F( "cvCamR" ), F( "cvSunW" ), F( "cvMoonW" ), F( "cvSunK" ), F( "cvMoonK" ), F( "cvKeyW" ), F( "cvKeyK" ),
+			F( "cvCam" ), F( "cvProj" ), F( "cvCamKm" ), F( "cvHistSize" ), F( "cvStride" ), F( "cvPhase" ),
+			F( "cvSteps" ), F( "cvTaps" ), F( "cvOctaves" ), F( "cvLightKm" ),
+			F( "cvBlueSlice" ), F( "cvPhasePrm" ), F( "cvIce" ), F( "cvShaft" ), F( "cvAmb" ), F( "cvAmbOn" ), F( "cvApOn" ), F( "cvDeckAp" ),
+			F( "cvFrame" ), F( "cvMaxKm" ), F( "cvSlab" ), F( "cvProbe" ), F( "cvMsOn" ), F( "cvMsG" ), F( "cvWaterK" ), F( "cvTopOn" ), F( "cvAmbDark" ),
+			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ),
+			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" )
+		};
+	}
+	static const CvMarchFields & get( bool accum )
+	{
+		static const CvMarchFields f0 = build( WwVkPresent::kT_march, int( std::size( WwVkPresent::kT_march ) ) );
+		static const CvMarchFields f1 = build( WwVkPresent::kT_march_a, int( std::size( WwVkPresent::kT_march_a ) ) );
+		return accum ? f1 : f0;
+	}
+};
+
+struct CvResolveFields
+{
+	const WwVkPresent::FxField *histSize, *stride, *phase, *cam, *proj, *camKm;
+	const WwVkPresent::FxField *prevCam, *prevProj, *prevCamKm, *histOn, *reproj, *moveClamp;
+	const WwVkPresent::FxField *accAlpha, *accClamp, *accReset, *accResetSd, *histAge, *ageK, *litReset, *litFloor;
+
+	static CvResolveFields build( const WwVkPresent::FxField * tab, int n )
+	{
+		auto F = [&]( const char * nm ) { return CvFastPack::findField( tab, n, nm ); };
+		return {
+			F( "cvHistSize" ), F( "cvStride" ), F( "cvPhase" ), F( "cvCam" ), F( "cvProj" ), F( "cvCamKm" ),
+			F( "cvPrevCam" ), F( "cvPrevProj" ), F( "cvPrevCamKm" ), F( "cvHistOn" ), F( "cvReproj" ), F( "cvMoveClamp" ),
+			F( "cvAccAlpha" ), F( "cvAccClamp" ), F( "cvAccReset" ), F( "cvAccResetSd" ), F( "cvHistAge" ), F( "cvAgeK" ), F( "cvLitReset" ), F( "cvLitFloor" )
+		};
+	}
+	static const CvResolveFields & get( bool accum )
+	{
+		static const CvResolveFields f0 = build( WwVkPresent::kT_resolve, int( std::size( WwVkPresent::kT_resolve ) ) );
+		static const CvResolveFields f1 = build( WwVkPresent::kT_resolve_a, int( std::size( WwVkPresent::kT_resolve_a ) ) );
+		return accum ? f1 : f0;
+	}
+};
+
+struct CvFrontFields
+{
+	const WwVkPresent::FxField *rect, *exposure, *vt, *front, *sceneZ, *proj;
+	const WwVkPresent::FxField *ltOn, *ltSrc, *ltPrm, *ltCol, *cam, *camKm;
+
+	static const CvFrontFields & get()
+	{
+		static const CvFrontFields f = []() {
+			auto F = [&]( const char * nm ) {
+				return CvFastPack::findField( WwVkPresent::kT_cloudfront, int( std::size( WwVkPresent::kT_cloudfront ) ), nm );
+			};
+			return CvFrontFields {
+				F( "cvRect" ), F( "sceneExposure" ), F( "viewTransform" ), F( "cvFront" ), F( "cvSceneZ" ), F( "cvProj" ),
+				F( "cvLtOn" ), F( "cvLtSrc" ), F( "cvLtPrm" ), F( "cvLtCol" ), F( "cvCam" ), F( "cvCamKm" )
+			};
+		}();
+		return f;
+	}
+};
+
 bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const WwCloudMap & m, std::uintptr_t sceneDepthKey )
 {
 	WwVkPresent::CloudRun t;
@@ -1547,107 +1708,105 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	float cal[2 * V::kCalN];
 	calibrated( g, d.b, cal );
 
-	WwVkPresent::FxNativePack mp(
-		d.accum ? WwVkPresent::kT_march_a : WwVkPresent::kT_march,
-		d.accum ? int( std::size( WwVkPresent::kT_march_a ) ) : int( std::size( WwVkPresent::kT_march ) ),
-		t.march );
-	mp.f1v( "cvCal", cal, 2 * V::kCalN );
-	mp.f3( "cvBands.baseKm", d.b.baseKm[0], d.b.baseKm[1], d.b.baseKm[2] );
-	mp.f3( "cvBands.topKm", d.b.topKm[0], d.b.topKm[1], d.b.topKm[2] );
-	mp.f3( "cvBands.density", d.b.density[0], d.b.density[1], d.b.density[2] );
-	mp.f3( "cvBands.coverage", d.b.coverage[0], d.b.coverage[1], d.b.coverage[2] );
-	mp.f1( "cvBands.sheet", d.b.sheet );
-	mp.f4( "cvBands.mapRect", d.b.rect[0], d.b.rect[1], d.b.rect[2], d.b.rect[3] );
-	mp.f3( "cvBands.windKm", V::windKm( d.secs ), 0.0f, WwCloudRecx14::evolveKm( d.secs, m.recx14.evolutionMin ) );
-	mp.f2( "cvViewSize", float( f.viewW ), float( f.viewH ) );
-	mp.f1( "cvCamR", f.camR );
-	mp.f3( "cvSunW", f.sunW[0], f.sunW[1], f.sunW[2] );
-	mp.f3( "cvMoonW", f.moonW[0], f.moonW[1], f.moonW[2] );
-	mp.f1( "cvSunK", f.sunK );
-	mp.f1( "cvMoonK", f.moonKey );
-	mp.f3( "cvKeyW", d.keyW[0], d.keyW[1], d.keyW[2] );
-	mp.f1( "cvKeyK", d.keyK );
-	mp.m3( "cvCam", d.cam.m );
-	mp.f4( "cvProj", d.cam.proj[0], d.cam.proj[1], d.cam.proj[2], d.cam.proj[3] );
-	mp.f3( "cvCamKm", d.cam.km[0], d.cam.km[1], d.cam.km[2] );
-	mp.f2( "cvHistSize", float( d.hw ), float( d.hh ) );
-	mp.f1( "cvStride", float( d.stride ) );
-	mp.f2( "cvPhase", d.phase[0], d.phase[1] );
-	mp.i1( "cvSteps", V::marchSteps( d.tier, pr.steps, d.moreSteps, d.ultraSteps ) );
-	mp.i1( "cvTaps", pr.taps );
-	mp.i1( "cvOctaves", noOct ? 1 : 4 );
-	mp.f1( "cvLightKm", pr.lightKm );
+	std::memset( t.march, 0, sizeof( t.march ) );
+	const CvMarchFields & mf = CvMarchFields::get( d.accum );
+	const CvFastPack mp { t.march, int( sizeof( t.march ) ) };
+	mp.fvArr( mf.cvCal, cal, 1, 2 * V::kCalN );
+	mp.f3( mf.baseKm, d.b.baseKm[0], d.b.baseKm[1], d.b.baseKm[2] );
+	mp.f3( mf.topKm, d.b.topKm[0], d.b.topKm[1], d.b.topKm[2] );
+	mp.f3( mf.density, d.b.density[0], d.b.density[1], d.b.density[2] );
+	mp.f3( mf.coverage, d.b.coverage[0], d.b.coverage[1], d.b.coverage[2] );
+	mp.f1( mf.sheet, d.b.sheet );
+	mp.f4( mf.mapRect, d.b.rect[0], d.b.rect[1], d.b.rect[2], d.b.rect[3] );
+	mp.f3( mf.windKm, V::windKm( d.secs ), 0.0f, WwCloudRecx14::evolveKm( d.secs, m.recx14.evolutionMin ) );
+	mp.f2( mf.viewSize, float( f.viewW ), float( f.viewH ) );
+	mp.f1( mf.camR, f.camR );
+	mp.f3( mf.sunW, f.sunW[0], f.sunW[1], f.sunW[2] );
+	mp.f3( mf.moonW, f.moonW[0], f.moonW[1], f.moonW[2] );
+	mp.f1( mf.sunK, f.sunK );
+	mp.f1( mf.moonK, f.moonKey );
+	mp.f3( mf.keyW, d.keyW[0], d.keyW[1], d.keyW[2] );
+	mp.f1( mf.keyK, d.keyK );
+	mp.m3( mf.cam, d.cam.m );
+	mp.f4( mf.proj, d.cam.proj[0], d.cam.proj[1], d.cam.proj[2], d.cam.proj[3] );
+	mp.f3( mf.camKm, d.cam.km[0], d.cam.km[1], d.cam.km[2] );
+	mp.f2( mf.histSize, float( d.hw ), float( d.hh ) );
+	mp.f1( mf.stride, float( d.stride ) );
+	mp.f2( mf.phase, d.phase[0], d.phase[1] );
+	mp.i1( mf.steps, V::marchSteps( d.tier, pr.steps, d.moreSteps, d.ultraSteps ) );
+	mp.i1( mf.taps, pr.taps );
+	mp.i1( mf.octaves, noOct ? 1 : 4 );
+	mp.f1( mf.lightKm, pr.lightKm );
 	if ( d.accum )
-		mp.i1( "cvBlueSlice", g.blueKey && !red( "ign" ) ? d.blueSlice : -1 );
-	mp.f4( "cvPhasePrm", drop.gHg, drop.gD, drop.alpha, drop.wD );
-	mp.f3( "cvIce", m.band[0].ice, m.band[1].ice, m.band[2].ice );
-	mp.f4( "cvShaft", m.recx14.shaftSigma / V::kSigma, m.recx14.shaftZ * kUnitKm, m.recx14.virga ? 1.0f : 0.0f, 0.0f );
-	mp.f3( "cvAmb", d.amb[0], d.amb[1], d.amb[2] );
-	mp.f1( "cvAmbOn", 1.0f );
-	mp.f1( "cvApOn", 1.0f );
-	mp.f4( "cvDeckAp", d.deckAp[0], d.deckAp[1], d.deckAp[2], d.deckAp[3] );
-	mp.f1( "cvFrame", d.frameNo );
-	mp.f1( "cvMaxKm", pr.maxKm );
-	mp.f1( "cvSlab", 0.0f );
-	mp.i1( "cvProbe", 0 );
-	mp.f1( "cvMsOn", noMs ? 0.0f : 1.0f );
-	mp.f1( "cvMsG", V::msMeanCosine( drop ) );
+		mp.i1( mf.blueSlice, g.blueKey && !red( "ign" ) ? d.blueSlice : -1 );
+	mp.f4( mf.phasePrm, drop.gHg, drop.gD, drop.alpha, drop.wD );
+	mp.f3( mf.ice, m.band[0].ice, m.band[1].ice, m.band[2].ice );
+	mp.f4( mf.shaft, m.recx14.shaftSigma / V::kSigma, m.recx14.shaftZ * kUnitKm, m.recx14.virga ? 1.0f : 0.0f, 0.0f );
+	mp.f3( mf.amb, d.amb[0], d.amb[1], d.amb[2] );
+	mp.f1( mf.ambOn, 1.0f );
+	mp.f1( mf.apOn, 1.0f );
+	mp.f4( mf.deckAp, d.deckAp[0], d.deckAp[1], d.deckAp[2], d.deckAp[3] );
+	mp.f1( mf.frame, d.frameNo );
+	mp.f1( mf.maxKm, pr.maxKm );
+	mp.f1( mf.slab, 0.0f );
+	mp.i1( mf.probe, 0 );
+	mp.f1( mf.msOn, noMs ? 0.0f : 1.0f );
+	mp.f1( mf.msG, V::msMeanCosine( drop ) );
 	float wk[3] = { 0.0f, 0.0f, 0.0f };
 	if ( !red( "nowater" ) )
 		V::waterAbsorbK( m.recx14.dropletUm > 0.0f ? m.recx14.dropletUm : V::kDropletUm, V::msMeanCosine( drop ), wk );
-	mp.f3( "cvWaterK", wk[0], wk[1], wk[2] );
-	mp.f1( "cvTopOn", red( "notop" ) ? 0.0f : d.topColumn ? 2.0f : 1.0f );
-	mp.f1( "cvAmbDark", d.ambDark && !red( "flatamb" ) ? 1.0f : 0.0f );
+	mp.f3( mf.waterK, wk[0], wk[1], wk[2] );
+	mp.f1( mf.topOn, red( "notop" ) ? 0.0f : d.topColumn ? 2.0f : 1.0f );
+	mp.f1( mf.ambDark, d.ambDark && !red( "flatamb" ) ? 1.0f : 0.0f );
 	float tintArr[9] = {
 		d.b.tint[0][0], d.b.tint[0][1], d.b.tint[0][2],
 		d.b.tint[1][0], d.b.tint[1][1], d.b.tint[1][2],
 		d.b.tint[2][0], d.b.tint[2][1], d.b.tint[2][2] };
-	mp.f3v( "cvTint", tintArr, 3 );
+	mp.fvArr( mf.tint, tintArr, 3, 3 );
 	{
 		const float * ca = WwAtmoMath::hazeOptics().cloudAlbedo;
 		const bool grey = red( "greyalbedo" );
-		mp.f3( "cvAlbedoD", grey ? 0.0f : ca[0] - 0.99f, grey ? 0.0f : ca[1] - 0.99f, grey ? 0.0f : ca[2] - 0.99f );
+		mp.f3( mf.albedoD, grey ? 0.0f : ca[0] - 0.99f, grey ? 0.0f : ca[1] - 0.99f, grey ? 0.0f : ca[2] - 0.99f );
 	}
-	mp.f4( "cvSceneZ", g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
+	mp.f4( mf.sceneZ, g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
 	{
 		const float * ray = WwAtmoMath::rayK(), * oz = WwAtmoMath::ozoneK();
 		const WwAtmoMath::HazeOptics & ho = WwAtmoMath::hazeOptics();
-		mp.f3( "atRay", ray[0], ray[1], ray[2] );
-		mp.f1( "atMieS", WwAtmoMath::kMieS );
-		mp.f1( "atMieE", WwAtmoMath::kMieE );
-		mp.f3( "atHaze", f.haze[0], f.haze[1], f.haze[2] );
-		mp.f3( "atOzone", oz[0], oz[1], oz[2] );
-		mp.f1( "atG", ho.g );
-		mp.f3( "atHazeAlbedo", ho.albedo[0], ho.albedo[1], ho.albedo[2] );
-		mp.f3( "atHazeSpec", ho.spec[0], ho.spec[1], ho.spec[2] );
-		mp.f1( "atMsOld", 0.0f );
+		mp.f3( mf.atRay, ray[0], ray[1], ray[2] );
+		mp.f1( mf.atMieS, WwAtmoMath::kMieS );
+		mp.f1( mf.atMieE, WwAtmoMath::kMieE );
+		mp.f3( mf.atHaze, f.haze[0], f.haze[1], f.haze[2] );
+		mp.f3( mf.atOzone, oz[0], oz[1], oz[2] );
+		mp.f1( mf.atG, ho.g );
+		mp.f3( mf.atHazeAlbedo, ho.albedo[0], ho.albedo[1], ho.albedo[2] );
+		mp.f3( mf.atHazeSpec, ho.spec[0], ho.spec[1], ho.spec[2] );
+		mp.f1( mf.atMsOld, 0.0f );
 	}
 
-	WwVkPresent::FxNativePack rp(
-		d.accum ? WwVkPresent::kT_resolve_a : WwVkPresent::kT_resolve,
-		d.accum ? int( std::size( WwVkPresent::kT_resolve_a ) ) : int( std::size( WwVkPresent::kT_resolve ) ),
-		t.resolve );
-	rp.f2( "cvHistSize", float( d.hw ), float( d.hh ) );
-	rp.f1( "cvStride", float( d.stride ) );
-	rp.f2( "cvPhase", d.phase[0], d.phase[1] );
-	rp.m3( "cvCam", d.cam.m );
-	rp.f4( "cvProj", d.cam.proj[0], d.cam.proj[1], d.cam.proj[2], d.cam.proj[3] );
-	rp.f3( "cvCamKm", d.cam.km[0], d.cam.km[1], d.cam.km[2] );
-	rp.m3( "cvPrevCam", d.prevCam );
-	rp.f4( "cvPrevProj", d.prevProj[0], d.prevProj[1], d.prevProj[2], d.prevProj[3] );
-	rp.f3( "cvPrevCamKm", d.prevKm[0], d.prevKm[1], d.prevKm[2] );
-	rp.f1( "cvHistOn", d.histOn ? 1.0f : 0.0f );
-	rp.f1( "cvReproj", red( "noreproj" ) ? 0.0f : 1.0f );
-	rp.f1( "cvMoveClamp", d.moveClamp ? 1.0f : 0.0f );
+	std::memset( t.resolve, 0, sizeof( t.resolve ) );
+	const CvResolveFields & rf = CvResolveFields::get( d.accum );
+	const CvFastPack rp { t.resolve, int( sizeof( t.resolve ) ) };
+	rp.f2( rf.histSize, float( d.hw ), float( d.hh ) );
+	rp.f1( rf.stride, float( d.stride ) );
+	rp.f2( rf.phase, d.phase[0], d.phase[1] );
+	rp.m3( rf.cam, d.cam.m );
+	rp.f4( rf.proj, d.cam.proj[0], d.cam.proj[1], d.cam.proj[2], d.cam.proj[3] );
+	rp.f3( rf.camKm, d.cam.km[0], d.cam.km[1], d.cam.km[2] );
+	rp.m3( rf.prevCam, d.prevCam );
+	rp.f4( rf.prevProj, d.prevProj[0], d.prevProj[1], d.prevProj[2], d.prevProj[3] );
+	rp.f3( rf.prevCamKm, d.prevKm[0], d.prevKm[1], d.prevKm[2] );
+	rp.f1( rf.histOn, d.histOn ? 1.0f : 0.0f );
+	rp.f1( rf.reproj, red( "noreproj" ) ? 0.0f : 1.0f );
+	rp.f1( rf.moveClamp, d.moveClamp ? 1.0f : 0.0f );
 	if ( d.accum ) {
-		rp.f1( "cvAccAlpha", red( "noaccum" ) ? 1.0f : d.accAlpha );
-		rp.f1( "cvAccClamp", red( "noclamp" ) ? 0.0f : 1.0f );
-		rp.f1( "cvAccReset", d.changeClamp ? V::kChangeReset : 0.0f );
-		rp.f1( "cvAccResetSd", V::kChangeResetSd );
-		rp.f1( "cvHistAge", d.histAge ? V::kHistAgeOld : 0.0f );
-		rp.f1( "cvAgeK", V::kAgeChangeK );
-		rp.f1( "cvLitReset", d.litClamp ? V::kLitReset : 0.0f );
-		rp.f1( "cvLitFloor", V::kLitFloor );
+		rp.f1( rf.accAlpha, red( "noaccum" ) ? 1.0f : d.accAlpha );
+		rp.f1( rf.accClamp, red( "noclamp" ) ? 0.0f : 1.0f );
+		rp.f1( rf.accReset, d.changeClamp ? V::kChangeReset : 0.0f );
+		rp.f1( rf.accResetSd, V::kChangeResetSd );
+		rp.f1( rf.histAge, d.histAge ? V::kHistAgeOld : 0.0f );
+		rp.f1( rf.ageK, V::kAgeChangeK );
+		rp.f1( rf.litReset, d.litClamp ? V::kLitReset : 0.0f );
+		rp.f1( rf.litFloor, V::kLitFloor );
 	}
 
 	std::string why;
@@ -1675,20 +1834,22 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 	t.tex[2].type = 0;
 	t.tex[2].shared = sceneDepthKey;
 	t.tex[2].sampler = WwVkPresent::kFxNearestClamp;
-	WwVkPresent::FxNativePack fp( WwVkPresent::kT_cloudfront, int( std::size( WwVkPresent::kT_cloudfront ) ), t.loose );
-	fp.f4( "cvRect", 0.0f, 0.0f, 1.0f / float( w ), 1.0f / float( h ) );
-	fp.f1( "sceneExposure", g.frontExposure );
-	fp.i1( "viewTransform", g.frontVt );
-	fp.i1( "cvFront", 2 );
-	fp.f4( "cvSceneZ", g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
-	fp.f4( "cvProj", g.frontProj[0], g.frontProj[1], g.frontProj[2], g.frontProj[3] );
-	fp.i1( "cvLtOn", lt.on ? 1 : 0 );
+	std::memset( t.loose, 0, sizeof( t.loose ) );
+	const CvFrontFields & ff = CvFrontFields::get();
+	const CvFastPack fp { t.loose, int( sizeof( t.loose ) ) };
+	fp.f4( ff.rect, 0.0f, 0.0f, 1.0f / float( w ), 1.0f / float( h ) );
+	fp.f1( ff.exposure, g.frontExposure );
+	fp.i1( ff.vt, g.frontVt );
+	fp.i1( ff.front, 2 );
+	fp.f4( ff.sceneZ, g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
+	fp.f4( ff.proj, g.frontProj[0], g.frontProj[1], g.frontProj[2], g.frontProj[3] );
+	fp.i1( ff.ltOn, lt.on ? 1 : 0 );
 	if ( lt.on ) {
-		fp.f4( "cvLtSrc", lt.f.src[0], lt.f.src[1], lt.f.src[2], lt.f.invDelta );
-		fp.f4( "cvLtPrm", lt.f.r0sq, lt.f.mirLo, lt.f.mirHi, lt.f.flux );
-		fp.f3( "cvLtCol", lt.col[0], lt.col[1], lt.col[2] );
-		fp.m3( "cvCam", cam );
-		fp.f3( "cvCamKm", km[0], km[1], km[2] );
+		fp.f4( ff.ltSrc, lt.f.src[0], lt.f.src[1], lt.f.src[2], lt.f.invDelta );
+		fp.f4( ff.ltPrm, lt.f.r0sq, lt.f.mirLo, lt.f.mirHi, lt.f.flux );
+		fp.f3( ff.ltCol, lt.col[0], lt.col[1], lt.col[2] );
+		fp.m3( ff.cam, cam );
+		fp.f3( ff.camKm, km[0], km[1], km[2] );
 	}
 	std::string why;
 	return WwVkPresent::cloudFrontRun( t, why );
@@ -2563,15 +2724,22 @@ void wwCloudVolSceneDepthNative( Scene * scene, std::uintptr_t sceneDepthKey, in
 		g.redo = false;
 		return;
 	}
-	// Wave 150D: resolve 4x MSAA HDR depth into a 1x shared D24S8 target so 1x sampler2D binding #70 satisfies VUID-02699
-	static int g_cloudSceneDepth1xKey = 0;
-	const std::uintptr_t resolvedKey = reinterpret_cast<std::uintptr_t>( &g_cloudSceneDepth1xKey );
-	std::string resWhy;
-	if ( WwVkPresent::sharedTargetNative( resolvedKey, 0, w, h, 1, 0x88F0u, resWhy )
-		&& WwVkPresent::sharedCopyOrResolveNative( sceneDepthKey, resolvedKey, true, resWhy ) )
-		g.sceneKey = resolvedKey;
-	else
+	// Wave 150D / 151B: resolve MSAA HDR depth into a 1x shared D24S8 target only when samples > 1 (VUID-02699)
+	int dw = 0, dh = 0, dSamples = 1;
+	unsigned int dFmt = 0;
+	const bool isMsaa = wwCellHdrDepthSpec( scene, dw, dh, dSamples, dFmt ) && dSamples > 1;
+	if ( isMsaa ) {
+		static int g_cloudSceneDepth1xKey = 0;
+		const std::uintptr_t resolvedKey = reinterpret_cast<std::uintptr_t>( &g_cloudSceneDepth1xKey );
+		std::string resWhy;
+		if ( WwVkPresent::sharedTargetNative( resolvedKey, 0, w, h, 1, 0x88F0u, resWhy )
+			&& WwVkPresent::sharedCopyOrResolveNative( sceneDepthKey, resolvedKey, true, resWhy ) )
+			g.sceneKey = resolvedKey;
+		else
+			g.sceneKey = sceneDepthKey;
+	} else {
 		g.sceneKey = sceneDepthKey;
+	}
 	g.sceneW = w;
 	g.sceneH = h;
 	g.sceneFrame = g.frame;

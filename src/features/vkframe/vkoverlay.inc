@@ -18,6 +18,8 @@ struct OvSlot
 	VkImageView view = VK_NULL_HANDLE;  // of the slot's image, made at stage time, freed at the slot's next stage
 	bool on = false;  // this slot's present blends
 	std::uint32_t job[6] = {};  // x0, y0, w, h, viewH, red (overlay_blend_cs.hlsl's BlendJob)
+	std::uint64_t stagedGen = 0;  // Wave 151B: O.pendGen last copied into S.map
+	VkDeviceSize stagedBytes = 0;
 };
 
 constexpr int kOvSlots = kSlots + 1;  // the ring's, and one for the harness (overlayBlendTest)
@@ -36,6 +38,7 @@ struct Ov
 	int px = 0, py = 0, pw = 0, ph = 0, viewW = 0, viewH = 0;
 	std::uint32_t pred = 0;
 	bool pendOn = false;
+	std::uint64_t pendGen = 0;  // Wave 151B: bumped only when overlay box/pixels/size actually change
 	int lastX = 0, lastY = 0, lastW = 0, lastH = 0;  // the last box with ink (the QImage clears only it)
 	WwVkPresent::OverlayStat st;
 };
@@ -166,8 +169,14 @@ bool ovStage( int k, VkImage img, std::string & why )
 			return false;
 		}
 		S.bytes = bci.size;
+		S.stagedGen = 0;
+		S.stagedBytes = 0;
 	}
-	std::memcpy( S.map, O.pend.data(), size_t( need ) );
+	if ( S.stagedGen != O.pendGen || S.stagedBytes != need ) {
+		std::memcpy( S.map, O.pend.data(), size_t( need ) );
+		S.stagedGen = O.pendGen;
+		S.stagedBytes = need;
+	}
 	S.view = imageView( img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
 	if ( !S.view ) {
 		why = "the overlay's image view failed";
@@ -248,6 +257,52 @@ bool overlayReady( std::string & why )
 	return ovMake( why );
 }
 
+// Wave 151B: cache-line (16-pixel / 64-byte) OR-reduction scan helpers (auto-vectorizes to AVX2 vpor/vptest on Haswell).
+static inline int ovFirstInkLeft( const std::uint32_t * row, int limit ) noexcept
+{
+	int a = 0;
+	while ( a + 16 <= limit ) {
+		std::uint64_t q0, q1, q2, q3, q4, q5, q6, q7;
+		std::memcpy( &q0, row + a + 0, 8 );
+		std::memcpy( &q1, row + a + 2, 8 );
+		std::memcpy( &q2, row + a + 4, 8 );
+		std::memcpy( &q3, row + a + 6, 8 );
+		std::memcpy( &q4, row + a + 8, 8 );
+		std::memcpy( &q5, row + a + 10, 8 );
+		std::memcpy( &q6, row + a + 12, 8 );
+		std::memcpy( &q7, row + a + 14, 8 );
+		if ( ( q0 | q1 | q2 | q3 | q4 | q5 | q6 | q7 ) != 0 )
+			break;
+		a += 16;
+	}
+	while ( a < limit && row[a] == 0 )
+		a++;
+	return a;
+}
+
+static inline int ovLastInkRight( const std::uint32_t * row, int w, int minX ) noexcept
+{
+	int e = w - 1;
+	while ( e - 15 >= minX ) {
+		const std::uint32_t * p = row + e - 15;
+		std::uint64_t q0, q1, q2, q3, q4, q5, q6, q7;
+		std::memcpy( &q0, p + 0, 8 );
+		std::memcpy( &q1, p + 2, 8 );
+		std::memcpy( &q2, p + 4, 8 );
+		std::memcpy( &q3, p + 6, 8 );
+		std::memcpy( &q4, p + 8, 8 );
+		std::memcpy( &q5, p + 10, 8 );
+		std::memcpy( &q6, p + 12, 8 );
+		std::memcpy( &q7, p + 14, 8 );
+		if ( ( q0 | q1 | q2 | q3 | q4 | q5 | q6 | q7 ) != 0 )
+			break;
+		e -= 16;
+	}
+	while ( e >= minX && row[e] == 0 )
+		e--;
+	return e;
+}
+
 void overlaySet( const std::uint32_t * bits, int w, int h, int strideWords, std::uint32_t red )
 {
 	Ov & O = ov();
@@ -257,37 +312,59 @@ void overlaySet( const std::uint32_t * bits, int w, int h, int strideWords, std:
 		O.st.lostWhy = "a frame's overlay was not presented";
 	}
 	O.pendOn = false;
+	const bool resized = ( O.viewW != w || O.viewH != h );
 	O.viewW = w;
 	O.viewH = h;
+	if ( resized ) {
+		for ( int k = 0; k < kOvSlots; k++ ) {
+			O.slot[k].stagedGen = 0;
+			O.slot[k].stagedBytes = 0;
+		}
+	}
 	int x0 = w, y0 = h, x1 = -1, y1 = -1;
-	for ( int y = 0; bits && y < h; y++ ) {
-		const std::uint32_t * row = bits + size_t( y ) * size_t( strideWords );
-		int a = 0;
-		while ( a + 1 < w ) {
-			std::uint64_t pair = 0;
-			std::memcpy( &pair, row + a, sizeof( pair ) );
-			if ( pair != 0 )
+	if ( bits && w > 0 && h > 0 ) {
+		// 1. Top-down scan to find the first row with ink (y0)
+		for ( int y = 0; y < h; y++ ) {
+			const std::uint32_t * row = bits + size_t( y ) * size_t( strideWords );
+			const int a = ovFirstInkLeft( row, w );
+			if ( a < w ) {
+				y0 = y;
+				x0 = a;
+				x1 = ovLastInkRight( row, w, a );
+				y1 = y;
 				break;
-			a += 2;
+			}
 		}
-		while ( a < w && !row[a] )
-			a++;
-		if ( a == w )
-			continue;
-		int e = w - 1;
-		while ( e - 1 >= a ) {
-			std::uint64_t pair = 0;
-			std::memcpy( &pair, row + e - 1, sizeof( pair ) );
-			if ( pair != 0 )
-				break;
-			e -= 2;
+		// 2. Bottom-up scan to find the last row with ink (y1)
+		if ( x1 >= 0 ) {
+			for ( int y = h - 1; y > y0; y-- ) {
+				const std::uint32_t * row = bits + size_t( y ) * size_t( strideWords );
+				const int a = ovFirstInkLeft( row, w );
+				if ( a < w ) {
+					y1 = y;
+					if ( a < x0 )
+						x0 = a;
+					const int e = ovLastInkRight( row, w, a );
+					if ( e > x1 )
+						x1 = e;
+					break;
+				}
+			}
+			// 3. Middle rows: only scan outside [x0..x1] to expand left/right bounds (skips 95%+ of interior!)
+			for ( int y = y0 + 1; y < y1 && ( x0 > 0 || x1 < w - 1 ); y++ ) {
+				const std::uint32_t * row = bits + size_t( y ) * size_t( strideWords );
+				if ( x0 > 0 ) {
+					const int a = ovFirstInkLeft( row, x0 );
+					if ( a < x0 )
+						x0 = a;
+				}
+				if ( x1 < w - 1 ) {
+					const int e = ovLastInkRight( row, w, x1 + 1 );
+					if ( e > x1 )
+						x1 = e;
+				}
+			}
 		}
-		while ( e > a && !row[e] )
-			e--;
-		x0 = std::min( x0, a );
-		x1 = std::max( x1, e );
-		y0 = std::min( y0, y );
-		y1 = y;
 	}
 	O.st.scanMs += nowMs() - t0;
 	if ( x1 < 0 ) {
@@ -295,21 +372,45 @@ void overlaySet( const std::uint32_t * bits, int w, int h, int strideWords, std:
 		O.st.empty++;
 		return;
 	}
+	const int pw = x1 - x0 + 1;
+	const int ph = y1 - y0 + 1;
+	const bool sameBox = !resized && O.pendGen != 0 && O.px == x0 && O.py == y0 && O.pw == pw && O.ph == ph && O.pred == red
+		&& O.pend.size() == size_t( pw ) * size_t( ph );
+	bool changed = !sameBox;
+	if ( sameBox ) {
+		const size_t rowBytes = size_t( pw ) * 4;
+		for ( int y = 0; y < ph; y++ ) {
+			const std::uint32_t * src = bits + size_t( y0 + y ) * size_t( strideWords ) + x0;
+			std::uint32_t * dst = O.pend.data() + size_t( y ) * size_t( pw );
+			if ( std::memcmp( dst, src, rowBytes ) != 0 ) {
+				std::memcpy( dst, src, rowBytes );
+				for ( int y2 = y + 1; y2 < ph; y2++ )
+					std::memcpy( O.pend.data() + size_t( y2 ) * size_t( pw ),
+						bits + size_t( y0 + y2 ) * size_t( strideWords ) + x0, rowBytes );
+				changed = true;
+				break;
+			}
+		}
+	} else {
+		O.pend.resize( size_t( pw ) * size_t( ph ) );
+		const size_t rowBytes = size_t( pw ) * 4;
+		for ( int y = 0; y < ph; y++ )
+			std::memcpy( O.pend.data() + size_t( y ) * size_t( pw ), bits + size_t( y0 + y ) * size_t( strideWords ) + x0, rowBytes );
+	}
 	O.px = x0;
 	O.py = y0;
-	O.pw = x1 - x0 + 1;
-	O.ph = y1 - y0 + 1;
+	O.pw = pw;
+	O.ph = ph;
 	O.lastX = x0;
 	O.lastY = y0;
-	O.lastW = O.pw;
-	O.lastH = O.ph;
+	O.lastW = pw;
+	O.lastH = ph;
 	O.pred = red;
-	O.pend.resize( size_t( O.pw ) * size_t( O.ph ) );
-	for ( int y = 0; y < O.ph; y++ )
-		std::memcpy( O.pend.data() + size_t( y ) * size_t( O.pw ), bits + size_t( y0 + y ) * size_t( strideWords ) + x0, size_t( O.pw ) * 4 );
+	if ( changed )
+		O.pendGen++;
 	O.pendOn = true;
-	O.st.boxW = std::max( O.st.boxW, O.pw );
-	O.st.boxH = std::max( O.st.boxH, O.ph );
+	O.st.boxW = std::max( O.st.boxW, pw );
+	O.st.boxH = std::max( O.st.boxH, ph );
 }
 
 void overlayLastBox( int & x, int & y, int & w, int & h )

@@ -63,6 +63,7 @@ struct FcBuf
 	VkDeviceMemory mem = VK_NULL_HANDLE;
 	VkBufferView view = VK_NULL_HANDLE;
 	VkDeviceSize bytes = 0;
+	std::uint8_t * mapped = nullptr;  // Wave 151B: persistently mapped HOST_COHERENT pointer for <= 8 MB native buffers
 	GLuint glBuf = 0, glTex = 0, obj = 0;
 	GLenum glFmt = 0;
 	void * glCtx = nullptr;
@@ -525,6 +526,10 @@ void fcBufFree( FcBuf & b, bool glAlive )
 		if ( b.obj )
 			gl().deleteMemoryObjects( 1, &b.obj );
 	}
+	if ( b.mapped && b.mem ) {
+		v.vkUnmapMemory( v.dev, b.mem );
+		b.mapped = nullptr;
+	}
 	if ( b.view && d.vkDestroyBufferView )
 		d.vkDestroyBufferView( v.dev, b.view, nullptr );
 	if ( b.buf )
@@ -649,11 +654,26 @@ bool fcBufMakeNative( FcBuf & b, GLenum glFmt, VkFormat fmt, VkDeviceSize bytes,
 	v.vkGetBufferMemoryRequirements( v.dev, b.buf, &r );
 	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 	ai.allocationSize = r.size;
-	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	// Wave 151B: <= 8 MB native texel buffers use persistently mapped HOST_COHERENT (preferring ReBAR DEVICE_LOCAL|HOST_VISIBLE)
+	// so farTexelBufferUploadNative is a direct memcpy with 0 staging alloc, 0 drain(), and 0 oneShot() stall!
+	bool wantMapped = false;
+	if ( bytes <= VkDeviceSize( 8u * 1024u * 1024u ) ) {
+		ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		if ( ai.memoryTypeIndex == UINT32_MAX )
+			ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		wantMapped = ( ai.memoryTypeIndex != UINT32_MAX );
+	}
+	if ( !wantMapped )
+		ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
 	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &b.mem ) != VK_SUCCESS
 		|| v.vkBindBufferMemory( v.dev, b.buf, b.mem, 0 ) != VK_SUCCESS ) {
 		why = "no device memory for a native texel buffer";
 		return false;
+	}
+	if ( wantMapped ) {
+		void * p = nullptr;
+		if ( v.vkMapMemory( v.dev, b.mem, 0, VK_WHOLE_SIZE, 0, &p ) == VK_SUCCESS && p )
+			b.mapped = static_cast<std::uint8_t *>( p );
 	}
 	b.bytes = bytes;
 	b.mb = double( r.size ) / 1048576.0;
@@ -1232,6 +1252,11 @@ bool farTexelBufferUploadNative( std::uintptr_t key, const void * data, std::siz
 	if ( !data || dstOffset + bytes > std::size_t( it->second.bytes ) ) {
 		why = "farTexelBufferUploadNative: null data or out of range";
 		return false;
+	}
+	// Wave 151B: fast path — persistently mapped HOST_COHERENT direct memcpy (Vulkan 1.2 §7.9: visible to subsequent vkQueueSubmit)
+	if ( it->second.mapped ) {
+		std::memcpy( it->second.mapped + dstOffset, data, bytes );
+		return true;
 	}
 	drain();
 	VkBuffer stg = VK_NULL_HANDLE;

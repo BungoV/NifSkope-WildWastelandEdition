@@ -27,6 +27,8 @@
 #include "features/vkframe/vkpresent.h"	// lane VKWATER1: the water on the Vulkan view (row G5)
 #include "features/vkframe/vkwater.h"
 #include "features/vkframe/vkcell_scene.h"
+#include "features/vkframe/vkobjmesh.h"
+#include "ddstxt16.hpp"
 #include "features/near/cellbindless.h"	// lane VKWATER3: a pooled shape's range
 
 #include <QFile>
@@ -1264,7 +1266,13 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		putPs( nm, &v, 4 );
 	};
 	putVs( "modelViewMatrix", d.modelView, sizeof( d.modelView ) );
-	putVs( "normalMatrix", d.normalMat, sizeof( d.normalMat ) );
+	// std140 mat3 = 3 columns of vec4 (48 bytes); packing 9 tightly-spaced floats corrupts col 1 & col 2!
+	const float nm4[12] = {
+		d.normalMat[0], d.normalMat[1], d.normalMat[2], 0.0f,
+		d.normalMat[3], d.normalMat[4], d.normalMat[5], 0.0f,
+		d.normalMat[6], d.normalMat[7], d.normalMat[8], 0.0f,
+	};
+	putVs( "normalMatrix", nm4, sizeof( nm4 ) );
 	const float * matRows[13] = { b.mat.shallow, b.mat.deep, b.mat.reflection, b.mat.underwater, b.mat.lightSilt,
 		b.mat.darkSilt, b.mat.varAmounts, b.mat.params1, b.mat.params2, b.mat.params3, b.mat.params4,
 		b.mat.amplitude, b.mat.uvScale };
@@ -1441,6 +1449,7 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		putPs( "fogView", zr, 16 );
 		putPsFloat( "fogDistScale", 1.0f / sc );
 	}
+	const bool isHdrTarget = !d.rayDepthKey && WwVkPresent::toneFrameColorKey() != 0;
 	if ( const WwVkCellFrameGlobals * g = d.frameGlobals ) {
 		putPsBool( "cellOn", g->cellOn );
 		putPsBool( "cellInterior", g->cellInterior );
@@ -1449,7 +1458,7 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		putPsBool( "cellExtDalc", g->cellExtDalc );
 		putPs( "cellDalc", g->cellDalc, sizeof( g->cellDalc ) );
 		putPsBool( "cellIsOn", g->cellIsOn );
-		putPsBool( "cellIsLinear", g->cellIsOn && wwCellHdrActive() && !d.rayDepthKey && !( s.red & 1024 ) );
+		putPsBool( "cellIsLinear", g->cellIsOn && isHdrTarget && wwCellHdrActive() && !( s.red & 1024 ) );
 		putPsBool( "cellIsLutOn", g->cellIsLutOn );
 		putPsBool( "cellIsVanCurve", g->cellIsVanCurve );
 		putPsFloat( "cellIsExposure", g->cellIsExposure );
@@ -1510,8 +1519,8 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		putPsFloat( "atApDouble", g->atApDouble );
 	} else {
 		putPsBool( "cellOn", true );
-		putPsBool( "cellIsOn", wwCellHdrActive() );
-		putPsBool( "cellIsLinear", wwCellHdrActive() && !d.rayDepthKey && !( s.red & 1024 ) );
+		putPsBool( "cellIsOn", isHdrTarget && wwCellHdrActive() );
+		putPsBool( "cellIsLinear", isHdrTarget && wwCellHdrActive() && !( s.red & 1024 ) );
 	}
 
 	auto addSlot = [&]( const char * nm, int kind, std::uintptr_t sk, bool clamp = true, bool nearest = false, bool cmp = false ) {
@@ -1541,17 +1550,121 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		r.census.inputs.push_back( std::move( sl ) );
 	};
 	static const char * const noiseNames[3] = { "waterNoise0", "waterNoise1", "waterNoise2" };
+	static const char * const momentNames[3] = { "waterMoment0", "waterMoment1", "waterMoment2" };
+	const float noiseAniso = ( s.red & 128 ) ? 1.0f : 16.0f;
 	for ( int k = 0; k < 3; k++ ) {
 		if ( d.noiseTex[k] != 0u ) {
 			WwVkPresent::WaterSlot sl;
 			sl.name = noiseNames[k];
 			sl.kind = 0;
 			sl.directTexHandle = d.noiseTex[k];
-			sl.aniso = ( s.red & 128 ) ? 1.0f : 16.0f;
+			sl.aniso = noiseAniso;
 			sl.magF = 0x2601u;
 			sl.minF = 0x2703u;
 			sl.wrap[0] = sl.wrap[1] = sl.wrap[2] = 0x2901u;
 			r.census.inputs.push_back( std::move( sl ) );
+		}
+	}
+	if ( reflOn || glintOn ) {
+		// Wave 151A: native LEAN normal-variance RG32F mip chain (tx^2, ty^2) via DDSTexture16 + directTexUpload
+		static QHash<QString, std::uint64_t> sMomentCache;
+		static std::uint64_t sMomentGen = 0;
+		const std::uint64_t curGen = WwVkPresent::directCacheGen();
+		if ( sMomentGen != curGen ) {
+			sMomentCache.clear();
+			sMomentGen = curGen;
+		}
+		auto getMomentHandle = [&]( const QString & path ) -> std::uint64_t {
+			const auto it = sMomentCache.constFind( path );
+			if ( it != sMomentCache.constEnd() )
+				return it.value();
+			int mw = 1, mh = 1;
+			std::vector<float> lvl0( 2, 0.0f );
+			if ( !path.isEmpty() && scene->nifModel ) {
+				QByteArray raw;
+				if ( scene->nifModel->getResourceFile( raw, path, "textures/", ".dds" ) && !raw.isEmpty() ) {
+					try {
+						DDSTexture16 tex( reinterpret_cast<const unsigned char *>( raw.constData() ),
+							std::size_t( raw.size() ), 0, true );
+						const int tw = tex.getWidth(), th = tex.getHeight();
+						if ( tw > 0 && th > 0 && tw <= 4096 && th <= 4096 ) {
+							mw = tw;
+							mh = th;
+							lvl0.resize( std::size_t( mw ) * std::size_t( mh ) * 2 );
+							for ( int y = 0; y < mh; y++ ) {
+								for ( int x = 0; x < mw; x++ ) {
+									const FloatVector4 c = FloatVector4::convertFloat16( tex.getPixelN( x, y, 0 ) );
+									const float tx = c[0] * 2.0f - 1.0f;
+									const float ty = c[1] * 2.0f - 1.0f;
+									const std::size_t o = ( std::size_t( y ) * std::size_t( mw ) + std::size_t( x ) ) * 2;
+									lvl0[o] = tx * tx;
+									lvl0[o + 1] = ty * ty;
+								}
+							}
+						}
+					} catch ( ... ) {
+					}
+				}
+			}
+			std::vector<std::vector<float>> chain;
+			chain.push_back( std::move( lvl0 ) );
+			int cw = mw, ch = mh;
+			while ( cw > 1 || ch > 1 ) {
+				const int nw = std::max( cw / 2, 1 ), nh = std::max( ch / 2, 1 );
+				const std::vector<float> & src = chain.back();
+				std::vector<float> dst( std::size_t( nw ) * std::size_t( nh ) * 2, 0.0f );
+				for ( int y = 0; y < nh; y++ ) {
+					const int y0 = std::min( y * 2, ch - 1 ), y1 = std::min( y * 2 + 1, ch - 1 );
+					for ( int x = 0; x < nw; x++ ) {
+						const int x0 = std::min( x * 2, cw - 1 ), x1 = std::min( x * 2 + 1, cw - 1 );
+						const std::size_t i00 = ( std::size_t( y0 ) * std::size_t( cw ) + std::size_t( x0 ) ) * 2;
+						const std::size_t i10 = ( std::size_t( y0 ) * std::size_t( cw ) + std::size_t( x1 ) ) * 2;
+						const std::size_t i01 = ( std::size_t( y1 ) * std::size_t( cw ) + std::size_t( x0 ) ) * 2;
+						const std::size_t i11 = ( std::size_t( y1 ) * std::size_t( cw ) + std::size_t( x1 ) ) * 2;
+						const std::size_t o = ( std::size_t( y ) * std::size_t( nw ) + std::size_t( x ) ) * 2;
+						dst[o] = 0.25f * ( src[i00] + src[i10] + src[i01] + src[i11] );
+						dst[o + 1] = 0.25f * ( src[i00 + 1] + src[i10 + 1] + src[i01 + 1] + src[i11 + 1] );
+					}
+				}
+				chain.push_back( std::move( dst ) );
+				cw = nw;
+				ch = nh;
+			}
+			std::vector<WwVkPresent::DirectTexMip> mips( chain.size() );
+			cw = mw; ch = mh;
+			for ( std::size_t lv = 0; lv < chain.size(); lv++ ) {
+				mips[lv].data = chain[lv].data();
+				mips[lv].bytes = chain[lv].size() * sizeof( float );
+				mips[lv].w = cw;
+				mips[lv].h = ch;
+				cw = std::max( cw / 2, 1 );
+				ch = std::max( ch / 2, 1 );
+			}
+			std::uint64_t h64 = 0x574D4F4D151A0001ull;
+			const QByteArray utf8 = path.toUtf8();
+			for ( char chByte : utf8 ) {
+				h64 ^= std::uint64_t( static_cast<unsigned char>( chByte ) );
+				h64 *= 1099511628211ull;
+			}
+			std::string mWhy;
+			const std::uint64_t handle = WwVkPresent::directTexUpload( h64, 103u /* VK_FORMAT_R32G32_SFLOAT */,
+				mw, mh, int( mips.size() ), false, mips.data(), mips.size(), nullptr, false, mWhy );
+			sMomentCache.insert( path, handle );
+			return handle;
+		};
+		for ( int k = 0; k < 3; k++ ) {
+			const std::uint64_t mh = getMomentHandle( b.noise[k] );
+			if ( mh != 0u ) {
+				WwVkPresent::WaterSlot sl;
+				sl.name = momentNames[k];
+				sl.kind = 0;
+				sl.directTexHandle = mh;
+				sl.aniso = noiseAniso;
+				sl.magF = 0x2601u;
+				sl.minF = 0x2703u;
+				sl.wrap[0] = sl.wrap[1] = sl.wrap[2] = 0x2901u;
+				r.census.inputs.push_back( std::move( sl ) );
+			}
 		}
 	}
 	if ( haveScene )

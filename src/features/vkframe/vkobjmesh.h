@@ -56,6 +56,13 @@ struct DirectTexBind
 	std::uint8_t clampMode = 3; // 0=CLAMP_S_CLAMP_T, 1=CLAMP_S_WRAP_T, 2=WRAP_S_CLAMP_T, 3=WRAP_S_WRAP_T, 4=MIRRORED, 5=BORDER
 };
 
+struct DirectTexSlotBind
+{
+	std::uint16_t slotId = 0;
+	std::uint64_t handle = 0;
+	std::uint8_t clampMode = 3;
+};
+
 struct DirectSharedTexBind
 {
 	std::string name;
@@ -101,6 +108,8 @@ struct DirectDraw
 	std::size_t looseBytes = 0;
 
 	std::vector<DirectTexBind> textures; // shader sampler name -> directTexUpload handle + clamp mode
+	const DirectTexSlotBind * texSlots = nullptr; // optional fast interned path (when texSlotCount > 0, skips textures vector)
+	std::uint32_t texSlotCount = 0;
 
 	// Raster, depth, stencil & blend state
 	bool twoSided = false;
@@ -144,6 +153,10 @@ bool directLooseLayout( int twin, std::vector<DirectUniformMember> & psMembers, 
 // Wave 150D.2: Set/clear per-frame Cell View scene-global UBO, shared image, and texel buffer bindings
 void directSetFrameGlobals( const DirectFrameGlobals & g );
 void directClearFrameGlobals();
+
+// Wave 151B: Fast interned texture slot IDs (1-based; 0 = invalid) & per-pass GlobalUniforms (b0)
+std::uint16_t directInternTexSlot( const char * name );
+void directSetPassGlobalUbo( const void * data, std::size_t bytes );
 
 // Single-command-buffer pure-Vulkan scene pass targeting:
 //   - directBegin:     view().slot[view().cur] (RGBA8 + D24S8, Single-NIF/.BTO)

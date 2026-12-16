@@ -122,8 +122,8 @@ struct WaterDraw
 	// this run's record (written before the hand)
 	int cur = 0;  // the variant
 	VkPipeline pipe = VK_NULL_HANDLE;
-	VkBuffer vb[WwVkPresent::kWaterAttribs] = {};
-	VkDeviceSize vbOff[WwVkPresent::kWaterAttribs] = {};
+	VkBuffer vb[WwVkPresent::kWaterAttribs + 1] = {};
+	VkDeviceSize vbOff[WwVkPresent::kWaterAttribs + 1] = {};
 	VkDeviceSize ibOff = 0;
 	std::uint32_t count = 0, first = 0;
 	std::int32_t baseVertex = 0;
@@ -135,10 +135,12 @@ struct WaterDraw
 	// lane VKWATER4: the water ray pass's target (RGBA32F + the depth twin, 1 sample): its passes by depth format, the
 	// depth twin's depth-stencil view, its framebuffer; the record's pass, framebuffer and size (tone frame or ray target)
 	std::map<int, VkRenderPass> rayPass;
+	std::map<int, VkRenderPass> viewPass;
 	VkImage rayDsImg = VK_NULL_HANDLE;
 	std::uint64_t rayDsGen = 0;  // sharedGen() when the view was made: a remade twin can return the old handle value
 	VkImageView rayDsView = VK_NULL_HANDLE;
 	VkFramebuffer rayFb = VK_NULL_HANDLE;
+	VkFramebuffer viewFb = VK_NULL_HANDLE;
 	VkRenderPass recPass = VK_NULL_HANDLE;
 	VkFramebuffer recFb = VK_NULL_HANDLE;
 	int recW = 0, recH = 0;
@@ -525,6 +527,44 @@ VkRenderPass waterRayPass( VkFormat ds, std::string & why )
 	return out;
 }
 
+// Wave 151A: non-HDR native view-slot render pass (RGBA8_UNORM + D24S8, LOAD / STORE, GENERAL)
+VkRenderPass waterViewPass( int samples, std::string & why )
+{
+	Vk & v = vk();
+	WaterDraw & D = waterD();
+	const int s = std::max( samples, 1 );
+	const auto it = D.viewPass.find( s );
+	if ( it != D.viewPass.end() )
+		return it->second;
+	VkAttachmentDescription at[2] = {};
+	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	for ( VkAttachmentDescription & a : at ) {
+		a.samples = VkSampleCountFlagBits( s );
+		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		a.storeOp = a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+		a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+	}
+	const VkAttachmentReference cr { 0, VK_IMAGE_LAYOUT_GENERAL }, dr { 1, VK_IMAGE_LAYOUT_GENERAL };
+	VkSubpassDescription sp {};
+	sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sp.colorAttachmentCount = 1;
+	sp.pColorAttachments = &cr;
+	sp.pDepthStencilAttachment = &dr;
+	VkRenderPassCreateInfo rci { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+	rci.attachmentCount = 2;
+	rci.pAttachments = at;
+	rci.subpassCount = 1;
+	rci.pSubpasses = &sp;
+	VkRenderPass out = VK_NULL_HANDLE;
+	if ( v.vkCreateRenderPass( v.dev, &rci, nullptr, &out ) != VK_SUCCESS ) {
+		why = "vkCreateRenderPass (the water view pass) failed";
+		return VK_NULL_HANDLE;
+	}
+	D.viewPass[s] = out;
+	return out;
+}
+
 // the pipeline for GL's state this draw (vertex layout, cull, depth, colour mask, the reds), over pass at samples (the
 // air's render pass, or the water ray pass's: lane VKWATER4)
 VkPipeline waterPipe( const WwVkPresent::WaterRun & r, const VkFormat * fmt, VkRenderPass pass, int samples, std::string & why )
@@ -545,8 +585,8 @@ VkPipeline waterPipe( const WwVkPresent::WaterRun & r, const VkFormat * fmt, VkR
 	const bool upperLeft = tess && ( r.red & 16 ) != 0;
 	std::string key = std::to_string( reinterpret_cast<std::uintptr_t>( pass ) ) + "x" + std::to_string( samples ) + " "
 		+ std::to_string( int( upperLeft ) ) + " ";
-	VkVertexInputBindingDescription vb[WwVkPresent::kWaterAttribs] = {};
-	VkVertexInputAttributeDescription va[WwVkPresent::kWaterAttribs] = {};
+	VkVertexInputBindingDescription vb[WwVkPresent::kWaterAttribs + 1] = {};
+	VkVertexInputAttributeDescription va[WwVkPresent::kWaterAttribs + 1] = {};
 	for ( int i = 0; i < WwVkPresent::kWaterAttribs; i++ ) {
 		const WwVkPresent::WaterAttrib & a = r.attr[i];
 		vb[i].binding = std::uint32_t( i );
@@ -558,6 +598,9 @@ VkPipeline waterPipe( const WwVkPresent::WaterRun & r, const VkFormat * fmt, VkR
 		va[i].offset = 0;
 		key += std::to_string( int( fmt[i] ) ) + "/" + std::to_string( vb[i].stride ) + " ";
 	}
+	// Wave 151A: boneWeights[1] occupies SPIR-V location 6 (reads zero vec4 from stride-0 host binding)
+	vb[WwVkPresent::kWaterAttribs] = { std::uint32_t( WwVkPresent::kWaterAttribs ), 0u, VK_VERTEX_INPUT_RATE_VERTEX };
+	va[WwVkPresent::kWaterAttribs] = { 6u, std::uint32_t( WwVkPresent::kWaterAttribs ), VK_FORMAT_R32G32B32A32_SFLOAT, 0u };
 	const bool flip = ( r.red & 4 ) != 0;
 	const bool ccw = ( r.frontFace != 0x0900 ) != flip;  // GL_CW 0x0900
 	const VkCullModeFlags cull = !r.cullOn ? VK_CULL_MODE_NONE : r.cullFace == 0x0404 ? VK_CULL_MODE_FRONT_BIT
@@ -579,9 +622,9 @@ VkPipeline waterPipe( const WwVkPresent::WaterRun & r, const VkFormat * fmt, VkR
 		st[s].pName = "main";
 	}
 	VkPipelineVertexInputStateCreateInfo vi { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-	vi.vertexBindingDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs );
+	vi.vertexBindingDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs + 1 );
 	vi.pVertexBindingDescriptions = vb;
-	vi.vertexAttributeDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs );
+	vi.vertexAttributeDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs + 1 );
 	vi.pVertexAttributeDescriptions = va;
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = tess ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -729,8 +772,8 @@ struct WaterDraw
 	PFN_vkCmdDrawIndexed drawIndexed = nullptr;  // not in the device table (Vk): loaded here
 	// this run's record (written before the hand)
 	VkPipeline pipe = VK_NULL_HANDLE;
-	VkBuffer vb[WwVkPresent::kWaterAttribs] = {};
-	VkDeviceSize vbOff[WwVkPresent::kWaterAttribs] = {};
+	VkBuffer vb[WwVkPresent::kWaterAttribs + 1] = {};
+	VkDeviceSize vbOff[WwVkPresent::kWaterAttribs + 1] = {};
 	VkDeviceSize ibOff = 0;
 	std::uint32_t count = 0, first = 0;
 	std::int32_t baseVertex = 0;
@@ -754,8 +797,8 @@ struct WaterDraw
 	{
 		VkPipeline pipe = VK_NULL_HANDLE;
 		VkDescriptorSet set = VK_NULL_HANDLE;
-		VkBuffer vb[WwVkPresent::kWaterAttribs] = {};
-		VkDeviceSize vbOff[WwVkPresent::kWaterAttribs] = {};
+		VkBuffer vb[WwVkPresent::kWaterAttribs + 1] = {};
+		VkDeviceSize vbOff[WwVkPresent::kWaterAttribs + 1] = {};
 		VkDeviceSize ibOff = 0;
 		std::uint32_t count = 0, first = 0;
 		std::int32_t baseVertex = 0;
@@ -1114,8 +1157,8 @@ VkPipeline waterPipe( WaterDraw & D, const TwinSpec & P, const WwVkPresent::Wate
 		D.pipeSamples = F.airSamples;
 	}
 	std::string key = std::to_string( reinterpret_cast<std::uintptr_t>( pass ) ) + "x" + std::to_string( samples ) + " ";
-	VkVertexInputBindingDescription vb[WwVkPresent::kWaterAttribs] = {};
-	VkVertexInputAttributeDescription va[WwVkPresent::kWaterAttribs] = {};
+	VkVertexInputBindingDescription vb[WwVkPresent::kWaterAttribs + 1] = {};
+	VkVertexInputAttributeDescription va[WwVkPresent::kWaterAttribs + 1] = {};
 	for ( int i = 0; i < WwVkPresent::kWaterAttribs; i++ ) {
 		const WwVkPresent::WaterAttrib & a = r.attr[i];
 		vb[i].binding = std::uint32_t( i );
@@ -1128,6 +1171,9 @@ VkPipeline waterPipe( WaterDraw & D, const TwinSpec & P, const WwVkPresent::Wate
 		va[i].offset = 0;
 		key += std::to_string( int( fmt[i] ) ) + "/" + std::to_string( vb[i].stride ) + ( vb[i].inputRate ? "i " : " " );
 	}
+	// Wave 151A: boneWeights[1] occupies SPIR-V location 6 (reads zero vec4 from stride-0 host binding)
+	vb[WwVkPresent::kWaterAttribs] = { std::uint32_t( WwVkPresent::kWaterAttribs ), 0u, VK_VERTEX_INPUT_RATE_VERTEX };
+	va[WwVkPresent::kWaterAttribs] = { 6u, std::uint32_t( WwVkPresent::kWaterAttribs ), VK_FORMAT_R32G32B32A32_SFLOAT, 0u };
 	// GL's polygon offset (rings): factor = slope, units = the constant (both in the depth format's units)
 	const bool bias = P.rings && r.polyOffset && ( r.polyFactor != 0.0f || r.polyUnits != 0.0f ) && !( r.red & 16 );
 	if ( bias )
@@ -1164,9 +1210,9 @@ VkPipeline waterPipe( WaterDraw & D, const TwinSpec & P, const WwVkPresent::Wate
 	st[1].module = D.ps;
 	st[1].pName = "main";
 	VkPipelineVertexInputStateCreateInfo vi { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-	vi.vertexBindingDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs );
+	vi.vertexBindingDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs + 1 );
 	vi.pVertexBindingDescriptions = vb;
-	vi.vertexAttributeDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs );
+	vi.vertexAttributeDescriptionCount = std::uint32_t( WwVkPresent::kWaterAttribs + 1 );
 	vi.pVertexAttributeDescriptions = va;
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1278,7 +1324,7 @@ bool ringsRecord( std::string & why )
 			v.vkCmdSetScissor( F.cmd, 0, 1, &e.sc );
 			v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e.pipe );
 			v.vkCmdBindDescriptorSets( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &e.set, 0, nullptr );
-			v.vkCmdBindVertexBuffers( F.cmd, 0, std::uint32_t( WwVkPresent::kWaterAttribs ), e.vb, e.vbOff );
+			v.vkCmdBindVertexBuffers( F.cmd, 0, std::uint32_t( WwVkPresent::kWaterAttribs + 1 ), e.vb, e.vbOff );
 			v.vkCmdBindIndexBuffer( F.cmd, D.geo.buf, e.ibOff, VK_INDEX_TYPE_UINT16 );
 			if ( e.cmds.empty() )
 				D.drawIndexed( F.cmd, e.count, 1, e.first, e.baseVertex, 0 );
@@ -1293,7 +1339,7 @@ bool ringsRecord( std::string & why )
 	v.vkCmdSetScissor( F.cmd, 0, 1, &D.sc );
 	v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.pipe );
 	v.vkCmdBindDescriptorSets( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &D.set, 0, nullptr );
-	v.vkCmdBindVertexBuffers( F.cmd, 0, std::uint32_t( WwVkPresent::kWaterAttribs ), D.vb, D.vbOff );
+	v.vkCmdBindVertexBuffers( F.cmd, 0, std::uint32_t( WwVkPresent::kWaterAttribs + 1 ), D.vb, D.vbOff );
 	v.vkCmdBindIndexBuffer( F.cmd, D.geo.buf, D.ibOff, VK_INDEX_TYPE_UINT16 );
 	if ( D.cmds.empty() )
 		D.drawIndexed( F.cmd, D.count, 1, D.first, D.baseVertex, 0 );
@@ -1346,7 +1392,7 @@ bool waterRecord( std::string & why )
 	v.vkCmdSetScissor( F.cmd, 0, 1, &D.sc );
 	v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.pipe );
 	v.vkCmdBindDescriptorSets( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.prog[D.cur].layout, 0, 1, &D.prog[D.cur].set, 0, nullptr );
-	v.vkCmdBindVertexBuffers( F.cmd, 0, std::uint32_t( WwVkPresent::kWaterAttribs ), D.vb, D.vbOff );
+	v.vkCmdBindVertexBuffers( F.cmd, 0, std::uint32_t( WwVkPresent::kWaterAttribs + 1 ), D.vb, D.vbOff );
 	v.vkCmdBindIndexBuffer( F.cmd, D.geo.buf, D.ibOff, VK_INDEX_TYPE_UINT16 );
 	D.drawIndexed( F.cmd, D.count, 1, D.first, D.baseVertex, 0 );
 	v.vkCmdEndRenderPass( F.cmd );
@@ -1363,12 +1409,18 @@ void waterDrop()
 	vk().vkDeviceWaitIdle( vk().dev );
 	if ( D.rayFb )
 		vk().vkDestroyFramebuffer( vk().dev, D.rayFb, nullptr );
+	if ( D.viewFb )
+		vk().vkDestroyFramebuffer( vk().dev, D.viewFb, nullptr );
 	if ( D.rayDsView )
 		vk().vkDestroyImageView( vk().dev, D.rayDsView, nullptr );
 	for ( auto & kv : D.rayPass )
 		vk().vkDestroyRenderPass( vk().dev, kv.second, nullptr );
+	for ( auto & kv : D.viewPass )
+		vk().vkDestroyRenderPass( vk().dev, kv.second, nullptr );
 	D.rayPass.clear();
+	D.viewPass.clear();
 	D.rayFb = VK_NULL_HANDLE;
+	D.viewFb = VK_NULL_HANDLE;
 	D.rayDsView = VK_NULL_HANDLE;
 	D.rayDsImg = VK_NULL_HANDLE;
 	csmBufFree( D.geo, gl().ok && D.geo.glCtx == gl().ctx );
@@ -1552,7 +1604,10 @@ bool waterRun( const WaterRun & r, std::string & why )
 	if ( const std::string no = waterDrawRefusal(); !no.empty() )
 		return refuse( no );
 	// lane VKWATER4: the water ray pass's shared target (RGBA32F + the depth twin, 1 sample), else the tone frame
+	// Wave 151A: in non-HDR native mode (!toneFrameIs(0u)), draw directly into the active view slot (RGBA8 + D24S8)
 	const bool ray = native ? ( r.rayDepthKey != 0 ) : ( r.rayDepth != 0 );
+	View & V = view();
+	const bool viewTarget = native && !ray && !toneFrameIs( 0u );
 	const Shared * rc = nullptr, * rd = nullptr;
 	if ( ray ) {
 		const std::uintptr_t ck = native ? r.colorKey : farSharedOf( r.color );
@@ -1564,6 +1619,11 @@ bool waterRun( const WaterRun & r, std::string & why )
 			return refuse( "the ray target is not a shared RGBA32F + depth-stencil twin, 1 sample" );
 		if ( rc->w != r.w || rc->h != r.h || rd->w != r.w || rd->h != r.h )
 			return refuse( "the water draw's size is not the ray target's" );
+	} else if ( viewTarget ) {
+		if ( V.cur < 0 || !V.slot[V.cur].colorView || !V.slot[V.cur].dsView )
+			return refuse( "non-HDR native water: active view slot has no color/depth view" );
+		if ( V.w != r.w || V.h != r.h )
+			return refuse( "the water draw's size is not the view slot's" );
 	} else {
 		if ( !toneFrameIs( native ? 0u : r.color ) || !T.colorView || !T.dsView )
 			return refuse( "the draw target is not the shared tone frame" );
@@ -1632,11 +1692,11 @@ bool waterRun( const WaterRun & r, std::string & why )
 		F.pending = false;
 	}
 	std::string w;
-	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || ( !ray && !fxPasses( samples, w ) ) || !waterStatic( w ) || !waterProgMake( r.variant, w ) )
+	const int samples = viewTarget ? std::max( V.samples, 1 ) : ( T.samples > 0 ? T.samples : std::max( F.airSamples, 1 ) );
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || ( !ray && !viewTarget && !fxPasses( samples, w ) ) || !waterStatic( w ) || !waterProgMake( r.variant, w ) )
 		return breakOff( w );
 	WaterProg & P = D.prog[r.variant];
-	if ( !ray && F.airSamples != T.samples )
+	if ( !ray && !viewTarget && F.airSamples != T.samples )
 		return breakOff( "the air's render pass is not at the frame's sample count" );
 	// the exported (or host-visible native) buffer: every distinct vertex buffer, the elements, the blocks; the host one: loose blocks, zeros
 	struct Part
@@ -1901,6 +1961,15 @@ bool waterRun( const WaterRun & r, std::string & why )
 			return breakOff( "the water draw's framebuffer over the ray target failed" );
 		D.recPass = rp;
 		D.recFb = D.rayFb;
+	} else if ( viewTarget ) {
+		const VkRenderPass vp = waterViewPass( V.samples, w );
+		if ( !vp )
+			return breakOff( w );
+		const VkImageView att[2] = { V.slot[V.cur].colorView, V.slot[V.cur].dsView };
+		if ( !fxFb( D.viewFb, vp, att, 2, V.w, V.h ) )
+			return breakOff( "the water draw's framebuffer over the view slot failed" );
+		D.recPass = vp;
+		D.recFb = D.viewFb;
 	} else {
 		const VkImageView att[2] = { T.colorView, T.dsView };
 		if ( !fxFb( F.fbAir, F.airPass, att, 2, T.w, T.h ) )
@@ -1911,7 +1980,7 @@ bool waterRun( const WaterRun & r, std::string & why )
 	D.recW = r.w;
 	D.recH = r.h;
 	D.cur = r.variant;
-	D.pipe = waterPipe( r, fmt, D.recPass, ray ? 1 : F.airSamples, w );
+	D.pipe = waterPipe( r, fmt, D.recPass, ray ? 1 : viewTarget ? std::max( V.samples, 1 ) : F.airSamples, w );
 	if ( !D.pipe )
 		return breakOff( w );
 	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
@@ -1928,6 +1997,8 @@ bool waterRun( const WaterRun & r, std::string & why )
 		D.vb[i] = r.attr[i].on ? D.geo.buf : D.host.buf;
 		D.vbOff[i] = r.attr[i].on ? vbAt[i] : kWaterConstAt + 16 * VkDeviceSize( i );
 	}
+	D.vb[kWaterAttribs] = D.host.buf;
+	D.vbOff[kWaterAttribs] = kWaterZeroAt;
 	D.ibOff = ibAt;
 	D.count = std::uint32_t( r.count );
 	D.first = std::uint32_t( r.idxOff / 2 );
@@ -2518,6 +2589,8 @@ static bool twinRun( WaterDraw & D, const TwinSpec & P, const WaterRun & r, std:
 		D.vb[i] = r.attr[i].on ? D.geo.buf : D.host.buf;
 		D.vbOff[i] = r.attr[i].on ? vbAt[i] : P.constAt + 16 * VkDeviceSize( i );
 	}
+	D.vb[kWaterAttribs] = D.host.buf;
+	D.vbOff[kWaterAttribs] = kWaterZeroAt;
 	D.ibOff = ibAt;
 	D.count = std::uint32_t( r.count );
 	D.first = std::uint32_t( r.idxOff / 2 );
@@ -3037,6 +3110,8 @@ static bool twinRunN( WaterDraw & D, const TwinSpec & P, const WaterRun * const 
 			e.vb[i] = r.attr[i].on ? D.geo.buf : D.host.buf;
 			e.vbOff[i] = r.attr[i].on ? at[size_t( d )].vb[i] : P.hostBytes * VkDeviceSize( ds ) + P.constAt + 16 * VkDeviceSize( i );
 		}
+		e.vb[kWaterAttribs] = D.host.buf;
+		e.vbOff[kWaterAttribs] = P.hostBytes * VkDeviceSize( ds ) + kWaterZeroAt;
 		e.ibOff = at[size_t( d )].ib;
 		e.count = std::uint32_t( r.count );
 		e.first = std::uint32_t( r.idxOff / 2 );

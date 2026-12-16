@@ -184,6 +184,7 @@ struct Slot
 	bool subExtSeen[SubCount] = {};
 	GLuint f0 = 0, f1 = 0;	// the whole frame
 	bool stamped = false;	// lane EMPTY240 R10-1: this frame took GPU stamps (and prints the pass line)
+	bool native = false;	// Wave 151A: Pure-Vulkan CPU-only slot (0 GL queries)
 	double cpu[Count] = {};
 	double wait[Count] = {};	// sync mode: the closing glFinish's wait (the GPU still working after the CPU issued it all)
 	qint64 calls[Count] = {}, ranges[Count] = {};
@@ -214,6 +215,7 @@ struct State
 	Slot ring[kSlots];
 	qint64 frame = 0;
 	bool inFrame = false;
+	bool nativeFrame = false;	// Wave 151A: open frame is Pure-Vulkan CPU-only (0 GL calls)
 	QElapsedTimer clock;
 	qint64 frameT0 = 0;
 	qint64 open[Count] = {};
@@ -397,33 +399,39 @@ void collect( Slot & sl )
 	}
 	double gpu[Count] = {};
 	GLuint64 samples[Count] = {}, prims[Count] = {}, frags[Count] = {};
-	for ( const Mark & m : sl.marks ) {
-		gpu[m.pass] += gpuMs( m.q0, m.q1 );
-		s.pool.push_back( m.q0 );
-		s.pool.push_back( m.q1 );
-		if ( m.qs ) {
-			GLuint64 v = 0;
-			s.gl->glGetQueryObjectui64v( m.qs, GL_QUERY_RESULT, &v );
-			samples[m.pass] += v;
-			s.gl->glGetQueryObjectui64v( m.qp, GL_QUERY_RESULT, &v );
-			prims[m.pass] += v;
-			s.cpool.push_back( m.qs );
-			s.cpool.push_back( m.qp );
-		}
-		if ( m.qf ) {
-			GLuint64 v = 0;
-			s.gl->glGetQueryObjectui64v( m.qf, GL_QUERY_RESULT, &v );
-			frags[m.pass] += v;
-			s.fpool.push_back( m.qf );
-		}
-	}
 	double sub[SubCount] = {};
 	bool subSeen[SubCount] = {};
-	for ( const Mark & m : sl.subs ) {
-		sub[m.pass] += gpuMs( m.q0, m.q1 );
-		subSeen[m.pass] = true;
-		s.pool.push_back( m.q0 );
-		s.pool.push_back( m.q1 );
+	double gpuFrame = 0.0;
+	if ( !sl.native ) {
+		for ( const Mark & m : sl.marks ) {
+			gpu[m.pass] += gpuMs( m.q0, m.q1 );
+			s.pool.push_back( m.q0 );
+			s.pool.push_back( m.q1 );
+			if ( m.qs ) {
+				GLuint64 v = 0;
+				s.gl->glGetQueryObjectui64v( m.qs, GL_QUERY_RESULT, &v );
+				samples[m.pass] += v;
+				s.gl->glGetQueryObjectui64v( m.qp, GL_QUERY_RESULT, &v );
+				prims[m.pass] += v;
+				s.cpool.push_back( m.qs );
+				s.cpool.push_back( m.qp );
+			}
+			if ( m.qf ) {
+				GLuint64 v = 0;
+				s.gl->glGetQueryObjectui64v( m.qf, GL_QUERY_RESULT, &v );
+				frags[m.pass] += v;
+				s.fpool.push_back( m.qf );
+			}
+		}
+		for ( const Mark & m : sl.subs ) {
+			sub[m.pass] += gpuMs( m.q0, m.q1 );
+			subSeen[m.pass] = true;
+			s.pool.push_back( m.q0 );
+			s.pool.push_back( m.q1 );
+		}
+		gpuFrame = gpuMs( sl.f0, sl.f1 );
+		s.pool.push_back( sl.f0 );
+		s.pool.push_back( sl.f1 );
 	}
 	sl.subs.clear();
 	for ( int k = 0; k < SubCount; k++ ) {	// lane VKFRAME1
@@ -434,9 +442,6 @@ void collect( Slot & sl )
 		sl.subExt[k] = 0.0;
 		sl.subExtSeen[k] = false;
 	}
-	const double gpuFrame = gpuMs( sl.f0, sl.f1 );
-	s.pool.push_back( sl.f0 );
-	s.pool.push_back( sl.f1 );
 	if ( s.lightLoop ) {	// lane TIMING1: the light loop's GPU ms = the lit frames' mean minus the unlit ones'
 		const int k = ( sl.frame & 1 ) ? 0 : 1;
 		const double v[5] = { gpu[Opaque], gpu[Sorted], gpu[Water], gpu[SsrDonor], gpuFrame };
@@ -512,6 +517,7 @@ void collect( Slot & sl )
 	for ( int p = 0; p < Count; p++ )
 		s.winGpu[p] += gpu[p];
 	sl.marks.clear();
+	sl.native = false;
 	sl.frame = -1;
 }
 
@@ -915,6 +921,8 @@ void watchPart( int sub, bool opening )
 
 void gpuWatchFrame( bool opening, quint64 frame )
 {
+	if ( WwVkPresent::viewIsNative() )
+		return;
 	Watch & w = watch();
 	if ( w.red )
 		return;
@@ -1068,32 +1076,41 @@ void frameBegin()
 	State & s = st();
 	if ( !s.on ) {
 		s.inFrame = false;
+		s.nativeFrame = false;
 		return;
 	}
-	QOpenGLContext * c = QOpenGLContext::currentContext();
-	if ( !c ) {
-		s.inFrame = false;
-		return;
-	}
-	if ( c != s.ctx ) {
-		// another context: the old one's queries are not ours to read here
-		s.ctx = c;
-		s.gl = QOpenGLVersionFunctionsFactory::get<QOpenGLFunctions_3_3_Core>( c );
-		s.pool.clear();
-		s.cpool.clear();
-		for ( Slot & sl : s.ring ) {
-			sl.marks.clear();
-			sl.subs.clear();
-			sl.frame = -1;
+	const bool vkNative = WwVkPresent::viewIsNative();
+	if ( !vkNative ) {
+		QOpenGLContext * c = QOpenGLContext::currentContext();
+		if ( !c ) {
+			s.inFrame = false;
+			s.nativeFrame = false;
+			return;
+		}
+		if ( c != s.ctx ) {
+			// another context: the old one's queries are not ours to read here
+			s.ctx = c;
+			s.gl = QOpenGLVersionFunctionsFactory::get<QOpenGLFunctions_3_3_Core>( c );
+			s.pool.clear();
+			s.cpool.clear();
+			for ( Slot & sl : s.ring ) {
+				sl.marks.clear();
+				sl.subs.clear();
+				sl.native = false;
+				sl.frame = -1;
+			}
+		}
+		if ( !s.gl ) {
+			s.inFrame = false;
+			s.nativeFrame = false;
+			return;
 		}
 	}
-	if ( !s.gl ) {
-		s.inFrame = false;
-		return;
-	}
 	Slot & sl = s.ring[s.frame % kSlots];
-	collect( sl );	// three frames old: finished
+	collect( sl );	// three frames old: finished (no-op for already-collected native slots)
 	sl.frame = s.frame;
+	sl.native = vkNative;
+	s.nativeFrame = vkNative;
 	for ( int p = 0; p < Count; p++ ) {
 		sl.cpu[p] = sl.wait[p] = 0.0;
 		sl.calls[p] = sl.ranges[p] = 0;
@@ -1107,14 +1124,23 @@ void frameBegin()
 		m = -1;
 	Sampler::start();
 	Sampler::pass = -1;
-	s.stamp = s.sampleRed || s.sync || s.census || s.lightLoop || s.frame % kStampEvery == 0
-		|| WwTelemetry::costDue( s.frame );	// lane EMPTY240 R10-1
-	sl.stamped = s.stamp;
-	sl.f0 = s.stamp ? query() : 0u;
-	sl.f1 = s.stamp ? query() : 0u;
-	sl.cache0 = cacheCounts();
-	if ( s.stamp )
-		s.gl->glQueryCounter( sl.f0, GL_TIMESTAMP );
+	if ( vkNative ) {
+		s.stamp = s.sampleRed || s.frame < 5 || s.frame % kStampEvery == 0
+			|| WwTelemetry::costDue( s.frame );
+		sl.stamped = s.stamp;
+		sl.f0 = 0u;
+		sl.f1 = 0u;
+		sl.cache0 = cacheCounts();
+	} else {
+		s.stamp = s.sampleRed || s.sync || s.census || s.lightLoop || s.frame % kStampEvery == 0
+			|| WwTelemetry::costDue( s.frame );	// lane EMPTY240 R10-1
+		sl.stamped = s.stamp;
+		sl.f0 = s.stamp ? query() : 0u;
+		sl.f1 = s.stamp ? query() : 0u;
+		sl.cache0 = cacheCounts();
+		if ( s.stamp )
+			s.gl->glQueryCounter( sl.f0, GL_TIMESTAMP );
+	}
 	s.frameT0 = nowNs();
 	s.inFrame = true;
 	s.gapT0 = s.frameT0;	// lane VKFRAME1 build 88
@@ -1134,21 +1160,23 @@ void begin( int pass )
 	Slot & sl = s.ring[s.frame % kSlots];
 	if ( pass < CullCamera )
 		gapClose( s );	// lane VKFRAME1 build 88
-	if ( s.sync && pass < CullCamera )
+	if ( !s.nativeFrame && s.sync && pass < CullCamera )
 		s.gl->glFinish();
 	s.open[pass] = nowNs();
 	if ( pass < CullCamera ) {
-		Mark m{ pass, s.stamp ? query() : 0u, s.stamp ? query() : 0u };	// lane EMPTY240 R10-1
-		if ( m.q0 )
-			s.gl->glQueryCounter( m.q0, GL_TIMESTAMP );
-		if ( s.census ) {	// top-level passes never nest (above), so one query of each target is open at a time
-			m.qs = cquery();
-			m.qp = cquery();
-			s.gl->glBeginQuery( GL_SAMPLES_PASSED, m.qs );
-			s.gl->glBeginQuery( GL_PRIMITIVES_GENERATED, m.qp );
-			if ( s.frags ) {
-				m.qf = fquery();
-				s.gl->glBeginQuery( kFragInv, m.qf );
+		Mark m{ pass, ( !s.nativeFrame && s.stamp ) ? query() : 0u, ( !s.nativeFrame && s.stamp ) ? query() : 0u };	// lane EMPTY240 R10-1
+		if ( !s.nativeFrame ) {
+			if ( m.q0 )
+				s.gl->glQueryCounter( m.q0, GL_TIMESTAMP );
+			if ( s.census ) {	// top-level passes never nest (above), so one query of each target is open at a time
+				m.qs = cquery();
+				m.qp = cquery();
+				s.gl->glBeginQuery( GL_SAMPLES_PASSED, m.qs );
+				s.gl->glBeginQuery( GL_PRIMITIVES_GENERATED, m.qp );
+				if ( s.frags ) {
+					m.qf = fquery();
+					s.gl->glBeginQuery( kFragInv, m.qf );
+				}
 			}
 		}
 		sl.marks.push_back( m );
@@ -1167,20 +1195,22 @@ void end( int pass )
 	if ( !s.inFrame || pass < 0 || pass >= Count || s.openMark[pass] < 0 )
 		return;
 	Slot & sl = s.ring[s.frame % kSlots];
-	if ( s.sync && pass < CullCamera ) {
+	if ( !s.nativeFrame && s.sync && pass < CullCamera ) {
 		const qint64 w0 = nowNs();
 		s.gl->glFinish();
 		sl.wait[pass] += double( nowNs() - w0 ) * 1e-6;
 	}
 	sl.cpu[pass] += double( nowNs() - s.open[pass] ) * 1e-6;
 	if ( pass < CullCamera ) {
-		if ( sl.marks[s.openMark[pass]].q1 )	// lane EMPTY240 R10-1
-			s.gl->glQueryCounter( sl.marks[s.openMark[pass]].q1, GL_TIMESTAMP );
-		if ( sl.marks[s.openMark[pass]].qs ) {
-			s.gl->glEndQuery( GL_SAMPLES_PASSED );
-			s.gl->glEndQuery( GL_PRIMITIVES_GENERATED );
-			if ( sl.marks[s.openMark[pass]].qf )
-				s.gl->glEndQuery( kFragInv );
+		if ( !s.nativeFrame ) {
+			if ( sl.marks[s.openMark[pass]].q1 )	// lane EMPTY240 R10-1
+				s.gl->glQueryCounter( sl.marks[s.openMark[pass]].q1, GL_TIMESTAMP );
+			if ( sl.marks[s.openMark[pass]].qs ) {
+				s.gl->glEndQuery( GL_SAMPLES_PASSED );
+				s.gl->glEndQuery( GL_PRIMITIVES_GENERATED );
+				if ( sl.marks[s.openMark[pass]].qf )
+					s.gl->glEndQuery( kFragInv );
+			}
 		}
 		for ( size_t k = s.stack.size(); k-- > 0; )
 			if ( s.stack[k] == pass ) {
@@ -1263,7 +1293,7 @@ void subBegin( int sub )
 {
 	watchPart( sub, true );	// lane EMPTY240 R5-1
 	State & s = st();
-	if ( !s.inFrame || !s.stamp || sub < 0 || sub >= SubCount || s.openSub[sub] >= 0 )	// lane EMPTY240 R10-1: !stamp
+	if ( !s.inFrame || s.nativeFrame || !s.stamp || sub < 0 || sub >= SubCount || s.openSub[sub] >= 0 )	// lane EMPTY240 R10-1: !stamp
 		return;
 	Slot & sl = s.ring[s.frame % kSlots];
 	Mark m{ sub, query(), query() };
@@ -1276,7 +1306,7 @@ void subEnd( int sub )
 {
 	watchPart( sub, false );	// lane EMPTY240 R5-1
 	State & s = st();
-	if ( !s.inFrame || sub < 0 || sub >= SubCount || s.openSub[sub] < 0 )
+	if ( !s.inFrame || s.nativeFrame || sub < 0 || sub >= SubCount || s.openSub[sub] < 0 )
 		return;
 	s.gl->glQueryCounter( s.ring[s.frame % kSlots].subs[s.openSub[sub]].q1, GL_TIMESTAMP );
 	s.openSub[sub] = -1;
@@ -1317,8 +1347,10 @@ void frameEnd()
 	gapClose( s );	// lane VKFRAME1 build 88: the last pass to the frame's end
 	s.gapFrames++;
 	s.inFrame = false;
+	const bool wasNative = s.nativeFrame;
+	s.nativeFrame = false;
 	Sampler::pass = -2;
-	if ( sl.stamped )	// lane EMPTY240 R10-1
+	if ( !wasNative && sl.stamped )	// lane EMPTY240 R10-1
 		s.gl->glQueryCounter( sl.f1, GL_TIMESTAMP );
 	sl.cpuFrame = double( nowNs() - s.frameT0 ) * 1e-6;
 	for ( int p = 0; p < CullCamera; p++ )	// the CPU-only rows after it sit inside the passes
@@ -1335,8 +1367,13 @@ void frameEnd()
 		qint64 wm = 0;
 		memory( sl.privMb, wm );
 	}
-	// the frame two before this one: its queries are finished (or about to be)
-	collect( s.ring[( s.frame + 1 ) % kSlots] );
+	if ( wasNative ) {
+		// Pure-Vulkan CPU-only: no GL queries pending, collect immediately for stderr log + overlay
+		collect( sl );
+	} else {
+		// the frame two before this one: its queries are finished (or about to be)
+		collect( s.ring[( s.frame + 1 ) % kSlots] );
+	}
 	s.frame++;
 
 	const qint64 now = nowNs();
@@ -1439,6 +1476,8 @@ qint64 videoMemoryMb( qint64 * usedMb )
 {
 	if ( usedMb )
 		*usedMb = 0;
+	if ( WwVkPresent::viewIsNative() )
+		return 0;
 	QOpenGLContext * c = QOpenGLContext::currentContext();
 	if ( !c )
 		return 0;
