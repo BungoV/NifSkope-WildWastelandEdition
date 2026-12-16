@@ -18,7 +18,7 @@
 // here as well as there against src/Effects/FirstPersonDepthDomain.h.
 static const float F4FS_SSS_VIEWMODEL_DEPTH_MAX = 0.01f;
 static const float F4FS_SSS_FIRST_PERSON_DEPTH_MIN = 1.0e-6f;
-static const float F4FS_SSS_SKY_DEPTH = 0.99999f;
+static const float F4FS_SSS_SKY_DEPTH = 1.0e-6f;
 static const float F4FS_SSS_DEPTH_WINDOW_EPSILON = 1.0e-6f;
 
 // S44. The far tier's half of the first-person band lever, same define, same
@@ -66,9 +66,9 @@ bool F4FSFarDecodeDomainDepth(float rawDepth, uint depthDomain, out float domain
     if (depthDomain == 0u) {
         domainDepth = rawDepth;
 #if F4FS_SSS_FP_BAND_OCCLUDERS
-        return rawDepth > F4FS_SSS_FIRST_PERSON_DEPTH_MIN && rawDepth < F4FS_SSS_SKY_DEPTH;
+        return rawDepth > F4FS_SSS_SKY_DEPTH;
 #else
-        return rawDepth > F4FS_SSS_VIEWMODEL_DEPTH_MAX && rawDepth < F4FS_SSS_SKY_DEPTH;
+        return rawDepth > F4FS_SSS_SKY_DEPTH;
 #endif
     }
 

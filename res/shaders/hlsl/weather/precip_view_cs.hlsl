@@ -317,7 +317,7 @@ void main( uint3 id : SV_DispatchThreadID )
 	precise float4 cc = cc2 + pcProj[3];
 	precise float2 ndc = mad( cc.xy / cc.w, 0.5, 0.5 );
 	precise float2 win = mad( ndc, pcViewport.zw, pcViewport.xy );
-	pcFragCoord = float4( win, cc.z / cc.w * 0.5 + 0.5, 1.0 / cc.w );
+	pcFragCoord = float4( win, cc.z / cc.w, 1.0 / cc.w );
 	float pk = rcp( k );
 	pcDPx = float3( pk, 0.0, 0.0 );
 	pcDPy = float3( 0.0, pk, 0.0 );

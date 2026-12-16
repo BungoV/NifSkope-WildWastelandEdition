@@ -116,8 +116,8 @@ struct DirectDraw
 	bool twoSided = false;
 	bool depthTest = true;
 	bool depthWrite = true;
-	std::uint32_t depthFunc = 3;         // VkCompareOp (3 = VK_COMPARE_OP_LESS_OR_EQUAL)
-	bool depthBias = false;              // depthBiasConstantFactor = -1.0f, depthBiasSlopeFactor = -1.0f
+	std::uint32_t depthFunc = 6;         // VkCompareOp (6 = VK_COMPARE_OP_GREATER_OR_EQUAL, Reverse-Z)
+	bool depthBias = false;              // depthBiasConstantFactor = +1.0f, depthBiasSlopeFactor = +1.0f (Reverse-Z)
 	bool stencilTest = false;
 	std::uint32_t stencilRef = 0;        // Cell View: 0x01 opaque, 0x02 translucent/water, 0x04 fog-bloom
 	std::uint32_t stencilWriteMask = 0;

@@ -41,8 +41,8 @@ void vert_main()
 			for ( int x = -2; x <= 2; x++ ) {
 				int2 p = clamp( c + int2( x, y ) * 2, (int2)( 0 ), hi );
 				float d = flareDepth.Load( int3(p, 0) ).r;
-				float sceneW = flareProj[3][2] / ( flareProj[2][2] + ( 2.0 * d - 1.0 ) );
-				n += ( or( d >= 1.0, sceneW + flareSlack >= vertexLight.z ) ) ? 1.0 : 0.0;
+				float sceneW = flareProj[3][2] / max( flareProj[2][2] + d, 1e-7 );
+				n += ( or( d <= 1e-6, sceneW + flareSlack >= vertexLight.z ) ) ? 1.0 : 0.0;
 			}
 		}
 		seen = n / 25.0;

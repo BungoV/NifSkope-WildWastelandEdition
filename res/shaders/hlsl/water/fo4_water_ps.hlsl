@@ -477,8 +477,8 @@ void frag_main()
 		}
 	} else if ( waterHaveDepth ) {
 		float dz = waterDepth.Load( int3(px, 0) ).r;
-		if ( dz < 1.0 ) {
-			float sceneW = projectionMatrix[3][2] / ( projectionMatrix[2][2] + ( 2.0 * dz - 1.0 ) );
+		if ( dz > 1e-6 ) {
+			float sceneW = projectionMatrix[3][2] / max( projectionMatrix[2][2] + dz, 1e-7 );
 			float fragW = 1.0 / gl_FragCoord.w;
 			float3 S = cellWorldPos( posView * ( sceneW / max( fragW, 1e-6 ) ) );
 			vert = abs( P.z - S.z );
@@ -722,14 +722,14 @@ void frag_main()
 		refr = depthFog( refr, along, vert );
 #endif
 		float2 ndc = ( float2( opx ) + 0.5 ) / float2( size ) * 2.0 - 1.0;
-		float odz = waterHaveDepth ? waterDepth.Load( int3(opx, 0) ).r : 1.0;
+		float odz = waterHaveDepth ? waterDepth.Load( int3(opx, 0) ).r : 0.0;
 		float4x4 iP = wwInverse( projectionMatrix );
-		float4 h = mul(float4( ndc, 2.0 * min( odz, 0.999999 ) - 1.0, 1.0 ), iP);
+		float4 h = mul(float4( ndc, max( odz, 1e-6 ), 1.0 ), iP);
 		float3 Sv = h.xyz / h.w;
 		float3 Sw = cellWorldPos( Sv );
 		float3 dW = normalize( Sw - eye );
 		float t = abs( dW.z ) > 1e-6 ? ( P.z - eye.z ) / dW.z : -1.0;
-		bool sceneAt = odz < 1.0;
+		bool sceneAt = odz > 1e-6;
 		if ( t > 0.0 && ( or( !sceneAt, t < length( Sw - eye ) ) ) ) {
 			float3 Wp = eye + dW * t;
 			offAlong = sceneAt ? length( Sw - Wp ) : 1e9;

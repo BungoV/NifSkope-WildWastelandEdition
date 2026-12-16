@@ -142,7 +142,7 @@ bool adStatic( std::string & why )
 	}
 	// the render pass: att0 target R32F, att1 selfId R32F, att2 the opaque D24S8 (depth and stencil read and kept)
 	VkAttachmentDescription at[3] {};
-	const VkFormat fmts[3] = { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT };
+	const VkFormat fmts[3] = { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, activeDsFormat() };
 	for ( int i = 0; i < 3; i++ ) {
 		at[i].format = fmts[i];
 		at[i].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -225,7 +225,7 @@ bool adPipe( int p, std::string & why )
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -242,7 +242,7 @@ bool adPipe( int p, std::string & why )
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = mask ? VK_TRUE : VK_FALSE;
 	ds.depthWriteEnable = VK_FALSE;
-	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 	ds.stencilTestEnable = VK_TRUE;
 	VkStencilOpState so {};
 	so.reference = 0x80;
@@ -423,8 +423,8 @@ bool adWork( std::string & why )
 			v.vkCmdBindPipeline( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.pipe[j.pipe] );
 			v.vkCmdSetViewport( S.cmd, 0, 1, &vp );
 			v.vkCmdSetScissor( S.cmd, 0, 1, &sc );
-			if ( j.pipe == 0 )  // glPolygonOffset( -1, -4 ): factor = slope, units = constant
-				v.vkCmdSetDepthBias( S.cmd, -4.0f, 0.0f, -1.0f );
+			if ( j.pipe == 0 )  // Reverse-Z: sign-flipped polygon offset (+1, +4)
+				v.vkCmdSetDepthBias( S.cmd, 4.0f, 0.0f, 1.0f );
 			bound = j.pipe;
 		}
 		v.vkCmdBindVertexBuffers( S.cmd, 0, 1, &S.geo.buf, &j.geoOff );
@@ -510,7 +510,7 @@ bool aoDecalRun( const AoDecalRun & r, std::string & why )
 	if ( !tg || !tg->view || ( !native && !tg->tex ) || tg->fmt != VK_FORMAT_R32_SFLOAT
 		|| !id || !id->view || ( !native && !id->tex ) || id->fmt != VK_FORMAT_R32_SFLOAT )
 		return refuse( "the decal target / selfId are not shared R32F" );
-	if ( !dsT || !dsT->attView || ( !native && !dsT->tex ) || dsT->fmt != VK_FORMAT_D24_UNORM_S8_UINT )
+	if ( !dsT || !dsT->attView || ( !native && !dsT->tex ) || dsT->fmt != activeDsFormat() )
 		return refuse( "the opaque depth is not a shared D24S8" );
 	if ( tg->w != r.w || tg->h != r.h || id->w != r.w || id->h != r.h || dsT->w != r.w || dsT->h != r.h || tg->samples != 1
 		|| dsT->samples != 1 || tg->type != 0 || id->type != 0 || dsT->type != 0 )

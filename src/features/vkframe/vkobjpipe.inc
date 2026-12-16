@@ -810,7 +810,7 @@ bool objBlPipe( int twin, const std::uint32_t * vs, std::size_t vsN, const std::
 	ia.topology = target.strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	// GL's clip z as the prepass takes it (objPipe), GL's CCW front = Vulkan's CW with no y flip
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = v.clipControl ? &cc : nullptr;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -824,7 +824,7 @@ bool objBlPipe( int twin, const std::uint32_t * vs, std::size_t vsN, const std::
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = target.depth ? VK_TRUE : VK_FALSE;
 	ds.depthWriteEnable = target.depth && target.depthWrite ? VK_TRUE : VK_FALSE;
-	ds.depthCompareOp = VkCompareOp( target.depthOp );
+	ds.depthCompareOp = reverseZCompareOp( VkCompareOp( target.depthOp ) );
 	if ( target.stencil.on ) {  // lane VKOBJ4 open item 3: GL's front is the pipeline's front (CLOCKWISE above, the flip)
 		const ObjBlStencil & sg = target.stencil;
 		ds.stencilTestEnable = VK_TRUE;

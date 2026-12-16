@@ -219,7 +219,7 @@ bool taPipe( VkFormat dsFmt, std::string & why )
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;  // GL's clip z in [-w, w]
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -229,14 +229,14 @@ bool taPipe( VkFormat dsFmt, std::string & why )
 	rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
 	rs.lineWidth = 1.0f;
 	rs.depthBiasEnable = VK_TRUE;  // glPolygonOffset( -1, -4 ): factor = slope, units = the constant
-	rs.depthBiasSlopeFactor = -1.0f;
-	rs.depthBiasConstantFactor = -4.0f;
+	rs.depthBiasSlopeFactor = 1.0f;
+	rs.depthBiasConstantFactor = 4.0f;
 	VkPipelineMultisampleStateCreateInfo ms { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = VK_FALSE;
-	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 	VkPipelineColorBlendAttachmentState cb[2] = {};
 	cb[1].blendEnable = VK_TRUE;
 	cb[1].srcColorBlendFactor = cb[1].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;

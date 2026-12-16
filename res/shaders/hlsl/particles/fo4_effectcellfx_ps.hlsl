@@ -381,7 +381,7 @@ float cellFxFade()
 		return 1.0;
 	float d = fxDepth.Load( int3(int2( gl_FragCoord.xy ) - viewportDimensions.xy, 0) ).r;
 	// view depth from the projection: w = B / (A + z_ndc)
-	float sceneW = projectionMatrix[3][2] / ( projectionMatrix[2][2] + ( 2.0 * d - 1.0 ) );
+	float sceneW = projectionMatrix[3][2] / max( projectionMatrix[2][2] + d, 1e-7 );
 	float k = fxDistScale / fxSoftDepth;
 	float fragW = 1.0 / gl_FragCoord.w;
 	float soft = clamp( ( sceneW - fragW ) * k, 0.0, 1.0 );
@@ -486,7 +486,7 @@ float3 vpCardSlab()
 {
 	int2 px = vpDumpScale.x > 0.0 ? int2( gl_FragCoord.xy * vpDumpScale ) : int2( gl_FragCoord.xy ) - viewportDimensions.xy;
 	float d = fxDepth.Load( int3(px, 0) ).r;
-	float sceneW = projectionMatrix[3][2] / ( projectionMatrix[2][2] + ( 2.0 * d - 1.0 ) );
+	float sceneW = projectionMatrix[3][2] / max( projectionMatrix[2][2] + d, 1e-7 );
 	return float3( sceneW, 1.0 / gl_FragCoord.w, max( fxSoftDepth, 1.0 ) / max( fxDistScale, 1e-6 ) );
 }
 

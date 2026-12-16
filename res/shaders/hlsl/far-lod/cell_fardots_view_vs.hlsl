@@ -72,6 +72,6 @@ VsOut main(VsIn i)
     precise float2 cw = ((c.xy * (vp * 0.5f)) * rw) + (float2(dotViewport.xy) + vp * 0.5f);
     float2 q = round(cw * 256.0f) / 256.0f + float2(corner.x - 0.5f, 0.5f - corner.y) * size;
     o.wwPointCoord = corner;
-    o.pos = float4(((q - float2(dotViewport.xy)) / vp * 2.0f - 1.0f) * c.w, (c.z + c.w) * 0.5f, c.w);
+    o.pos = float4(((q - float2(dotViewport.xy)) / vp * 2.0f - 1.0f) * c.w, c.z, c.w);
     return o;
 }

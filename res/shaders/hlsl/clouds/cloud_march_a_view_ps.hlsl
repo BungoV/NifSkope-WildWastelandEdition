@@ -522,10 +522,10 @@ void frag_main()
     if (cvSceneZ.w > 0.5f)
     {
         float z_1 = cvScene.Sample(_cvScene_sampler, (q + 0.5f.xx) / cvHistSize).x;
-        if (z_1 < 1.0f)
+        if (z_1 > 1e-6f)
         {
             float3 v = float3((ndc.x + cvProj.z) / cvProj.x, (ndc.y + cvProj.w) / cvProj.y, -1.0f);
-            tScene = ((length(v) * cvSceneZ.y) / (((2.0f * z_1) - 1.0f) + cvSceneZ.x)) * cvSceneZ.z;
+            tScene = ((length(v) * cvSceneZ.y) / max(z_1 + cvSceneZ.x, 1e-7f)) * cvSceneZ.z;
             t1 = min(t1, tScene);
         }
     }

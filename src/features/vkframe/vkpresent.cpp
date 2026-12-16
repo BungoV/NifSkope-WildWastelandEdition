@@ -350,8 +350,20 @@ struct Vk
 	std::uint32_t blImageCap = 0, blSamplerCap = 0;
 	float maxAniso = 1.0f;
 	bool tess = false;  // lane VKWATER2: tessellationShader (the water's fo4_waterlookd / dp twin)
+	VkFormat nativeDsFmt = VK_FORMAT_D24_UNORM_S8_UINT;  // Reverse-Z: D32_SFLOAT_S8_UINT when supported, else D24_UNORM_S8_UINT
 };
 #undef VKP
+
+inline VkCompareOp reverseZCompareOp( VkCompareOp op )
+{
+	switch ( op ) {
+	case VK_COMPARE_OP_LESS:             return VK_COMPARE_OP_GREATER;
+	case VK_COMPARE_OP_LESS_OR_EQUAL:    return VK_COMPARE_OP_GREATER_OR_EQUAL;
+	case VK_COMPARE_OP_GREATER:          return VK_COMPARE_OP_LESS;
+	case VK_COMPARE_OP_GREATER_OR_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+	default:                             return op;
+	}
+}
 
 /* build 87: with 3 slots GL's queue waited (vkDone) on the present of 3 frames back, and the frame cap fence then
  * waited 0.72 ms on that GL work. 5 slots, and GL no longer waits on Vulkan at all: the drawing thread checks the slot's
@@ -787,6 +799,13 @@ bool makeDevice( std::string & why, bool headless = false, bool wantAsync = true
 		v.vkGetPhysicalDeviceProperties2( v.phys, &pp );
 		v.maxAniso = pp.properties.limits.maxSamplerAnisotropy;
 		v.tsPeriod = pp.properties.limits.timestampComputeAndGraphics ? pp.properties.limits.timestampPeriod : 0.0f;
+		{
+			VkFormatProperties dsFp {};
+			v.vkGetPhysicalDeviceFormatProperties( v.phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &dsFp );
+			const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+			v.nativeDsFmt = ( ( dsFp.optimalTilingFeatures & need ) == need )
+				? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D24_UNORM_S8_UINT;
+		}
 		if ( pp.properties.apiVersion >= VK_API_VERSION_1_2 && v.vkGetPhysicalDeviceFeatures2 ) {
 			VkPhysicalDeviceVulkan12Features v12Q { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 			VkPhysicalDeviceShaderDrawParametersFeatures sdpQ { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES };
@@ -2256,13 +2275,13 @@ bool makeViewNative( int w, int h, int samples, std::string & why )
 	V.fbo = 0;
 	for ( ViewSlot & s : V.slot ) {
 		if ( !makeImageNative( s.color, s.colorMem, VK_FORMAT_R8G8B8A8_UNORM, samples, w, h, false, V.mb, why )
-			|| !makeImageNative( s.ds, s.dsMem, VK_FORMAT_D24_UNORM_S8_UINT, samples, w, h, true, V.mb, why ) ) {
+			|| !makeImageNative( s.ds, s.dsMem, v.nativeDsFmt, samples, w, h, true, V.mb, why ) ) {
 			dropView( false );
 			return false;
 		}
 		s.colorView = imageView( s.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
-		s.dsView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
-		s.depthView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
+		s.dsView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+		s.depthView = imageView( s.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_DEPTH_BIT );
 		if ( !s.colorView || !s.dsView || !s.depthView ) {
 			why = "vkCreateImageView (native view slot) failed";
 			dropView( false );
@@ -2297,8 +2316,8 @@ bool makeViewNative( int w, int h, int samples, std::string & why )
 		sd.w = w;
 		sd.h = h;
 		sd.samples = samples;
-		sd.glFmt = kDepth24Stencil8;
-		sd.fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+		sd.glFmt = ( v.nativeDsFmt == VK_FORMAT_D32_SFLOAT_S8_UINT ) ? kDepth32fS8 : kDepth24Stencil8;
+		sd.fmt = v.nativeDsFmt;
 		shareds()[reinterpret_cast<std::uintptr_t>( &s.ds )] = sd;
 	}
 	sharedGen()++;
@@ -3102,14 +3121,20 @@ void toneShare( bool on )
 			s.w = T.w;
 			s.h = T.h;
 			s.samples = T.samples;
-			s.glFmt = i ? kDepth24Stencil8 : kRgba16f;
-			s.fmt = i ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_R16G16B16A16_SFLOAT;
+			const VkFormat dsFmt = T.native ? vk().nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT;
+			s.glFmt = i ? ( dsFmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? kDepth32fS8 : kDepth24Stencil8 ) : kRgba16f;
+			s.fmt = i ? dsFmt : VK_FORMAT_R16G16B16A16_SFLOAT;
 			shareds()[keys[i]] = s;
 		}
 		moved = true;
 	}
 	if ( moved )
 		sharedGen()++;
+}
+
+inline VkFormat activeDsFormat()
+{
+	return ( view().native || tone().native ) ? vk().nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT;
 }
 
 // the shared frame goes (GL alive: its textures and memory objects too); the caller waited the device
@@ -3375,7 +3400,7 @@ bool tonePipes( int samples, std::string & why )
 	const VkSampleCountFlagBits sc = VkSampleCountFlagBits( samples );
 	VkAttachmentDescription at[2] = {};
 	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	at[1].format = activeDsFormat();
 	for ( VkAttachmentDescription & a : at ) {
 		a.samples = sc;
 		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -3421,9 +3446,9 @@ bool tonePipes( int samples, std::string & why )
 	ms.minSampleShading = 1.0f;
 	VkPipelineDepthStencilStateCreateInfo dss[3] = { { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO },
 		{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO }, { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO } };
-	dss[1].depthTestEnable = dss[2].depthTestEnable = VK_TRUE;  // never written: the quad at the far plane only tests
-	dss[1].depthCompareOp = VK_COMPARE_OP_GREATER;
-	dss[2].depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	dss[1].depthTestEnable = dss[2].depthTestEnable = VK_TRUE;  // never written: the quad at the far plane (z = 0 in Reverse-Z) only tests
+	dss[1].depthCompareOp = VK_COMPARE_OP_LESS;
+	dss[2].depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 	VkPipelineColorBlendAttachmentState cb[3] = {};
 	cb[0].colorWriteMask = cb[1].colorWriteMask = cb[2].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
 		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -3484,7 +3509,7 @@ bool toneFbs( std::string & why )
 	toneFbsDrop();
 	for ( int k = 0; k < kViewSlots; k++ ) {
 		T.vColor[k] = imageView( V.slot[k].color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
-		T.vDs[k] = imageView( V.slot[k].ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT,
+		T.vDs[k] = imageView( V.slot[k].ds, VK_IMAGE_VIEW_TYPE_2D, V.native ? v.nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT,
 			VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
 		const VkImageView att[2] = { T.vColor[k], T.vDs[k] };
 		VkFramebufferCreateInfo fci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
@@ -5177,14 +5202,14 @@ bool toneFrameNative( int w, int h, int samples, std::string & why )
 	T.native = true;
 	T.glCtx = nullptr;
 	if ( !makeImageNative( T.color, T.colorMem, VK_FORMAT_R16G16B16A16_SFLOAT, samples, w, h, false, T.frameMb, why )
-		|| !makeImageNative( T.ds, T.dsMem, VK_FORMAT_D24_UNORM_S8_UINT, samples, w, h, true, T.frameMb, why ) ) {
+		|| !makeImageNative( T.ds, T.dsMem, v.nativeDsFmt, samples, w, h, true, T.frameMb, why ) ) {
 		toneFrameFree( false );
 		return false;
 	}
 	T.colorView = imageView( T.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT );
-	T.stencilView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT );
-	T.dsView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
-	T.depthView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
+	T.stencilView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_STENCIL_BIT );
+	T.dsView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+	T.depthView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_DEPTH_BIT );
 	if ( !T.colorView || !T.stencilView || !T.dsView || !T.depthView ) {
 		why = "native toneFrame views failed";
 		toneFrameFree( false );
@@ -5237,7 +5262,8 @@ bool toneFrameClearNative( const float rgba[4], float depth, std::uint32_t stenc
 			std::memcpy( cc.float32, rgba, 16 );
 		const VkImageSubresourceRange cr { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		v.vkCmdClearColorImage( cmd, T.color, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &cr );
-		const VkClearDepthStencilValue ds { depth, stencil };
+		const float revDepth = ( depth == 1.0f ) ? 0.0f : depth;
+		const VkClearDepthStencilValue ds { revDepth, stencil };
 		const VkImageSubresourceRange dr { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 };
 		v.vkCmdClearDepthStencilImage( cmd, T.ds, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &dr );
 		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -5410,7 +5436,9 @@ bool sharedTargetNative( std::uintptr_t key, int type, int w, int h, int d, unsi
 	if ( w < 1 || h < 1 || type < 0 || type > 4 || ( ( type == 3 || type == 4 ) && w != h ) )
 		return fail( "a native shared target of size " + std::to_string( w ) + "x" + std::to_string( h ) + " type " + std::to_string( type ) );
 	bool depth = false;
-	const VkFormat fmt = vkFormatOf( GLenum( glFmt ), depth );
+	VkFormat fmt = vkFormatOf( GLenum( glFmt ), depth );
+	if ( fmt == VK_FORMAT_D24_UNORM_S8_UINT )
+		fmt = v.nativeDsFmt;
 	if ( fmt == VK_FORMAT_UNDEFINED )
 		return fail( "GL format " + std::to_string( glFmt ) + " has no native shared target" );
 	d = type == 0 ? 1 : type == 4 ? 6 : std::max( d, 1 );
@@ -5716,7 +5744,7 @@ bool sharedClearNative( std::uintptr_t key, const float rgba[4], std::string & w
 		if ( isDepth ) {
 			const VkImageAspectFlags asp = vkFormatHasStencil( s->fmt )
 				? VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT );
-			const VkClearDepthStencilValue ds { rgba ? rgba[0] : 1.0f, rgba ? std::uint32_t( rgba[1] ) : 0u };
+			const VkClearDepthStencilValue ds { rgba ? rgba[0] : 0.0f, rgba ? std::uint32_t( rgba[1] ) : 0u };
 			const VkImageSubresourceRange r { asp, 0, std::uint32_t( std::max( s->levels, 1 ) ), 0, layers };
 			v.vkCmdClearDepthStencilImage( cmd, s->img, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &r );
 		} else {
@@ -5758,7 +5786,7 @@ bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int ds
 			ViewSlot & vs = V.slot[V.cur];
 			out.img = depthAspect ? vs.ds : vs.color;
 			out.attView = depthAspect ? vs.dsView : vs.colorView;
-			out.fmt = depthAspect ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+			out.fmt = depthAspect ? ( V.native ? v.nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT ) : VK_FORMAT_R8G8B8A8_UNORM;
 			out.w = V.w;
 			out.h = V.h;
 			out.samples = std::max( V.samples, 1 );
@@ -8117,7 +8145,7 @@ bool fxPasses( int samples, std::string & why )
 		F.airSamples = 0;
 		VkAttachmentDescription at[2] = {};
 		at[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
-		at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+		at[1].format = activeDsFormat();
 		for ( VkAttachmentDescription & a : at ) {
 			a.samples = VkSampleCountFlagBits( samples );
 			a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;

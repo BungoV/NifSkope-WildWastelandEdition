@@ -53,7 +53,7 @@ struct DirectPipeKey
 	bool twoSided = false;
 	bool depthTest = true;
 	bool depthWrite = true;
-	std::uint32_t depthFunc = 3;
+	std::uint32_t depthFunc = 6;
 	bool depthBias = false;
 	bool stencilTest = false;
 	std::uint32_t stencilRef = 0;
@@ -223,7 +223,7 @@ struct DirectQueuedDraw
 	bool twoSided = false;
 	bool depthTest = true;
 	bool depthWrite = true;
-	std::uint32_t depthFunc = 3;
+	std::uint32_t depthFunc = 6;
 	bool depthBias = false;
 	bool stencilTest = false;
 	std::uint32_t stencilRef = 0;
@@ -1412,7 +1412,7 @@ bool dmEnsureRenderPassAndFbs( std::string & why )
 		atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		atts[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-		atts[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+		atts[1].format = activeDsFormat();
 		atts[1].samples = VkSampleCountFlagBits( samples );
 		atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1532,7 +1532,7 @@ bool dmEnsureHdrRpAndFb( std::string & why )
 		atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		atts[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
 
-		atts[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+		atts[1].format = activeDsFormat();
 		atts[1].samples = VkSampleCountFlagBits( samples );
 		atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1618,7 +1618,7 @@ bool dmEnsureGbufRpAndFb( std::string & why )
 	}
 	const VkImageView colV = col->view;
 	const VkImageView depV = dep->attView ? dep->attView : dep->view;
-	const VkFormat depFmt = dep->fmt != VK_FORMAT_UNDEFINED ? dep->fmt : VK_FORMAT_D24_UNORM_S8_UINT;
+	const VkFormat depFmt = dep->fmt != VK_FORMAT_UNDEFINED ? dep->fmt : activeDsFormat();
 	const int fbW = std::max( D.gbufW > 0 ? D.gbufW : col->w, 1 );
 	const int fbH = std::max( D.gbufH > 0 ? D.gbufH : col->h, 1 );
 	const std::uint64_t sGen = sharedGen();
@@ -1792,7 +1792,7 @@ VkPipeline dmEnsurePipe( const DirectPipeKey & key, DirectTwinLayout & L, std::s
 	ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = v.clipControl ? &cc : nullptr;
 	vps.viewportCount = 1;
@@ -1803,8 +1803,8 @@ VkPipeline dmEnsurePipe( const DirectPipeKey & key, DirectTwinLayout & L, std::s
 	rs.cullMode = key.twoSided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
 	rs.frontFace = VK_FRONT_FACE_CLOCKWISE;  // matches vkobjpipe.inc:807 (view().slot uses GL-convention Y-flipped blit)
 	rs.depthBiasEnable = key.depthBias ? VK_TRUE : VK_FALSE;
-	rs.depthBiasConstantFactor = -1.0f;
-	rs.depthBiasSlopeFactor = -1.0f;
+	rs.depthBiasConstantFactor = 1.0f;
+	rs.depthBiasSlopeFactor = 1.0f;
 	rs.lineWidth = 1.0f;
 
 	VkPipelineMultisampleStateCreateInfo ms { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
@@ -1813,7 +1813,7 @@ VkPipeline dmEnsurePipe( const DirectPipeKey & key, DirectTwinLayout & L, std::s
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = key.depthTest ? VK_TRUE : VK_FALSE;
 	ds.depthWriteEnable = key.depthWrite ? VK_TRUE : VK_FALSE;
-	ds.depthCompareOp = key.depthFunc <= 7u ? VkCompareOp( key.depthFunc ) : VK_COMPARE_OP_LESS_OR_EQUAL;
+	ds.depthCompareOp = key.depthFunc <= 7u ? VkCompareOp( key.depthFunc ) : VK_COMPARE_OP_GREATER_OR_EQUAL;
 	if ( key.stencilTest ) {
 		ds.stencilTestEnable = VK_TRUE;
 		VkStencilOpState stOp {};
@@ -2541,7 +2541,7 @@ bool dmRenderWorker( void *, std::string & why )
 	} else {
 		std::memcpy( clears[0].color.float32, D.clearRgba, 16 );
 	}
-	clears[1].depthStencil = { 1.0f, 0 };
+	clears[1].depthStencil = { 0.0f, 0 };
 	VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
 	rbi.renderPass = activeRp;
 	rbi.framebuffer = activeFb;

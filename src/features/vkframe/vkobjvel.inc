@@ -235,7 +235,7 @@ bool ovPipe( int slot, int m, std::string & why )
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -250,7 +250,7 @@ bool ovPipe( int slot, int m, std::string & why )
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = VK_FALSE;
-	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 	VkPipelineColorBlendAttachmentState cb[2] {};
 	cb[0].colorWriteMask = m == 0 ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT : 0;
 	cb[1].colorWriteMask = m == 0 ? VK_COLOR_COMPONENT_B_BIT : VK_COLOR_COMPONENT_R_BIT;
@@ -400,11 +400,11 @@ bool ovWork( std::string & why )
 			v.vkCmdBindPipeline( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.pipe[S.slot][m] );
 			v.vkCmdSetViewport( S.cmd, 0, 1, &vp );
 			v.vkCmdSetScissor( S.cmd, 0, 1, &sc );
-			// glPolygonOffset( -1, -4 ): factor = slope, units = constant (red 3: none)
+			// Reverse-Z: sign-flipped polygon offset (+1, +4) (red 3: none)
 			if ( S.red == 3 )
 				v.vkCmdSetDepthBias( S.cmd, 0.0f, 0.0f, 0.0f );
 			else
-				v.vkCmdSetDepthBias( S.cmd, -4.0f, 0.0f, -1.0f );
+				v.vkCmdSetDepthBias( S.cmd, 4.0f, 0.0f, 1.0f );
 			bound = m;
 		}
 		const VkBuffer bufs[7] = { S.geo.buf, S.geo.buf, S.geo.buf, S.geo.buf, S.geo.buf, S.geo.buf, S.geo.buf };

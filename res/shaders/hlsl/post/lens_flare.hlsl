@@ -32,8 +32,8 @@ FlareV vs( uint v : SV_VertexID )
 			for ( int x = -2; x <= 2; x++ ) {
 				const int2 p = clamp( c + int2( x, y ) * 2, 0, hi );
 				const float d = PfxT2.Load( int3( p, 0 ) ).r;
-				const float sceneW = j.c[3].z / ( j.c[2].z + ( 2.0f * d - 1.0f ) );
-				n += ( d >= 1.0f || sceneW + j.c[4].z >= vl.z ) ? 1.0f : 0.0f;
+				const float sceneW = j.c[3].z / max( j.c[2].z + d, 1e-7f );
+				n += ( d <= 1e-6f || sceneW + j.c[4].z >= vl.z ) ? 1.0f : 0.0f;
 			}
 		}
 		seen = n / 25.0f;

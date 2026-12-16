@@ -26,7 +26,7 @@ void frag_main()
 {
 	float2 uv = gl_FragCoord.xy * invSize;
 	float d = depthTex.Load( int3(int2( gl_FragCoord.xy ), 0) ).r;
-	float3 ndc = float3( uv * 2.0 - 1.0 - jitterNdc, d * 2.0 - 1.0 );
+	float3 ndc = float3( uv * 2.0 - 1.0 - jitterNdc, d );
 	float4 p = mul(float4( ndc, 1.0 ), reproj);
 	mv = ( p.xy / p.w - ndc.xy ) * 0.5;
 }

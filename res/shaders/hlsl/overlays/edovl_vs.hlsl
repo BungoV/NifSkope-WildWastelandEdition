@@ -29,7 +29,6 @@ VsOut main( VsIn i )
 {
 	VsOut o;
 	float4 clip = pc.mvp0 * i.pos.x + pc.mvp1 * i.pos.y + pc.mvp2 * i.pos.z + pc.mvp3;
-	clip.z = ( clip.z + clip.w ) * 0.5;
 	o.clip = clip;
 	o.rgba = i.rgba;
 	o.ps = pc.pointSize;

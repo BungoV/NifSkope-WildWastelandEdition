@@ -1901,7 +1901,7 @@ float3 wwSkyBandL(float3 fogL, float tFog, float3 apL, float tAp, float tSky, fl
 void frag_main()
 {
     wwAirFree = false;
-    gl_FragDepth = 1.0f;
+    gl_FragDepth = 0.0f;
     if ((!fogOn) || (!volOn))
     {
         fragColor = 0.0f.xxxx;
@@ -1988,7 +1988,7 @@ void frag_main()
                 if (wwSkyBandW(tSkyArg10) > 0.0f)
                 {
                     // the far plane (view units)
-                    float farV = projectionMatrix[3].z / min(projectionMatrix[2].z + 1.0f, -9.9999999747524270787835121154785e-07f);
+                    float farV = projectionMatrix[3].z / max(projectionMatrix[2].z, 1e-6f);
                     float dV = abs(farV);
                     // MODULES1 item 18 (rule 3): a ray that meets the planet ends there (km to units: / 1.42875e-5)
                     if ((atApSkyRule >= 3) && (mu < muH))

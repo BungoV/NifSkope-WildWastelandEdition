@@ -4,5 +4,5 @@
 float4 main( uint id : SV_VertexID ) : SV_Position
 {
 	const float2 q = float2( float( ( id << 1 ) & 2 ), float( id & 2 ) );
-	return float4( q * 2.0f - 1.0f, 1.0f, 1.0f );
+	return float4( q * 2.0f - 1.0f, 0.0f, 1.0f );
 }

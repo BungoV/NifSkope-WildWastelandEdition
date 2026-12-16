@@ -353,7 +353,7 @@ bool p7Images( int W, int H, int S, std::string & why )
 	if ( ok ) {
 		VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 		ci.imageType = VK_IMAGE_TYPE_2D;
-		ci.format = VK_FORMAT_D24_UNORM_S8_UINT;
+		ci.format = activeDsFormat();
 		ci.extent = { std::uint32_t( W ), std::uint32_t( H ), 1 };
 		ci.mipLevels = 1;
 		ci.arrayLayers = 1;
@@ -369,7 +369,7 @@ bool p7Images( int W, int H, int S, std::string & why )
 			ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
 			ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &P.msDepMem ) == VK_SUCCESS
 				&& v.vkBindImageMemory( v.dev, P.msDep, P.msDepMem, 0 ) == VK_SUCCESS
-				&& ( P.msDepView = imageView( P.msDep, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT ) );
+				&& ( P.msDepView = imageView( P.msDep, VK_IMAGE_VIEW_TYPE_2D, activeDsFormat(), VK_IMAGE_ASPECT_DEPTH_BIT ) );
 			P.mb += double( r.size ) / 1048576.0;
 		}
 	}

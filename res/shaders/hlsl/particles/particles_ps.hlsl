@@ -295,7 +295,7 @@ float vpSoft()
 	if ( or( !fxSoft, ( volPartRed & 4 ) != 0 ) )
 		return 1.0;
 	float dz = fxDepth.Load( int3(int2( gl_FragCoord.xy ) - viewportDimensions.xy, 0) ).r;
-	float sceneW = projectionMatrix[3][2] / ( projectionMatrix[2][2] + ( 2.0 * dz - 1.0 ) );
+	float sceneW = projectionMatrix[3][2] / max( projectionMatrix[2][2] + dz, 1e-7 );
 	float h = pSprite.z * max( sqrt( max( 1.0 - dot( pQ, pQ ), 0.0 ) ), 0.2 );
 	return clamp( ( sceneW - ( -pPos.z - h ) ) / ( 2.0 * h ), 0.0, 1.0 );
 }
@@ -304,7 +304,7 @@ float pfxSoftFade()
 	if ( or( or( ( pfxGame & 2 ) == 0, !fxSoft ), volPart != 0 ) )
 		return 1.0;
 	float d = fxDepth.Load( int3(int2( gl_FragCoord.xy ) - viewportDimensions.xy, 0) ).r;
-	float sceneW = projectionMatrix[3][2] / ( projectionMatrix[2][2] + ( 2.0 * d - 1.0 ) );
+	float sceneW = projectionMatrix[3][2] / max( projectionMatrix[2][2] + d, 1e-7 );
 	float k = fxDistScale / max( fxSoftDepth, 1.0 );
 	float fragW = 1.0 / gl_FragCoord.w;
 	float soft = clamp( ( sceneW - fragW ) * k, 0.0, 1.0 );

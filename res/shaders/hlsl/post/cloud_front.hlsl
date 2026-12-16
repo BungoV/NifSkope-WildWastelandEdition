@@ -37,11 +37,11 @@ void main( uint3 id : SV_DispatchThreadID )
 	const float2 uv = ( float2( id.xy ) + 0.5f - J.c[0].xy ) * J.c[0].zw;
 	if ( J.i.y >= 1 ) {
 		const float z = PfxT2.SampleLevel( PfxPoint, uv, 0.0f ).r;
-		if ( z >= 1.0f )
+		if ( z <= 1e-6f )
 			PFX_DISCARD();
 		const float2 ndc = uv * 2.0f - 1.0f;
 		const float3 v = float3( ( ndc.x + J.c[2].z ) / J.c[2].x, ( ndc.y + J.c[2].w ) / J.c[2].y, -1.0f );
-		const float tScene = length( v ) * J.c[1].y / ( 2.0f * z - 1.0f + J.c[1].x ) * J.c[1].z;
+		const float tScene = length( v ) * J.c[1].y / max( z + J.c[1].x, 1e-7f ) * J.c[1].z;
 		uint hw, hh;
 		PfxT1.GetDimensions( hw, hh );
 		const int2 hs = int2( hw, hh );

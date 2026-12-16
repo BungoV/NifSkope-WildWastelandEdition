@@ -200,7 +200,7 @@ bool farPipe( int ix, VkRenderPass pass, int samples, VkPipeline & out, std::str
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = VK_FALSE;
-	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 	ds.stencilTestEnable = VK_TRUE;
 	ds.front.failOp = ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
 	ds.front.passOp = VK_STENCIL_OP_REPLACE;

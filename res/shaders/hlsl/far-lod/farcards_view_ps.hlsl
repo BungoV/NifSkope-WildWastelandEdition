@@ -280,7 +280,7 @@ struct SPIRV_Cross_Input
 struct SPIRV_Cross_Output
 {
     float4 fragColor : SV_Target0;
-    float gl_FragDepth : SV_DepthGreaterEqual;
+    float gl_FragDepth : SV_DepthLessEqual;
 };
 
 static bool wwAirFree;
@@ -3346,7 +3346,7 @@ void frag_main()
                 znPick = min(za, zb);
             }
             float zn = min((znPick * 0.5f) + 0.5f, 1.0f);
-            if (zn > (cardSceneDepth.Load(int3(int2(gl_FragCoord.xy), 0)).x + 2.384185791015625e-07f))
+            if (zn < (cardSceneDepth.Load(int3(int2(gl_FragCoord.xy), 0)).x - 2.384185791015625e-07f))
             {
                 discard;
             }
@@ -3715,7 +3715,7 @@ void frag_main()
         depthOffset = (height - 0.5f) * cardDepthSpan;
         float3 pDepth = cardPosModel + (ray * depthOffset);
         float4 clip = mul(mul(float4(pDepth, 1.0f), modelViewMatrix), projectionMatrix);
-        gl_FragDepth = ((clip.z / clip.w) * 0.5f) + 0.5f;
+        gl_FragDepth = clip.z / clip.w;
     }
     else
     {

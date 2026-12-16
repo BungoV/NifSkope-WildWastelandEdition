@@ -65,11 +65,11 @@ void frag_main()
 	float3 dirView = float3( ndc.x / fbProj.x, ndc.y / fbProj.y, -1.0 );
 	float z = fbDepth.Load( int3(int2( gl_FragCoord.xy ), 0) ).r;
 	float viewZ;	// -z in view units
-	if ( z >= 1.0 ) {	// the sky: the ray to the grid's end, not the horizon's endless tail (T 0 in any air)
+	if ( z <= 1e-6 ) {	// the sky: the ray to the grid's end, not the horizon's endless tail (T 0 in any air)
 		float far = volFar.w > 0.5 ? volFar.x * exp( volFar.y ) : volSlices.x * exp( volSlices.y );
 		viewZ = 0.999 * far / ( max( fogDistScale, 1e-12 ) * length( dirView ) );
 	} else {
-		viewZ = max( fbProjZ.y / ( 2.0 * z - 1.0 + fbProjZ.x ), 0.0 );
+		viewZ = max( fbProjZ.y / max( z + fbProjZ.x, 1e-7 ), 0.0 );
 	}
 	float3 posView = dirView * viewZ;
 	float d = length( posView ) * fogDistScale;

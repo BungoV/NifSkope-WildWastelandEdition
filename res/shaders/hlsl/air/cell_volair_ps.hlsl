@@ -1692,9 +1692,9 @@ void frag_main()
 				float2 n = ( float2( x, y ) + 0.5 ) / float2( volGbufSize ) * 2.0 - 1.0;
 				if ( volGbufZ != 0 ) {
 					// two 24-bit steps farther: the stored depth is rounded, the fragments' own distances are not
-					float z = volGbuf.Load( int3(int2( x, y ), 0) ).r + 2.0 / 16777215.0;
-					if ( z < 1.0 )
-						t = max( volProjZ.y / ( 2.0 * z - 1.0 + volProjZ.x ), 0.0 ) * fogDistScale
+					float z = volGbuf.Load( int3(int2( x, y ), 0) ).r - 2.0 / 16777215.0;
+					if ( z > 1e-6 )
+						t = max( volProjZ.y / max( z + volProjZ.x, 1e-7 ), 0.0 ) * fogDistScale
 							* length( float3( n.x / volProj.x, n.y / volProj.y, 1.0 ) );
 				} else {
 					float a = volGbuf.Load( int3(int2( x, y ), 0) ).a;

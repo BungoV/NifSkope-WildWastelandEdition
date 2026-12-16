@@ -79,8 +79,8 @@ float4 zPos( int2 t )
 		return float4( q * ( -zl / ( aoUnit * q.z ) ), zl > 0.0 ? 1.0 : 0.0 );
 	}
 	float d = zres.Load( int3(t, 0) ).r;
-	float4 v = mul(float4( ndc, d * 2.0 - 1.0, 1.0 ), aoInvProj);
-	return float4( v.xyz / v.w, d < 1.0 ? 1.0 : 0.0 );
+	float4 v = mul(float4( ndc, d, 1.0 ), aoInvProj);
+	return float4( v.xyz / v.w, d > 0.0 ? 1.0 : 0.0 );
 }
 
 void frag_main()

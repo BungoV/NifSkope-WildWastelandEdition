@@ -59,10 +59,9 @@ float4 F4FX_AoZPos( Texture2D<float4> zres, Texture2D<float4> zlin, int2 full, f
 	// NVIDIA's GL compiler distributes c2 * ( 2 d - 1 ) into ( c2 d ) 2 - c2 (measured: the plain order is up to 800 ulp off
 	// GL's depth, this form matches every bit; notes/vklight1/tools/gbuf_probe.py)
 	float d = zres.Load( int3( t, 0 ) ).r;
-	precise float4 t2 = invProj[2] * d;
-	precise float4 u2 = mad( t2, 2.0f, -invProj[2] );
+	precise float4 u2 = invProj[2] * d;
 	float4 v = invProj[0] * ndc.x + invProj[1] * ndc.y + u2 + invProj[3];
-	return float4( v.xyz / v.w, d < 1.0f ? 1.0f : 0.0f );
+	return float4( v.xyz / v.w, d > 0.0f ? 1.0f : 0.0f );
 }
 
 // stage 5: view normal + linear depth (game units) from the 3-tap crosses (SAO: the side with the smaller depth step)

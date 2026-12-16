@@ -20,6 +20,5 @@ struct VsIn
 float4 main( VsIn i ) : SV_Position
 {
 	float4 clip = pc.mvp0 * i.pos.x + pc.mvp1 * i.pos.y + pc.mvp2 * i.pos.z + pc.mvp3;
-	clip.z = ( clip.z + clip.w ) * 0.5;
 	return clip;
 }

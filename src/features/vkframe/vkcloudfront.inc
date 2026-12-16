@@ -128,7 +128,7 @@ bool cfPipe( int samples, int variant, std::string & why )
 	if ( !D.pass ) {
 		VkAttachmentDescription at[2] = {};
 		at[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
-		at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+		at[1].format = activeDsFormat();
 		for ( VkAttachmentDescription & a : at ) {
 			a.samples = VkSampleCountFlagBits( samples );
 			a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;

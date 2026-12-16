@@ -3397,11 +3397,18 @@ static Matrix4 wwComputePureProjection( Scene * scene, float axis, float sc, boo
 		const GLdouble h2 = std::tan( fovDeg / 360.0 * M_PI ) * nr;
 		const GLdouble w2 = h2 * asp;
 		P = Matrix4::fromFrustum( -w2, +w2, -h2, +h2, nr, fr );
+		// Reverse-Z [0,1] depth: -nr -> 1.0, -fr -> 0.0 (P(2,3) = -1.0f from fromFrustum)
+		P( 2, 2 ) = float( nr / ( fr - nr ) );
+		P( 3, 2 ) = float( ( nr * fr ) / ( fr - nr ) );
 		cellSurfaceNotePlanes( nr, fr, true );
 	} else {
 		const GLdouble h2 = dist / std::max( zoom, 1.0e-6 );
 		const GLdouble w2 = h2 * asp;
 		P = Matrix4::fromOrtho( -w2, +w2, -h2, +h2, nr, fr );
+		// Reverse-Z [0,1] depth: -nr -> 1.0, -fr -> 0.0
+		const GLdouble dz = ( std::fabs( fr - nr ) > 1.0e-9 ) ? ( fr - nr ) : 1.0;
+		P( 2, 2 ) = float( 1.0 / dz );
+		P( 3, 2 ) = float( fr / dz );
 		cellSurfaceNotePlanes( nr, fr, false );
 	}
 	if ( applyJitter && scene )

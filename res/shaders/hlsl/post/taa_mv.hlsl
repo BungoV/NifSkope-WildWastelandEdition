@@ -23,9 +23,9 @@ void main( uint3 id : SV_DispatchThreadID )
 	const float2 uv = fc * j.c[4].zw;
 	const float d = PfxT0.Load( int3( id.xy, 0 ) ).r;
 #ifdef PFX_RED
-	const float3 ndc = float3( uv * 2.0f - 1.0f, d * 2.0f - 1.0f );
+	const float3 ndc = float3( uv * 2.0f - 1.0f, d );
 #else
-	const float3 ndc = float3( uv * 2.0f - 1.0f - j.c[4].xy, d * 2.0f - 1.0f );
+	const float3 ndc = float3( uv * 2.0f - 1.0f - j.c[4].xy, d );
 #endif
 	const float4 p = j.c[0] * ndc.x + j.c[1] * ndc.y + j.c[2] * ndc.z + j.c[3];
 	PFX_STORE0( id.xy, ( p.xy / p.w - ndc.xy ) * 0.5f );

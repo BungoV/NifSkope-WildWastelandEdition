@@ -799,8 +799,9 @@ struct CellFrustumPlanes
 		setPlane( 1, r3, r0, -1.0f ); // right
 		setPlane( 2, r3, r1, +1.0f ); // bottom
 		setPlane( 3, r3, r1, -1.0f ); // top
-		setPlane( 4, r3, r2, +1.0f ); // near
-		setPlane( 5, r3, r2, -1.0f ); // far
+		const float z0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		setPlane( 4, r3, r2, -1.0f ); // near (Reverse-Z [0,1]: z_clip <= w_clip)
+		setPlane( 5, r2, z0,  0.0f ); // far  (Reverse-Z [0,1]: z_clip >= 0)
 		f.valid = true;
 		return f;
 	}
@@ -1530,7 +1531,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 	d.twoSided = ast.twoSided;
 	d.depthTest = ast.depthTest;
 	d.depthWrite = ( probeMode == 20 ) ? true : ( probeMode == 60 ) ? false : ast.depthWrite;
-	d.depthFunc = ( probeMode == 60 ) ? 3u : ast.depthFunc;
+	d.depthFunc = ( probeMode == 60 ) ? 6u : ast.depthFunc;
 	d.depthBias = ast.depthBias;
 	if ( stencilWriteMask != 0u ) {
 		d.stencilTest = true;

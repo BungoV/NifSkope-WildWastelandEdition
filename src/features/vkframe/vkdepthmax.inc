@@ -245,7 +245,7 @@ bool depthMaxRun( const DepthMaxRun & r, unsigned & tex, std::string & why )
 	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	VkImage srcImg = VK_NULL_HANDLE;
-	VkFormat srcFmt = VK_FORMAT_D24_UNORM_S8_UINT;
+	VkFormat srcFmt = activeDsFormat();
 	if ( native && r.srcDepthKey ) {
 		const Shared * s = sharedFind( r.srcDepthKey );
 		if ( !s || !s->img )

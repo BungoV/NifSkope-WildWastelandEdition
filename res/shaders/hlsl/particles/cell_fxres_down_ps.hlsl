@@ -24,10 +24,10 @@ static float4 fxrZ;
 void frag_main()
 {
 	int2 base = int2( gl_FragCoord.xy ) * fxrScale;
-	float d = 1.0;
+	float d = 0.0;
 	for ( int y = 0; y < fxrScale; y++ )
 		for ( int x = 0; x < fxrScale; x++ )
-			d = min( d, fxrSrc.Load( int3(min( base + int2( x, y ), fxrSrcSize - 1 ), 0) ).r );
+			d = max( d, fxrSrc.Load( int3(min( base + int2( x, y ), fxrSrcSize - 1 ), 0) ).r );
 	fxrZ = (float4)( d );
 	gl_FragDepth = d;
 }

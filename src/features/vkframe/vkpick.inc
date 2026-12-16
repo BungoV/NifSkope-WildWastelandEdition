@@ -302,7 +302,7 @@ bool pickEnsurePipes( std::string & why )
 		VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 		ds.depthTestEnable = VK_TRUE;
 		ds.depthWriteEnable = VK_TRUE;
-		ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+		ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 
 		VkPipelineColorBlendAttachmentState cba {};
 		cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
@@ -453,7 +453,7 @@ bool pickWorker( void * arg, std::string & wErr )
 	}
 	VkClearValue clears[2] {};
 	clears[0].color.uint32[0] = 0xFFFFFFFFu;
-	clears[1].depthStencil = { 1.0f, 0 };
+	clears[1].depthStencil = { 0.0f, 0 };
 	VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
 	rbi.renderPass = P.pass;
 	rbi.framebuffer = P.fb;

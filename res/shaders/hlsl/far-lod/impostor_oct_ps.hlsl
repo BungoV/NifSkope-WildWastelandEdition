@@ -520,7 +520,7 @@ void frag_main()
 		if ( z0.w > 0.0 && z1.w > 0.0 ) {
 			float za = z0.z / z0.w, zb = z1.z / z1.w;
 			float zn = min( ( cardZcullRed ? max( za, zb ) : min( za, zb ) ) * 0.5 + 0.5, 1.0 );
-			if ( zn > cardSceneDepth.Load( int3(int2( gl_FragCoord.xy ), 0) ).r + 4.0 / 16777216.0 )
+			if ( zn < cardSceneDepth.Load( int3(int2( gl_FragCoord.xy ), 0) ).r - 4.0 / 16777216.0 )
 				discard;
 		}
 	}
@@ -788,7 +788,7 @@ void frag_main()
 		depthOffset = ( height - 0.5 ) * cardDepthSpan;
 		float3 pDepth = cardPosModel + ray * depthOffset;
 		float4 clip = mul(( mul(float4( pDepth, 1.0 ), modelViewMatrix) ), projectionMatrix);
-		gl_FragDepth = ( clip.z / clip.w ) * 0.5 + 0.5;
+		gl_FragDepth = clip.z / clip.w;
 	} else {
 		gl_FragDepth = gl_FragCoord.z;
 	}
@@ -1046,7 +1046,7 @@ struct SPIRV_Cross_Input
 struct SPIRV_Cross_Output
 {
     float4 fragColor : SV_Target0;
-    float gl_FragDepth : SV_DepthGreaterEqual;
+    float gl_FragDepth : SV_DepthLessEqual;
 };
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)

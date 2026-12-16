@@ -89,6 +89,6 @@ VsOut main( uint corner : SV_VertexID, uint inst : SV_InstanceID )
 	precise float4 cp1 = mad( p.x, pcProj[0], cp0 );
 	precise float4 cp2 = mad( p.z, pcProj[2], cp1 );
 	precise float4 cp = cp2 + pcProj[3];
-	o.pos = r.c.w != 0.0 ? float4( cp.xy, ( cp.z + cp.w ) * 0.5, cp.w ) : float4( 0.0, 0.0, -1.0, 1.0 );
+	o.pos = r.c.w != 0.0 ? float4( cp.xy, cp.z, cp.w ) : float4( 0.0, 0.0, -1.0, 1.0 );
 	return o;
 }

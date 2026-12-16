@@ -116,7 +116,7 @@ void frag_main()
 {
 	float4 x = hdrSrc.Load( int2( gl_FragCoord.xy ), gl_SampleID );
 	// lane SKYHOLE1: the passes sort the pixels by depth too (the far plane = no opaque draw reached them)
-	gl_FragDepth = 1.0;
+	gl_FragDepth = 0.0;
 	/* lane BLOOM1b: the FO4CS bloom at this pixel, exposed light (cell_bloom.glsl): the tent of the chain's top, red
 	 * and blue pushed by the glare's dispersion, times the bloom weight. cellImageSpace adds it before its curve. */
 	float3 foBloom = (float3)( 0.0 );

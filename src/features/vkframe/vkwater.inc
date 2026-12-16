@@ -538,7 +538,7 @@ VkRenderPass waterViewPass( int samples, std::string & why )
 		return it->second;
 	VkAttachmentDescription at[2] = {};
 	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	at[1].format = activeDsFormat();
 	for ( VkAttachmentDescription & a : at ) {
 		a.samples = VkSampleCountFlagBits( s );
 		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -605,7 +605,7 @@ VkPipeline waterPipe( const WwVkPresent::WaterRun & r, const VkFormat * fmt, VkR
 	const bool ccw = ( r.frontFace != 0x0900 ) != flip;  // GL_CW 0x0900
 	const VkCullModeFlags cull = !r.cullOn ? VK_CULL_MODE_NONE : r.cullFace == 0x0404 ? VK_CULL_MODE_FRONT_BIT
 		: r.cullFace == 0x0408 ? VK_CULL_MODE_FRONT_AND_BACK : VK_CULL_MODE_BACK_BIT;
-	const VkCompareOp dop = ( r.red & 8 ) ? VK_COMPARE_OP_ALWAYS : VkCompareOp( std::clamp( int( r.depthFunc ) - 0x0200, 0, 7 ) );
+	const VkCompareOp dop = ( r.red & 8 ) ? VK_COMPARE_OP_ALWAYS : reverseZCompareOp( VkCompareOp( std::clamp( int( r.depthFunc ) - 0x0200, 0, 7 ) ) );
 	key += std::to_string( int( ccw ) ) + " " + std::to_string( int( cull ) ) + " " + std::to_string( int( r.depthTest ) ) + " "
 		+ std::to_string( int( dop ) ) + " " + std::to_string( int( r.depthMask ) );
 	for ( bool m : r.colorMask )
@@ -634,7 +634,7 @@ VkPipeline waterPipe( const WwVkPresent::WaterRun & r, const VkFormat * fmt, VkR
 	ts.pNext = &dor;
 	ts.patchControlPoints = 3;  // waterRun refuses GL_PATCH_VERTICES != 3
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;  // GL's clip z in [-w, w]
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -1182,7 +1182,7 @@ VkPipeline waterPipe( WaterDraw & D, const TwinSpec & P, const WwVkPresent::Wate
 	const bool ccw = ( r.frontFace != 0x0900 ) != flip;  // GL_CW 0x0900
 	const VkCullModeFlags cull = !r.cullOn ? VK_CULL_MODE_NONE : r.cullFace == 0x0404 ? VK_CULL_MODE_FRONT_BIT
 		: r.cullFace == 0x0408 ? VK_CULL_MODE_FRONT_AND_BACK : VK_CULL_MODE_BACK_BIT;
-	const VkCompareOp dop = ( r.red & 8 ) ? VK_COMPARE_OP_ALWAYS : VkCompareOp( std::clamp( int( r.depthFunc ) - 0x0200, 0, 7 ) );
+	const VkCompareOp dop = ( r.red & 8 ) ? VK_COMPARE_OP_ALWAYS : reverseZCompareOp( VkCompareOp( std::clamp( int( r.depthFunc ) - 0x0200, 0, 7 ) ) );
 	key += std::to_string( int( ccw ) ) + " " + std::to_string( int( cull ) ) + " " + std::to_string( int( r.depthTest ) ) + " "
 		+ std::to_string( int( dop ) ) + " " + std::to_string( int( r.depthMask ) );
 	for ( bool m : r.colorMask )
@@ -1217,7 +1217,7 @@ VkPipeline waterPipe( WaterDraw & D, const TwinSpec & P, const WwVkPresent::Wate
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;  // GL's clip z in [-w, w]
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -1229,8 +1229,8 @@ VkPipeline waterPipe( WaterDraw & D, const TwinSpec & P, const WwVkPresent::Wate
 	rs.lineWidth = 1.0f;
 	if ( bias ) {
 		rs.depthBiasEnable = VK_TRUE;
-		rs.depthBiasConstantFactor = r.polyUnits;
-		rs.depthBiasSlopeFactor = r.polyFactor;
+		rs.depthBiasConstantFactor = -r.polyUnits;
+		rs.depthBiasSlopeFactor = -r.polyFactor;
 	}
 	VkPipelineMultisampleStateCreateInfo ms { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	ms.rasterizationSamples = VkSampleCountFlagBits( samples );

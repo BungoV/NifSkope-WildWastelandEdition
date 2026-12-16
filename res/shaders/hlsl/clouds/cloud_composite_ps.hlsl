@@ -157,11 +157,11 @@ void frag_main()
 	float2 uv = ( gl_FragCoord.xy - cvRect.xy ) * cvRect.zw;
 	if ( cvFront >= 1 ) {
 		float z = cvScene.Sample( _cvScene_sampler, uv ).r;
-		if ( z >= 1.0 )
+		if ( z <= 1e-6 )
 			discard;
 		float2 ndc = uv * 2.0 - 1.0;
 		float3 v = float3( ( ndc.x + cvProj.z ) / cvProj.x, ( ndc.y + cvProj.w ) / cvProj.y, -1.0 );
-		float tScene = length( v ) * cvSceneZ.y / ( 2.0 * z - 1.0 + cvSceneZ.x ) * cvSceneZ.z;
+		float tScene = length( v ) * cvSceneZ.y / max( z + cvSceneZ.x, 1e-7 ) * cvSceneZ.z;
 		int2 hs = textureSize( cvHistDepth, 0 );
 		float dm = cvHistDepth.Load( int3(clamp( int2( uv * float2( hs ) ), (int2)( 0 ), hs - 1 ), 0) ).r;
 		if ( cvSceneZ.w > 0.5 && dm >= tScene )

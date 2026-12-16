@@ -33,7 +33,7 @@ static float4 outT;
 
 float viewW( float d )
 {
-	return fxrProj.y / ( fxrProj.x + ( 2.0 * d - 1.0 ) );
+	return fxrProj.y / max( fxrProj.x + d, 1e-7 );
 }
 
 void frag_main()

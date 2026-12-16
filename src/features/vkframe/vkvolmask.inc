@@ -142,7 +142,7 @@ bool vmStatic( std::string & why )
 	}
 	// the render pass: att0 the volMask R32F (cleared 0 by the load op), att1 the opaque D24S8 (depth and stencil read and kept)
 	VkAttachmentDescription at[2] {};
-	const VkFormat fmts[2] = { VK_FORMAT_R32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT };
+	const VkFormat fmts[2] = { VK_FORMAT_R32_SFLOAT, activeDsFormat() };
 	for ( int i = 0; i < 2; i++ ) {
 		at[i].format = fmts[i];
 		at[i].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -210,7 +210,7 @@ bool vmPipe( int p, std::string & why )
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -226,7 +226,7 @@ bool vmPipe( int p, std::string & why )
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = VK_FALSE;
-	ds.depthCompareOp = ( p & 2 ) ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_GREATER_OR_EQUAL;
+	ds.depthCompareOp = ( p & 2 ) ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS_OR_EQUAL;
 	ds.stencilTestEnable = VK_FALSE;
 	VkPipelineColorBlendAttachmentState cb {};
 	cb.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -440,7 +440,7 @@ bool volMaskRun( const VolMaskRun & r, std::string & why )
 	const Shared * dsT = sharedFind( r.ds );
 	if ( !tg || ( !native && !tg->tex ) || tg->fmt != VK_FORMAT_R32_SFLOAT )
 		return refuse( "the volume mask is not a shared R32F" );
-	if ( !dsT || ( !native && !dsT->tex ) || dsT->fmt != VK_FORMAT_D24_UNORM_S8_UINT )
+	if ( !dsT || ( !native && !dsT->tex ) || dsT->fmt != activeDsFormat() )
 		return refuse( "the opaque depth is not a shared D24S8" );
 	if ( tg->w != r.w || tg->h != r.h || dsT->w != r.w || dsT->h != r.h || tg->samples != 1 || dsT->samples != 1 || tg->type != 0
 		|| dsT->type != 0 )

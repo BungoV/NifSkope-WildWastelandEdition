@@ -20,9 +20,9 @@ static float4 fragColor;
 void frag_main()
 {
 	int2 p = int2( gl_FragCoord.xy );
-	float m = 0.0;
+	float m = 1.0;
 	for ( int i = 0; i < depthSamples; i++ )
-		m = max( m, depthMs.Load( p, i ).r );
+		m = min( m, depthMs.Load( p, i ).r );
 	fragColor = float4( m, 0.0, 0.0, 1.0 );
 }
 

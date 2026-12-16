@@ -91,7 +91,7 @@ float3 wwSkyRay()
 
 void frag_main()
 {
-	gl_FragDepth = 1.0;	// the probes' pass tests GL_LEQUAL against the frame: only the pixels at the far plane
+	gl_FragDepth = 0.0;	// Reverse-Z far plane
 	if ( or( !fogOn, !volOn ) ) {
 		fragColor = (float4)( 0.0 );
 		return;
@@ -126,7 +126,7 @@ void frag_main()
 			float tFar = 1.0;	// MODULES1 round 10 (rule 4): the far path's transmittance; 1 = no air, no band
 			if ( atApSkyRule >= 2 ) {
 				if ( wwSkyBandW( tSky ) > 0.0 ) {	// the fog path only in the band (~2 deg above the horizon and under it)
-					float farV = projectionMatrix[3][2] / min( projectionMatrix[2][2] + 1.0, -1e-6 );	// the far plane (view units)
+					float farV = projectionMatrix[3][2] / max( projectionMatrix[2][2], 1e-6 );	// the far plane (view units)
 					float dV = abs( farV );
 					// MODULES1 item 18 (rule 3): a ray that meets the planet ends there (km to units: / 1.42875e-5)
 					if ( atApSkyRule >= 3 && mu < muH )

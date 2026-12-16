@@ -287,7 +287,7 @@ bool edOvlPipes( int samples, std::string & why )
 	const VkSampleCountFlagBits sc = VkSampleCountFlagBits( samples );
 	VkAttachmentDescription at[2] = {};
 	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	at[1].format = activeDsFormat();
 	for ( VkAttachmentDescription & a : at ) {
 		a.samples = sc;
 		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -386,11 +386,11 @@ bool edOvlPipes( int samples, std::string & why )
 		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
 	};
 	const VkCompareOp depthOp[WwVkPresent::EdOvlKinds] = {
-		VK_COMPARE_OP_LESS_OR_EQUAL,
+		VK_COMPARE_OP_GREATER_OR_EQUAL,
 		VK_COMPARE_OP_ALWAYS,
-		VK_COMPARE_OP_LESS_OR_EQUAL,
+		VK_COMPARE_OP_GREATER_OR_EQUAL,
 		VK_COMPARE_OP_ALWAYS,
-		VK_COMPARE_OP_LESS_OR_EQUAL
+		VK_COMPARE_OP_GREATER_OR_EQUAL
 	};
 
 	VkPipelineInputAssemblyStateCreateInfo ia[WwVkPresent::EdOvlKinds] = {};
@@ -428,8 +428,8 @@ bool edOvlPipes( int samples, std::string & why )
 	}
 	VkPipelineRasterizationStateCreateInfo rsBias = rs;
 	rsBias.depthBiasEnable = VK_TRUE;
-	rsBias.depthBiasConstantFactor = -1.5f;
-	rsBias.depthBiasSlopeFactor = -1.5f;
+	rsBias.depthBiasConstantFactor = 1.5f;
+	rsBias.depthBiasSlopeFactor = 1.5f;
 	VkGraphicsPipelineCreateInfo gpBias = gp[WwVkPresent::EdOvlTrisAlpha];
 	gpBias.pRasterizationState = &rsBias;
 	if ( v.vkCreateGraphicsPipelines( v.dev, tone().cache, 1, &gpBias, nullptr, &E.pipeTrisBias ) != VK_SUCCESS ) {
@@ -454,7 +454,7 @@ bool edOvlFbs( std::string & why )
 		E.vColor[k] = imageView( V.slot[k].color, VK_IMAGE_VIEW_TYPE_2D,
 			VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
 		E.vDs[k] = imageView( V.slot[k].ds, VK_IMAGE_VIEW_TYPE_2D,
-			VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+			V.native ? v.nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
 		const VkImageView att[2] = { E.vColor[k], E.vDs[k] };
 		VkFramebufferCreateInfo fci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
 		fci.renderPass = E.pass;

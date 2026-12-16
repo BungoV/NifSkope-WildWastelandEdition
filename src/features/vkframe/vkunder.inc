@@ -398,7 +398,7 @@ bool underRun( const UnderRun & r, std::string & why )
 		D.msGen = sharedGen();
 		if ( D.msView )
 			v.vkDestroyImageView( v.dev, D.msView, nullptr );
-		D.msView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
+		D.msView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, activeDsFormat(), VK_IMAGE_ASPECT_DEPTH_BIT );
 		D.msImg = D.msView ? T.ds : VK_NULL_HANDLE;
 		if ( !D.msView )
 			return breakOff( "the tone frame's depth view failed" );

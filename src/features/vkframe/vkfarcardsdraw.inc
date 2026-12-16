@@ -171,7 +171,7 @@ bool fcViewPass( int samples, std::string & why )
 	const VkSampleCountFlagBits sc = VkSampleCountFlagBits( std::max( samples, 1 ) );
 	VkAttachmentDescription at[2] = {};
 	at[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-	at[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+	at[1].format = activeDsFormat();
 	for ( VkAttachmentDescription & a : at ) {
 		a.samples = sc;
 		a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -238,7 +238,7 @@ bool fcPipe( const WwVkPresent::FarCardsStencil & s, int red, int tw, VkRenderPa
 	VkPipelineInputAssemblyStateCreateInfo ia { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportDepthClipControlCreateInfoEXT cc { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT };
-	cc.negativeOneToOne = VK_TRUE;
+	cc.negativeOneToOne = VK_FALSE;  // Reverse-Z [0,1] clip depth
 	VkPipelineViewportStateCreateInfo vps { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	vps.pNext = &cc;
 	vps.viewportCount = vps.scissorCount = 1;
@@ -252,7 +252,7 @@ bool fcPipe( const WwVkPresent::FarCardsStencil & s, int red, int tw, VkRenderPa
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	ds.depthTestEnable = VK_TRUE;
 	ds.depthWriteEnable = ( red & 1 ) ? VK_FALSE : VK_TRUE;
-	ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 	ds.stencilTestEnable = s.on ? VK_TRUE : VK_FALSE;
 	ds.front.failOp = fcStencilOp( s.sfail );
 	ds.front.depthFailOp = fcStencilOp( s.zfail );

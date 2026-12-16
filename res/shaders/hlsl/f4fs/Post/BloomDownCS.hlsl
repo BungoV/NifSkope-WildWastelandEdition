@@ -37,7 +37,7 @@ static const float F4FS_BLOOM_MAX_FINITE = 65504.0;
 // The sky's depth: the far plane the engine clears its 24-bit depth to. One
 // 24-bit step below it, so that a cleared texel (exactly 1.0) is sky and the
 // farthest drawn texel is not. Host twin: kBloomSkyDepth (BloomEmissiveMask.h).
-static const float F4FS_BLOOM_SKY_DEPTH = 0.99999994;
+static const float F4FS_BLOOM_SKY_DEPTH = 1.0e-6;
 
 float3 F4FS_SanitizeBloomSample(float3 color)
 {
@@ -233,7 +233,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 		// Same full-resolution pixel as the code, LOADed like the code. The
 		// host mirror is BloomPrefilterMaterialMaskAdmits (BloomEmissiveMask.h).
 		bool drawnThisFrame = Params[1].w > 0.0
-			? SceneDepth.Load(int3(codePixel, 0)) < F4FS_BLOOM_SKY_DEPTH
+			? SceneDepth.Load(int3(codePixel, 0)) > F4FS_BLOOM_SKY_DEPTH
 			: true;
 		float3 maskWeights = float3(0.2126, 0.7152, 0.0722);
 		float maskMaterial = (legacyEmissive && drawnThisFrame) ?

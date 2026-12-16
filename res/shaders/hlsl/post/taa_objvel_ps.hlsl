@@ -66,7 +66,7 @@ float fxFalloff()
 float fxSoftFade()
 {
 	float d = fxDepth.Load( int3(int2( gl_FragCoord.xy ) - fxDepthOrigin, 0) ).r;
-	float sceneW = fxProj.y / ( fxProj.x + ( 2.0 * d - 1.0 ) );
+	float sceneW = fxProj.y / max( fxProj.x + d, 1e-7 );
 	float k = fxDistScale / fxSoftDepth;
 	float fragW = 1.0 / gl_FragCoord.w;
 	float soft = clamp( ( sceneW - fragW ) * k, 0.0, 1.0 );

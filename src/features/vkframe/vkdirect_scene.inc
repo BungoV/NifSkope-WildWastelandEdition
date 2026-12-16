@@ -115,16 +115,17 @@ inline std::uint32_t nifBlendToVk( unsigned int idx )
 
 inline std::uint32_t glDepthToVk( GLenum f )
 {
+	// Reverse-Z [0,1]: near=1.0, far=0.0 -> flip LESS/LEQUAL <-> GREATER/GEQUAL
 	switch ( f ) {
 	case 0x0200: return 0u; // GL_NEVER
-	case 0x0201: return 1u; // GL_LESS
+	case 0x0201: return 4u; // GL_LESS -> VK_COMPARE_OP_GREATER
 	case 0x0202: return 2u; // GL_EQUAL
-	case 0x0203: return 3u; // GL_LEQUAL
-	case 0x0204: return 4u; // GL_GREATER
+	case 0x0203: return 6u; // GL_LEQUAL -> VK_COMPARE_OP_GREATER_OR_EQUAL
+	case 0x0204: return 1u; // GL_GREATER -> VK_COMPARE_OP_LESS
 	case 0x0205: return 5u; // GL_NOTEQUAL
-	case 0x0206: return 6u; // GL_GEQUAL
+	case 0x0206: return 3u; // GL_GEQUAL -> VK_COMPARE_OP_LESS_OR_EQUAL
 	case 0x0207: return 7u; // GL_ALWAYS
-	default:     return 3u; // LEQUAL
+	default:     return 6u; // GEQUAL
 	}
 }
 
@@ -606,7 +607,7 @@ struct DirectAlphaState
 	float blendConst[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	bool depthTest = true;
 	bool depthWrite = true;
-	std::uint32_t depthFunc = 3u;
+	std::uint32_t depthFunc = 6u;
 	bool depthBias = false;
 	bool twoSided = false;
 	int alphaFlags = 0;

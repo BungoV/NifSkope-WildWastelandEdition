@@ -2136,9 +2136,9 @@ void frag_main()
         if (waterHaveDepth)
         {
             float dz = waterDepth.Load(int3(px, 0)).x;
-            if (dz < 1.0f)
+            if (dz > 1e-6f)
             {
-                float sceneW = projectionMatrix[3].z / (projectionMatrix[2].z + ((2.0f * dz) - 1.0f));
+                float sceneW = projectionMatrix[3].z / max(projectionMatrix[2].z + dz, 1e-7f);
                 float fragW = 1.0f / gl_FragCoord.w;
                 float3 posViewArg10 = posView * (sceneW / max(fragW, 9.9999999747524270787835121154785e-07f));
                 float3 S_1 = cellWorldPos(posViewArg10);
@@ -2271,11 +2271,11 @@ void frag_main()
         }
         else
         {
-            odzPick = 1.0f;
+            odzPick = 0.0f;
         }
         float odz = odzPick;
         float4x4 iP = spvInverse(projectionMatrix);
-        float4 h = mul(float4(ndc, (2.0f * min(odz, 0.999998986721038818359375f)) - 1.0f, 1.0f), iP);
+        float4 h = mul(float4(ndc, max(odz, 1e-6f), 1.0f), iP);
         float3 Sv = h.xyz / h.w.xxx;
         float3 posViewArg9 = Sv;
         float3 Sw = cellWorldPos(posViewArg9);
@@ -2290,7 +2290,7 @@ void frag_main()
             tPick2 = -1.0f;
         }
         float t = tPick2;
-        bool sceneAt = odz < 1.0f;
+        bool sceneAt = odz > 1e-6f;
         bool cond35 = t > 0.0f;
         bool cond34;
         if (cond35)
