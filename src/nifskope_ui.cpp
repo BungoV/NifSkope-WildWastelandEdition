@@ -30244,26 +30244,59 @@ void NifSkope::restoreUi()
 	// verbs the mode governs, then the transform widgets - Blender's header order.
 	if ( viewportHeader && ui->tMode && ui->tRender ) {
 		viewportHeader->setObjectName( QStringLiteral( "ViewportHeaderBar" ) );
+		viewportHeader->setAutoFillBackground( false );
 		viewportHeader->setAttribute( Qt::WA_StyledBackground, true );
-		viewportHeader->setFixedHeight( 34 );
+		viewportHeader->setFixedHeight( 24 );
+		// Wave 165D: Move viewport controls (Object Mode | Select | Add | Global | Overlays | Shading) to the BOTTOM of the 3D viewport
+		if ( QWidget * cw = centralWidget() ) {
+			cw->setObjectName( QStringLiteral( "centralwidget" ) );
+			cw->setAttribute( Qt::WA_StyledBackground, true );
+			if ( auto * col = qobject_cast<QVBoxLayout *>( cw->layout() ) ) {
+				col->setContentsMargins( 2, 2, 2, 2 );
+				col->removeWidget( viewportHeader );
+				col->addWidget( viewportHeader, 0 );
+			}
+		}
 		auto * headerRow = qobject_cast<QHBoxLayout *>( viewportHeader->layout() );
 		if ( headerRow ) {
-			headerRow->setContentsMargins( 4, 2, 4, 2 );
+			headerRow->setContentsMargins( 3, 0, 3, 0 );
 			headerRow->setSpacing( 3 );
+			const QString vpBtnQss = QStringLiteral(
+				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 5px; margin: 0px;"
+				" background-color: rgba(36, 38, 42, 155); border: 1px solid rgba(255, 255, 255, 16);"
+				" border-radius: 3px; color: %1; }"
+				"QToolButton[popupMode=\"2\"] { padding: 0px 15px 0px 5px; }"
+				"QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 5px; }"
+				"QToolButton:hover { background-color: rgba(60, 63, 68, 210); border-color: rgba(99, 105, 118, 190); color: %2; }"
+				"QToolButton:pressed, QToolButton::menu-button:pressed { background-color: %3; }"
+				"QToolButton:checked { background-color: %4; border-color: %5; color: %2; }"
+				"QToolButton:disabled { background: transparent; border-color: transparent; color: %6; }"
+				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
+				.arg( wwSkinColor( "text" ), wwSkinColor( "textBright" ), wwSkinColor( "bgToolDown" ),
+				      wwSkinColor( "accent" ), wwSkinColor( "accentHover" ), wwSkinColor( "textDisabled" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
 				tb->setMovable( false );
 				tb->setFloatable( false );
-				tb->setIconSize( QSize( 16, 16 ) );
+				tb->setIconSize( QSize( 14, 14 ) );
 				tb->setContentsMargins( 0, 0, 0, 0 );
-				tb->setFixedHeight( 28 );
-				tb->setStyleSheet( QStringLiteral( "QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px 4px; margin: 0px; }" ) );
+				tb->setFixedHeight( 24 );
+				tb->setStyleSheet( QStringLiteral(
+					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px 2px; margin: 0px; spacing: 2px; }"
+					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 26); }" ) );
+				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
+					btn->setFixedHeight( 20 );
+					btn->setStyleSheet( vpBtnQss );
+				}
+				for ( QComboBox * cb : tb->findChildren<QComboBox *>() ) {
+					cb->setFixedHeight( 20 );
+				}
 				// A QToolBar reports a tiny minimum because it is BUILT to overflow into an extension menu, so
 				// a layout will happily squeeze it and hide half its buttons behind a chevron.
 				tb->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Fixed );
 				tb->show();
 			}
-			// The mode bar takes its natural width; the render bar takes the slack — both VCenter-aligned on one 24px baseline.
+			// The mode bar takes its natural width; the render bar takes the slack — both VCenter-aligned in the 24px bar.
 			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
 			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
 		}

@@ -105,11 +105,13 @@ QToolBar QToolButton {
     padding: 0px 6px;
     color: ${text};
 }
-/* Viewport-internal toolbars (tMode, tRender) stay flat inside the single centralwidget panel */
+/* Viewport-internal toolbars (tMode, tRender) sit at the bottom of the 3D viewport with a half-transparent background */
 QWidget#ViewportHeaderBar {
-    background: transparent;
+    background-color: rgba(20, 21, 23, 140);
     border: none;
-    border-bottom: 1px solid ${borderDim};
+    border-top: 1px solid rgba(68, 72, 80, 110);
+    border-bottom-left-radius: 5px;
+    border-bottom-right-radius: 5px;
 }
 QWidget#ViewportHeaderBar QToolBar,
 QWidget#centralwidget QToolBar {
@@ -120,10 +122,36 @@ QWidget#centralwidget QToolBar {
     margin: 0px;
     spacing: 2px;
 }
-QWidget#centralwidget QToolBar QToolButton,
+QWidget#ViewportHeaderBar QToolButton,
+QWidget#centralwidget QToolBar QToolButton {
+    min-height: 18px;
+    max-height: 18px;
+    padding: 0px 5px;
+    margin: 0px;
+    background-color: rgba(36, 38, 42, 155);
+    border: 1px solid rgba(255, 255, 255, 16);
+    border-radius: 3px;
+}
+QWidget#ViewportHeaderBar QToolButton:hover,
+QWidget#centralwidget QToolBar QToolButton:hover {
+    background-color: rgba(60, 63, 68, 210);
+    border-color: rgba(99, 105, 118, 190);
+}
+QWidget#ViewportHeaderBar QToolButton:checked,
+QWidget#centralwidget QToolBar QToolButton:checked {
+    background-color: ${accent};
+    border-color: ${accentHover};
+    color: ${textBright};
+}
+QWidget#ViewportHeaderBar QComboBox,
 QWidget#centralwidget QToolBar QComboBox {
-    min-height: 24px;
-    max-height: 24px;
+    min-height: 18px;
+    max-height: 18px;
+    padding: 0px 18px 0px 6px;
+    margin: 0px;
+    background-color: rgba(36, 38, 42, 165);
+    border: 1px solid rgba(255, 255, 255, 18);
+    border-radius: 3px;
 }
 
 QStatusBar {
