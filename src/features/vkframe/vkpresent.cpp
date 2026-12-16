@@ -333,6 +333,9 @@ struct Vk
 	VKP( vkCmdBindVertexBuffers ); VKP( vkCmdBindIndexBuffer ); VKP( vkCmdDrawIndexedIndirect ); VKP( vkCmdSetDepthBias );
 	// lane VKAIR1: the air's stencil reference, the zero textures' clear
 	VKP( vkCmdSetStencilReference ); VKP( vkCmdClearColorImage );
+	// Wave 150D.1: native depth/stencil clear, buffer copy, and Vulkan 1.2 RenderPass2 depth resolve
+	VKP( vkCmdClearDepthStencilImage ); VKP( vkCmdCopyBuffer );
+	VKP( vkCreateRenderPass2 ); VKP( vkCmdBeginRenderPass2 ); VKP( vkCmdEndRenderPass2 );
 	VKP( vkCmdDrawIndexed );  // lane VKFAR2 G2: the stars' mesh and the moon's quad
 	// lane VKFLIGHT18: fxWork's crossings timed on the GPU (TOP / BOTTOM timestamps); tsPeriod 0: no timestamps on the queue
 	VKP( vkCreateQueryPool ); VKP( vkCmdResetQueryPool ); VKP( vkCmdWriteTimestamp ); VKP( vkGetQueryPoolResults );
@@ -883,6 +886,8 @@ bool makeDevice( std::string & why, bool headless = false, bool wantAsync = true
 	LD( vkCmdDispatch ); LD( vkCreateComputePipelines );
 	LD( vkCmdBindVertexBuffers ); LD( vkCmdBindIndexBuffer ); LD( vkCmdDrawIndexedIndirect ); LD( vkCmdSetDepthBias );
 	LD( vkCmdSetStencilReference ); LD( vkCmdClearColorImage );
+	LD( vkCmdClearDepthStencilImage ); LD( vkCmdCopyBuffer );
+	LD( vkCreateRenderPass2 ); LD( vkCmdBeginRenderPass2 ); LD( vkCmdEndRenderPass2 );
 	LD( vkCmdDrawIndexed );
 	LD( vkCreateQueryPool ); LD( vkCmdResetQueryPool ); LD( vkCmdWriteTimestamp ); LD( vkGetQueryPoolResults );
 #undef LD
@@ -1886,7 +1891,8 @@ void sharedFree( Shared & s, bool glAlive )
 const Shared * sharedFind( std::uintptr_t key )
 {
 	auto it = shareds().find( key );
-	return it != shareds().end() && it->second.glCtx == gl().ctx ? &it->second : nullptr;
+	void * wantCtx = view().native ? nullptr : gl().ctx;
+	return it != shareds().end() && it->second.glCtx == wantCtx ? &it->second : nullptr;
 }
 
 /* lane VKAIR9: a 2D colour view of slice z of a 3D shared target (level 0), a render pass attachment as GL's
@@ -2062,39 +2068,51 @@ bool makeView( int w, int h, int samples, std::string & why )
 	return true;
 }
 
-// Wave 150C: pure-Vulkan device-local image (GENERAL layout, zero Win32 export / GL_EXT_memory_object)
-bool makeImageNative( VkImage & img, VkDeviceMemory & mem, VkFormat fmt, int samples, int w, int h, bool depth,
-	double & mb, std::string & why )
+// Wave 150D.1: Vulkan format helpers & one-shot native submit helper
+bool vkFormatHasStencil( VkFormat fmt )
+{
+	return fmt == VK_FORMAT_D24_UNORM_S8_UINT || fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+std::size_t vkBytesPerTexel( VkFormat fmt )
+{
+	switch ( fmt ) {
+	case VK_FORMAT_R8_UNORM:
+	case VK_FORMAT_R8_UINT: return 1;
+	case VK_FORMAT_R8G8_UNORM:
+	case VK_FORMAT_D16_UNORM: return 2;
+	case VK_FORMAT_R8G8B8A8_UNORM:
+	case VK_FORMAT_R8G8B8A8_SRGB:
+	case VK_FORMAT_R16G16_SFLOAT:
+	case VK_FORMAT_R16G16_UNORM:
+	case VK_FORMAT_R32_SFLOAT:
+	case VK_FORMAT_R32_UINT:
+	case VK_FORMAT_R32_SINT:
+	case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+	case VK_FORMAT_D32_SFLOAT:
+	case VK_FORMAT_X8_D24_UNORM_PACK32:
+	case VK_FORMAT_D24_UNORM_S8_UINT: return 4;
+	case VK_FORMAT_R16G16B16A16_SFLOAT:
+	case VK_FORMAT_R16G16B16A16_UINT:
+	case VK_FORMAT_R32G32_SFLOAT:
+	case VK_FORMAT_R32G32_UINT:
+	case VK_FORMAT_D32_SFLOAT_S8_UINT: return 8;
+	case VK_FORMAT_R32G32B32A32_SFLOAT:
+	case VK_FORMAT_R32G32B32A32_UINT:
+	case VK_FORMAT_R32G32B32A32_SINT: return 16;
+	default: return 0;
+	}
+}
+
+template <class Fn>
+bool nativeOneShot( Fn && record, std::string & why )
 {
 	Vk & v = vk();
-	VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
-	ci.imageType = VK_IMAGE_TYPE_2D;
-	ci.format = fmt;
-	ci.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
-	ci.mipLevels = 1;
-	ci.arrayLayers = 1;
-	ci.samples = VkSampleCountFlagBits( samples );
-	ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-	ci.usage = depth
-		? ( VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-			| VK_IMAGE_USAGE_SAMPLED_BIT )
-		: ( VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-			| VK_IMAGE_USAGE_SAMPLED_BIT | ( samples == 1 ? VkImageUsageFlags( VK_IMAGE_USAGE_STORAGE_BIT ) : VkImageUsageFlags( 0 ) ) );
-	if ( v.vkCreateImage( v.dev, &ci, nullptr, &img ) != VK_SUCCESS ) {
-		why = "vkCreateImage (native view) failed";
+	if ( !v.ok ) {
+		why = "the present device is not ready";
 		return false;
 	}
-	VkMemoryRequirements r {};
-	v.vkGetImageMemoryRequirements( v.dev, img, &r );
-	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-	ai.allocationSize = r.size;
-	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
-	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &mem ) != VK_SUCCESS
-		|| v.vkBindImageMemory( v.dev, img, mem, 0 ) != VK_SUCCESS ) {
-		why = "device memory (native view) failed";
-		return false;
-	}
-	mb += double( r.size ) / ( 1024.0 * 1024.0 );
+	drain();
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
@@ -2107,29 +2125,119 @@ bool makeImageNative( VkImage & img, VkDeviceMemory & mem, VkFormat fmt, int sam
 			v.vkDestroyFence( v.dev, fence, nullptr );
 		if ( cmd )
 			v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
-		why = "command buffer / fence (native view) failed";
+		why = "command buffer / fence (native one-shot) failed";
 		return false;
 	}
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	v.vkBeginCommandBuffer( cmd, &bi );
-	VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-	b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image = img;
-	b.subresourceRange = { VkImageAspectFlags( depth ? ( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VK_IMAGE_ASPECT_COLOR_BIT ),
-		0, 1, 0, 1 };
-	v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
-	v.vkEndCommandBuffer( cmd );
-	const bool ok = oneShot( cmd, fence );
+	const bool recOk = record( cmd );
+	const bool endOk = recOk && ( v.vkEndCommandBuffer( cmd ) == VK_SUCCESS );
+	const bool ok = endOk && oneShot( cmd, fence );
 	v.vkDestroyFence( v.dev, fence, nullptr );
 	v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
-	if ( !ok ) {
-		why = "initial layout transition (native view) failed";
+	if ( !ok && why.empty() )
+		why = "native one-shot submit failed";
+	return ok;
+}
+
+// Wave 150D.1: generalized pure-Vulkan device-local image (2D, 3D+2D_ARRAY_COMPATIBLE, 2D_ARRAY, CUBE, CUBE_ARRAY; GENERAL layout)
+bool makeImageNativeEx( VkImage & img, VkDeviceMemory & mem, VkFormat fmt, int samples, int w, int h, int d, int layers, int levels,
+	VkImageType imgType, bool depth, bool cube, bool * slicesOut, double & mb, std::string & why )
+{
+	Vk & v = vk();
+	if ( slicesOut )
+		*slicesOut = false;
+	VkFormatProperties fp {};
+	v.vkGetPhysicalDeviceFormatProperties( v.phys, fmt, &fp );
+	const bool srgbFmt = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_SRGB;
+	VkImageCreateFlags flags = ( cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0 ) | ( srgbFmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0 );
+	VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	if ( depth ) {
+		usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	} else {
+		const bool wantColorAtt = ( fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT ) != 0;
+		const bool wantStorage = samples == 1 && ( fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT ) != 0;
+		if ( imgType == VK_IMAGE_TYPE_3D ) {
+			VkImageFormatProperties ip {};
+			const VkImageUsageFlags testU = usage | ( wantColorAtt ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0 )
+				| ( wantStorage ? VK_IMAGE_USAGE_STORAGE_BIT : 0 );
+			if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, fmt, imgType, VK_IMAGE_TILING_OPTIMAL, testU,
+					flags | VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &ip ) == VK_SUCCESS ) {
+				flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+				usage = testU;
+			} else if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, fmt, imgType, VK_IMAGE_TILING_OPTIMAL,
+					usage | ( wantColorAtt ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0 ), flags | VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &ip ) == VK_SUCCESS ) {
+				flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+				if ( wantColorAtt )
+					usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			} else {
+				if ( wantStorage )
+					usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+			}
+		} else {
+			if ( wantColorAtt )
+				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			if ( wantStorage ) {
+				VkImageFormatProperties ip {};
+				if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, fmt, imgType, VK_IMAGE_TILING_OPTIMAL,
+						usage | VK_IMAGE_USAGE_STORAGE_BIT, flags, &ip ) == VK_SUCCESS )
+					usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+			}
+		}
+	}
+	VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ci.flags = flags;
+	ci.imageType = imgType;
+	ci.format = fmt;
+	ci.extent = { std::uint32_t( w ), std::uint32_t( h ), std::uint32_t( imgType == VK_IMAGE_TYPE_3D ? d : 1 ) };
+	ci.mipLevels = std::uint32_t( std::max( levels, 1 ) );
+	ci.arrayLayers = std::uint32_t( std::max( layers, 1 ) );
+	ci.samples = VkSampleCountFlagBits( std::max( samples, 1 ) );
+	ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ci.usage = usage;
+	if ( v.vkCreateImage( v.dev, &ci, nullptr, &img ) != VK_SUCCESS ) {
+		why = "vkCreateImage (native image) failed";
 		return false;
 	}
+	VkMemoryRequirements r {};
+	v.vkGetImageMemoryRequirements( v.dev, img, &r );
+	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	ai.allocationSize = r.size;
+	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &mem ) != VK_SUCCESS
+		|| v.vkBindImageMemory( v.dev, img, mem, 0 ) != VK_SUCCESS ) {
+		why = "device memory (native image) failed";
+		return false;
+	}
+	mb += double( r.size ) / ( 1024.0 * 1024.0 );
+	const VkImageAspectFlags aspect = depth
+		? ( vkFormatHasStencil( fmt ) ? VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT ) )
+		: VkImageAspectFlags( VK_IMAGE_ASPECT_COLOR_BIT );
+	const bool ok = nativeOneShot( [&]( VkCommandBuffer cmd ) {
+		VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = img;
+		b.subresourceRange = { aspect, 0, ci.mipLevels, 0, ci.arrayLayers };
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+		return true;
+	}, why );
+	if ( !ok ) {
+		why = "initial layout transition (native image) failed";
+		return false;
+	}
+	if ( slicesOut )
+		*slicesOut = ( flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT ) != 0;
 	return true;
+}
+
+// Wave 150C: pure-Vulkan device-local 2D image wrapper (GENERAL layout, zero Win32 export / GL_EXT_memory_object)
+bool makeImageNative( VkImage & img, VkDeviceMemory & mem, VkFormat fmt, int samples, int w, int h, bool depth,
+	double & mb, std::string & why )
+{
+	return makeImageNativeEx( img, mem, fmt, samples, w, h, 1, 1, 1, VK_IMAGE_TYPE_2D, depth, false, nullptr, mb, why );
 }
 
 // Wave 150C: pure-Vulkan zero-GL ring of views (device-local RGBA8 + D24S8 + image views, zero GL interop)
@@ -2263,6 +2371,7 @@ constexpr int kToneDefMax = 10 + kFlareTexMax;
 struct Tone
 {
 	void * glCtx = nullptr;
+	bool native = false;  // Wave 150D.1: pure-Vulkan device-local HDR tone frame (zero GL interop)
 	int w = 0, h = 0, samples = 0;
 	VkImage color = VK_NULL_HANDLE, ds = VK_NULL_HANDLE;
 	VkDeviceMemory colorMem = VK_NULL_HANDLE, dsMem = VK_NULL_HANDLE;
@@ -2724,13 +2833,14 @@ bool toneBloomChain( const WwVkPresent::ToneBloom & b, std::string & why )
 		return false;
 	}
 	// the measure and the backdrop stay; the chain goes
-	bloomImgDrop( B.src, true );
-	bloomImgDrop( B.ring, true );
-	bloomImgDrop( B.comb, true );
-	bloomImgDrop( B.lod, true );
+	const bool glAlive = !view().native;
+	bloomImgDrop( B.src, glAlive );
+	bloomImgDrop( B.ring, glAlive );
+	bloomImgDrop( B.comb, glAlive );
+	bloomImgDrop( B.lod, glAlive );
 	for ( int i = 0; i < WwVkPresent::kToneBloomMips; i++ ) {
-		bloomImgDrop( B.mip[i], true );
-		bloomImgDrop( B.up[i], true );
+		bloomImgDrop( B.mip[i], glAlive );
+		bloomImgDrop( B.up[i], glAlive );
 	}
 	if ( B.pool )
 		v.vkDestroyDescriptorPool( v.dev, B.pool, nullptr );
@@ -2760,7 +2870,10 @@ bool toneBloomChain( const WwVkPresent::ToneBloom & b, std::string & why )
 		why = "the bloom chain's first layout change failed";
 		return false;
 	}
-	if ( !makeShared( B.comb.img, B.comb.mem, B.comb.tex, B.comb.obj, VK_FORMAT_R32G32B32A32_SFLOAT, kRgba32f, 1, W, H, false, B.mb, why ) ) {
+	const bool madeComb = view().native
+		? makeImageNative( B.comb.img, B.comb.mem, VK_FORMAT_R32G32B32A32_SFLOAT, 1, W, H, false, B.mb, why )
+		: makeShared( B.comb.img, B.comb.mem, B.comb.tex, B.comb.obj, VK_FORMAT_R32G32B32A32_SFLOAT, kRgba32f, 1, W, H, false, B.mb, why );
+	if ( !madeComb ) {
 		why = "the bloom combine's shared target: " + why;
 		return false;
 	}
@@ -2835,8 +2948,8 @@ bool toneBloomMeasure( int qw, int qh, std::string & why )
 	ToneBloomState & B = T.bloom;
 	if ( B.meas.img && B.measW == qw && B.measH == qh && B.read && B.measSet )
 		return true;
-	bloomImgDrop( B.meas, true );
-	bloomImgDrop( B.measFill, true );
+	bloomImgDrop( B.meas, !view().native );
+	bloomImgDrop( B.measFill, !view().native );
 	if ( B.measPool )
 		v.vkDestroyDescriptorPool( v.dev, B.measPool, nullptr );
 	B.measPool = VK_NULL_HANDLE;
@@ -2853,10 +2966,12 @@ bool toneBloomMeasure( int qw, int qh, std::string & why )
 	B.measHave = false;
 	B.measMb = 0.0;
 	B.measW = B.measH = 0;
-	if ( !makeShared( B.meas.img, B.meas.mem, B.meas.tex, B.meas.obj, VK_FORMAT_R32G32B32A32_SFLOAT, kRgba32f, 1, qw, qh, false, B.measMb,
-			why ) ) {
+	const bool madeMeas = view().native
+		? makeImageNative( B.meas.img, B.meas.mem, VK_FORMAT_R32G32B32A32_SFLOAT, 1, qw, qh, false, B.measMb, why )
+		: makeShared( B.meas.img, B.meas.mem, B.meas.tex, B.meas.obj, VK_FORMAT_R32G32B32A32_SFLOAT, kRgba32f, 1, qw, qh, false, B.measMb, why );
+	if ( !madeMeas ) {
 		why = "the measure's shared target: " + why;
-		bloomImgDrop( B.meas, true );
+		bloomImgDrop( B.meas, !view().native );
 		return false;
 	}
 	B.meas.w = qw;
@@ -2919,9 +3034,10 @@ bool toneBloomBack( int samples, std::string & why )
 	Vk & v = vk();
 	Tone & T = tone();
 	ToneBloomState & B = T.bloom;
-	bloomImgDrop( B.back, true );
-	bloomImgDrop( B.backMs, true );
-	bloomImgDrop( B.backFill, true );
+	const bool glAlive = !view().native;
+	bloomImgDrop( B.back, glAlive );
+	bloomImgDrop( B.backMs, glAlive );
+	bloomImgDrop( B.backFill, glAlive );
 	if ( B.backPool )
 		v.vkDestroyDescriptorPool( v.dev, B.backPool, nullptr );
 	B.backPool = VK_NULL_HANDLE;
@@ -2974,10 +3090,10 @@ void toneShare( bool on )
 			Shared s;
 			s.borrowed = true;
 			s.img = i ? T.ds : T.color;
-			s.view = i ? T.dsView : T.colorView;
+			s.view = i ? ( T.depthView ? T.depthView : T.dsView ) : T.colorView;
 			s.attView = i ? T.dsView : VK_NULL_HANDLE;
 			s.tex = i ? T.dsTex : T.colorTex;
-			s.glCtx = T.glCtx;
+			s.glCtx = T.native ? nullptr : T.glCtx;
 			s.w = T.w;
 			s.h = T.h;
 			s.samples = T.samples;
@@ -2997,8 +3113,9 @@ void toneFrameFree( bool glAlive )
 	Vk & v = vk();
 	Gl & g = gl();
 	Tone & T = tone();
+	const bool glClean = glAlive && !T.native;
 	toneShare( false );  // lane VKOBJ4 open item 3: the borrowed entries go before the images
-	if ( glAlive ) {
+	if ( glClean ) {
 		for ( GLuint * t : { &T.colorTex, &T.dsTex } )
 			if ( *t )
 				g.deleteTextures( 1, t );
@@ -3015,8 +3132,8 @@ void toneFrameFree( bool glAlive )
 	for ( VkDeviceMemory * m : { &T.colorMem, &T.dsMem } )
 		if ( *m )
 			v.vkFreeMemory( v.dev, *m, nullptr );
-	toneMeasureDrop( glAlive );
-	toneBloomFree( glAlive );
+	toneMeasureDrop( glClean );
+	toneBloomFree( glClean );
 	T.colorTex = T.dsTex = T.colorObj = T.dsObj = 0;
 	T.colorView = T.stencilView = T.dsView = T.depthView = VK_NULL_HANDLE;
 	T.color = T.ds = VK_NULL_HANDLE;
@@ -3024,6 +3141,7 @@ void toneFrameFree( bool glAlive )
 	T.w = T.h = T.samples = 0;
 	T.frameMb = 0.0;
 	T.glCtx = nullptr;
+	T.native = false;
 	T.descDirty = true;
 }
 
@@ -3648,15 +3766,16 @@ bool toneWork( std::string & why )
 	Tone & T = tone();
 	if ( !toneRecord( why ) )
 		return false;
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &T.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &T.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &T.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &T.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &T.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, T.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the tone pass) returned " + std::to_string( int( r ) );
@@ -4111,15 +4230,16 @@ bool taaWork( std::string & why )
 	Taa & A = taa();
 	if ( !taaRecord( why ) )
 		return false;
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &A.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &A.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &A.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &A.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &A.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, A.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the temporal AA) returned " + std::to_string( int( r ) );
@@ -4139,11 +4259,12 @@ bool mergeWork( std::string & why )
 	T.subOk = false;
 	if ( !toneRecord( why ) || !taaRecord( why ) )
 		return false;
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &A.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &A.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &T.cmd;
 	VkResult r = v.vkQueueSubmit( v.queue, 1, &si, T.fence );
@@ -4155,8 +4276,8 @@ bool mergeWork( std::string & why )
 	VkSubmitInfo sa { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	sa.commandBufferCount = 1;
 	sa.pCommandBuffers = &A.cmd;
-	sa.signalSemaphoreCount = 1;
-	sa.pSignalSemaphores = &A.vkDone;
+	sa.signalSemaphoreCount = native ? 0 : 1;
+	sa.pSignalSemaphores = native ? nullptr : &A.vkDone;
 	r = v.vkQueueSubmit( v.queue, 1, &sa, A.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the merged crossing's TAA) returned " + std::to_string( int( r ) );
@@ -4579,6 +4700,24 @@ bool viewBeginNative( int w, int h, int samples, std::string & why )
 	return true;
 }
 
+bool viewIsNative()
+{
+	return view().native;
+}
+
+int viewSamples()
+{
+	return std::max( view().samples, 1 );
+}
+
+bool viewSize( int & w, int & h )
+{
+	const View & V = view();
+	w = V.w;
+	h = V.h;
+	return V.w > 0 && V.h > 0;
+}
+
 bool readViewFrame( std::vector<std::uint8_t> & rgbaOut, int & wOut, int & hOut, std::string & why )
 {
 	rgbaOut.clear();
@@ -4897,15 +5036,149 @@ bool toneFrame( int w, int h, int samples, unsigned & color, unsigned & ds, std:
 	return true;
 }
 
+bool toneFrameNative( int w, int h, int samples, std::string & why )
+{
+	Tone & T = tone();
+	Vk & v = vk();
+	if ( !v.ok ) {
+		why = "the present device is not ready (native toneFrame)";
+		return false;
+	}
+	if ( T.broken ) {
+		why = T.brokenWhy;
+		return false;
+	}
+	samples = std::max( samples, 1 );
+	if ( w < 1 || h < 1 ) {
+		why = "native toneFrame: empty size";
+		return false;
+	}
+	if ( T.native && T.color && T.ds && T.colorView && T.dsView && T.w == w && T.h == h && T.samples == samples )
+		return true;
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	T.pending = false;
+	toneFrameFree( !T.native && gl().ok && T.glCtx == gl().ctx );
+	if ( !toneStatic( why ) )
+		return false;
+	T.native = true;
+	T.glCtx = nullptr;
+	if ( !makeImageNative( T.color, T.colorMem, VK_FORMAT_R16G16B16A16_SFLOAT, samples, w, h, false, T.frameMb, why )
+		|| !makeImageNative( T.ds, T.dsMem, VK_FORMAT_D24_UNORM_S8_UINT, samples, w, h, true, T.frameMb, why ) ) {
+		toneFrameFree( false );
+		return false;
+	}
+	T.colorView = imageView( T.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT );
+	T.stencilView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT );
+	T.dsView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
+	T.depthView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT );
+	if ( !T.colorView || !T.stencilView || !T.dsView || !T.depthView ) {
+		why = "native toneFrame views failed";
+		toneFrameFree( false );
+		return false;
+	}
+	T.w = w;
+	T.h = h;
+	T.samples = samples;
+	T.descDirty = true;
+	toneShare( true );
+	sharedGen()++;
+	return true;
+}
+
+bool toneFrameIsNative()
+{
+	const Tone & T = tone();
+	return T.native && view().native && T.color != VK_NULL_HANDLE && T.colorView != VK_NULL_HANDLE;
+}
+
+std::uintptr_t toneFrameColorKey()
+{
+	return reinterpret_cast<std::uintptr_t>( &kToneShareColor );
+}
+
+std::uintptr_t toneFrameDsKey()
+{
+	return reinterpret_cast<std::uintptr_t>( &kToneShareDs );
+}
+
+bool toneFrameClearNative( const float rgba[4], float depth, std::uint32_t stencil, std::string & why )
+{
+	Vk & v = vk();
+	Tone & T = tone();
+	if ( !T.native || !T.color || !T.ds ) {
+		why = "no native toneFrame to clear";
+		return false;
+	}
+	if ( !v.vkCmdClearColorImage || !v.vkCmdClearDepthStencilImage ) {
+		why = "missing vkCmdClear* entry points";
+		return false;
+	}
+	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		VkClearColorValue cc {};
+		if ( rgba )
+			std::memcpy( cc.float32, rgba, 16 );
+		const VkImageSubresourceRange cr { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		v.vkCmdClearColorImage( cmd, T.color, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &cr );
+		const VkClearDepthStencilValue ds { depth, stencil };
+		const VkImageSubresourceRange dr { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 };
+		v.vkCmdClearDepthStencilImage( cmd, T.ds, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &dr );
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		return true;
+	}, why );
+}
+
+bool toneFrameCopyDepthToViewNative( std::string & why )
+{
+	Vk & v = vk();
+	Tone & T = tone();
+	View & V = view();
+	if ( !T.native || !T.ds || !V.native || V.cur < 0 || !V.slot[V.cur].ds ) {
+		why = "no native toneFrame or active native view slot for depth copy";
+		return false;
+	}
+	if ( T.w != V.w || T.h != V.h || T.samples != V.samples ) {
+		why = "native toneFrame depth size/samples mismatch with view";
+		return false;
+	}
+	VkImage dstDs = V.slot[V.cur].ds;
+	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		VkImageCopy cp {};
+		cp.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 };
+		cp.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 };
+		cp.extent = { std::uint32_t( T.w ), std::uint32_t( T.h ), 1 };
+		v.vkCmdCopyImage( cmd, T.ds, VK_IMAGE_LAYOUT_GENERAL, dstDs, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		return true;
+	}, why );
+}
+
 bool toneFrameIs( unsigned color )
 {
-	return color && tone().colorTex == color && tone().glCtx == gl().ctx;
+	const Tone & T = tone();
+	if ( T.native && view().native )
+		return T.color != VK_NULL_HANDLE && T.colorView != VK_NULL_HANDLE;
+	return color && T.colorTex == color && T.glCtx == gl().ctx;
 }
 
 bool toneFrameSize( int & w, int & h )
 {
 	const Tone & T = tone();
-	const bool live = T.colorTex && T.glCtx == gl().ctx;
+	const bool live = ( T.native && view().native ) ? ( T.color != VK_NULL_HANDLE ) : ( T.colorTex && T.glCtx == gl().ctx );
 	w = live ? T.w : 0;
 	h = live ? T.h : 0;
 	return live;
@@ -4920,7 +5193,7 @@ void toneFrameDrop()
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
 	T.pending = false;
-	toneFrameFree( gl().ok && T.glCtx == gl().ctx );
+	toneFrameFree( !T.native && gl().ok && T.glCtx == gl().ctx );
 }
 
 bool sharedTarget( std::uintptr_t key, int type, int w, int h, int d, unsigned glFmt, unsigned & tex, std::string & why, int levels,
@@ -5008,10 +5281,720 @@ bool sharedTarget( std::uintptr_t key, int type, int w, int h, int d, unsigned g
 	return true;
 }
 
+bool sharedTargetNative( std::uintptr_t key, int type, int w, int h, int d, unsigned glFmt, std::string & why, int levels, int samples )
+{
+	Vk & v = vk();
+	SharedStat & st = sharedStat();
+	auto fail = [&]( const std::string & r ) {
+		why = r;
+		st.fails++;
+		st.failWhy = r;
+		return false;
+	};
+	if ( !v.ok )
+		return fail( "the present device is not ready (native shared target)" );
+	if ( w < 1 || h < 1 || type < 0 || type > 4 || ( ( type == 3 || type == 4 ) && w != h ) )
+		return fail( "a native shared target of size " + std::to_string( w ) + "x" + std::to_string( h ) + " type " + std::to_string( type ) );
+	bool depth = false;
+	const VkFormat fmt = vkFormatOf( GLenum( glFmt ), depth );
+	if ( fmt == VK_FORMAT_UNDEFINED )
+		return fail( "GL format " + std::to_string( glFmt ) + " has no native shared target" );
+	d = type == 0 ? 1 : type == 4 ? 6 : std::max( d, 1 );
+	samples = std::max( samples, 1 );
+	if ( samples > 1 && type != 0 )
+		return fail( "a multisample native shared target is 2D only" );
+	if ( type == 3 && d % 6 )
+		return fail( "a native cube array is six layers a cube (" + std::to_string( d ) + " layers)" );
+	levels = depth || samples > 1 ? 1 : std::max( levels, 1 );
+	auto it = shareds().find( key );
+	if ( it != shareds().end() ) {
+		Shared & s = it->second;
+		if ( !s.borrowed && s.glCtx == nullptr && s.tex == 0 && s.type == type && s.w == w && s.h == h && s.d == d
+			&& s.glFmt == glFmt && s.levels == levels && s.samples == samples )
+			return true;
+	}
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	if ( it != shareds().end() ) {
+		st.mb -= it->second.mb;
+		sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
+		shareds().erase( it );
+		st.dropped++;
+	}
+	Shared s;
+	const VkImageType imgType = type == 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+	const int layers = type >= 2 ? d : 1;
+	const bool cube = ( type == 3 || type == 4 );
+	if ( !makeImageNativeEx( s.img, s.mem, fmt, samples, w, h, type == 1 ? d : 1, layers, levels, imgType, depth, cube, &s.slices, s.mb, why ) ) {
+		sharedFree( s, false );
+		return fail( why );
+	}
+	const VkImageViewType viewType = type == 1 ? VK_IMAGE_VIEW_TYPE_3D : type == 2 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+		: type == 3 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : type == 4 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
+	s.view = imageView( s.img, viewType, fmt, depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( levels ),
+		std::uint32_t( layers ) );
+	if ( !s.view ) {
+		sharedFree( s, false );
+		return fail( "a native shared target's image view failed" );
+	}
+	if ( vkFormatHasStencil( fmt ) ) {
+		s.attView = imageView( s.img, viewType, fmt, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, std::uint32_t( layers ) );
+		if ( !s.attView ) {
+			sharedFree( s, false );
+			return fail( "a native shared target's depth/stencil view failed" );
+		}
+	}
+	s.glCtx = nullptr;
+	s.tex = 0;
+	s.type = type;
+	s.w = w;
+	s.h = h;
+	s.d = d;
+	s.levels = levels;
+	s.samples = samples;
+	s.glFmt = GLenum( glFmt );
+	s.fmt = fmt;
+	st.made++;
+	st.mb += s.mb;
+	shareds()[key] = s;
+	sharedGen()++;
+	return true;
+}
+
+bool sharedUploadSubNative( std::uintptr_t key, int level, int x, int y, int z, int w, int h, int d,
+	const void * data, std::size_t bytes, std::string & why )
+{
+	Vk & v = vk();
+	const Shared * s = sharedFind( key );
+	if ( !v.ok || !s || !s->img ) {
+		why = "no native shared target of that key";
+		return false;
+	}
+	if ( !data || !bytes || w < 1 || h < 1 || d < 1 || level < 0 || level >= s->levels ) {
+		why = "sharedUploadSubNative: invalid rect or level";
+		return false;
+	}
+	bool isDepth = false;
+	vkFormatOf( s->glFmt, isDepth );
+	const std::size_t bpp = vkBytesPerTexel( s->fmt );
+	const std::size_t need = std::size_t( w ) * std::size_t( h ) * std::size_t( d ) * bpp;
+	if ( !bpp || bytes < need ) {
+		why = "sharedUploadSubNative: unsupported format or short buffer";
+		return false;
+	}
+	VkBuffer stg = VK_NULL_HANDLE;
+	VkDeviceMemory stgMem = VK_NULL_HANDLE;
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = VkDeviceSize( need );
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	bool ok = v.vkCreateBuffer( v.dev, &bci, nullptr, &stg ) == VK_SUCCESS;
+	if ( ok ) {
+		VkMemoryRequirements br {};
+		v.vkGetBufferMemoryRequirements( v.dev, stg, &br );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = br.size;
+		ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		void * p = nullptr;
+		ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &stgMem ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, stg, stgMem, 0 ) == VK_SUCCESS
+			&& v.vkMapMemory( v.dev, stgMem, 0, VkDeviceSize( need ), 0, &p ) == VK_SUCCESS && p != nullptr;
+		if ( ok ) {
+			std::memcpy( p, data, need );
+			v.vkUnmapMemory( v.dev, stgMem );
+		}
+	}
+	if ( ok ) {
+		const VkImageAspectFlags aspect = isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+		ok = nativeOneShot( [&]( VkCommandBuffer cmd ) {
+			VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+			pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+			VkBufferImageCopy c {};
+			c.imageSubresource = { aspect, std::uint32_t( level ), std::uint32_t( s->type >= 2 ? z : 0 ),
+				std::uint32_t( s->type >= 2 ? d : 1 ) };
+			c.imageOffset = { x, y, s->type == 1 ? z : 0 };
+			c.imageExtent = { std::uint32_t( w ), std::uint32_t( h ), std::uint32_t( s->type == 1 ? d : 1 ) };
+			v.vkCmdCopyBufferToImage( cmd, stg, s->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c );
+			VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+			return true;
+		}, why );
+	}
+	if ( stg )
+		v.vkDestroyBuffer( v.dev, stg, nullptr );
+	if ( stgMem )
+		v.vkFreeMemory( v.dev, stgMem, nullptr );
+	if ( !ok && why.empty() )
+		why = "sharedUploadSubNative failed";
+	return ok;
+}
+
+bool sharedUploadNative( std::uintptr_t key, const void * data, std::size_t bytes, int mip, int zLayer, bool genMips, std::string & why )
+{
+	Vk & v = vk();
+	const Shared * s = sharedFind( key );
+	if ( !v.ok || !s || !s->img ) {
+		why = "no native shared target of that key";
+		return false;
+	}
+	if ( !data || !bytes || mip < 0 || mip >= s->levels ) {
+		why = "sharedUploadNative: invalid data or mip";
+		return false;
+	}
+	const int lw = std::max( s->w >> mip, 1 );
+	const int lh = std::max( s->h >> mip, 1 );
+	const int ldFull = s->type == 1 ? std::max( s->d >> mip, 1 ) : s->type >= 2 ? s->d : 1;
+	const int zOff = zLayer >= 0 ? zLayer : 0;
+	const int ld = zLayer >= 0 ? 1 : ldFull;
+	if ( zOff < 0 || zOff + ld > ldFull ) {
+		why = "sharedUploadNative: zLayer out of range";
+		return false;
+	}
+	// 3D CPU 2x2x2 box mipgen (e.g. cloudinshare.h 128^3 R8 noise — avoids 3D BLIT_DST limitations)
+	if ( genMips && mip == 0 && s->levels > 1 && s->type == 1 && zLayer < 0 ) {
+		if ( s->fmt == VK_FORMAT_R8_UNORM || s->fmt == VK_FORMAT_R8G8B8A8_UNORM ) {
+			const int ch = s->fmt == VK_FORMAT_R8_UNORM ? 1 : 4;
+			const std::size_t n0 = std::size_t( lw ) * std::size_t( lh ) * std::size_t( ld ) * std::size_t( ch );
+			if ( bytes < n0 ) {
+				why = "sharedUploadNative (3D mips): short buffer";
+				return false;
+			}
+			std::vector<std::vector<std::uint8_t>> mipsData( static_cast<std::size_t>( s->levels ) );
+			mipsData[0].assign( static_cast<const std::uint8_t *>( data ), static_cast<const std::uint8_t *>( data ) + n0 );
+			std::size_t totalBytes = ( n0 + 15u ) & ~std::size_t( 15u );
+			int pw = lw, ph = lh, pd = ld;
+			for ( int l = 1; l < s->levels; l++ ) {
+				const int nw = std::max( pw >> 1, 1 ), nh = std::max( ph >> 1, 1 ), nd = std::max( pd >> 1, 1 );
+				auto & dst = mipsData[std::size_t( l )];
+				const auto & src = mipsData[std::size_t( l - 1 )];
+				dst.resize( std::size_t( nw ) * std::size_t( nh ) * std::size_t( nd ) * std::size_t( ch ) );
+				for ( int z = 0; z < nd; z++ ) {
+					const int z0 = std::min( z * 2, pd - 1 ), z1 = std::min( z * 2 + 1, pd - 1 );
+					for ( int y = 0; y < nh; y++ ) {
+						const int y0 = std::min( y * 2, ph - 1 ), y1 = std::min( y * 2 + 1, ph - 1 );
+						for ( int x = 0; x < nw; x++ ) {
+							const int x0 = std::min( x * 2, pw - 1 ), x1 = std::min( x * 2 + 1, pw - 1 );
+							for ( int c = 0; c < ch; c++ ) {
+								auto at = [&]( int ix, int iy, int iz ) -> std::uint32_t {
+									return src[( ( std::size_t( iz ) * std::size_t( ph ) + std::size_t( iy ) ) * std::size_t( pw ) + std::size_t( ix ) ) * std::size_t( ch ) + std::size_t( c )];
+								};
+								const std::uint32_t sum = at( x0, y0, z0 ) + at( x1, y0, z0 ) + at( x0, y1, z0 ) + at( x1, y1, z0 )
+									+ at( x0, y0, z1 ) + at( x1, y0, z1 ) + at( x0, y1, z1 ) + at( x1, y1, z1 );
+								dst[( ( std::size_t( z ) * std::size_t( nh ) + std::size_t( y ) ) * std::size_t( nw ) + std::size_t( x ) ) * std::size_t( ch ) + std::size_t( c )]
+									= std::uint8_t( ( sum + 4u ) >> 3 );
+							}
+						}
+					}
+				}
+				totalBytes += ( dst.size() + 15u ) & ~std::size_t( 15u );
+				pw = nw; ph = nh; pd = nd;
+			}
+			VkBuffer stg = VK_NULL_HANDLE;
+			VkDeviceMemory stgMem = VK_NULL_HANDLE;
+			VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+			bci.size = VkDeviceSize( totalBytes );
+			bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+			std::vector<VkBufferImageCopy> copies;
+			bool ok = v.vkCreateBuffer( v.dev, &bci, nullptr, &stg ) == VK_SUCCESS;
+			if ( ok ) {
+				VkMemoryRequirements br {};
+				v.vkGetBufferMemoryRequirements( v.dev, stg, &br );
+				VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+				ai.allocationSize = br.size;
+				ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+				void * p = nullptr;
+				ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &stgMem ) == VK_SUCCESS
+					&& v.vkBindBufferMemory( v.dev, stg, stgMem, 0 ) == VK_SUCCESS
+					&& v.vkMapMemory( v.dev, stgMem, 0, VkDeviceSize( totalBytes ), 0, &p ) == VK_SUCCESS && p != nullptr;
+				if ( ok ) {
+					std::size_t off = 0;
+					for ( int l = 0; l < s->levels; l++ ) {
+						const auto & m = mipsData[std::size_t( l )];
+						std::memcpy( static_cast<std::uint8_t *>( p ) + off, m.data(), m.size() );
+						VkBufferImageCopy c {};
+						c.bufferOffset = VkDeviceSize( off );
+						c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( l ), 0, 1 };
+						c.imageExtent = { std::uint32_t( std::max( s->w >> l, 1 ) ), std::uint32_t( std::max( s->h >> l, 1 ) ),
+							std::uint32_t( std::max( s->d >> l, 1 ) ) };
+						copies.push_back( c );
+						off += ( m.size() + 15u ) & ~std::size_t( 15u );
+					}
+					v.vkUnmapMemory( v.dev, stgMem );
+				}
+			}
+			if ( ok ) {
+				ok = nativeOneShot( [&]( VkCommandBuffer cmd ) {
+					VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+					pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+					pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+					v.vkCmdCopyBufferToImage( cmd, stg, s->img, VK_IMAGE_LAYOUT_GENERAL, std::uint32_t( copies.size() ), copies.data() );
+					VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+					post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+					v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+					return true;
+				}, why );
+			}
+			if ( stg )
+				v.vkDestroyBuffer( v.dev, stg, nullptr );
+			if ( stgMem )
+				v.vkFreeMemory( v.dev, stgMem, nullptr );
+			return ok;
+		}
+	}
+	if ( !sharedUploadSubNative( key, mip, 0, 0, zOff, lw, lh, ld, data, bytes, why ) )
+		return false;
+	if ( genMips && mip == 0 && s->levels > 1 && s->type != 1 ) {
+		VkFormatProperties fp {};
+		v.vkGetPhysicalDeviceFormatProperties( v.phys, s->fmt, &fp );
+		if ( ( fp.optimalTilingFeatures & ( VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT ) )
+			== ( VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT ) ) {
+			const std::uint32_t baseLayer = std::uint32_t( s->type >= 2 ? zOff : 0 );
+			const std::uint32_t layerCnt = std::uint32_t( s->type >= 2 ? ld : 1 );
+			return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+				int sw = lw, sh = lh;
+				for ( int l = 1; l < s->levels; l++ ) {
+					const int dw = std::max( sw >> 1, 1 ), dh = std::max( sh >> 1, 1 );
+					VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+					mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+					v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr );
+					VkImageBlit bl {};
+					bl.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( l - 1 ), baseLayer, layerCnt };
+					bl.srcOffsets[1] = { sw, sh, 1 };
+					bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( l ), baseLayer, layerCnt };
+					bl.dstOffsets[1] = { dw, dh, 1 };
+					v.vkCmdBlitImage( cmd, s->img, VK_IMAGE_LAYOUT_GENERAL, s->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR );
+					sw = dw; sh = dh;
+				}
+				VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+				return true;
+			}, why );
+		}
+	}
+	return true;
+}
+
+bool sharedClearNative( std::uintptr_t key, const float rgba[4], std::string & why )
+{
+	Vk & v = vk();
+	const Shared * s = sharedFind( key );
+	if ( !v.ok || !s || !s->img ) {
+		why = "no native shared target of that key to clear";
+		return false;
+	}
+	bool isDepth = false;
+	vkFormatOf( s->glFmt, isDepth );
+	const std::uint32_t layers = std::uint32_t( s->type >= 2 ? std::max( s->d, 1 ) : 1 );
+	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		if ( isDepth ) {
+			const VkImageAspectFlags asp = vkFormatHasStencil( s->fmt )
+				? VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT );
+			const VkClearDepthStencilValue ds { rgba ? rgba[0] : 1.0f, rgba ? std::uint32_t( rgba[1] ) : 0u };
+			const VkImageSubresourceRange r { asp, 0, std::uint32_t( std::max( s->levels, 1 ) ), 0, layers };
+			v.vkCmdClearDepthStencilImage( cmd, s->img, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &r );
+		} else {
+			VkClearColorValue cc {};
+			if ( rgba )
+				std::memcpy( cc.float32, rgba, 16 );
+			const VkImageSubresourceRange r { VK_IMAGE_ASPECT_COLOR_BIT, 0, std::uint32_t( std::max( s->levels, 1 ) ), 0, layers };
+			v.vkCmdClearColorImage( cmd, s->img, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &r );
+		}
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		return true;
+	}, why );
+}
+
+bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int dstX, int dstY,
+	std::uintptr_t srcKey, int srcLevel, int srcLayer, int srcX, int srcY, int w, int h,
+	bool depthAspect, bool resolve, std::string & why )
+{
+	Vk & v = vk();
+	View & V = view();
+	if ( !v.ok || w < 1 || h < 1 ) {
+		why = "sharedCopyNative: device not ready or empty rect";
+		return false;
+	}
+	struct ImgRef
+	{
+		VkImage img = VK_NULL_HANDLE;
+		VkImageView attView = VK_NULL_HANDLE;
+		VkFormat fmt = VK_FORMAT_UNDEFINED;
+		int w = 0, h = 0, samples = 1, levels = 1, layers = 1;
+	};
+	auto lookup = [&]( std::uintptr_t k, ImgRef & out ) -> bool {
+		if ( k == 0 ) {
+			if ( !V.native || V.cur < 0 )
+				return false;
+			ViewSlot & vs = V.slot[V.cur];
+			out.img = depthAspect ? vs.ds : vs.color;
+			out.attView = depthAspect ? vs.dsView : vs.colorView;
+			out.fmt = depthAspect ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+			out.w = V.w;
+			out.h = V.h;
+			out.samples = std::max( V.samples, 1 );
+			out.levels = 1;
+			out.layers = 1;
+			return out.img != VK_NULL_HANDLE;
+		}
+		const Shared * s = sharedFind( k );
+		if ( !s || !s->img )
+			return false;
+		out.img = s->img;
+		out.attView = s->attView ? s->attView : s->view;
+		out.fmt = s->fmt;
+		out.w = s->w;
+		out.h = s->h;
+		out.samples = std::max( s->samples, 1 );
+		out.levels = std::max( s->levels, 1 );
+		out.layers = s->type >= 2 ? std::max( s->d, 1 ) : 1;
+		return true;
+	};
+	ImgRef src, dst;
+	if ( !lookup( srcKey, src ) || !lookup( dstKey, dst ) ) {
+		why = "sharedCopyNative: missing source or destination target";
+		return false;
+	}
+	( void ) resolve;
+	// Strictly gate MSAA resolve on src.samples > 1 && dst.samples == 1 to satisfy VUID-03180 / VUID-00257 / VUID-00259
+	const bool doResolve = ( src.samples > 1 && dst.samples == 1 );
+	if ( doResolve && depthAspect ) {
+		// Vulkan 1.2 core depth/stencil resolve (SAMPLE_ZERO matches glBlitFramebuffer GL_NEAREST)
+		if ( !v.vkCreateRenderPass2 || !v.vkCmdBeginRenderPass2 || !v.vkCmdEndRenderPass2 ) {
+			why = "sharedCopyNative: missing Vulkan 1.2 RenderPass2 for MSAA depth resolve";
+			return false;
+		}
+		if ( !src.attView || !dst.attView ) {
+			why = "sharedCopyNative: missing attachment views for MSAA depth resolve";
+			return false;
+		}
+		if ( src.levels != 1 || src.layers != 1 ) {
+			why = "sharedCopyNative: MSAA depth resolve requires single-mip single-layer source";
+			return false;
+		}
+		const bool hasSt = vkFormatHasStencil( src.fmt ) && vkFormatHasStencil( dst.fmt );
+		const bool sameSize = ( src.fmt == dst.fmt && src.w == dst.w && src.h == dst.h
+			&& dst.levels == 1 && dst.layers == 1
+			&& srcX == 0 && srcY == 0 && dstX == 0 && dstY == 0
+			&& w == src.w && h == src.h && srcLevel == 0 && dstLevel == 0 && srcLayer == 0 && dstLayer == 0 );
+		if ( !sameSize && src.fmt != dst.fmt ) {
+			VkFormatProperties sfp {}, dfp {};
+			v.vkGetPhysicalDeviceFormatProperties( v.phys, src.fmt, &sfp );
+			v.vkGetPhysicalDeviceFormatProperties( v.phys, dst.fmt, &dfp );
+			if ( !( sfp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT )
+				|| !( dfp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT ) ) {
+				why = "sharedCopyNative: mismatched depth formats cannot be blitted";
+				return false;
+			}
+		}
+		VkImage tmpImg = VK_NULL_HANDLE;
+		VkDeviceMemory tmpMem = VK_NULL_HANDLE;
+		VkImageView tmpAttView = VK_NULL_HANDLE;
+		double tmpMb = 0.0;
+		if ( !sameSize ) {
+			if ( !makeImageNative( tmpImg, tmpMem, src.fmt, 1, src.w, src.h, true, tmpMb, why ) )
+				return false;
+			tmpAttView = imageView( tmpImg, VK_IMAGE_VIEW_TYPE_2D, src.fmt,
+				vkFormatHasStencil( src.fmt ) ? VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT )
+				: VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT ) );
+			if ( !tmpAttView ) {
+				v.vkDestroyImage( v.dev, tmpImg, nullptr );
+				v.vkFreeMemory( v.dev, tmpMem, nullptr );
+				why = "sharedCopyNative: tmp resolve depth view failed";
+				return false;
+			}
+		}
+		VkAttachmentDescription2 atts[2] = {};
+		for ( int i = 0; i < 2; i++ )
+			atts[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+		atts[0].format = src.fmt;
+		atts[0].samples = VkSampleCountFlagBits( src.samples );
+		atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		atts[0].stencilLoadOp = hasSt ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[0].stencilStoreOp = hasSt ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		atts[0].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+		atts[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+		atts[1].format = src.fmt;
+		atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+		atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[1].stencilStoreOp = hasSt ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		atts[1].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+		atts[1].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+		VkAttachmentReference2 dsRef { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 0, VK_IMAGE_LAYOUT_GENERAL, 0 };
+		VkAttachmentReference2 dsResRef { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 1, VK_IMAGE_LAYOUT_GENERAL, 0 };
+		VkSubpassDescriptionDepthStencilResolve dsRes { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE };
+		dsRes.depthResolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+		dsRes.stencilResolveMode = hasSt ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+		dsRes.pDepthStencilResolveAttachment = &dsResRef;
+		VkSubpassDescription2 sub { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2 };
+		sub.pNext = &dsRes;
+		sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+		sub.pDepthStencilAttachment = &dsRef;
+		VkRenderPassCreateInfo2 rpci { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2 };
+		rpci.attachmentCount = 2;
+		rpci.pAttachments = atts;
+		rpci.subpassCount = 1;
+		rpci.pSubpasses = &sub;
+		VkRenderPass rp = VK_NULL_HANDLE;
+		VkFramebuffer fb = VK_NULL_HANDLE;
+		bool ok = v.vkCreateRenderPass2( v.dev, &rpci, nullptr, &rp ) == VK_SUCCESS;
+		if ( ok ) {
+			const VkImageView views[2] = { src.attView, sameSize ? dst.attView : tmpAttView };
+			VkFramebufferCreateInfo fci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+			fci.renderPass = rp;
+			fci.attachmentCount = 2;
+			fci.pAttachments = views;
+			fci.width = std::uint32_t( src.w );
+			fci.height = std::uint32_t( src.h );
+			fci.layers = 1;
+			ok = v.vkCreateFramebuffer( v.dev, &fci, nullptr, &fb ) == VK_SUCCESS;
+		}
+		if ( ok ) {
+			ok = nativeOneShot( [&]( VkCommandBuffer cmd ) {
+				VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+				pre.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+				v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+					VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+				VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+				rbi.renderPass = rp;
+				rbi.framebuffer = fb;
+				rbi.renderArea = { { 0, 0 }, { std::uint32_t( src.w ), std::uint32_t( src.h ) } };
+				VkSubpassBeginInfo sbi { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE };
+				VkSubpassEndInfo sei { VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
+				v.vkCmdBeginRenderPass2( cmd, &rbi, &sbi );
+				v.vkCmdEndRenderPass2( cmd, &sei );
+				if ( !sameSize ) {
+					VkMemoryBarrier mid { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+					mid.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+					mid.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+					v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+						0, 1, &mid, 0, nullptr, 0, nullptr );
+					if ( src.fmt == dst.fmt ) {
+						VkImageCopy cp {};
+						cp.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
+						cp.srcOffset = { srcX, srcY, 0 };
+						cp.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
+						cp.dstOffset = { dstX, dstY, 0 };
+						cp.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+						v.vkCmdCopyImage( cmd, tmpImg, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+					} else {
+						VkImageBlit bl {};
+						bl.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
+						bl.srcOffsets[0] = { srcX, srcY, 0 };
+						bl.srcOffsets[1] = { srcX + w, srcY + h, 1 };
+						bl.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
+						bl.dstOffsets[0] = { dstX, dstY, 0 };
+						bl.dstOffsets[1] = { dstX + w, dstY + h, 1 };
+						v.vkCmdBlitImage( cmd, tmpImg, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST );
+					}
+				}
+				VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				post.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+				post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+				return true;
+			}, why );
+		}
+		if ( fb )
+			v.vkDestroyFramebuffer( v.dev, fb, nullptr );
+		if ( rp )
+			v.vkDestroyRenderPass( v.dev, rp, nullptr );
+		if ( tmpAttView )
+			v.vkDestroyImageView( v.dev, tmpAttView, nullptr );
+		if ( tmpImg )
+			v.vkDestroyImage( v.dev, tmpImg, nullptr );
+		if ( tmpMem )
+			v.vkFreeMemory( v.dev, tmpMem, nullptr );
+		return ok;
+	}
+	if ( !doResolve && src.samples != dst.samples ) {
+		why = "sharedCopyNative: incompatible sample counts (" + std::to_string( src.samples ) + " -> " + std::to_string( dst.samples ) + ")";
+		return false;
+	}
+	if ( !doResolve && src.fmt != dst.fmt ) {
+		if ( src.samples > 1 ) {
+			why = "sharedCopyNative: cannot blit mismatched formats on multisample images";
+			return false;
+		}
+		VkFormatProperties sfp {}, dfp {};
+		v.vkGetPhysicalDeviceFormatProperties( v.phys, src.fmt, &sfp );
+		v.vkGetPhysicalDeviceFormatProperties( v.phys, dst.fmt, &dfp );
+		if ( !( sfp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT )
+			|| !( dfp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT ) ) {
+			why = "sharedCopyNative: mismatched formats lack BLIT_SRC/BLIT_DST";
+			return false;
+		}
+	}
+	const VkImageAspectFlags asp = depthAspect
+		? ( ( src.fmt == dst.fmt && vkFormatHasStencil( src.fmt ) )
+			? VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT ) )
+		: VkImageAspectFlags( VK_IMAGE_ASPECT_COLOR_BIT );
+	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		if ( doResolve ) {
+			VkImageResolve r {};
+			r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( srcLevel ), std::uint32_t( srcLayer ), 1 };
+			r.srcOffset = { srcX, srcY, 0 };
+			r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
+			r.dstOffset = { dstX, dstY, 0 };
+			r.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+			v.vkCmdResolveImage( cmd, src.img, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &r );
+		} else if ( src.fmt == dst.fmt ) {
+			VkImageCopy cp {};
+			cp.srcSubresource = { asp, std::uint32_t( srcLevel ), std::uint32_t( srcLayer ), 1 };
+			cp.srcOffset = { srcX, srcY, 0 };
+			cp.dstSubresource = { asp, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
+			cp.dstOffset = { dstX, dstY, 0 };
+			cp.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+			v.vkCmdCopyImage( cmd, src.img, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+		} else {
+			VkImageBlit bl {};
+			bl.srcSubresource = { asp, std::uint32_t( srcLevel ), std::uint32_t( srcLayer ), 1 };
+			bl.srcOffsets[0] = { srcX, srcY, 0 };
+			bl.srcOffsets[1] = { srcX + w, srcY + h, 1 };
+			bl.dstSubresource = { asp, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
+			bl.dstOffsets[0] = { dstX, dstY, 0 };
+			bl.dstOffsets[1] = { dstX + w, dstY + h, 1 };
+			v.vkCmdBlitImage( cmd, src.img, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST );
+		}
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		return true;
+	}, why );
+}
+
+bool sharedCopyOrResolveNative( std::uintptr_t srcKey, std::uintptr_t dstKey, bool isDepth, std::string & why )
+{
+	View & V = view();
+	int w = 0, h = 0, srcSamples = 1, dstSamples = 1;
+	if ( srcKey == 0 ) {
+		if ( !V.native || V.cur < 0 ) {
+			why = "no active native view slot for copy/resolve";
+			return false;
+		}
+		w = V.w; h = V.h; srcSamples = std::max( V.samples, 1 );
+	} else {
+		const Shared * s = sharedFind( srcKey );
+		if ( !s ) {
+			why = "missing source native shared target";
+			return false;
+		}
+		w = s->w; h = s->h; srcSamples = std::max( s->samples, 1 );
+	}
+	if ( dstKey == 0 ) {
+		if ( !V.native || V.cur < 0 ) {
+			why = "no active native view slot for copy/resolve dst";
+			return false;
+		}
+		w = std::min( w, V.w ); h = std::min( h, V.h ); dstSamples = std::max( V.samples, 1 );
+	} else {
+		const Shared * d = sharedFind( dstKey );
+		if ( !d ) {
+			why = "missing destination native shared target";
+			return false;
+		}
+		w = std::min( w, d->w ); h = std::min( h, d->h ); dstSamples = std::max( d->samples, 1 );
+	}
+	return sharedCopyNative( dstKey, 0, 0, 0, 0, srcKey, 0, 0, 0, 0, w, h, isDepth, srcSamples > 1 && dstSamples == 1, why );
+}
+
+bool sharedReadbackNative( std::uintptr_t key, int x, int y, int w, int h, std::vector<std::uint8_t> & out, std::string & why )
+{
+	Vk & v = vk();
+	const Shared * s = sharedFind( key );
+	if ( !v.ok || !s || !s->img ) {
+		why = "no native shared target of that key for readback";
+		return false;
+	}
+	if ( x < 0 || y < 0 || w < 1 || h < 1 || x + w > s->w || y + h > s->h ) {
+		why = "sharedReadbackNative: rect out of bounds";
+		return false;
+	}
+	bool isDepth = false;
+	vkFormatOf( s->glFmt, isDepth );
+	const std::size_t bpp = vkBytesPerTexel( s->fmt );
+	const std::size_t bytes = std::size_t( w ) * std::size_t( h ) * bpp;
+	if ( !bpp || !bytes ) {
+		why = "sharedReadbackNative: unsupported format";
+		return false;
+	}
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = VkDeviceSize( bytes );
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bool ok = v.vkCreateBuffer( v.dev, &bci, nullptr, &buf ) == VK_SUCCESS;
+	if ( ok ) {
+		VkMemoryRequirements br {};
+		v.vkGetBufferMemoryRequirements( v.dev, buf, &br );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = br.size;
+		ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &mem ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, buf, mem, 0 ) == VK_SUCCESS;
+	}
+	if ( ok ) {
+		const VkImageAspectFlags asp = isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+		ok = nativeOneShot( [&]( VkCommandBuffer cmd ) {
+			VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+			pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+			VkBufferImageCopy c {};
+			c.imageSubresource = { asp, 0, 0, 1 };
+			c.imageOffset = { x, y, 0 };
+			c.imageExtent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+			v.vkCmdCopyImageToBuffer( cmd, s->img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c );
+			return true;
+		}, why );
+	}
+	if ( ok ) {
+		void * p = nullptr;
+		ok = v.vkMapMemory( v.dev, mem, 0, VkDeviceSize( bytes ), 0, &p ) == VK_SUCCESS && p != nullptr;
+		if ( ok ) {
+			out.assign( static_cast<const std::uint8_t *>( p ), static_cast<const std::uint8_t *>( p ) + bytes );
+			v.vkUnmapMemory( v.dev, mem );
+		}
+	}
+	if ( buf )
+		v.vkDestroyBuffer( v.dev, buf, nullptr );
+	if ( mem )
+		v.vkFreeMemory( v.dev, mem, nullptr );
+	if ( !ok && why.empty() )
+		why = "sharedReadbackNative failed";
+	return ok;
+}
+
 bool sharedTargetIs( std::uintptr_t key, unsigned tex )
 {
 	const Shared * s = sharedFind( key );
-	return s && tex && s->tex == tex;
+	if ( !s || !s->view )
+		return false;
+	return view().native ? ( s->glCtx == nullptr ) : ( tex != 0 && s->tex == tex );
 }
 
 void sharedTargetDrop( std::uintptr_t key )
@@ -5023,7 +6006,7 @@ void sharedTargetDrop( std::uintptr_t key )
 	vk().vkDeviceWaitIdle( vk().dev );
 	sharedStat().mb -= it->second.mb;
 	sharedStat().dropped++;
-	sharedFree( it->second, gl().ok && it->second.glCtx == gl().ctx );
+	sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
 	shareds().erase( it );
 	sharedGen()++;
 }
@@ -5140,11 +6123,14 @@ static bool toneCross( std::string & w )
 {
 	Tone & T = tone();
 	Gl & g = gl();
+	const bool native = view().native;
 	GLenum lay[kToneDefMax];
-	for ( GLenum & l : lay )
-		l = kLayoutGeneral;
-	g.signalSemaphore( T.glDoneGl, 0, nullptr, T.defN, T.defTex, lay );
-	g.flush();  // Vulkan's wait sees GL's signal only once it is flushed
+	if ( !native ) {
+		for ( GLenum & l : lay )
+			l = kLayoutGeneral;
+		g.signalSemaphore( T.glDoneGl, 0, nullptr, T.defN, T.defTex, lay );
+		g.flush();  // Vulkan's wait sees GL's signal only once it is flushed
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -5165,7 +6151,8 @@ static bool toneCross( std::string & w )
 	}
 	if ( !ok )
 		return false;
-	g.waitSemaphore( T.vkDoneGl, 0, nullptr, T.defN, T.defTex, lay );
+	if ( !native )
+		g.waitSemaphore( T.vkDoneGl, 0, nullptr, T.defN, T.defTex, lay );
 	T.pending = true;
 	return true;
 }
@@ -5186,7 +6173,7 @@ bool toneFlush( std::string * why )
 	T.backoff = 120;
 	T.st.flushed++;
 	std::string w = "the GL context changed under a deferred pass (dropped)";
-	if ( T.semCtx == gl().ctx && toneCross( w ) )
+	if ( ( view().native || T.semCtx == gl().ctx ) && toneCross( w ) )
 		return true;
 	T.broken = true;
 	T.brokenWhy = "the tone pass broke (deferred, crossing alone): " + w;
@@ -5203,6 +6190,7 @@ bool toneRun( const ToneRun & t, std::string & why )
 	View & V = view();
 	Gl & g = gl();
 	Vk & v = vk();
+	const bool native = V.native;
 	const double t0 = nowMs();
 	twinCopyEpoch()++;  // lane VKFLIGHT13: the frame's end: the next draws copy their GL inputs again
 	toneFlush( nullptr );  // never two deferred passes
@@ -5220,10 +6208,17 @@ bool toneRun( const ToneRun & t, std::string & why )
 	};
 	if ( T.broken )
 		return refuse( T.brokenWhy );
-	if ( !g.ok || !T.colorTex || T.glCtx != g.ctx || !T.made || T.semCtx != g.ctx )
-		return refuse( "no shared tone frame in this GL context" );
-	if ( V.cur < 0 || !V.fbo )
-		return refuse( "the view is not bound this frame" );
+	if ( native ) {
+		if ( !v.ok || !T.native || !T.color || !T.made )
+			return refuse( "no native tone frame" );
+		if ( V.cur < 0 )
+			return refuse( "the native view is not bound this frame" );
+	} else {
+		if ( !g.ok || !T.colorTex || T.glCtx != g.ctx || !T.made || T.semCtx != g.ctx )
+			return refuse( "no shared tone frame in this GL context" );
+		if ( V.cur < 0 || !V.fbo )
+			return refuse( "the view is not bound this frame" );
+	}
 	if ( V.samples != T.samples || T.w > V.w || T.h > V.h )
 		return refuse( "the tone frame's shape is not the view's" );
 	const std::int32_t f = t.job.ints[0];
@@ -5231,7 +6226,7 @@ bool toneRun( const ToneRun & t, std::string & why )
 	const Shared * fogS = nullptr;
 	if ( f & ( 1 << 9 ) ) {
 		fogS = t.fogKey ? sharedFind( t.fogKey ) : nullptr;
-		if ( !fogS || !t.fogTex || fogS->tex != t.fogTex )
+		if ( !fogS || ( !native && ( !t.fogTex || fogS->tex != t.fogTex ) ) )
 			return refuse( "the fog bloom drew on GL (no shared target to read)" );
 		if ( fogS->fmt != VK_FORMAT_R8_UNORM || fogS->samples != T.samples || fogS->w != T.w || fogS->h != T.h || !fogS->view )
 			return refuse( "the fog bloom's shared target is not the tone frame's shape" );
@@ -5242,7 +6237,8 @@ bool toneRun( const ToneRun & t, std::string & why )
 	const bool lutOn = ( f & ( 1 << 5 ) ) != 0, measureOn = ( f & ( 1 << 6 ) ) != 0;
 	if ( lutOn && !t.lut && !( T.lutHave && T.lutGen == t.lutGen ) )
 		return refuse( "the LUT is on but no LUT bytes" );
-	if ( measureOn && ( !t.measure || t.measureW < 1 || t.measureH < 1 ) )
+	const Shared * measNativeS = ( native && measureOn && t.measureKey ) ? sharedFind( t.measureKey ) : nullptr;
+	if ( measureOn && ( native ? ( !measNativeS || !measNativeS->view ) : ( !t.measure || t.measureW < 1 || t.measureH < 1 ) ) )
 		return refuse( "the measure is on but no measure texture" );
 	// the last pass is done before its command buffer, set and staging are written again (the worker submitted it)
 	ToneBloomState & B = T.bloom;
@@ -5267,7 +6263,7 @@ bool toneRun( const ToneRun & t, std::string & why )
 		T.lutHave = true;
 		T.lutGen = t.lutGen;
 	}
-	if ( measureOn ) {
+	if ( measureOn && !native ) {
 		if ( !T.measureTex || T.mw != t.measureW || T.mh != t.measureH ) {
 			drain();  // makeShared's layout change is a submit
 			toneMeasureDrop( true );
@@ -5356,7 +6352,7 @@ bool toneRun( const ToneRun & t, std::string & why )
 			if ( ok )
 				ok = bloomGeneral( { &B.lod } );
 			if ( !ok ) {
-				bloomImgDrop( B.lod, true );
+				bloomImgDrop( B.lod, !native );
 				B.broken = true;
 				B.brokenWhy = "the bloom in the tone pass broke: the top's mips failed";
 				return refuse( B.brokenWhy );
@@ -5376,17 +6372,19 @@ bool toneRun( const ToneRun & t, std::string & why )
 			B.measQh = t.measQh;
 		}
 	}
-	const bool measureBound = measureOn && T.measureView;
+	const VkImageView measImgView = native ? ( measNativeS ? measNativeS->view : VK_NULL_HANDLE ) : T.measureView;
+	const bool measureBound = measureOn && measImgView;
 	static bool boundMeasure = false;
+	static VkImageView boundMeasView = VK_NULL_HANDLE;
 	static VkImageView boundComb = VK_NULL_HANDLE, boundBack = VK_NULL_HANDLE, boundFog = VK_NULL_HANDLE;
 	static std::uint64_t boundFogGen = 0;
 	const bool lodOn = B.on && B.job.lod && B.lod.view;
 	const VkImageView combView = lodOn ? B.lod.view : B.on && B.comb.view ? B.comb.view : T.dummyView;
 	const VkImageView backView = B.backdrop && B.back.view && bloomRedTest != 3 ? B.back.view : T.dummyView;
 	const VkImageView fogView = fogS ? fogS->view : T.colorView;  // off: any multisample view (the shader does not read it)
-	if ( T.descDirty || boundMeasure != measureBound || boundComb != combView || boundBack != backView || boundFog != fogView
-		|| ( fogS && boundFogGen != sharedGen() ) ) {
-		const VkImageView views[7] = { T.colorView, T.stencilView, combView, measureBound ? T.measureView : T.dummyView, T.lutView,
+	if ( T.descDirty || boundMeasure != measureBound || boundMeasView != measImgView || boundComb != combView || boundBack != backView || boundFog != fogView
+		|| ( ( fogS || measNativeS ) && boundFogGen != sharedGen() ) ) {
+		const VkImageView views[7] = { T.colorView, T.stencilView, combView, measureBound ? measImgView : T.dummyView, T.lutView,
 			fogView, backView };
 		VkDescriptorImageInfo ii[8] = {};
 		VkWriteDescriptorSet wr[8] = {};
@@ -5406,6 +6404,7 @@ bool toneRun( const ToneRun & t, std::string & why )
 		v.vkUpdateDescriptorSets( v.dev, 8, wr, 0, nullptr );
 		T.descDirty = false;
 		boundMeasure = measureBound;
+		boundMeasView = measImgView;
 		boundComb = combView;
 		boundBack = backView;
 		boundFog = fogView;
@@ -5437,17 +6436,20 @@ bool toneRun( const ToneRun & t, std::string & why )
 	// GL's frame (and the view's depth GL blitted) done -> the worker's pass -> GL's later passes on the view
 	flToneReset();  // lane VKFAR2 P9: no sprites until celllensflare.cpp queues this frame's
 	p7ToneReset();  // lane VKFAR2 P7: no post passes until cellpost.cpp queues this frame's
-	T.defTex[0] = T.colorTex;
-	T.defTex[1] = T.dsTex;
-	T.defTex[2] = V.slot[V.cur].colorTex;
-	T.defTex[3] = V.slot[V.cur].dsTex;
-	T.defN = 4u;
-	if ( measureBound )
-		T.defTex[T.defN++] = T.measureTex;
-	if ( fogS )
-		T.defTex[T.defN++] = fogS->tex;
-	if ( B.measQw > 0 )
-		T.defTex[T.defN++] = B.meas.tex;  // lane VKBLOOM1: GL blurs the measure's quarter target at the next frame
+	T.defN = 0;
+	if ( !native ) {
+		T.defTex[0] = T.colorTex;
+		T.defTex[1] = T.dsTex;
+		T.defTex[2] = V.slot[V.cur].colorTex;
+		T.defTex[3] = V.slot[V.cur].dsTex;
+		T.defN = 4u;
+		if ( measureBound )
+			T.defTex[T.defN++] = T.measureTex;
+		if ( fogS )
+			T.defTex[T.defN++] = fogS->tex;
+		if ( B.measQw > 0 )
+			T.defTex[T.defN++] = B.meas.tex;  // lane VKBLOOM1: GL blurs the measure's quarter target at the next frame
+	}
 	if ( T.backoff > 0 )
 		T.backoff--;
 	if ( T.mergeHint && !T.mergeRed && T.backoff == 0 ) {
@@ -5480,7 +6482,8 @@ bool toneRun( const ToneRun & t, std::string & why )
 bool toneBloomReady()
 {
 	const Tone & T = tone();
-	return vk().ok && T.made && !T.broken && !T.bloom.broken && T.colorTex && T.samples > 1 && vk().vkCmdDispatch
+	const bool hasFrame = T.native ? ( view().native && T.color != VK_NULL_HANDLE ) : ( T.colorTex != 0 );
+	return vk().ok && T.made && !T.broken && !T.bloom.broken && hasFrame && T.samples > 1 && vk().vkCmdDispatch
 		&& vk().vkCreateComputePipelines;
 }
 
@@ -5501,7 +6504,7 @@ int toneMeasureTake( const float *& px, int & qw, int & qh, unsigned & tex )
 	px = nullptr;
 	qw = qh = 0;
 	tex = 0;
-	if ( !B.measHave || B.broken || !B.readPtr || !B.meas.tex )
+	if ( !B.measHave || B.broken || !B.readPtr || ( view().native ? !B.meas.img : !B.meas.tex ) )
 		return 0;
 	bool done = B.measDone;
 	if ( !done && T.deferred )
@@ -5568,10 +6571,18 @@ bool taaRun( const TaaRun & t, std::string & why )
 	};
 	if ( A.broken )
 		return refuse( A.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
-		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( V.cur < 0 || !V.fbo )
-		return refuse( "the view is not bound this frame" );
+	const bool native = V.native;
+	if ( native ) {
+		if ( !v.ok )
+			return refuse( "the present device is not ready (native TAA)" );
+		if ( V.cur < 0 )
+			return refuse( "the native view is not bound this frame" );
+	} else {
+		if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+			return refuse( "the present device or GL's entry points are not ready in this context" );
+		if ( V.cur < 0 || !V.fbo )
+			return refuse( "the view is not bound this frame" );
+	}
 	if ( V.w != t.w || V.h != t.h )
 		return refuse( "the frame is not the view's size" );
 	if ( !v.storageExt )
@@ -5608,9 +6619,10 @@ bool taaRun( const TaaRun & t, std::string & why )
 	// every target this frame's passes touch, shared in this context
 	const std::uintptr_t keys[9] = { t.cur, t.depth, t.mv, t.pic, t.hist[0], t.hist[1], t.lock[0], t.lock[1], 0 };
 	const Shared * s[8] = {};
+	void * wantCtx = native ? nullptr : g.ctx;
 	for ( int k = 0; k < 8; k++ ) {
 		s[k] = sharedFind( keys[k] );
-		if ( !s[k] || s[k]->glCtx != g.ctx || !s[k]->view || s[k]->w != t.w || s[k]->h != t.h )
+		if ( !s[k] || s[k]->glCtx != wantCtx || !s[k]->view || s[k]->w != t.w || s[k]->h != t.h )
 			return refuse( "a TAA target is not shared in this context at the frame's size (key " + std::to_string( k ) + ")" );
 	}
 	const Shared & sCur = *s[0], & sDepth = *s[1], & sMv = *s[2], & sPic = *s[3];
@@ -5621,29 +6633,41 @@ bool taaRun( const TaaRun & t, std::string & why )
 	if ( merge && sCur.fmt != VK_FORMAT_R8G8B8A8_UNORM )
 		return refuse( "the colour target is not RGBA8 (the view's resolve needs the same format)" );
 	const int inputs = t.job.ints[3];
-	if ( ( inputs & 3 ) && !g.copyImageSubData )
+	if ( !native && ( inputs & 3 ) && !g.copyImageSubData )
 		return refuse( "TAAINPUTS1's velocity / mask are on but no glCopyImageSubData" );
 	// the last run is done before its command buffer and sets are written again
 	if ( std::string fw; !fenceDone( A.fence, A.pending, "taa", fw ) )
 		return refuse( fw );
 	A.pending = false;
 	std::string w;
-	if ( !taaStatic( w ) || !taaSems( w ) || !taaPipes( V.samples, w ) || !taaFbs( w ) )
+	if ( !taaStatic( w ) || ( !native && !taaSems( w ) ) || !taaPipes( V.samples, w ) || !taaFbs( w ) )
 		return breakOff( w );
-	// TAAINPUTS1's velocity and mask: GL's own textures copied into shared twins (made on first use, between frames' passes)
+	// TAAINPUTS1's velocity and mask: native reads shared targets in place; GL copies into shared twins
 	GLuint velTex = 0, maskTex = 0;
 	const Shared * sVel = nullptr, * sMask = nullptr;
 	if ( inputs & 1 ) {
-		if ( !t.vel || !t.velKey || !sharedTarget( t.velKey, 0, t.w, t.h, 1, kGlRg16f, velTex, w ) )
-			return refuse( "the velocity's shared twin: " + ( w.empty() ? std::string( "no texture" ) : w ) );
-		g.copyImageSubData( t.vel, kTexture2D, 0, 0, 0, 0, velTex, kTexture2D, 0, 0, 0, 0, t.w, t.h, 1 );
-		sVel = sharedFind( t.velKey );
+		if ( native ) {
+			sVel = t.velKey ? sharedFind( t.velKey ) : nullptr;
+			if ( !sVel || !sVel->view )
+				return refuse( "native TAA velocity target missing" );
+		} else {
+			if ( !t.vel || !t.velKey || !sharedTarget( t.velKey, 0, t.w, t.h, 1, kGlRg16f, velTex, w ) )
+				return refuse( "the velocity's shared twin: " + ( w.empty() ? std::string( "no texture" ) : w ) );
+			g.copyImageSubData( t.vel, kTexture2D, 0, 0, 0, 0, velTex, kTexture2D, 0, 0, 0, 0, t.w, t.h, 1 );
+			sVel = sharedFind( t.velKey );
+		}
 	}
 	if ( inputs & 2 ) {
-		if ( !t.mask || !t.maskKey || !sharedTarget( t.maskKey, 0, t.w, t.h, 1, kRgba8, maskTex, w ) )
-			return refuse( "the mask's shared twin: " + ( w.empty() ? std::string( "no texture" ) : w ) );
-		g.copyImageSubData( t.mask, kTexture2D, 0, 0, 0, 0, maskTex, kTexture2D, 0, 0, 0, 0, t.w, t.h, 1 );
-		sMask = sharedFind( t.maskKey );
+		if ( native ) {
+			sMask = t.maskKey ? sharedFind( t.maskKey ) : nullptr;
+			if ( !sMask || !sMask->view )
+				return refuse( "native TAA mask target missing" );
+		} else {
+			if ( !t.mask || !t.maskKey || !sharedTarget( t.maskKey, 0, t.w, t.h, 1, kRgba8, maskTex, w ) )
+				return refuse( "the mask's shared twin: " + ( w.empty() ? std::string( "no texture" ) : w ) );
+			g.copyImageSubData( t.mask, kTexture2D, 0, 0, 0, 0, maskTex, kTexture2D, 0, 0, 0, 0, t.w, t.h, 1 );
+			sMask = sharedFind( t.maskKey );
+		}
 	}
 	// the sets, written again when a view in them changed (a remade target) or a shared target came or went
 	const int wr = t.wr, rd = wr ^ 1;
@@ -5712,25 +6736,29 @@ bool taaRun( const TaaRun & t, std::string & why )
 	A.fromView = merge;
 	A.curImg = sCur.img;
 	// GL's blits (colour, depth), the lock clears and the inputs' copies done -> the worker's passes -> GL's later passes
-	GLuint tex[40] = { sCur.tex, sDepth.tex, sMv.tex, sPic.tex, sHist[0]->tex, sHist[1]->tex, sLock[0]->tex, sLock[1]->tex,
-		V.slot[V.cur].colorTex };
-	GLuint nTex = 9;
-	if ( velTex )
-		tex[nTex++] = velTex;
-	if ( maskTex )
-		tex[nTex++] = maskTex;
-	if ( merge ) {
-		// the tone pass's names too (the view slot's colour is in both lists once)
-		for ( GLuint k = 0; k < T.defN; k++ ) {
-			if ( std::find( tex, tex + nTex, T.defTex[k] ) == tex + nTex )
-				tex[nTex++] = T.defTex[k];
+	GLuint tex[40] = {};
+	GLenum lay[40] = {};
+	GLuint nTex = 0;
+	if ( !native ) {
+		tex[0] = sCur.tex; tex[1] = sDepth.tex; tex[2] = sMv.tex; tex[3] = sPic.tex;
+		tex[4] = sHist[0]->tex; tex[5] = sHist[1]->tex; tex[6] = sLock[0]->tex; tex[7] = sLock[1]->tex;
+		tex[8] = V.slot[V.cur].colorTex;
+		nTex = 9;
+		if ( velTex )
+			tex[nTex++] = velTex;
+		if ( maskTex )
+			tex[nTex++] = maskTex;
+		if ( merge ) {
+			for ( GLuint k = 0; k < T.defN; k++ ) {
+				if ( std::find( tex, tex + nTex, T.defTex[k] ) == tex + nTex )
+					tex[nTex++] = T.defTex[k];
+			}
 		}
+		for ( GLenum & l : lay )
+			l = kLayoutGeneral;
+		g.signalSemaphore( A.glDoneGl, 0, nullptr, nTex, tex, lay );
+		g.flush();
 	}
-	GLenum lay[40];
-	for ( GLenum & l : lay )
-		l = kLayoutGeneral;
-	g.signalSemaphore( A.glDoneGl, 0, nullptr, nTex, tex, lay );
-	g.flush();
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -5761,7 +6789,8 @@ bool taaRun( const TaaRun & t, std::string & why )
 		}
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL runs its passes this frame
 	}
-	g.waitSemaphore( A.vkDoneGl, 0, nullptr, nTex, tex, lay );
+	if ( !native )
+		g.waitSemaphore( A.vkDoneGl, 0, nullptr, nTex, tex, lay );
 	A.pending = true;
 	if ( merge )
 		A.st.merged++;
@@ -5969,6 +6998,7 @@ bool presentNative( void * hwnd, int w, int h, bool vsync, std::string & why )
 	}
 	if ( !ensureNative( reinterpret_cast<HWND>( hwnd ), w, h, vsync, why ) )
 		return false;
+	toneFlush( nullptr );  // Wave 150D.1: flush any deferred native tone pass (e.g. TAA off) before presenting view slot
 	Chain & c = ch();
 	const int k = int( c.frame++ % kSlots );
 	Slot & s = c.slot[k];
@@ -6359,15 +7389,16 @@ bool skyWork( std::string & why )
 		why = "vkEndCommandBuffer (the sky) failed";
 		return false;
 	}
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &S.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the sky) returned " + std::to_string( int( r ) );
@@ -6399,11 +7430,16 @@ bool skyCross( std::string & why )
 {
 	Sky & S = sky();
 	Gl & g = gl();
-	std::vector<GLuint> tex = { tone().colorTex, S.lutTwin[0], S.lutTwin[1], S.lutTwin[2], S.lutTwin[3] };
-	skyBodyTexNames( tex );
-	const std::vector<GLenum> lay( tex.size(), kLayoutGeneral );
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( tex.size() ), tex.data(), lay.data() );
-	g.flush();
+	const bool native = view().native;
+	std::vector<GLuint> tex;
+	std::vector<GLenum> lay;
+	if ( !native ) {
+		tex = { tone().colorTex, S.lutTwin[0], S.lutTwin[1], S.lutTwin[2], S.lutTwin[3] };
+		skyBodyTexNames( tex );
+		lay.assign( tex.size(), kLayoutGeneral );
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( tex.size() ), tex.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -6425,7 +7461,8 @@ bool skyCross( std::string & why )
 	skyBodiesDone();
 	if ( !ok )
 		return false;
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( tex.size() ), tex.data(), lay.data() );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( tex.size() ), tex.data(), lay.data() );
 	S.pending = true;
 	return true;
 }
@@ -6439,6 +7476,7 @@ bool skyRun( const SkyRun & t, std::string & why )
 	Tone & T = tone();
 	Gl & g = gl();
 	Vk & v = vk();
+	const bool native = view().native;
 	const double t0 = nowMs();
 	auto refuse = [&]( const std::string & w ) {
 		why = w;
@@ -6460,7 +7498,7 @@ bool skyRun( const SkyRun & t, std::string & why )
 	}
 	if ( S.broken )
 		return refuse( S.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !toneFrameIs( t.color ) || !T.colorView )
 		return refuse( "the draw target is not the shared tone frame" );
@@ -6468,27 +7506,34 @@ bool skyRun( const SkyRun & t, std::string & why )
 		return refuse( "the sky's size is not the tone frame's" );
 	if ( t.vp[2] < 1 || t.vp[3] < 1 )
 		return refuse( "an empty viewport" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the LUTs' copies into their shared twins)" );
 	// the last run is done before its command buffer, set, framebuffer and uniforms are written again
 	if ( std::string fw; !fenceDone( S.fence, S.pending, "sky", fw ) )
 		return refuse( fw );
 	S.pending = false;
 	std::string w;
-	if ( !skyStatic( w ) || !skySems( w ) || !skyPipes( T.samples, w ) )
+	if ( !skyStatic( w ) || ( !native && !skySems( w ) ) || !skyPipes( T.samples, w ) )
 		return breakOff( w );
-	// the four LUTs GL drew this frame, copied into shared twins (made on first use; a tier change remakes them)
+	// the four LUTs: native reads shared targets in place; GL copies into shared twins
 	GLuint lutTex[4] = {};
 	const Shared * sLut[4] = {};
 	for ( int k = 0; k < 4; k++ ) {
-		if ( !t.lut[k] || !t.lutKey[k] || !sharedTarget( t.lutKey[k], 0, t.lutW[k], t.lutH[k], 1, kRgba16f, lutTex[k], w ) )
-			return refuse( "a LUT's shared twin (" + std::to_string( k ) + "): " + ( w.empty() ? std::string( "no texture" ) : w ) );
-		sLut[k] = sharedFind( t.lutKey[k] );
-		if ( !sLut[k] || !sLut[k]->view )
-			return refuse( "a LUT's shared twin has no view" );
+		if ( native ) {
+			sLut[k] = t.lutKey[k] ? sharedFind( t.lutKey[k] ) : nullptr;
+			if ( !sLut[k] || !sLut[k]->view )
+				return refuse( "a native sky LUT (" + std::to_string( k ) + ") has no view" );
+		} else {
+			if ( !t.lut[k] || !t.lutKey[k] || !sharedTarget( t.lutKey[k], 0, t.lutW[k], t.lutH[k], 1, kRgba16f, lutTex[k], w ) )
+				return refuse( "a LUT's shared twin (" + std::to_string( k ) + "): " + ( w.empty() ? std::string( "no texture" ) : w ) );
+			sLut[k] = sharedFind( t.lutKey[k] );
+			if ( !sLut[k] || !sLut[k]->view )
+				return refuse( "a LUT's shared twin has no view" );
+		}
 	}
-	for ( int k = 0; k < 4; k++ )
-		g.copyImageSubData( t.lut[k], kTexture2D, 0, 0, 0, 0, lutTex[k], kTexture2D, 0, 0, 0, 0, t.lutW[k], t.lutH[k], 1 );
+	if ( !native )
+		for ( int k = 0; k < 4; k++ )
+			g.copyImageSubData( t.lut[k], kTexture2D, 0, 0, 0, 0, lutTex[k], kTexture2D, 0, 0, 0, 0, t.lutW[k], t.lutH[k], 1 );
 	// the framebuffer over the frame (made again each run: the tone frame may be remade between runs)
 	if ( S.fb )
 		v.vkDestroyFramebuffer( v.dev, S.fb, nullptr );
@@ -7194,15 +8239,16 @@ bool fxWork( std::string & why )
 		why = "vkEndCommandBuffer (the air / clouds) failed";
 		return false;
 	}
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &F.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &F.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &F.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &F.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &F.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, F.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the air / clouds) returned " + std::to_string( int( r ) );
@@ -7287,12 +8333,24 @@ struct FxNames
 	}
 };
 
-/* one texture slot: a shared target read as is, a GL texture copied (each level) into its shared twin, or the zero
- * texture of the slot's type. view: what the set binds; GL's name of what Vulkan reads goes into names */
+// Wave 150D.1: forward helpers implemented in vkobjmesh.inc
+VkImageView directTexViewOf( std::uint64_t handle );
+VkSampler directTexSamplerOf( int clampMode );
+
+/* one texture slot: a directTexUpload handle, a shared target read as is, a GL texture copied (each level) into its
+ * shared twin, or the zero texture of the slot's type. view: what the set binds; GL's name goes into names */
 bool fxSlot( const WwVkPresent::FxTex & t, VkImageView & view, FxNames & names, int & copies, std::string & why )
 {
 	Gl & g = gl();
 	Fx & F = fx();
+	if ( t.directTexHandle ) {
+		view = directTexViewOf( t.directTexHandle );
+		if ( !view ) {
+			why = "a direct texture input has no view";
+			return false;
+		}
+		return true;
+	}
 	if ( t.shared ) {
 		const Shared * s = sharedFind( t.shared );
 		if ( !s || !s->view ) {
@@ -7300,12 +8358,17 @@ bool fxSlot( const WwVkPresent::FxTex & t, VkImageView & view, FxNames & names, 
 			return false;
 		}
 		view = s->view;
-		names.add( s->tex );
+		if ( s->tex )
+			names.add( s->tex );
 		return true;
 	}
 	if ( !t.tex ) {
 		view = t.type == 1 ? F.d3 : t.type == 2 ? F.d2a : F.d2;
 		return true;
+	}
+	if ( WwVkPresent::viewIsNative() ) {
+		why = "native mode fxSlot requires shared key or directTexHandle (not raw GL texture)";
+		return false;
 	}
 	if ( !t.twin ) {
 		why = "an input with no twin key";
@@ -7382,12 +8445,15 @@ bool fxCross( FxNames & names, std::string & why )
 {
 	Gl & g = gl();
 	Fx & F = fx();
-	if ( names.full ) {
-		why = "more GL names than a crossing hands over";
-		return false;
+	const bool native = view().native;
+	if ( !native ) {
+		if ( names.full ) {
+			why = "more GL names than a crossing hands over";
+			return false;
+		}
+		g.signalSemaphore( F.glDoneGl, names.nb, names.buf, names.n, names.tex, names.lay );
+		g.flush();
 	}
-	g.signalSemaphore( F.glDoneGl, names.nb, names.buf, names.n, names.tex, names.lay );
-	g.flush();
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -7407,7 +8473,8 @@ bool fxCross( FxNames & names, std::string & why )
 	}
 	if ( !ok )
 		return false;
-	g.waitSemaphore( F.vkDoneGl, names.nb, names.buf, names.n, names.tex, names.lay );
+	if ( !native )
+		g.waitSemaphore( F.vkDoneGl, names.nb, names.buf, names.n, names.tex, names.lay );
 	F.pending = true;
 	return true;
 }
@@ -7418,16 +8485,17 @@ bool fxBegin( int which, bool & broken, std::string & why )
 	Fx & F = fx();
 	Gl & g = gl();
 	Vk & v = vk();
+	const bool native = view().native;
 	broken = false;
 	if ( F.broken[which] ) {
 		why = F.brokenWhy[which];
 		return false;
 	}
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) {
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) ) {
 		why = "the present device or GL's entry points are not ready in this context";
 		return false;
 	}
-	if ( !g.copyImageSubData ) {
+	if ( !native && !g.copyImageSubData ) {
 		why = "no glCopyImageSubData (the inputs' copies into their shared twins)";
 		return false;
 	}
@@ -7436,7 +8504,7 @@ bool fxBegin( int which, bool & broken, std::string & why )
 		return false;  // not broken: GL draws this frame
 	F.pending = false;
 	const int samples = tone().samples > 0 ? tone().samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( why ) || !fxSems( why ) || !fxPasses( samples, why ) ) {
+	if ( !fxStatic( why ) || ( !native && !fxSems( why ) ) || !fxPasses( samples, why ) ) {
 		broken = true;
 		return false;
 	}
@@ -7794,8 +8862,12 @@ bool lightImgMake( LightImg & x, unsigned glFmt, int w, int h, int levels, std::
 		return false;
 	}
 	double mb = 0.0;
-	if ( !makeShared( x.img, x.mem, x.tex, x.obj, fmt, GLenum( glFmt ), 1, w, h, false, mb, why, VK_IMAGE_TYPE_2D, 1, 1, levels ) ) {
-		lightImgDrop( x, true );
+	const bool native = view().native;
+	const bool made = native
+		? makeImageNativeEx( x.img, x.mem, fmt, 1, w, h, 1, 1, levels, VK_IMAGE_TYPE_2D, false, false, nullptr, mb, why )
+		: makeShared( x.img, x.mem, x.tex, x.obj, fmt, GLenum( glFmt ), 1, w, h, false, mb, why, VK_IMAGE_TYPE_2D, 1, 1, levels );
+	if ( !made ) {
+		lightImgDrop( x, !native );
 		return false;
 	}
 	auto view = [&]( int n, VkImageView & out ) {
@@ -7807,7 +8879,7 @@ bool lightImgMake( LightImg & x, unsigned glFmt, int w, int h, int levels, std::
 		return v.vkCreateImageView( v.dev, &ci, nullptr, &out ) == VK_SUCCESS;
 	};
 	if ( !view( levels, x.view ) || ( levels > 1 && !view( 1, x.view0 ) ) ) {
-		lightImgDrop( x, true );
+		lightImgDrop( x, !native );
 		why = "vkCreateImageView (a light image) failed";
 		return false;
 	}
@@ -8078,7 +9150,8 @@ bool lightWork( int pass, std::string & why )
 		v.vkCmdPipelineBarrier( P.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 1, &mb, 0, nullptr, 0, nullptr );
 	}
-	if ( P.shares ) {  // lane VKWATER4: shared targets are read in place by later work on this queue (the water's draws)
+	const bool native = view().native;
+	if ( P.shares || native ) {  // lane VKWATER4 / Wave 150D.1: shared targets are read in place by later work on this queue
 		VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 		mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -8090,13 +9163,13 @@ bool lightWork( int pass, std::string & why )
 	}
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &P.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &P.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &P.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &P.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &P.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, P.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (a light pass) returned " + std::to_string( int( r ) );
@@ -8188,11 +9261,13 @@ bool lightRun( const LightRun & t, std::string & why )
 		P.brokenWhy = "on Vulkan broke: " + w;
 		return refuse( P.brokenWhy );
 	};
+	const bool native = view().native;
+	void * wantCtx = native ? nullptr : g.ctx;
 	if ( P.broken )
 		return refuse( P.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the copies into and out of the shared twins)" );
 	if ( !v.storageExt )
 		return refuse( "the device lacks shaderStorageImageExtendedFormats (r32f / rg32f / r8 targets)" );
@@ -8200,17 +9275,19 @@ bool lightRun( const LightRun & t, std::string & why )
 		return refuse( "a dispatch list of " + std::to_string( t.d.size() ) + " (1.." + std::to_string( kLightSets ) + ")" );
 	const int ni = int( t.img.size() );
 	for ( const LightImage & x : t.img ) {
-		if ( x.w < 1 || x.h < 1 || x.levels < 1 || lightVkFormat( x.glFmt ) == VK_FORMAT_UNDEFINED || ( ( x.in || x.out ) && !x.tex ) )
+		if ( x.w < 1 || x.h < 1 || x.levels < 1 || lightVkFormat( x.glFmt ) == VK_FORMAT_UNDEFINED
+			|| ( !native && ( x.in || x.out ) && !x.tex ) || ( native && ( x.in || x.out ) ) )
 			return refuse( "an image entry (size, levels, format " + std::to_string( x.glFmt ) + " or texture)" );
 		if ( x.out && x.levels > 1 )
 			return refuse( "a mipped output" );
 		if ( x.tiles < 0 || ( x.tiles > 0 && ( !x.out || x.in || x.w % x.tiles || x.outLevel < 0 ) ) )
 			return refuse( "a tiled output (an output only, its width a multiple of its tiles)" );
-		if ( x.share ) {  // lane VKWATER4: a shared target's level in place
+		if ( x.share ) {  // lane VKWATER4 / Wave 150D.1: a shared target's level (or full mip chain in native mode) in place
 			const Shared * s = sharedFind( x.share );
-			if ( x.in || x.out || x.tiles || x.levels != 1 )
+			if ( x.in || x.out || x.tiles || ( !native && x.levels != 1 ) )
 				return refuse( "a shared-target entry is never copied (no in / out / tiles; one level)" );
-			if ( !s || s->glCtx != g.ctx || s->type == 1 || s->samples != 1 || s->glFmt != x.glFmt || x.outLevel < 0 || x.outLevel >= s->levels )
+			if ( !s || s->glCtx != wantCtx || s->type == 1 || s->samples != 1 || s->glFmt != x.glFmt
+				|| x.outLevel < 0 || x.outLevel + x.levels > s->levels )
 				return refuse( "a shared-target entry (missing, another context, 3D, multisample, its format or level)" );
 			const int n = s->type == 2 ? s->d : 1;
 			if ( x.w != std::max( s->w >> x.outLevel, 1 ) * n || x.h != std::max( s->h >> x.outLevel, 1 ) )
@@ -8242,26 +9319,26 @@ bool lightRun( const LightRun & t, std::string & why )
 		return refuse( fw );
 	P.pending = false;
 	std::string w;
-	if ( !lightStatic( w ) || !lightPassMake( P, w ) || !lightSems( P, w ) )
+	if ( !lightStatic( w ) || !lightPassMake( P, w ) || ( !native && !lightSems( P, w ) ) )
 		return breakOff( w );
 	for ( const LightDispatch & d : t.d )
 		if ( !L.pipe[d.kernel] )
 			return breakOff( "no pipeline for light kernel " + std::to_string( d.kernel ) );
-	if ( !L.dummy.img || L.dummyCtx != g.ctx ) {
-		lightImgDrop( L.dummy, L.dummyCtx == g.ctx );
+	if ( !L.dummy.img || L.dummyCtx != wantCtx ) {
+		lightImgDrop( L.dummy, !native && L.dummyCtx == g.ctx );
 		if ( !lightImgMake( L.dummy, 0x881A, 1, 1, 1, w ) )
 			return breakOff( "the unbound slots' image: " + w );
-		L.dummyCtx = g.ctx;
+		L.dummyCtx = wantCtx;
 	}
 	// the twins (made on first use; a size, format or level change remakes one)
-	if ( P.imgCtx != g.ctx ) {
+	if ( P.imgCtx != wantCtx ) {
 		for ( LightImg & x : P.img )
 			lightImgDrop( x, false );  // another context's names: that context went
 		P.img.clear();
-		P.imgCtx = g.ctx;
+		P.imgCtx = wantCtx;
 	}
 	for ( size_t i = size_t( ni ); i < P.img.size(); i++ )
-		lightImgDrop( P.img[i], true );
+		lightImgDrop( P.img[i], !native );
 	P.img.resize( size_t( ni ) );
 	P.shares = false;
 	for ( int i = 0; i < ni; i++ ) {
@@ -8270,13 +9347,13 @@ bool lightRun( const LightRun & t, std::string & why )
 		bool target = false;
 		for ( const LightDispatch & d : t.d )
 			target = target || d.out0 == i || d.out1 == i;
-		if ( x.share ) {  // lane VKWATER4: a view of the shared target's level (every layer), remade when any target moved
+		if ( x.share ) {  // lane VKWATER4: a view of the shared target's level(s) (every layer), remade when any target moved
 			const Shared & s = *sharedFind( x.share );
 			P.shares = true;
 			P.st.shared++;
-			if ( y.borrowed && y.img == s.img && y.gen == sharedGen() && y.level == x.outLevel && y.glFmt == x.glFmt )
+			if ( y.borrowed && y.img == s.img && y.gen == sharedGen() && y.level == x.outLevel && y.levels == x.levels && y.glFmt == x.glFmt )
 				continue;
-			lightImgDrop( y, true );
+			lightImgDrop( y, !native );
 			const std::uint32_t n = std::uint32_t( s.type == 2 ? s.d : 1 );
 			if ( target ) {  // makeShared keeps storage use only when the device offers it with every other use
 				VkImageFormatProperties ip {};
@@ -8290,7 +9367,7 @@ bool lightRun( const LightRun & t, std::string & why )
 			ci.image = s.img;
 			ci.viewType = s.type == 2 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 			ci.format = s.fmt;
-			ci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( x.outLevel ), 1, 0, n };
+			ci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t( x.outLevel ), std::uint32_t( x.levels ), 0, n };
 			if ( v.vkCreateImageView( v.dev, &ci, nullptr, &y.view ) != VK_SUCCESS ) {
 				y = LightImg();
 				return refuse( "a shared target's level view failed" );
@@ -8301,7 +9378,7 @@ bool lightRun( const LightRun & t, std::string & why )
 			y.tex = s.tex;
 			y.w = x.w;
 			y.h = x.h;
-			y.levels = 1;
+			y.levels = x.levels;
 			y.glFmt = x.glFmt;
 			y.level = x.outLevel;
 			y.gen = sharedGen();
@@ -8309,7 +9386,7 @@ bool lightRun( const LightRun & t, std::string & why )
 		}
 		if ( !y.borrowed && y.img && y.w == x.w && y.h == x.h && y.levels == x.levels && y.glFmt == x.glFmt )
 			continue;
-		lightImgDrop( y, true );
+		lightImgDrop( y, !native );
 		if ( target ) {  // a storage target: the format must take storage use (makeShared drops it quietly)
 			VkImageFormatProperties ip {};
 			if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, lightVkFormat( x.glFmt ), VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -8320,14 +9397,16 @@ bool lightRun( const LightRun & t, std::string & why )
 			return breakOff( "a shared twin: " + w );
 	}
 	// GL's inputs into the twins (every level)
-	for ( int i = 0; i < ni; i++ ) {
-		const LightImage & x = t.img[size_t( i )];
-		if ( !x.in )
-			continue;
-		for ( int m = 0; m < x.levels; m++ ) {
-			g.copyImageSubData( x.tex, kTexture2D, m, 0, 0, 0, P.img[size_t( i )].tex, kTexture2D, m, 0, 0, 0, std::max( x.w >> m, 1 ),
-				std::max( x.h >> m, 1 ), 1 );
-			P.st.copies++;
+	if ( !native ) {
+		for ( int i = 0; i < ni; i++ ) {
+			const LightImage & x = t.img[size_t( i )];
+			if ( !x.in )
+				continue;
+			for ( int m = 0; m < x.levels; m++ ) {
+				g.copyImageSubData( x.tex, kTexture2D, m, 0, 0, 0, P.img[size_t( i )].tex, kTexture2D, m, 0, 0, 0, std::max( x.w >> m, 1 ),
+					std::max( x.h >> m, 1 ), 1 );
+				P.st.copies++;
+			}
 		}
 	}
 	// binding 9 (256 zero bytes when the pass has no table)
@@ -8389,18 +9468,20 @@ bool lightRun( const LightRun & t, std::string & why )
 		v.vkUpdateDescriptorSets( v.dev, kLightBindings, wr, 0, nullptr );
 	}
 	P.d = t.d;
-	// GL's inputs copied -> the worker's dispatches -> GL copies the targets back into its own textures
-	// (each GL name once: a shared target's levels are one texture)
 	std::vector<GLuint> tex;
-	for ( int i = 0; i < ni; i++ )
-		if ( std::find( tex.begin(), tex.end(), P.img[size_t( i )].tex ) == tex.end() )
-			tex.push_back( P.img[size_t( i )].tex );
-	const GLuint nt = GLuint( tex.size() );
-	std::vector<GLenum> lay( tex.size(), kLayoutGeneral );
-	const GLuint glBuf = atlas ? GLuint( t.ddgiGlBuf ) : 0u;  // the DDGI atlas GL wrote, ordered by the same semaphores
-	const GLuint nb = glBuf ? 1u : 0u;
-	g.signalSemaphore( P.glDoneGl, nb, nb ? &glBuf : nullptr, nt, tex.data(), lay.data() );
-	g.flush();
+	std::vector<GLenum> lay;
+	GLuint glBuf = 0u, nb = 0u;
+	if ( !native ) {
+		for ( int i = 0; i < ni; i++ )
+			if ( P.img[size_t( i )].tex && std::find( tex.begin(), tex.end(), P.img[size_t( i )].tex ) == tex.end() )
+				tex.push_back( P.img[size_t( i )].tex );
+		const GLuint nt = GLuint( tex.size() );
+		lay.assign( tex.size(), kLayoutGeneral );
+		glBuf = atlas ? GLuint( t.ddgiGlBuf ) : 0u;
+		nb = glBuf ? 1u : 0u;
+		g.signalSemaphore( P.glDoneGl, nb, nb ? &glBuf : nullptr, nt, tex.data(), lay.data() );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -8420,18 +9501,20 @@ bool lightRun( const LightRun & t, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws its stages this frame
-	g.waitSemaphore( P.vkDoneGl, nb, nb ? &glBuf : nullptr, nt, tex.data(), lay.data() );
-	for ( int i = 0; i < ni; i++ ) {
-		const LightImage & x = t.img[size_t( i )];
-		if ( x.out && x.tiles > 0 ) {  // lane VKWATER4: a strip of tiles into the layers of GL's 2D array
-			const int tw = x.w / x.tiles;
-			for ( int l = 0; l < x.tiles; l++ ) {
-				g.copyImageSubData( P.img[size_t( i )].tex, kTexture2D, 0, l * tw, 0, 0, x.tex, kTexture2DArray, x.outLevel, 0, 0, l, tw, x.h, 1 );
+	if ( !native ) {
+		g.waitSemaphore( P.vkDoneGl, nb, nb ? &glBuf : nullptr, GLuint( tex.size() ), tex.data(), lay.data() );
+		for ( int i = 0; i < ni; i++ ) {
+			const LightImage & x = t.img[size_t( i )];
+			if ( x.out && x.tiles > 0 ) {  // lane VKWATER4: a strip of tiles into the layers of GL's 2D array
+				const int tw = x.w / x.tiles;
+				for ( int l = 0; l < x.tiles; l++ ) {
+					g.copyImageSubData( P.img[size_t( i )].tex, kTexture2D, 0, l * tw, 0, 0, x.tex, kTexture2DArray, x.outLevel, 0, 0, l, tw, x.h, 1 );
+					P.st.copies++;
+				}
+			} else if ( x.out ) {
+				g.copyImageSubData( P.img[size_t( i )].tex, kTexture2D, 0, 0, 0, 0, x.tex, kTexture2D, 0, 0, 0, 0, x.w, x.h, 1 );
 				P.st.copies++;
 			}
-		} else if ( x.out ) {
-			g.copyImageSubData( P.img[size_t( i )].tex, kTexture2D, 0, 0, 0, 0, x.tex, kTexture2D, 0, 0, 0, 0, x.w, x.h, 1 );
-			P.st.copies++;
 		}
 	}
 	P.pending = true;
@@ -8512,6 +9595,11 @@ struct Ssr
 	SsrPc pc {};
 	SsrJob jobs[5];
 	int nJobs = 0;
+	// Wave 150D.1: native depth mip -> atlas copy recorded inside ssrWork (zero GL copyImageSubData)
+	bool nativeAtlasCopy = false;
+	VkImage nativeMipImg[4] = {};
+	int nativeMipW[4] = {}, nativeMipH[4] = {}, nativeMipOff[4] = {};
+	VkImage nativeAtlasImg = VK_NULL_HANDLE;
 	WwVkPresent::SsrStat st;
 };
 
@@ -8690,6 +9778,26 @@ bool ssrWork( std::string & why )
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	v.vkBeginCommandBuffer( S.cmd, &bi );
+	if ( S.nativeAtlasCopy && S.nativeAtlasImg ) {
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		for ( int m = 0; m < 4; m++ ) {
+			if ( !S.nativeMipImg[m] )
+				continue;
+			VkImageCopy cp {};
+			cp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			cp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			cp.dstOffset = { S.nativeMipOff[m], 0, 0 };
+			cp.extent = { std::uint32_t( S.nativeMipW[m] ), std::uint32_t( S.nativeMipH[m] ), 1 };
+			v.vkCmdCopyImage( S.cmd, S.nativeMipImg[m], VK_IMAGE_LAYOUT_GENERAL, S.nativeAtlasImg, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+		}
+		VkMemoryBarrier mid { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		mid.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		mid.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		v.vkCmdPipelineBarrier( S.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mid, 0, nullptr, 0, nullptr );
+	}
 	v.vkCmdPushConstants( S.cmd, S.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::uint32_t( sizeof( SsrPc ) ), &S.pc );
 	for ( int k = 0; k < S.nJobs; k++ ) {
 		const SsrJob & j = S.jobs[k];
@@ -8708,15 +9816,16 @@ bool ssrWork( std::string & why )
 		why = "vkEndCommandBuffer (the reflections) failed";
 		return false;
 	}
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &S.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the reflections) returned " + std::to_string( int( r ) );
@@ -8757,30 +9866,36 @@ bool ssrRun( const SsrRun & t, std::string & why )
 		S.brokenWhy = "the reflections on Vulkan broke: " + w;
 		return refuse( S.brokenWhy );
 	};
+	const bool native = view().native;
 	if ( S.broken )
 		return refuse( S.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !t.stage5 && !t.march )
 		return refuse( "no stage asked" );
 	if ( t.W < 1 || t.H < 1 || t.hw != ( t.W + 1 ) / 2 || t.hh != ( t.H + 1 ) / 2 )
 		return refuse( "the pass's sizes" );
-	if ( !g.copyImageSubData )
+	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the inputs' copies into their twins)" );
-	if ( !t.gbuf || ( t.prevOn && !t.prev ) || ( t.march && ( !t.mip[1] || !t.mip[2] || !t.mip[3] || !t.mip[4] ) ) )
-		return refuse( "an input texture is missing" );
+	if ( native ) {
+		if ( !t.gbufKey || ( t.prevOn && !t.prevKey ) || ( t.march && ( !t.mipKey[1] || !t.mipKey[2] || !t.mipKey[3] || !t.mipKey[4] ) ) )
+			return refuse( "a native SSR input key is missing" );
+	} else {
+		if ( !t.gbuf || ( t.prevOn && !t.prev ) || ( t.march && ( !t.mip[1] || !t.mip[2] || !t.mip[3] || !t.mip[4] ) ) )
+			return refuse( "an input texture is missing" );
+	}
 	if ( t.prevOn && t.prevFmt != kRgba16f && t.prevFmt != kRgba32f )
 		return refuse( "the previous frame's format " + std::to_string( t.prevFmt ) + " has no twin" );
 	if ( std::string fw; !fenceDone( S.fence, S.pending, "ssr", fw ) )
 		return refuse( fw );
 	S.pending = false;
 	std::string w;
-	if ( !ssrStatic( w ) || !ssrSems( w ) )
+	if ( !ssrStatic( w ) || ( !native && !ssrSems( w ) ) )
 		return breakOff( w );
-	// the shared targets the caller made (sharedTarget) and the twins of GL's inputs
+	// the shared targets the caller made (sharedTarget / sharedTargetNative)
 	auto viewOf = [&]( std::uintptr_t key, unsigned tex ) -> VkImageView {
 		const Shared * s = sharedFind( key );
-		return s && tex && s->tex == tex ? s->view : VK_NULL_HANDLE;
+		return s && ( native || ( tex && s->tex == tex ) ) ? s->view : VK_NULL_HANDLE;
 	};
 	const VkImageView vScene = viewOf( t.sceneKey, t.scene );
 	if ( !vScene )
@@ -8798,30 +9913,61 @@ bool ssrRun( const SsrRun & t, std::string & why )
 	if ( t.haveWater && !vWray )
 		return refuse( "the water's ray target is not shared" );
 	GLuint gbufTw = 0, atlasTw = 0, prevTw = 0;
-	if ( !sharedTarget( t.gbufKey, 0, t.W, t.H, 1, kRgba32f, gbufTw, w ) )
-		return refuse( "the g-buffer's twin: " + w );
 	int atlasW = 0, off[4] = {};
+	S.nativeAtlasCopy = false;
+	S.nativeAtlasImg = VK_NULL_HANDLE;
 	if ( t.march ) {
 		for ( int m = 1; m < 5; m++ ) {
 			off[m - 1] = atlasW;
 			atlasW += t.mipW[m];
 		}
-		if ( atlasW < 1 || t.mipH[1] < 1 || !sharedTarget( t.atlasKey, 0, atlasW, t.mipH[1], 1, kGlR32f, atlasTw, w ) )
-			return refuse( "the depth mips' atlas: " + w );
 	}
-	if ( t.prevOn && !sharedTarget( t.prevKey, 0, t.W, t.H, 1, t.prevFmt, prevTw, w ) )
-		return refuse( "the previous frame's twin: " + w );
-	const VkImageView vGbuf = viewOf( t.gbufKey, gbufTw );
-	const VkImageView vAtlas = t.march ? viewOf( t.atlasKey, atlasTw ) : vGbuf;
-	const VkImageView vPrev = t.prevOn ? viewOf( t.prevKey, prevTw ) : vGbuf;
-	if ( !vGbuf || !vAtlas || !vPrev )
-		return refuse( "a twin has no view" );
-	g.copyImageSubData( t.gbuf, kTexture2D, 0, 0, 0, 0, gbufTw, kTexture2D, 0, 0, 0, 0, t.W, t.H, 1 );
-	if ( t.march )
-		for ( int m = 1; m < 5; m++ )
-			g.copyImageSubData( t.mip[m], kTexture2D, 0, 0, 0, 0, atlasTw, kTexture2D, 0, off[m - 1], 0, 0, t.mipW[m], t.mipH[m], 1 );
-	if ( t.prevOn )
-		g.copyImageSubData( t.prev, kTexture2D, 0, 0, 0, 0, prevTw, kTexture2D, 0, 0, 0, 0, t.W, t.H, 1 );
+	VkImageView vGbuf = VK_NULL_HANDLE, vAtlas = VK_NULL_HANDLE, vPrev = VK_NULL_HANDLE;
+	if ( native ) {
+		vGbuf = viewOf( t.gbufKey, 0 );
+		if ( t.march ) {
+			if ( atlasW < 1 || t.mipH[1] < 1 || !sharedTargetNative( t.atlasKey, 0, atlasW, t.mipH[1], 1, kGlR32f, w ) )
+				return refuse( "the native depth mips' atlas: " + w );
+			const Shared * sa = sharedFind( t.atlasKey );
+			if ( !sa || !sa->img || !sa->view )
+				return refuse( "the native depth mips' atlas has no view" );
+			vAtlas = sa->view;
+			S.nativeAtlasImg = sa->img;
+			for ( int m = 1; m < 5; m++ ) {
+				const Shared * sm = sharedFind( t.mipKey[m] );
+				if ( !sm || !sm->img )
+					return refuse( "native SSR depth mip missing" );
+				S.nativeMipImg[m - 1] = sm->img;
+				S.nativeMipW[m - 1] = t.mipW[m];
+				S.nativeMipH[m - 1] = t.mipH[m];
+				S.nativeMipOff[m - 1] = off[m - 1];
+			}
+			S.nativeAtlasCopy = true;
+		} else {
+			vAtlas = vGbuf;
+		}
+		vPrev = t.prevOn ? viewOf( t.prevKey, 0 ) : vGbuf;
+		if ( !vGbuf || !vAtlas || !vPrev )
+			return refuse( "a native SSR input has no view" );
+	} else {
+		if ( !sharedTarget( t.gbufKey, 0, t.W, t.H, 1, kRgba32f, gbufTw, w ) )
+			return refuse( "the g-buffer's twin: " + w );
+		if ( t.march && ( atlasW < 1 || t.mipH[1] < 1 || !sharedTarget( t.atlasKey, 0, atlasW, t.mipH[1], 1, kGlR32f, atlasTw, w ) ) )
+			return refuse( "the depth mips' atlas: " + w );
+		if ( t.prevOn && !sharedTarget( t.prevKey, 0, t.W, t.H, 1, t.prevFmt, prevTw, w ) )
+			return refuse( "the previous frame's twin: " + w );
+		vGbuf = viewOf( t.gbufKey, gbufTw );
+		vAtlas = t.march ? viewOf( t.atlasKey, atlasTw ) : vGbuf;
+		vPrev = t.prevOn ? viewOf( t.prevKey, prevTw ) : vGbuf;
+		if ( !vGbuf || !vAtlas || !vPrev )
+			return refuse( "a twin has no view" );
+		g.copyImageSubData( t.gbuf, kTexture2D, 0, 0, 0, 0, gbufTw, kTexture2D, 0, 0, 0, 0, t.W, t.H, 1 );
+		if ( t.march )
+			for ( int m = 1; m < 5; m++ )
+				g.copyImageSubData( t.mip[m], kTexture2D, 0, 0, 0, 0, atlasTw, kTexture2D, 0, off[m - 1], 0, 0, t.mipW[m], t.mipH[m], 1 );
+		if ( t.prevOn )
+			g.copyImageSubData( t.prev, kTexture2D, 0, 0, 0, 0, prevTw, kTexture2D, 0, 0, 0, 0, t.W, t.H, 1 );
+	}
 	// the push block and the table (the fence above: the GPU no longer reads either)
 	std::memcpy( S.pc.c, t.c, sizeof( t.c ) );
 	for ( int m = 0; m < 4; m++ )
@@ -8892,17 +10038,19 @@ bool ssrRun( const SsrRun & t, std::string & why )
 		S.jobs[S.nJobs++] = { kSsrS4, 4, t.hw, t.hh };
 	}
 	// GL's scene pass, water's rays and the copies done -> the worker's stages -> GL's readers
-	GLuint tex[10];
-	GLenum lay[10];
+	GLuint tex[10] = {};
+	GLenum lay[10] = {};
 	int n = 0;
-	for ( GLuint x : { GLuint( t.scene ), GLuint( gbufTw ), GLuint( atlasTw ), GLuint( prevTw ), GLuint( t.haveWater ? t.wray : 0 ),
-			 GLuint( t.march ? t.ray : 0 ), GLuint( t.march ? t.raw : 0 ), GLuint( t.march ? t.across : 0 ), GLuint( t.march ? t.fin : 0 ) } )
-		if ( x ) {
-			tex[n] = x;
-			lay[n++] = kLayoutGeneral;
-		}
-	g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( n ), tex, lay );
-	g.flush();
+	if ( !native ) {
+		for ( GLuint x : { GLuint( t.scene ), GLuint( gbufTw ), GLuint( atlasTw ), GLuint( prevTw ), GLuint( t.haveWater ? t.wray : 0 ),
+				 GLuint( t.march ? t.ray : 0 ), GLuint( t.march ? t.raw : 0 ), GLuint( t.march ? t.across : 0 ), GLuint( t.march ? t.fin : 0 ) } )
+			if ( x ) {
+				tex[n] = x;
+				lay[n++] = kLayoutGeneral;
+			}
+		g.signalSemaphore( S.glDoneGl, 0, nullptr, GLuint( n ), tex, lay );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -8922,7 +10070,8 @@ bool ssrRun( const SsrRun & t, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL runs its stages this frame
-	g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( n ), tex, lay );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( n ), tex, lay );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;
@@ -9378,9 +10527,11 @@ bool csmBuf( CsmBuf & b, VkDeviceSize need, bool exported, VkBufferUsageFlags us
 {
 	Vk & v = vk();
 	Gl & g = gl();
-	if ( b.buf && b.cap >= need && ( !exported || b.glCtx == g.ctx ) )
+	if ( exported && view().native )
+		exported = false;
+	if ( b.buf && b.cap >= need && ( exported ? ( b.glCtx == g.ctx && b.gl != 0 ) : ( b.ptr != nullptr ) ) )
 		return true;
-	csmBufFree( b, exported && b.glCtx == g.ctx );
+	csmBufFree( b, b.gl != 0 && !view().native && b.glCtx == g.ctx );
 	const VkDeviceSize cap = WwCsmPool::bufCap( need );
 	VkExternalMemoryBufferCreateInfo ext { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -9721,15 +10872,16 @@ bool csmWork( std::string & why )
 		why = "vkEndCommandBuffer (the cascades) failed";
 		return false;
 	}
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &S.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the cascades) returned " + std::to_string( int( r ) );
@@ -9765,13 +10917,14 @@ std::string csmRefusal()
 {
 	Vk & v = vk();
 	Gl & g = gl();
+	const bool native = view().native;
 	if ( csmS().broken )
 		return csmS().brokenWhy;
-	if ( !v.ok || !g.ok )
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
-	if ( !g.createBuffers || !g.deleteBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData )
+	if ( !native && ( !g.createBuffers || !g.deleteBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData ) )
 		return "no glNamedBufferStorageMemEXT / glCopyNamedBufferSubData (the pool's copy)";
-	if ( !g.texStorageMem3D )
+	if ( !native && !g.texStorageMem3D )
 		return "no glTexStorageMem3DEXT (the shared D16 arrays)";
 	if ( !v.firstInstance )
 		return "no drawIndirectFirstInstance (the casters' matrices by baseInstance)";
@@ -9783,6 +10936,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 	Csm & S = csmS();
 	Gl & g = gl();
 	Vk & v = vk();
+	const bool native = view().native;
 	const double t0 = nowMs();
 	auto refuse = [&]( const std::string & w ) {
 		why = w;
@@ -9797,7 +10951,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 	};
 	if ( S.broken )
 		return refuse( S.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = csmRefusal(); !no.empty() )
 		return refuse( no );
@@ -9814,13 +10968,13 @@ bool csmRun( const CsmRun & t, std::string & why )
 		return refuse( "no matrices" );
 	// lane VKSHADOW6: the remaps' source, a shared D16 array of at least the targets' layers, and their source layers
 	const Shared * scr = remaps ? sharedFind( t.scratchKey ) : nullptr;
-	if ( remaps && ( !t.scratch || !t.scratchKey || !sharedTargetIs( t.scratchKey, t.scratch ) || !scr || !scr->view
+	if ( remaps && ( ( !native && !t.scratch ) || !t.scratchKey || !sharedTargetIs( t.scratchKey, t.scratch ) || !scr || !scr->view
 					   || scr->fmt != VK_FORMAT_D16_UNORM || scr->type != 2 || scr->d < t.layers ) )
 		return refuse( "the remaps' scratch is not a shared D16 array" );
 	for ( const CsmDraw & D : t.d )
 		if ( D.remap && ( D.src < 0 || D.src >= scr->d || D.srcW < 0 || D.srcH < 0 ) )
 			return refuse( "a remap's source layer or old window is out of range" );
-	if ( queue && ( !t.pos || !t.idx || !t.posBytes || !t.idxBytes || !t.cmds || !t.nCmds ) )
+	if ( queue && ( ( native ? ( !t.posData || !t.idxData ) : ( !t.pos || !t.idx ) ) || !t.posBytes || !t.idxBytes || !t.cmds || !t.nCmds ) )
 		return refuse( "no pool or commands" );
 	if ( meshes && ( !t.meshes || !t.nMeshes || !t.mdraws || !t.nMDraws ) )
 		return refuse( "no meshes or mesh draws" );
@@ -9831,7 +10985,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 			return refuse( "a mesh draw's mesh, matrix or indices are out of range" );
 	}
 	for ( const CsmDraw & D : t.d ) {
-		if ( D.target < 0 || D.target > 1 || !t.tex[D.target] || !t.key[D.target] || D.layer < 0 || D.layer >= t.layers )
+		if ( D.target < 0 || D.target > 1 || ( !native && !t.tex[D.target] ) || !t.key[D.target] || D.layer < 0 || D.layer >= t.layers )
 			return refuse( "a draw names no shared target layer" );
 		if ( std::size_t( D.first ) + D.n > ( D.mesh ? t.nMDraws : t.nCmds ) || D.vw < 1 || D.vh < 1 )
 			return refuse( "a draw's commands or viewport are out of range" );
@@ -9839,12 +10993,12 @@ bool csmRun( const CsmRun & t, std::string & why )
 			return refuse( "no depthBiasClamp (glPolygonOffsetClamp's twin)" );
 	}
 	for ( int k = 0; k < 2; k++ )
-		if ( t.tex[k] && !sharedTargetIs( t.key[k], t.tex[k] ) )
+		if ( ( native ? t.key[k] != 0 : t.tex[k] != 0 ) && !sharedTargetIs( t.key[k], t.tex[k] ) )
 			return refuse( "a cascade target is not the shared one" );
 	// lane VKSHADOW8: an alpha-tested draw is a mesh draw, and every mesh it draws carries its uvs
 	bool alphas = false;
 	for ( const CsmDraw & D : t.d ) {
-		if ( !D.atTex )
+		if ( !D.atTex && !D.atDirectTex )
 			continue;
 		alphas = true;
 		if ( !D.mesh || D.remap )
@@ -9859,7 +11013,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 		if ( !D.sway )
 			continue;
 		nSway++;
-		if ( !D.mesh || D.remap || D.atTex )
+		if ( !D.mesh || D.remap || D.atTex || D.atDirectTex )
 			return refuse( "a sway draw that is not a plain mesh draw" );
 		for ( std::uint32_t k = D.first; k < D.first + D.n; k++ )
 			if ( !t.meshes[t.mdraws[4 * std::size_t( k )]].wind )
@@ -9870,7 +11024,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 		return refuse( fw );
 	S.pending = false;
 	std::string w;
-	if ( !csmStatic( w ) || !csmSems( w ) )
+	if ( !csmStatic( w ) || ( !native && !csmSems( w ) ) )
 		return breakOff( w );
 	if ( S.fbGen != sharedGen() ) {
 		csmFbsDrop();
@@ -9883,26 +11037,31 @@ bool csmRun( const CsmRun & t, std::string & why )
 		if ( S.dFb[k] < 0 )
 			return breakOff( w );
 	}
-	// lane VKSHADOW8: the alpha-tested draws' maps: the twins made since the last flush on the device, then one set a
-	// distinct map (the last run is done: fenceDone above), the twin's view with GL's own sampler state
+	// lane VKSHADOW8 / Wave 150D.1: alpha-tested maps (native directTexUpload handles or GL BC twins)
 	S.dSet.assign( t.d.size(), VK_NULL_HANDLE );
 	int nAlpha = 0, nAlphaTex = 0, nQAlpha = 0;
 	if ( alphas ) {
-		if ( !objTexFlush( w ) )
+		if ( !native && !objTexFlush( w ) )
 			return refuse( "the alpha maps' twins: " + w );
-		std::map<unsigned, VkDescriptorSet> sets;
+		std::map<std::uint64_t, VkDescriptorSet> sets;
 		for ( std::size_t k = 0; k < t.d.size(); k++ ) {
-			const unsigned name = t.d[k].atTex;
-			if ( !name )
+			const std::uint64_t keyId = t.d[k].atDirectTex ? ( t.d[k].atDirectTex | ( 1ull << 63 ) ) : std::uint64_t( t.d[k].atTex );
+			if ( !keyId )
 				continue;
-			auto it = sets.find( name );
+			auto it = sets.find( keyId );
 			if ( it == sets.end() ) {
 				if ( sets.size() >= kCsmAtSets )
 					return refuse( "more than " + std::to_string( kCsmAtSets ) + " alpha maps in one run" );
 				VkImageView iv = VK_NULL_HANDLE;
 				VkSampler sm = VK_NULL_HANDLE;
-				if ( !csmAtTex( name, iv, sm, w ) )
+				if ( t.d[k].atDirectTex ) {
+					iv = directTexViewOf( t.d[k].atDirectTex );
+					sm = directTexSamplerOf( 3 );
+					if ( !iv || !sm )
+						return refuse( "native alpha caster map missing" );
+				} else if ( !csmAtTex( t.d[k].atTex, iv, sm, w ) ) {
 					return refuse( w );
+				}
 				const VkDescriptorSet set = S.atSets[sets.size()];
 				const VkDescriptorImageInfo ii[2] = { { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL },
 					{ sm, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED } };
@@ -9915,7 +11074,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 					wr[b].pImageInfo = &ii[b];
 				}
 				v.vkUpdateDescriptorSets( v.dev, 2, wr, 0, nullptr );
-				it = sets.emplace( name, set ).first;
+				it = sets.emplace( keyId, set ).first;
 			}
 			S.dSet[k] = it->second;
 			nAlpha++;
@@ -9977,23 +11136,30 @@ bool csmRun( const CsmRun & t, std::string & why )
 	}
 	for ( const CsmDraw & D : t.d )
 		mdrawn += D.mesh ? int( D.n ) : 0;
-	// the pool into its twins (every run: GL appends and compacts it), then GL's pass so far -> the worker -> GL's readers
+	// the pool into its twins (native: host-visible memcpy; GL: copyNamedBufferSubData), then worker submit
 	if ( queue ) {
-		g.copyNamedBufferSubData( GLuint( t.pos ), S.pos.gl, 0, 0, std::intptr_t( t.posBytes ) );
-		g.copyNamedBufferSubData( GLuint( t.idx ), S.idx.gl, 0, 0, std::intptr_t( t.idxBytes ) );
+		if ( native ) {
+			std::memcpy( S.pos.ptr, t.posData, t.posBytes );
+			std::memcpy( S.idx.ptr, t.idxData, t.idxBytes );
+		} else {
+			g.copyNamedBufferSubData( GLuint( t.pos ), S.pos.gl, 0, 0, std::intptr_t( t.posBytes ) );
+			g.copyNamedBufferSubData( GLuint( t.idx ), S.idx.gl, 0, 0, std::intptr_t( t.idxBytes ) );
+		}
 	}
 	GLuint bufs[2] = { S.pos.gl, S.idx.gl };
-	const GLuint nb = queue ? 2 : 0;  // a mesh-only run shares no buffer with GL
+	const GLuint nb = ( !native && queue ) ? 2 : 0;  // a mesh-only run shares no buffer with GL
 	GLuint tex[3] = {};
 	GLenum lay[3] = { kLayoutGeneral, kLayoutGeneral, kLayoutGeneral };
 	GLuint nt = 0;
-	for ( int k = 0; k < 2; k++ )
-		if ( t.tex[k] )
-			tex[nt++] = GLuint( t.tex[k] );
-	if ( remaps )
-		tex[nt++] = GLuint( t.scratch );  // lane VKSHADOW6: GL's blits into the scratch before, its next blits after
-	g.signalSemaphore( S.glDoneGl, nb, bufs, nt, tex, lay );
-	g.flush();
+	if ( !native ) {
+		for ( int k = 0; k < 2; k++ )
+			if ( t.tex[k] )
+				tex[nt++] = GLuint( t.tex[k] );
+		if ( remaps )
+			tex[nt++] = GLuint( t.scratch );  // lane VKSHADOW6: GL's blits into the scratch before, its next blits after
+		g.signalSemaphore( S.glDoneGl, nb, bufs, nt, tex, lay );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -10013,7 +11179,8 @@ bool csmRun( const CsmRun & t, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the queues this pass
-	g.waitSemaphore( S.vkDoneGl, nb, bufs, nt, tex, lay );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, nb, bufs, nt, tex, lay );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;
@@ -10321,15 +11488,16 @@ bool objWork( std::string & why )
 		why = "vkEndCommandBuffer (the objects' prepass) failed";
 		return false;
 	}
+	const bool native = view().native;
 	const VkPipelineStageFlags waitAt = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.waitSemaphoreCount = 1;
-	si.pWaitSemaphores = &S.glDone;
-	si.pWaitDstStageMask = &waitAt;
+	si.waitSemaphoreCount = native ? 0 : 1;
+	si.pWaitSemaphores = native ? nullptr : &S.glDone;
+	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &S.cmd;
-	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &S.vkDone;
+	si.signalSemaphoreCount = native ? 0 : 1;
+	si.pSignalSemaphores = native ? nullptr : &S.vkDone;
 	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, S.fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the objects' prepass) returned " + std::to_string( int( r ) );
@@ -10361,15 +11529,16 @@ std::string objRefusal()
 {
 	Vk & v = vk();
 	Gl & g = gl();
+	const bool native = view().native;
 	if ( objS().broken )
 		return objS().brokenWhy;
-	if ( !v.ok || !g.ok )
+	if ( !v.ok || ( !native && !g.ok ) )
 		return "the present device or GL's entry points are not ready";
 	if ( !v.clipControl )
 		return "no VK_EXT_depth_clip_control (GL's clip z in [-w, w])";
-	if ( !g.createBuffers || !g.deleteBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData )
+	if ( !native && ( !g.createBuffers || !g.deleteBuffers || !g.namedBufferStorageMem || !g.copyNamedBufferSubData ) )
 		return "no glNamedBufferStorageMemEXT / glCopyNamedBufferSubData (the pool's copy)";
-	if ( !g.texStorageMem2DMultisample )
+	if ( !native && !g.texStorageMem2DMultisample )
 		return "no glTexStorageMem2DMultisampleEXT (the shared multisample depth)";
 	if ( !v.firstInstance )
 		return "no drawIndirectFirstInstance (the occluders' matrices by baseInstance)";
@@ -10381,6 +11550,7 @@ bool objRun( const ObjRun & t, std::string & why )
 	Obj & S = objS();
 	Gl & g = gl();
 	Vk & v = vk();
+	const bool native = view().native;
 	const double t0 = nowMs();
 	auto refuse = [&]( const std::string & w ) {
 		why = w;
@@ -10395,16 +11565,17 @@ bool objRun( const ObjRun & t, std::string & why )
 	};
 	if ( S.broken )
 		return refuse( S.brokenWhy );
-	if ( !v.ok || !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) )
+	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( const std::string no = objRefusal(); !no.empty() )
 		return refuse( no );
 	if ( !t.nCmds )
-		return true;  // nothing to draw: GL's clear is the pass
-	if ( !t.pos || !t.idx || !t.posBytes || !t.idxBytes || !t.mats || !t.nMats || !t.cmds || t.split > t.nCmds || t.red < 0 || t.red > 2 )
+		return true;  // nothing to draw: clear is the pass
+	if ( ( native ? ( !t.posData || !t.idxData ) : ( !t.pos || !t.idx ) ) || !t.posBytes || !t.idxBytes || !t.mats || !t.nMats || !t.cmds
+		|| t.split > t.nCmds || t.red < 0 || t.red > 2 )
 		return refuse( "no pool, matrices or commands" );
 	const Shared * sh = sharedFind( t.key );
-	if ( !t.tex || !sharedTargetIs( t.key, t.tex ) || !sh || sh->w != t.w || sh->h != t.h || sh->samples != t.samples
+	if ( ( !native && !t.tex ) || !sharedTargetIs( t.key, t.tex ) || !sh || sh->w != t.w || sh->h != t.h || sh->samples != t.samples
 		|| ( sh->fmt != VK_FORMAT_X8_D24_UNORM_PACK32 && sh->fmt != VK_FORMAT_D32_SFLOAT && sh->fmt != VK_FORMAT_D16_UNORM ) )
 		return refuse( "the prepass target is not the shared depth one" );
 	// the last run is done before its command buffer, buffers and framebuffer are touched again
@@ -10412,7 +11583,7 @@ bool objRun( const ObjRun & t, std::string & why )
 		return refuse( fw );
 	S.pending = false;
 	std::string w;
-	if ( !objStatic( w ) || !objSems( w ) )
+	if ( !objStatic( w ) || ( !native && !objSems( w ) ) )
 		return breakOff( w );
 	VkRenderPass pass = VK_NULL_HANDLE;
 	for ( int c = 0; c < 2; c++ )
@@ -10453,13 +11624,20 @@ bool objRun( const ObjRun & t, std::string & why )
 	S.unit = sh->fmt == VK_FORMAT_D32_SFLOAT ? 2.0f * t.unit : t.unit;
 	S.slope = t.slope;
 	// the pool into its twins (every run: GL appends and compacts it), then GL's clear -> the worker -> GL's Hi-Z
-	g.copyNamedBufferSubData( GLuint( t.pos ), S.pos.gl, 0, 0, std::intptr_t( t.posBytes ) );
-	g.copyNamedBufferSubData( GLuint( t.idx ), S.idx.gl, 0, 0, std::intptr_t( t.idxBytes ) );
+	if ( native ) {
+		std::memcpy( S.pos.ptr, t.posData, t.posBytes );
+		std::memcpy( S.idx.ptr, t.idxData, t.idxBytes );
+	} else {
+		g.copyNamedBufferSubData( GLuint( t.pos ), S.pos.gl, 0, 0, std::intptr_t( t.posBytes ) );
+		g.copyNamedBufferSubData( GLuint( t.idx ), S.idx.gl, 0, 0, std::intptr_t( t.idxBytes ) );
+	}
 	GLuint bufs[2] = { S.pos.gl, S.idx.gl };
 	GLuint tex = GLuint( t.tex );
 	GLenum lay = kLayoutGeneral;
-	g.signalSemaphore( S.glDoneGl, 2, bufs, 1, &tex, &lay );
-	g.flush();
+	if ( !native ) {
+		g.signalSemaphore( S.glDoneGl, 2, bufs, 1, &tex, &lay );
+		g.flush();
+	}
 	Worker & W = wk();
 	std::uint64_t want = 0;
 	{
@@ -10479,7 +11657,8 @@ bool objRun( const ObjRun & t, std::string & why )
 	}
 	if ( !ok )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the prepass this frame
-	g.waitSemaphore( S.vkDoneGl, 2, bufs, 1, &tex, &lay );
+	if ( !native )
+		g.waitSemaphore( S.vkDoneGl, 2, bufs, 1, &tex, &lay );
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;
@@ -10989,7 +12168,7 @@ bool toneWanted()
 		return false;
 	tone().mergeRed = wwEnvInt( "WW_VKVIEW_MERGE_RED" ) == 1;  // lane VKPOST2: two crossings again (tone, then TAA)
 	QString off;
-	return viewWanted( off ) && viewFbo() != 0;
+	return viewWanted( off ) && ( viewFbo() != 0 || view().native );
 }
 
 bool shareKept( const char * redEnv )
@@ -11005,7 +12184,7 @@ bool shareWanted( const char * redEnv )
 	if ( redEnv && wwEnvInt( redEnv ) == 1 )
 		return false;
 	QString off;
-	return viewWanted( off ) && viewFbo() != 0;
+	return viewWanted( off ) && ( viewFbo() != 0 || view().native );
 }
 
 // lane VKLIGHT1: the route line of one light pass, one a 5 s window while it is wanted on Vulkan

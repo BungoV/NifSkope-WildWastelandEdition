@@ -200,6 +200,30 @@ std::uint64_t & directCacheGenCounter()
 	return gen;
 }
 
+// Wave 150D.1: anonymous-namespace lookup of directTexUpload handles for fxSlot / csmRun / vkflare / vkcloudmap / vkcell_scene
+VkImageView directTexViewOf( std::uint64_t handle )
+{
+	if ( !handle )
+		return VK_NULL_HANDLE;
+	auto & texs = directSt().textures;
+	auto it = texs.find( handle );
+	return it != texs.end() ? it->second.view : VK_NULL_HANDLE;
+}
+
+bool dmEnsureBase( std::string & why );
+VkSampler directTexSamplerOf( int clampMode )
+{
+	DirectState & D = directSt();
+	std::string w;
+	if ( !D.smpWrap[0] ) {
+		drain();
+		if ( !dmEnsureBase( w ) )
+			return VK_NULL_HANDLE;
+	}
+	const int m = std::clamp( clampMode, 0, 5 );
+	return D.smpWrap[m];
+}
+
 bool dmAllocBuf( VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
 	VkBuffer & buf, VkDeviceMemory & mem, void ** mapOut, std::string & why )
 {
@@ -500,12 +524,12 @@ bool dmMakeTexInternal( DirectTexGpu & out, VkFormat fmt, int w, int h, int leve
 	toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	toRead.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 	toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toRead.image = out.img;
 	toRead.subresourceRange = toDst.subresourceRange;
-	v.vkCmdPipelineBarrier( D.xferCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	v.vkCmdPipelineBarrier( D.xferCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		0, 0, nullptr, 0, nullptr, 1, &toRead );
 
 	if ( !dmSubmitXfer( why ) ) {
@@ -613,12 +637,12 @@ bool dmMakeTypedFallback( DirectTexGpu & out, VkImageType imgType, VkImageViewTy
 	toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	toRead.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 	toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toRead.image = out.img;
 	toRead.subresourceRange = toDst.subresourceRange;
-	v.vkCmdPipelineBarrier( D.xferCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	v.vkCmdPipelineBarrier( D.xferCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		0, 0, nullptr, 0, nullptr, 1, &toRead );
 	if ( !dmSubmitXfer( why ) ) {
 		dmDestroyTex( out );
@@ -1619,7 +1643,7 @@ bool dmRenderWorker( void *, std::string & why )
 						else if ( fb.isBaseLike ) iv = D.fbWhite.view;
 						else iv = D.fbBlack.view;
 					}
-					iPool[poolOff + ei] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+					iPool[poolOff + ei] = { VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL };
 				}
 				iWriteIdx.push_back( { writes.size(), poolOff } );
 				writes.push_back( w );
@@ -1759,7 +1783,7 @@ bool dmRenderWorker( void *, std::string & why )
 			toDraw[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 			toDraw[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 			toDraw[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-			toDraw[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			toDraw[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
 			toDraw[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			toDraw[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			toDraw[1].image = D.refrCopy.img;

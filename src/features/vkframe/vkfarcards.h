@@ -22,6 +22,10 @@ struct FarTwinStat
  * GL draws / copies into tex as into its own texture (GL_TEXTURE_2D, _2D_ARRAY, _CUBE_MAP_ARRAY); the present device
  * samples the same memory. Keyed like sharedTarget (its own map); refused without textureCompressionBC / imageCubeArray. */
 bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned glFmt, unsigned & tex, std::string & why, int levels = 1 );
+//! Wave 150D.1: pure-Vulkan device-local twin (BC / depth / cube / 2D / 2D_ARRAY, zero GL interop)
+bool farTwinNative( std::uintptr_t key, int type, int w, int h, int layers, unsigned glFmt, std::string & why, int levels = 1 );
+//! Wave 150D.1: upload packed BC blocks or raw texels into one level/layer of a native farTwin
+bool farTwinUploadNative( std::uintptr_t key, int level, int layer, const void * data, std::size_t bytes, std::string & why );
 void farTwinDrop( std::uintptr_t key );
 //! tex is still key's twin (a present shutdown takes them all; the owner makes it again). Lane VKGROUND5
 bool farTwinIs( std::uintptr_t key, unsigned tex );
@@ -33,6 +37,12 @@ FarTwinStat farTwinStat();  //!< the twins and the texel buffers together
  * with immutable storage on the present device's memory (write it with glBufferSubData / copies, never glBufferData);
  * glTex its GL_TEXTURE_BUFFER view; the present device holds a VkBufferView of the same bytes. Keyed, own map. */
 bool farTexelBuffer( std::uintptr_t key, unsigned glFmt, std::size_t bytes, unsigned & glBuf, unsigned & glTex, std::string & why );
+//! Wave 150D.1: pure-Vulkan device-local texel buffer + VkBufferView (zero GL interop)
+bool farTexelBufferNative( std::uintptr_t key, unsigned glFmt, std::size_t bytes, std::string & why );
+//! Wave 150D.1: upload bytes at dstOffset into a native farTexelBuffer (staging copy)
+bool farTexelBufferUploadNative( std::uintptr_t key, const void * data, std::size_t bytes, std::size_t dstOffset, std::string & why );
+//! Wave 150D.1: ensure + upload a native farTexelBuffer in one call
+bool farTexelBufferSetNative( std::uintptr_t key, const void * data, std::size_t bytes, unsigned glFmt, std::string & why );
 void farTexelBufferDrop( std::uintptr_t key );
 bool farTexelBufferRead( std::uintptr_t key, std::vector<std::uint8_t> & out, std::string & why );  //!< for the gates
 std::uint32_t farTexelBufferMax();  //!< the device's maxTexelBufferElements (0: no device)
@@ -141,6 +151,8 @@ struct FarCardTex
 	int minLod = -1000, maxLod = 1000, bias = 0, aniso = 1;
 	unsigned buf = 0;  //!< a texture buffer's GL buffer, the range it views
 	long long bufOff = 0, bufBytes = 0;
+	std::uintptr_t sharedKey = 0, twinKey = 0, bufKey = 0;  //!< Wave 150D.1: native sharedTarget / farTwin / farTexelBuffer keys
+	std::uint64_t directTexHandle = 0;                      //!< Wave 150D.1: native directTexUpload handle
 };
 struct FarCardsSet
 {

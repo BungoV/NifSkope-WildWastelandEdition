@@ -466,9 +466,9 @@ inline WwVkPresent::EdOvlVert makeEdOvlVert( const Matrix4 & mv, const Vector3 &
 
 inline bool isEdOvlXray( const Scene * sc )
 {
-	if ( sc->vkEdOvlXray )
+	if ( sc->vkEdOvlXray || WwVkPresent::edOvlGetXray() )
 		return true;
-	if ( !sc->renderer )
+	if ( sc->vkEdOvlActive || !sc->renderer )
 		return false;
 	if ( !glIsEnabled( GL_DEPTH_TEST ) )
 		return true;

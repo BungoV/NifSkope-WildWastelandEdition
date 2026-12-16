@@ -33,6 +33,11 @@ enum EdOvlKind : int
 void edOvlBegin( const float mvp[16], float pointSize = 4.0f );
 //! Change the active point size (in pixels) for subsequent EdOvlPoints* pushes in the current batch.
 void edOvlSetPointSize( float pointSize );
+//! Track X-ray (depth-test off / ALWAYS) state for subsequent overlay draws without querying GL.
+void edOvlSetXray( bool xray );
+bool edOvlGetXray();
+//! Enable/disable depth bias (polygon offset) for subsequent EdOvlTrisAlpha pushes in the current batch.
+void edOvlSetDepthBias( bool bias );
 //! Append vertices to one of the 5 overlay primitive queues (depth/xray lines, depth/xray points, alpha tris).
 void edOvlPush( EdOvlKind kind, const EdOvlVert * verts, std::size_t count );
 //! Record and submit all queued batches onto the current Vulkan view slot on the present worker.

@@ -280,6 +280,102 @@ bool fcMake( Shared & s, const FcFormat & f, GLenum glFmt, int type, int w, int 
 	return true;
 }
 
+// Wave 150D.1: pure-Vulkan device-local twin (BC / depth / cube / 2D / 2D_ARRAY, zero Win32 export / GL import)
+bool fcMakeNative( Shared & s, const FcFormat & f, int type, int w, int h, int layers, int levels, std::string & why )
+{
+	Vk & v = vk();
+	const bool cube = type == 3, plainCube = type == 4;
+	VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	if ( f.depth )
+		usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	else if ( !f.block )
+		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	const bool srgbFmt = f.fmt == VK_FORMAT_R8G8B8A8_SRGB || f.fmt == VK_FORMAT_B8G8R8A8_SRGB
+		|| f.fmt == VK_FORMAT_BC1_RGB_SRGB_BLOCK || f.fmt == VK_FORMAT_BC1_RGBA_SRGB_BLOCK
+		|| f.fmt == VK_FORMAT_BC2_SRGB_BLOCK || f.fmt == VK_FORMAT_BC3_SRGB_BLOCK || f.fmt == VK_FORMAT_BC7_SRGB_BLOCK;
+	const VkImageCreateFlags flags = ( cube || plainCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0 )
+		| ( srgbFmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0 );
+	VkImageFormatProperties ip {};
+	if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, f.fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip ) != VK_SUCCESS
+		|| ip.maxExtent.width < std::uint32_t( w ) || ip.maxExtent.height < std::uint32_t( h ) || ip.maxArrayLayers < std::uint32_t( layers )
+		|| ip.maxMipLevels < std::uint32_t( levels ) ) {
+		why = "format " + std::to_string( int( f.fmt ) ) + " (native twin " + std::to_string( w ) + "x" + std::to_string( h ) + "x"
+			+ std::to_string( layers ) + ", " + std::to_string( levels ) + " levels) is not offered by the device";
+		return false;
+	}
+	VkImageCreateInfo ci { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	ci.flags = flags;
+	ci.imageType = VK_IMAGE_TYPE_2D;
+	ci.format = f.fmt;
+	ci.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
+	ci.mipLevels = std::uint32_t( levels );
+	ci.arrayLayers = std::uint32_t( layers );
+	ci.samples = VK_SAMPLE_COUNT_1_BIT;
+	ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ci.usage = usage;
+	if ( v.vkCreateImage( v.dev, &ci, nullptr, &s.img ) != VK_SUCCESS ) {
+		why = "vkCreateImage (native far twin) failed";
+		return false;
+	}
+	VkMemoryRequirements r {};
+	v.vkGetImageMemoryRequirements( v.dev, s.img, &r );
+	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	ai.allocationSize = r.size;
+	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &s.mem ) != VK_SUCCESS
+		|| v.vkBindImageMemory( v.dev, s.img, s.mem, 0 ) != VK_SUCCESS ) {
+		why = "no device memory for a native far twin";
+		return false;
+	}
+	s.mb = double( r.size ) / 1048576.0;
+	const VkImageAspectFlags aspect = f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	bool laid = false;
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS ) {
+		VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		v.vkBeginCommandBuffer( cmd, &bi );
+		VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = s.img;
+		b.subresourceRange = { aspect, 0, std::uint32_t( levels ), 0, std::uint32_t( layers ) };
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+		v.vkEndCommandBuffer( cmd );
+		laid = oneShot( cmd, fence );
+	}
+	if ( cmd )
+		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+	if ( fence )
+		v.vkDestroyFence( v.dev, fence, nullptr );
+	if ( !laid ) {
+		why = "a native far twin's first layout change failed";
+		return false;
+	}
+	const VkImageViewType vt = plainCube ? VK_IMAGE_VIEW_TYPE_CUBE : cube ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+		: ( layers > 1 || type == 2 ) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+	s.view = imageView( s.img, vt, f.fmt, aspect, std::uint32_t( levels ), std::uint32_t( layers ) );
+	if ( !s.view ) {
+		why = "a native far twin's image view failed";
+		return false;
+	}
+	return true;
+}
+
+const FcBuf * farTexelBufFind( std::uintptr_t key )
+{
+	const auto & m = farCards().bufs;
+	auto it = m.find( key );
+	return it != m.end() && it->second.buf && it->second.view ? &it->second : nullptr;
+}
+
 const Shared * farTwinFind( std::uintptr_t key )
 {
 	auto & m = farCards().twins;
@@ -373,7 +469,7 @@ std::size_t fcTexelBytes( GLenum f )
 	return f == kFcR32i ? 4u : f == kFcRg8 ? 2u : f == kFcRg32f ? 8u : 16u;
 }
 
-bool fcDev( std::string & why )
+bool fcDevNative( std::string & why )
 {
 	Vk & v = vk();
 	FcDev & d = farCards().d;
@@ -387,6 +483,18 @@ bool fcDev( std::string & why )
 		d.maxTexels = p.properties.limits.maxTexelBufferElements;
 		d.dev = v.dev;
 	}
+	if ( !d.vkCreateBufferView || !d.vkDestroyBufferView || !d.vkCmdCopyBuffer ) {
+		why = "the present device has no buffer views / buffer copies";
+		return false;
+	}
+	return true;
+}
+
+bool fcDev( std::string & why )
+{
+	if ( !fcDevNative( why ) )
+		return false;
+	FcDev & d = farCards().d;
 	void * ctx = reinterpret_cast<void *>( wglGetCurrentContext() );
 	if ( ctx && d.glCtx != ctx ) {
 		auto ld = []( auto & p, const char * n ) { p = reinterpret_cast<std::remove_reference_t<decltype( p )>>( wglGetProcAddress( n ) ); };
@@ -396,10 +504,6 @@ bool fcDev( std::string & why )
 		ld( d.bufferStorageMem, "glBufferStorageMemEXT" );
 		ld( d.texBuffer, "glTexBuffer" );
 		d.glCtx = ctx;
-	}
-	if ( !d.vkCreateBufferView || !d.vkDestroyBufferView || !d.vkCmdCopyBuffer ) {
-		why = "the present device has no buffer views / buffer copies";
-		return false;
 	}
 	if ( !d.genBuffers || !d.deleteBuffers || !d.bindBuffer || !d.bufferStorageMem || !d.texBuffer ) {
 		why = "GL has no glBufferStorageMemEXT / glTexBuffer in this context";
@@ -413,7 +517,7 @@ void fcBufFree( FcBuf & b, bool glAlive )
 {
 	Vk & v = vk();
 	FcDev & d = farCards().d;
-	if ( glAlive && b.glCtx == gl().ctx ) {
+	if ( glAlive && b.glCtx && b.glCtx == gl().ctx ) {
 		if ( b.glTex )
 			gl().deleteTextures( 1, &b.glTex );
 		if ( b.glBuf && d.deleteBuffers )
@@ -518,6 +622,57 @@ bool fcBufMake( FcBuf & b, GLenum glFmt, VkFormat fmt, VkDeviceSize bytes, std::
 	return true;
 }
 
+// Wave 150D.1: pure-Vulkan device-local texel buffer + VkBufferView (zero GL interop)
+bool fcBufMakeNative( FcBuf & b, GLenum glFmt, VkFormat fmt, VkDeviceSize bytes, std::string & why )
+{
+	Vk & v = vk();
+	FcDev & d = farCards().d;
+	VkFormatProperties fp {};
+	v.vkGetPhysicalDeviceFormatProperties( v.phys, fmt, &fp );
+	if ( !( fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT ) ) {
+		why = "format " + std::to_string( int( fmt ) ) + " is no uniform texel buffer on the present device";
+		return false;
+	}
+	if ( bytes / fcTexelBytes( glFmt ) > d.maxTexels ) {
+		why = std::to_string( bytes / fcTexelBytes( glFmt ) ) + " texels, the device's texel buffers hold " + std::to_string( d.maxTexels );
+		return false;
+	}
+	VkBufferCreateInfo ci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	ci.size = bytes;
+	ci.usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+		| VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	if ( v.vkCreateBuffer( v.dev, &ci, nullptr, &b.buf ) != VK_SUCCESS ) {
+		why = "vkCreateBuffer (native texel buffer) failed";
+		return false;
+	}
+	VkMemoryRequirements r {};
+	v.vkGetBufferMemoryRequirements( v.dev, b.buf, &r );
+	VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	ai.allocationSize = r.size;
+	ai.memoryTypeIndex = memType( r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	if ( ai.memoryTypeIndex == UINT32_MAX || v.vkAllocateMemory( v.dev, &ai, nullptr, &b.mem ) != VK_SUCCESS
+		|| v.vkBindBufferMemory( v.dev, b.buf, b.mem, 0 ) != VK_SUCCESS ) {
+		why = "no device memory for a native texel buffer";
+		return false;
+	}
+	b.bytes = bytes;
+	b.mb = double( r.size ) / 1048576.0;
+	VkBufferViewCreateInfo vi { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
+	vi.buffer = b.buf;
+	vi.format = fmt;
+	vi.range = VK_WHOLE_SIZE;
+	if ( d.vkCreateBufferView( v.dev, &vi, nullptr, &b.view ) != VK_SUCCESS ) {
+		why = "vkCreateBufferView (native texel buffer) failed";
+		return false;
+	}
+	b.glFmt = glFmt;
+	b.glCtx = nullptr;
+	b.glBuf = 0;
+	b.glTex = 0;
+	b.obj = 0;
+	return true;
+}
+
 // the caller drained the worker and waited the device idle
 void fcSetFree()
 {
@@ -609,6 +764,147 @@ bool farTwin( std::uintptr_t key, int type, int w, int h, int layers, unsigned g
 	return true;
 }
 
+bool farTwinNative( std::uintptr_t key, int type, int w, int h, int layers, unsigned glFmt, std::string & why, int levels )
+{
+	Vk & v = vk();
+	FarCards & C = farCards();
+	auto fail = [&]( const std::string & r ) {
+		why = r;
+		C.st.fails++;
+		C.st.failWhy = r;
+		return false;
+	};
+	if ( !v.ok )
+		return fail( "the present device is not ready (native far twin)" );
+	if ( w < 1 || h < 1 || ( type != 0 && type != 2 && type != 3 && type != 4 ) || ( type == 3 && ( layers < 6 || layers % 6 ) )
+		|| ( type == 4 && ( layers != 6 || w != h ) ) )
+		return fail( "a native far twin of size " + std::to_string( w ) + "x" + std::to_string( h ) + "x" + std::to_string( layers ) + " type "
+			+ std::to_string( type ) );
+	const FcFormat f = fcFormat( GLenum( glFmt ) );
+	if ( f.fmt == VK_FORMAT_UNDEFINED )
+		return fail( "GL format " + std::to_string( glFmt ) + " has no native far twin" );
+	if ( !fcFeatures( f.block != 0, type == 3, why ) )
+		return fail( why );
+	layers = type == 0 ? 1 : std::max( layers, 1 );
+	levels = f.depth ? 1 : std::max( levels, 1 );
+	auto it = C.twins.find( key );
+	if ( it != C.twins.end() ) {
+		const Shared & s = it->second;
+		if ( s.glCtx == nullptr && s.tex == 0 && s.type == type && s.w == w && s.h == h && s.d == layers && s.glFmt == glFmt && s.levels == levels )
+			return true;
+	}
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	if ( it != C.twins.end() ) {
+		C.st.mb -= it->second.mb;
+		sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
+		C.twins.erase( it );
+		farTwinSwzMap().erase( key );
+		C.st.dropped++;
+	}
+	Shared s;
+	if ( !fcMakeNative( s, f, type, w, h, layers, levels, why ) ) {
+		sharedFree( s, false );
+		return fail( why );
+	}
+	s.glCtx = nullptr;
+	s.tex = 0;
+	s.type = type;
+	s.w = w;
+	s.h = h;
+	s.d = layers;
+	s.levels = levels;
+	s.glFmt = GLenum( glFmt );
+	s.fmt = f.fmt;
+	C.st.made++;
+	C.st.mb += s.mb;
+	C.twins[key] = s;
+	C.twinGen[key] = ++sharedGen();
+	return true;
+}
+
+bool farTwinUploadNative( std::uintptr_t key, int level, int layer, const void * data, std::size_t bytes, std::string & why )
+{
+	Vk & v = vk();
+	const Shared * s = farTwinFind( key );
+	if ( !v.ok || !s || !s->img ) {
+		why = "no native far twin of that key";
+		return false;
+	}
+	if ( !data || !bytes || level < 0 || level >= s->levels || layer < 0 || layer >= s->d ) {
+		why = "invalid level/layer/data for farTwinUploadNative";
+		return false;
+	}
+	const FcFormat f = fcFormat( s->glFmt );
+	const int lw = std::max( s->w >> level, 1 ), lh = std::max( s->h >> level, 1 );
+	const VkDeviceSize need = fcLayerBytes( f, lw, lh );
+	if ( bytes < std::size_t( need ) ) {
+		why = "farTwinUploadNative: short buffer (" + std::to_string( bytes ) + " < " + std::to_string( std::uint64_t( need ) ) + ")";
+		return false;
+	}
+	drain();
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = need;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	bool ok = v.vkCreateBuffer( v.dev, &bci, nullptr, &buf ) == VK_SUCCESS;
+	if ( ok ) {
+		VkMemoryRequirements br {};
+		v.vkGetBufferMemoryRequirements( v.dev, buf, &br );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = br.size;
+		ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		void * p = nullptr;
+		ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &mem ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, buf, mem, 0 ) == VK_SUCCESS
+			&& v.vkMapMemory( v.dev, mem, 0, need, 0, &p ) == VK_SUCCESS && p != nullptr;
+		if ( ok ) {
+			std::memcpy( p, data, std::size_t( need ) );
+			v.vkUnmapMemory( v.dev, mem );
+		}
+	}
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	ok = ok && v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS;
+	if ( ok ) {
+		VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		v.vkBeginCommandBuffer( cmd, &bi );
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		VkBufferImageCopy c {};
+		c.imageSubresource = { VkImageAspectFlags( f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT ), std::uint32_t( level ),
+			std::uint32_t( layer ), 1 };
+		c.imageExtent = { std::uint32_t( lw ), std::uint32_t( lh ), 1 };
+		v.vkCmdCopyBufferToImage( cmd, buf, s->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c );
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		v.vkEndCommandBuffer( cmd );
+		ok = oneShot( cmd, fence );
+	}
+	if ( cmd )
+		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+	if ( fence )
+		v.vkDestroyFence( v.dev, fence, nullptr );
+	if ( buf )
+		v.vkDestroyBuffer( v.dev, buf, nullptr );
+	if ( mem )
+		v.vkFreeMemory( v.dev, mem, nullptr );
+	if ( !ok )
+		why = "farTwinUploadNative failed";
+	return ok;
+}
+
 void farTwinDrop( std::uintptr_t key )
 {
 	FarCards & C = farCards();
@@ -619,7 +915,7 @@ void farTwinDrop( std::uintptr_t key )
 	vk().vkDeviceWaitIdle( vk().dev );
 	C.st.mb -= it->second.mb;
 	C.st.dropped++;
-	sharedFree( it->second, gl().ok && it->second.glCtx == gl().ctx );
+	sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
 	C.twins.erase( it );
 	farTwinSwzMap().erase( key );
 	sharedGen()++;
@@ -628,7 +924,9 @@ void farTwinDrop( std::uintptr_t key )
 bool farTwinIs( std::uintptr_t key, unsigned tex )
 {
 	const Shared * s = farTwinFind( key );
-	return s && tex && s->tex == tex;
+	if ( !s || !s->view )
+		return false;
+	return view().native ? ( s->glCtx == nullptr ) : ( tex != 0 && s->tex == tex );
 }
 
 // one level of one layer as the present device sees it (the gates compare it with what GL wrote; GL finished first)
@@ -775,6 +1073,133 @@ bool farTexelBuffer( std::uintptr_t key, unsigned glFmt, std::size_t bytes, unsi
 	return true;
 }
 
+bool farTexelBufferNative( std::uintptr_t key, unsigned glFmt, std::size_t bytes, std::string & why )
+{
+	Vk & v = vk();
+	FarCards & C = farCards();
+	auto fail = [&]( const std::string & r ) {
+		why = r;
+		C.st.fails++;
+		C.st.failWhy = r;
+		return false;
+	};
+	if ( !v.ok )
+		return fail( "the present device is not ready (native texel buffer)" );
+	const VkFormat fmt = fcTexelFormat( GLenum( glFmt ) );
+	if ( fmt == VK_FORMAT_UNDEFINED )
+		return fail( "GL format " + std::to_string( glFmt ) + " has no native texel buffer" );
+	const std::size_t tb = fcTexelBytes( GLenum( glFmt ) );
+	if ( bytes < tb || bytes % tb )
+		return fail( "a native texel buffer of " + std::to_string( bytes ) + " bytes (whole " + std::to_string( tb ) + "-byte texels)" );
+	if ( !fcDevNative( why ) )
+		return fail( why );
+	auto it = C.bufs.find( key );
+	if ( it != C.bufs.end() && it->second.glCtx == nullptr && it->second.glBuf == 0 && it->second.glFmt == glFmt && it->second.bytes == bytes )
+		return true;
+	drain();
+	v.vkDeviceWaitIdle( v.dev );
+	if ( it != C.bufs.end() ) {
+		C.st.mb -= it->second.mb;
+		fcBufFree( it->second, !view().native && gl().ok );
+		C.bufs.erase( it );
+		C.st.dropped++;
+	}
+	FcBuf b;
+	if ( !fcBufMakeNative( b, GLenum( glFmt ), fmt, VkDeviceSize( bytes ), why ) ) {
+		fcBufFree( b, false );
+		return fail( why );
+	}
+	C.st.made++;
+	C.st.mb += b.mb;
+	C.bufs[key] = b;
+	sharedGen()++;
+	return true;
+}
+
+bool farTexelBufferUploadNative( std::uintptr_t key, const void * data, std::size_t bytes, std::size_t dstOffset, std::string & why )
+{
+	Vk & v = vk();
+	FarCards & C = farCards();
+	if ( !v.ok || !fcDevNative( why ) )
+		return false;
+	auto it = C.bufs.find( key );
+	if ( it == C.bufs.end() || !it->second.buf ) {
+		why = "no native texel buffer of that key";
+		return false;
+	}
+	if ( !bytes )
+		return true;
+	if ( !data || dstOffset + bytes > std::size_t( it->second.bytes ) ) {
+		why = "farTexelBufferUploadNative: null data or out of range";
+		return false;
+	}
+	drain();
+	VkBuffer stg = VK_NULL_HANDLE;
+	VkDeviceMemory stgMem = VK_NULL_HANDLE;
+	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	bci.size = VkDeviceSize( bytes );
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	bool ok = v.vkCreateBuffer( v.dev, &bci, nullptr, &stg ) == VK_SUCCESS;
+	if ( ok ) {
+		VkMemoryRequirements br {};
+		v.vkGetBufferMemoryRequirements( v.dev, stg, &br );
+		VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		ai.allocationSize = br.size;
+		ai.memoryTypeIndex = memType( br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		void * p = nullptr;
+		ok = ai.memoryTypeIndex != UINT32_MAX && v.vkAllocateMemory( v.dev, &ai, nullptr, &stgMem ) == VK_SUCCESS
+			&& v.vkBindBufferMemory( v.dev, stg, stgMem, 0 ) == VK_SUCCESS
+			&& v.vkMapMemory( v.dev, stgMem, 0, VkDeviceSize( bytes ), 0, &p ) == VK_SUCCESS && p != nullptr;
+		if ( ok ) {
+			std::memcpy( p, data, bytes );
+			v.vkUnmapMemory( v.dev, stgMem );
+		}
+	}
+	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	cai.commandPool = v.pool;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = 1;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	ok = ok && v.vkAllocateCommandBuffers( v.dev, &cai, &cmd ) == VK_SUCCESS && v.vkCreateFence( v.dev, &fi, nullptr, &fence ) == VK_SUCCESS;
+	if ( ok ) {
+		VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		v.vkBeginCommandBuffer( cmd, &bi );
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		VkBufferCopy c { 0, VkDeviceSize( dstOffset ), VkDeviceSize( bytes ) };
+		C.d.vkCmdCopyBuffer( cmd, stg, it->second.buf, 1, &c );
+		VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
+		v.vkEndCommandBuffer( cmd );
+		ok = oneShot( cmd, fence );
+	}
+	if ( cmd )
+		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &cmd );
+	if ( fence )
+		v.vkDestroyFence( v.dev, fence, nullptr );
+	if ( stg )
+		v.vkDestroyBuffer( v.dev, stg, nullptr );
+	if ( stgMem )
+		v.vkFreeMemory( v.dev, stgMem, nullptr );
+	if ( !ok )
+		why = "farTexelBufferUploadNative failed";
+	return ok;
+}
+
+bool farTexelBufferSetNative( std::uintptr_t key, const void * data, std::size_t bytes, unsigned glFmt, std::string & why )
+{
+	if ( !farTexelBufferNative( key, glFmt, bytes, why ) )
+		return false;
+	return !data || !bytes ? true : farTexelBufferUploadNative( key, data, bytes, 0, why );
+}
+
 void farTexelBufferDrop( std::uintptr_t key )
 {
 	FarCards & C = farCards();
@@ -785,7 +1210,7 @@ void farTexelBufferDrop( std::uintptr_t key )
 	vk().vkDeviceWaitIdle( vk().dev );
 	C.st.mb -= it->second.mb;
 	C.st.dropped++;
-	fcBufFree( it->second, gl().ok );
+	fcBufFree( it->second, !view().native && gl().ok );
 	C.bufs.erase( it );
 }
 

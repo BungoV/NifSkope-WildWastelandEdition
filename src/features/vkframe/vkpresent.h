@@ -75,6 +75,10 @@ bool viewBegin( int w, int h, int samples, GlProc gl, std::string & why );
 bool viewBeginNative( int w, int h, int samples, std::string & why );
 //! Wave 150C: pure-Vulkan zero-GL swapchain present of the active native view (zero QOpenGLContext / GL interop)
 bool presentNative( void * hwnd, int w, int h, bool vsync, std::string & why );
+//! Wave 150D.1: pure-Vulkan view query helpers (zero GL queries)
+bool viewIsNative();
+int viewSamples();
+bool viewSize( int & w, int & h );
 //! the FBO the view is drawn into this frame (0: the back buffer or pure-Vulkan native view)
 unsigned viewFbo();
 //! a view drawn but not presented (present() failed early): GL resolves it into the back buffer for GL's swap
@@ -110,7 +114,14 @@ static_assert( sizeof( ToneJob ) == 112, "ToneJob is the shader's push constant 
 /* the linear frame (RGBA16F + D24S8, samples at the view's) GL draws the cell into, made on the present device; GL names
  * out (multisample textures; ds already in GL_STENCIL_INDEX mode). GL current. */
 bool toneFrame( int w, int h, int samples, unsigned & color, unsigned & ds, std::string & why );
-//! color is the live shared frame's colour name (a shutdown or a remake drops it)
+//! Wave 150D.1: pure-Vulkan device-local HDR tone frame (RGBA16F + D24S8, zero GL interop)
+bool toneFrameNative( int w, int h, int samples, std::string & why );
+bool toneFrameIsNative();
+std::uintptr_t toneFrameColorKey();
+std::uintptr_t toneFrameDsKey();
+bool toneFrameClearNative( const float rgba[4], float depth, std::uint32_t stencil, std::string & why );
+bool toneFrameCopyDepthToViewNative( std::string & why );
+//! color is the live shared frame's colour name (a shutdown or a remake drops it); accepts 0 when native toneFrame is live
 bool toneFrameIs( unsigned color );
 //! lane VKFAR2 (row L8): the live shared frame's size (false: none in this context)
 bool toneFrameSize( int & w, int & h );
@@ -157,6 +168,7 @@ struct ToneRun
 	std::uintptr_t fogKey = 0;
 	unsigned fogTex = 0;
 	int fogRed = 0;  //!< WW_VKVIEW_TONE_FOGBLOOM_RED=1: the pass ignores the target (gain 1; must FAIL the view gate)
+	std::uintptr_t measureKey = 0;  //!< Wave 150D.1: optional native sharedTarget key for measure bloom (0 = GL copy)
 };
 /* GL current, the view (viewBegin) bound and the frame's depth already in it: the tone draws on Vulkan into the view.
  * false: why; nothing drawn (GL draws its quads). */
@@ -205,7 +217,25 @@ void toneCachePath( const std::string & path );
  * cubes, cellShadow). */
 bool sharedTarget( std::uintptr_t key, int type, int w, int h, int d, unsigned glFmt, unsigned & tex, std::string & why,
 	int levels = 1, int samples = 1 );
-//! tex is key's live shared name in the current GL context (a shutdown drops every one: the owner makes GL's own again)
+//! Wave 150D.1: pure-Vulkan device-local shared target (type: 0=2D, 1=3D with 2D_ARRAY_COMPATIBLE slices, 2=2D_ARRAY, 3=CUBE_ARRAY, 4=CUBE)
+bool sharedTargetNative( std::uintptr_t key, int type, int w, int h, int d, unsigned glFmt, std::string & why,
+	int levels = 1, int samples = 1 );
+//! Wave 150D.1: upload full mip/slice (zLayer == -1: full 3D/array; >= 0: single layer/slice; genMips: CPU 2x2x2 3D R8 or GPU 2D mip chain)
+bool sharedUploadNative( std::uintptr_t key, const void * data, std::size_t bytes, int mip, int zLayer, bool genMips, std::string & why );
+//! Wave 150D.1: sub-region upload into a native shared target (2D / 2D_ARRAY / 3D)
+bool sharedUploadSubNative( std::uintptr_t key, int level, int x, int y, int z, int w, int h, int d,
+	const void * data, std::size_t bytes, std::string & why );
+//! Wave 150D.1: clear a native shared target (color: rgba[4]; depth/stencil: depth=rgba[0], stencil=uint32(rgba[1]))
+bool sharedClearNative( std::uintptr_t key, const float rgba[4], std::string & why );
+//! Wave 150D.1: copy or resolve between native shared targets (key == 0 selects active view().slot[V.cur] color/ds)
+bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int dstX, int dstY,
+	std::uintptr_t srcKey, int srcLevel, int srcLayer, int srcX, int srcY, int w, int h,
+	bool depthAspect, bool resolve, std::string & why );
+//! Wave 150D.1: convenience full-image copy or MSAA resolve (key == 0 selects active view slot; supports MSAA depth via RenderPass2)
+bool sharedCopyOrResolveNative( std::uintptr_t srcKey, std::uintptr_t dstKey, bool isDepth, std::string & why );
+//! Wave 150D.1: synchronous GPU -> CPU readback of a 2D rect from a native shared target (level 0, layer 0)
+bool sharedReadbackNative( std::uintptr_t key, int x, int y, int w, int h, std::vector<std::uint8_t> & out, std::string & why );
+//! tex is key's live shared name in the current GL context (or native key exists when viewIsNative())
 bool sharedTargetIs( std::uintptr_t key, unsigned tex );
 //! key's target goes (GL current: its GL names too)
 void sharedTargetDrop( std::uintptr_t key );
@@ -457,6 +487,7 @@ struct SsrRun
 	int W = 0, H = 0, hw = 0, hh = 0;
 	unsigned gbuf = 0;                      //!< RGBA32F W x H (the obscurance pass's)
 	unsigned mip[5] = {};                   //!< 1..4: R32F min-of-2x2 depth
+	std::uintptr_t mipKey[5] = {};          //!< Wave 150D.1: native sharedTarget keys for mip 1..4 (copied via vkCmdCopyImage)
 	int mipW[5] = {}, mipH[5] = {};
 	std::uintptr_t gbufKey = 0, atlasKey = 0, prevKey = 0;  //!< the twins' keys
 	unsigned prev = 0, prevFmt = 0;         //!< the previous frame (RGBA16F or RGBA32F), when prevOn
@@ -507,6 +538,7 @@ struct CsmDraw
 	 * sampled with the GL texture's own wrap and filters at anisotropy 1 (lane VKSHADOW9, ruling R1: GL's alpha test binds the
 	 * same through features/shadows/shadowatsampler.h); every mesh the draws use needs CsmMesh::uv */
 	unsigned atTex = 0;
+	std::uint64_t atDirectTex = 0;          //!< Wave 150D.1: native directTexUpload handle for alpha-tested shadow casters
 	float uvScale[2] = { 1.0f, 1.0f }, uvOffset[2] = { 0.0f, 0.0f }, atAlpha = 1.0f, atRef = 0.0f;
 	/* lane VKSHADOW10: sway (mesh draws only, not alpha-tested): lookdev_csmdepth.vert's far wind with lodTreeAnim 1
 	 * (csm_sway_view_vs.hlsl): farSwayAmp, this cascade's farSwayTime, farSwayBlock (view space centre, half size) and
@@ -536,6 +568,8 @@ struct CsmRun
 	unsigned tex[2] = {};           //!< the shared targets' GL names (0: unused)
 	std::uintptr_t key[2] = {};     //!< their sharedTarget keys
 	unsigned pos = 0, idx = 0;      //!< GL's pool buffers
+	const void * posData = nullptr; //!< Wave 150D.1: optional CPU pool positions for native zero-GL mode
+	const void * idxData = nullptr; //!< Wave 150D.1: optional CPU pool indices for native zero-GL mode
 	std::size_t posBytes = 0, idxBytes = 0;
 	const float * mats = nullptr;   //!< 16 floats per caster, GL column-major
 	std::size_t nMats = 0;
@@ -764,6 +798,7 @@ struct FxTex
 	std::uintptr_t shared = 0;      //!< non-zero: tex IS this shared target (no copy)
 	bool still = false;             //!< the source never changes once made (noise): copied when the twin or name is new
 	int sampler = kFxLinearClamp;
+	std::uint64_t directTexHandle = 0;  //!< Wave 150D.1: non-zero = directTexUpload handle read directly (zero GL copy)
 };
 constexpr int kFxGlobalBytes = 336;  //!< b0, as the sky's
 struct VolSkyRun
@@ -1040,6 +1075,7 @@ struct PrecipRun
 	struct TexBuf { unsigned tex = 0, buf = 0, glFmt = 0; long long off = 0, bytes = 0; };
 	TexBuf lights, cluster;         //!< the lamps' t0 cellLights / t45 cellCluster as GL samples them (precipTexBufOf; tex 0: the zero buffer)
 	TexBuf restirBuf;               //!< L8 route lift 3: GL's cellRestir (RG32F: ratio, linear depth) for a ReSTIR run
+	std::uintptr_t partBufKey = 0, lightsBufKey = 0, clusterBufKey = 0, restirBufKey = 0;  //!< Wave 150D.1: native farTexelBuffer keys
 	std::uint8_t rt[kPrecipLitRtShift] = {};  //!< fxPack( kT_preciplitrtcs ): cellRestirOn / cellRestirSize, spliced in at kPrecipLitRtAt
 	int packs = 0;                  //!< fxPack calls made for this run (a refusal adds them to FxStat::refusedPacks)
 };
@@ -1136,6 +1172,8 @@ struct FlareRun
 	unsigned depth = 0;              //!< flareDepth (Scene::fxDepthTexId), vp[2] x vp[3]; 0: none (red bit 0)
 	int vp[4] = {};                  //!< GL's viewport: the draws' and flareViewport
 	GlProc gp = nullptr;             //!< the maps' sampler state and the depth's format
+	std::uintptr_t depthKey = 0;     //!< Wave 150D.1: native sharedTarget key for flareDepth
+	const std::uint64_t * directTex = nullptr;  //!< Wave 150D.1: optional n directTexUpload handles (parallel to tex)
 };
 bool toneFlareQueue( const FlareRun & f, std::string & why );
 void toneFlareOnGl( const char * why );
@@ -1166,6 +1204,7 @@ struct PostRun
 	int tile = 16, samples = 15, objRed = 0;
 	float zNear = 0.0f, zFar = 0.0f, seed = 0.0f;
 	GlProc gp = nullptr;              //!< the twins' formats
+	std::uintptr_t obVelKey = 0, obMaskKey = 0;  //!< Wave 150D.1: native sharedTarget keys for object blur velocity / mask
 };
 bool tonePostQueue( const PostRun & p, std::string & why );
 void tonePostOnGl( const char * why );
@@ -1195,6 +1234,8 @@ struct ObjRun
 	unsigned tex = 0;               //!< the shared target's GL name
 	std::uintptr_t key = 0;         //!< its sharedTarget key
 	unsigned pos = 0, idx = 0;      //!< GL's pool buffers
+	const void * posData = nullptr; //!< Wave 150D.1: optional CPU pool positions for native zero-GL mode
+	const void * idxData = nullptr; //!< Wave 150D.1: optional CPU pool indices for native zero-GL mode
 	std::size_t posBytes = 0, idxBytes = 0;
 	const float * mats = nullptr;   //!< 16 floats per occluder, GL column-major
 	std::size_t nMats = 0;

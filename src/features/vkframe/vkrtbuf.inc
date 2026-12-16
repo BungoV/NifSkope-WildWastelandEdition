@@ -108,6 +108,54 @@ bool rtBufShare( int slot, unsigned glFmt, std::size_t bytes, unsigned & glBuf, 
 	return true;
 }
 
+bool rtBufShareNative( int slot, unsigned glFmt, std::size_t bytes, std::string & why )
+{
+	if ( !rtBufSlotOk( slot ) ) {
+		why = "no rt buffer slot " + std::to_string( slot );
+		return false;
+	}
+	RtBufs & R = rtBufs();
+	if ( rtBufRed() ) {
+		why = "red WW_VKVIEW_RTBUF_RED=1";
+		R.st.why[slot] = why;
+		return false;
+	}
+	const bool before = rtBufFind( slot ) != nullptr;
+	const int made0 = farCards().st.made;
+	if ( !farTexelBufferNative( rtBufKey( slot ), glFmt, bytes, why ) ) {
+		R.st.why[slot] = why;
+		R.st.bytes[slot] = 0;
+		if ( before && !rtBufFind( slot ) ) {
+			R.st.dropped[slot]++;
+			R.gen++;
+		}
+		return false;
+	}
+	if ( farCards().st.made != made0 ) {
+		if ( before )
+			R.st.dropped[slot]++;
+		R.st.made[slot]++;
+		R.gen++;
+	}
+	R.st.bytes[slot] = bytes;
+	return true;
+}
+
+bool rtBufUploadNative( int slot, const void * data, std::size_t bytes, std::string & why )
+{
+	const FcBuf * b = rtBufSlotOk( slot ) ? rtBufFind( slot ) : nullptr;
+	if ( !b || b->glCtx != nullptr ) {
+		why = "no native rt buffer of that slot";
+		return false;
+	}
+	if ( !farTexelBufferUploadNative( rtBufKey( slot ), data, bytes, 0, why ) )
+		return false;
+	RtBufs & R = rtBufs();
+	R.st.copies[slot]++;
+	R.st.copyBytes[slot] += bytes;
+	return true;
+}
+
 bool rtBufCopy( int slot, unsigned srcGlBuf, std::size_t bytes, std::string & why )
 {
 	const FcBuf * b = rtBufSlotOk( slot ) ? rtBufFind( slot ) : nullptr;
@@ -177,7 +225,7 @@ bool rtBufOf( const char * name, RtBuf & out, std::string & why )
 	const FcBuf * b = rtBufFind( slot );
 	if ( !b || !b->view )
 		return refuse( "not on the present device (never made, or dropped)" );
-	if ( b->glCtx != gl().ctx )
+	if ( b->glCtx != ( view().native ? nullptr : gl().ctx ) )
 		return refuse( "made in another GL context" );
 	out.view = std::uint64_t( reinterpret_cast<std::uintptr_t>( b->view ) );
 	out.bytes = std::uint64_t( b->bytes );
@@ -350,6 +398,50 @@ bool rtImgShare( int slot, std::uintptr_t key, int w, int h, unsigned fbo, int a
 	R.w[slot] = R.st.w[slot] = w;
 	R.h[slot] = R.st.h[slot] = h;
 	tex = t;
+	return true;
+}
+
+bool rtImgShareNative( int slot, std::uintptr_t key, int w, int h, std::string & why )
+{
+	if ( !rtImgSlotOk( slot ) || !key ) {
+		why = "no rt image slot " + std::to_string( slot ) + " or no key";
+		return false;
+	}
+	RtImgs & R = rtImgs();
+	if ( rtImgRed() ) {
+		why = "red WW_VKVIEW_GIHALF_RED=1";
+		R.st.why[slot] = why;
+		return false;
+	}
+	const Shared * s0 = sharedFind( key );
+	const bool had = s0 && s0->img;
+	const bool kept = had && s0->glCtx == nullptr && s0->type == 0 && s0->w == w && s0->h == h && s0->d == 1 && s0->levels == 1
+		&& s0->glFmt == kRtImgFmt;
+	if ( !sharedTargetNative( key, 0, w, h, 1, kRtImgFmt, why ) ) {
+		sharedTargetDrop( key );
+		R.st.why[slot] = why;
+		if ( R.key[slot] == key ) {
+			R.key[slot] = 0;
+			R.tex[slot] = 0;
+			R.w[slot] = R.h[slot] = 0;
+			R.st.w[slot] = R.st.h[slot] = 0;
+			if ( had )
+				R.st.dropped[slot]++;
+			R.gen++;
+		}
+		return false;
+	}
+	if ( !kept ) {
+		if ( had )
+			R.st.dropped[slot]++;
+		R.st.made[slot]++;
+	}
+	if ( !kept || R.key[slot] != key || R.tex[slot] != 0 )
+		R.gen++;
+	R.key[slot] = key;
+	R.tex[slot] = 0;
+	R.w[slot] = R.st.w[slot] = w;
+	R.h[slot] = R.st.h[slot] = h;
 	return true;
 }
 

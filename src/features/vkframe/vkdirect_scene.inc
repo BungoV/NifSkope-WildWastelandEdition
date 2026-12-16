@@ -883,9 +883,15 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 	const bool doSpec = !scene || scene->hasOption( Scene::DoSpecular );
 	const bool doGlow = !scene || scene->hasOption( Scene::DoGlow );
 
+	const bool forceWhiteDiff = scene && ( !scene->hasOption( Scene::DoDiffuse )
+		|| ( scene->hasOption( Scene::DoLighting )
+			&& ( scene->hasVisMode( Scene::VisNormalsOnly ) || scene->hasVisMode( Scene::VisVertexColors ) ) ) );
+
 	if ( sp && twin == 4 ) {
 		const PbrmMaterial & m = sp->pbrm;
-		if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
+		if ( forceWhiteDiff )
+			addTex( "BaseMap", QStringLiteral( "#FFFFFFFF" ), defClamp );
+		else if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
 			addTex( "BaseMap", m.baseColor.lookupPath, defClamp );
 		if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
 			addTex( "NormalMap", m.normal.lookupPath, defClamp );
@@ -966,7 +972,7 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 		psPack.setFloat( "alpha", lsp ? lsp->alpha : 1.0f );
 	} else if ( const auto * lsp = sh->wwLightingShader() ) {
 		auto * lspMut = const_cast<BSLightingShaderProperty *>( lsp );
-		addTex( "BaseMap", lsp->fileName( 0 ), defClamp );
+		addTex( "BaseMap", forceWhiteDiff ? QStringLiteral( "#FFFFFFFF" ) : lsp->fileName( 0 ), defClamp );
 		addTex( "NormalMap", lsp->fileName( 1 ), defClamp );
 		if ( lsp->hasGlowMap )
 			addTex( "GlowMap", lsp->fileName( 2 ), defClamp );
@@ -1403,7 +1409,7 @@ bool emitDirectBolt( Scene * scene, ProcLightningController * pl, const Matrix4 
 
 void emitDirectSkybox( const Scene * scene, const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why )
 {
-	if ( !scene || !scene->nifModel || scene->nifModel->getBSVersion() < 151u
+	if ( globalUbo.cubeBgndMipLevel < 0 || !scene || !scene->nifModel || scene->nifModel->getBSVersion() < 151u
 		|| scene->selecting || scene->hasVisMode( Scene::VisSilhouette ) )
 		return;
 	const DirectTwinLayout & lay = directLayoutForTwin( 17 );
@@ -1509,6 +1515,9 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 		if ( ProcLightningController * pl = node->lightning() )
 			bolts.push_back( pl );
 		if ( auto * sh = dynamic_cast<Shape *>( node ) ) {
+			// Match bsshape.cpp:326 / BSMesh.cpp:38: flatGrey skips textured shapes so overlays.cpp draws uniform grey
+			if ( scene->flatGrey && !scene->selecting )
+				continue;
 			if ( sh->verts.isEmpty() || sh->triangles.isEmpty() )
 				continue;
 			if ( !scene->hasOption( Scene::ShowMarkers ) && sh->getName().contains( QLatin1StringView( "EditorMarker" ) ) )

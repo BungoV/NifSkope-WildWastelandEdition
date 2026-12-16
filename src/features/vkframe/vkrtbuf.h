@@ -25,6 +25,9 @@ bool rtBufRed();  //!< WW_VKVIEW_RTBUF_RED=1
  * GL_TEXTURE_BUFFER view already attached; a new size gives new names (the owner re-attaches). Write it with
  * glBufferSubData / copies, never glBufferData. false: why (the red, no device, a format or size the device refuses) */
 bool rtBufShare( int slot, unsigned glFmt, std::size_t bytes, unsigned & glBuf, unsigned & glTex, std::string & why );
+//! Wave 150D.1: pure-Vulkan device-local RT texel buffer share + upload (zero GL interop)
+bool rtBufShareNative( int slot, unsigned glFmt, std::size_t bytes, std::string & why );
+bool rtBufUploadNative( int slot, const void * data, std::size_t bytes, std::string & why );
 //! owner: GL's buffer srcGlBuf's first `bytes` copied into the slot's buffer (glCopyNamedBufferSubData: GL work)
 bool rtBufCopy( int slot, unsigned srcGlBuf, std::size_t bytes, std::string & why );
 //! owner: the slot's buffer and GL names gone (the worker drained, the device idle); a lookup refuses until it is made again
@@ -84,6 +87,8 @@ inline int rtImgSize( int full, int step )
  * attachment `attach` (GL_FRAMEBUFFER binding left on fbo). tex = its GL name; a new size or a remake gives a new one, the
  * GL name the owner had before is the owner's to delete. The slot now names this key. false + why: the red, no device */
 bool rtImgShare( int slot, std::uintptr_t key, int w, int h, unsigned fbo, int attach, unsigned & tex, std::string & why );
+//! Wave 150D.1: pure-Vulkan device-local screen GI image share (zero GL interop)
+bool rtImgShareNative( int slot, std::uintptr_t key, int w, int h, std::string & why );
 //! owner: the target of `key` dropped on the present device (its GL name goes too); the slot forgets it when it named that key
 void rtImgDrop( int slot, std::uintptr_t key );
 /*! owner: called by a lookup (GL's thread, GL current): false + why when GL's program does not read the slot's image this

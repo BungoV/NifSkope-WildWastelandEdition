@@ -103,7 +103,7 @@
 #include <QBuffer>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
-#include <QOpenGLFramebufferObject>
+#include "features/vkframe/vkedovl.h"	// Wave 150D.1: zero-GL overlay state forwarding
 #include <QOpenGLExtraFunctions>	// the GPU timer
 #include "gl/celllights.h"	// the imagespace measure
 #include "features/sky/atmosphere.h"	// the sky in the exposure's mean
@@ -122,6 +122,38 @@
 
 void GLView::paintEditorOverlays( const Transform & viewTrans )
 {
+	// Wave 150D.1: forward overlay GL state into vkedovl when Vulkan overlays are active (0 GL calls!)
+	const bool vkOvl = ( scene && scene->vkEdOvlActive );
+	auto ovlEnable = [&]( GLenum cap ) {
+		if ( vkOvl ) {
+			if ( cap == GL_DEPTH_TEST )
+				WwVkPresent::edOvlSetXray( false );
+			else if ( cap == GL_POLYGON_OFFSET_FILL )
+				WwVkPresent::edOvlSetDepthBias( true );
+		} else {
+			glEnable( cap );
+		}
+	};
+	auto ovlDisable = [&]( GLenum cap ) {
+		if ( vkOvl ) {
+			if ( cap == GL_DEPTH_TEST )
+				WwVkPresent::edOvlSetXray( true );
+			else if ( cap == GL_POLYGON_OFFSET_FILL )
+				WwVkPresent::edOvlSetDepthBias( false );
+		} else {
+			glDisable( cap );
+		}
+	};
+	auto ovlDepthFunc = [&]( GLenum fn ) {
+		if ( vkOvl )
+			WwVkPresent::edOvlSetXray( fn == GL_ALWAYS );
+		else
+			glDepthFunc( fn );
+	};
+	auto ovlDepthMask = [&]( GLboolean m ) { if ( !vkOvl ) glDepthMask( m ); };
+	auto ovlBlendFunc = [&]( GLenum s, GLenum d ) { if ( !vkOvl ) glBlendFunc( s, d ); };
+	auto ovlPolygonOffset = [&]( GLfloat f, GLfloat u ) { if ( !vkOvl ) glPolygonOffset( f, u ); };
+
 	// the PRTP band's Pass overlays (surfel tiles, lit probes, the picked probe's links)
 	wwCellProbeViewDraw( scene, viewTrans );
 	wwCellVolumeViewDraw( scene, viewTrans );   // rooms, shapes, thresholds; VOLVIEW2: in the PRTP Debug View
@@ -135,20 +167,20 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 	if ( !riggingWeightPreviewSoup.isEmpty()
 		&& riggingWeightPreviewSoup.size() == riggingWeightPreviewColors.size()
 		&& !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlDepthMask( GL_FALSE );
+		ovlEnable( GL_BLEND );
+		ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
 		scene->loadModelViewMatrix( viewTrans );
-		glEnable( GL_POLYGON_OFFSET_FILL );
-		glPolygonOffset( -1.0f, -1.0f );
+		ovlEnable( GL_POLYGON_OFFSET_FILL );
+		ovlPolygonOffset( -1.0f, -1.0f );
 		scene->drawTriangles( riggingWeightPreviewSoup.constData(),
 			size_t( riggingWeightPreviewSoup.size() ), riggingWeightPreviewColors.constData(), true );
-		glDisable( GL_POLYGON_OFFSET_FILL );
-		glDisable( GL_BLEND );
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
+		ovlDisable( GL_POLYGON_OFFSET_FILL );
+		ovlDisable( GL_BLEND );
+		ovlDepthMask( GL_TRUE );
+		ovlDepthFunc( GL_LESS );
 	}
 
 	// Blender-style Weight Paint selection mask. Unlike Edit Mode, Weight Paint must not cover the useful heat
@@ -214,20 +246,20 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			}
 
 			if ( !maskSoup.isEmpty() ) {
-				glEnable( GL_DEPTH_TEST );
-				glDepthFunc( GL_LEQUAL );
-				glDepthMask( GL_FALSE );
-				glEnable( GL_BLEND );
-				glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+				ovlEnable( GL_DEPTH_TEST );
+				ovlDepthFunc( GL_LEQUAL );
+				ovlDepthMask( GL_FALSE );
+				ovlEnable( GL_BLEND );
+				ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
 				scene->loadModelViewMatrix( viewTrans );
-				glEnable( GL_POLYGON_OFFSET_FILL );
-				glPolygonOffset( -2.0f, -2.0f );
+				ovlEnable( GL_POLYGON_OFFSET_FILL );
+				ovlPolygonOffset( -2.0f, -2.0f );
 				scene->drawTriangles( maskSoup.constData(), size_t( maskSoup.size() ),
 					maskColors.constData(), true );
-				glDisable( GL_POLYGON_OFFSET_FILL );
-				glDisable( GL_BLEND );
-				glDepthMask( GL_TRUE );
-				glDepthFunc( GL_LESS );
+				ovlDisable( GL_POLYGON_OFFSET_FILL );
+				ovlDisable( GL_BLEND );
+				ovlDepthMask( GL_TRUE );
+				ovlDepthFunc( GL_LESS );
 			}
 
 			// Build the visible cage once. Face mode uses only the boundary between
@@ -260,9 +292,9 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 				}
 			}
 
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glDepthMask( GL_FALSE );
+			ovlEnable( GL_DEPTH_TEST );
+			ovlDepthFunc( GL_LEQUAL );
+			ovlDepthMask( GL_FALSE );
 			scene->loadModelViewMatrix( viewTrans );
 			if ( faceMask ) {
 				QVector<Vector3> boundary;
@@ -272,11 +304,11 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 						boundary << worldVerts.at( edge.a ) << worldVerts.at( edge.b );
 				}
 				if ( !boundary.isEmpty() ) {
-					glDisable( GL_DEPTH_TEST );
+					ovlDisable( GL_DEPTH_TEST );
 					scene->setGLLineWidth( 1.35f * dpr * wireWidthMul );
 					scene->setGLColor( 1.0f, 1.0f, 1.0f, 0.95f );
 					scene->drawLines( boundary.constData(), size_t( boundary.size() ), nullptr );
-					glEnable( GL_DEPTH_TEST );
+					ovlEnable( GL_DEPTH_TEST );
 				}
 			} else if ( vertexMask || edgeMask ) {
 				const FloatVector4 black( 0.0f, 0.0f, 0.0f, 1.0f );
@@ -309,15 +341,15 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 						scene->drawPoints( unselectedPoints.constData(), size_t( unselectedPoints.size() ) );
 					}
 					if ( !selectedPoints.isEmpty() ) {
-						glDisable( GL_DEPTH_TEST );
+						ovlDisable( GL_DEPTH_TEST );
 						scene->setGLColor( white );
 						scene->drawPoints( selectedPoints.constData(), size_t( selectedPoints.size() ) );
-						glEnable( GL_DEPTH_TEST );
+						ovlEnable( GL_DEPTH_TEST );
 					}
 				}
 			}
-			glDepthMask( GL_TRUE );
-			glDepthFunc( GL_LESS );
+			ovlDepthMask( GL_TRUE );
+			ovlDepthFunc( GL_LESS );
 		}
 	}
 	}	// end of the Clean View paint helpers
@@ -325,58 +357,58 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 	// Other open NIF documents form a neutral, read-only scene assembly around the active document. They do
 	// not participate in picking or saving.
 	if ( !sessionDocumentPreviewSoup.isEmpty() && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_TRUE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlDepthMask( GL_TRUE );
 		scene->loadModelViewMatrix( viewTrans );
 		scene->setGLColor( 0.46f, 0.54f, 0.62f, 1.0f );
-		glEnable( GL_POLYGON_OFFSET_FILL );
-		glPolygonOffset( 1.0f, 1.0f );
+		ovlEnable( GL_POLYGON_OFFSET_FILL );
+		ovlPolygonOffset( 1.0f, 1.0f );
 		const bool shaded =
 			sessionDocumentPreviewColors.size() == sessionDocumentPreviewSoup.size();
 		scene->drawTriangles( sessionDocumentPreviewSoup.constData(),
 			size_t( sessionDocumentPreviewSoup.size() ),
 			shaded ? sessionDocumentPreviewColors.constData() : nullptr, true );
-		glDisable( GL_POLYGON_OFFSET_FILL );
-		glDepthFunc( GL_LESS );
+		ovlDisable( GL_POLYGON_OFFSET_FILL );
+		ovlDepthFunc( GL_LESS );
 	}
 
 	// Ghosted documents, in a second pass after the opaque one.
 	if ( !sessionDocumentGhostSoup.isEmpty() && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlDepthMask( GL_FALSE );
+		ovlEnable( GL_BLEND );
+		ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
 		scene->loadModelViewMatrix( viewTrans );
 		const bool shaded =
 			sessionDocumentGhostColors.size() == sessionDocumentGhostSoup.size();
 		scene->drawTriangles( sessionDocumentGhostSoup.constData(),
 			size_t( sessionDocumentGhostSoup.size() ),
 			shaded ? sessionDocumentGhostColors.constData() : nullptr, true );
-		glDisable( GL_BLEND );
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
+		ovlDisable( GL_BLEND );
+		ovlDepthMask( GL_TRUE );
+		ovlDepthFunc( GL_LESS );
 	}
 
 	// Rigging donor overlay: copied, read-only donor geometry in target model space. It is deliberately
 	// outside Scene, so it cannot be picked, saved, skinned, or confused with target blocks.
 	if ( !riggingDonorPreviewSoup.isEmpty() && !scene->selecting && !cleanView
 		&& ( riggingDonorPreviewFilled || riggingDonorPreviewWireframe ) ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlDepthMask( GL_FALSE );
 		scene->loadModelViewMatrix( viewTrans );
 		if ( riggingDonorPreviewFilled ) {
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			ovlEnable( GL_BLEND );
+			ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
 			scene->setGLColor( 0.08f, 0.66f, 1.0f, riggingDonorPreviewOpacity );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -2.0f, -2.0f );
+			ovlEnable( GL_POLYGON_OFFSET_FILL );
+			ovlPolygonOffset( -2.0f, -2.0f );
 			scene->drawTriangles( riggingDonorPreviewSoup.constData(),
 				size_t( riggingDonorPreviewSoup.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDisable( GL_BLEND );
+			ovlDisable( GL_POLYGON_OFFSET_FILL );
+			ovlDisable( GL_BLEND );
 		}
 		if ( riggingDonorPreviewWireframe ) {
 			scene->setGLColor( 0.18f, 0.82f, 1.0f, 1.0f );
@@ -384,19 +416,19 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			scene->drawTriangles( riggingDonorPreviewSoup.constData(),
 				size_t( riggingDonorPreviewSoup.size() ), nullptr, false );
 		}
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
+		ovlDepthMask( GL_TRUE );
+		ovlDepthFunc( GL_LESS );
 	}
 
 	// Collision Manager live preview: translucent amber fill plus a bright
 	// wire overlay. This is a world-space triangle soup owned by the viewport,
 	// not a model block, so cancelling the operator is a zero-cost clear.
 	if ( !collisionPreviewSoup.isEmpty() && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glEnable( GL_BLEND );
-		glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-		glDepthMask( GL_FALSE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlEnable( GL_BLEND );
+		ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+		ovlDepthMask( GL_FALSE );
 		scene->loadModelViewMatrix( viewTrans );
 		// While the sim runs the preview is the SCENE, not a proposal, so it is drawn like unselected geometry
 		// in Edit Mode -- near-black -- and orange is reserved for the bone actually being held.
@@ -405,18 +437,18 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			scene->setGLColor( 0.09f, 0.09f, 0.10f, 0.55f );
 		else
 			scene->setGLColor( 1.0f, 0.58f, 0.08f, 0.28f );
-		glEnable( GL_POLYGON_OFFSET_FILL );
-		glPolygonOffset( -1.0f, -1.0f );
+		ovlEnable( GL_POLYGON_OFFSET_FILL );
+		ovlPolygonOffset( -1.0f, -1.0f );
 		scene->drawTriangles( collisionPreviewSoup.constData(), size_t( collisionPreviewSoup.size() ), nullptr, true );
-		glDisable( GL_POLYGON_OFFSET_FILL );
-		glDepthMask( GL_TRUE );
+		ovlDisable( GL_POLYGON_OFFSET_FILL );
+		ovlDepthMask( GL_TRUE );
 		if ( simulating )
 			scene->setGLColor( 0.16f, 0.16f, 0.18f, 1.0f );
 		else
 			scene->setGLColor( 1.0f, 0.72f, 0.16f, 1.0f );
 		scene->setGLLineWidth( Settings::lineWidthHighlight );
 		scene->drawTriangles( collisionPreviewSoup.constData(), size_t( collisionPreviewSoup.size() ), nullptr, false );
-		glDisable( GL_BLEND );
+		ovlDisable( GL_BLEND );
 	}
 
 	// Physics Sim extras: the floor, and whatever has been shot at it.
@@ -426,52 +458,52 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 		 */
 		const QVector<Vector3> nailed = physicsPreview.pinnedSoup();
 		if ( !nailed.isEmpty() ) {
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			glDepthMask( GL_FALSE );
+			ovlEnable( GL_DEPTH_TEST );
+			ovlDepthFunc( GL_LEQUAL );
+			ovlEnable( GL_BLEND );
+			ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			ovlDepthMask( GL_FALSE );
 			scene->loadModelViewMatrix( viewTrans );
 			scene->setGLColor( 0.85f, 0.28f, 0.10f, 0.35f );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -1.5f, -1.5f );
+			ovlEnable( GL_POLYGON_OFFSET_FILL );
+			ovlPolygonOffset( -1.5f, -1.5f );
 			scene->drawTriangles( nailed.constData(), size_t( nailed.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDepthMask( GL_TRUE );
+			ovlDisable( GL_POLYGON_OFFSET_FILL );
+			ovlDepthMask( GL_TRUE );
 			scene->setGLColor( 0.95f, 0.40f, 0.14f, 1.0f );
 			scene->setGLLineWidth( Settings::lineWidthHighlight );
 			scene->drawTriangles( nailed.constData(), size_t( nailed.size() ), nullptr, false );
-			glDisable( GL_BLEND );
+			ovlDisable( GL_BLEND );
 		}
 
 		// the bone in hand, in orange over the black rest
 		const QVector<Vector3> held = physicsPreview.grabbedSoup();
 		if ( !held.isEmpty() ) {
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			glDepthMask( GL_FALSE );
+			ovlEnable( GL_DEPTH_TEST );
+			ovlDepthFunc( GL_LEQUAL );
+			ovlEnable( GL_BLEND );
+			ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			ovlDepthMask( GL_FALSE );
 			scene->loadModelViewMatrix( viewTrans );
 			scene->setGLColor( 1.0f, 0.55f, 0.08f, 0.40f );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -2.0f, -2.0f );
+			ovlEnable( GL_POLYGON_OFFSET_FILL );
+			ovlPolygonOffset( -2.0f, -2.0f );
 			scene->drawTriangles( held.constData(), size_t( held.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDepthMask( GL_TRUE );
+			ovlDisable( GL_POLYGON_OFFSET_FILL );
+			ovlDepthMask( GL_TRUE );
 			scene->setGLColor( 1.0f, 0.72f, 0.16f, 1.0f );
 			scene->setGLLineWidth( Settings::lineWidthHighlight );
 			scene->drawTriangles( held.constData(), size_t( held.size() ), nullptr, false );
-			glDisable( GL_BLEND );
+			ovlDisable( GL_BLEND );
 		}
 
 		// The beam, and the point on the shape the hand actually has hold of.
 		Vector3 grip, hand;
 		if ( physicsPreview.grabBeam( grip, hand ) ) {
 			const float pxScale = float( devicePixelRatioF() );
-			glDisable( GL_DEPTH_TEST );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			ovlDisable( GL_DEPTH_TEST );
+			ovlEnable( GL_BLEND );
+			ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
 			scene->loadModelViewMatrix( viewTrans );
 
 			const QVector<Vector3> beam { grip, hand };
@@ -501,42 +533,42 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			scene->setGLLineWidth( 1.2f * pxScale );
 			scene->drawLines( target.constData(), size_t( target.size() ), nullptr );
 
-			glDisable( GL_BLEND );
-			glEnable( GL_DEPTH_TEST );
+			ovlDisable( GL_BLEND );
+			ovlEnable( GL_DEPTH_TEST );
 		}
 
 		// bodies outside their joint limits, drawn over the rest in red
 		const QVector<Vector3> bad = physicsPreview.limitSoup();
 		if ( !bad.isEmpty() ) {
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
-			glDepthMask( GL_FALSE );
+			ovlEnable( GL_DEPTH_TEST );
+			ovlDepthFunc( GL_LEQUAL );
+			ovlEnable( GL_BLEND );
+			ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			ovlDepthMask( GL_FALSE );
 			scene->loadModelViewMatrix( viewTrans );
 			scene->setGLColor( 1.0f, 0.22f, 0.18f, 0.45f );
-			glEnable( GL_POLYGON_OFFSET_FILL );
-			glPolygonOffset( -2.0f, -2.0f );
+			ovlEnable( GL_POLYGON_OFFSET_FILL );
+			ovlPolygonOffset( -2.0f, -2.0f );
 			scene->drawTriangles( bad.constData(), size_t( bad.size() ), nullptr, true );
-			glDisable( GL_POLYGON_OFFSET_FILL );
-			glDepthMask( GL_TRUE );
-			glDisable( GL_BLEND );
+			ovlDisable( GL_POLYGON_OFFSET_FILL );
+			ovlDepthMask( GL_TRUE );
+			ovlDisable( GL_BLEND );
 		}
 		const QVector<Vector3> ground = physicsPreview.groundSoup();
 		const QVector<PhysicsPreview::Shot> & shots = physicsPreview.shots();
 		if ( !ground.isEmpty() || !shots.isEmpty() ) {
 			const float pxScale = float( devicePixelRatioF() );
-			glEnable( GL_DEPTH_TEST );
-			glDepthFunc( GL_LEQUAL );
-			glEnable( GL_BLEND );
-			glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			ovlEnable( GL_DEPTH_TEST );
+			ovlDepthFunc( GL_LEQUAL );
+			ovlEnable( GL_BLEND );
+			ovlBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
 			scene->loadModelViewMatrix( viewTrans );
 
 			if ( !ground.isEmpty() ) {
-				glDepthMask( GL_FALSE );
+				ovlDepthMask( GL_FALSE );
 				scene->setGLColor( 0.55f, 0.58f, 0.62f, 0.35f );
 				scene->drawTriangles( ground.constData(), size_t( ground.size() ), nullptr, true );
-				glDepthMask( GL_TRUE );
+				ovlDepthMask( GL_TRUE );
 				scene->setGLColor( 0.75f, 0.78f, 0.82f, 0.8f );
 				scene->setGLLineWidth( 1.2f * pxScale );
 				scene->drawTriangles( ground.constData(), size_t( ground.size() ), nullptr, false );
@@ -548,12 +580,12 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 					: std::max( 0.0f, 1.0f - sh.age / PhysicsPreview::TRACE_FADE );
 				if ( fade <= 0.0f )
 					continue;
-				glDisable( GL_DEPTH_TEST );
+				ovlDisable( GL_DEPTH_TEST );
 				const QVector<Vector3> line { sh.from, sh.to };
 				scene->setGLColor( 1.0f, 0.95f, 0.55f, 0.85f * fade );
 				scene->setGLLineWidth( 2.0f * pxScale );
 				scene->drawLines( line.constData(), size_t( line.size() ), nullptr );
-				glEnable( GL_DEPTH_TEST );
+				ovlEnable( GL_DEPTH_TEST );
 
 				// the round itself, or the mark it left
 				const float r = sh.radius * PhysicsPreview::SCALE * ( sh.flying ? 1.0f : 1.6f );
@@ -578,7 +610,7 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 				scene->setGLLineWidth( 2.0f * pxScale );
 				scene->drawLines( ball.constData(), size_t( ball.size() ), nullptr );
 			}
-			glDisable( GL_BLEND );
+			ovlDisable( GL_BLEND );
 		}
 	}
 
@@ -586,9 +618,9 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 	// mesh with a uniform dark grey (Blender wireframe-mode faces). X-ray
 	// makes the fill half-transparent so geometry behind shows through.
 	if ( model && scene->flatGrey && !scene->selecting ) {
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LESS );
-		glDepthMask( scene->xRay ? GL_FALSE : GL_TRUE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LESS );
+		ovlDepthMask( scene->xRay ? GL_FALSE : GL_TRUE );
 		for ( Shape * s : scene->shapes ) {
 			if ( !s || s->isHidden() || s->verts.isEmpty() || s->triangles.isEmpty() )
 				continue;
@@ -614,8 +646,8 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			scene->setGLColor( 0.20f, 0.20f, 0.21f, scene->xRay ? 0.45f : 1.0f );
 			scene->drawTriangles( soup.constData(), size_t( soup.size() ), nullptr, true );
 		}
-		glDepthMask( GL_TRUE );
-		glDisable( GL_BLEND );
+		ovlDepthMask( GL_TRUE );
+		ovlDisable( GL_BLEND );
 	}
 
 	if ( !cleanView ) {	// Clean View hides outlines, gizmos, wire/edit overlays, skeletons, origins
@@ -642,8 +674,8 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 		Node * gizmoNode = ( gb >= 0 ) ? scene->getNode( model, model->getBlockIndex( gb ) ) : nullptr;
 
 		if ( gizmoNode ) {
-			glDisable( GL_DEPTH_TEST );
-			glDepthMask( GL_FALSE );
+			ovlDisable( GL_DEPTH_TEST );
+			ovlDepthMask( GL_FALSE );
 
 			QModelIndex iGb = model->getBlockIndex( gb );
 			// during a modal gesture keep the frozen frame; otherwise follow the settings
@@ -837,8 +869,8 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 				}
 			}
 
-			glDepthMask( GL_TRUE );
-			glEnable( GL_DEPTH_TEST );
+			ovlDepthMask( GL_TRUE );
+			ovlEnable( GL_DEPTH_TEST );
 		}
 	}
 
@@ -849,11 +881,11 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			return ( quint64( std::min( a, b ) ) << 32 ) | quint64( std::max( a, b ) );
 		};
 
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlDepthMask( GL_FALSE );
 		if ( scene->xRay )
-			glDisable( GL_DEPTH_TEST );	// X-ray: every edge shows through
+			ovlDisable( GL_DEPTH_TEST );	// X-ray: every edge shows through
 		scene->setGLColor( 0.0f, 0.0f, 0.0f, 1.0f );	// Blender wireframe black
 		scene->setGLLineWidth( Settings::lineWidthWireframe * wireWidthMul );
 
@@ -915,9 +947,9 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			scene->loadModelViewMatrix( mv );
 			scene->drawLines( lines.constData(), size_t( lines.size() ), nullptr );
 		}
-		glDepthMask( GL_TRUE );
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LESS );
+		ovlDepthMask( GL_TRUE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LESS );
 	}
 
 	// object-mode selection is indicated by the Blender-style silhouette
@@ -965,9 +997,9 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			editOverlaySetsValid = true;
 		}
 
-		glEnable( GL_DEPTH_TEST );
-		glDepthFunc( GL_LEQUAL );
-		glDepthMask( GL_FALSE );
+		ovlEnable( GL_DEPTH_TEST );
+		ovlDepthFunc( GL_LEQUAL );
+		ovlDepthMask( GL_FALSE );
 		scene->loadModelViewMatrix( viewTrans );
 		Vector3 eye = viewTrans.inverted() * Vector3( 0.0f, 0.0f, 0.0f );
 
@@ -1083,7 +1115,7 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 				// 753af78 turned the depth test off for the fills, the selected edges/verts and the outlines
 				// together, so nearby unconnected geometry could not occlude the selection.
 				if ( scene->xRay )
-					glDisable( GL_DEPTH_TEST );
+					ovlDisable( GL_DEPTH_TEST );
 				// the active face's quad partner counts as active too: a marked
 				// quad must read as ONE uniformly-lit face, not a light half and
 				// a dark half split along its hidden diagonal (the active fill
@@ -1123,7 +1155,7 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 					scene->setGLColor( 1.0f, 0.72f, 0.35f, 0.36f );	// active face: lighter
 					scene->drawTriangles( atris.constData(), size_t( atris.size() ), nullptr, true );
 				}
-				glEnable( GL_DEPTH_TEST );
+				ovlEnable( GL_DEPTH_TEST );
 			}
 
 			// base wireframe with per-endpoint colours (gradient in vertex mode)
@@ -1166,7 +1198,7 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			// selected elements, on top of their own surface:
 			// Depth-tested unless X-ray is on, same as the fill above.
 			if ( scene->xRay )
-				glDisable( GL_DEPTH_TEST );
+				ovlDisable( GL_DEPTH_TEST );
 
 			// outline around every filled face: white in edge/face select mode
 			// (Blender), orange in pure vertex mode so the selection still reads
@@ -1226,17 +1258,17 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 				}
 			}
 
-			glEnable( GL_DEPTH_TEST );
+			ovlEnable( GL_DEPTH_TEST );
 		}
 
-		glDepthMask( GL_TRUE );
-		glDepthFunc( GL_LESS );
+		ovlDepthMask( GL_TRUE );
+		ovlDepthFunc( GL_LESS );
 	}
 
 	// picked reference elements outside edit mode (snap targets etc.)
 	if ( model && !editMode && !pickedElems.isEmpty() ) {
-		glDisable( GL_DEPTH_TEST );
-		glDepthMask( GL_FALSE );
+		ovlDisable( GL_DEPTH_TEST );
+		ovlDepthMask( GL_FALSE );
 		scene->loadModelViewMatrix( viewTrans );
 		float ms = std::max( float( Dist ) / 100.0f, 0.005f ) * gizmoSizeMul;
 
@@ -1299,8 +1331,8 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			}
 		}
 
-		glDepthMask( GL_TRUE );
-		glEnable( GL_DEPTH_TEST );
+		ovlDepthMask( GL_TRUE );
+		ovlEnable( GL_DEPTH_TEST );
 	}
 
 	// Pose Mode: bone-influence overlay under the skeleton, then the skeleton.
@@ -1320,8 +1352,8 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 	// Blender-style origin dots + parent relationship lines for the selection
 	if ( model && showOrigins && ( !objSelection.isEmpty() || ( editMode && !editShapeBlocks.isEmpty() ) ) ) {
 		const QSet<int> & selN = editMode ? editShapeBlocks : objSelection;
-		glDisable( GL_DEPTH_TEST );
-		glDepthMask( GL_FALSE );
+		ovlDisable( GL_DEPTH_TEST );
+		ovlDepthMask( GL_FALSE );
 		scene->loadModelViewMatrix( viewTrans );
 		float dpr = float( devicePixelRatioF() );
 		for ( int ob : selN ) {
@@ -1352,8 +1384,8 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 				}
 			}
 		}
-		glDepthMask( GL_TRUE );
-		glEnable( GL_DEPTH_TEST );
+		ovlDepthMask( GL_TRUE );
+		ovlEnable( GL_DEPTH_TEST );
 	}
 	}	// end of the Clean View helpers
 }

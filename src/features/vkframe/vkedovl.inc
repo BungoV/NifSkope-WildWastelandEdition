@@ -21,6 +21,7 @@ struct EdOvlSpan
 	std::uint32_t firstVert = 0;
 	std::uint32_t vertCount = 0;
 	float pointSize = 4.0f;
+	bool depthBias = false;
 };
 
 struct EdOvlState
@@ -34,6 +35,7 @@ struct EdOvlState
 	VkShaderModule ps = VK_NULL_HANDLE;
 	VkRenderPass pass = VK_NULL_HANDLE;
 	VkPipeline pipe[WwVkPresent::EdOvlKinds] = {};
+	VkPipeline pipeTrisBias = VK_NULL_HANDLE;
 	int pipeSamples = 0;
 
 	VkImageView vColor[kViewSlots] = {};
@@ -58,6 +60,8 @@ struct EdOvlState
 
 	EdOvlPc pc;
 	float curPointSize = 4.0f;
+	bool curXray = false;
+	bool curDepthBias = false;
 	std::vector<WwVkPresent::EdOvlVert> verts;
 	std::vector<EdOvlSpan> spans;
 
@@ -110,6 +114,11 @@ void edOvlPipesDrop()
 				v.vkDestroyPipeline( v.dev, E.pipe[k], nullptr );
 			E.pipe[k] = VK_NULL_HANDLE;
 		}
+	}
+	if ( E.pipeTrisBias ) {
+		if ( v.dev )
+			v.vkDestroyPipeline( v.dev, E.pipeTrisBias, nullptr );
+		E.pipeTrisBias = VK_NULL_HANDLE;
 	}
 	if ( E.pass ) {
 		if ( v.dev )
@@ -408,6 +417,17 @@ bool edOvlPipes( int samples, std::string & why )
 		why = "vkCreateGraphicsPipelines (edovl, " + std::to_string( samples ) + " samples) failed";
 		return false;
 	}
+	VkPipelineRasterizationStateCreateInfo rsBias = rs;
+	rsBias.depthBiasEnable = VK_TRUE;
+	rsBias.depthBiasConstantFactor = -1.5f;
+	rsBias.depthBiasSlopeFactor = -1.5f;
+	VkGraphicsPipelineCreateInfo gpBias = gp[WwVkPresent::EdOvlTrisAlpha];
+	gpBias.pRasterizationState = &rsBias;
+	if ( v.vkCreateGraphicsPipelines( v.dev, tone().cache, 1, &gpBias, nullptr, &E.pipeTrisBias ) != VK_SUCCESS ) {
+		edOvlPipesDrop();
+		why = "vkCreateGraphicsPipelines (edovl bias, " + std::to_string( samples ) + " samples) failed";
+		return false;
+	}
 	E.pipeSamples = samples;
 	toneCacheSave();
 	return true;
@@ -490,12 +510,16 @@ bool edOvlWorker( void *, std::string & why )
 	v.vkCmdBindVertexBuffers( E.cmd, 0, 1, &E.vb, &vbOff );
 
 	int boundKind = -1;
+	bool boundBias = false;
 	for ( const EdOvlSpan & sp : E.jobSpans ) {
 		if ( sp.vertCount == 0 )
 			continue;
-		if ( sp.kind != boundKind ) {
-			v.vkCmdBindPipeline( E.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, E.pipe[sp.kind] );
+		const bool wantBias = ( sp.kind == WwVkPresent::EdOvlTrisAlpha ) && sp.depthBias;
+		if ( sp.kind != boundKind || wantBias != boundBias ) {
+			VkPipeline pl = wantBias ? E.pipeTrisBias : E.pipe[sp.kind];
+			v.vkCmdBindPipeline( E.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl );
 			boundKind = sp.kind;
+			boundBias = wantBias;
 		}
 		if ( ( sp.kind == WwVkPresent::EdOvlPointsDepth || sp.kind == WwVkPresent::EdOvlPointsXray )
 			&& sp.pointSize != curPc.pointSize )
@@ -548,6 +572,8 @@ void edOvlBegin( const float mvp[16], float pointSize )
 	E.pc.pointSize = pt;
 	E.pc.pad[0] = E.pc.pad[1] = E.pc.pad[2] = 0.0f;
 	E.curPointSize = pt;
+	E.curXray = false;
+	E.curDepthBias = false;
 	E.verts.clear();
 	E.spans.clear();
 }
@@ -555,6 +581,21 @@ void edOvlBegin( const float mvp[16], float pointSize )
 void edOvlSetPointSize( float pointSize )
 {
 	edOvl().curPointSize = pointSize > 0.0f ? pointSize : 1.0f;
+}
+
+void edOvlSetXray( bool xray )
+{
+	edOvl().curXray = xray;
+}
+
+bool edOvlGetXray()
+{
+	return edOvl().curXray;
+}
+
+void edOvlSetDepthBias( bool bias )
+{
+	edOvl().curDepthBias = bias;
 }
 
 void edOvlPush( EdOvlKind kind, const EdOvlVert * verts, std::size_t count )
@@ -567,14 +608,16 @@ void edOvlPush( EdOvlKind kind, const EdOvlVert * verts, std::size_t count )
 	const std::uint32_t cnt = std::uint32_t( count );
 	E.verts.insert( E.verts.end(), verts, verts + count );
 	const bool isPt = ( k == EdOvlPointsDepth || k == EdOvlPointsXray );
+	const bool isBias = ( k == EdOvlTrisAlpha ) && E.curDepthBias;
 	const float pt = isPt ? E.curPointSize : E.pc.pointSize;
 	if ( !E.spans.empty() && E.spans.back().kind == k
 		&& ( !isPt || E.spans.back().pointSize == pt )
+		&& E.spans.back().depthBias == isBias
 		&& E.spans.back().firstVert + E.spans.back().vertCount == first )
 	{
 		E.spans.back().vertCount += cnt;
 	} else {
-		E.spans.push_back( EdOvlSpan{ k, first, cnt, pt } );
+		E.spans.push_back( EdOvlSpan{ k, first, cnt, pt, isBias } );
 	}
 }
 
