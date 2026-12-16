@@ -8,6 +8,7 @@
 #include "material.hpp"
 #include "message.h"
 #include "model/nifmodel.h"
+#include "features/far-lod/lodgenlayout.h"
 
 #include <QSettings>
 #include <QCoreApplication>
@@ -324,6 +325,17 @@ QString GameManager::GameResources::find_file( const std::string_view & fullPath
 	QReadLocker	archiveReadLock( &archiveLock() );
 	if ( ba2File && ba2File->findFile( fullPath ) )
 		return QString::fromUtf8( fullPath.data(), qsizetype(fullPath.length()) );
+	{
+		const std::string fo4csRoot = lodgenFo4csFolderName().toLower().toStdString() + "/";
+		if ( fullPath.starts_with( fo4csRoot ) && !dataPaths.isEmpty() ) {
+			const QString rel = QString::fromUtf8( fullPath.data(), qsizetype(fullPath.length()) );
+			for ( const QString & dp : dataPaths ) {
+				const QFileInfo fi( QDir( dp ).filePath( rel ) );
+				if ( fi.exists() && fi.isFile() )
+					return rel;
+			}
+		}
+	}
 	if ( parent ) {
 		/* ARCHLOCK1 (2026-09-17): the parent's lazy init_archives() takes the WRITE
 		 * lock on this same QReadWriteLock; a read lock held here is an upgrade,
@@ -355,6 +367,19 @@ bool GameManager::GameResources::get_file( QByteArray & data, const std::string_
 	if ( ba2File )
 		fd = ba2File->findFile( fullPath );
 	if ( !fd ) {
+		{
+			const std::string fo4csRoot = lodgenFo4csFolderName().toLower().toStdString() + "/";
+			if ( fullPath.starts_with( fo4csRoot ) && !dataPaths.isEmpty() ) {
+				const QString rel = QString::fromUtf8( fullPath.data(), qsizetype(fullPath.length()) );
+				for ( const QString & dp : dataPaths ) {
+					QFile f( QDir( dp ).filePath( rel ) );
+					if ( f.exists() && f.open( QIODevice::ReadOnly ) ) {
+						data = f.readAll();
+						return true;
+					}
+				}
+			}
+		}
 		if ( parent ) {
 			// ARCHLOCK1: same as find_file, the parent may build its index (write lock)
 			archiveReadLock.unlock();
@@ -648,7 +673,19 @@ std::string GameManager::get_full_path( const QString & name, const char * archi
 	if ( name.isEmpty() )
 		return std::string();
 	std::string	s = name.toLower().replace( '\\', '/' ).toStdString();
-	if ( archive_folder && *archive_folder ) {
+	const std::string fo4csRoot = lodgenFo4csFolderName().toLower().toStdString() + "/";
+	size_t fo4csPos = std::string::npos;
+	for ( size_t p = 0; p < s.length(); p += fo4csRoot.length() ) {
+		p = s.find( fo4csRoot, p );
+		if ( p == 0 || p == std::string::npos || s[p - 1] == '/' ) {
+			fo4csPos = p;
+			break;
+		}
+	}
+	if ( fo4csPos != std::string::npos && fo4csPos < s.length() ) {
+		if ( fo4csPos )
+			s.erase( 0, fo4csPos );
+	} else if ( archive_folder && *archive_folder ) {
 		std::string	d( archive_folder );
 		if ( !d.ends_with('/') )
 			d += '/';

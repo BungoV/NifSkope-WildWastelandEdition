@@ -6,6 +6,7 @@ BSD License - see nifskope.h
 
 #include "lodhnative.h"
 #include "lodhfile.h"
+#include "lodgenlayout.h"
 
 #include "model/nifmodel.h"
 #include "spells/blocks.h"
@@ -27,29 +28,39 @@ constexpr std::size_t kMaxBatchVerts = 60000u;
 // Full-precision FO4 BSTriShape descriptor: VF_VERTEX | VF_UV | VF_NORMALS | VF_TANGENTS (+ VF_COLORS set below)
 constexpr std::uint64_t kLodhBaseVertexDesc = 0x0041B00000650407ULL;
 
-QString resolveLodhAsset( const QString & lodhDir, const QString & storedPath )
+QString findFo4csDataRoot( const QString & lodhDir )
+{
+	const QString rootName = lodgenFo4csFolderName();
+	QDir d( lodhDir );
+	for ( int up = 0; up < 8; up++ ) {
+		if ( d.dirName().compare( rootName, Qt::CaseInsensitive ) == 0 ) {
+			if ( d.cdUp() )
+				return d.absolutePath();
+			break;
+		}
+		if ( !d.cdUp() )
+			break;
+	}
+	return lodhDir;
+}
+
+QString resolveLodhAsset( const QString & dataRoot, const QString & lodhDir, const QString & storedPath )
 {
 	if ( storedPath.isEmpty() )
 		return QString();
-	const QDir dir( lodhDir );
-	// 1. Prefer sibling file in the exact same directory as the opened .lodh (works even outside configured MO2/Data paths)
 	QString norm = storedPath;
 	norm.replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) );
+	// 1. Keep clean game-relative FO4CSLOD\... path when it exists under dataRoot (matches GameManager::get_full_path)
+	const QFileInfo underRoot( QDir( dataRoot ).filePath( norm ) );
+	if ( underRoot.exists() && underRoot.isFile() )
+		return QDir::toNativeSeparators( norm );
+	// 2. Sibling file beside the .lodh -> compute relative path from dataRoot so GameManager resolves it
 	const QString baseName = QFileInfo( norm ).fileName();
 	if ( !baseName.isEmpty() ) {
-		const QFileInfo sib( dir.filePath( baseName ) );
+		const QFileInfo sib( QDir( lodhDir ).filePath( baseName ) );
 		if ( sib.exists() && sib.isFile() )
-			return QDir::toNativeSeparators( sib.absoluteFilePath() );
+			return QDir::toNativeSeparators( QDir( dataRoot ).relativeFilePath( sib.absoluteFilePath() ) );
 	}
-	// 2. Relative to lodhDir
-	const QFileInfo rel( dir.filePath( norm ) );
-	if ( rel.exists() && rel.isFile() )
-		return QDir::toNativeSeparators( rel.absoluteFilePath() );
-	// 3. Direct absolute path
-	const QFileInfo abs( norm );
-	if ( abs.isAbsolute() && abs.exists() && abs.isFile() )
-		return QDir::toNativeSeparators( abs.absoluteFilePath() );
-	// 4. Fall back to game-relative VFS path
 	return QDir::toNativeSeparators( storedPath );
 }
 
@@ -110,15 +121,17 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 
 	const QFileInfo fi( filePath );
 	const QString lodhDir = fi.absolutePath();
-	const QString diffResolved = resolveLodhAsset( lodhDir, chunk.diffPath );
-	const QString nrmResolved = resolveLodhAsset( lodhDir, chunk.nrmPath );
-	const QString rmaosResolved = resolveLodhAsset( lodhDir, chunk.rmaosPath );
-	const QString emisResolved = resolveLodhAsset( lodhDir, chunk.emisPath );
-	QString pbrmResolved = resolveLodhAsset( lodhDir, chunk.pbrmPath );
+	const QString dataRoot = findFo4csDataRoot( lodhDir );
+	nif->addResourceRoot( dataRoot );
+	const QString diffResolved = resolveLodhAsset( dataRoot, lodhDir, chunk.diffPath );
+	const QString nrmResolved = resolveLodhAsset( dataRoot, lodhDir, chunk.nrmPath );
+	const QString rmaosResolved = resolveLodhAsset( dataRoot, lodhDir, chunk.rmaosPath );
+	const QString emisResolved = resolveLodhAsset( dataRoot, lodhDir, chunk.emisPath );
+	QString pbrmResolved = resolveLodhAsset( dataRoot, lodhDir, chunk.pbrmPath );
 	if ( pbrmResolved.isEmpty() ) {
 		const QFileInfo sibPbrm( QDir( lodhDir ).filePath( fi.completeBaseName() + QStringLiteral( ".pbrm" ) ) );
 		if ( sibPbrm.exists() && sibPbrm.isFile() )
-			pbrmResolved = QDir::toNativeSeparators( sibPbrm.absoluteFilePath() );
+			pbrmResolved = QDir::toNativeSeparators( QDir( dataRoot ).relativeFilePath( sibPbrm.absoluteFilePath() ) );
 	}
 
 	BSVertexDesc desc( kLodhBaseVertexDesc );
