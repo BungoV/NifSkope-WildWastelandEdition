@@ -23838,13 +23838,14 @@ void NifSkope::initDockWidgets()
 	auto * host = new QWidget( dLeft );
 	host->setObjectName( QStringLiteral( "LeftColumnHost" ) );
 	auto * hostLayout = new QVBoxLayout( host );
-	hostLayout->setContentsMargins( 3, 3, 3, 3 );
-	hostLayout->setSpacing( 3 );
+	hostLayout->setContentsMargins( 6, 6, 6, 6 );
+	hostLayout->setSpacing( 6 );
 	leftColumnSelector = new QTabBar( host );
 	leftColumnSelector->setObjectName( QStringLiteral( "LeftColumnModeSelector" ) );
 	leftColumnSelector->setDocumentMode( true );
 	leftColumnSelector->setDrawBase( false );
-	leftColumnSelector->setExpanding( true );
+	leftColumnSelector->setExpanding( false );
+	leftColumnSelector->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 	leftColumnSelector->setUsesScrollButtons( false );
 	leftColumnSelector->setStyleSheet( wwSegmentedTabBarQss() );
 	// Header, Blocks, NIFs -- the strip order only:
@@ -23860,7 +23861,7 @@ void NifSkope::initDockWidgets()
 	leftColumnSelector->setTabData( 2, int( LeftNifs ) );
 	leftColumnSelector->setTabToolTip( 2, tr( "File Browser and Loaded files" ) );
 	leftColumnSelector->setAccessibleName( tr( "Left editor mode" ) );
-	hostLayout->addWidget( leftColumnSelector, 0 );
+	hostLayout->addWidget( leftColumnSelector, 0, Qt::AlignLeft );
 
 	leftColumnStack = new QStackedWidget( host );
 	leftColumnStack->setObjectName( QStringLiteral( "LeftColumnStack" ) );

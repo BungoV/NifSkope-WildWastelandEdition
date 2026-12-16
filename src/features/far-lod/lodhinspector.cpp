@@ -125,8 +125,8 @@ QString resolveSiblingAsset( const QString & lodhDir, const QString & storedPath
 QString formatMb( qint64 bytes )
 {
 	if ( bytes >= 1024 * 1024 )
-		return QStringLiteral( "%1 MB" ).arg( double( bytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 );
-	return QStringLiteral( "%1 KB" ).arg( double( bytes ) / 1024.0, 0, 'f', 1 );
+		return QStringLiteral( "%1M" ).arg( double( bytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 1 );
+	return QStringLiteral( "%1K" ).arg( qRound64( double( bytes ) / 1024.0 ) );
 }
 
 QString formatInt( qulonglong value )
@@ -200,8 +200,8 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	body->setMinimumWidth( 0 );
 	body->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 	auto * root = new QVBoxLayout( body );
-	root->setContentsMargins( 8, 8, 8, 8 );
-	root->setSpacing( 8 );
+	root->setContentsMargins( 6, 6, 6, 6 );
+	root->setSpacing( 6 );
 
 	// ---- Card 1: Chunk Summary ----
 	QVBoxLayout * sumLay = nullptr;

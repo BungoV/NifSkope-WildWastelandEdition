@@ -1960,8 +1960,8 @@ public:
 		progressPage->setStyleSheet( QStringLiteral( "QWidget#LodgenProgressPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * pOuter = new QVBoxLayout( progressPage );
-		pOuter->setContentsMargins( 6, 4, 6, 6 );
-		pOuter->setSpacing( 0 );
+		pOuter->setContentsMargins( 6, 6, 6, 6 );
+		pOuter->setSpacing( 6 );
 		auto * progressCard = new QFrame( progressPage );
 		progressCard->setObjectName( QStringLiteral( "Card" ) );
 		pOuter->addWidget( progressCard, 1 );
@@ -4088,7 +4088,7 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	tabs->setObjectName( QStringLiteral( "LodPanelModeSelector" ) );
 	tabs->setDocumentMode( true );
 	tabs->setDrawBase( false );
-	tabs->setExpanding( true );
+	tabs->setExpanding( false );
 	tabs->setUsesScrollButtons( false );
 	tabs->setStyleSheet( wwSegmentedTabBarQss() );
 	tabs->setAccessibleName( QObject::tr( "LOD Generation panel mode" ) );
