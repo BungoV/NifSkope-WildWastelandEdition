@@ -30588,17 +30588,19 @@ void NifSkope::restoreUi()
 			headerRow->setSpacing( 3 );
 			const QString vpBtnQss = QStringLiteral(
 				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 5px; margin: 0px;"
-				" background-color: rgba(36, 38, 42, 185); border: 1px solid rgba(255, 255, 255, 22);"
-				" border-radius: 3px; color: %1; }"
-				"QToolButton[popupMode=\"2\"] { padding: 0px 15px 0px 5px; }"
-				"QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 5px; }"
-				"QToolButton:hover { background-color: rgba(60, 63, 68, 225); border-color: rgba(99, 105, 118, 210); color: %2; }"
-				"QToolButton:pressed, QToolButton::menu-button:pressed { background-color: %3; }"
-				"QToolButton:checked { background-color: %4; border-color: %5; color: %2; }"
-				"QToolButton:disabled { background: rgba(36, 38, 42, 110); border-color: rgba(255, 255, 255, 10); color: %6; }"
+				" background: transparent; border: none; border-radius: 3px; color: %1; }"
+				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 5px; }"
+				"QToolButton:hover { background: %2; color: %3; }"
+				"QToolButton:pressed, QToolButton::menu-button:pressed { background: %4; }"
+				"QToolButton:checked { background: %5; color: %3; }"
+				"QToolButton:disabled { background: transparent; color: %6; }"
 				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
-				.arg( wwSkinColor( "text" ), wwSkinColor( "textBright" ), wwSkinColor( "bgToolDown" ),
-				      wwSkinColor( "bgActive" ), wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ) );
+				.arg( wwSkinColor( "text" ), wwSkinColor( "bgInput" ), wwSkinColor( "textBright" ),
+				      wwSkinColor( "bgToolDown" ), wwSkinColor( "bgActive" ), wwSkinColor( "textDisabled" ) );
+			const QString vpPillQss = QStringLiteral(
+				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 2px; margin: 0px; spacing: 1px; }"
+				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 2px; background: %3; }" )
+				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderDim" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
 				tb->setMovable( false );
@@ -30606,24 +30608,22 @@ void NifSkope::restoreUi()
 				tb->setIconSize( QSize( 14, 14 ) );
 				tb->setContentsMargins( 0, 0, 2, 0 );
 				tb->setFixedHeight( 24 );
-				tb->setStyleSheet( QStringLiteral(
-					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; spacing: 2px; }"
-					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 28); }" ) );
-				tb->setAttribute( Qt::WA_TranslucentBackground, true );
-				tb->setAttribute( Qt::WA_NoSystemBackground, true );
+				tb->setStyleSheet( vpPillQss );
+				tb->setAttribute( Qt::WA_TranslucentBackground, false );
+				tb->setAttribute( Qt::WA_NoSystemBackground, false );
+				tb->setAttribute( Qt::WA_StyledBackground, true );
 				tb->setAutoFillBackground( false );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) ) {
-						btn->setFixedSize( 14, 20 );
+						btn->setFixedSize( 14, 18 );
 						btn->setStyleSheet( QStringLiteral(
-							"QToolButton#qt_toolbar_ext_button { min-width: 14px; max-width: 14px; min-height: 20px; max-height: 20px;"
-							" padding: 0px; margin: 0px; background: rgba(36, 38, 42, 185);"
-							" border: 1px solid rgba(255, 255, 255, 22); border-radius: 3px; color: %1; }"
-							"QToolButton#qt_toolbar_ext_button:hover { background: rgba(56, 60, 68, 220); border-color: %2; }" )
-							.arg( wwSkinColor( "textBright" ), wwSkinColor( "focus" ) ) );
+							"QToolButton#qt_toolbar_ext_button { min-width: 14px; max-width: 14px; min-height: 18px; max-height: 18px;"
+							" padding: 0px; margin: 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
+							"QToolButton#qt_toolbar_ext_button:hover { background: %2; }" )
+							.arg( wwSkinColor( "textBright" ), wwSkinColor( "bgInput" ) ) );
 						continue;
 					}
-					btn->setFixedHeight( 20 );
+					btn->setFixedHeight( 18 );
 					btn->setStyleSheet( vpBtnQss );
 				}
 				for ( QComboBox * cb : tb->findChildren<QComboBox *>() ) {
@@ -30671,15 +30671,18 @@ void NifSkope::restoreUi()
 					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
 					if ( QLayout * l = bar->layout() )
 						l->activate();
-					// Tight QRegion mask around visible child toolbars (+1px horizontal pad clamped to bar rect)
-					// so zero uncovered HWND pixels composite black over Vulkan and qt_toolbar_ext_button is never clipped
+					// Wave 168B: Rounded 4px QRegion mask around opaque matte pill QToolBars (tMode, tRender)
+					// so zero uncovered HWND pixels or black corner triangles composite over Vulkan
 					QRegion maskRgn;
 					const QRect barBounds = bar->rect();
 					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
 						if ( tb && tb->isVisible() && !tb->geometry().isEmpty() ) {
-							QRect r = tb->geometry().marginsAdded( QMargins( 1, 0, 1, 0 ) ).intersected( barBounds );
-							if ( !r.isEmpty() )
-								maskRgn += r;
+							const QRect r = tb->geometry().intersected( barBounds );
+							if ( !r.isEmpty() ) {
+								QPainterPath pillPath;
+								pillPath.addRoundedRect( QRectF( r ), 4.0, 4.0 );
+								maskRgn += QRegion( pillPath.toFillPolygon().toPolygon() );
+							}
 						}
 					}
 					if ( !maskRgn.isEmpty() )
@@ -30837,15 +30840,19 @@ void NifSkope::restoreUi()
 	 * children are restyled, which is the 2026-09-10 BUILD9 behaviour, and
 	 * the gate pins that the off value changes nothing. wwCompactTopBars()
 	 * is the ONE reader of that key -- wwBarRowButtonQss asks it too. */
-	QList<QWidget *> wwBarRowBars = { leftColumnSelector };
-	// ui->menubar + tFile/tLOD/tView/tAnim live in the 32px CustomTitleBar (Wave 165E); viewportHeader floats over the 3D viewport.
-	QTabBar * lodPanelSelector =
-		findChild<QTabBar *>( QStringLiteral( "LodPanelModeSelector" ) );
-	if ( lodPanelSelector )
-		wwBarRowBars.append( lodPanelSelector );
-	wwAlignBarRow( wwBarRowBars );
-	// Wave 167B: Both LeftColumnModeSelector and LodPanelModeSelector are governed by the single shared
-	// flush PBRM tab rule in res/style.qss (no per-widget wwSegmentedTabBarQss() override).
+	// Wave 168B: Do NOT pass LeftColumnModeSelector or LodPanelModeSelector into wwAlignBarRow(), which pinned
+	// their height to ~28-30px and created 4px of dead air below the 24px tabs so -1px overlap could not reach
+	// LeftColumnStack/LodPanelStack's top border. Both tab strips now hug their tabs and weld flush via res/style.qss.
+	if ( leftColumnSelector ) {
+		leftColumnSelector->setMinimumHeight( 0 );
+		leftColumnSelector->setMaximumHeight( QWIDGETSIZE_MAX );
+		leftColumnSelector->raise();
+	}
+	if ( QTabBar * lodPanelSelector = findChild<QTabBar *>( QStringLiteral( "LodPanelModeSelector" ) ) ) {
+		lodPanelSelector->setMinimumHeight( 0 );
+		lodPanelSelector->setMaximumHeight( QWIDGETSIZE_MAX );
+		lodPanelSelector->raise();
+	}
 	// The second half of the same complaint: the dock's search row still began 4 px below the line the
 	// viewport's content begins on, because the file browser page's Designer layout carries topMargin 4.
 	wwStartContentBelowBar( ui->dockWidgetContents_7 );

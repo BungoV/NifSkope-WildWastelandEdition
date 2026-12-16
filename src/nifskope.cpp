@@ -1724,15 +1724,32 @@ NifSkope::NifSkope( bool background )
 			QHeaderView * hdr = view->header();
 			const int vw = view->viewport()->width();
 			if ( vw <= 80 || hdr->length() <= vw ) return;
-			int fixedW = 0;
+			QList<int> visCols;
+			int totalW = 0;
 			const int count = hdr->count();
 			for ( int c = 0; c < count; ++c ) {
-				if ( hdr->isSectionHidden( c ) || c == 0 ) continue;
-				fixedW += hdr->sectionSize( c );
+				if ( hdr->isSectionHidden( c ) ) continue;
+				visCols.append( c );
+				totalW += hdr->sectionSize( c );
 			}
-			const int avail = vw - fixedW;
-			if ( avail >= hdr->minimumSectionSize() )
-				hdr->resizeSection( 0, avail );
+			if ( visCols.isEmpty() || totalW <= vw ) return;
+			const int minS = hdr->minimumSectionSize();
+			int remaining = vw;
+			// Preserve compact trailing visibility column, shrink earlier visible columns proportionally
+			for ( int i = visCols.size() - 1; i >= 0; --i ) {
+				const int c = visCols[i];
+				if ( i == visCols.size() - 1 && visCols.size() > 1 ) {
+					const int w = qMin( hdr->sectionSize( c ), qMax( minS, vw / 4 ) );
+					hdr->resizeSection( c, w );
+					remaining -= w;
+				} else if ( i == 0 ) {
+					hdr->resizeSection( c, qMax( minS, remaining ) );
+				} else {
+					const int w = qMax( minS, ( hdr->sectionSize( c ) * remaining ) / qMax( 1, totalW ) );
+					hdr->resizeSection( c, w );
+					remaining -= w;
+				}
+			}
 		}
 		bool eventFilter( QObject * obj, QEvent * ev ) override {
 			if ( view && obj == view->viewport() && ( ev->type() == QEvent::Resize || ev->type() == QEvent::Show ) )
@@ -8495,6 +8512,36 @@ void NifSkope::setListMode()
 			head->resizeSection( 1, s1 );
 		}
 	}
+	if ( QHeaderView * head = list->header() ) {
+		head->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+		head->setStretchLastSection( true );
+	}
+	QTimer::singleShot( 0, list, [this]() {
+		if ( !list || !list->viewport() || !list->header() ) return;
+		QHeaderView * hdr = list->header();
+		const int vw = list->viewport()->width();
+		if ( vw <= 80 || hdr->length() <= vw ) return;
+		QList<int> visCols;
+		for ( int c = 0; c < hdr->count(); ++c )
+			if ( !hdr->isSectionHidden( c ) ) visCols.append( c );
+		if ( visCols.isEmpty() ) return;
+		const int minS = hdr->minimumSectionSize();
+		int remaining = vw;
+		for ( int i = visCols.size() - 1; i >= 0; --i ) {
+			const int c = visCols[i];
+			if ( i == visCols.size() - 1 && visCols.size() > 1 ) {
+				const int w = qMin( hdr->sectionSize( c ), qMax( minS, vw / 4 ) );
+				hdr->resizeSection( c, w );
+				remaining -= w;
+			} else if ( i == 0 ) {
+				hdr->resizeSection( c, qMax( minS, remaining ) );
+			} else {
+				const int w = qMax( minS, qMin( hdr->sectionSize( c ), remaining / 3 ) );
+				hdr->resizeSection( c, w );
+				remaining -= w;
+			}
+		}
+	} );
 	wireBlockListSelection();
 	applyBlockListFilter();
 }

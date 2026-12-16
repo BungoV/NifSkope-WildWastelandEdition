@@ -392,7 +392,7 @@ public:
 		page->setStyleSheet( QStringLiteral( "QWidget#LodgenSettingsPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
-		layout->setContentsMargins( 6, 6, 6, 6 );
+		layout->setContentsMargins( 3, 3, 3, 3 );
 		layout->setSpacing( 6 );
 		scroll->setWidget( page );
 		splitter->addWidget( scroll );
@@ -735,7 +735,22 @@ public:
 			addDirBtn->setToolTip( tr( "Add a mod folder" ) );
 			auto * addBa2Btn = new QToolButton( resourceHost );
 			addBa2Btn->setObjectName( QStringLiteral( "LodgenResourceAddArchive" ) );
-			addBa2Btn->setIcon( style()->standardIcon( QStyle::SP_DirOpenIcon ) );
+			{
+				QPixmap pm( 28, 28 );
+				pm.setDevicePixelRatio( 2.0 );
+				pm.fill( Qt::transparent );
+				QPainter p( &pm );
+				p.setRenderHint( QPainter::Antialiasing, true );
+				const QColor ink( wwSkinColor( "text" ) );
+				p.setPen( QPen( ink, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+				p.setBrush( Qt::NoBrush );
+				// Compact monochrome archive box with lid + handle
+				p.drawRoundedRect( QRectF( 2.0, 2.5, 10.0, 2.5 ), 0.8, 0.8 );
+				p.drawRoundedRect( QRectF( 2.5, 5.0, 9.0, 6.5 ), 0.8, 0.8 );
+				p.drawLine( QPointF( 5.5, 7.8 ), QPointF( 8.5, 7.8 ) );
+				p.end();
+				addBa2Btn->setIcon( QIcon( pm ) );
+			}
 			addBa2Btn->setIconSize( QSize( 14, 14 ) );
 			addBa2Btn->setFixedSize( 24, 24 );
 			addBa2Btn->setStyleSheet( sqBtnQss );
@@ -864,7 +879,7 @@ public:
 			lodtFullRadio = new QRadioButton( tr( "Generate everything" ), page );
 			lodtFullRadio->setObjectName( QStringLiteral( "LodgenLodtFullRadio" ) );
 			lodtFullRadio->setChecked( true );
-			lodtAoOnlyRadio = new QRadioButton( tr( "Only refresh the AO plane in the existing file" ), page );
+			lodtAoOnlyRadio = new QRadioButton( tr( "Refresh AO plane only" ), page );
 			lodtAoOnlyRadio->setObjectName( QStringLiteral( "LodgenLodtAoOnlyRadio" ) );
 			lodtAoOnlyRadio->setToolTip( tr( "Recomputes ambient occlusion from the file's own heights and writes it in place.\n"
 				"Nothing else in the file changes. Use it after tuning the AO setting." ) );
@@ -878,7 +893,7 @@ public:
 			aoSpin->setRange( 0, 32 );
 			aoSpin->setValue( settings.value( QStringLiteral( "LodGeneration/aoSamples" ), 8 ).toInt() );
 			aoSpin->setToolTip( tr( "Resolution of the baked sky-occlusion plane, per cell edge. 8 is 512 units;\n0 leaves it out. Coarse on purpose - AO is smooth." ) );
-			QLabel * aoLabel = f.add( page, tr( "AO samples per cell" ), aoSpin );
+			QLabel * aoLabel = f.add( page, tr( "AO samples" ), aoSpin );
 			ovSpin = new QSpinBox( page );
 			ovSpin->setObjectName( QStringLiteral( "LodgenOverviewSpin" ) );
 			ovSpin->setRange( 0, 32 );
@@ -2526,9 +2541,11 @@ private:
 		wsBox->clear();
 		QString error;
 		const auto worlds = EsmWorld::listWorldspaces( pluginString(), &error );
-		for ( const auto & w : worlds )
+		for ( const auto & w : worlds ) {
 			wsBox->addItem( QStringLiteral( "%1 (%2)" ).arg( w.second )
 				.arg( QString::number( w.first, 16 ).toUpper() ), w.first );
+			wsBox->setItemData( wsBox->count() - 1, w.second, Qt::UserRole + 1 );
+		}
 		if ( wsBox->count() == 0 )
 			wsBox->addItem( tr( "no worldspaces found" ), 0U );
 		worldChanged();
@@ -2828,7 +2845,9 @@ private:
 	{
 		if ( !summary || running )
 			return;
-		const QString ws = wsBox->currentText().section( QLatin1String( "  (" ), 0, 0 );
+		QString ws = wsBox->currentData( Qt::UserRole + 1 ).toString();
+		if ( ws.isEmpty() && wsBox->currentData().toUInt() != 0u )
+			ws = wsBox->currentText().section( QLatin1String( " (" ), 0, 0 );
 		/* The root line, kept current with the worldspace box and set BEFORE
 		 * the refusal chain can return: it is a fact about the layout, not
 		 * about whether this run can start. */
@@ -4129,6 +4148,7 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	tabs->setDrawBase( false );
 	tabs->setExpanding( false );
 	tabs->setUsesScrollButtons( false );
+	tabs->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 	tabs->setAccessibleName( QObject::tr( "LOD Generation panel mode" ) );
 
 	auto * stack = new QStackedWidget( host );
