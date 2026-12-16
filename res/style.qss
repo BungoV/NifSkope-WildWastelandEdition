@@ -537,6 +537,7 @@ QTabBar#LeftColumnModeSelector, QTabBar#LodPanelModeSelector {
     background: transparent;
     border: none;
     outline: none;
+    margin-bottom: -1px;
 }
 QTabBar#LeftColumnModeSelector::tab, QTabBar#LodPanelModeSelector::tab {
     background: ${bgCombo};
@@ -546,7 +547,7 @@ QTabBar#LeftColumnModeSelector::tab, QTabBar#LodPanelModeSelector::tab {
     border-top-right-radius: 3px;
     border-bottom-left-radius: 0px;
     border-bottom-right-radius: 0px;
-    padding: 4px 10px;
+    padding: 4px 9px;
     margin: 0px;
 }
 QTabBar#LeftColumnModeSelector::tab:hover:!selected, QTabBar#LodPanelModeSelector::tab:hover:!selected {
@@ -557,13 +558,19 @@ QTabBar#LeftColumnModeSelector::tab:hover:!selected, QTabBar#LodPanelModeSelecto
 QTabBar#LeftColumnModeSelector::tab:selected, QTabBar#LodPanelModeSelector::tab:selected {
     background: ${bgPanel};
     color: ${textBright};
-    border-color: ${borderPanel};
+    border: 1px solid ${borderPanel};
     border-bottom: 1px solid ${bgPanel};
-    margin-bottom: -1px;
+    padding-bottom: 4px;
 }
 QStackedWidget#LeftColumnStack, QStackedWidget#LodPanelStack {
-    border-top: 1px solid ${borderPanel};
-    margin-top: -1px;
+    background: ${bgPanel};
+    border: 1px solid ${borderPanel};
+    border-top-left-radius: 0px;
+    border-top-right-radius: 3px;
+    border-bottom-left-radius: 3px;
+    border-bottom-right-radius: 3px;
+    margin-top: 0px;
+    padding: 6px;
 }
 QWidget#LeftColumnHost QToolButton[popupMode="2"],
 QWidget#LeftColumnHost QToolButton[popupMode="1"] {
