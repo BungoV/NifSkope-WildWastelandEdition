@@ -356,6 +356,7 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "bgBtn",        "#3a3d42", "#e9e9e9" },
 	{ "bgBtnHover",   "#484c52", "#dadada" },
 	{ "bgBtnDown",    "#355f86", "#c4d6e6" },
+	{ "bgActive",     "#3d6f9f", "#2a82da" },  // PBRM Editor subtle active/selected blue
 	{ "bgHeader",     "#2c2f33", "#e0e0e0" },  // header view sections
 	{ "bgTabHover",   "#34373b", "#dcdedf" },  // PBRM Editor tab hover
 	{ "border",       "#4d5056", "#b4b4b4" },
@@ -506,18 +507,24 @@ static void wwStyleCheckedRows( QMenu * m )
 
 QString wwBoxedButtonQss( const QString & padding )
 {
-	return QStringLiteral(
-		"QToolButton { padding: %1; border: 1px solid transparent; border-radius: 3px;"
-		" background: transparent; color: %2; }"
-		"QToolButton:hover { background: %3; color: %4; }"
-		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
-		"QToolButton:checked { background: %5; }"
-		"QToolButton:disabled { color: %6; }"
+	// PBRM Editor unified 23px-height #3a3d42 / #50545a 2px-radius button
+	QString s = QStringLiteral(
+		"QToolButton { padding: %1; min-height: 23px; border: 1px solid %2; border-radius: 2px;"
+		" background: %3; color: %4; }"
+		"QToolButton:hover { background: %5; color: %6; }"
+		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %7; }"
+		"QToolButton:checked { background: %8; border-color: %9; color: %6; }"
+		"QToolButton:disabled { background: BGWIN; border-color: BORDERDIS; color: TEXTDIS; }"
 		"QToolButton::menu-indicator { subcontrol-position: right center;"
 		" subcontrol-origin: padding; }" )
-		.arg( padding, wwSkinColor( "text" ), wwSkinColor( "bgBtnHover" ),
+		.arg( padding, wwSkinColor( "borderBtn" ), wwSkinColor( "bgBtn" ),
+			  wwSkinColor( "text" ), wwSkinColor( "bgBtnHover" ),
 			  wwSkinColor( "textBright" ), wwSkinColor( "bgBtnDown" ),
-			  wwSkinColor( "textMuted" ) );
+			  wwSkinColor( "bgActive" ), wwSkinColor( "focus" ) );
+	s.replace( QLatin1String( "BGWIN" ), wwSkinColor( "bgWin" ) );
+	s.replace( QLatin1String( "BORDERDIS" ), wwSkinColor( "borderDisabled" ) );
+	s.replace( QLatin1String( "TEXTDIS" ), wwSkinColor( "textDisabled" ) );
+	return s;
 }
 
 int wwSegmentedStripAir()
@@ -542,20 +549,22 @@ QString wwSegmentedQss( const QString & base, const QString & first,
 	// H is min-height H-8, less the air above and below it.
 	const int minH = rowHeight > 0 ? qMax( 10, rowHeight - 8 - 2 * air ) : 18;
 	const int rightAir = qMax( 0, air - neighbourGap );
-	// MINH is a token, not a numbered arg: "%10" would be read by QString::arg as marker ten, not as marker
-	// one followed by a zero, and this sheet already uses %1 to %9.
+	// PBRM Editor crisp 24px tab strip (#292b2f inactive, #3c3f44 active, #5d92c5 bottom accent, 2px radius)
 	QString sheet = QStringLiteral(
 		"%1 { min-height: MINHpx; padding: 3px 10px; color: %4; background: %5;"
 		" border: 1px solid %6; border-left: 0; border-radius: 0px; MARGINALL }"
-		"%2 { border-left: 1px solid %6; border-top-left-radius: 3px;"
-		" border-bottom-left-radius: 3px;MARGINFIRST }"
-		"%3 { border-top-right-radius: 3px; border-bottom-right-radius: 3px;"
+		"%2 { border-left: 1px solid %6; border-top-left-radius: 2px;"
+		" border-bottom-left-radius: 2px;MARGINFIRST }"
+		"%3 { border-top-right-radius: 2px; border-bottom-right-radius: 2px;"
 		" MARGINLAST }"
-		"%1:hover { background: %7; }"
-		"%1:checked, %1:selected { border-color: %8; color: %9; background: %8; }" )
-		.arg( base, first, last, wwSkinColor( "text" ), wwSkinColor( "bgBtn" ),
-			wwSkinColor( "border" ), wwSkinColor( "bgBtnHover" ),
-			wwSkinColor( "selBgActive" ), wwSkinColor( "textBright" ) );
+		"%1:hover { background: %7; color: %8; }"
+		"%1:checked, %1:selected { background: %9; color: TEXTBRIGHT;"
+		" border-color: %6; border-bottom: 2px solid FOCUSCOLOR; }" )
+		.arg( base, first, last, wwSkinColor( "textMuted" ), wwSkinColor( "bgWin" ),
+			wwSkinColor( "borderTab" ), wwSkinColor( "bgTabHover" ),
+			wwSkinColor( "text" ), wwSkinColor( "bgInput" ) );
+	sheet.replace( QLatin1String( "TEXTBRIGHT" ), wwSkinColor( "textBright" ) );
+	sheet.replace( QLatin1String( "FOCUSCOLOR" ), wwSkinColor( "focus" ) );
 	sheet.replace( QLatin1String( "MINH" ), QString::number( minH ) );
 	/* The air is on the OUTER edges only. MARGINFIRST carries its own leading
 	 * space, so at air 0 the emitted string is the 18:25:20 sheet byte for
@@ -23799,8 +23808,8 @@ void NifSkope::initDockWidgets()
 	auto * host = new QWidget( dLeft );
 	host->setObjectName( QStringLiteral( "LeftColumnHost" ) );
 	auto * hostLayout = new QVBoxLayout( host );
-	hostLayout->setContentsMargins( 0, 0, 0, 0 );
-	hostLayout->setSpacing( 0 );
+	hostLayout->setContentsMargins( 6, 5, 6, 6 );
+	hostLayout->setSpacing( 5 );
 	leftColumnSelector = new QTabBar( host );
 	leftColumnSelector->setObjectName( QStringLiteral( "LeftColumnModeSelector" ) );
 	leftColumnSelector->setDocumentMode( true );
@@ -24061,21 +24070,23 @@ void NifSkope::initDockWidgets()
 	} );
 	ui->mRender->addAction( aGizmoSnap );
 
-	// shared Blender-dark styling for the floating redo panels
+	// shared PBRM Editor card styling for the floating redo panels
 	const QString redoPanelQss = QStringLiteral(
 		"QFrame#GizmoRedoPanel, QFrame#OperatorRedoPanel, QFrame#BoxSelectRedoPanel, QFrame#OperatorExRedoPanel {"
-		" background: %1; border: 1px solid %2; }"
+		" background: %1; border: 1px solid %2; border-radius: 2px; }"
 		"QCheckBox { color: %3; background: transparent; }"
 		"QLabel { color: %3; background: transparent; }"
 		"QToolButton { color: %3; background: transparent; border: none; }"
 		"QToolButton:hover { color: %4; }"
-		"QPushButton { background: %5; color: %3; border: none; border-radius: 3px; padding: 3px 14px; }"
+		"QPushButton { background: %5; color: %3; border: 1px solid BORDERBTN; border-radius: 2px; min-height: 23px; padding: 1px 10px; }"
 		"QPushButton:hover { background: %6; }"
 		"QPushButton:pressed { background: %7; }"
-		"QComboBox { background: %8; color: %3; border: none; border-radius: 3px; padding: 2px 6px; }" )
-		.arg( wwSkinColor( "bgCard" ), wwSkinColor( "borderStrong" ), wwSkinColor( "text" ),
+		"QComboBox { background: %8; color: %3; border: 1px solid BORDERIN; border-radius: 2px; min-height: 23px; padding: 1px 6px; }" )
+		.arg( wwSkinColor( "bgCard" ), wwSkinColor( "borderCard" ), wwSkinColor( "text" ),
 			  wwSkinColor( "textBright" ), wwSkinColor( "bgBtn" ), wwSkinColor( "bgBtnHover" ),
-			  wwSkinColor( "bgBtnDown" ), wwSkinColor( "bgPanel" ) );
+			  wwSkinColor( "bgBtnDown" ), wwSkinColor( "bgInput" ) )
+		.replace( QLatin1String( "BORDERBTN" ), wwSkinColor( "borderBtn" ) )
+		.replace( QLatin1String( "BORDERIN" ), wwSkinColor( "border" ) );
 
 	// Blender-style redo panel: tweak the parameters of the last transform.
 	{
@@ -24810,9 +24821,6 @@ void NifSkope::initDockWidgets()
 		// no setIconSize here: setToolbarSize() runs later from restoreUi() and
 		// overwrites whatever this set, so a second opinion here only confuses
 		tb->setMovable( false );
-		tb->setStyleSheet( QStringLiteral(
-			"QToolBar::separator { background: %1; width: 2px; height: 2px; margin: 4px 6px; }" )
-			.arg( wwSkinColor( "border" ) ) );
 	}
 
 	// open/save already live in the File menu; drop them from the toolbar
@@ -26004,8 +26012,8 @@ void NifSkope::initDockWidgets()
 			"QToolButton:hover { background: %1; }"
 			"QToolButton:checked { background: %2; color: %3; }"
 			"QToolButton:disabled { color: %4; }" )
-			.arg( wwSkinColor( "bgBtnHover" ), wwSkinColor( "bgBtnDown" ),
-				  wwSkinColor( "accentText" ), wwSkinColor( "textMuted" ) );
+			.arg( wwSkinColor( "bgBtnHover" ), wwSkinColor( "bgActive" ),
+				  wwSkinColor( "textBright" ), wwSkinColor( "textDisabled" ) );
 		wwStartupMark( "docks: animation + view menus" );
 		QWidget * contributionPanel = new QWidget( shadeMenu );
 		contributionPanel->setObjectName( QStringLiteral( "ShadingChannelMixer" ) );
@@ -26437,12 +26445,6 @@ void NifSkope::initDockWidgets()
 
 			applyShadeMode( settings.value( QStringLiteral( "GLView/Display/ShadeMode" ), 2 ).toInt() );
 		}
-
-		// make the toolbar separators clearly visible (they are near-invisible
-		// with the default flat theme)
-		ui->tRender->setStyleSheet( QStringLiteral(
-			"QToolBar::separator { background: %1; width: 2px; height: 2px; margin: 4px 6px; }" )
-			.arg( wwSkinColor( "border" ) ) );
 	}
 
 	// Material Manager workspace; texture preview is its own movable window.
@@ -30681,11 +30683,11 @@ void NifSkope::ensureTransientLine()
 	f->setAttribute( Qt::WA_ShowWithoutActivating );
 	f->setFocusPolicy( Qt::NoFocus );
 	f->setStyleSheet( QStringLiteral(
-		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 3px; }"
+		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 2px; }"
 		"QLabel { color: %3; background: transparent; }"
 		"QProgressBar { background: transparent; border: none; text-align: center; color: %3; }"
 		"QProgressBar::chunk { background-color: %4; }" )
-		.arg( wwSkinColor( "bgCard" ), wwSkinColor( "borderStrong" ),
+		.arg( wwSkinColor( "bgCard" ), wwSkinColor( "borderCard" ),
 			  wwSkinColor( "text" ), wwSkinColor( "focus" ) ) );
 	auto * lay = new QHBoxLayout( f );
 	lay->setContentsMargins( 10, 4, 10, 4 );

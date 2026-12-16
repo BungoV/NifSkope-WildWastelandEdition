@@ -32,6 +32,7 @@ BSD License - see nifskope.h
 #include <QDir>
 #include <QDirIterator>
 #include <QFileDialog>
+#include <QFrame>
 #include <QGridLayout>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -181,7 +182,7 @@ public:
 		schedule();
 	}
 	void setLabel( const QString & s ) { label = s; schedule(); }
-	QSize sizeHint() const override { return QSize( 320, 320 ); }
+	QSize sizeHint() const override { return QSize( 144, 144 ); }
 
 	//! a whole cell row (pass one)
 	void markRow( int row, State st )
@@ -259,7 +260,7 @@ protected:
 		p.setBrush( Qt::NoBrush );
 		p.drawRect( QRectF( ox, oy, s * cw, s * ch ) );
 		if ( !label.isEmpty() ) {
-			p.setPen( palette().color( QPalette::Text ) );
+			p.setPen( QColor( wwSkinColor( "textMuted" ) ) );
 			p.drawText( QRect( 0, height() - 16, width(), 16 ), Qt::AlignCenter, label );
 		}
 	}
@@ -358,23 +359,51 @@ public:
 		auto * outer = new QVBoxLayout( this );
 		outer->setContentsMargins( 0, 0, 0, 0 );
 		outer->setSpacing( 0 );
-		splitter = new QSplitter( Qt::Vertical, this );
+		auto * sidePanel = new QFrame( this );
+		sidePanel->setObjectName( QStringLiteral( "SidePanel" ) );
+		auto * sideLay = new QVBoxLayout( sidePanel );
+		sideLay->setContentsMargins( 0, 0, 0, 0 );
+		sideLay->setSpacing( 0 );
+		outer->addWidget( sidePanel, 1 );
+
+		splitter = new QSplitter( Qt::Vertical, sidePanel );
 		splitter->setObjectName( QStringLiteral( "LodgenSplitter" ) );
 		splitter->setChildrenCollapsible( false );
-		outer->addWidget( splitter, 1 );
+		sideLay->addWidget( splitter, 1 );
 
 		scroll = new QScrollArea( splitter );
 		scroll->setObjectName( QStringLiteral( "LodgenSettingsScroll" ) );
 		scroll->setWidgetResizable( true );
 		scroll->setFrameShape( QFrame::NoFrame );
+		scroll->setStyleSheet( QStringLiteral( "QScrollArea#LodgenSettingsScroll { background: %1; border: none; }" )
+			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * page = new QWidget( scroll );
 		page->setObjectName( QStringLiteral( "LodgenSettingsPage" ) );
+		page->setStyleSheet( QStringLiteral( "QWidget#LodgenSettingsPage { background: %1; }" )
+			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
 		layout->setContentsMargins( 6, 6, 6, 6 );
-		layout->setSpacing( 5 );
+		layout->setSpacing( 6 );
 		scroll->setWidget( page );
 		splitter->addWidget( scroll );
 		QSettings settings;
+
+		auto makeCard = [layout, page]( const QString & title, QVBoxLayout *& outLay ) -> QFrame * {
+			auto * card = new QFrame( page );
+			card->setObjectName( QStringLiteral( "Card" ) );
+			auto * cl = new QVBoxLayout( card );
+			cl->setContentsMargins( 8, 6, 8, 6 );
+			cl->setSpacing( 5 );
+			auto * hdr = wwHeading( title, card );
+			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+			hdr->setStyleSheet( QStringLiteral(
+				"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
+				.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
+			cl->addWidget( hdr );
+			layout->addWidget( card );
+			outLay = cl;
+			return card;
+		};
 
 		// THE 2026-09-12 RULINGS REACH A PANEL THAT HAS ALREADY BEEN SAVED.
 		if ( !settings.value( QStringLiteral( "LodGeneration/defaults1Applied" ), false ).toBool() ) {
@@ -434,7 +463,7 @@ public:
 			f.g = new QGridLayout();
 			f.g->setContentsMargins( indent, 0, 0, 0 );
 			f.g->setHorizontalSpacing( 8 );
-			f.g->setVerticalSpacing( 4 );
+			f.g->setVerticalSpacing( 5 );
 			f.g->setColumnMinimumWidth( 0, labelW - indent );
 			f.g->setColumnStretch( 1, 1 );
 			return f;
@@ -524,7 +553,8 @@ public:
 		 * what overwrites what on load known." One selector, two shapes of the
 		 * same section - the list is yours to order, or it is MO2's and read
 		 * only. Both read MOD ORGANIZER'S way: the LAST entry wins. */
-		layout->addWidget( wwHeading( tr( "Source" ), page ) );
+		QVBoxLayout * srcLay = nullptr;
+		makeCard( tr( "Source" ), srcLay );
 		Form src = form( 0 );
 		sourceBox = new QComboBox( page );
 		sourceBox->setObjectName( QStringLiteral( "LodgenSourceBox" ) );
@@ -543,7 +573,7 @@ public:
 			"disk, with no Mod Organizer running: each plugin from its own mod folder, the\n"
 			"enabled mods stacked in its priority order, disabled mods left out." ) );
 		wwMatchFieldStyle( sourceBox );
-		src.add( page, tr( "Source" ), sourceBox );
+		src.add( page, tr( "Mode" ), sourceBox );
 
 		// THE PROFILE, OFF DISK. The same reader as the command line's --mo2-profile / --mo2-mods
 		// (lodgenLoadOrderFromMo2), so the panel and a scripted bake resolve one load order the same way.
@@ -578,7 +608,7 @@ public:
 		pluginList = new OrderedPathList( page,
 			{ QStringLiteral( ".esm" ), QStringLiteral( ".esp" ), QStringLiteral( ".esl" ) }, false );
 		pluginList->setObjectName( QStringLiteral( "LodgenPluginList" ) );
-		pluginList->setMaximumHeight( 84 );
+		pluginList->setMaximumHeight( 68 );
 		{
 			const QStringList saved = settings.value( QStringLiteral( "LodGeneration/plugins" ) ).toStringList();
 			if ( saved.isEmpty() )
@@ -600,9 +630,11 @@ public:
 			col->setSpacing( 2 );
 			auto * addBtn = new QToolButton( pluginHost );
 			addBtn->setText( QStringLiteral( "+" ) );
+			addBtn->setFixedSize( 23, 23 );
 			addBtn->setToolTip( tr( "Add plugins" ) );
 			auto * delBtn = new QToolButton( pluginHost );
 			delBtn->setText( QStringLiteral( "\u2212" ) );
+			delBtn->setFixedSize( 23, 23 );
 			delBtn->setToolTip( tr( "Remove the selected plugin" ) );
 			col->addWidget( addBtn );
 			col->addWidget( delBtn );
@@ -628,7 +660,7 @@ public:
 		resourceList = new OrderedPathList( page,
 			{ QStringLiteral( ".ba2" ), QStringLiteral( ".bsa" ) }, true );
 		resourceList->setObjectName( QStringLiteral( "LodgenResourceList" ) );
-		resourceList->setMaximumHeight( 84 );
+		resourceList->setMaximumHeight( 68 );
 		resourceList->addItems( settings.value( QStringLiteral( "LodGeneration/resources" ) ).toStringList() );
 		resourceList->setToolTip( tr(
 			"Mod folders and .ba2 / .bsa archives the meshes, textures and materials come\n"
@@ -647,13 +679,16 @@ public:
 			auto * addDirBtn = new QToolButton( resourceHost );
 			addDirBtn->setObjectName( QStringLiteral( "LodgenResourceAddFolder" ) );
 			addDirBtn->setText( QStringLiteral( "+" ) );
+			addDirBtn->setFixedSize( 23, 23 );
 			addDirBtn->setToolTip( tr( "Add a mod folder" ) );
 			auto * addBa2Btn = new QToolButton( resourceHost );
 			addBa2Btn->setObjectName( QStringLiteral( "LodgenResourceAddArchive" ) );
 			addBa2Btn->setText( QStringLiteral( "\u25A4" ) );
+			addBa2Btn->setFixedSize( 23, 23 );
 			addBa2Btn->setToolTip( tr( "Add an archive" ) );
 			auto * delResBtn = new QToolButton( resourceHost );
 			delResBtn->setText( QStringLiteral( "\u2212" ) );
+			delResBtn->setFixedSize( 23, 23 );
 			delResBtn->setToolTip( tr( "Remove the selected resource" ) );
 			col->addWidget( addDirBtn );
 			col->addWidget( addBa2Btn );
@@ -682,7 +717,7 @@ public:
 		//! Mod Organizer 2 profile: the resolved stack, read only, lowest first
 		mo2StackList = new QListWidget( page );
 		mo2StackList->setObjectName( QStringLiteral( "LodgenMo2StackList" ) );
-		mo2StackList->setMaximumHeight( 84 );
+		mo2StackList->setMaximumHeight( 68 );
 		mo2StackList->setSelectionMode( QAbstractItemView::NoSelection );
 		mo2StackList->setToolTip( tr( "Where the meshes, textures and materials come from, resolved from the\n"
 			"profile: the game's Data folder first, then each enabled mod from the bottom\n"
@@ -734,10 +769,11 @@ public:
 		outRootLabel->setObjectName( QStringLiteral( "LodgenOutputRootLabel" ) );
 		outRootLabel->setTextInteractionFlags( Qt::TextSelectableByMouse );
 		outRootName = src.add( page, tr( "LOD root" ), outRootLabel );
-		layout->addLayout( src.g );
+		srcLay->addLayout( src.g );
 
 		// ---- What to generate -----------------------------------------------
-		layout->addWidget( wwHeading( tr( "What to generate" ), page ) );
+		QVBoxLayout * genLay = nullptr;
+		makeCard( tr( "What to generate" ), genLay );
 		{
 			// One choice a user can make without knowing the formats: what will read the files.
 			Form f = form( 0 );
@@ -751,7 +787,7 @@ public:
 			targetBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/target" ), 0 ).toInt() == 1 ? 1 : 0 );
 			wwMatchFieldStyle( targetBox );
 			f.add( page, tr( "Target" ), targetBox );
-			layout->addLayout( f.g );
+			genLay->addLayout( f.g );
 		}
 
 		lodtCheck = new QCheckBox( tr( "Landscape file (.lodl)" ), page );
@@ -761,7 +797,7 @@ public:
 			"the whole worldspace in one file: %1\\<worldspace>\\<worldspace>.lodl." )
 			.arg( lodgenFo4csFolderName() ) );
 		lodtSection = new LodgenSection( lodtCheck, QStringLiteral( "Lodt" ), true, page );
-		layout->addWidget( lodtSection );
+		genLay->addWidget( lodtSection );
 		{
 			Form f = form( 24 );
 			lodtFullRadio = new QRadioButton( tr( "Generate everything" ), page );
@@ -808,7 +844,7 @@ public:
 		heightmapCheck->setToolTip( tr( "The map FO4CS draws far terrain shadows from, written to\n"
 			"Textures\\Terrain\\<worldspace>\\ with the provenance block its loader checks." ) );
 		heightmapSection = new LodgenSection( heightmapCheck, QStringLiteral( "Heightmap" ), true, page );
-		layout->addWidget( heightmapSection );
+		genLay->addWidget( heightmapSection );
 		{
 			Form f = form( 24 );
 			heightmapSizeBox = new QComboBox( page );
@@ -843,7 +879,7 @@ public:
 			"ladder with screen error, and one 24-byte record per placement." )
 			.arg( lodgenFo4csFolderName() ) );
 		objectsSection->addHeaderCheck( nativeCheck );
-		layout->addWidget( objectsSection );
+		genLay->addWidget( objectsSection );
 		{
 			Form f = form( 24 );
 			// OFF since 2026-09-12, and the manifest is no longer part of what this row controls: the sidecar
@@ -1145,7 +1181,7 @@ public:
 			"The landscape file replaces it." ) );
 		// folded by default: kept for the stock engine, no longer maintained
 		btrSection = new LodgenSection( btrCheck, QStringLiteral( "Btr" ), false, page );
-		layout->addWidget( btrSection );
+		genLay->addWidget( btrSection );
 		{
 			Form f = form( 24 );
 			trisSpin = new QSpinBox( page );
@@ -1223,7 +1259,7 @@ public:
 			"sheets. 256-texel tiles with an 8-texel border, five levels, colour,\n"
 			"normal, data and height." ) );
 		vtSection = new LodgenSection( vtCheck, QStringLiteral( "Vt" ), false, page );
-		layout->addWidget( vtSection );
+		genLay->addWidget( vtSection );
 		{
 			Form f = form( 24 );
 			/* THE TERRAIN OPTION: hybrid (the
@@ -1354,7 +1390,8 @@ public:
 		// we're missing in that menu?".
 
 		// ---- Terrain --------------------------------------------------------
-		layout->addWidget( wwHeading( tr( "Terrain" ), page ) );
+		QVBoxLayout * terrainLay = nullptr;
+		makeCard( tr( "Terrain" ), terrainLay );
 		{
 			Form f = form( 0 );
 			xI( f, "LodgenWaterSubdivSpin", QStringLiteral( "waterSubdiv" ),
@@ -1362,13 +1399,14 @@ public:
 				tr( "How many times a water cell's quad is split before it is written, so a\n"
 					"shoreline can follow the land instead of cutting across it.\n"
 					"Command line: --water-subdiv" ) );
-			layout->addLayout( f.g );
+			terrainLay->addLayout( f.g );
 		}
 
 		// Land detail How the landscape TEXTURE is read into the far sheets: the repeat, the sample rule, the
 		// geometry that breaks the repeat, the guide that steers it, where the fine detail comes from, and the
 		// two colour terms.
-		layout->addWidget( wwHeading( tr( "Land detail" ), page ) );
+		QVBoxLayout * landLay = nullptr;
+		makeCard( tr( "Land detail" ), landLay );
 		{
 			Form f = form( 0 );
 			xD( f, "LodgenLandTilingSpin", QStringLiteral( "landTiling" ),
@@ -1469,12 +1507,13 @@ public:
 				tr( "Quadrant margin" ), 128.0, 0.0, 1024.0, 1, 16.0,
 				tr( "How wide that cross-fade is, in world units.\n"
 					"Command line: --blend-margin" ) );
-			layout->addLayout( f.g );
+			landLay->addLayout( f.g );
 		}
 
 		// Erosion bungo asked for this one by name. Strength 0 is off and is the bake without it, byte for
 		// byte, so the section can sit at its defaults without moving anything.
-		layout->addWidget( wwHeading( tr( "Erosion" ), page ) );
+		QVBoxLayout * erosionLay = nullptr;
+		makeCard( tr( "Erosion" ), erosionLay );
 		{
 			Form f = form( 0 );
 			xD( f, "LodgenErosionSpin", QStringLiteral( "erosion" ),
@@ -1489,11 +1528,12 @@ public:
 				tr( "Seed" ), 1, 0, 2000000000,
 				tr( "The number the pass's randomness starts from; the same seed gives the same\n"
 					"erosion every time.\nCommand line: --erosion-seed" ) );
-			layout->addLayout( f.g );
+			erosionLay->addLayout( f.g );
 		}
 
 		// ---- Sheets and cache -----------------------------------------------
-		layout->addWidget( wwHeading( tr( "Sheets and cache" ), page ) );
+		QVBoxLayout * sheetsLay = nullptr;
+		makeCard( tr( "Sheets and cache" ), sheetsLay );
 		{
 			Form f = form( 0 );
 			xC( f, "LodgenSheetFormatBox", QStringLiteral( "sheetFormat" ),
@@ -1515,11 +1555,12 @@ public:
 					"Empty: the last resource folder holding an upscaled set is used, if\n"
 					"any. none: never.\n"
 					"Command line: --msn-cache DIR|auto" ), true );
-			layout->addLayout( f.g );
+			sheetsLay->addLayout( f.g );
 		}
 
 		// ---- Ground cover ---------------------------------------------------
-		layout->addWidget( wwHeading( tr( "Ground cover" ), page ) );
+		QVBoxLayout * coverLay = nullptr;
+		makeCard( tr( "Ground cover" ), coverLay );
 		{
 			Form f = form( 0 );
 			xD( f, "LodgenCoverFullSpin", QStringLiteral( "coverFull" ),
@@ -1527,7 +1568,7 @@ public:
 				tr( "The ground-cover density, on the record's own 0..255 scale, that counts as\n"
 					"fully covered; anything denser paints the same.\n"
 					"Command line: --cover-full" ) );
-			layout->addLayout( f.g );
+			coverLay->addLayout( f.g );
 		}
 
 		// Roads A folding section whose header check IS `--roads`: roads on is the default, and the rows under
@@ -1539,7 +1580,7 @@ public:
 			"Command line: --roads / --no-roads" ) );
 		extras.insert( QStringLiteral( "roads" ), WwExtraRow{ roadsCheck, true } );
 		roadsSection = new LodgenSection( roadsCheck, QStringLiteral( "Roads" ), false, page );
-		layout->addWidget( roadsSection );
+		coverLay->addWidget( roadsSection );
 		{
 			Form f = form( 24 );
 			xD( f, "LodgenRoadDetailSpin", QStringLiteral( "roadDetail" ),
@@ -1599,7 +1640,7 @@ public:
 			"under them.\nCommand line: --terrain-object-ao / --no-terrain-object-ao" ) );
 		extras.insert( QStringLiteral( "terrainObjectAo" ), WwExtraRow{ terrainObjAoCheck, false } );
 		terrainObjAoSection = new LodgenSection( terrainObjAoCheck, QStringLiteral( "TerrainObjectAo" ), false, page );
-		layout->addWidget( terrainObjAoSection );
+		coverLay->addWidget( terrainObjAoSection );
 		{
 			Form f = form( 24 );
 			xD( f, "LodgenTerrainObjectAoStrengthSpin", QStringLiteral( "terrainObjectAoStrength" ),
@@ -1622,7 +1663,7 @@ public:
 			".lodl beside the landscape.\nCommand line: on by default; --no-water-bodies turns it off" ) );
 		extras.insert( QStringLiteral( "waterBodies" ), WwExtraRow{ waterBodiesCheck, true } );
 		waterBodiesSection = new LodgenSection( waterBodiesCheck, QStringLiteral( "WaterBodies" ), false, page );
-		layout->addWidget( waterBodiesSection );
+		coverLay->addWidget( waterBodiesSection );
 		{
 			Form f = form( 24 );
 			xI( f, "LodgenWaterBridgeSpin", QStringLiteral( "waterBridge" ),
@@ -1676,7 +1717,7 @@ public:
 			"Command line: --aggregate / --no-aggregate" ) );
 		extras.insert( QStringLiteral( "aggregate" ), WwExtraRow{ aggregateCheck, false } );
 		aggregateSection = new LodgenSection( aggregateCheck, QStringLiteral( "Aggregate" ), false, page );
-		layout->addWidget( aggregateSection );
+		coverLay->addWidget( aggregateSection );
 		{
 			Form f = form( 24 );
 			xI( f, "LodgenAggregateMinSpin", QStringLiteral( "aggregateMin" ),
@@ -1704,7 +1745,8 @@ public:
 		// ---- Objects --------------------------------------------------------
 		/* The two native-pair modules and the two legacy chunk steps. Which
 		 * pair is shown follows the target, in applyTarget below. */
-		layout->addWidget( wwHeading( tr( "Object modules" ), page ) );
+		QVBoxLayout * objModLay = nullptr;
+		makeCard( tr( "Object modules" ), objModLay );
 		{
 			Form f = form( 0 );
 			xB( f, "LodgenNativeLadderCheck", QStringLiteral( "nativeLadder" ),
@@ -1746,11 +1788,12 @@ public:
 				tr( "How the packed object atlas is compressed. Matching the target is what the\n"
 					"panel has always done: BC1 for the stock engine, which is what vanilla\n"
 					"ships, BC3 for FO4 Community Shaders.\nCommand line: --atlas-bc1" ) );
-			layout->addLayout( f.g );
+			objModLay->addLayout( f.g );
 		}
 
 		// ---- Run ------------------------------------------------------------
-		layout->addWidget( wwHeading( tr( "Run" ), page ) );
+		QVBoxLayout * runLay = nullptr;
+		makeCard( tr( "Run" ), runLay );
 		{
 			Form f = form( 0 );
 			xI( f, "LodgenThreadsSpin", QStringLiteral( "threads" ),
@@ -1776,7 +1819,7 @@ public:
 			if ( wwEnvIsSet( "WW_LODGEN_INCREMENTAL" ) )
 				if ( auto * c = qobject_cast<QCheckBox *>( extras.value( QStringLiteral( "incremental" ) ).field ) )
 					c->setChecked( wwEnvInt( "WW_LODGEN_INCREMENTAL" ) != 0 );
-			layout->addLayout( f.g );
+			runLay->addLayout( f.g );
 		}
 
 		// The stochastic sample's own numbers belong to the SELECTOR when a stochastic mode is chosen: those
@@ -1819,12 +1862,19 @@ public:
 		// ---- Chunk range ----------------------------------------------------
 		/* One widget, so the whole section greys together while no chunk
 		 * output is ticked: the range means nothing to a whole-worldspace file. */
-		rangeBox = new QWidget( page );
+		auto * rangeCard = new QFrame( page );
+		rangeCard->setObjectName( QStringLiteral( "Card" ) );
+		rangeBox = rangeCard;
 		{
 			auto * v = new QVBoxLayout( rangeBox );
-			v->setContentsMargins( 0, 0, 0, 0 );
+			v->setContentsMargins( 8, 6, 8, 6 );
 			v->setSpacing( 5 );
-			v->addWidget( wwHeading( tr( "Chunk range" ), rangeBox ) );
+			auto * hdr = wwHeading( tr( "Chunk range" ), rangeBox );
+			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+			hdr->setStyleSheet( QStringLiteral(
+				"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
+				.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
+			v->addWidget( hdr );
 			auto * hint = new QLabel( tr( "Object and legacy terrain chunks only. The landscape file and the "
 				"heightmap always cover the whole worldspace." ), rangeBox );
 			hint->setWordWrap( true );
@@ -1872,25 +1922,40 @@ public:
 		// ---- Progress: the map and the bar, on the splitter's lower pane ----
 		auto * progressPage = new QWidget( splitter );
 		progressPage->setObjectName( QStringLiteral( "LodgenProgressPage" ) );
-		auto * pl = new QVBoxLayout( progressPage );
-		pl->setContentsMargins( 6, 4, 6, 4 );
+		progressPage->setStyleSheet( QStringLiteral( "QWidget#LodgenProgressPage { background: %1; }" )
+			.arg( wwSkinColor( "bgPanel" ) ) );
+		auto * pOuter = new QVBoxLayout( progressPage );
+		pOuter->setContentsMargins( 6, 4, 6, 6 );
+		pOuter->setSpacing( 0 );
+		auto * progressCard = new QFrame( progressPage );
+		progressCard->setObjectName( QStringLiteral( "Card" ) );
+		pOuter->addWidget( progressCard, 1 );
+		auto * pl = new QVBoxLayout( progressCard );
+		pl->setContentsMargins( 8, 6, 8, 6 );
 		pl->setSpacing( 5 );
-		pl->addWidget( wwHeading( tr( "Progress" ), progressPage ) );
-		map = new LodgenProgressMap( progressPage );
+		auto * progHdr = wwHeading( tr( "Progress" ), progressCard );
+		progHdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+		progHdr->setStyleSheet( QStringLiteral(
+			"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
+			.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
+		pl->addWidget( progHdr );
+		map = new LodgenProgressMap( progressCard );
+		map->setMinimumSize( 144, 144 );
+		map->setMaximumHeight( 168 );
 		pl->addWidget( map, 1 );
-		progress = new QProgressBar( progressPage );
+		progress = new QProgressBar( progressCard );
 		progress->setObjectName( QStringLiteral( "LodgenProgressBar" ) );
 		progress->setTextVisible( true );
 		progress->setFormat( tr( "idle" ) );
 		pl->addWidget( progress );
-		previewCheck = new QCheckBox( tr( "Show chunks in the viewport as they finish" ), progressPage );
+		previewCheck = new QCheckBox( tr( "Show chunks in the viewport as they finish" ), progressCard );
 		previewCheck->setChecked( true );
 		previewCheck->setToolTip( tr( "Each finished .bto/.btr chunk is added to the workspace at its world position,\nwith the viewport set to an orthographic top view. The .lodl is not a mesh; it\npaints the map above instead." ) );
 		pl->addWidget( previewCheck );
 		{
 			Form f = form( 0 );
-			previewLabel = new QLabel( tr( "Preview channel" ), progressPage );
-			previewBox = new QComboBox( progressPage );
+			previewLabel = new QLabel( tr( "Preview channel" ), progressCard );
+			previewBox = new QComboBox( progressCard );
 			previewBox->addItem( tr( "Off (normal shading)" ), 0 );
 			previewBox->addItem( tr( "Identity - hashed colour per object" ), 1 );
 			previewBox->addItem( tr( "Identity - raw R+G bytes" ), 2 );
@@ -1928,14 +1993,14 @@ public:
 			} );
 		}
 
-		// ---- The action bar: what will happen, and the button that does it --
-		auto * actionBar = new QWidget( this );
+		// ---- The action bar: summary text above a dedicated footer button row --
+		auto * actionBar = new QWidget( sidePanel );
 		actionBar->setObjectName( QStringLiteral( "LodgenActionBar" ) );
 		actionBar->setAttribute( Qt::WA_StyledBackground, true );
-		actionBar->setStyleSheet( QStringLiteral( "#LodgenActionBar { border-top: 1px solid %1; }" )
-			.arg( wwSkinColor( "borderDim" ) ) );
-		auto * ab = new QHBoxLayout( actionBar );
-		ab->setContentsMargins( 6, 5, 6, 6 );
+		actionBar->setStyleSheet( QStringLiteral( "#LodgenActionBar { background: %1; border-top: 1px solid %2; }" )
+			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
+		auto * ab = new QVBoxLayout( actionBar );
+		ab->setContentsMargins( 8, 6, 8, 8 );
 		ab->setSpacing( 6 );
 		summary = new QLabel( actionBar );
 		summary->setObjectName( QStringLiteral( "LodgenSummaryLabel" ) );
@@ -1948,23 +2013,35 @@ public:
 		resultLabel->setTextInteractionFlags( Qt::TextSelectableByMouse );
 		resultLabel->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 		resultLabel->setVisible( false );
+		ab->addWidget( summary );
+		ab->addWidget( resultLabel );
 		{
-			auto * col = new QVBoxLayout();
-			col->setContentsMargins( 0, 0, 0, 0 );
-			col->setSpacing( 2 );
-			col->addWidget( summary );
-			col->addWidget( resultLabel );
-			ab->addLayout( col, 1 );
+			auto * btnRow = new QHBoxLayout();
+			btnRow->setContentsMargins( 0, 0, 0, 0 );
+			btnRow->setSpacing( 6 );
+			btnRow->addStretch( 1 );
+			startButton = new QPushButton( tr( "Generate" ), actionBar );
+			startButton->setObjectName( QStringLiteral( "LodgenGenerateButton" ) );
+			startButton->setDefault( true );
+			startButton->setMinimumHeight( 26 );
+			startButton->setStyleSheet( QStringLiteral(
+				"QPushButton#LodgenGenerateButton { background: #3d6f9f; border: 1px solid #5d92c5; "
+				"border-radius: 2px; color: #ffffff; font-weight: 600; min-height: 26px; padding: 2px 14px; }"
+				"QPushButton#LodgenGenerateButton:hover { background: #4a82b8; border-color: #77a7d3; }"
+				"QPushButton#LodgenGenerateButton:pressed { background: #325c84; }"
+				"QPushButton#LodgenGenerateButton:disabled { background: %1; border-color: %2; color: %3; }" )
+				.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
+			cancelButton = new QPushButton( tr( "Cancel" ), actionBar );
+			cancelButton->setObjectName( QStringLiteral( "LodgenCancelButton" ) );
+			cancelButton->setEnabled( false );
+			cancelButton->setMinimumHeight( 26 );
+			cancelButton->setStyleSheet( QStringLiteral(
+				"QPushButton#LodgenCancelButton { min-height: 26px; padding: 2px 12px; }" ) );
+			btnRow->addWidget( startButton, 0 );
+			btnRow->addWidget( cancelButton, 0 );
+			ab->addLayout( btnRow );
 		}
-		startButton = new QPushButton( tr( "Generate" ), actionBar );
-		startButton->setObjectName( QStringLiteral( "LodgenGenerateButton" ) );
-		startButton->setDefault( true );
-		cancelButton = new QPushButton( tr( "Cancel" ), actionBar );
-		cancelButton->setObjectName( QStringLiteral( "LodgenCancelButton" ) );
-		cancelButton->setEnabled( false );
-		ab->addWidget( startButton, 0, Qt::AlignTop );
-		ab->addWidget( cancelButton, 0, Qt::AlignTop );
-		outer->addWidget( actionBar, 0 );
+		sideLay->addWidget( actionBar, 0 );
 
 		// every number is the fork's one number field: drag to scrub, click to type
 		for ( QSpinBox * s : { aoSpin, ovSpin, trisSpin, shoreDensitySpin, x0Spin, x1Spin, y0Spin, y1Spin,
@@ -2108,6 +2185,7 @@ private:
 	{
 		auto * b = new QToolButton( parent );
 		b->setText( QStringLiteral( "\u2026" ) );
+		b->setFixedSize( 23, 23 );
 		connect( b, &QToolButton::clicked, this, [this, edit, title]() {
 			const QString d = QFileDialog::getExistingDirectory( this, title, edit->text() );
 			if ( !d.isEmpty() )

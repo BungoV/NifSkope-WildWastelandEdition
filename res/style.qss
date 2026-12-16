@@ -43,33 +43,36 @@
 /* ---------------------------------------------------------------- surfaces */
 
 QMainWindow, QDialog { background: ${bgWin}; }
-QMenuBar, QToolBar, QStatusBar { background: ${bgBar}; color: ${text}; }
+QMenuBar, QStatusBar { background: ${bgBar}; color: ${text}; }
+QMenuBar { border-bottom: 1px solid ${borderStrong}; }
 QStatusBar { color: ${textMuted}; border-top: 1px solid ${borderStrong}; min-height: 22px; }
-QToolBar { border: 1px solid transparent; spacing: 3px; }
+QToolBar { background: ${bgPanel}; color: ${text}; border: 1px solid transparent; border-bottom: 1px solid ${borderStrong}; padding: 2px 6px; spacing: 4px; }
 QMenu { background: ${bgBar}; color: ${text}; border: 1px solid ${borderStrong}; padding: 2px 0; }
 QMenu::item { padding: 5px 24px 5px 12px; }
 QMenuBar::item { padding: 4px 8px; background: transparent; border-radius: 2px; }
-QMenuBar::item:selected, QMenu::item:selected { background: rgba(${rgb}, 255); color: ${textBright}; }
+QMenuBar::item:selected, QMenu::item:selected { background: ${bgActive}; color: ${textBright}; }
 QMenu::item:disabled { color: ${textDisabled}; }
 QMenu::separator { height: 1px; background: ${borderDim}; margin: 4px 8px; }
 
-/* Docks are the whole layout in NifSkope, so their titles carry the panel
-   plate the PBR Material Editor uses for its side/preview panels. */
+/* Docks are the whole layout in NifSkope, so their titles carry the crisp
+   PBRM Editor header bar (#25272a, #f2f3f5 bold, #1b1c1f bottom border). */
 QDockWidget {
     titlebar-close-icon: url(:/wnd/close);
     titlebar-normal-icon: url(:/wnd/undock);
-    color: ${textMuted};
+    color: ${textBright};
 }
 QDockWidget::title {
-    background: ${bgPanel};
-    color: ${textMuted};
-    border-bottom: 1px solid ${borderDim};
+    background: ${bgBar};
+    color: ${textBright};
+    border-bottom: 1px solid ${borderStrong};
     padding: 5px 8px;
     font-weight: 600;
     text-align: left;
 }
 QMainWindow::separator { background: ${splitter}; width: 2px; height: 2px; }
 QSplitter::handle { background: ${splitter}; width: 2px; height: 2px; }
+
+QWidget#LeftColumnHost { background: ${bgPanel}; }
 
 QScrollArea, QAbstractScrollArea { border: none; }
 QFrame[frameShape="4"], QFrame[frameShape="5"] { color: ${borderDim}; }
@@ -295,33 +298,51 @@ QPushButton:disabled { background: ${bgWin}; border-color: ${borderDisabled}; co
     border: 1px solid ${focus};
 }
 
-QToolBar QToolButton { border: 1px solid transparent; border-radius: 2px; padding: 2px 5px; }
-QToolBar QToolButton:hover { background: ${bgBtnHover}; border-color: ${borderBtn}; }
+QToolBar QToolButton { background: ${bgBtn}; border: 1px solid ${borderBtn}; border-radius: 2px; min-height: 23px; padding: 1px 7px; color: ${text}; }
+QToolBar QToolButton:hover { background: ${bgBtnHover}; border-color: ${borderBtn}; color: ${textBright}; }
 QToolBar QToolButton:pressed { background: ${bgBtnDown}; }
-QToolBar QToolButton:checked { background: rgba(${rgb}, 255); border-color: ${focus}; }
-QToolBar QToolButton:disabled { color: ${textDisabled}; }
+QToolBar QToolButton:checked { background: ${bgActive}; border-color: ${focus}; color: ${textBright}; }
+QToolBar QToolButton:disabled { background: ${bgWin}; border-color: ${borderDisabled}; color: ${textDisabled}; }
 QToolBar::separator { background: ${borderDim}; width: 1px; height: 1px; margin: 4px 5px; }
 
 QCheckBox, QRadioButton { spacing: 7px; background: transparent; }
 QCheckBox:disabled, QRadioButton:disabled { color: ${textDisabled}; }
 
-/* PBRM Editor unified 14x14 checkbox / radio indicator */
-QCheckBox::indicator, QRadioButton::indicator {
+/* PBRM Editor unified 14x14 checkbox / radio indicator across all widget types */
+QCheckBox::indicator, QGroupBox::indicator,
+QTreeView::indicator, QTreeWidget::indicator,
+QRadioButton::indicator {
     width: 14px;
     height: 14px;
     background: ${checkBg};
     border: 1px solid ${checkBorder};
 }
-QCheckBox::indicator { border-radius: 2px; }
+QCheckBox::indicator, QGroupBox::indicator,
+QTreeView::indicator, QTreeWidget::indicator { border-radius: 2px; }
 QRadioButton::indicator { border-radius: 7px; }
-QCheckBox::indicator:hover, QRadioButton::indicator:hover { border-color: ${focus}; }
-QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+QCheckBox::indicator:hover, QGroupBox::indicator:hover,
+QTreeView::indicator:hover, QTreeWidget::indicator:hover,
+QRadioButton::indicator:hover { border-color: ${focus}; }
+QCheckBox::indicator:disabled, QGroupBox::indicator:disabled,
+QTreeView::indicator:disabled, QTreeWidget::indicator:disabled,
+QRadioButton::indicator:disabled {
     background: ${checkDisabledBg};
     border-color: ${checkDisabledBorder};
 }
-QCheckBox::indicator:checked { background: ${toggle}; border-color: ${toggleBorder}; image: url(:/wnd/check.png); }
-QRadioButton::indicator:checked { background: ${toggle}; border-color: ${toggleBorder}; image: url(:/wnd/radio.png); }
-QCheckBox::indicator:checked:disabled, QRadioButton::indicator:checked:disabled {
+QCheckBox::indicator:checked, QGroupBox::indicator:checked,
+QTreeView::indicator:checked, QTreeWidget::indicator:checked {
+    background: ${toggle};
+    border: 1px solid ${toggleBorder};
+    image: url(:/wnd/check.xpm);
+}
+QTreeView::indicator:indeterminate, QTreeWidget::indicator:indeterminate {
+    background: ${toggleDisabled};
+    border: 1px solid ${focus};
+}
+QRadioButton::indicator:checked { background: ${toggle}; border: 1px solid ${toggleBorder}; image: url(:/wnd/radio.png); }
+QCheckBox::indicator:checked:disabled, QGroupBox::indicator:checked:disabled,
+QTreeView::indicator:checked:disabled, QTreeWidget::indicator:checked:disabled,
+QRadioButton::indicator:checked:disabled {
     background: ${toggleDisabled};
     border-color: ${checkDisabledBorder};
 }

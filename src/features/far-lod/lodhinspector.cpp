@@ -11,7 +11,6 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
-#include <QLocale>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QTreeWidget>
@@ -128,6 +127,14 @@ QString formatMb( qint64 bytes )
 	if ( bytes >= 1024 * 1024 )
 		return QStringLiteral( "%1 MB" ).arg( double( bytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 );
 	return QStringLiteral( "%1 KB" ).arg( double( bytes ) / 1024.0, 0, 'f', 1 );
+}
+
+QString formatInt( qulonglong value )
+{
+	QString s = QString::number( value );
+	for ( int i = s.size() - 3; i > 0; i -= 3 )
+		s.insert( i, QLatin1Char( ',' ) );
+	return s;
 }
 
 QFrame * makeCard( const QString & title, QVBoxLayout *& outBody )
@@ -344,7 +351,6 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 	const QFileInfo fi( filePath );
 	const QString lodhDir = fi.absolutePath();
 	const QString wsLabel = chunk.worldEdid.isEmpty() ? fi.completeBaseName() : chunk.worldEdid;
-	const QLocale loc;
 
 	m_badgeVer->setText( QStringLiteral( "LODH v%1" ).arg( kLodhVersion ) );
 	m_badgeCrc->setText( QStringLiteral( "Dual CRC-32 OK" ) );
@@ -356,9 +362,9 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 	m_valTier->setText( QStringLiteral( "LOD%1 (dim %1)" ).arg( chunk.dim ) );
 	m_valChunk->setText( QStringLiteral( "(%1, %2)" ).arg( chunk.cx ).arg( chunk.cy ) );
 	m_valSize->setText( formatMb( fi.size() ) );
-	m_valVerts->setText( loc.toString( qulonglong( chunk.vertices.size() ) ) );
-	m_valTris->setText( loc.toString( qulonglong( chunk.indices.size() / 3u ) ) );
-	m_valGroups->setText( QString::number( chunk.groups.size() ) );
+	m_valVerts->setText( formatInt( qulonglong( chunk.vertices.size() ) ) );
+	m_valTris->setText( formatInt( qulonglong( chunk.indices.size() / 3u ) ) );
+	m_valGroups->setText( formatInt( qulonglong( chunk.groups.size() ) ) );
 
 	const float wMinX = chunk.aabbMin[0] + chunk.chunkOrigin[0];
 	const float wMinY = chunk.aabbMin[1] + chunk.chunkOrigin[1];
@@ -387,7 +393,7 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 
 		auto * it = new QTreeWidgetItem( m_groupTree );
 		it->setText( 0, label );
-		it->setText( 1, loc.toString( qulonglong( grp.indexCount / 3u ) ) );
+		it->setText( 1, formatInt( qulonglong( grp.indexCount / 3u ) ) );
 		it->setText( 2, QStringLiteral( "%1 u" ).arg( double( grp.boundSphere[3] ), 0, 'f', 0 ) );
 		it->setTextAlignment( 1, Qt::AlignRight | Qt::AlignVCenter );
 		it->setTextAlignment( 2, Qt::AlignRight | Qt::AlignVCenter );

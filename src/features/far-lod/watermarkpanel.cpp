@@ -20,6 +20,7 @@ BSD License - see nifskope.h
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -121,8 +122,12 @@ public:
 		arrow->setAutoRaise( true );
 		arrow->setFixedSize( 16, 16 );
 		arrow->setToolTip( tr( "Show or hide these settings" ) );
+		auto * hdr = wwHeading( title, this );
+		hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+		hdr->setStyleSheet( QStringLiteral(
+			"color: %1; font-weight: 600;" ).arg( wwSkinColor( "accent" ) ) );
 		header->addWidget( arrow, 0 );
-		header->addWidget( wwHeading( title, this ), 1 );
+		header->addWidget( hdr, 1 );
 		v->addLayout( header );
 		bodyWidget = new QWidget( this );
 		bodyWidget->setObjectName( QStringLiteral( "WaterMark" ) + key + QStringLiteral( "Body" ) );
@@ -222,22 +227,52 @@ public:
 		auto * outer = new QVBoxLayout( this );
 		outer->setContentsMargins( 0, 0, 0, 0 );
 		outer->setSpacing( 0 );
-		splitter = new QSplitter( Qt::Vertical, this );
+		auto * sidePanel = new QFrame( this );
+		sidePanel->setObjectName( QStringLiteral( "SidePanel" ) );
+		auto * sideLay = new QVBoxLayout( sidePanel );
+		sideLay->setContentsMargins( 0, 0, 0, 0 );
+		sideLay->setSpacing( 0 );
+		outer->addWidget( sidePanel, 1 );
+
+		splitter = new QSplitter( Qt::Vertical, sidePanel );
 		splitter->setObjectName( QStringLiteral( "WaterMarkSplitter" ) );
 		splitter->setChildrenCollapsible( false );
-		outer->addWidget( splitter, 1 );
+		sideLay->addWidget( splitter, 1 );
 
 		scroll = new QScrollArea( splitter );
 		scroll->setObjectName( QStringLiteral( "WaterMarkSettingsScroll" ) );
 		scroll->setWidgetResizable( true );
 		scroll->setFrameShape( QFrame::NoFrame );
+		scroll->setStyleSheet( QStringLiteral( "QScrollArea#WaterMarkSettingsScroll { background: %1; border: none; }" )
+			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * page = new QWidget( scroll );
 		page->setObjectName( QStringLiteral( "WaterMarkSettingsPage" ) );
+		page->setStyleSheet( QStringLiteral( "QWidget#WaterMarkSettingsPage { background: %1; }" )
+			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
 		layout->setContentsMargins( 6, 6, 6, 6 );
-		layout->setSpacing( 5 );
+		layout->setSpacing( 6 );
 		scroll->setWidget( page );
 		splitter->addWidget( scroll );
+
+		auto makeCard = [layout, page]( const QString & title, QVBoxLayout *& outLay ) -> QFrame * {
+			auto * card = new QFrame( page );
+			card->setObjectName( QStringLiteral( "Card" ) );
+			auto * cl = new QVBoxLayout( card );
+			cl->setContentsMargins( 8, 6, 8, 6 );
+			cl->setSpacing( 5 );
+			if ( !title.isEmpty() ) {
+				auto * hdr = wwHeading( title, card );
+				hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+				hdr->setStyleSheet( QStringLiteral(
+					"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
+					.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
+				cl->addWidget( hdr );
+			}
+			layout->addWidget( card );
+			outLay = cl;
+			return card;
+		};
 
 		struct Form
 		{
@@ -257,14 +292,15 @@ public:
 			f.g = new QGridLayout();
 			f.g->setContentsMargins( indent, 0, 0, 0 );
 			f.g->setHorizontalSpacing( 8 );
-			f.g->setVerticalSpacing( 4 );
+			f.g->setVerticalSpacing( 5 );
 			f.g->setColumnMinimumWidth( 0, labelW - indent );
 			f.g->setColumnStretch( 1, 1 );
 			return f;
 		};
 
 		// ---- Landscape file --------------------------------------------
-		layout->addWidget( wwHeading( tr( "Landscape file" ), page ) );
+		QVBoxLayout * srcCardLay = nullptr;
+		makeCard( tr( "Landscape file" ), srcCardLay );
 		Form src = form( 0 );
 		fileEdit = new QLineEdit( page );
 		fileEdit->setObjectName( QStringLiteral( "WaterMarkFileEdit" ) );
@@ -304,10 +340,11 @@ public:
 			"of water its own colour, which is what the file added." ) );
 		wwMatchFieldStyle( showBox );
 		src.add( page, tr( "Show" ), showBox );
-		layout->addLayout( src.g );
+		srcCardLay->addLayout( src.g );
 
 		// ---- Marking ----------------------------------------------------
-		layout->addWidget( wwHeading( tr( "Marking" ), page ) );
+		QVBoxLayout * mkCardLay = nullptr;
+		makeCard( tr( "Marking" ), mkCardLay );
 		Form mk = form( 0 );
 		toolBox = new QComboBox( page );
 		toolBox->setObjectName( QStringLiteral( "WaterMarkToolBox" ) );
@@ -366,10 +403,11 @@ public:
 			"in the file, and it is stored in the file." ) );
 		wwMakeScrubField( dyeFadeSpin );
 		mk.add( page, tr( "Dye fade" ), dyeFadeSpin );
-		layout->addLayout( mk.g );
+		mkCardLay->addLayout( mk.g );
 
 		// ---- Selected body ----------------------------------------------
-		layout->addWidget( wwHeading( tr( "Selected body" ), page ) );
+		QVBoxLayout * selCardLay = nullptr;
+		makeCard( tr( "Selected body" ), selCardLay );
 		Form sel = form( 0 );
 		classBox = new QComboBox( page );
 		classBox->setObjectName( QStringLiteral( "WaterMarkClassBox" ) );
@@ -425,9 +463,11 @@ public:
 			"but a person." ) );
 		wwMatchFieldStyle( nameEdit );
 		sel.add( page, tr( "Name" ), nameEdit );
-		layout->addLayout( sel.g );
+		selCardLay->addLayout( sel.g );
 
 		// ---- Bake (folds) -------------------------------------------------
+		QVBoxLayout * bakeCardLay = nullptr;
+		makeCard( QString(), bakeCardLay );
 		bakeSection = new MarkSection( tr( "Bake" ), QStringLiteral( "Bake" ), page );
 		{
 			Form bk = form( 18 );
@@ -449,7 +489,7 @@ public:
 			f2.add( bodyW, tr( "Flow samples per cell" ), flowRateBox );
 			bv->addLayout( f2.g );
 		}
-		layout->addWidget( bakeSection );
+		bakeCardLay->addWidget( bakeSection );
 		layout->addStretch( 1 );
 
 		// ---- the canvas, on the splitter --------------------------------
@@ -472,20 +512,29 @@ public:
 			canvas->minimumHeight() } );
 
 		// ---- the summary and the action bar, pinned ---------------------
-		summary = new QLabel( this );
+		auto * footer = new QWidget( sidePanel );
+		footer->setObjectName( QStringLiteral( "WaterMarkFooter" ) );
+		footer->setAttribute( Qt::WA_StyledBackground, true );
+		footer->setStyleSheet( QStringLiteral( "#WaterMarkFooter { background: %1; border-top: 1px solid %2; }" )
+			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
+		auto * fv = new QVBoxLayout( footer );
+		fv->setContentsMargins( 8, 6, 8, 8 );
+		fv->setSpacing( 6 );
+
+		summary = new QLabel( footer );
 		summary->setObjectName( QStringLiteral( "WaterMarkSummary" ) );
 		summary->setWordWrap( true );
-		summary->setContentsMargins( 8, 4, 8, 2 );
-		outer->addWidget( summary, 0 );
+		fv->addWidget( summary, 0 );
 
-		auto * bar = new QWidget( this );
+		auto * bar = new QWidget( footer );
 		bar->setObjectName( QStringLiteral( "WaterMarkActionBar" ) );
 		auto * bh = new QHBoxLayout( bar );
-		bh->setContentsMargins( 8, 2, 8, 8 );
+		bh->setContentsMargins( 0, 0, 0, 0 );
 		bh->setSpacing( 6 );
 		bh->addStretch( 1 );
 		auto * windowButton = new QPushButton( tr( "Water window" ), bar );
 		windowButton->setObjectName( QStringLiteral( "WaterMarkWindowButton" ) );
+		windowButton->setMinimumHeight( 26 );
 		windowButton->setToolTip( tr( "Open the water window: the whole flow map, the curves and every\n"
 			"marking tool, draggable, resizable and full-screen on F11" ) );
 		connect( windowButton, &QPushButton::clicked, this, [this]() {
@@ -498,18 +547,29 @@ public:
 		bh->addWidget( windowButton, 0 );
 		reloadButton = new QPushButton( tr( "Reload" ), bar );
 		reloadButton->setObjectName( QStringLiteral( "WaterMarkReloadButton" ) );
+		reloadButton->setMinimumHeight( 26 );
 		reloadButton->setToolTip( tr( "Read the file again and re-derive the planes from the\n"
 			"strokes it carries, throwing away anything unsaved." ) );
 		solveButton = new QPushButton( tr( "Solve" ), bar );
 		solveButton->setObjectName( QStringLiteral( "WaterMarkSolveButton" ) );
+		solveButton->setMinimumHeight( 26 );
 		solveButton->setToolTip( tr( "Spread the strokes through the bodies they were drawn on" ) );
 		saveButton = new QPushButton( tr( "Save" ), bar );
 		saveButton->setObjectName( QStringLiteral( "WaterMarkSaveButton" ) );
+		saveButton->setMinimumHeight( 26 );
+		saveButton->setStyleSheet( QStringLiteral(
+			"QPushButton#WaterMarkSaveButton { background: #3d6f9f; border: 1px solid #5d92c5; "
+			"border-radius: 2px; color: #ffffff; font-weight: 600; min-height: 26px; padding: 2px 12px; }"
+			"QPushButton#WaterMarkSaveButton:hover { background: #4a82b8; border-color: #77a7d3; }"
+			"QPushButton#WaterMarkSaveButton:pressed { background: #325c84; }"
+			"QPushButton#WaterMarkSaveButton:disabled { background: %1; border-color: %2; color: %3; }" )
+			.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
 		saveButton->setToolTip( tr( "Write the strokes and the planes they derive into the file" ) );
 		bh->addWidget( reloadButton, 0 );
 		bh->addWidget( solveButton, 0 );
 		bh->addWidget( saveButton, 0 );
-		outer->addWidget( bar, 0 );
+		fv->addWidget( bar, 0 );
+		sideLay->addWidget( footer, 0 );
 
 		connect( showBox, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
 			[this]( int i ) { canvas->setPlane( showBox->itemData( i ).toInt() ); } );

@@ -18,6 +18,7 @@
         <file alias="undock">icon/undock.png</file>
         <file alias="check.png">icon/check.png</file>
         <file alias="check@2x.png">icon/check@2x.png</file>
+        <file alias="check.xpm">check.xpm</file>
         <file alias="radio.png">icon/radio.png</file>
         <file alias="radio@2x.png">icon/radio@2x.png</file>
     </qresource>
