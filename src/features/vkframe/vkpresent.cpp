@@ -4660,6 +4660,93 @@ bool viewBegin( int w, int h, int samples, GlProc gp, std::string & why )
 	return true;
 }
 
+struct FrameGpuTimer
+{
+	VkQueryPool pool = VK_NULL_HANDLE;
+	VkCommandBuffer startCmd[kViewSlots] = {};
+	VkFence startFence[kViewSlots] = {};
+	bool startPending[kViewSlots] = {};
+	bool started[kViewSlots] = {};
+	bool pending[kViewSlots] = {};
+	bool broken = false;
+	std::atomic<double> lastMs { -1.0 };
+};
+
+FrameGpuTimer & frameGpuTimer()
+{
+	static FrameGpuTimer s;
+	return s;
+}
+
+bool frameGpuBeginWorker( void * arg, std::string & )
+{
+	const int vs = *static_cast<const int *>( arg );
+	if ( vs < 0 || vs >= kViewSlots )
+		return false;
+	Vk & v = vk();
+	FrameGpuTimer & T = frameGpuTimer();
+	if ( T.broken || !v.dev || !v.pool || v.tsPeriod <= 0.0f
+		|| !v.vkCreateQueryPool || !v.vkCmdResetQueryPool || !v.vkCmdWriteTimestamp || !v.vkGetQueryPoolResults )
+		return false;
+	if ( !T.pool ) {
+		VkQueryPoolCreateInfo qi { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+		qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		qi.queryCount = std::uint32_t( kViewSlots * 2 );
+		if ( v.vkCreateQueryPool( v.dev, &qi, nullptr, &T.pool ) != VK_SUCCESS ) {
+			T.broken = true;
+			return false;
+		}
+		VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+		cai.commandPool = v.pool;
+		cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cai.commandBufferCount = std::uint32_t( kViewSlots );
+		if ( v.vkAllocateCommandBuffers( v.dev, &cai, T.startCmd ) != VK_SUCCESS ) {
+			T.broken = true;
+			return false;
+		}
+		VkFenceCreateInfo fci { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+		for ( int i = 0; i < kViewSlots; i++ ) {
+			if ( v.vkCreateFence( v.dev, &fci, nullptr, &T.startFence[i] ) != VK_SUCCESS ) {
+				T.broken = true;
+				return false;
+			}
+		}
+	}
+	if ( T.startPending[vs] ) {
+		v.vkWaitForFences( v.dev, 1, &T.startFence[vs], VK_TRUE, 1000000000ull );
+		v.vkResetFences( v.dev, 1, &T.startFence[vs] );
+		T.startPending[vs] = false;
+	}
+	if ( T.pending[vs] ) {
+		std::uint64_t t[2] = {};
+		if ( v.vkGetQueryPoolResults( v.dev, T.pool, std::uint32_t( vs * 2 ), 2, sizeof( t ), t, sizeof( t[0] ),
+				VK_QUERY_RESULT_64_BIT ) == VK_SUCCESS && t[1] >= t[0] ) {
+			const double ms = double( t[1] - t[0] ) * double( v.tsPeriod ) * 1e-6;
+			if ( ms >= 0.0 && ms < 10000.0 )
+				T.lastMs.store( ms, std::memory_order_relaxed );
+		}
+		T.pending[vs] = false;
+	}
+	VkCommandBuffer cmd = T.startCmd[vs];
+	v.vkResetCommandBuffer( cmd, 0 );
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if ( v.vkBeginCommandBuffer( cmd, &bi ) != VK_SUCCESS )
+		return false;
+	v.vkCmdResetQueryPool( cmd, T.pool, std::uint32_t( vs * 2 ), 2 );
+	v.vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, T.pool, std::uint32_t( vs * 2 ) );
+	if ( v.vkEndCommandBuffer( cmd ) != VK_SUCCESS )
+		return false;
+	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cmd;
+	if ( v.vkQueueSubmit( v.queue, 1, &si, T.startFence[vs] ) != VK_SUCCESS )
+		return false;
+	T.startPending[vs] = true;
+	T.started[vs] = true;
+	return true;
+}
+
 bool viewBeginNative( int w, int h, int samples, std::string & why )
 {
 	View & V = view();
@@ -4703,7 +4790,17 @@ bool viewBeginNative( int w, int h, int samples, std::string & why )
 	s.resolved = false;
 	V.cur = vs;
 	V.lastSlot = vs;
+	if ( vk().tsPeriod > 0.0f && !frameGpuTimer().broken ) {
+		int slotArg = vs;
+		std::string tsWhy;
+		onWorker( frameGpuBeginWorker, &slotArg, tsWhy );
+	}
 	return true;
+}
+
+double lastFrameGpuMs()
+{
+	return frameGpuTimer().lastMs.load( std::memory_order_relaxed );
 }
 
 bool viewIsNative()
@@ -4980,6 +5077,13 @@ void viewDrop()
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
+	{
+		FrameGpuTimer & T = frameGpuTimer();
+		for ( int i = 0; i < kViewSlots; i++ ) {
+			T.started[i] = false;
+			T.pending[i] = false;
+		}
+	}
 	dropView( !V.native && gl().ok && V.glCtx == gl().ctx );
 }
 
@@ -12032,6 +12136,14 @@ bool vkPart( int k, int w, int h, int vs, std::string & why, bool & rebuild, WwV
 	p.oldLayout = at;
 	p.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &p );
+	{
+		WwVkPresent::FrameGpuTimer & T = WwVkPresent::frameGpuTimer();
+		if ( vs >= 0 && vs < kViewSlots && T.pool && T.started[vs] && v.vkCmdWriteTimestamp ) {
+			v.vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, T.pool, std::uint32_t( vs * 2 + 1 ) );
+			T.started[vs] = false;
+			T.pending[vs] = true;
+		}
+	}
 	v.vkEndCommandBuffer( cmd );
 	const VkSemaphore waits[2] = { s.acquired, s.glDone };
 	si.waitSemaphoreCount = s.glWaited ? 1 : 2;  // build 91: GL's frame seen done on the CPU: the image's wait only

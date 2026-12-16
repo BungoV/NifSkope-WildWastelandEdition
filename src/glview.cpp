@@ -204,6 +204,7 @@ private:
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #ifdef near
 #undef near
 #endif
@@ -4612,13 +4613,34 @@ void GLView::paintGL()
 				fm.win.start();
 			fm.frames++;
 			fm.cpuMs += double( wwPureClock.nsecsElapsed() ) * 1.0e-6;
+			const double vkGpu = WwVkPresent::lastFrameGpuMs();
+			if ( vkGpu >= 0.0 ) {
+				fm.gpuMs += vkGpu;
+				fm.gpuN++;
+			}
 			const qint64 ms = fm.win.elapsed();
 			if ( ms >= 500 ) {
-				fm.line = QStringLiteral( "%1 fps   %2 ms CPU   vk-pure" )
+				QString ramStr;
+#ifdef Q_OS_WIN
+				PROCESS_MEMORY_COUNTERS pmc {};
+				if ( GetProcessMemoryInfo( GetCurrentProcess(), &pmc, sizeof( pmc ) ) ) {
+					const double mb = double( pmc.WorkingSetSize ) / ( 1024.0 * 1024.0 );
+					ramStr = ( mb >= 1024.0 )
+						? QStringLiteral( "   %1 GB RAM" ).arg( mb / 1024.0, 0, 'f', 2 )
+						: QStringLiteral( "   %1 MB RAM" ).arg( std::llround( mb ) );
+				}
+#endif
+				const QString gpuStr = fm.gpuN > 0
+					? QStringLiteral( "   %1 ms GPU" ).arg( fm.gpuMs / double( fm.gpuN ), 0, 'f', 2 )
+					: QString();
+				fm.line = QStringLiteral( "%1 fps   %2 ms CPU%3%4   vk-pure" )
 					.arg( double( fm.frames ) * 1000.0 / double( ms ), 0, 'f', 1 )
-					.arg( fm.cpuMs / double( fm.frames ), 0, 'f', 2 );
+					.arg( fm.cpuMs / double( fm.frames ), 0, 'f', 2 )
+					.arg( gpuStr, ramStr );
 				fm.frames = 0;
 				fm.cpuMs = 0.0;
+				fm.gpuMs = 0.0;
+				fm.gpuN = 0;
 				fm.win.restart();
 			}
 			fpsLine = fm.line.isEmpty() ? QStringLiteral( "-- fps" ) : fm.line;

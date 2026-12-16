@@ -25908,43 +25908,22 @@ void NifSkope::initDockWidgets()
 
 		shadeMenu->addSeparator();
 		shadeMenu->addSection( tr( "Material Workflow" ) );
-		QActionGroup * workflowGrp = new QActionGroup( shadeMenu );
-		workflowGrp->setExclusive( true );
-		// Three exclusive lighting modes. Only the program choice changes between
-		// them, so switching needs a repaint, not a scene rebuild.
-		struct LightingModeDef { int mode; QString name; QString tip; };
-		const LightingModeDef lightingModes[] = {
-			{ PbrmModeLegacy, tr( "Legacy" ),
-			  tr( "Render only spec/gloss lighting. A resolved .pbrm is ignored." ) },
-			{ PbrmModePBR, tr( "PBR" ),
-			  tr( "PBR lighting wherever a .pbrm is available. Legacy materials (every vanilla "
-			      "material) draw with the legacy spec/gloss lighting, exactly as in Legacy." ) },
-			{ PbrmModeLegacyAndPBR, tr( "Legacy and PBR" ),
-			  tr( "Render both: PBR wherever a .pbrm is available, spec/gloss everywhere else. "
-			      "PBR always overrides a legacy material when one is available." ) },
-		};
-		// Q9: the DISPLAY DEFAULT is Legacy and PBR -- a shape a .pbrm serves renders PBR, every other shape
-		// spec/gloss.
-		const int activeMode = PbrmModeLegacyAndPBR;
-		setPbrmMode( activeMode );
-		for ( const LightingModeDef & def : lightingModes ) {
-			QAction * a = shadeMenu->addAction( def.mode == PbrmModeLegacy ? ui->aSpecular->icon() : QIcon(),
-				def.name );
-			a->setCheckable( true );
-			a->setChecked( def.mode == activeMode );
-			a->setToolTip( def.tip );
-			workflowGrp->addAction( a );
-			const int mode = def.mode;
-			connect( a, &QAction::triggered, this, [this, mode]( bool on ) {
-				if ( !on )
-					return;		// exclusive group: only act on the one switched ON
-				QSettings settings;
-				settings.setValue( QStringLiteral( "Settings/Render/PBRM Mode" ), mode );
-				setPbrmMode( mode );
-				if ( ogl )
-					ogl->update();
-			} );
-		}
+		// Default rendered view renders both Legacy and PBRM materials simultaneously;
+		// provide a single toggle to disable PBRM when legacy-only rendering is desired.
+		setPbrmMode( PbrmModeLegacyAndPBR );
+		QAction * pbrmEnable = shadeMenu->addAction( tr( "Show PBRM Materials" ) );
+		pbrmEnable->setCheckable( true );
+		pbrmEnable->setChecked( true );
+		pbrmEnable->setToolTip( tr( "Render PBRM (.pbrm) materials alongside legacy spec/gloss materials. "
+			"Uncheck to disable PBRM and force legacy spec/gloss rendering." ) );
+		connect( pbrmEnable, &QAction::toggled, this, [this]( bool on ) {
+			const int mode = on ? int( PbrmModeLegacyAndPBR ) : int( PbrmModeLegacy );
+			QSettings settings;
+			settings.setValue( QStringLiteral( "Settings/Render/PBRM Mode" ), mode );
+			setPbrmMode( mode );
+			if ( ogl )
+				ogl->update();
+		} );
 		shadeMenu->addSeparator();
 
 		// Same-name .pbrm discovery. NOT part of the workflow radio group: it is
@@ -27637,6 +27616,7 @@ void NifSkope::initMenu()
 							{ "LodgenNativeLadderCheck", "nativeLadder", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenNativeOccludersCheck", "nativeOccluders", nullptr,
 								"no occluder box is found on this chunk -- the command line own --native-no-occluders moves only the ledger here (measured 2026-09-12); tests/features/far-lod/lodgen_native.sh reads it", nullptr, nullptr, nullptr, nullptr, "1" },
+							{ "LodgenNativeModeBox", "nativeMode", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "1" },
 							{ "LodgenKeepBtoCheck", "keepBto", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "0" },
 							{ "LodgenMergeCheck", "merge", nullptr,
 								"hidden under the FO4 Community Shaders target this gate arms, and a hidden row reads as its default by design; the stock-engine target is where it reaches the bake", nullptr, nullptr, nullptr, nullptr, "1" },

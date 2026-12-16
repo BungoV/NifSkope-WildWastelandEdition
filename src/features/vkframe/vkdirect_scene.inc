@@ -795,7 +795,7 @@ int pickDirectTwin( const Shape * sh )
 	const BSShaderLightingProperty * sp = sh->wwShaderLighting();
 	if ( !sp )
 		return 15;
-	if ( sp->pbrmValid )
+	if ( sp->pbrmValid && pbrmMode() != PbrmModeLegacy )
 		return 4;
 	if ( dynamic_cast<const BSEffectShaderProperty *>( sp ) != nullptr )
 		return 16;

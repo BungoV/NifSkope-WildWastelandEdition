@@ -101,7 +101,8 @@ bool pbrmNormaliseMaterialPath( const QString & authored, const QStringList & wa
 	}
 	if ( !extOk )
 		return refuse( QStringLiteral( "material path is not a %1" ).arg( wantExt.join( QLatin1Char( '/' ) ) ) );
-	if ( !p.startsWith( QLatin1String( "materials\\" ), Qt::CaseInsensitive ) )
+	if ( !p.startsWith( QLatin1String( "materials\\" ), Qt::CaseInsensitive )
+		&& !p.startsWith( QLatin1String( "fo4cslod\\" ), Qt::CaseInsensitive ) )
 		p.prepend( QLatin1String( "Materials\\" ) );
 	out = p;
 	return true;

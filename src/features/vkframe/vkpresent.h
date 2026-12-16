@@ -79,6 +79,8 @@ bool presentNative( void * hwnd, int w, int h, bool vsync, std::string & why );
 bool viewIsNative();
 int viewSamples();
 bool viewSize( int & w, int & h );
+//! Pure-Vulkan full-frame GPU time in ms from VK_QUERY_TYPE_TIMESTAMP (< 0 if unavailable)
+double lastFrameGpuMs();
 //! the FBO the view is drawn into this frame (0: the back buffer or pure-Vulkan native view)
 unsigned viewFbo();
 //! a view drawn but not presented (present() failed early): GL resolves it into the back buffer for GL's swap

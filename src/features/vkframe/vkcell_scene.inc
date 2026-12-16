@@ -679,7 +679,7 @@ int pickCellTwin( const Shape * sh, bool csmOn )
 	const BSShaderLightingProperty * sp = sh->wwShaderLighting();
 	if ( !sp )
 		return 15;
-	if ( sp->pbrmValid )
+	if ( sp->pbrmValid && pbrmMode() != PbrmModeLegacy )
 		return csmOn ? 6 : 5;
 	if ( dynamic_cast<const BSEffectShaderProperty *>( sp ) != nullptr ) {
 		const bool isDecal = sh->wwSurfaceDecal();
