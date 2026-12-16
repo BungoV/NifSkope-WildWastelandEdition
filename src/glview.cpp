@@ -4744,10 +4744,10 @@ void GLView::paintGL()
 					const QFontMetricsF fm( f );
 					const qreal pw = fm.horizontalAdvance( fpsLine ) + 14.0;
 					const QRectF pr( 8.0, 8.0, pw, 20.0 );
-					painter.setBrush( QColor( 20, 21, 23, 185 ) );
-					painter.setPen( QPen( QColor( 68, 72, 80, 220 ), 1.0 ) );
-					painter.drawRoundedRect( pr, 3.0, 3.0 );
-					painter.setPen( QColor( 214, 217, 223 ) );
+					painter.setPen( Qt::NoPen );
+					painter.setBrush( QColor( 18, 20, 24, 155 ) );
+					painter.drawRoundedRect( pr, 4.0, 4.0 );
+					painter.setPen( QColor( 195, 210, 228, 215 ) );
 					painter.drawText( pr, Qt::AlignCenter, fpsLine );
 				}
 				if ( model && showCursor )
@@ -5687,10 +5687,10 @@ void GLView::paintGL()
 			const QFontMetricsF fm( f );
 			const qreal pw = fm.horizontalAdvance( fpsLine ) + 14.0;
 			const QRectF pr( 8.0, 8.0, pw, 20.0 );
-			painter.setBrush( QColor( 20, 21, 23, 185 ) );
-			painter.setPen( QPen( QColor( 68, 72, 80, 220 ), 1.0 ) );
-			painter.drawRoundedRect( pr, 3.0, 3.0 );
-			painter.setPen( QColor( 214, 217, 223 ) );
+			painter.setPen( Qt::NoPen );
+			painter.setBrush( QColor( 18, 20, 24, 155 ) );
+			painter.drawRoundedRect( pr, 4.0, 4.0 );
+			painter.setPen( QColor( 195, 210, 228, 215 ) );
 			painter.drawText( pr, Qt::AlignCenter, fpsLine );
 		}
 		if ( !passTimeLines.isEmpty() ) {	// top right, one pass a line (CPU / GPU ms)

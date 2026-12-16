@@ -30291,28 +30291,25 @@ void NifSkope::restoreUi()
 				tb->setFixedHeight( 24 );
 				tb->setStyleSheet( QStringLiteral(
 					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; spacing: 2px; }"
-					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 32); }" ) );
+					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 28); }" ) );
 				tb->setAttribute( Qt::WA_TranslucentBackground, true );
 				tb->setAttribute( Qt::WA_NoSystemBackground, true );
 				tb->setAutoFillBackground( false );
-				tb->setStyleSheet( QStringLiteral(
-					"QToolBar { background: rgba(32, 34, 38, 215); border: 1px solid %1; border-radius: 5px; padding: 1px 4px; margin: 0px; spacing: 2px; }"
-					"QToolBar::separator { width: 1px; height: 14px; margin: 3px 2px; background: rgba(255, 255, 255, 28); }" )
-					.arg( wwSkinColor( "borderPanel" ) ) );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
+					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
+						continue;
 					btn->setFixedHeight( 20 );
 					btn->setStyleSheet( vpBtnQss );
 				}
 				for ( QComboBox * cb : tb->findChildren<QComboBox *>() ) {
 					cb->setFixedHeight( 20 );
 				}
-				tb->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
+				tb->setSizePolicy( tb == ui->tMode ? QSizePolicy::Preferred : QSizePolicy::Expanding, QSizePolicy::Fixed );
 				tb->setMinimumWidth( 0 );
 				tb->show();
 			}
 			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
-			headerRow->addStretch( 1 );
-			headerRow->addWidget( ui->tRender, 0, Qt::AlignVCenter );
+			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
 		}
 		if ( !viewportHeader->property( "wwFloatingOverlay" ).toBool() ) {
 			viewportHeader->setProperty( "wwFloatingOverlay", true );
