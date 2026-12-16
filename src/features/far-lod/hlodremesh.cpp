@@ -486,7 +486,8 @@ struct TriBvh
 		bool outward = false, bool * outBakeOnlyHit = nullptr,
 		int wantCluster = -1, quint64 wantXesp = 0ULL, bool * outIsoHit = nullptr,
 		int * outBlendTri = nullptr, float * outBlendU = nullptr, float * outBlendV = nullptr,
-		float * outBlendAlpha = nullptr ) const
+		float * outBlendAlpha = nullptr,
+		bool strictFrontFace = false, quint64 * outFrontRej = nullptr ) const
 	{
 		if ( outDecalPrio ) *outDecalPrio = false;
 		if ( outBakeOnlyHit ) *outBakeOnlyHit = false;
@@ -526,6 +527,12 @@ struct TriBvh
 					float t, u, v;
 					if ( !rayTri( o, d, curMaxT, tr, t, u, v ) )
 						continue;
+					// Wave 153: Marmoset Strict Front-Face Ray-Hit Rejection — reject opposing back-faces inside
+					// BVH traversal on direct tight-cage passes so behind-dish truss pipes / back walls never win!
+					if ( strictFrontFace && tr.category != 3 && Vector3::dotproduct( tr.faceN, shellN ) < 0.05f ) {
+						if ( outFrontRej ) ( *outFrontRej )++;
+						continue;
+					}
 					// Wave 137 + 145B: Alpha-cutout pass-through + Porter-Duff translucent overlay capture
 					if ( mats && tr.matId >= 0 && size_t( tr.matId ) < mats->size() ) {
 						const SrcMaterial & sm = (*mats)[size_t( tr.matId )];
@@ -2293,13 +2300,13 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 	// Save original surface voxels so Stage 1c NEVER erases real wall/window/step voxels!
 	const std::vector<quint8> origSurf = grid;
 
-	// Wave 116C Stage 1a: 6-Direction Ray-Enclosure Solid Interior Fill (O(totalVox) prefix scan).
-	// Any voxel with solid above (+Z) AND solid in >= 3 of the 4 horizontal rays (+/-X, +/-Y) — or
-	// all 4 horizontal rays — is strictly interior! Seals wide open doorways, broken windows, and
-	// open building bottoms without bridging exterior porches or alleys.
+	// Wave 116C + 151D Stage 1a: 6-Direction Ray-Enclosure Solid Interior Fill (O(totalVox) prefix scan).
+	// A voxel is strictly interior when enclosed from above (+Z, bit 0) AND >= 3 of 4 horizontal rays (+/-X, +/-Y),
+	// OR enclosed by BOTH roof (+Z, bit 0) AND floor (-Z, bit 5) plus >= 2 horizontal rays (seals open double-doorway
+	// rooms like IndFreeRoomCorInDbDoorR01 without ever capping open-sky 4-walled pits/quarries/courtyards!).
 	if ( enableRayFill ) {
 		std::vector<quint8> rayMask( totalVox, 0 );
-		// bit 0: +Z, bit 1: -X, bit 2: +X, bit 3: -Y, bit 4: +Y
+		// bit 0: +Z, bit 1: -X, bit 2: +X, bit 3: -Y, bit 4: +Y, bit 5: -Z
 		for ( int y = 1; y < ny - 1; y++ ) {
 			for ( int x = 1; x < nx - 1; x++ ) {
 				bool seen = false;
@@ -2307,6 +2314,12 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 					const size_t idx = vid( x, y, z );
 					if ( grid[idx] ) seen = true;
 					else if ( seen ) rayMask[idx] |= 1U;
+				}
+				seen = false;
+				for ( int z = 1; z < nz - 1; z++ ) {
+					const size_t idx = vid( x, y, z );
+					if ( grid[idx] ) seen = true;
+					else if ( seen ) rayMask[idx] |= 32U;
 				}
 			}
 		}
@@ -2349,7 +2362,7 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 			const quint8 m = rayMask[i];
 			const int h = int( ( m >> 1 ) & 1U ) + int( ( m >> 2 ) & 1U )
 				+ int( ( m >> 3 ) & 1U ) + int( ( m >> 4 ) & 1U );
-			if ( ( ( m & 1U ) && h >= 3 ) || h == 4 ) {
+			if ( ( ( m & 1U ) && h >= 3 ) || ( ( m & 1U ) && ( m & 32U ) && h >= 2 ) ) {
 				grid[i] = 1;
 				filled++;
 			}
@@ -3967,14 +3980,16 @@ static quint64 coplanarEdgeFlip( ShellMesh & m, int maxIters = 2 )
 	return totalFlips;
 }
 
-// Wave 90/95: split vertices across >40-deg creases so area-weighted normals never average across
-// sharp ridges / 90-deg corners (shared by the cardinal and xatlas UV paths).
-static void splitCreaseVertices( ShellMesh & m )
+// Wave 90/95 + 151D: split vertices across sharp creases (>40-deg for Arch/Prop, >70-deg for organic Rock mounds)
+// so area-weighted normals stay crisp on architectural corners and smooth on dirt/rock mounds.
+static void splitCreaseVertices( ShellMesh & m, const std::vector<quint8> * triCat = nullptr,
+	std::vector<quint8> * outSmoothRockVert = nullptr )
 {
 	const size_t curNv = m.pos.size();
 	const size_t curNt = m.idx.size() / 3;
 	const bool hasAo = ( m.ao.size() == curNv );
 	const bool hasCageNrm = ( m.cageNrm.size() == curNv );
+	const bool haveCat = ( triCat && triCat->size() == curNt );
 	std::vector<Vector3> fN( curNt );
 	std::vector<std::vector<int>> vTris( curNv );
 	for ( size_t t = 0; t < curNt; t++ ) {
@@ -3987,11 +4002,29 @@ static void splitCreaseVertices( ShellMesh & m )
 		vTris[i1].push_back( int( t ) );
 		vTris[i2].push_back( int( t ) );
 	}
-	constexpr float kCosCrease = 0.766f; // ~40 deg
+	if ( outSmoothRockVert )
+		outSmoothRockVert->assign( curNv, 0 );
+	constexpr float kCosCreaseArch = 0.766f; // ~40 deg
+	constexpr float kCosCreaseRock = 0.342f; // ~70 deg for organic dirt/rock mounds
 	for ( size_t v = 0; v < curNv; v++ ) {
 		const auto & vt = vTris[v];
 		const size_t deg = vt.size();
-		if ( deg <= 1 ) continue;
+		if ( deg == 0 ) continue;
+		bool allRock = haveCat;
+		if ( allRock ) {
+			for ( int ti : vt ) {
+				if ( (*triCat)[size_t( ti )] != 1 ) {
+					allRock = false;
+					break;
+				}
+			}
+		}
+		if ( deg <= 1 ) {
+			if ( outSmoothRockVert && allRock )
+				(*outSmoothRockVert)[v] = 1;
+			continue;
+		}
+		const float cosCrease = allRock ? kCosCreaseRock : kCosCreaseArch;
 		std::vector<int> grp( deg, -1 );
 		int nGrp = 0;
 		for ( size_t i = 0; i < deg; i++ ) {
@@ -4002,14 +4035,18 @@ static void splitCreaseVertices( ShellMesh & m )
 			for ( size_t h = 0; h < qg.size(); h++ ) {
 				const Vector3 & na = fN[size_t( vt[qg[h]] )];
 				for ( size_t j = 0; j < deg; j++ ) {
-					if ( grp[j] < 0 && Vector3::dotproduct( na, fN[size_t( vt[j] )] ) >= kCosCrease ) {
+					if ( grp[j] < 0 && Vector3::dotproduct( na, fN[size_t( vt[j] )] ) >= cosCrease ) {
 						grp[j] = g;
 						qg.push_back( j );
 					}
 				}
 			}
 		}
-		if ( nGrp <= 1 ) continue;
+		if ( nGrp <= 1 ) {
+			if ( outSmoothRockVert && allRock )
+				(*outSmoothRockVert)[v] = 1;
+			continue;
+		}
 		std::vector<unsigned int> newIdxForGrp( static_cast<size_t>( nGrp ), static_cast<unsigned int>( v ) );
 		for ( int g = 1; g < nGrp; g++ ) {
 			newIdxForGrp[size_t( g )] = unsigned( m.pos.size() );
@@ -4017,6 +4054,7 @@ static void splitCreaseVertices( ShellMesh & m )
 			m.uv.push_back( m.uv[v] );
 			if ( hasAo ) m.ao.push_back( m.ao[v] );
 			if ( hasCageNrm ) m.cageNrm.push_back( m.cageNrm[v] );
+			if ( outSmoothRockVert ) outSmoothRockVert->push_back( 0 );
 		}
 		for ( size_t i = 0; i < deg; i++ ) {
 			if ( grp[i] == 0 ) continue;
@@ -4327,7 +4365,9 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 	float baseVox = 24.0f,
 	std::vector<quint64> * ioTriXesp = nullptr,
 	std::vector<int> * ioTriSrcCluster = nullptr,
-	const std::vector<float> * activeClusterUvBoost = nullptr )
+	const std::vector<float> * activeClusterUvBoost = nullptr,
+	const std::vector<quint8> * activeClusterHeroProp = nullptr,
+	const std::vector<quint8> * activeClusterDirect = nullptr )
 {
 	const size_t nt = m.idx.size() / 3;
 	if ( nt == 0 ) { outCharts = 0; outFillPct = 0.0f; outTexelWorldSize = 16.0f; return true; }
@@ -4360,14 +4400,24 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 		// Wave 124B: route ONLY true -Z underside bottom-caps (dir == 5) to sharedUnderside.
 		// Vertical wall/skirt triangles (dir 0..3) stay in their owning facade chart with Z clamped
 		// to terrainZ so exposed foundation skirts seamlessly continue the wall's bottom brick/stone row!
-		// Wave 122 Lever A: non-Arch (Rock/Prop) clusters project all non-underside faces onto
-		// 1 seamless +Z top-down chart (5 charts/cluster -> 1, zero seams on boulders/rubble!).
-		if ( useClusterFacades && best != 5 && activeClusterCats ) {
+		// Wave 122 Lever A + 151D: non-Arch (Rock/Prop) clusters project all non-underside faces onto
+		// 1 seamless +Z top-down chart; for Rock (cat == 1), tighten underside cut to fn[2] < -0.75f
+		// so steep boulder/mound flanks stay smoothly welded in the dome chart! Standalone Hero Props
+		// (SatelliteDish02, Vertibirds, water towers) keep 5-cardinal faces (remapping -Z -> +Z) so
+		// elevated undersides stay in their own conformal xatlas BuildingTile instead of sharedUnderside!
+		if ( useClusterFacades && activeClusterCats ) {
 			const int cid = (*triClusterId)[t];
-			if ( cid >= 0 && size_t( cid ) < activeClusterCats->size()
-				&& (*activeClusterCats)[size_t( cid )] != 0 )
-			{
-				best = 4;
+			if ( cid >= 0 && size_t( cid ) < activeClusterCats->size() ) {
+				const quint8 cat = (*activeClusterCats)[size_t( cid )];
+				const bool isHeroProp = ( activeClusterHeroProp && size_t( cid ) < activeClusterHeroProp->size()
+					&& (*activeClusterHeroProp)[size_t( cid )] != 0 );
+				if ( cat == 1 ) {
+					best = ( fn[2] < -0.75f ) ? 5 : 4;
+				} else if ( isHeroProp ) {
+					if ( best == 5 ) best = 4;
+				} else if ( cat != 0 && best != 5 ) {
+					best = 4;
+				}
 			}
 		}
 		triDir[t] = best;
@@ -4718,9 +4768,6 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				Chart & ch = charts[ci];
 				if ( ch.fixedTiny || ch.tris.empty() )
 					continue;
-				const Vector3 & dirN = kDirs[qBound( 0, ch.dir, 5 )];
-				const Vector3 & axU = ch.axisU;
-				const Vector3 & axV = ch.axisV;
 				const size_t nct = ch.tris.size();
 				const size_t maxProbes = std::min<size_t>( 6, nct );
 				int openRays = 0, totalRays = 0;
@@ -4728,25 +4775,38 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 					const int ti = ch.tris[( pIdx * nct ) / maxProbes];
 					const SrcTri & st = shellBvh.tris[size_t( ti )];
 					const Vector3 & fn = triNrm[size_t( ti )];
-					const Vector3 o = st.centroid + fn * 8.0f;
+					// Wave 151D: cast visibility hemisphere around the probe's actual face normal fn from +2u
+					// (not cardinal dirN from +8u) so concave dishes/alcoves aren't falsely marked 100% occluded!
+					const Vector3 upRef = ( std::fabs( fn[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+					Vector3 fU = Vector3::crossproduct( upRef, fn );
+					const float fUl = fU.length();
+					if ( fUl > 1e-6f ) fU *= ( 1.0f / fUl );
+					else fU = Vector3( 1, 0, 0 );
+					const Vector3 fV = Vector3::crossproduct( fn, fU );
+					const Vector3 o = st.centroid + fn * 2.0f;
 					for ( int r = 0; r < kVisRays; r++ ) {
 						const Vector3 & hd = visHemi[r];
-						const Vector3 d = axU * hd[0] + axV * hd[1] + dirN * hd[2];
+						const Vector3 d = fU * hd[0] + fV * hd[1] + fn * hd[2];
 						totalRays++;
-						if ( !shellBvh.intersectAnyHit( o, d, 4.0f, 8192.0f ) )
+						if ( !shellBvh.intersectAnyHit( o, d, 1.0f, 8192.0f ) )
 							openRays++;
 					}
 				}
 				const float visScore = ( totalRays > 0 ) ? ( float( openRays ) / float( totalRays ) ) : 1.0f;
 				sv += double( visScore );
 				cv++;
-				if ( visScore <= 0.0f && ch.dir != 4 ) {
+				// Wave 151D: never collapse non-trivial charts (>= 8 tris or non-zero world area) to fixedTiny (1 fp16 texel!)
+				const bool canCollapseTiny = ( ch.tris.size() < 8 && ( ch.wWorld * ch.hWorld ) <= 0.0f );
+				if ( visScore <= 0.0f && ch.dir != 4 && canCollapseTiny ) {
 					ch.fixedTiny = true;
 					ch.packWeight = 0.0f;
 					oc++;
+				} else if ( visScore <= 0.0f && ch.dir != 4 ) {
+					ch.packWeight = 0.25f;
+					oc++;
 				} else {
 					const float areaW = qBound( 0.15f, 0.15f + 0.85f * std::sqrt( visScore ), 1.0f );
-					ch.packWeight = std::sqrt( areaW );
+					ch.packWeight = std::max( 0.25f, std::sqrt( areaW ) );
 				}
 			}
 			sumVis[tid] = sv;
@@ -4787,11 +4847,13 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				if ( cid >= 0 && size_t( cid ) < activeClusterCats->size()
 					&& (*activeClusterCats)[size_t( cid )] != 0 )
 				{
+					const bool isHeroProp = ( activeClusterHeroProp && size_t( cid ) < activeClusterHeroProp->size()
+						&& (*activeClusterHeroProp)[size_t( cid )] != 0 );
 					const float boost = ( activeClusterUvBoost && size_t( cid ) < activeClusterUvBoost->size() )
 						? (*activeClusterUvBoost)[size_t( cid )] : 1.0f;
 					if ( boost > 1.001f )
 						ch.packWeight *= std::min( 1.50f, 0.72f * boost );
-					else
+					else if ( !isHeroProp )
 						ch.packWeight *= 0.65f;
 				}
 			}
@@ -4968,6 +5030,7 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 		int chartCount = 0;
 		quint64 xespKey = 0;
 		int srcCluster = -1;
+		quint8 cat = 0;
 		double usedPix = 0.0;
 		std::vector<unsigned int> srcVert;
 		std::vector<Vector2> uv;
@@ -4991,6 +5054,9 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 			double worldArea = 1.0;
 			double surfArea = 0.0; // Wave 133: true 3D triangle surface area (prevents thin strips grabbing 512 tiles!)
 			bool isArch = true;
+			bool isHeroProp = false;
+			bool isDirect = false;
+			quint8 cat = 0;
 			bool fixedTiny = false;
 			bool rect2x1 = false; // 2:1 horizontal Po2 tile (tileW = 2*tileH) for wide/tall buildings
 			int tileW = 16, tileH = 16;
@@ -5018,8 +5084,15 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 			const bool isSharedProtoTile = ( activeClusterUvBoost && cid >= 0
 				&& size_t( cid ) < activeClusterUvBoost->size()
 				&& (*activeClusterUvBoost)[size_t( cid )] > 1.001f );
-			const bool isArch = ( !activeClusterCats || cid < 0 || size_t( cid ) >= activeClusterCats->size()
-				|| (*activeClusterCats)[size_t( cid )] == 0 ) || isSharedProtoTile;
+			const bool isHeroPropTile = ( activeClusterHeroProp && cid >= 0
+				&& size_t( cid ) < activeClusterHeroProp->size()
+				&& (*activeClusterHeroProp)[size_t( cid )] != 0 );
+			const bool isDirectTile = ( activeClusterDirect && cid >= 0
+				&& size_t( cid ) < activeClusterDirect->size()
+				&& (*activeClusterDirect)[size_t( cid )] != 0 );
+			const quint8 tileCat = ( activeClusterCats && cid >= 0 && size_t( cid ) < activeClusterCats->size() )
+				? (*activeClusterCats)[size_t( cid )] : 0;
+			const bool isArch = ( tileCat == 0 ) || isSharedProtoTile || isHeroPropTile;
 			const double wa = double( ch.wWorld ) * double( ch.hWorld );
 			double sa = 0.0;
 			for ( int t : ch.tris )
@@ -5041,6 +5114,9 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				cidToTile.insert( cid, tid );
 				BuildingTile bt;
 				bt.isArch = true;
+				bt.isHeroProp = isHeroPropTile;
+				bt.isDirect = isDirectTile;
+				bt.cat = tileCat;
 				bt.needArea = 0.0;
 				bt.worldArea = 0.0;
 				bt.surfArea = 0.0;
@@ -5372,7 +5448,7 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				std::atomic<int> xaRectTilesAtomic{ 0 };
 				auto xaWorker = [&]() {
 					auto runXaSubTile = [&]( const std::vector<int> & subTris, int subTx, int subTy, int subS,
-						TileXatlasResult & outRes ) -> bool
+						bool isRock, bool isDirect, bool noPcaSlice, TileXatlasResult & outRes ) -> bool
 					{
 						if ( subTris.size() < 4 || subS < 32 )
 							return false;
@@ -5381,11 +5457,12 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 						const int subMargin = ( atlasW >= 4096 ) ? 2 : ( subS >= 128 ? 2 : 1 );
 						const int subInner = std::max( 4, subS - 2 * subMargin );
 
-						// Wave 130: Mid-strip 3D PCA slicing for ultra-long >= 3.5:1 bridges/highways before xatlas!
+						// Wave 130 + 151D: Mid-strip 3D PCA slicing for ultra-long >= 3.5:1 bridges/highways
+						// (disabled on organic Rock cat == 1 mounds and standalone cat == 2 Hero Props so curved dishes/mounds stay clean conformal charts!).
 						int nSlices = 1;
 						Vector3 sliceAxis( 1, 0, 0 );
 						float sliceMin = 0.0f, sliceSpan = 1.0f;
-						if ( subTris.size() >= 16 ) {
+						if ( !noPcaSlice && subTris.size() >= 16 ) {
 							double mx = 0.0, my = 0.0, mz = 0.0;
 							size_t nV = 0;
 							for ( int t : subTris ) {
@@ -5511,11 +5588,27 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 
 						xatlas::ChartOptions co;
 						co.maxIterations = 4;
-						co.normalDeviationWeight = 0.5f;
-						co.roundnessWeight = 0.005f;
-						co.straightnessWeight = 0.25f;
-						co.normalSeamWeight = 0.0f;
-						co.maxCost = 96.0f;
+						if ( isRock ) {
+							co.normalDeviationWeight = 0.10f;
+							co.roundnessWeight = 0.005f;
+							co.straightnessWeight = 0.0f;
+							co.normalSeamWeight = 0.0f;
+							co.maxCost = 256.0f;
+						} else if ( isDirect ) {
+							// Wave 153: Simplygon/InstaLOD Chart Aggregation — merge adjacent raw FO4 bevels/trims
+							// into clean large charts instead of tens of thousands of 1-2px gutter-eating micro-charts!
+							co.normalDeviationWeight = 0.12f;
+							co.roundnessWeight = 0.01f;
+							co.straightnessWeight = 0.04f;
+							co.normalSeamWeight = 2.0f;
+							co.maxCost = 256.0f;
+						} else {
+							co.normalDeviationWeight = 0.5f;
+							co.roundnessWeight = 0.005f;
+							co.straightnessWeight = 0.25f;
+							co.normalSeamWeight = 0.0f;
+							co.maxCost = 96.0f;
+						}
 						co.maxBoundaryLength = 0.0f;
 						xatlas::ComputeCharts( xa, co );
 
@@ -5658,6 +5751,9 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 						const int innerH = std::max( 4, bt.tileH - 2 * tileMargin );
 
 						TileXatlasResult res;
+						res.cat = bt.cat;
+						const bool isRockTile = ( bt.cat == 1 );
+						const bool noPcaSlice = isRockTile || bt.isHeroProp || bt.isDirect;
 						bool subOk = false;
 						if ( isSquare ) {
 							std::vector<int> allTris;
@@ -5666,7 +5762,7 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 								const auto & ct = charts[size_t( cid )].tris;
 								allTris.insert( allTris.end(), ct.begin(), ct.end() );
 							}
-							subOk = runXaSubTile( allTris, bt.tx, bt.ty, sMin, res );
+							subOk = runXaSubTile( allTris, bt.tx, bt.ty, sMin, isRockTile, bt.isDirect, noPcaSlice, res );
 						} else {
 							// Wave 147: Split 2:1 / 1:2 rectangular Arch tiles into 2 balanced ~50/50 surface-area
 							// halves and pack BOTH halves with conformal xatlas into twin sMin x sMin sub-tiles!
@@ -5762,8 +5858,8 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 							}
 							const int sub1Tx = bt.tx + ( bt.tileW > bt.tileH ? sMin : 0 );
 							const int sub1Ty = bt.ty + ( bt.tileH > bt.tileW ? sMin : 0 );
-							subOk = runXaSubTile( halfTris[0], bt.tx, bt.ty, sMin, res )
-								&& runXaSubTile( halfTris[1], sub1Tx, sub1Ty, sMin, res );
+							subOk = runXaSubTile( halfTris[0], bt.tx, bt.ty, sMin, isRockTile, bt.isDirect, noPcaSlice, res )
+								&& runXaSubTile( halfTris[1], sub1Tx, sub1Ty, sMin, isRockTile, bt.isDirect, noPcaSlice, res );
 						}
 						if ( !subOk )
 							continue;
@@ -6030,10 +6126,13 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 	std::vector<unsigned int> outIdx;
 	const bool trackXesp = ( ioTriXesp && ioTriXesp->size() == nt );
 	const bool trackSrcCluster = ( ioTriSrcCluster && ioTriSrcCluster->size() == nt );
+	const bool trackCat = ( useClusterFacades && activeClusterCats && triClusterId && triClusterId->size() == nt );
 	std::vector<quint64> outTriXesp;
 	std::vector<int> outTriSrcCluster;
+	std::vector<quint8> outTriCat;
 	if ( trackXesp ) outTriXesp.reserve( nt );
 	if ( trackSrcCluster ) outTriSrcCluster.reserve( nt );
+	if ( trackCat ) outTriCat.reserve( nt );
 	outIdx.reserve( m.idx.size() );
 	double packedPix = 0.0;
 	int emittedCharts = 0;
@@ -6062,6 +6161,10 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 			for ( size_t t = 0; t < nXaTris; t++ )
 				outTriSrcCluster.push_back( res.srcCluster );
 		}
+		if ( trackCat ) {
+			for ( size_t t = 0; t < nXaTris; t++ )
+				outTriCat.push_back( res.cat );
+		}
 		packedPix += res.usedPix;
 		emittedCharts += res.chartCount;
 	}
@@ -6079,6 +6182,12 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 				outTriXesp.push_back( (*ioTriXesp)[size_t( t )] );
 			if ( trackSrcCluster )
 				outTriSrcCluster.push_back( (*ioTriSrcCluster)[size_t( t )] );
+			if ( trackCat ) {
+				const int cid = (*triClusterId)[size_t( t )];
+				const quint8 cat = ( cid >= 0 && size_t( cid ) < activeClusterCats->size() )
+					? (*activeClusterCats)[size_t( cid )] : 0;
+				outTriCat.push_back( cat );
+			}
 			for ( int k = 0; k < 3; k++ ) {
 				const unsigned int ov = m.idx[size_t( t ) * 3 + size_t( k )];
 				auto it = localMap.constFind( ov );
@@ -6118,9 +6227,40 @@ static bool unwrapAndPackPlanarCharts( ShellMesh & m, int atlasW, int atlasH,
 	if ( trackSrcCluster ) ioTriSrcCluster->swap( outTriSrcCluster );
 	m.idx.swap( outIdx );
 
-	splitCreaseVertices( m );
+	std::vector<quint8> smoothRockVert;
+	splitCreaseVertices( m, trackCat ? &outTriCat : nullptr, trackCat ? &smoothRockVert : nullptr );
 
 	computeNormalsAndBtn( m );
+	// Wave 151D: Preserve continuous pre-unwrap smooth normals across UV chart seams on organic Rock mounds
+	if ( trackCat && hasCageNrm && m.cageNrm.size() == m.pos.size() && smoothRockVert.size() == m.pos.size() ) {
+		for ( size_t v = 0; v < m.pos.size(); v++ ) {
+			if ( !smoothRockVert[v] )
+				continue;
+			Vector3 n = m.cageNrm[v];
+			const float nl = n.length();
+			if ( nl <= 1e-6f )
+				continue;
+			n *= ( 1.0f / nl );
+			m.nrm[v] = n;
+			Vector3 bu = m.bitan[v] - n * Vector3::dotproduct( m.bitan[v], n );
+			if ( bu.length() > 1e-6f ) {
+				bu.normalize();
+			} else {
+				const Vector3 up = ( std::fabs( n[2] ) < 0.9f ) ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 );
+				bu = Vector3::crossproduct( up, n );
+				bu.normalize();
+			}
+			Vector3 tv = m.tang[v] - n * Vector3::dotproduct( m.tang[v], n ) - bu * Vector3::dotproduct( m.tang[v], bu );
+			if ( tv.length() > 1e-6f ) {
+				tv.normalize();
+			} else {
+				tv = Vector3::crossproduct( n, bu );
+				tv.normalize();
+			}
+			m.bitan[v] = bu;
+			m.tang[v] = tv;
+		}
+	}
 	outCharts = emittedCharts;
 	outFillPct = float( std::min( 100.0, packedPix * 100.0 / double( size_t( atlasW ) * size_t( atlasH ) ) ) );
 	return true;
@@ -6138,7 +6278,9 @@ static bool unwrapAndPackAuto( ShellMesh & m, int atlasW, int atlasH,
 	float baseVox = 24.0f,
 	std::vector<quint64> * ioTriXesp = nullptr,
 	std::vector<int> * ioTriSrcCluster = nullptr,
-	const std::vector<float> * activeClusterUvBoost = nullptr )
+	const std::vector<float> * activeClusterUvBoost = nullptr,
+	const std::vector<quint8> * activeClusterHeroProp = nullptr,
+	const std::vector<quint8> * activeClusterDirect = nullptr )
 {
 	if ( usedXatlas ) *usedXatlas = false;
 	if ( preferXatlas && m.idx.size() / 3 <= 120000 ) {
@@ -6152,7 +6294,7 @@ static bool unwrapAndPackAuto( ShellMesh & m, int atlasW, int atlasH,
 		}
 		m = std::move( backup );
 	}
-	return unwrapAndPackPlanarCharts( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, error, triClusterId, terrainZFn, visStatsOut, activeClusterCats, baseVox, ioTriXesp, ioTriSrcCluster, activeClusterUvBoost );
+	return unwrapAndPackPlanarCharts( m, atlasW, atlasH, outCharts, outFillPct, outTexelWorldSize, error, triClusterId, terrainZFn, visStatsOut, activeClusterCats, baseVox, ioTriXesp, ioTriSrcCluster, activeClusterUvBoost, activeClusterHeroProp, activeClusterDirect );
 }
 
 // Wave 145B: Deferred DDSTexture16 hydration & immediate post-bake release (cuts Boston peak RAM ~3x!)
@@ -6215,7 +6357,10 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	const std::vector<quint8> * clusterIsSharedProto = nullptr,
 	HlodVkScene * vkScene = nullptr,
 	bool * outUsedVkBent = nullptr,
-	qint64 * outSsaaMs = nullptr )
+	qint64 * outSsaaMs = nullptr,
+	const std::vector<quint8> * clusterIsDirect = nullptr,
+	quint64 * outToksvigPx = nullptr,
+	quint64 * outFrontRej = nullptr )
 {
 	const float outerOffset = voxelSize * 2.25f;
 	const float inwardMaxT = voxelSize * 4.25f;
@@ -6288,7 +6433,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	const bool hasCageNrm = ( shell.cageNrm.size() == shell.pos.size() );
 	const bool hasTriSrcCluster = ( triSrcCluster && triSrcCluster->size() == nt );
 	const bool hasTriXesp = ( triXesp && triXesp->size() == nt );
-	std::atomic<quint64> hitCount{ 0 }, covCount{ 0 }, decalPrioCount{ 0 }, bidirCount{ 0 }, bakeOnlyHitCount{ 0 }, litPxCount{ 0 }, bentPxCount{ 0 }, metalPxCount{ 0 }, isoHitCount{ 0 }, blendPxCount{ 0 }, skewClampCount{ 0 };
+	std::atomic<quint64> hitCount{ 0 }, covCount{ 0 }, decalPrioCount{ 0 }, bidirCount{ 0 }, bakeOnlyHitCount{ 0 }, litPxCount{ 0 }, bentPxCount{ 0 }, metalPxCount{ 0 }, isoHitCount{ 0 }, blendPxCount{ 0 }, skewClampCount{ 0 }, toksvigPxCount{ 0 }, frontRejCount{ 0 };
 	std::atomic<quint64> bentAoFixedSum{ 0 };
 	std::atomic<qint64> lightNsTotal{ 0 }, bentNsTotal{ 0 };
 	const bool evalLights = ( outEmis && chunkLights && !chunkLights->empty() );
@@ -6314,7 +6459,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	}
 
 	auto bandWorker = [&]( unsigned int bandId, int yStart, int yEnd ) {
-		quint64 localCov = 0, localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0;
+		quint64 localCov = 0, localHit = 0, localDecalPrio = 0, localBidir = 0, localBakeOnlyHits = 0, localLitPx = 0, localBentPx = 0, localMetalPx = 0, localIsoHits = 0, localBlendPx = 0, localSkewClamped = 0, localToksvigPx = 0, localFrontRej = 0;
 		double localBentAoSum = 0.0;
 		qint64 localLightMs = 0, localBentNs = 0;
 		for ( size_t t = 0; t < nt; t++ ) {
@@ -6353,7 +6498,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						{ 0.5625f, 0.9375f }, { 0.6875f, 0.3125f }, { 0.8125f, 0.6875f }, { 0.9375f, 0.0625f }
 					};
 					struct SubSample {
-						float r, g, bl, nx, ny, nz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
+						float r, g, bl, a, nx, ny, nz, tokNx, tokNy, tokNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
 						bool ok = false;
 					};
 					SubSample subs[8];
@@ -6419,23 +6564,46 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						float blendU = 0.0f, blendV = 0.0f, blendA = 0.0f;
 						const int wantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
 						const quint64 wantXk = hasTriXesp ? (*triXesp)[t] : 0ULL;
-						// Wave 131 + 137 + 145B + 146: Cast along anti-skewed rayN with Marmoset Match-by-Name
-						// cross-cluster & XESP isolation, +40u/-12u BakeOnly / +/-2.5u Decal priority, Porter-Duff
-						// translucent overlay capture, short outward bidirectional fallback, then nearest fallback!
-						bool got = bvh.intersectRayCastFromOutside( P, rayN, outerOffset, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
-						if ( !got ) {
-							got = bvh.intersectRayCastFromOutside( P, rayN, 4.0f, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, true, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
-							if ( got )
-								localBidir++;
+						const bool isDirectTri = ( clusterIsDirect && wantCl >= 0
+							&& size_t( wantCl ) < clusterIsDirect->size()
+							&& (*clusterIsDirect)[size_t( wantCl )] != 0 );
+						// Wave 131 + 137 + 145B + 146 + 152: Cast along anti-skewed rayN with Marmoset Match-by-Name
+						// cross-cluster & XESP isolation. Direct-simplified clusters use a tight Simplygon/Marmoset cage
+						// (localOuter=4u, localInward=12u) so rays never overshoot through feed horn struts or behind-dish pipes!
+						bool got = false;
+						if ( isDirectTri ) {
+							constexpr float localOuter = 4.0f;
+							constexpr float localInward = 12.0f;
+							got = bvh.intersectRayCastFromOutside( P, rayN, localOuter, localInward, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA, true, &localFrontRej );
+							if ( !got ) {
+								got = bvh.intersectRayCastFromOutside( P, rayN, 2.5f, 10.0f, hitTri, hu, hv, &mats, &usedDecalPrio, true, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA, false, nullptr );
+								if ( got )
+									localBidir++;
+							}
+							if ( usedDecalPrio )
+								localDecalPrio++;
+							if ( usedBakeOnly )
+								localBakeOnlyHits++;
+							if ( usedIso )
+								localIsoHits++;
+							if ( !got )
+								got = bvh.nearestTriangleFrontBiased( P, rayN, 12.0f, hitTri, hu, hv );
+						} else {
+							got = bvh.intersectRayCastFromOutside( P, rayN, outerOffset, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
+							if ( !got ) {
+								got = bvh.intersectRayCastFromOutside( P, rayN, 4.0f, inwardMaxT, hitTri, hu, hv, &mats, &usedDecalPrio, true, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
+								if ( got )
+									localBidir++;
+							}
+							if ( usedDecalPrio )
+								localDecalPrio++;
+							if ( usedBakeOnly )
+								localBakeOnlyHits++;
+							if ( usedIso )
+								localIsoHits++;
+							if ( !got )
+								got = bvh.nearestTriangleFrontBiased( P, rayN, inwardMaxT, hitTri, hu, hv );
 						}
-						if ( usedDecalPrio )
-							localDecalPrio++;
-						if ( usedBakeOnly )
-							localBakeOnlyHits++;
-						if ( usedIso )
-							localIsoHits++;
-						if ( !got )
-							got = bvh.nearestTriangleFrontBiased( P, rayN, inwardMaxT, hitTri, hu, hv );
 						if ( !got || hitTri < 0 )
 							continue;
 
@@ -6445,11 +6613,13 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						const float su = st.uv[0][0] * hw0 + st.uv[1][0] * hu + st.uv[2][0] * hv;
 						const float sv = st.uv[0][1] * hw0 + st.uv[1][1] * hu + st.uv[2][1] * hv;
 
-						float r = 0.5f, g = 0.5f, bl = 0.5f;
+						float r = 0.5f, g = 0.5f, bl = 0.5f, alpha = 1.0f;
 						const Vector3 vc = st.useVCol ? ( st.col[0] * hw0 + st.col[1] * hu + st.col[2] * hv ) : Vector3( 1, 1, 1 );
 						if ( sm.diff ) {
 							const FloatVector4 c = sm.diff->getPixelT( su, sv, sampleMip );
 							r = c[0]; g = c[1]; bl = c[2];
+							if ( isDirectTri && sm.isAlphaTest )
+								alpha = qBound( 0.0f, c[3], 1.0f );
 							if ( sm.g2pFlag && sm.g2p ) {
 								// res/shaders/fo4_default.frag:808 AND renderer.cpp:2745: sample GreyscaleMap with
 								// CLAMP_S_CLAMP_T (getPixelBC, NOT wrapping getPixelT which wrapped palV=1.0 -> 0.0!).
@@ -6562,12 +6732,13 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							}
 						}
 						const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
-						subs[sIdx] = { r, g, bl, outBx, outTy, outNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, true };
+						subs[sIdx] = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, true };
 						maxSubLuma = std::max( maxSubLuma, luma );
 					}
 
-					float accR = 0, accG = 0, accBl = 0;
+					float accR = 0, accG = 0, accBl = 0, accA = 0;
 					float accNx = 0, accNy = 0, accNz = 0;
+					float accTokNx = 0, accTokNy = 0, accTokNz = 0;
 					float accSpec = 0, accRough = 0, accAo = 0, accMetal = 0, accSpecW = 0;
 					float accEr = 0, accEg = 0, accEb = 0;
 					float accRr = 0, accRg = 0, accRb = 0;
@@ -6578,8 +6749,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						// Reject near-black grazing/seam outliers when neighbor sub-samples are bright
 						if ( maxSubLuma > 0.12f && subs[sIdx].luma < 0.04f )
 							continue;
-						accR += subs[sIdx].r; accG += subs[sIdx].g; accBl += subs[sIdx].bl;
+						accR += subs[sIdx].r; accG += subs[sIdx].g; accBl += subs[sIdx].bl; accA += subs[sIdx].a;
 						accNx += subs[sIdx].nx; accNy += subs[sIdx].ny; accNz += subs[sIdx].nz;
+						accTokNx += subs[sIdx].tokNx; accTokNy += subs[sIdx].tokNy; accTokNz += subs[sIdx].tokNz;
 						accSpec += subs[sIdx].spec; accRough += subs[sIdx].rough;
 						accAo += subs[sIdx].ao; accMetal += subs[sIdx].metal; accSpecW += subs[sIdx].specW;
 						accEr += subs[sIdx].er; accEg += subs[sIdx].eg; accEb += subs[sIdx].eb;
@@ -6591,7 +6763,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						continue;
 					localHit++;
 					const float invH = 1.0f / float( subHits );
-					outDiff[idx] = 0xFF000000U
+					outDiff[idx] = ( quint32( qBound( 0, int( accA * invH * 255.0f + 0.5f ), 255 ) ) << 24 )
 						| ( quint32( qBound( 0, int( accR * invH * 255.0f + 0.5f ), 255 ) ) << 16 )
 						| ( quint32( qBound( 0, int( accG * invH * 255.0f + 0.5f ), 255 ) ) << 8 )
 						| quint32( qBound( 0, int( accBl * invH * 255.0f + 0.5f ), 255 ) );
@@ -6602,12 +6774,17 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					outNrmX[idx] = quint8( qBound( 0, int( ( fNx * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
 					outNrmY[idx] = quint8( qBound( 0, int( ( fNy * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
 
-					// Wave 123: Toksvig normal-variance-to-roughness pre-filtering (both legacy _s and .pbrm _rmaos!)
-					// Prevents fake plastic sheen on distant brick/concrete walls as normal variance averages out.
-					const float avgNLen = qBound( 0.05f, nLen * invH, 1.0f );
-					const float toksvigVar = qBound( 0.0f, ( 1.0f - avgNLen ) / avgNLen, 1.0f );
+					// Wave 123 + 153: Toksvig / LEAN world-space normal-variance-to-roughness AA across 8x SSAA!
+					// Prevents fake plastic sheen & shimmering specular aliasing on distant brick/concrete/metal.
 					const float baseR = accRough * invH;
-					const float effRough = std::sqrt( qBound( 0.0f, baseR * baseR + 0.5f * toksvigVar, 1.0f ) );
+					float effRough = baseR;
+					if ( subHits >= 2 ) {
+						const float lenN = qBound( 0.05f, std::sqrt( accTokNx * accTokNx + accTokNy * accTokNy + accTokNz * accTokNz ) * invH, 1.0f );
+						const float sig2 = std::min( 0.35f, ( 1.0f - lenN ) / lenN );
+						if ( sig2 > 0.01f )
+							localToksvigPx++;
+						effRough = std::sqrt( qBound( 0.0f, baseR * baseR + sig2, 1.0f ) );
+					}
 
 					const quint8 sR = quint8( qBound( 0, int( accSpec * invH * 255.0f + 0.5f ), 255 ) );
 					const quint8 sG = quint8( qBound( 0, int( ( 1.0f - effRough ) * 255.0f + 0.5f ), 255 ) );
@@ -6808,6 +6985,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		isoHitCount.fetch_add( localIsoHits, std::memory_order_relaxed );
 		blendPxCount.fetch_add( localBlendPx, std::memory_order_relaxed );
 		skewClampCount.fetch_add( localSkewClamped, std::memory_order_relaxed );
+		toksvigPxCount.fetch_add( localToksvigPx, std::memory_order_relaxed );
+		frontRejCount.fetch_add( localFrontRej, std::memory_order_relaxed );
 		bentAoFixedSum.fetch_add( quint64( localBentAoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
 		bentNsTotal.fetch_add( localBentNs, std::memory_order_relaxed );
 		( void ) localLightMs;
@@ -7013,6 +7192,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	if ( outIsoHits ) *outIsoHits = isoHitCount.load( std::memory_order_relaxed );
 	if ( outBlendPx ) *outBlendPx = blendPxCount.load( std::memory_order_relaxed );
 	if ( outSkewClamped ) *outSkewClamped = skewClampCount.load( std::memory_order_relaxed );
+	if ( outToksvigPx ) *outToksvigPx = toksvigPxCount.load( std::memory_order_relaxed );
+	if ( outFrontRej ) *outFrontRej = frontRejCount.load( std::memory_order_relaxed );
 
 	// Wave 142A: 3x3 chart-aware bilateral denoise on bent normal (BA) + AO (_RMAOS.b) BEFORE dilation!
 	qint64 denoiseMs = 0;
@@ -7113,7 +7294,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						if ( nbCids[b] == nbCids[a] ) cW++;
 					if ( cW > bestCidW ) { bestCidW = cW; domCid = nbCids[a]; }
 				}
-				quint32 dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sr = 0, sg = 0;
+				quint32 da = 0, dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sr = 0, sg = 0;
 				quint32 lr = 0, lg = 0, lb = 0, rr = 0, rg = 0, rb = 0;
 				quint32 mr = 0, mg = 0, mb = 0, ma = 0, er = 0, eg = 0, eb = 0, n = 0;
 				for ( int dy = -1; dy <= 1; dy++ ) {
@@ -7126,7 +7307,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						// Wave 146: Strict chartId-locked multi-channel gutter dilation (Marmoset/Simplygon Padding)
 						// prevents cross-chart albedo/metallic/roughness/emissive mipmap bleeding across seams!
 						if ( !filled[j] || dilChart[j] != domCid ) continue;
-						dr += ( outDiff[j] >> 16 ) & 0xFF; dg += ( outDiff[j] >> 8 ) & 0xFF; db += outDiff[j] & 0xFF;
+						da += ( outDiff[j] >> 24 ) & 0xFF; dr += ( outDiff[j] >> 16 ) & 0xFF; dg += ( outDiff[j] >> 8 ) & 0xFF; db += outDiff[j] & 0xFF;
 						nx += outNrmX[j]; ny += outNrmY[j];
 						if ( outBentX && outBentY ) { bnx += (*outBentX)[j]; bny += (*outBentY)[j]; }
 						sr += ( outSpec[j] >> 16 ) & 0xFF; sg += ( outSpec[j] >> 8 ) & 0xFF;
@@ -7144,7 +7325,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					}
 				}
 				if ( n > 0 ) {
-					outDiff[i] = 0xFF000000U | ( ( dr / n ) << 16 ) | ( ( dg / n ) << 8 ) | ( db / n );
+					outDiff[i] = ( ( da / n ) << 24 ) | ( ( dr / n ) << 16 ) | ( ( dg / n ) << 8 ) | ( db / n );
 					outNrmX[i] = quint8( nx / n ); outNrmY[i] = quint8( ny / n );
 					if ( outBentX && outBentY ) { (*outBentX)[i] = quint8( bnx / n ); (*outBentY)[i] = quint8( bny / n ); }
 					outSpec[i] = 0xFF000000U | ( ( sr / n ) << 16 ) | ( ( sg / n ) << 8 ) | 0x80U;
@@ -8586,6 +8767,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	std::vector<quint64> triXespKeys;
 	std::vector<quint8> activeClusterCats;
 	std::vector<float> activeClusterUvBoost;
+	std::vector<quint8> activeClusterHeroProp;
+	std::vector<quint8> activeClusterDirect;
 	QemGateStats qemStats;
 	size_t totalShellTris = 0;
 	quint64 totalPass1Tris = 0, totalEdgeFlips = 0;
@@ -8753,7 +8936,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				const float targetErr = ( tier == 8 ) ? 0.015f : 0.03f;
 				std::vector<unsigned int> simpIdx( origIdx );
 				const size_t outCnt = meshopt_simplify( simpIdx.data(), rawIdx.data(), origIdx,
-					posF.data(), nv, 12, targetIdx, targetErr, 0, nullptr );
+					posF.data(), nv, 12, targetIdx, targetErr, meshopt_SimplifyLockBorder, nullptr );
 				if ( outCnt >= 3 && ( outCnt % 3 ) == 0 ) {
 					simpIdx.resize( outCnt );
 				} else {
@@ -8833,12 +9016,14 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Deterministic merge in exact ranked order -> bit-identical cluster IDs & topology!
 	int directHeroClusters = 0;
 	quint64 directHeroInTris = 0, directHeroOutTris = 0;
+	std::vector<quint8> clusterIsDirect( ranked.size(), 0 );
 	std::vector<int> vertSelfCluster;
 	for ( size_t ri = 0; ri < clusterOuts.size(); ri++ ) {
 		ClusterOut & co = clusterOuts[ri];
 		if ( !co.valid || co.shell.idx.size() < 3 )
 			continue;
 		if ( co.directHero ) {
+			clusterIsDirect[ri] = 1;
 			directHeroClusters++;
 			directHeroInTris += co.directInTris;
 			directHeroOutTris += co.directOutTris;
@@ -8900,6 +9085,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		catClusters[std::min<int>( co.cat, 2 )]++;
 		activeClusterCats.push_back( co.cat );
 		activeClusterUvBoost.push_back( uvBoost );
+		activeClusterHeroProp.push_back( quint8( ( co.cat == 2 && ranked[ri].isHero ) ? 1 : 0 ) );
+		activeClusterDirect.push_back( quint8( co.directHero ? 1 : 0 ) );
 		activeClusters++;
 		co.shell = ShellMesh{};
 	}
@@ -9012,7 +9199,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// Wave 121: always keep the per-cluster facade charts in the chunk path (below 120k tris unwrapAndPackAuto
 	// would switch to xatlas: Concord LOD8 1.8k -> 12k charts, texels_hit -8 pts). CATBUDGET=0 restores W120.
 	const bool w121Facades = w121CatBudget || qEnvironmentVariableIntValue( "WW_HLOD_W121_FACADES" ) != 0;
-	if ( !unwrapAndPackAuto( combined, atlasW, atlasH, chartCount, fillPct, texelWorldSize, errOut, &triClusterIds, !w121Facades, 65535 * 4, nullptr, pTerrainZ, &visStats, &activeClusterCats, baseVox, &triXespKeys, &triSrcClusterIds, &activeClusterUvBoost ) )
+	if ( !unwrapAndPackAuto( combined, atlasW, atlasH, chartCount, fillPct, texelWorldSize, errOut, &triClusterIds, !w121Facades, 65535 * 4, nullptr, pTerrainZ, &visStats, &activeClusterCats, baseVox, &triXespKeys, &triSrcClusterIds, &activeClusterUvBoost, &activeClusterHeroProp, &activeClusterDirect ) )
 		return false;
 	const size_t qemTris = combined.idx.size() / 3;
 
@@ -9023,7 +9210,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	std::vector<quint8> nrmX, nrmY, bentX, bentY, covMask;
 	float hitPct = 0.0f, avgBentAo = 1.0f;
 	bool hasEmis = false;
-	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0;
+	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0, bakeToksvigPx = 0, bakeFrontRej = 0;
 	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0, bakeSsaaMs = 0;
 	bool usedVkBent = false;
 	const bool wantEmis = emitPbrm || !chunkLights.empty();
@@ -9035,7 +9222,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		emitPbrm ? &bentX : nullptr, emitPbrm ? &bentY : nullptr,
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
 		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
-		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs );
+		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej );
 	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier == 8 ) ? 1.15f : 1.22f );
@@ -9339,6 +9526,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			.arg( usedRawHandoff ? 1 : 0 )
 			.arg( loadMs )
 			.arg( bakeSsaaMs );
+		*reportOut += QString( " w153(toksvig_px=%1 front_rej=%2)" )
+			.arg( bakeToksvigPx ).arg( bakeFrontRej );
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )

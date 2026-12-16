@@ -4937,9 +4937,21 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "\\props\\" ) ) || lo.startsWith( QLatin1String( "props\\" ) )
 			|| lo.contains( QLatin1String( "\\furniture\\" ) ) || lo.startsWith( QLatin1String( "furniture\\" ) )
 			|| lo.contains( QLatin1String( "\\vehicles\\" ) ) || lo.startsWith( QLatin1String( "vehicles\\" ) )
-			|| lo.contains( QLatin1String( "\\clutter\\" ) ) || lo.startsWith( QLatin1String( "clutter\\" ) ) )
+			|| lo.contains( QLatin1String( "\\clutter\\" ) ) || lo.startsWith( QLatin1String( "clutter\\" ) )
+			|| lo.contains( QLatin1String( "satellitedish" ) ) )
 			return QStringLiteral( "prop" );
 		return QStringLiteral( "arch" );
+	};
+	// Wave 151D: Modular structural catwalk/frame kits (IndCat*, QryCatwalk*, IndFrameCat*; ~88-185u radius)
+	// are architectural pieces that connect stairs to elevated structures and must not be dropped by the 192u
+	// scatter-clutter floor (SetDressing\*catwalk* is already excluded by isThinFloatingPropModel).
+	auto isArchStructuralKit = [&]( const QString & p ) -> bool {
+		if ( p.isEmpty() || classifyHlodCategory( p ) != QLatin1String( "arch" ) )
+			return false;
+		const QString lo = p.toLower();
+		return lo.contains( QLatin1String( "indcat" ) )
+			|| lo.contains( QLatin1String( "qrycatwalk" ) )
+			|| lo.contains( QLatin1String( "indframecat" ) );
 	};
 
 	// Wave 145A: Cross-chunk multi-piece building ownership (strictly hlodFromNear && lodLevel >= 1).
@@ -5384,9 +5396,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		const float localSpan = localZMax - localZMin;
 		bool isSlenderBakeOnly = false;
 		if ( usedNearFallback ) {
+			const bool isStructuralKit = !isLod32 && isArchStructuralKit( base.model );
 			const float openingMinRad = ( dim >= 32 ) ? 192.0f : ( dim >= 16 ) ? 96.0f : 48.0f;
 			const float effectiveMinRad = usedNearTreeLod4 ? ( nearMinRadForDim * 0.5f )
-				: isOpening ? std::min( nearMinRadForDim, openingMinRad ) : nearMinRadForDim;
+				: ( isOpening || isStructuralKit ) ? std::min( nearMinRadForDim, openingMinRad ) : nearMinRadForDim;
 			const bool scaleOk = std::isfinite( r.scale ) && r.scale > 0.0f;
 			const bool radOk = std::isfinite( localMaxDist ) && std::isfinite( effectiveMinRad )
 				&& effectiveMinRad >= 0.0f;
@@ -5427,7 +5440,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					}
 				}
 			}
-			if ( isOpening && localMaxDist * r.scale < nearMinRadForDim )
+			if ( ( isOpening || isStructuralKit ) && localMaxDist * r.scale < nearMinRadForDim )
 				nearOpeningsKept++;
 			if ( isDoorBase )
 				nearDoorsKept++;
