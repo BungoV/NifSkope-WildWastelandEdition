@@ -92,7 +92,7 @@ QToolBar {
     color: ${text};
     border: 1px solid ${borderPanel};
     border-radius: 6px;
-    padding: 3px 6px;
+    padding: 2px 6px;
     margin: 0px 0px 3px 0px;
     spacing: 3px;
 }
@@ -111,6 +111,7 @@ QWidget#ViewportHeaderBar {
     border: none;
     border-bottom: 1px solid ${borderDim};
 }
+QWidget#ViewportHeaderBar QToolBar,
 QWidget#centralwidget QToolBar {
     background: transparent;
     border: none;

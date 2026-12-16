@@ -722,7 +722,7 @@ QString wwBarRowBoxQss()
 	if ( !wwCompactTopBars() )
 		return QString();
 	return QStringLiteral(
-		"QToolBar { background: %1; border: 1px solid %2; border-radius: 6px; padding: 3px 6px; margin: 0px 0px 3px 0px; }"
+		"QToolBar { background: %1; border: 1px solid %2; border-radius: 6px; padding: 2px 6px; margin: 0px 0px 3px 0px; }"
 		"QToolBar:hover { border-color: %3; }" )
 		.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderHover" ) );
 }
@@ -30245,17 +30245,19 @@ void NifSkope::restoreUi()
 	if ( viewportHeader && ui->tMode && ui->tRender ) {
 		viewportHeader->setObjectName( QStringLiteral( "ViewportHeaderBar" ) );
 		viewportHeader->setAttribute( Qt::WA_StyledBackground, true );
-		viewportHeader->setFixedHeight( 30 );
+		viewportHeader->setFixedHeight( 34 );
 		auto * headerRow = qobject_cast<QHBoxLayout *>( viewportHeader->layout() );
 		if ( headerRow ) {
-			headerRow->setContentsMargins( 3, 0, 3, 0 );
+			headerRow->setContentsMargins( 4, 2, 4, 2 );
 			headerRow->setSpacing( 3 );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
 				tb->setMovable( false );
 				tb->setFloatable( false );
 				tb->setIconSize( QSize( 16, 16 ) );
+				tb->setContentsMargins( 0, 0, 0, 0 );
 				tb->setFixedHeight( 28 );
+				tb->setStyleSheet( QStringLiteral( "QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px 4px; margin: 0px; }" ) );
 				// A QToolBar reports a tiny minimum because it is BUILT to overflow into an extension menu, so
 				// a layout will happily squeeze it and hide half its buttons behind a chevron.
 				tb->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Fixed );
@@ -30265,14 +30267,6 @@ void NifSkope::restoreUi()
 			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
 			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
 		}
-	}
-	// Wave 165A: Uniform 32px height & 24px VCenter baseline across top workspace toolbars (no stray trailing separator on tFile)
-	for ( QToolBar * tb : { ui->tFile, ui->tLOD, ui->tView } ) {
-		if ( !tb )
-			continue;
-		tb->setFixedHeight( 32 );
-		for ( QToolButton * b : tb->findChildren<QToolButton *>() )
-			b->setFixedHeight( 24 );
 	}
 	if ( ui->tFile ) {
 		const QList<QAction *> acts = ui->tFile->actions();
@@ -30313,8 +30307,8 @@ void NifSkope::restoreUi()
 	 * the gate pins that the off value changes nothing. wwCompactTopBars()
 	 * is the ONE reader of that key -- wwBarRowButtonQss asks it too. */
 	QList<QWidget *> wwBarRowBars =
-		{ ui->tFile, ui->tLOD, ui->tView, viewportHeader, leftColumnSelector };
-	// ui->menubar now lives in the 32px CustomTitleBar (Wave 162A), not on the toolbar row.
+		{ ui->tFile, ui->tLOD, ui->tView, leftColumnSelector };
+	// ui->menubar lives in the 32px CustomTitleBar (Wave 162A); viewportHeader manages its own 34px height & flat tMode/tRender.
 	// THE LOD GENERATION PANEL'S STRIP IS THE SAME ROW:
 	// bungo's correction of 2026-09-10, verbatim: "What?
 	QTabBar * lodPanelSelector =
@@ -30322,6 +30316,15 @@ void NifSkope::restoreUi()
 	if ( lodPanelSelector )
 		wwBarRowBars.append( lodPanelSelector );
 	wwAlignBarRow( wwBarRowBars );
+	// Re-assert identical 32px height, 0 contentsMargins, and 24px buttons on tFile/tLOD/tView AFTER wwAlignBarRow
+	for ( QToolBar * tb : { ui->tFile, ui->tLOD, ui->tView } ) {
+		if ( !tb )
+			continue;
+		tb->setContentsMargins( 0, 0, 0, 0 );
+		tb->setFixedHeight( 32 );
+		for ( QToolButton * b : tb->findChildren<QToolButton *>() )
+			b->setFixedHeight( 24 );
+	}
 	if ( leftColumnSelector && wwBarRowHeight() > 0 )
 		// `this` is the QMainWindow, and the strip needs it: the RIGHT hand air is the full air less the dock
 		// separator's width, and that style metric only answers res/style.qss's 3 px when it is asked WITH a
