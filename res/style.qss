@@ -287,7 +287,7 @@ QLabel#PreviewSubheading {
     padding-bottom: 2px;
     border-bottom: 1px solid ${borderPanel};
 }
-QLabel#GroupTitle { color: ${accent}; font-weight: 600; padding-top: 5px; }
+QLabel#GroupTitle { color: ${accent}; font-weight: 700; font-size: 8.5pt; padding-top: 3px; }
 QLabel#Muted { color: ${textMuted}; }
 QLabel#StateBadge { font-weight: 600; padding: 0 2px; background: transparent; color: ${textDisabled}; }
 QLabel#StateBadge[stateKind="override"] { color: ${badgeOverride}; }
@@ -374,10 +374,10 @@ QListWidget#categoryList::item::text { padding-left: 8px; }
 
 /* ------------------------------------------------------------ scroll bars */
 
-QScrollBar:vertical { background: transparent; width: 12px; margin: 0; border: none; }
-QScrollBar:horizontal { background: transparent; height: 12px; margin: 0; border: none; }
-QScrollBar::handle:vertical { background: ${scroll}; min-height: 28px; border-radius: 4px; margin: 2px; }
-QScrollBar::handle:horizontal { background: ${scroll}; min-width: 28px; border-radius: 4px; margin: 2px; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 0; border: none; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; border: none; }
+QScrollBar::handle:vertical { background: ${scroll}; min-height: 28px; border-radius: 3px; margin: 2px; }
+QScrollBar::handle:horizontal { background: ${scroll}; min-width: 28px; border-radius: 3px; margin: 2px; }
 QScrollBar::handle:hover { background: ${scrollHover}; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
@@ -402,7 +402,7 @@ QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QAbstractSpinBox:focus {
     border-color: ${focus};
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QAbstractSpinBox:disabled {
-    background: ${bgWin};
+    background: ${bgCombo};
     border-color: ${borderDisabled};
     color: ${textDisabled};
 }
@@ -543,6 +543,83 @@ QTabBar#LeftColumnModeSelector::tab:selected, QTabBar#LodPanelModeSelector::tab:
     border-color: ${borderPanel};
     border-bottom: none;
 }
+QStackedWidget#LeftColumnStack, QStackedWidget#LodPanelStack {
+    border-top: 1px solid ${borderPanel};
+}
+
+/* PBRMaterialEditorQt TopBar loaded-files document tab strip (style.qss:402-445) */
+QWidget#WindowTopChrome {
+    background: ${bgWin};
+    border: none;
+}
+QTabBar#DocumentTabs {
+    background: transparent;
+    border: none;
+    outline: none;
+}
+QTabBar#DocumentTabs::tab {
+    background: ${bgCombo};
+    color: ${textMuted};
+    border: 1px solid ${borderTab};
+    border-radius: 4px;
+    padding: 3px 8px 3px 10px;
+    margin-right: 4px;
+    min-height: 20px;
+    max-width: 240px;
+}
+QTabBar#DocumentTabs::tab:hover:!selected {
+    background: ${bgTabHover};
+    border-color: ${borderHover};
+    color: ${text};
+}
+QTabBar#DocumentTabs::tab:selected {
+    background: ${bgBtn};
+    color: ${accentText};
+    border-color: ${focus};
+    font-weight: 600;
+}
+QToolButton#TabCloseButton {
+    background: transparent;
+    border: none;
+    border-radius: 3px;
+    color: ${textMuted};
+    font-size: 11pt;
+    min-width: 16px;
+    max-width: 16px;
+    min-height: 16px;
+    max-height: 16px;
+    padding: 0px;
+    margin-left: 4px;
+}
+QToolButton#TabCloseButton:hover {
+    background: ${bgToolHover};
+    color: ${textBright};
+}
+QToolButton#NewTabButton {
+    background: ${bgBtn};
+    border: 1px solid ${borderBtn};
+    border-radius: 4px;
+    min-width: 26px;
+    max-width: 26px;
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0px;
+}
+QToolButton#NewTabButton:hover {
+    background: ${bgBtnHover};
+    border-color: ${borderHover};
+}
+QToolButton#NewTabButton:pressed {
+    background: ${bgBtnDown};
+    border-color: ${focus};
+}
+
+/* PBRMaterialEditorQt blue drop-zone preview (QRubberBand + PbrDockDragOverlay) */
+QRubberBand {
+    background-color: rgba(51, 77, 128, 72);
+    border: 2px solid #5c92e6;
+    border-radius: 5px;
+}
 
 QProgressBar {
     background: ${bgCombo};
@@ -569,7 +646,7 @@ QPushButton {
 }
 QPushButton:hover { background: ${bgBtnHover}; border-color: ${borderHover}; }
 QPushButton:pressed, QPushButton:checked { background: ${bgBtnDown}; border-color: ${focus}; }
-QPushButton:disabled { background: ${bgWin}; border-color: ${borderDisabled}; color: ${textDisabled}; }
+QPushButton:disabled { background: ${bgCombo}; border-color: ${borderDisabled}; color: ${textDisabled}; }
 QPushButton::menu-indicator {
     image: url(:/wnd/chevron_down.xpm);
     subcontrol-origin: padding;

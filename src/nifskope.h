@@ -555,6 +555,8 @@ private:
 	void initConnections();
 	void initDocumentSession();
 	void rebuildDocumentTabs();
+	void refreshDocumentTabs();
+	void onWwDocumentTabChanged( int index );
 	void rebuildLoadedNifsBrowserGroup();
 	void applyLoadedNifsFilter();
 	//! Refresh Loaded NIFs count, legend and passive empty/filter-empty message.
@@ -1181,6 +1183,12 @@ private:
 	QToolButton * wwMaxButton = nullptr;
 	QToolButton * wwCloseButton = nullptr;
 	bool wwWinFrameInitialized = false;
+
+	// Wave 167B: PBRMaterialEditorQt TopBar loaded-files tab strip below CustomTitleBar
+	QWidget * wwTopChrome = nullptr;
+	QFrame * wwDocTopBar = nullptr;
+	QTabBar * wwDocTabs = nullptr;
+	QToolButton * wwNewTabBtn = nullptr;
 
 	/* ---- THE WORKSPACES (lane CELLWORK1, 2026-09-19) -----------------------
 	 *

@@ -1706,9 +1706,11 @@ NifSkope::NifSkope( bool background )
 	// section, and both glyphs have to stay whole when the panel is folded
 	// right down.
 	list->header()->setMinimumSectionSize( WwGlyphs::stripWidth( WwGlyphs::VisSlotCount ) );
+	list->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
 	list->header()->setStretchLastSection( true );
-	list->header()->resizeSection( NifModel::NameCol, 220 );
-	list->header()->resizeSection( NifModel::ValueCol, 110 );
+	list->header()->resizeSection( NifModel::NameCol, 175 );
+	list->header()->resizeSection( NifModel::ValueCol, 90 );
+	list->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	list->setMinimumWidth( 1 );
 
 	// Block-list multi-selection (Blender-style): Shift/Ctrl-click several blocks.
@@ -1968,10 +1970,12 @@ NifSkope::NifSkope( bool background )
 	blockListBreadcrumb->setToolTip( tr( "Scene-parent path; click an ancestor to select it" ) );
 	blockListBreadcrumb->setAccessibleName( tr( "Selected block path" ) );
 	blockListBreadcrumb->setMinimumWidth( 1 );
+	blockListBreadcrumb->hide();
 	ui->verticalLayout_2->insertWidget( 2, blockListBreadcrumb );
 	blockListFooter = new QLabel( ui->dockWidgetContents_4 );
 	blockListFooter->setObjectName( QStringLiteral( "BlockListFooter" ) );
 	blockListFooter->setMinimumWidth( 1 );
+	blockListFooter->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 	ui->verticalLayout_2->addWidget( blockListFooter );
 	connect( blockListBreadcrumb, &QLabel::linkActivated, this, [this]( const QString & target ) {
 		bool ok = false;
@@ -2042,9 +2046,10 @@ NifSkope::NifSkope( bool background )
 	tree->installEventFilter( this );
 	tree->header()->moveSection( 1, 2 );
 	tree->header()->setMinimumSectionSize( 44 );
+	tree->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
 	tree->header()->setStretchLastSection( true );
-	tree->header()->resizeSection( NifModel::NameCol, 135 );
-	tree->header()->resizeSection( NifModel::ValueCol, 250 );
+	tree->header()->resizeSection( NifModel::NameCol, 145 );
+	tree->header()->resizeSection( NifModel::ValueCol, 125 );
 	tree->setMinimumWidth( 1 );
 	// the Reference column only appears while a diff reference is set
 	tree->setColumnHidden( NifModel::WwRefCol, true );
@@ -3164,6 +3169,130 @@ void NifSkope::rebuildDocumentTabs()
 	rebuildLoadedNifsBrowserGroup();
 }
 
+void NifSkope::onWwDocumentTabChanged( int idx )
+{
+	if ( !wwDocTabs || idx < 0 || idx >= wwDocTabs->count() )
+		return;
+	const QVariantMap data = wwDocTabs->tabData( idx ).toMap();
+	const QString kind = data.value( QStringLiteral( "kind" ) ).toString();
+	const qulonglong ptrVal = data.value( QStringLiteral( "ptr" ) ).toULongLong();
+	if ( kind == QLatin1String( "win" ) && ptrVal ) {
+		auto * doc = reinterpret_cast<NifSkope *>( quintptr( ptrVal ) );
+		if ( doc && doc != this && sessionDocumentWindows.contains( doc ) ) {
+			doc->raise();
+			doc->activateWindow();
+		}
+	} else if ( kind == QLatin1String( "bg" ) && ptrVal ) {
+		auto * bg = reinterpret_cast<BackgroundNifDocument *>( quintptr( ptrVal ) );
+		if ( bg && workspaceBackgroundDocuments().contains( bg ) ) {
+			openBackgroundDocumentHere( bg );
+			refreshDocumentTabs();
+		}
+	}
+}
+
+void NifSkope::refreshDocumentTabs()
+{
+	if ( !wwDocTabs )
+		return;
+	QSignalBlocker blocker( wwDocTabs );
+	while ( wwDocTabs->count() > 0 )
+		wwDocTabs->removeTab( wwDocTabs->count() - 1 );
+
+	auto attachCloseBtn = [this]( int tabIdx, const QString & kind, qulonglong ptrVal, bool canClose ) {
+		if ( !canClose )
+			return;
+		auto * closeBtn = new QToolButton( wwDocTabs );
+		closeBtn->setObjectName( QStringLiteral( "TabCloseButton" ) );
+		closeBtn->setText( QStringLiteral( "\u00D7" ) );
+		closeBtn->setFixedSize( 16, 16 );
+		closeBtn->setFocusPolicy( Qt::NoFocus );
+		closeBtn->setToolTip( tr( "Close file" ) );
+		connect( closeBtn, &QToolButton::clicked, this, [this, kind, ptrVal]() {
+			if ( kind == QLatin1String( "win" ) && ptrVal ) {
+				auto * doc = reinterpret_cast<NifSkope *>( quintptr( ptrVal ) );
+				if ( !doc || !sessionDocumentWindows.contains( doc ) )
+					return;
+				if ( doc == this ) {
+					if ( sessionDocumentWindows.size() > 1 )
+						doc->close();
+					else if ( nif ) {
+						nif->clear();
+						currentFile.clear();
+						refreshDocumentTabs();
+					}
+				} else {
+					doc->close();
+				}
+			} else if ( kind == QLatin1String( "bg" ) && ptrVal ) {
+				auto * bg = reinterpret_cast<BackgroundNifDocument *>( quintptr( ptrVal ) );
+				if ( bg && workspaceBackgroundDocuments().contains( bg ) ) {
+					removeBackgroundDocument( bg );
+					refreshDocumentTabs();
+				}
+			}
+		} );
+		wwDocTabs->setTabButton( tabIdx, QTabBar::RightSide, closeBtn );
+	};
+
+	int currentIdx = -1;
+	bool sawSelf = false;
+	for ( NifSkope * doc : std::as_const( sessionDocumentWindows ) ) {
+		if ( !sharesWorkspaceGroup( doc ) )
+			continue;
+		if ( doc == this )
+			sawSelf = true;
+		QString label = doc->documentDisplayName();
+		if ( label.isEmpty() )
+			label = tr( "Untitled" );
+		if ( doc->isWindowModified() )
+			label += QStringLiteral( " *" );
+		const int idx = wwDocTabs->addTab( label );
+		QVariantMap data;
+		data.insert( QStringLiteral( "kind" ), QStringLiteral( "win" ) );
+		data.insert( QStringLiteral( "ptr" ), qulonglong( reinterpret_cast<quintptr>( doc ) ) );
+		wwDocTabs->setTabData( idx, data );
+		wwDocTabs->setTabToolTip( idx, doc->currentFile.isEmpty() ? label : QDir::toNativeSeparators( doc->currentFile ) );
+		const bool canClose = ( doc != this ) || !doc->currentFile.isEmpty() || ( doc->nif && doc->nif->getBlockCount() > 0 );
+		attachCloseBtn( idx, QStringLiteral( "win" ), qulonglong( reinterpret_cast<quintptr>( doc ) ), canClose );
+		if ( doc == this )
+			currentIdx = idx;
+	}
+	if ( !sawSelf ) {
+		QString label = documentDisplayName();
+		if ( label.isEmpty() )
+			label = tr( "Untitled" );
+		if ( isWindowModified() )
+			label += QStringLiteral( " *" );
+		const int idx = wwDocTabs->addTab( label );
+		QVariantMap data;
+		data.insert( QStringLiteral( "kind" ), QStringLiteral( "win" ) );
+		data.insert( QStringLiteral( "ptr" ), qulonglong( reinterpret_cast<quintptr>( this ) ) );
+		wwDocTabs->setTabData( idx, data );
+		wwDocTabs->setTabToolTip( idx, currentFile.isEmpty() ? label : QDir::toNativeSeparators( currentFile ) );
+		attachCloseBtn( idx, QStringLiteral( "win" ), qulonglong( reinterpret_cast<quintptr>( this ) ), !currentFile.isEmpty() );
+		currentIdx = idx;
+	}
+	for ( BackgroundNifDocument * bg : workspaceBackgroundDocuments() ) {
+		if ( !bg )
+			continue;
+		QString label = bg->displayName();
+		if ( label.isEmpty() )
+			label = tr( "Untitled" );
+		if ( bg->isModified() )
+			label += QStringLiteral( " *" );
+		const int idx = wwDocTabs->addTab( label );
+		QVariantMap data;
+		data.insert( QStringLiteral( "kind" ), QStringLiteral( "bg" ) );
+		data.insert( QStringLiteral( "ptr" ), qulonglong( reinterpret_cast<quintptr>( bg ) ) );
+		wwDocTabs->setTabData( idx, data );
+		wwDocTabs->setTabToolTip( idx, bg->currentFile.isEmpty() ? label : QDir::toNativeSeparators( bg->currentFile ) );
+		attachCloseBtn( idx, QStringLiteral( "bg" ), qulonglong( reinterpret_cast<quintptr>( bg ) ), true );
+	}
+	if ( currentIdx >= 0 )
+		wwDocTabs->setCurrentIndex( currentIdx );
+}
+
 /*! The row menu of a loaded ANIMATION in the Loaded-files list.
  *
  *  Lane FILESTAB. Two items and no more: play it, or drop it. Unload is the
@@ -3383,6 +3512,7 @@ void NifSkope::rebuildLoadedNifsBrowserGroup()
 	else
 		updateLoadedNifsPresentation();
 	syncingLoadedNifsSelection = false;
+	refreshDocumentTabs();
 }
 
 void NifSkope::applyLoadedNifsFilter()
@@ -6161,14 +6291,15 @@ void NifSkope::updateBlockListNavigation( const QModelIndex & selection )
 			}
 		}
 		if ( richPath.isEmpty() ) {
-			blockListBreadcrumb->setText( tr( "Select a block to inspect it" ) );
-			blockListBreadcrumb->setToolTip( tr( "Scene-parent path; click an ancestor to select it" ) );
+			blockListBreadcrumb->clear();
 			blockListBreadcrumb->setAccessibleName( tr( "No block selected" ) );
+			blockListBreadcrumb->hide();
 		} else {
 			blockListBreadcrumb->setText( richPath.join( QStringLiteral( "  ›  " ) ) );
 			const QString plain = plainPath.join( QStringLiteral( "  ›  " ) );
 			blockListBreadcrumb->setToolTip( plain );
 			blockListBreadcrumb->setAccessibleName( plain );
+			blockListBreadcrumb->show();
 		}
 	}
 	if ( blockListPin ) {
@@ -6252,12 +6383,13 @@ void NifSkope::updateBlockListFooter()
 			.arg( blockListStatsBlocks )
 			.arg( blockListStatsBlocks == 1 ? tr( "block" ) : tr( "blocks" ) );
 	if ( blockListFooter ) {
-		blockListFooter->setText( QStringList{
+		const QString summary = QStringList{
 			blockText,
 			quantity( blockListStatsShapes, tr( "shape" ), tr( "shapes" ) ),
 			quantity( blockListStatsVertices, tr( "vert" ), tr( "verts" ) ),
 			quantity( blockListStatsTriangles, tr( "tri" ), tr( "tris" ) )
-		}.join( QStringLiteral( "  ·  " ) ) );
+		}.join( QStringLiteral( " · " ) );
+		blockListFooter->setText( summary );
 		blockListFooter->setToolTip( tr( "NIF %1 · Bethesda version %2" )
 			.arg( nif->getVersion() ).arg( nif->getBSVersion() ) );
 	}
@@ -8391,6 +8523,7 @@ void NifSkope::setCurrentFile( const QString & filename )
 
 	updateAllRecentFileActions();
 	refreshAllDocumentSessions();
+	refreshDocumentTabs();
 	updateHeaderPresentation();
 }
 

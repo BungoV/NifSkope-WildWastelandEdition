@@ -44,6 +44,7 @@ BSD License - see nifskope.h
 #include <QMimeData>
 #include <QUrl>
 #include <QProgressBar>
+#include <QStyle>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
@@ -223,10 +224,13 @@ protected:
 	void paintEvent( QPaintEvent * ) override
 	{
 		QPainter p( this );
-		p.fillRect( rect(), palette().color( QPalette::Base ) );
+		p.fillRect( rect(), QColor( wwSkinColor( "bgTree" ) ) );
 		if ( cw <= 0 || ch <= 0 ) {
-			p.setPen( palette().color( QPalette::PlaceholderText ) );
+			p.setPen( QColor( wwSkinColor( "textMuted" ) ) );
 			p.drawText( rect(), Qt::AlignCenter, tr( "pick a worldspace to see it here" ) );
+			p.setPen( QColor( wwSkinColor( "borderCard" ) ) );
+			p.setBrush( Qt::NoBrush );
+			p.drawRect( rect().adjusted( 0, 0, -1, -1 ) );
 			return;
 		}
 		// fit the cell grid into the widget, keep the aspect, centre it
@@ -256,9 +260,10 @@ protected:
 					qMax( 1.0, s - ( s > 3 ? 0.5 : 0 ) ) ) );
 			}
 		}
-		p.setPen( palette().color( QPalette::Mid ) );
+		p.setPen( QColor( wwSkinColor( "borderCard" ) ) );
 		p.setBrush( Qt::NoBrush );
 		p.drawRect( QRectF( ox, oy, s * cw, s * ch ) );
+		p.drawRect( rect().adjusted( 0, 0, -1, -1 ) );
 		if ( !label.isEmpty() ) {
 			p.setPen( QColor( wwSkinColor( "textMuted" ) ) );
 			p.drawText( QRect( 0, height() - 16, width(), 16 ), Qt::AlignCenter, label );
@@ -360,7 +365,10 @@ public:
 		outer->setContentsMargins( 0, 0, 0, 0 );
 		outer->setSpacing( 0 );
 		auto * sidePanel = new QFrame( this );
-		sidePanel->setObjectName( QStringLiteral( "SidePanel" ) );
+		sidePanel->setObjectName( QStringLiteral( "LodgenBody" ) );
+		sidePanel->setStyleSheet( QStringLiteral(
+			"QFrame#LodgenBody { background: transparent; border: none; border-top: 1px solid %1; }" )
+			.arg( wwSkinColor( "borderCard" ) ) );
 		auto * sideLay = new QVBoxLayout( sidePanel );
 		sideLay->setContentsMargins( 0, 0, 0, 0 );
 		sideLay->setSpacing( 0 );
@@ -654,13 +662,21 @@ public:
 			h->addWidget( pluginList, 1 );
 			auto * col = new QVBoxLayout();
 			col->setSpacing( 3 );
+			const QString sqBtnQss = QStringLiteral(
+				"QToolButton { background: %1; border: 1px solid %2; border-radius: 3px; color: %3; padding: 0px; }"
+				"QToolButton:hover { background: %4; }"
+				"QToolButton:pressed { background: %5; }" )
+				.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderBtn" ), wwSkinColor( "text" ),
+					wwSkinColor( "bgBtnHover" ), wwSkinColor( "bgBtnDown" ) );
 			auto * addBtn = new QToolButton( pluginHost );
 			addBtn->setText( QStringLiteral( "+" ) );
-			addBtn->setFixedSize( 23, 23 );
+			addBtn->setFixedSize( 24, 24 );
+			addBtn->setStyleSheet( sqBtnQss );
 			addBtn->setToolTip( tr( "Add plugins" ) );
 			auto * delBtn = new QToolButton( pluginHost );
 			delBtn->setText( QStringLiteral( "\u2212" ) );
-			delBtn->setFixedSize( 23, 23 );
+			delBtn->setFixedSize( 24, 24 );
+			delBtn->setStyleSheet( sqBtnQss );
 			delBtn->setToolTip( tr( "Remove the selected plugin" ) );
 			col->addWidget( addBtn );
 			col->addWidget( delBtn );
@@ -706,19 +722,29 @@ public:
 			h->addWidget( resourceList, 1 );
 			auto * col = new QVBoxLayout();
 			col->setSpacing( 3 );
+			const QString sqBtnQss = QStringLiteral(
+				"QToolButton { background: %1; border: 1px solid %2; border-radius: 3px; color: %3; padding: 0px; }"
+				"QToolButton:hover { background: %4; }"
+				"QToolButton:pressed { background: %5; }" )
+				.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderBtn" ), wwSkinColor( "text" ),
+					wwSkinColor( "bgBtnHover" ), wwSkinColor( "bgBtnDown" ) );
 			auto * addDirBtn = new QToolButton( resourceHost );
 			addDirBtn->setObjectName( QStringLiteral( "LodgenResourceAddFolder" ) );
 			addDirBtn->setText( QStringLiteral( "+" ) );
-			addDirBtn->setFixedSize( 23, 23 );
+			addDirBtn->setFixedSize( 24, 24 );
+			addDirBtn->setStyleSheet( sqBtnQss );
 			addDirBtn->setToolTip( tr( "Add a mod folder" ) );
 			auto * addBa2Btn = new QToolButton( resourceHost );
 			addBa2Btn->setObjectName( QStringLiteral( "LodgenResourceAddArchive" ) );
-			addBa2Btn->setText( QStringLiteral( "\u25A4" ) );
-			addBa2Btn->setFixedSize( 23, 23 );
-			addBa2Btn->setToolTip( tr( "Add an archive" ) );
+			addBa2Btn->setIcon( style()->standardIcon( QStyle::SP_DirOpenIcon ) );
+			addBa2Btn->setIconSize( QSize( 14, 14 ) );
+			addBa2Btn->setFixedSize( 24, 24 );
+			addBa2Btn->setStyleSheet( sqBtnQss );
+			addBa2Btn->setToolTip( tr( "Add an archive (.ba2 / .bsa)" ) );
 			auto * delResBtn = new QToolButton( resourceHost );
 			delResBtn->setText( QStringLiteral( "\u2212" ) );
-			delResBtn->setFixedSize( 23, 23 );
+			delResBtn->setFixedSize( 24, 24 );
+			delResBtn->setStyleSheet( sqBtnQss );
 			delResBtn->setToolTip( tr( "Remove the selected resource" ) );
 			col->addWidget( addDirBtn );
 			col->addWidget( addBa2Btn );
@@ -788,6 +814,7 @@ public:
 			if ( out.isEmpty() && QDir( QStringLiteral( "E:/Projects/Fallout 4 Mods/mods" ) ).exists() )
 				out = QStringLiteral( "E:/Projects/Fallout 4 Mods/mods/Generated LOD" );
 			outEdit->setText( out );
+			outEdit->setCursorPosition( 0 );
 		}
 		outEdit->setPlaceholderText( tr( "the mod folder the files land in" ) );
 		outEdit->setToolTip( tr( "A mod folder - in Mod Organizer, a folder under its mods folder; it is a Data\n"
@@ -1976,8 +2003,10 @@ public:
 		pl->addWidget( map, 1 );
 		progress = new QProgressBar( progressCard );
 		progress->setObjectName( QStringLiteral( "LodgenProgressBar" ) );
+		progress->setRange( 0, 100 );
+		progress->setValue( 0 );
 		progress->setTextVisible( true );
-		progress->setFormat( tr( "idle" ) );
+		progress->setFormat( tr( "Idle" ) );
 		pl->addWidget( progress );
 		previewCheck = new QCheckBox( tr( "Show chunks in the viewport as they finish" ), progressCard );
 		previewCheck->setChecked( true );
@@ -2222,11 +2251,19 @@ private:
 	{
 		auto * b = new QToolButton( parent );
 		b->setText( QStringLiteral( "\u2026" ) );
-		b->setFixedSize( 23, 23 );
+		b->setFixedSize( 24, 24 );
+		b->setStyleSheet( QStringLiteral(
+			"QToolButton { background: %1; border: 1px solid %2; border-radius: 3px; color: %3; padding: 0px; }"
+			"QToolButton:hover { background: %4; }"
+			"QToolButton:pressed { background: %5; }" )
+			.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderBtn" ), wwSkinColor( "text" ),
+				wwSkinColor( "bgBtnHover" ), wwSkinColor( "bgBtnDown" ) ) );
 		connect( b, &QToolButton::clicked, this, [this, edit, title]() {
 			const QString d = QFileDialog::getExistingDirectory( this, title, edit->text() );
-			if ( !d.isEmpty() )
+			if ( !d.isEmpty() ) {
 				edit->setText( d );
+				edit->setCursorPosition( 0 );
+			}
 		} );
 		return b;
 	}
@@ -2491,7 +2528,8 @@ private:
 		QString error;
 		const auto worlds = EsmWorld::listWorldspaces( pluginString(), &error );
 		for ( const auto & w : worlds )
-			wsBox->addItem( QString( "%1  (%2)" ).arg( w.second ).arg( w.first, 8, 16, QChar( '0' ) ), w.first );
+			wsBox->addItem( QStringLiteral( "%1 (%2)" ).arg( w.second )
+				.arg( QString::number( w.first, 16 ).toUpper() ), w.first );
 		if ( wsBox->count() == 0 )
 			wsBox->addItem( tr( "no worldspaces found" ), 0U );
 		worldChanged();
@@ -2918,10 +2956,14 @@ private:
 		summary->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 		// the folder's own name stands for the mod; the whole path is the tooltip
 		const QString mod = QFileInfo( outputDir() ).fileName();
-		summary->setToolTip( outputDir() );
-		summary->setText( tr( "Will write to %1%2: " ).arg( mod.isEmpty() ? outputDir() : mod )
-			.arg( QDir( outputDir() ).exists() ? QString() : tr( " (a new folder)" ) )
-			+ parts.join( QLatin1String( "; " ) ) + QChar( '.' ) );
+		const QString fullLine = tr( "Will write to %1%2: " ).arg( mod.isEmpty() ? outputDir() : mod )
+			.arg( QDir( outputDir() ).exists() ? QString() : tr( " (new)" ) )
+			+ parts.join( QLatin1String( "; " ) ) + QChar( '.' );
+		summary->setToolTip( outputDir() + QLatin1Char( '\n' ) + fullLine );
+		QString concise = fullLine;
+		if ( concise.size() > 140 )
+			concise = concise.left( 137 ).trimmed() + QStringLiteral( "\u2026" );
+		summary->setText( concise );
 	}
 
 
@@ -4079,7 +4121,7 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	auto * host = new QWidget( dock );
 	host->setObjectName( QStringLiteral( "LodPanelHost" ) );
 	auto * hostLayout = new QVBoxLayout( host );
-	hostLayout->setContentsMargins( 0, 0, 0, 0 );
+	hostLayout->setContentsMargins( 6, 4, 6, 6 );
 	hostLayout->setSpacing( 0 );
 
 	auto * tabs = new QTabBar( host );
@@ -4088,15 +4130,6 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	tabs->setDrawBase( false );
 	tabs->setExpanding( false );
 	tabs->setUsesScrollButtons( false );
-	tabs->setStyleSheet( QStringLiteral(
-		"QTabBar { background: transparent; border: none; margin: 0px; padding: 0px; }"
-		"QTabBar::tab { background: %1; color: %2; border: 1px solid %3; border-bottom: none; "
-		"border-top-left-radius: 4px; border-top-right-radius: 4px; padding: 4px 10px; margin: 0px 2px 0px 0px; }"
-		"QTabBar::tab:hover { background: %4; color: %5; }"
-		"QTabBar::tab:selected { background: %6; color: %5; border-color: %7; margin-bottom: -1px; }" )
-		.arg( wwSkinColor( "bgInput" ), wwSkinColor( "textMuted" ), wwSkinColor( "borderTab" ),
-			wwSkinColor( "bgTabHover" ), wwSkinColor( "textBright" ),
-			wwSkinColor( "bgPanel" ), wwSkinColor( "borderCard" ) ) );
 	tabs->setAccessibleName( QObject::tr( "LOD Generation panel mode" ) );
 
 	auto * stack = new QStackedWidget( host );

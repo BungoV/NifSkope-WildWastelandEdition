@@ -357,6 +357,217 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 		QTimer::singleShot( 0, syncTabified );
 	} );
 	QTimer::singleShot( 0, bar, syncTabified );
+
+	// Wave 167B: PBRMaterialEditorQt blue drop-zone overlay drag-and-dock directly from PbrDockTitle
+	// (no messy detached floating window while dragging; Esc/deactivate cancels; double-click floats).
+	class PbrDockDragFilter final : public QObject
+	{
+	public:
+		PbrDockDragFilter( QMainWindow * win, QDockWidget * d, QWidget * handle )
+			: QObject( handle ), m_win( win ), m_dock( d ), m_handle( handle )
+		{
+			handle->installEventFilter( this );
+		}
+		~PbrDockDragFilter() override
+		{
+			cancelDrag();
+			if ( m_overlay ) m_overlay->deleteLater();
+		}
+	protected:
+		enum class Zone { None, Left, Right, Above, Below, Tabify, Float };
+		struct Target {
+			Zone zone = Zone::None;
+			QPointer<QDockWidget> dock;
+			QRect globalRect;
+		};
+		void ensureOverlay()
+		{
+			if ( m_overlay ) return;
+			m_overlay = new QFrame( nullptr );
+			m_overlay->setObjectName( QStringLiteral( "PbrDockDropOverlay" ) );
+			m_overlay->setAttribute( Qt::WA_TranslucentBackground, true );
+			m_overlay->setAttribute( Qt::WA_TransparentForMouseEvents, true );
+			m_overlay->setAttribute( Qt::WA_ShowWithoutActivating, true );
+			m_overlay->setWindowFlags( Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
+				| Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus );
+			m_overlay->setStyleSheet( QStringLiteral(
+				"QFrame#PbrDockDropOverlay { background: rgba(51, 77, 128, 72); border: 2px solid #5c92e6; border-radius: 5px; }" ) );
+			m_overlay->hide();
+		}
+		void cancelDrag()
+		{
+			const bool wasDragging = m_dragging;
+			m_pressing = false;
+			m_dragging = false;
+			if ( qApp ) qApp->removeEventFilter( this );
+			if ( m_overlay ) m_overlay->hide();
+			if ( wasDragging ) QApplication::restoreOverrideCursor();
+		}
+		Target computeTarget( const QPoint & gp ) const
+		{
+			Target t;
+			if ( !m_win || !m_dock ) return t;
+			if ( !m_win->frameGeometry().contains( gp ) ) {
+				t.zone = Zone::Float;
+				t.globalRect = QRect( gp - QPoint( 120, 14 ), QSize( 240, 160 ) );
+				return t;
+			}
+			QDockWidget * hit = nullptr;
+			for ( QDockWidget * cand : m_win->findChildren<QDockWidget *>() ) {
+				if ( !cand || cand == m_dock || !cand->isVisible() || cand->isFloating() ) continue;
+				const QRect gr( cand->mapToGlobal( QPoint( 0, 0 ) ), cand->size() );
+				if ( gr.contains( gp ) ) {
+					hit = cand;
+					break;
+				}
+			}
+			if ( !hit ) return t;
+			t.dock = hit;
+			const QRect gr( hit->mapToGlobal( QPoint( 0, 0 ) ), hit->size() );
+			const int sideW = qMax( 40, gr.width() / 4 );
+			const int sideH = qMax( 40, gr.height() / 4 );
+			if ( gp.x() < gr.left() + sideW ) {
+				t.zone = Zone::Left;
+				t.globalRect = QRect( gr.left(), gr.top(), qMax( 44, gr.width() / 3 ), gr.height() );
+			} else if ( gp.x() > gr.right() - sideW ) {
+				t.zone = Zone::Right;
+				const int w = qMax( 44, gr.width() / 3 );
+				t.globalRect = QRect( gr.right() - w + 1, gr.top(), w, gr.height() );
+			} else if ( gp.y() < gr.top() + sideH ) {
+				t.zone = Zone::Above;
+				t.globalRect = QRect( gr.left(), gr.top(), gr.width(), qMax( 44, gr.height() / 2 ) );
+			} else if ( gp.y() > gr.bottom() - sideH ) {
+				t.zone = Zone::Below;
+				const int h = qMax( 44, gr.height() / 2 );
+				t.globalRect = QRect( gr.left(), gr.bottom() - h + 1, gr.width(), h );
+			} else {
+				t.zone = Zone::Tabify;
+				t.globalRect = gr.adjusted( 4, 4, -4, -4 );
+			}
+			return t;
+		}
+		void commitDrop( const QPoint & gp )
+		{
+			if ( !m_win || !m_dock ) return;
+			const Target t = computeTarget( gp );
+			if ( t.zone == Zone::None ) return;
+			if ( t.zone == Zone::Float ) {
+				m_dock->setFloating( true );
+				m_dock->move( gp - QPoint( m_dock->width() / 2, 12 ) );
+				m_dock->show();
+				return;
+			}
+			if ( !t.dock || t.dock == m_dock ) return;
+			if ( m_dock->isFloating() ) {
+				m_dock->setFloating( false );
+				m_win->addDockWidget( m_win->dockWidgetArea( t.dock ), m_dock );
+			}
+			switch ( t.zone ) {
+			case Zone::Right:
+				m_win->splitDockWidget( t.dock, m_dock, Qt::Horizontal );
+				break;
+			case Zone::Left:
+				m_win->splitDockWidget( t.dock, m_dock, Qt::Horizontal );
+				m_win->splitDockWidget( m_dock, t.dock, Qt::Horizontal );
+				break;
+			case Zone::Below:
+				m_win->splitDockWidget( t.dock, m_dock, Qt::Vertical );
+				break;
+			case Zone::Above:
+				m_win->splitDockWidget( t.dock, m_dock, Qt::Vertical );
+				m_win->splitDockWidget( m_dock, t.dock, Qt::Vertical );
+				break;
+			case Zone::Tabify:
+				m_win->tabifyDockWidget( t.dock, m_dock );
+				m_dock->raise();
+				break;
+			default:
+				break;
+			}
+			m_dock->show();
+		}
+		bool eventFilter( QObject * obj, QEvent * ev ) override
+		{
+			if ( m_pressing ) {
+				if ( ev->type() == QEvent::MouseMove ) {
+					auto * me = static_cast<QMouseEvent *>( ev );
+					if ( !( me->buttons() & Qt::LeftButton ) ) {
+						cancelDrag();
+						return false;
+					}
+					const QPoint gp = me->globalPosition().toPoint();
+					if ( !m_dragging && ( gp - m_pressGlobal ).manhattanLength() >= 10 ) {
+						m_dragging = true;
+						QApplication::setOverrideCursor( Qt::ClosedHandCursor );
+					}
+					if ( m_dragging ) {
+						const Target t = computeTarget( gp );
+						if ( t.zone != Zone::None && t.globalRect.isValid() ) {
+							ensureOverlay();
+							m_overlay->setGeometry( t.globalRect );
+							m_overlay->show();
+							m_overlay->raise();
+						} else if ( m_overlay ) {
+							m_overlay->hide();
+						}
+						return true;
+					}
+					return false;
+				}
+				if ( ev->type() == QEvent::MouseButtonRelease ) {
+					const bool wasDragging = m_dragging;
+					const QPoint gp = static_cast<QMouseEvent *>( ev )->globalPosition().toPoint();
+					cancelDrag();
+					if ( wasDragging ) {
+						commitDrop( gp );
+						return true;
+					}
+					return false;
+				}
+				if ( ev->type() == QEvent::KeyPress && static_cast<QKeyEvent *>( ev )->key() == Qt::Key_Escape ) {
+					cancelDrag();
+					return true;
+				}
+				if ( ev->type() == QEvent::ApplicationDeactivate ) {
+					cancelDrag();
+					return false;
+				}
+			}
+			if ( obj != m_handle ) return false;
+			if ( ev->type() == QEvent::MouseButtonDblClick && m_dock ) {
+				auto * me = static_cast<QMouseEvent *>( ev );
+				if ( me->button() == Qt::LeftButton ) {
+					if ( QWidget * ch = m_handle->childAt( me->position().toPoint() ) ) {
+						if ( qobject_cast<QAbstractButton *>( ch ) ) return false;
+					}
+					m_dock->setFloating( !m_dock->isFloating() );
+					return true;
+				}
+			}
+			if ( ev->type() == QEvent::MouseButtonPress && m_dock && !m_dock->isFloating() ) {
+				auto * me = static_cast<QMouseEvent *>( ev );
+				if ( me->button() != Qt::LeftButton ) return false;
+				if ( QWidget * ch = m_handle->childAt( me->position().toPoint() ) ) {
+					if ( qobject_cast<QAbstractButton *>( ch ) ) return false;
+				}
+				m_pressing = true;
+				m_dragging = false;
+				m_pressGlobal = me->globalPosition().toPoint();
+				if ( qApp ) qApp->installEventFilter( this );
+				return true;
+			}
+			return false;
+		}
+	private:
+		QPointer<QMainWindow> m_win;
+		QPointer<QDockWidget> m_dock;
+		QPointer<QWidget> m_handle;
+		QPointer<QFrame> m_overlay;
+		bool m_pressing = false;
+		bool m_dragging = false;
+		QPoint m_pressGlobal;
+	};
+	new PbrDockDragFilter( mw, dock, bar );
 }
 
 //! Set a redo panel's title, keeping the ˅ / ˃ collapse marker in sync
@@ -23903,7 +24114,7 @@ void NifSkope::initDockWidgets()
 	host->setObjectName( QStringLiteral( "LeftColumnHost" ) );
 	auto * hostLayout = new QVBoxLayout( host );
 	hostLayout->setContentsMargins( 6, 6, 6, 6 );
-	hostLayout->setSpacing( 6 );
+	hostLayout->setSpacing( 0 );
 	leftColumnSelector = new QTabBar( host );
 	leftColumnSelector->setObjectName( QStringLiteral( "LeftColumnModeSelector" ) );
 	leftColumnSelector->setDocumentMode( true );
@@ -23911,7 +24122,6 @@ void NifSkope::initDockWidgets()
 	leftColumnSelector->setExpanding( false );
 	leftColumnSelector->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 	leftColumnSelector->setUsesScrollButtons( false );
-	leftColumnSelector->setStyleSheet( wwSegmentedTabBarQss() );
 	// Header, Blocks, NIFs -- the strip order only:
 	// The tab INDEX means nothing outside this widget: every caller asks for a LeftColumnMode and the selector
 	// maps between the two through tabData, in both directions.
@@ -30296,29 +30506,37 @@ void NifSkope::restoreUi()
 				tb->setAttribute( Qt::WA_NoSystemBackground, true );
 				tb->setAutoFillBackground( false );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
-					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
+					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) ) {
+						btn->setFixedHeight( 20 );
+						btn->setStyleSheet( QStringLiteral(
+							"QToolButton#qt_toolbar_ext_button { min-width: 16px; max-width: 18px; min-height: 20px; max-height: 20px;"
+							" background: rgba(36, 38, 42, 185); border: 1px solid rgba(255, 255, 255, 24); border-radius: 3px; color: %1; }"
+							"QToolButton#qt_toolbar_ext_button:hover { background: rgba(56, 60, 68, 220); border-color: %2; }" )
+							.arg( wwSkinColor( "textBright" ), wwSkinColor( "focus" ) ) );
 						continue;
+					}
 					btn->setFixedHeight( 20 );
 					btn->setStyleSheet( vpBtnQss );
 				}
 				for ( QComboBox * cb : tb->findChildren<QComboBox *>() ) {
 					cb->setFixedHeight( 20 );
 				}
-				tb->setSizePolicy( tb == ui->tMode ? QSizePolicy::Preferred : QSizePolicy::Expanding, QSizePolicy::Fixed );
+				tb->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 				tb->setMinimumWidth( 0 );
 				tb->show();
 			}
 			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
-			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
+			headerRow->addStretch( 1 );
+			headerRow->addWidget( ui->tRender, 0, Qt::AlignVCenter );
 		}
 		if ( !viewportHeader->property( "wwFloatingOverlay" ).toBool() ) {
 			viewportHeader->setProperty( "wwFloatingOverlay", true );
-			viewportHeader->setParent( this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus );
 			viewportHeader->setAttribute( Qt::WA_TranslucentBackground, true );
 			viewportHeader->setAttribute( Qt::WA_NoSystemBackground, true );
 			viewportHeader->setAttribute( Qt::WA_StyledBackground, false );
 			viewportHeader->setAttribute( Qt::WA_ShowWithoutActivating, true );
 			viewportHeader->setAutoFillBackground( false );
+			viewportHeader->setParent( this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus );
 			viewportHeader->setMinimumWidth( 0 );
 			viewportHeader->setStyleSheet( QStringLiteral( "QWidget#ViewportHeaderBar { background: transparent; border: none; }" ) );
 
@@ -30343,6 +30561,18 @@ void NifSkope::restoreUi()
 					bar->setMinimumWidth( 0 );
 					bar->setMaximumWidth( w );
 					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
+					if ( QLayout * l = bar->layout() )
+						l->activate();
+					// Tight QRegion mask around visible child toolbars so zero uncovered HWND pixels composite black over Vulkan
+					QRegion maskRgn;
+					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
+						if ( tb && tb->isVisible() && !tb->geometry().isEmpty() )
+							maskRgn += tb->geometry().adjusted( 0, 0, 1, 1 );
+					}
+					if ( !maskRgn.isEmpty() )
+						bar->setMask( maskRgn );
+					else
+						bar->clearMask();
 					if ( !bar->isVisible() )
 						bar->show();
 #ifdef Q_OS_WIN
@@ -30429,7 +30659,7 @@ void NifSkope::restoreUi()
 				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
 				.arg( wwSkinColor( "text" ), wwSkinColor( "bgTitleHover" ), wwSkinColor( "borderPanel" ),
 				      wwSkinColor( "textBright" ), wwSkinColor( "bgTitleDown" ), wwSkinColor( "bgActive" ),
-				      wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ), wwSkinColor( "textMuted" ) );
+				      wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ), wwSkinColor( "textDisabled" ) );
 			if ( !wwTitleBar->findChild<QFrame *>( QStringLiteral( "TitleBarToolSep" ) ) ) {
 				auto * sep = new QFrame( wwTitleBar );
 				sep->setObjectName( QStringLiteral( "TitleBarToolSep" ) );
@@ -30501,14 +30731,8 @@ void NifSkope::restoreUi()
 	if ( lodPanelSelector )
 		wwBarRowBars.append( lodPanelSelector );
 	wwAlignBarRow( wwBarRowBars );
-	if ( leftColumnSelector && wwBarRowHeight() > 0 )
-		// `this` is the QMainWindow, and the strip needs it: the RIGHT hand air is the full air less the dock
-		// separator's width, and that style metric only answers res/style.qss's 3 px when it is asked WITH a
-		// widget.
-		leftColumnSelector->setStyleSheet( wwSegmentedTabBarQss( wwBarRowHeight(), this ) );
-	if ( lodPanelSelector && wwBarRowHeight() > 0 )
-		// THE SAME CALL, with the same two arguments, so the two strips cannot carry different sheets.
-		lodPanelSelector->setStyleSheet( wwSegmentedTabBarQss( wwBarRowHeight(), this ) );
+	// Wave 167B: Both LeftColumnModeSelector and LodPanelModeSelector are governed by the single shared
+	// flush PBRM tab rule in res/style.qss (no per-widget wwSegmentedTabBarQss() override).
 	// The second half of the same complaint: the dock's search row still began 4 px below the line the
 	// viewport's content begins on, because the file browser page's Designer layout carries topMargin 4.
 	wwStartContentBelowBar( ui->dockWidgetContents_7 );
@@ -30568,7 +30792,15 @@ void NifSkope::restoreUi()
 	// Preserve user widths, but discard the old section floor that kept the
 	// unified left column from folding around Block Details.
 	tree->header()->setMinimumSectionSize( 44 );
+	tree->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+	tree->header()->setStretchLastSection( true );
 	tree->setMinimumWidth( 1 );
+	// Ensure Name column never crowds Value off-screen ("Valu" clip) on restored narrow docks
+	if ( tree->viewport() && tree->viewport()->width() > 140 ) {
+		const int maxNameW = qMax( 110, ( tree->viewport()->width() * 55 ) / 100 );
+		if ( tree->header()->sectionSize( NifModel::NameCol ) > maxNameW )
+			tree->header()->resizeSection( NifModel::NameCol, maxNameW );
+	}
 	// after restoreState, which carries its own column visibility and would
 	// otherwise win over the default set at construction
 	tree->setColumnHidden( NifModel::TypeCol,
@@ -30744,6 +30976,7 @@ void NifSkope::loadTheme()
 	pal.setColor( QPalette::ToolTipBase, baseC );
 	pal.setColor( QPalette::ToolTipText, baseCTxt );
 	pal.setColor( QPalette::Text, baseCTxt );
+	pal.setColor( QPalette::PlaceholderText, QColor( wwSkinColor( "textMuted" ) ) );
 	pal.setColor( QPalette::Button, baseC );
 	pal.setColor( QPalette::ButtonText, baseCTxt );
 	pal.setColor( QPalette::BrightText, baseCBrightTxt );
@@ -30892,7 +31125,67 @@ void NifSkope::buildCustomTitleBar()
 	row->addWidget( controls, 0, Qt::AlignVCenter );
 
 	updateTitleBarIcons();
-	setMenuWidget( wwTitleBar );
+	setAnimated( false );
+
+	// Wave 167B: PBRMaterialEditorQt TopBar loaded-files tab strip right below CustomTitleBar
+	wwTopChrome = new QWidget( this );
+	wwTopChrome->setObjectName( QStringLiteral( "WindowTopChrome" ) );
+	auto * chromeCol = new QVBoxLayout( wwTopChrome );
+	chromeCol->setContentsMargins( 0, 0, 0, 0 );
+	chromeCol->setSpacing( 0 );
+	chromeCol->addWidget( wwTitleBar );
+
+	auto * topBarWrap = new QWidget( wwTopChrome );
+	auto * topBarWrapLay = new QHBoxLayout( topBarWrap );
+	topBarWrapLay->setContentsMargins( 3, 3, 3, 3 );
+	topBarWrapLay->setSpacing( 0 );
+
+	wwDocTopBar = new QFrame( topBarWrap );
+	wwDocTopBar->setObjectName( QStringLiteral( "TopBar" ) );
+	wwDocTopBar->setFixedHeight( 36 );
+	auto * topLay = new QHBoxLayout( wwDocTopBar );
+	topLay->setContentsMargins( 6, 4, 6, 4 );
+	topLay->setSpacing( 6 );
+
+	wwDocTabs = new QTabBar( wwDocTopBar );
+	wwDocTabs->setObjectName( QStringLiteral( "DocumentTabs" ) );
+	wwDocTabs->setDocumentMode( true );
+	wwDocTabs->setExpanding( false );
+	wwDocTabs->setDrawBase( false );
+	wwDocTabs->setMovable( false );
+	wwDocTabs->setElideMode( Qt::ElideMiddle );
+	wwDocTabs->setUsesScrollButtons( true );
+	wwDocTabs->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
+	connect( wwDocTabs, &QTabBar::currentChanged, this, &NifSkope::onWwDocumentTabChanged );
+	topLay->addWidget( wwDocTabs, 1 );
+
+	wwNewTabBtn = new QToolButton( wwDocTopBar );
+	wwNewTabBtn->setObjectName( QStringLiteral( "NewTabButton" ) );
+	wwNewTabBtn->setToolTip( tr( "Open NIF..." ) );
+	wwNewTabBtn->setFixedSize( 26, 26 );
+	wwNewTabBtn->setFocusPolicy( Qt::NoFocus );
+	{
+		QPixmap pm( 24, 24 );
+		pm.setDevicePixelRatio( 2.0 );
+		pm.fill( Qt::transparent );
+		QPainter p( &pm );
+		p.setRenderHint( QPainter::Antialiasing, true );
+		p.setPen( QPen( QColor( wwSkinColor( "textBright" ) ), 1.4, Qt::SolidLine, Qt::RoundCap ) );
+		p.drawLine( QPointF( 6.0, 2.0 ), QPointF( 6.0, 10.0 ) );
+		p.drawLine( QPointF( 2.0, 6.0 ), QPointF( 10.0, 6.0 ) );
+		wwNewTabBtn->setIcon( QIcon( pm ) );
+		wwNewTabBtn->setIconSize( QSize( 12, 12 ) );
+	}
+	connect( wwNewTabBtn, &QToolButton::clicked, this, [this]() {
+		if ( ui && ui->aOpen )
+			ui->aOpen->trigger();
+	} );
+	topLay->addWidget( wwNewTabBtn, 0, Qt::AlignVCenter );
+
+	topBarWrapLay->addWidget( wwDocTopBar );
+	chromeCol->addWidget( topBarWrap );
+	setMenuWidget( wwTopChrome );
+	refreshDocumentTabs();
 
 	// Fallback OS window move/maximize handler in case WM_NCHITTEST is bypassed by a child widget
 	class TitleBarDragFilter final : public QObject
@@ -30980,6 +31273,14 @@ void NifSkope::updateTitleBarIcons()
 			p.drawLine( QPointF( 10.0, 2.0 ), QPointF( 2.0, 10.0 ) );
 		} ) );
 		wwCloseButton->setIconSize( QSize( 12, 12 ) );
+	}
+	if ( wwNewTabBtn ) {
+		wwNewTabBtn->setIcon( paintIcon( [fg]( QPainter & p ) {
+			p.setPen( QPen( fg, 1.4, Qt::SolidLine, Qt::RoundCap ) );
+			p.drawLine( QPointF( 6.0, 2.0 ), QPointF( 6.0, 10.0 ) );
+			p.drawLine( QPointF( 2.0, 6.0 ), QPointF( 10.0, 6.0 ) );
+		} ) );
+		wwNewTabBtn->setIconSize( QSize( 12, 12 ) );
 	}
 }
 

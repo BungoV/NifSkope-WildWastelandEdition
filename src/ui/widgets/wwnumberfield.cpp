@@ -724,7 +724,7 @@ void WwScrubChrome::restyle()
 			"QLineEdit:disabled { background: transparent; color: %9; }" )
 			.arg( wwSkinColor( "bgInput" ), wwSkinColor( "border" ), wwSkinColor( "text" ),
 				  wwSkinColor( "bgInputHover" ), wwSkinColor( "borderHover" ), wwSkinColor( "focus" ),
-				  wwSkinColor( "bgWin" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) );
+				  wwSkinColor( "bgCombo" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) );
 		qss.replace( QLatin1String( "SELBG" ), wwSkinColor( "bgBtnHover" ) );
 		qss.replace( QLatin1String( "SELFG" ), wwSkinColor( "textBright" ) );
 		sb->setStyleSheet( qss );
