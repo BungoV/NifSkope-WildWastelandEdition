@@ -595,9 +595,9 @@ static void wwStyleCheckedRows( QMenu * m )
 
 QString wwBoxedButtonQss( const QString & padding )
 {
-	// PBRM Editor clean borderless toolbar button (CanvasTools QToolButton style)
+	// PBRM Editor clean borderless 24px-height toolbar button (CanvasTools QToolButton style)
 	QString s = QStringLiteral(
-		"QToolButton { padding: %1; min-height: 22px; border: 1px solid transparent; border-radius: 2px;"
+		"QToolButton { padding: %1; min-height: 24px; max-height: 24px; border: 1px solid transparent; border-radius: 3px;"
 		" background: transparent; color: %2; }"
 		"QToolButton:hover { background: %3; color: %4; }"
 		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
@@ -23844,8 +23844,8 @@ void NifSkope::setLeftColumnMode( LeftColumnMode mode )
 
 void NifSkope::initDockWidgets()
 {
-	// Wave 162C/164A: 3px #141517 window perimeter margin, top dock tabs, and visible 6px viewport border
-	setContentsMargins( 3, 0, 3, 0 );
+	// Wave 162C/164A/165A: 3px #141517 window perimeter margin (including bottom gap above status bar), top dock tabs, and visible 6px viewport border
+	setContentsMargins( 3, 0, 3, 3 );
 	setTabPosition( Qt::AllDockWidgetAreas, QTabWidget::North );
 	if ( ui->centralwidget ) {
 		ui->centralwidget->setAttribute( Qt::WA_StyledBackground, true );
@@ -30243,21 +30243,44 @@ void NifSkope::restoreUi()
 	// The mode toolbar is put ahead of the render toolbar during construction, so the row reads mode, then the
 	// verbs the mode governs, then the transform widgets - Blender's header order.
 	if ( viewportHeader && ui->tMode && ui->tRender ) {
+		viewportHeader->setObjectName( QStringLiteral( "ViewportHeaderBar" ) );
+		viewportHeader->setAttribute( Qt::WA_StyledBackground, true );
+		viewportHeader->setFixedHeight( 30 );
 		auto * headerRow = qobject_cast<QHBoxLayout *>( viewportHeader->layout() );
 		if ( headerRow ) {
+			headerRow->setContentsMargins( 3, 0, 3, 0 );
+			headerRow->setSpacing( 3 );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
 				tb->setMovable( false );
 				tb->setFloatable( false );
 				tb->setIconSize( QSize( 16, 16 ) );
+				tb->setFixedHeight( 28 );
 				// A QToolBar reports a tiny minimum because it is BUILT to overflow into an extension menu, so
 				// a layout will happily squeeze it and hide half its buttons behind a chevron.
 				tb->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Fixed );
 				tb->show();
 			}
-			// The mode bar takes its natural width; the render bar takes the slack.
-			headerRow->addWidget( ui->tMode, 0 );
-			headerRow->addWidget( ui->tRender, 1 );
+			// The mode bar takes its natural width; the render bar takes the slack — both VCenter-aligned on one 24px baseline.
+			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
+			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
+		}
+	}
+	// Wave 165A: Uniform 32px height & 24px VCenter baseline across top workspace toolbars (no stray trailing separator on tFile)
+	for ( QToolBar * tb : { ui->tFile, ui->tLOD, ui->tView } ) {
+		if ( !tb )
+			continue;
+		tb->setFixedHeight( 32 );
+		for ( QToolButton * b : tb->findChildren<QToolButton *>() )
+			b->setFixedHeight( 24 );
+	}
+	if ( ui->tFile ) {
+		const QList<QAction *> acts = ui->tFile->actions();
+		for ( int i = acts.size() - 1; i >= 0; --i ) {
+			if ( acts.at( i )->isSeparator() )
+				ui->tFile->removeAction( acts.at( i ) );
+			else
+				break;
 		}
 	}
 

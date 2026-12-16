@@ -636,7 +636,9 @@ public:
 		pluginList->setObjectName( QStringLiteral( "LodgenPluginList" ) );
 		pluginList->setMinimumWidth( 0 );
 		pluginList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
-		pluginList->setMaximumHeight( 56 );
+		pluginList->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		pluginList->setTextElideMode( Qt::ElideMiddle );
+		pluginList->setMaximumHeight( 48 );
 		{
 			const QStringList saved = settings.value( QStringLiteral( "LodGeneration/plugins" ) ).toStringList();
 			if ( saved.isEmpty() )
@@ -690,7 +692,9 @@ public:
 		resourceList->setObjectName( QStringLiteral( "LodgenResourceList" ) );
 		resourceList->setMinimumWidth( 0 );
 		resourceList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
-		resourceList->setMaximumHeight( 56 );
+		resourceList->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		resourceList->setTextElideMode( Qt::ElideMiddle );
+		resourceList->setMaximumHeight( 48 );
 		resourceList->addItems( settings.value( QStringLiteral( "LodGeneration/resources" ) ).toStringList() );
 		resourceList->setToolTip( tr(
 			"Mod folders and .ba2 / .bsa archives the meshes, textures and materials come\n"
@@ -749,7 +753,9 @@ public:
 		mo2StackList->setObjectName( QStringLiteral( "LodgenMo2StackList" ) );
 		mo2StackList->setMinimumWidth( 0 );
 		mo2StackList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
-		mo2StackList->setMaximumHeight( 56 );
+		mo2StackList->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		mo2StackList->setTextElideMode( Qt::ElideMiddle );
+		mo2StackList->setMaximumHeight( 48 );
 		mo2StackList->setSelectionMode( QAbstractItemView::NoSelection );
 		mo2StackList->setToolTip( tr( "Where the meshes, textures and materials come from, resolved from the\n"
 			"profile: the game's Data folder first, then each enabled mod from the bottom\n"
@@ -817,6 +823,7 @@ public:
 				"shadow heightmap and the identity channels; the stock engine reads only the\n"
 				"object and legacy terrain chunks. Choosing sets the outputs below." ) );
 			targetBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/target" ), 0 ).toInt() == 1 ? 1 : 0 );
+			targetBox->setMinimumHeight( 24 );
 			wwGuardWheel( targetBox );
 			f.add( page, tr( "Target" ), targetBox );
 			genLay->addLayout( f.g );
@@ -2014,7 +2021,7 @@ public:
 			} );
 		}
 		splitter->addWidget( progressPage );
-		splitter->setStretchFactor( 0, 4 );
+		splitter->setStretchFactor( 0, 5 );
 		splitter->setStretchFactor( 1, 1 );
 		{
 			QList<int> sizes;
@@ -2023,7 +2030,7 @@ public:
 			if ( sizes.size() == 2 && sizes[0] > 0 && sizes[1] > 0 )
 				splitter->setSizes( sizes );
 			else
-				splitter->setSizes( { 740, 220 } );
+				splitter->setSizes( { 780, 180 } );
 			connect( splitter, &QSplitter::splitterMoved, this, [this]( int, int ) {
 				QVariantList out;
 				for ( int s : splitter->sizes() )

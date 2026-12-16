@@ -11,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QTreeWidget>
@@ -136,6 +137,34 @@ QString formatInt( qulonglong value )
 		s.insert( i, QLatin1Char( ',' ) );
 	return s;
 }
+
+QString formatRadius( double r )
+{
+	if ( r >= 1000.0 )
+		return QStringLiteral( "%1k" ).arg( r / 1000.0, 0, 'f', 1 );
+	return QStringLiteral( "%1" ).arg( r, 0, 'f', 0 );
+}
+
+class ElidedLabel final : public QLabel
+{
+public:
+	explicit ElidedLabel( const QString & text, QWidget * parent = nullptr )
+		: QLabel( text, parent )
+	{
+		setMinimumWidth( 0 );
+		setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
+	}
+
+protected:
+	void paintEvent( QPaintEvent * ) override
+	{
+		QPainter p( this );
+		const QRect cr = contentsRect();
+		const QString elided = fontMetrics().elidedText( text(), Qt::ElideMiddle, cr.width() );
+		p.setPen( palette().color( QPalette::WindowText ) );
+		p.drawText( cr, Qt::AlignLeft | Qt::AlignVCenter, elided );
+	}
+};
 
 QFrame * makeCard( const QString & title, QVBoxLayout *& outBody )
 {
@@ -263,8 +292,9 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	m_groupTree->setUniformRowHeights( true );
 	m_groupTree->setMinimumHeight( 110 );
 	m_groupTree->setMaximumHeight( 220 );
+	m_groupTree->setHeaderHidden( false );
 	m_groupTree->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
-	m_groupTree->header()->setMinimumSectionSize( 44 );
+	m_groupTree->header()->setMinimumSectionSize( 36 );
 	m_groupTree->header()->setStretchLastSection( false );
 	m_groupTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
 	m_groupTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );
@@ -278,11 +308,9 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 
 	auto * pbrmRow = new QHBoxLayout;
 	pbrmRow->setSpacing( 6 );
-	m_pbrmName = new QLabel( QStringLiteral( "-" ), matCard );
+	m_pbrmName = new ElidedLabel( QStringLiteral( "-" ), matCard );
 	m_pbrmName->setTextInteractionFlags( Qt::TextSelectableByMouse );
 	m_pbrmName->setWordWrap( false );
-	m_pbrmName->setMinimumWidth( 0 );
-	m_pbrmName->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 	m_pbrmBadge = new QLabel( QStringLiteral( "Absent" ), matCard );
 	m_pbrmBadge->setObjectName( QStringLiteral( "PathBadge" ) );
 	pbrmRow->addWidget( m_pbrmName, 1 );
@@ -298,11 +326,11 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	m_texTree->setMinimumHeight( 125 );
 	m_texTree->setMaximumHeight( 160 );
 	m_texTree->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
-	m_texTree->header()->setMinimumSectionSize( 38 );
+	m_texTree->header()->setMinimumSectionSize( 32 );
 	m_texTree->header()->setStretchLastSection( false );
-	m_texTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
+	m_texTree->header()->setSectionResizeMode( 0, QHeaderView::ResizeToContents );
 	m_texTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );
-	m_texTree->header()->setSectionResizeMode( 2, QHeaderView::ResizeToContents );
+	m_texTree->header()->setSectionResizeMode( 2, QHeaderView::Stretch );
 	m_texTree->header()->setSectionResizeMode( 3, QHeaderView::ResizeToContents );
 	matLay->addWidget( m_texTree );
 	root->addWidget( matCard );
@@ -406,7 +434,7 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 		auto * it = new QTreeWidgetItem( m_groupTree );
 		it->setText( 0, label );
 		it->setText( 1, formatInt( qulonglong( grp.indexCount / 3u ) ) );
-		it->setText( 2, QStringLiteral( "%1 u" ).arg( double( grp.boundSphere[3] ), 0, 'f', 0 ) );
+		it->setText( 2, formatRadius( double( grp.boundSphere[3] ) ) );
 		it->setTextAlignment( 1, Qt::AlignRight | Qt::AlignVCenter );
 		it->setTextAlignment( 2, Qt::AlignRight | Qt::AlignVCenter );
 		it->setFlags( it->flags() | Qt::ItemIsUserCheckable );
@@ -438,7 +466,7 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 	const MapEntry maps[4] = {
 		{ "_d", "BaseColor (_d)", chunk.diffPath },
 		{ "_n", "Normal+Bent (_n)", chunk.nrmPath },
-		{ "_rmaos", "RMAOS (_rmaos)", chunk.rmaosPath },
+		{ "RMAO", "RMAOS (_rmaos)", chunk.rmaosPath },
 		{ "_e", "Emissive (_e)", chunk.emisPath },
 	};
 	for ( const MapEntry & me : maps ) {
@@ -447,7 +475,7 @@ bool LodhInspectorWidget::loadLodh( const QString & filePath, NifModel * nif )
 		auto * it = new QTreeWidgetItem( m_texTree );
 		it->setText( 0, QLatin1String( me.label ) );
 		if ( dds.valid ) {
-			it->setText( 1, QStringLiteral( "%1x%2" ).arg( dds.width ).arg( dds.height ) );
+			it->setText( 1, QStringLiteral( "%1\u00D7%2" ).arg( dds.width ).arg( dds.height ) );
 			it->setText( 2, dds.format );
 			it->setText( 3, formatMb( dds.fileBytes ) );
 			it->setToolTip( 0, QStringLiteral( "%1\n%2" ).arg( QLatin1String( me.fullName ), abs ) );
