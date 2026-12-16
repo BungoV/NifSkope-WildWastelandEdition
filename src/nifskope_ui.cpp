@@ -24274,7 +24274,9 @@ void NifSkope::initDockWidgets()
 	leftColumnStack->addWidget( blockWorkspaceSplitter );
 	leftColumnStack->addWidget( nifWorkspaceSplitter );
 	leftColumnStack->addWidget( headerContents );
+	hostLayout->setSpacing( -1 );
 	hostLayout->addWidget( leftColumnStack, 1 );
+	leftColumnSelector->raise();
 	dLeft->setWidget( host );
 	addDockWidget( Qt::LeftDockWidgetArea, dLeft );
 	if ( auto * dViewport = findChild<QDockWidget *>( QStringLiteral( "ViewportDock" ) ) ) {

@@ -4146,8 +4146,10 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 			stack->setCurrentIndex( page );
 	} );
 
+	hostLayout->setSpacing( -1 );
 	hostLayout->addWidget( tabs, 0 );
 	hostLayout->addWidget( stack, 1 );
+	tabs->raise();
 	dock->setWidget( host );
 	dock->setAllowedAreas( Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea | Qt::BottomDockWidgetArea );
 	mw->addDockWidget( Qt::RightDockWidgetArea, dock );

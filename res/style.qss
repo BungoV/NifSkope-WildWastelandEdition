@@ -537,7 +537,6 @@ QTabBar#LeftColumnModeSelector, QTabBar#LodPanelModeSelector {
     background: transparent;
     border: none;
     outline: none;
-    margin-bottom: -1px;
 }
 QTabBar#LeftColumnModeSelector::tab, QTabBar#LodPanelModeSelector::tab {
     background: ${bgCombo};
@@ -570,7 +569,10 @@ QStackedWidget#LeftColumnStack, QStackedWidget#LodPanelStack {
     border-bottom-left-radius: 3px;
     border-bottom-right-radius: 3px;
     margin-top: 0px;
-    padding: 6px;
+    padding: 0px;
+}
+QStackedWidget#LeftColumnStack {
+    padding: 2px;
 }
 QWidget#LeftColumnHost QToolButton[popupMode="2"],
 QWidget#LeftColumnHost QToolButton[popupMode="1"] {
