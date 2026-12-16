@@ -31137,7 +31137,7 @@ void NifSkope::buildCustomTitleBar()
 
 	auto * topBarWrap = new QWidget( wwTopChrome );
 	auto * topBarWrapLay = new QHBoxLayout( topBarWrap );
-	topBarWrapLay->setContentsMargins( 3, 3, 3, 3 );
+	topBarWrapLay->setContentsMargins( 0, 3, 0, 3 );
 	topBarWrapLay->setSpacing( 0 );
 
 	wwDocTopBar = new QFrame( topBarWrap );
@@ -31155,9 +31155,9 @@ void NifSkope::buildCustomTitleBar()
 	wwDocTabs->setMovable( false );
 	wwDocTabs->setElideMode( Qt::ElideMiddle );
 	wwDocTabs->setUsesScrollButtons( true );
-	wwDocTabs->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
+	wwDocTabs->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 	connect( wwDocTabs, &QTabBar::currentChanged, this, &NifSkope::onWwDocumentTabChanged );
-	topLay->addWidget( wwDocTabs, 1 );
+	topLay->addWidget( wwDocTabs, 0, Qt::AlignVCenter );
 
 	wwNewTabBtn = new QToolButton( wwDocTopBar );
 	wwNewTabBtn->setObjectName( QStringLiteral( "NewTabButton" ) );
@@ -31181,6 +31181,7 @@ void NifSkope::buildCustomTitleBar()
 			ui->aOpen->trigger();
 	} );
 	topLay->addWidget( wwNewTabBtn, 0, Qt::AlignVCenter );
+	topLay->addStretch( 1 );
 
 	topBarWrapLay->addWidget( wwDocTopBar );
 	chromeCol->addWidget( topBarWrap );

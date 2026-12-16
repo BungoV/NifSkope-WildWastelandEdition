@@ -140,6 +140,12 @@ QWidget#centralwidget QToolBar QToolButton:checked {
     border-color: ${focus};
     color: ${textBright};
 }
+QWidget#ViewportHeaderBar QToolButton#qt_toolbar_ext_button {
+    min-width: 12px;
+    max-width: 12px;
+    padding: 0px;
+    margin: 0px;
+}
 QWidget#ViewportHeaderBar QComboBox,
 QWidget#centralwidget QToolBar QComboBox {
     min-height: 18px;
@@ -206,7 +212,7 @@ QFrame#PbrDockTitle, QWidget#PbrDockTitle {
     border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
-    margin: 0px 0px -1px 0px;
+    margin: 0px;
 }
 QFrame#PbrDockTitle:hover, QWidget#PbrDockTitle:hover {
     border-color: ${borderHover};
@@ -238,6 +244,7 @@ QMainWindow::separator:vertical:hover { background: ${splitterHover}; border-top
 QMainWindow::separator:vertical:pressed { background: ${splitterPressed}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
 QSplitter { background: ${splitter}; }
 QSplitter::handle { background: ${splitter}; width: 3px; height: 3px; }
+QDockWidget QSplitter, QDockWidget QSplitter::handle { background: transparent; }
 QSplitter::handle:horizontal:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
 QSplitter::handle:horizontal:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
 QSplitter::handle:vertical:hover { background: ${splitterHover}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
@@ -541,10 +548,22 @@ QTabBar#LeftColumnModeSelector::tab:selected, QTabBar#LodPanelModeSelector::tab:
     background: ${bgPanel};
     color: ${textBright};
     border-color: ${borderPanel};
-    border-bottom: none;
+    border-bottom: 1px solid ${bgPanel};
+    margin-bottom: -1px;
 }
 QStackedWidget#LeftColumnStack, QStackedWidget#LodPanelStack {
     border-top: 1px solid ${borderPanel};
+    margin-top: -1px;
+}
+QWidget#LeftColumnHost QToolButton[popupMode="2"],
+QWidget#LeftColumnHost QToolButton[popupMode="1"] {
+    padding: 0px 14px 0px 6px;
+}
+QWidget#LeftColumnHost QToolButton::menu-indicator {
+    subcontrol-position: right center;
+    subcontrol-origin: padding;
+    right: 3px;
+    width: 8px;
 }
 
 /* PBRMaterialEditorQt TopBar loaded-files document tab strip (style.qss:402-445) */
@@ -562,20 +581,22 @@ QTabBar#DocumentTabs::tab {
     color: ${textMuted};
     border: 1px solid ${borderTab};
     border-radius: 4px;
-    padding: 3px 8px 3px 10px;
-    margin-right: 4px;
+    padding: 3px 10px 3px 10px;
+    margin: 0px 4px 0px 0px;
     min-height: 20px;
     max-width: 240px;
 }
 QTabBar#DocumentTabs::tab:hover:!selected {
     background: ${bgTabHover};
-    border-color: ${borderHover};
+    border: 1px solid ${borderHover};
     color: ${text};
 }
 QTabBar#DocumentTabs::tab:selected {
     background: ${bgBtn};
     color: ${accentText};
-    border-color: ${focus};
+    border: 1px solid ${focus};
+    border-radius: 4px;
+    margin-bottom: 0px;
     font-weight: 600;
 }
 QToolButton#TabCloseButton {
