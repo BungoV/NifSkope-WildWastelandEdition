@@ -302,7 +302,7 @@ protected:
 //! Compact 22px PBRM-styled dock title bar that auto-hides (0px) when tabified so the top QTabBar is the sole header.
 static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 {
-	if ( !mw || !dock || dock->objectName() == QLatin1String( "LeftColumnDock" ) )
+	if ( !mw || !dock )
 		return;
 	if ( dock->titleBarWidget() && dock->titleBarWidget()->objectName() == QLatin1String( "PbrDockTitle" ) )
 		return;
@@ -320,13 +320,15 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	lbl->setObjectName( QStringLiteral( "PbrDockTitleLabel" ) );
 	lay->addWidget( lbl, 1 );
 
-	auto * closeBtn = new QToolButton( bar );
-	closeBtn->setObjectName( QStringLiteral( "PbrDockCloseBtn" ) );
-	closeBtn->setText( QStringLiteral( "\u00D7" ) );
-	closeBtn->setFocusPolicy( Qt::NoFocus );
-	closeBtn->setToolTip( QObject::tr( "Close panel" ) );
-	QObject::connect( closeBtn, &QToolButton::clicked, dock, &QWidget::close );
-	lay->addWidget( closeBtn, 0 );
+	if ( dock->features() & QDockWidget::DockWidgetClosable ) {
+		auto * closeBtn = new QToolButton( bar );
+		closeBtn->setObjectName( QStringLiteral( "PbrDockCloseBtn" ) );
+		closeBtn->setText( QStringLiteral( "\u00D7" ) );
+		closeBtn->setFocusPolicy( Qt::NoFocus );
+		closeBtn->setToolTip( QObject::tr( "Close panel" ) );
+		QObject::connect( closeBtn, &QToolButton::clicked, dock, &QWidget::close );
+		lay->addWidget( closeBtn, 0 );
+	}
 
 	QObject::connect( dock, &QDockWidget::windowTitleChanged, lbl, &QLabel::setText );
 	dock->setTitleBarWidget( bar );
@@ -23893,11 +23895,8 @@ void NifSkope::initDockWidgets()
 	ui->BrowserDock = nullptr;
 	dLeft = new QDockWidget( tr( "Left Editor" ), this );
 	dLeft->setObjectName( QStringLiteral( "LeftColumnDock" ) );
-	dLeft->setAllowedAreas( Qt::LeftDockWidgetArea );
-	dLeft->setFeatures( QDockWidget::NoDockWidgetFeatures );
-	auto * hiddenTitle = new QWidget( dLeft );
-	hiddenTitle->setFixedHeight( 0 );
-	dLeft->setTitleBarWidget( hiddenTitle );
+	dLeft->setAllowedAreas( Qt::AllDockWidgetAreas );
+	dLeft->setFeatures( QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable );
 
 	auto * host = new QWidget( dLeft );
 	host->setObjectName( QStringLiteral( "LeftColumnHost" ) );
@@ -23962,6 +23961,9 @@ void NifSkope::initDockWidgets()
 	hostLayout->addWidget( leftColumnStack, 1 );
 	dLeft->setWidget( host );
 	addDockWidget( Qt::LeftDockWidgetArea, dLeft );
+	if ( auto * dViewport = findChild<QDockWidget *>( QStringLiteral( "ViewportDock" ) ) ) {
+		splitDockWidget( dLeft, dViewport, Qt::Horizontal );
+	}
 	// lane MODULES1 item 13: the Live Panel (WW_LIVEPANEL opens it at start; the live port's `panel <path>` any time)
 	wwLivePanelSetHooks( [this]( const QString & step ) { return wwLiveCommand( this, step ); }, [this]() {
 		if ( GLView * v = getGLView() )
@@ -30247,30 +30249,34 @@ void NifSkope::restoreUi()
 		viewportHeader->setAutoFillBackground( false );
 		viewportHeader->setAttribute( Qt::WA_StyledBackground, true );
 		viewportHeader->setFixedHeight( 24 );
-		// Wave 165D: Move viewport controls (Object Mode | Select | Add | Global | Overlays | Shading) to the BOTTOM of the 3D viewport
+		// Wave 165E: Match PBRMaterialEditorQt PreviewViewportPanel — 6px container margin around the 3D viewport
+		// so the #2d2f33 panel, 6px beveled corners, and #444850/#636976 hover outline are clearly visible,
+		// and float ViewportHeaderBar directly OVER the bottom of graphicsView with transparent background.
 		if ( QWidget * cw = centralWidget() ) {
-			cw->setObjectName( QStringLiteral( "centralwidget" ) );
+			cw->setObjectName( QStringLiteral( "PreviewViewportPanel" ) );
 			cw->setAttribute( Qt::WA_StyledBackground, true );
+			cw->style()->unpolish( cw );
+			cw->style()->polish( cw );
 			if ( auto * col = qobject_cast<QVBoxLayout *>( cw->layout() ) ) {
-				col->setContentsMargins( 2, 2, 2, 2 );
+				col->setContentsMargins( 6, 6, 6, 6 );
+				col->setSpacing( 0 );
 				col->removeWidget( viewportHeader );
-				col->addWidget( viewportHeader, 0 );
 			}
 		}
 		auto * headerRow = qobject_cast<QHBoxLayout *>( viewportHeader->layout() );
 		if ( headerRow ) {
-			headerRow->setContentsMargins( 3, 0, 3, 0 );
+			headerRow->setContentsMargins( 0, 0, 0, 0 );
 			headerRow->setSpacing( 3 );
 			const QString vpBtnQss = QStringLiteral(
 				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 5px; margin: 0px;"
-				" background-color: rgba(36, 38, 42, 155); border: 1px solid rgba(255, 255, 255, 16);"
+				" background-color: rgba(36, 38, 42, 185); border: 1px solid rgba(255, 255, 255, 22);"
 				" border-radius: 3px; color: %1; }"
 				"QToolButton[popupMode=\"2\"] { padding: 0px 15px 0px 5px; }"
 				"QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 5px; }"
-				"QToolButton:hover { background-color: rgba(60, 63, 68, 210); border-color: rgba(99, 105, 118, 190); color: %2; }"
+				"QToolButton:hover { background-color: rgba(60, 63, 68, 225); border-color: rgba(99, 105, 118, 210); color: %2; }"
 				"QToolButton:pressed, QToolButton::menu-button:pressed { background-color: %3; }"
 				"QToolButton:checked { background-color: %4; border-color: %5; color: %2; }"
-				"QToolButton:disabled { background: transparent; border-color: transparent; color: %6; }"
+				"QToolButton:disabled { background: rgba(36, 38, 42, 110); border-color: rgba(255, 255, 255, 10); color: %6; }"
 				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
 				.arg( wwSkinColor( "text" ), wwSkinColor( "textBright" ), wwSkinColor( "bgToolDown" ),
 				      wwSkinColor( "accent" ), wwSkinColor( "accentHover" ), wwSkinColor( "textDisabled" ) );
@@ -30282,8 +30288,8 @@ void NifSkope::restoreUi()
 				tb->setContentsMargins( 0, 0, 0, 0 );
 				tb->setFixedHeight( 24 );
 				tb->setStyleSheet( QStringLiteral(
-					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px 2px; margin: 0px; spacing: 2px; }"
-					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 26); }" ) );
+					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; spacing: 2px; }"
+					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 32); }" ) );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					btn->setFixedHeight( 20 );
 					btn->setStyleSheet( vpBtnQss );
@@ -30291,14 +30297,73 @@ void NifSkope::restoreUi()
 				for ( QComboBox * cb : tb->findChildren<QComboBox *>() ) {
 					cb->setFixedHeight( 20 );
 				}
-				// A QToolBar reports a tiny minimum because it is BUILT to overflow into an extension menu, so
-				// a layout will happily squeeze it and hide half its buttons behind a chevron.
-				tb->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Fixed );
+				tb->setSizePolicy( tb == ui->tMode ? QSizePolicy::Maximum : QSizePolicy::Ignored, QSizePolicy::Fixed );
+				tb->setMinimumWidth( 0 );
 				tb->show();
 			}
-			// The mode bar takes its natural width; the render bar takes the slack — both VCenter-aligned in the 24px bar.
 			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
 			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
+		}
+		if ( !viewportHeader->property( "wwFloatingOverlay" ).toBool() ) {
+			viewportHeader->setProperty( "wwFloatingOverlay", true );
+			viewportHeader->setParent( this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus );
+			viewportHeader->setAttribute( Qt::WA_TranslucentBackground, true );
+			viewportHeader->setAttribute( Qt::WA_ShowWithoutActivating, true );
+			viewportHeader->setMinimumWidth( 0 );
+			viewportHeader->setStyleSheet( QStringLiteral( "QWidget#ViewportHeaderBar { background: transparent; border: none; }" ) );
+
+			class ViewportOverlaySync final : public QObject {
+			public:
+				QPointer<NifSkope> win;
+				QPointer<QWidget> view;
+				QPointer<QWidget> bar;
+				ViewportOverlaySync( NifSkope * w, QWidget * v, QWidget * b )
+					: QObject( b ), win( w ), view( v ), bar( b ) {}
+				void sync() {
+					if ( !win || !view || !bar )
+						return;
+					if ( !win->isVisible() || win->isMinimized() || !view->isVisible() || view->width() < 60 || view->height() < 40 ) {
+						if ( bar->isVisible() )
+							bar->hide();
+						return;
+					}
+					const int inset = 6;
+					const int w = qMax( 60, view->width() - inset * 2 );
+					const QPoint tl = view->mapToGlobal( QPoint( inset, view->height() - bar->height() - inset ) );
+					bar->setMinimumWidth( 0 );
+					bar->setMaximumWidth( w );
+					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
+					if ( !bar->isVisible() )
+						bar->show();
+				}
+				bool eventFilter( QObject * obj, QEvent * ev ) override {
+					switch ( ev->type() ) {
+					case QEvent::Move:
+					case QEvent::Resize:
+					case QEvent::Show:
+					case QEvent::Hide:
+					case QEvent::WindowStateChange:
+					case QEvent::LayoutRequest:
+						sync();
+						break;
+					default:
+						break;
+					}
+					return QObject::eventFilter( obj, ev );
+				}
+			};
+			auto * syncObj = new ViewportOverlaySync( this, graphicsView, viewportHeader );
+			this->installEventFilter( syncObj );
+			if ( graphicsView )
+				graphicsView->installEventFilter( syncObj );
+			if ( auto * dViewport = findChild<QDockWidget *>( QStringLiteral( "ViewportDock" ) ) ) {
+				dViewport->installEventFilter( syncObj );
+				connect( dViewport, &QDockWidget::topLevelChanged, syncObj, [syncObj]( bool ) {
+					QTimer::singleShot( 0, syncObj, [syncObj]() { syncObj->sync(); } );
+				} );
+			}
+			QTimer::singleShot( 0, syncObj, [syncObj]() { syncObj->sync(); } );
+			QTimer::singleShot( 150, syncObj, [syncObj]() { syncObj->sync(); } );
 		}
 	}
 	if ( ui->tFile ) {
@@ -30308,6 +30373,59 @@ void NifSkope::restoreUi()
 				ui->tFile->removeAction( acts.at( i ) );
 			else
 				break;
+		}
+	}
+	// Wave 165E: Move Workspaces + LOD 0 / Animation / Collision into CustomTitleBar right after Help,
+	// freeing the entire top toolbar row so the beveled panels sit directly beneath the 32px title bar.
+	if ( wwTitleBar ) {
+		if ( auto * tbRow = qobject_cast<QHBoxLayout *>( wwTitleBar->layout() ) ) {
+			int insertIdx = ui->menubar ? tbRow->indexOf( ui->menubar ) + 1 : 1;
+			if ( insertIdx < 1 ) insertIdx = 1;
+			const QString titleToolBtnQss = QStringLiteral(
+				"QToolButton { min-height: 20px; max-height: 20px; padding: 0px 6px; margin: 0px;"
+				" background: transparent; border: 1px solid transparent; border-radius: 3px; color: %1; }"
+				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 6px; }"
+				"QToolButton:hover { background: %2; border-color: %3; color: %4; }"
+				"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
+				"QToolButton:checked { background: %6; border-color: %7; color: %4; }"
+				"QToolButton:disabled { background: transparent; border-color: transparent; color: %8; }"
+				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
+				.arg( wwSkinColor( "text" ), wwSkinColor( "bgTitleHover" ), wwSkinColor( "borderPanel" ),
+				      wwSkinColor( "textBright" ), wwSkinColor( "bgTitleDown" ), wwSkinColor( "bgActive" ),
+				      wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ) );
+			if ( !wwTitleBar->findChild<QFrame *>( QStringLiteral( "TitleBarToolSep" ) ) ) {
+				auto * sep = new QFrame( wwTitleBar );
+				sep->setObjectName( QStringLiteral( "TitleBarToolSep" ) );
+				sep->setFixedSize( 1, 14 );
+				sep->setStyleSheet( QStringLiteral( "background: rgba(255, 255, 255, 28);" ) );
+				tbRow->insertWidget( insertIdx++, sep, 0, Qt::AlignVCenter );
+			} else {
+				insertIdx++;
+			}
+			for ( QToolBar * tb : { ui->tFile, ui->tLOD, ui->tView } ) {
+				if ( !tb ) continue;
+				removeToolBar( tb );
+				tb->setParent( wwTitleBar );
+				tb->setMovable( false );
+				tb->setFloatable( false );
+				tb->setIconSize( QSize( 14, 14 ) );
+				tb->setContentsMargins( 0, 0, 0, 0 );
+				tb->setFixedHeight( 24 );
+				tb->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
+				tb->setStyleSheet( QStringLiteral(
+					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; spacing: 2px; }"
+					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 24); }" ) );
+				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
+					btn->setFixedHeight( 22 );
+					btn->setStyleSheet( titleToolBtnQss );
+				}
+				if ( tbRow->indexOf( tb ) < 0 )
+					tbRow->insertWidget( insertIdx++, tb, 0, Qt::AlignVCenter );
+				if ( !tb->actions().isEmpty() )
+					tb->show();
+				else
+					tb->hide();
+			}
 		}
 	}
 
@@ -30339,25 +30457,13 @@ void NifSkope::restoreUi()
 	 * children are restyled, which is the 2026-09-10 BUILD9 behaviour, and
 	 * the gate pins that the off value changes nothing. wwCompactTopBars()
 	 * is the ONE reader of that key -- wwBarRowButtonQss asks it too. */
-	QList<QWidget *> wwBarRowBars =
-		{ ui->tFile, ui->tLOD, ui->tView, leftColumnSelector };
-	// ui->menubar lives in the 32px CustomTitleBar (Wave 162A); viewportHeader manages its own 34px height & flat tMode/tRender.
-	// THE LOD GENERATION PANEL'S STRIP IS THE SAME ROW:
-	// bungo's correction of 2026-09-10, verbatim: "What?
+	QList<QWidget *> wwBarRowBars = { leftColumnSelector };
+	// ui->menubar + tFile/tLOD/tView/tAnim live in the 32px CustomTitleBar (Wave 165E); viewportHeader floats over the 3D viewport.
 	QTabBar * lodPanelSelector =
 		findChild<QTabBar *>( QStringLiteral( "LodPanelModeSelector" ) );
 	if ( lodPanelSelector )
 		wwBarRowBars.append( lodPanelSelector );
 	wwAlignBarRow( wwBarRowBars );
-	// Re-assert identical 32px height, 0 contentsMargins, and 24px buttons on tFile/tLOD/tView AFTER wwAlignBarRow
-	for ( QToolBar * tb : { ui->tFile, ui->tLOD, ui->tView } ) {
-		if ( !tb )
-			continue;
-		tb->setContentsMargins( 0, 0, 0, 0 );
-		tb->setFixedHeight( 32 );
-		for ( QToolButton * b : tb->findChildren<QToolButton *>() )
-			b->setFixedHeight( 24 );
-	}
 	if ( leftColumnSelector && wwBarRowHeight() > 0 )
 		// `this` is the QMainWindow, and the strip needs it: the RIGHT hand air is the full air less the dock
 		// separator's width, and that style metric only answers res/style.qss's 3 px when it is asked WITH a
@@ -30370,13 +30476,36 @@ void NifSkope::restoreUi()
 	// viewport's content begins on, because the file browser page's Designer layout carries topMargin 4.
 	wwStartContentBelowBar( ui->dockWidgetContents_7 );
 
-	// Apply compact 22px PBRM dock title bar to all docks (auto-hides when tabified) and keep 2px viewport frame margin
+	// Apply compact 22px PBRM dock title bar to all docks (auto-hides when tabified) and ensure ViewportDock is visible & framed
 	for ( QDockWidget * dock : findChildren<QDockWidget *>() )
 		setPbrDockTitle( this, dock );
-	if ( ui->centralwidget ) {
-		ui->centralwidget->setAttribute( Qt::WA_StyledBackground, true );
-		if ( QLayout * cl = ui->centralwidget->layout() )
-			cl->setContentsMargins( 2, 2, 2, 2 );
+	if ( auto * dViewport = findChild<QDockWidget *>( QStringLiteral( "ViewportDock" ) ) ) {
+		const bool needsMigrate = !settings.value( QStringLiteral( "UI/ViewportDockMigrated" ), false ).toBool()
+			|| dockWidgetArea( dViewport ) == Qt::NoDockWidgetArea
+			|| ( dLeft && !dViewport->isFloating() && dViewport->height() < 200 );
+		if ( needsMigrate ) {
+			settings.setValue( QStringLiteral( "UI/ViewportDockMigrated" ), true );
+			addDockWidget( Qt::LeftDockWidgetArea, dViewport );
+			if ( dLeft )
+				splitDockWidget( dLeft, dViewport, Qt::Horizontal );
+		}
+		dViewport->show();
+		if ( QWidget * vpHost = dViewport->widget() ) {
+			vpHost->setObjectName( QStringLiteral( "PreviewViewportPanel" ) );
+			vpHost->setAttribute( Qt::WA_StyledBackground, true );
+			vpHost->style()->unpolish( vpHost );
+			vpHost->style()->polish( vpHost );
+			if ( QLayout * cl = vpHost->layout() )
+				cl->setContentsMargins( 6, 4, 6, 6 );
+		}
+		if ( needsMigrate && dLeft ) {
+			QTimer::singleShot( 0, this, [this, dViewport]() {
+				if ( dLeft && dViewport ) {
+					splitDockWidget( dLeft, dViewport, Qt::Horizontal );
+					resizeDocks( { dLeft, dViewport }, { 320, 760 }, Qt::Horizontal );
+				}
+			} );
+		}
 	}
 
 	aSanitize->setChecked( settings.value( "File/Auto Sanitize", true ).toBool() );
@@ -30761,6 +30890,10 @@ void NifSkope::buildCustomTitleBar()
 		{
 			if ( m_ctrl && m_ctrl->geometry().contains( p ) ) return true;
 			if ( m_mb && m_mb->geometry().contains( p ) && m_mb->actionAt( m_mb->mapFrom( m_tb, p ) ) != nullptr ) return true;
+			for ( QWidget * w = m_tb ? m_tb->childAt( p ) : nullptr; w && w != m_tb; w = w->parentWidget() ) {
+				if ( qobject_cast<QToolButton *>( w ) || qobject_cast<QComboBox *>( w ) )
+					return true;
+			}
 			return false;
 		}
 		QWidget * m_tb; QMenuBar * m_mb; QWidget * m_ctrl; QMainWindow * m_win;
@@ -30923,7 +31056,14 @@ bool NifSkope::nativeEvent( const QByteArray & eventType, void * message, qintpt
 						const QPoint mp = ui->menubar->mapFrom( wwTitleBar, local );
 						onMenu = ui->menubar->rect().contains( mp ) && ui->menubar->actionAt( mp ) != nullptr;
 					}
-					if ( !onMin && !onMax && !onClose && !onMenu ) {
+					bool onTool = false;
+					for ( QWidget * w = wwTitleBar->childAt( local ); w && w != wwTitleBar; w = w->parentWidget() ) {
+						if ( qobject_cast<QToolButton *>( w ) || qobject_cast<QComboBox *>( w ) ) {
+							onTool = true;
+							break;
+						}
+					}
+					if ( !onMin && !onMax && !onClose && !onMenu && !onTool ) {
 						*result = HTCAPTION;
 						return true;
 					}

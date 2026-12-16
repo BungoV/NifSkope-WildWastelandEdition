@@ -2822,22 +2822,33 @@ NifSkope::NifSkope( bool background )
 	 * sized independently.
 	 */
 	{
-		QWidget * central = new QWidget( this );
-		central->setObjectName( QStringLiteral( "ViewportCentral" ) );
-		QVBoxLayout * col = new QVBoxLayout( central );
-		col->setContentsMargins( 0, 0, 0, 0 );
+		// Wave 165F: Make 3D Viewport a real draggable QDockWidget (matching PBRM Editor PreviewViewportPanel)
+		// with 6px beveled corners, 6px #2d2f33 inner margin, and #444850/#636976 hover outline.
+		setDockNestingEnabled( true );
+		setCentralWidget( nullptr );
+		auto * dViewport = new QDockWidget( tr( "3D Viewport" ), this );
+		dViewport->setObjectName( QStringLiteral( "ViewportDock" ) );
+		dViewport->setAllowedAreas( Qt::AllDockWidgetAreas );
+		dViewport->setFeatures( QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable );
+
+		QFrame * vpHost = new QFrame( dViewport );
+		vpHost->setObjectName( QStringLiteral( "PreviewViewportPanel" ) );
+		vpHost->setFrameShape( QFrame::StyledPanel );
+		vpHost->setAttribute( Qt::WA_StyledBackground, true );
+		QVBoxLayout * col = new QVBoxLayout( vpHost );
+		col->setContentsMargins( 6, 4, 6, 6 );
 		col->setSpacing( 0 );
-		// header FIRST, then the view: Blender's default position for it
-		viewportHeader = new QWidget( central );
-		viewportHeader->setObjectName( QStringLiteral( "ViewportHeader" ) );
+
+		// ViewportHeaderBar floats directly over the bottom of graphicsView (configured in restoreUi)
+		viewportHeader = new QWidget( vpHost );
+		viewportHeader->setObjectName( QStringLiteral( "ViewportHeaderBar" ) );
 		QHBoxLayout * headerRow = new QHBoxLayout( viewportHeader );
 		headerRow->setContentsMargins( 0, 0, 0, 0 );
 		headerRow->setSpacing( 0 );
-		col->addWidget( viewportHeader, 0 );
 
 		col->addWidget( graphicsView, 1 );
-
-		setCentralWidget( central );
+		dViewport->setWidget( vpHost );
+		addDockWidget( Qt::LeftDockWidgetArea, dViewport );
 	}
 
 	setContextMenuPolicy( Qt::NoContextMenu );
@@ -10721,34 +10732,9 @@ void NifSkope::load()
 		nif->undoStack->setClean();
 		setWindowModified( false );
 	}
-	// Wave 160C: Show & populate native .lodh Inspector dock on .lodh open; hide on regular NIFs
-	if ( loaded && f.suffix().compare( QLatin1String( "lodh" ), Qt::CaseInsensitive ) == 0 ) {
-		if ( !dLodh ) {
-			dLodh = new QDockWidget( tr( "HLOD Inspector" ), this );
-			dLodh->setObjectName( QStringLiteral( "LodhInspectorDock" ) );
-			dLodh->setTitleBarWidget( new QWidget( dLodh ) );
-			lodhInspector = new LodhInspectorWidget( dLodh );
-			lodhInspector->setRedrawCallback( [this]() {
-				if ( ogl )
-					ogl->update();
-			} );
-			dLodh->setWidget( lodhInspector );
-			if ( dLeft ) {
-				tabifyDockWidget( dLeft, dLodh );
-			} else {
-				addDockWidget( Qt::LeftDockWidgetArea, dLodh );
-			}
-			resizeDocks( { dLodh }, { 320 }, Qt::Horizontal );
-		}
-		if ( lodhInspector )
-			lodhInspector->loadLodh( fname, nif );
-		dLodh->show();
-		dLodh->raise();
-		QTimer::singleShot( 0, this, [this]() {
-			if ( dLodh && dLodh->isVisible() && dLodh->width() < 310 )
-				resizeDocks( { dLodh }, { 320 }, Qt::Horizontal );
-		} );
-	} else if ( dLodh ) {
+	// Wave 165F: .lodh uses the unified Left Editor node structure (Header | Blocks | Files) directly --
+	// no separate HLOD Inspector dock tab.
+	if ( dLodh ) {
 		dLodh->hide();
 		if ( lodhInspector )
 			lodhInspector->clear();

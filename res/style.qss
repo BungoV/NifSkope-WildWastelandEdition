@@ -105,13 +105,10 @@ QToolBar QToolButton {
     padding: 0px 6px;
     color: ${text};
 }
-/* Viewport-internal toolbars (tMode, tRender) sit at the bottom of the 3D viewport with a half-transparent background */
+/* Viewport-internal toolbars (tMode, tRender) float transparently over the bottom of the 3D viewport */
 QWidget#ViewportHeaderBar {
-    background-color: rgba(20, 21, 23, 140);
+    background: transparent;
     border: none;
-    border-top: 1px solid rgba(68, 72, 80, 110);
-    border-bottom-left-radius: 5px;
-    border-bottom-right-radius: 5px;
 }
 QWidget#ViewportHeaderBar QToolBar,
 QWidget#centralwidget QToolBar {
