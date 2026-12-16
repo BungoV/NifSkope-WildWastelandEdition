@@ -46,6 +46,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "data/nifvalue.h"
 #include "model/nifmodel.h"
 #include "model/kfmmodel.h"
+#include "ui/proximityscrollbar.h"
 #include "ui/widgets/timeline.h"
 
 #include <QApplication>
@@ -609,6 +610,8 @@ int main( int argc, char * argv[] )
 		// Register message handler
 		//qRegisterMetaType<Message>( "Message" );
 		qInstallMessageHandler( NifSkope::MessageOutput );
+
+		ProximityScrollBarController::install( a );
 
 		// Register types
 		qRegisterMetaType<NifValue>( "NifValue" );

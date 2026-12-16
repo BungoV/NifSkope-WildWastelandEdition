@@ -242,11 +242,14 @@ public:
 		scroll = new QScrollArea( splitter );
 		scroll->setObjectName( QStringLiteral( "WaterMarkSettingsScroll" ) );
 		scroll->setWidgetResizable( true );
+		scroll->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		scroll->setFrameShape( QFrame::NoFrame );
 		scroll->setStyleSheet( QStringLiteral( "QScrollArea#WaterMarkSettingsScroll { background: %1; border: none; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * page = new QWidget( scroll );
 		page->setObjectName( QStringLiteral( "WaterMarkSettingsPage" ) );
+		page->setMinimumWidth( 0 );
+		page->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 		page->setStyleSheet( QStringLiteral( "QWidget#WaterMarkSettingsPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
@@ -258,7 +261,10 @@ public:
 		auto makeCard = [layout, page]( const QString & title, QVBoxLayout *& outLay ) -> QFrame * {
 			auto * card = new QFrame( page );
 			card->setObjectName( QStringLiteral( "Card" ) );
+			card->setMinimumWidth( 0 );
+			card->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 			auto * cl = new QVBoxLayout( card );
+			cl->setSizeConstraint( QLayout::SetMinimumSize );
 			cl->setContentsMargins( 8, 6, 8, 6 );
 			cl->setSpacing( 5 );
 			if ( !title.isEmpty() ) {
@@ -281,19 +287,32 @@ public:
 			QLabel * add( QWidget * parent, const QString & label, QWidget * field )
 			{
 				auto * l = new QLabel( label, parent );
+				l->setWordWrap( true );
+				if ( field ) {
+					field->setMinimumWidth( 0 );
+					if ( auto * cb = qobject_cast<QComboBox *>( field ) ) {
+						cb->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
+						cb->setMinimumContentsLength( 6 );
+						cb->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
+					} else if ( qobject_cast<QLineEdit *>( field ) ) {
+						field->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
+					} else {
+						field->setSizePolicy( QSizePolicy::Ignored, field->sizePolicy().verticalPolicy() );
+					}
+				}
 				g->addWidget( l, row, 0 );
 				g->addWidget( field, row++, 1 );
 				return l;
 			}
 		};
-		const int labelW = 132;      // fits "Flow samples per cell" under its indent
+		const int labelW = 120;      // compact label column so fields never clip horizontally
 		auto form = [labelW]( int indent ) {
 			Form f;
 			f.g = new QGridLayout();
 			f.g->setContentsMargins( indent, 0, 0, 0 );
 			f.g->setHorizontalSpacing( 8 );
 			f.g->setVerticalSpacing( 5 );
-			f.g->setColumnMinimumWidth( 0, labelW - indent );
+			f.g->setColumnMinimumWidth( 0, qMax( 60, labelW - indent ) );
 			f.g->setColumnStretch( 1, 1 );
 			return f;
 		};
@@ -304,6 +323,8 @@ public:
 		Form src = form( 0 );
 		fileEdit = new QLineEdit( page );
 		fileEdit->setObjectName( QStringLiteral( "WaterMarkFileEdit" ) );
+		fileEdit->setMinimumWidth( 0 );
+		fileEdit->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 		fileEdit->setPlaceholderText( tr( "a version 3 .lodl" ) );
 		fileEdit->setToolTip( tr( "The whole-worldspace landscape file whose water is being\n"
 			"marked. It must carry the version 3 water sections, which the\n"

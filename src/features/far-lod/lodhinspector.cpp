@@ -159,14 +159,19 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	: QWidget( parent )
 {
 	setObjectName( QStringLiteral( "LodhInspector" ) );
-	// Exact PBRM Editor design tokens (wt-pbrmed-openpbr1/resources/style.qss)
+	setAttribute( Qt::WA_StyledBackground, true );
+	setMinimumWidth( 240 );
+	setSizePolicy( QSizePolicy::Preferred, QSizePolicy::Preferred );
+	resize( 360, 640 );
+	// Exact live PBRMaterialEditorQt design tokens (PBRMaterialEditorQt/resources/style.qss)
 	setStyleSheet( QStringLiteral(
-		"QWidget#LodhInspector { background: #27292d; color: #e6e8eb; font-family: \"Segoe UI\"; font-size: 9pt; }"
-		"QWidget#LodhInspector QScrollArea { border: none; background: #27292d; }"
-		"QWidget#LodhInspector QWidget#ScrollBody { background: #27292d; }"
-		"QWidget#LodhInspector QFrame#Card { background: #2b2d31; border: 1px solid #474a50; border-radius: 2px; }"
+		"QWidget#LodhInspector { background: #2d2f33; border: 1px solid #444850; border-radius: 6px; color: #e6e8eb; font-family: \"Segoe UI\"; font-size: 9pt; }"
+		"QWidget#LodhInspector:hover { border-color: #636976; }"
+		"QWidget#LodhInspector QScrollArea { border: none; background: transparent; }"
+		"QWidget#LodhInspector QWidget#ScrollBody { background: transparent; }"
+		"QWidget#LodhInspector QFrame#Card { background: #282a2e; border: 1px solid #44474e; border-radius: 3px; }"
 		"QWidget#LodhInspector QLabel { background: transparent; color: #e6e8eb; }"
-		"QWidget#LodhInspector QLabel#SectionTitle { color: #f0a54a; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid #484b50; }"
+		"QWidget#LodhInspector QLabel#SectionTitle { color: #f0a54a; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid #44474e; }"
 		"QWidget#LodhInspector QLabel#Muted { color: #aeb3ba; }"
 		"QWidget#LodhInspector QLabel#PathBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: #274b3a; color: #a9e4c5; }"
 		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"warn\"] { background: #5b4524; color: #ffc56a; }"
@@ -175,7 +180,7 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 		"QWidget#LodhInspector QPushButton { background: #3a3d42; border: 1px solid #50545a; border-radius: 2px; min-height: 23px; padding: 1px 8px; color: #e6e8eb; }"
 		"QWidget#LodhInspector QPushButton:hover { background: #484c52; }"
 		"QWidget#LodhInspector QPushButton:pressed { background: #355f86; }"
-		"QWidget#LodhInspector QTreeWidget { background: #27292d; alternate-background-color: #2d3034; color: #e6e8eb; border: 1px solid #4d5056; outline: none; }"
+		"QWidget#LodhInspector QTreeWidget { background: #232529; alternate-background-color: #282a2e; color: #e6e8eb; border: 1px solid #44474e; border-radius: 2px; outline: none; }"
 		"QWidget#LodhInspector QTreeWidget::item { min-height: 22px; }"
 		"QWidget#LodhInspector QTreeWidget::item:selected { background: #3d6f9f; color: #ffffff; }"
 		"QWidget#LodhInspector QHeaderView::section { background: #2c2f33; color: #aeb3ba; border: none; border-right: 1px solid #3a3d42; border-bottom: 1px solid #3a3d42; padding: 3px 6px; }"
@@ -187,10 +192,13 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 
 	auto * scroll = new QScrollArea( this );
 	scroll->setWidgetResizable( true );
+	scroll->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 	scroll->setFrameShape( QFrame::NoFrame );
 
 	auto * body = new QWidget( scroll );
 	body->setObjectName( QStringLiteral( "ScrollBody" ) );
+	body->setMinimumWidth( 0 );
+	body->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 	auto * root = new QVBoxLayout( body );
 	root->setContentsMargins( 8, 8, 8, 8 );
 	root->setSpacing( 8 );
@@ -255,6 +263,8 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	m_groupTree->setUniformRowHeights( true );
 	m_groupTree->setMinimumHeight( 110 );
 	m_groupTree->setMaximumHeight( 220 );
+	m_groupTree->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+	m_groupTree->header()->setMinimumSectionSize( 44 );
 	m_groupTree->header()->setStretchLastSection( false );
 	m_groupTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
 	m_groupTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );
@@ -272,6 +282,9 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	pbrmLbl->setObjectName( QStringLiteral( "Muted" ) );
 	m_pbrmName = new QLabel( QStringLiteral( "-" ), matCard );
 	m_pbrmName->setTextInteractionFlags( Qt::TextSelectableByMouse );
+	m_pbrmName->setWordWrap( true );
+	m_pbrmName->setMinimumWidth( 0 );
+	m_pbrmName->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 	m_pbrmBadge = new QLabel( QStringLiteral( "Absent" ), matCard );
 	m_pbrmBadge->setObjectName( QStringLiteral( "PathBadge" ) );
 	pbrmRow->addWidget( pbrmLbl );
@@ -287,6 +300,8 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	m_texTree->setUniformRowHeights( true );
 	m_texTree->setMinimumHeight( 125 );
 	m_texTree->setMaximumHeight( 160 );
+	m_texTree->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+	m_texTree->header()->setMinimumSectionSize( 44 );
 	m_texTree->header()->setStretchLastSection( false );
 	m_texTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
 	m_texTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );

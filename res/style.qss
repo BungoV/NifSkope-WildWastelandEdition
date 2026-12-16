@@ -12,50 +12,102 @@
     ${rgb} = Highlight colors in an "R, G, B" string to combine with opacity in rgba()
 
     Skin variables (substituted by NifSkope::loadTheme from skinVars[]):
-    ${bg} ${bgWin} ${bgBar} ${bgPanel} ${bgAlt} ${bgCard} ${bgInput}
-    ${bgBtn} ${bgBtnHover} ${bgBtnDown} ${bgHeader} ${bgTabHover}
-    ${border} ${borderDim} ${borderStrong} ${borderCard} ${borderBtn}
-    ${borderGroup} ${borderTab} ${borderDisabled} ${splitter}
-    ${focus} ${scroll} ${scrollHover}
-    ${text} ${textMuted} ${textBright} ${textDisabled} ${accent} ${accentText}
-    ${checkBg} ${checkBorder} ${checkDisabledBg} ${checkDisabledBorder}
-    ${toggle} ${toggleBorder} ${toggleDisabled} ${danger}
-    ${badgeOkBg} ${badgeOkText} ${badgeWarnBg} ${badgeWarnText}
-    ${badgeErrBg} ${badgeErrText} ${badgeOverride} ${badgeVersion}
-
-    The dark column of that table is the PBR Material Editor's palette
-    (wt-pbrmed-openpbr1/resources/style.qss), so all FO4CS tools read as one
-    product. Do NOT hardcode hex here: the same sheet serves the light theme,
-    and every colour below must come from a variable or palette() or the light
-    theme turns into dark widgets on a light window.
+    The dark column matches live PBRMaterialEditorQt/resources/style.qss
+    (#141517 canvas/titlebar/statusbar, #2d2f33 6px-rounded panels/topbar,
+    #282a2e 3px-rounded cards, #26282d 6px-rounded menus, #232529 combos,
+    32px CustomTitleBar, chevron/check XPMs). Every colour uses a variable so
+    the light theme stays clean.
 
     Deliberately NOT styled here:
     - fonts: the view font is a user setting (Settings > General), and a
       font-family in QSS outranks setFont() — it would silently kill it.
     - QWidget as a blanket selector: it fills custom-painted widgets (GL
       container, timeline views) that draw their own background.
-    - ::item colours: the palette already carries Highlight/HighlightedText,
-      and the item delegates paint their own foregrounds (link blue, diff
-      grey, pinned star). Leave item foregrounds to Fusion + delegates.
 */
 
 
-/* ---------------------------------------------------------------- surfaces */
+/* -------------------------------------------------------- window & titlebar */
 
-QMainWindow, QDialog { background: ${bgWin}; }
-QMenuBar, QStatusBar { background: ${bgBar}; color: ${text}; }
-QMenuBar { border-bottom: 1px solid ${borderStrong}; }
-QStatusBar { color: ${textMuted}; border-top: 1px solid ${borderStrong}; min-height: 22px; }
-QToolBar { background: ${bgPanel}; color: ${text}; border: 1px solid transparent; border-bottom: 1px solid ${borderStrong}; padding: 2px 6px; spacing: 4px; }
-QMenu { background: ${bgBar}; color: ${text}; border: 1px solid ${borderStrong}; padding: 2px 0; }
-QMenu::item { padding: 5px 24px 5px 12px; }
-QMenuBar::item { padding: 4px 8px; background: transparent; border-radius: 2px; }
-QMenuBar::item:selected, QMenu::item:selected { background: ${bgActive}; color: ${textBright}; }
-QMenu::item:disabled { color: ${textDisabled}; }
-QMenu::separator { height: 1px; background: ${borderDim}; margin: 4px 8px; }
+QMainWindow { background: ${bgWin}; }
+QDialog { background: ${bgPanel}; }
+QWidget#CustomTitleBar { background: ${bgBar}; }
+QMenuBar#TitleMenuBar { background: transparent; border: none; color: ${text}; }
+QLabel#TitleBarText { color: ${textMuted}; }
+QToolButton#TitleBarButton, QToolButton#TitleBarCloseButton {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    min-height: 32px;
+    max-height: 32px;
+    min-width: 44px;
+    max-width: 44px;
+    padding: 0px;
+}
+QToolButton#TitleBarButton:hover { background: ${bgTitleHover}; }
+QToolButton#TitleBarButton:pressed { background: ${bgTitleDown}; }
+QToolButton#TitleBarCloseButton:hover { background: #c42b1c; }
+QToolButton#TitleBarCloseButton:pressed { background: #a32216; }
 
-/* Docks are the whole layout in NifSkope, so their titles carry the crisp
-   PBRM Editor header bar (#25272a, #f2f3f5 bold, #1b1c1f bottom border). */
+
+/* ---------------------------------------------------------- menus & bars */
+
+QMenuBar { background: ${bgBar}; color: ${text}; border: none; }
+QMenuBar::item {
+    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+}
+QMenuBar::item:selected {
+    background: ${bgMenuHover};
+    border-color: transparent;
+}
+QMenuBar::item:pressed, QMenuBar::item:selected:pressed {
+    background: ${bgMenu};
+    border: 1px solid ${borderPanel};
+    border-bottom: 1px solid ${bgMenu};
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+}
+
+QMenu {
+    background-color: ${bgMenu};
+    color: ${text};
+    border: 1px solid ${borderPanel};
+    border-radius: 6px;
+    padding: 4px;
+}
+QMenu[barMenu="true"] { border-top-left-radius: 0px; }
+QMenu::item { padding: 5px 30px 5px 12px; border-radius: 4px; }
+QMenu::right-arrow { right: 8px; }
+QMenu::item:selected { background: ${bgActive}; color: ${textBright}; }
+QMenu::item:disabled { color: ${textDisabled}; background: transparent; }
+QMenu::separator { height: 1px; background: ${borderDim}; margin: 4px 6px; }
+
+/* Top toolbars read as PBRM Editor's #2d2f33 TopBar strip over #141517 canvas */
+QToolBar {
+    background: ${bgPanel};
+    color: ${text};
+    border: 1px solid ${borderPanel};
+    border-radius: 6px;
+    padding: 1px 4px;
+    spacing: 2px;
+}
+
+QStatusBar {
+    background: ${bgBar};
+    color: ${textMuted};
+    min-height: 24px;
+    max-height: 24px;
+    padding: 0px;
+}
+QStatusBar::item { border: none; }
+
+
+/* -------------------------------------------------------- docks & splitters */
+
 QDockWidget {
     titlebar-close-icon: url(:/wnd/close);
     titlebar-normal-icon: url(:/wnd/undock);
@@ -64,28 +116,42 @@ QDockWidget {
 QDockWidget::title {
     background: ${bgBar};
     color: ${textBright};
-    border-bottom: 1px solid ${borderStrong};
+    border-bottom: 1px solid ${borderPanel};
     padding: 5px 8px;
     font-weight: 600;
     text-align: left;
 }
-QMainWindow::separator { background: ${splitter}; width: 2px; height: 2px; }
-QSplitter::handle { background: ${splitter}; width: 2px; height: 2px; }
-
-QWidget#LeftColumnHost { background: ${bgPanel}; }
+QMainWindow::separator { background: ${splitter}; width: 3px; height: 3px; }
+QMainWindow::separator:horizontal:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
+QMainWindow::separator:horizontal:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
+QMainWindow::separator:vertical:hover { background: ${splitterHover}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
+QMainWindow::separator:vertical:pressed { background: ${splitterPressed}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
+QSplitter { background: ${splitter}; }
+QSplitter::handle { background: ${splitter}; width: 3px; height: 3px; }
+QSplitter::handle:horizontal:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
+QSplitter::handle:horizontal:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
+QSplitter::handle:vertical:hover { background: ${splitterHover}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
+QSplitter::handle:vertical:pressed { background: ${splitterPressed}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
 
 QScrollArea, QAbstractScrollArea { border: none; }
 QFrame[frameShape="4"], QFrame[frameShape="5"] { color: ${borderDim}; }
 
-/* Shared PBRM Editor structural cards, headings, and status badges */
-QFrame#TopBar, QFrame#SidePanel, QFrame#PreviewPanel {
-    background: ${bgPanel};
-    border: 1px solid ${borderStrong};
+/* Live PBRMaterialEditorQt beveled 6px panels with subtle #636976 hover outline */
+QFrame#TopBar, QFrame#SidePanel, QFrame#PagesPanel, QFrame#PreviewViewportPanel, QFrame#PreviewSettingsPanel,
+QWidget#LeftColumnHost, QWidget#centralwidget {
+    background-color: ${bgPanel};
+    border: 1px solid ${borderPanel};
+    border-radius: 6px;
 }
+QFrame#TopBar:hover, QFrame#SidePanel:hover, QFrame#PagesPanel:hover, QFrame#PreviewViewportPanel:hover, QFrame#PreviewSettingsPanel:hover,
+QWidget#LeftColumnHost:hover, QWidget#centralwidget:hover, QToolBar:hover {
+    border-color: ${borderHover};
+}
+QFrame#PreviewPanel { background: transparent; border: none; }
 QFrame#Card {
     background: ${bgCard};
     border: 1px solid ${borderCard};
-    border-radius: 2px;
+    border-radius: 3px;
 }
 QLabel#SectionTitle { color: ${textBright}; font-weight: 600; }
 QLabel#PreviewSubheading {
@@ -93,7 +159,7 @@ QLabel#PreviewSubheading {
     font-weight: 600;
     padding-top: 5px;
     padding-bottom: 2px;
-    border-bottom: 1px solid ${borderTab};
+    border-bottom: 1px solid ${borderPanel};
 }
 QLabel#GroupTitle { color: ${accent}; font-weight: 600; padding-top: 5px; }
 QLabel#Muted { color: ${textMuted}; }
@@ -101,36 +167,58 @@ QLabel#StateBadge { font-weight: 600; padding: 0 2px; background: transparent; c
 QLabel#StateBadge[stateKind="override"] { color: ${badgeOverride}; }
 QLabel#StateBadge[stateKind="invalid"] { color: ${danger}; }
 QLabel#StateBadge[stateKind="runtime"] { color: ${accentText}; }
-QLabel#VersionBadge { color: ${badgeVersion}; padding: 0 6px; }
+QLabel#VersionBadge { color: ${badgeVersion}; padding: 0px 6px; margin: 0px; }
 QLabel#PathBadge {
     font-weight: 600;
     padding: 2px 5px;
-    border-radius: 2px;
+    border-radius: 3px;
     background: ${badgeOkBg};
     color: ${badgeOkText};
 }
 QLabel#PathBadge[pathKind="absolute"] { background: ${badgeWarnBg}; color: ${badgeWarnText}; }
 QLabel#PathBadge[pathKind="invalid"] { background: ${badgeErrBg}; color: ${badgeErrText}; }
 
-/* Fix tooltip display */
 QToolTip {
     color: ${text};
-    background-color: ${bgBar};
-    border: 1px solid ${borderStrong};
+    background-color: ${bgMenu};
+    border: 1px solid ${borderPanel};
+    border-radius: 3px;
     padding: 4px 7px;
 }
 
 
 /* ------------------------------------------------------------------- views */
 
-QTreeView, QTreeWidget, QListView, QListWidget, QTableView, QTableWidget, QPlainTextEdit, QTextEdit {
-    background: ${bgPanel};
+QTreeView, QTreeWidget, QListView, QListWidget, QTableView, QTableWidget {
+    background: ${bgTree};
     alternate-background-color: ${bgAlt};
     border: 1px solid ${border};
+    border-radius: 4px;
+    padding: 2px;
     outline: none;
 }
+QPlainTextEdit, QTextEdit {
+    background: ${checkBg};
+    color: ${text};
+    border: 1px solid ${borderPanel};
+    border-radius: 3px;
+    padding: 4px 6px;
+    selection-background-color: ${toggle};
+    selection-color: #ffffff;
+}
+QPlainTextEdit:focus, QTextEdit:focus { border-color: ${focus}; }
 QTreeView::item, QTableView::item { min-height: 22px; }
-QListWidget::item { min-height: 24px; padding-left: 7px; }
+QListWidget::item { min-height: 24px; padding-left: 7px; border-radius: 3px; }
+QTreeView::branch:has-children:!has-siblings:closed,
+QTreeView::branch:closed:has-children:has-siblings {
+    border-image: none;
+    image: url(:/wnd/chevron_right.xpm);
+}
+QTreeView::branch:open:has-children:!has-siblings,
+QTreeView::branch:open:has-children:has-siblings {
+    border-image: none;
+    image: url(:/wnd/chevron_down.xpm);
+}
 QHeaderView { background: ${bgHeader}; }
 QHeaderView::section {
     background: ${bgHeader};
@@ -160,25 +248,89 @@ QListWidget#categoryList::item::text { padding-left: 8px; }
 
 /* ------------------------------------------------------------ scroll bars */
 
-QScrollBar:vertical { background: ${bgBar}; width: 14px; margin: 0; }
-QScrollBar:horizontal { background: ${bgBar}; height: 14px; margin: 0; }
-QScrollBar::handle:vertical { background: ${scroll}; min-height: 30px; border-radius: 5px; margin: 2px; }
-QScrollBar::handle:horizontal { background: ${scroll}; min-width: 30px; border-radius: 5px; margin: 2px; }
+QScrollBar:vertical { background: transparent; width: 12px; margin: 0; border: none; }
+QScrollBar:horizontal { background: transparent; height: 12px; margin: 0; border: none; }
+QScrollBar::handle:vertical { background: ${scroll}; min-height: 28px; border-radius: 4px; margin: 2px; }
+QScrollBar::handle:horizontal { background: ${scroll}; min-width: 28px; border-radius: 4px; margin: 2px; }
 QScrollBar::handle:hover { background: ${scrollHover}; }
-QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 
 
 /* ------------------------------------------------------------- form inputs */
 
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QAbstractSpinBox {
+QLineEdit, QSpinBox, QDoubleSpinBox, QAbstractSpinBox {
     background: ${bgInput};
     border: 1px solid ${border};
-    border-radius: 2px;
-    min-height: 23px;
-    padding: 1px 6px;
-    selection-background-color: rgba(${rgb}, 255);
+    border-radius: 3px;
+    min-height: 24px;
+    padding: 0px 6px;
+    selection-background-color: ${toggle};
 }
+QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QAbstractSpinBox:hover {
+    background: ${bgInputHover};
+    border-color: ${borderHover};
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QAbstractSpinBox:focus {
+    border-color: ${focus};
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QAbstractSpinBox:disabled {
+    background: ${bgWin};
+    border-color: ${borderDisabled};
+    color: ${textDisabled};
+}
+
+QComboBox {
+    background: ${bgCombo};
+    border: 1px solid ${borderCombo};
+    border-radius: 3px;
+    min-height: 24px;
+    padding: 0px 24px 0px 8px;
+    color: ${text};
+    selection-background-color: ${toggle};
+    outline: none;
+}
+QComboBox:hover { background: ${bgComboHover}; border-color: ${borderHover}; }
+QComboBox:focus { border-color: ${focus}; }
+QComboBox:on {
+    background: ${bgComboOn};
+    border-color: ${focus};
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    color: #ffffff;
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 22px;
+    border: none;
+    background: transparent;
+}
+QComboBox::down-arrow {
+    image: url(:/wnd/chevron_down.xpm);
+    width: 10px;
+    height: 6px;
+}
+QComboBox::down-arrow:disabled { image: url(:/wnd/chevron_down_disabled.xpm); }
+QComboBox:disabled { background: ${bgCombo}; border-color: ${borderDisabled}; color: ${textDisabled}; }
+QComboBox QAbstractItemView {
+    background: ${bgCombo};
+    color: ${text};
+    border: 1px solid ${borderCombo};
+    border-top: none;
+    border-bottom-left-radius: 3px;
+    border-bottom-right-radius: 3px;
+    selection-background-color: ${bgComboOn};
+    selection-color: #ffffff;
+    outline: 0;
+    padding: 4px;
+}
+QComboBox QAbstractItemView::item { padding: 4px 8px 4px 4px; min-height: 20px; border-radius: 3px; }
+QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected {
+    background: ${bgComboOn};
+    color: #ffffff;
+}
+
 /* Keep inline tree/table cell editors compact so 22px rows never clip */
 QTreeView QLineEdit, QTableView QLineEdit,
 QTreeView QComboBox, QTableView QComboBox,
@@ -186,61 +338,92 @@ QTreeView QAbstractSpinBox, QTableView QAbstractSpinBox {
     min-height: 0px;
     padding: 0px 3px;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QAbstractSpinBox:focus {
-    border-color: ${focus};
-}
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QAbstractSpinBox:disabled {
-    background: ${bgWin};
-    border-color: ${borderDisabled};
-    color: ${textDisabled};
-}
-QComboBox QAbstractItemView {
-    background: ${bgPanel};
-    border: 1px solid ${borderStrong};
-    selection-background-color: rgba(${rgb}, 255);
-}
 
 QGroupBox {
     border: 1px solid ${borderGroup};
-    border-radius: 2px;
-    margin-top: 8px;
-    padding-top: 7px;
+    border-radius: 3px;
+    margin-top: 10px;
+    padding-top: 8px;
 }
-QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; background: ${bgPanel}; }
+QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; top: 2px; left: 8px; padding: 0 4px; background: ${bgPanel}; }
 QGroupBox:disabled { color: ${textDisabled}; }
 
-QTabWidget::pane { border: 1px solid ${borderGroup}; background: ${bg}; top: -1px; }
-QTabBar::tab { background: ${bgWin}; color: ${textMuted}; border: 1px solid ${borderTab}; padding: 5px 10px; }
-QTabBar::tab:selected { background: ${bgInput}; color: ${textBright}; border-bottom-color: ${bgInput}; }
-QTabBar::tab:hover:!selected { background: ${bgTabHover}; color: ${text}; }
-
-/* The left editor selector is a mode switch, not a document tab strip. Keep it
- * flat and compact, with one unmistakable accent line for the active mode. */
-QTabBar#LeftColumnModeSelector {
+QTabWidget::pane {
+    border: 1px solid ${borderPanel};
+    border-top-left-radius: 0px;
+    border-top-right-radius: 4px;
+    border-bottom-left-radius: 4px;
+    border-bottom-right-radius: 4px;
     background: ${bgPanel};
-    border: none;
-    border-bottom: 1px solid ${borderDim};
+    padding: 3px;
+    top: -1px;
 }
-QTabBar#LeftColumnModeSelector::tab {
-    background: transparent;
+QTabBar { background: transparent; border: none; outline: none; }
+QTabBar::tab {
+    background: ${bgCombo};
     color: ${textMuted};
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 6px 11px 5px 11px;
-    margin: 0;
+    border: 1px solid ${borderTab};
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    padding: 4px 10px;
+    margin: 0px;
 }
-QTabBar#LeftColumnModeSelector::tab:hover:!selected {
-    background: ${bgTabHover};
-    color: ${text};
-}
-QTabBar#LeftColumnModeSelector::tab:selected {
+QTabBar::tab:selected {
     background: ${bgPanel};
     color: ${textBright};
-    border-bottom: 2px solid ${accent};
+    border-color: ${borderPanel};
+}
+QTabWidget QTabBar::tab:selected {
+    border-bottom: none;
+    margin-bottom: -1px;
+    padding-bottom: 6px;
+}
+QTabBar::tab:hover:!selected {
+    background: ${bgTabHover};
+    border-color: ${borderHover};
+    color: ${text};
 }
 
-QProgressBar { background: ${bgPanel}; border: 1px solid ${border}; border-radius: 2px; text-align: center; min-height: 18px; }
-QProgressBar::chunk { background: rgba(${rgb}, 255); }
+/* Left editor & LOD/Water mode tabs (seamless rounded-top PBRM Editor tabs) */
+QTabBar#LeftColumnModeSelector, QTabBar#LodPanelModeSelector {
+    background: transparent;
+    border: none;
+    outline: none;
+}
+QTabBar#LeftColumnModeSelector::tab, QTabBar#LodPanelModeSelector::tab {
+    background: ${bgCombo};
+    color: ${textMuted};
+    border: 1px solid ${borderTab};
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    padding: 4px 10px;
+    margin: 0px;
+}
+QTabBar#LeftColumnModeSelector::tab:hover:!selected, QTabBar#LodPanelModeSelector::tab:hover:!selected {
+    background: ${bgTabHover};
+    border-color: ${borderHover};
+    color: ${text};
+}
+QTabBar#LeftColumnModeSelector::tab:selected, QTabBar#LodPanelModeSelector::tab:selected {
+    background: ${bgPanel};
+    color: ${textBright};
+    border-color: ${borderPanel};
+    border-bottom: none;
+}
+
+QProgressBar {
+    background: ${bgCombo};
+    border: 1px solid ${borderPanel};
+    border-radius: 3px;
+    text-align: center;
+    color: ${text};
+    min-height: 18px;
+}
+QProgressBar::chunk { background: ${toggle}; border-radius: 2px; }
 
 
 /* ---------------------------------------------------------------- buttons */
@@ -248,67 +431,78 @@ QProgressBar::chunk { background: rgba(${rgb}, 255); }
 QPushButton {
     background: ${bgBtn};
     border: 1px solid ${borderBtn};
-    border-radius: 2px;
-    min-height: 23px;
-    padding: 1px 7px;
+    border-radius: 3px;
+    min-height: 24px;
+    padding: 0px 8px;
+    outline: none;
 }
-QPushButton:hover { background: ${bgBtnHover}; }
-QPushButton:pressed, QPushButton:checked { background: ${bgBtnDown}; }
+QPushButton:hover { background: ${bgBtnHover}; border-color: ${borderHover}; }
+QPushButton:pressed, QPushButton:checked { background: ${bgBtnDown}; border-color: ${focus}; }
 QPushButton:disabled { background: ${bgWin}; border-color: ${borderDisabled}; color: ${textDisabled}; }
+QPushButton::menu-indicator {
+    image: url(:/wnd/chevron_down.xpm);
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 7px;
+    width: 10px;
+    height: 6px;
+}
 
 /* Flyout menus need padding for down arrow */
 #btnFlyoutMenu { padding-left: 2px; padding-right: 10px; }
 
-/* Toolbar Buttons */
-
-/* Fix toolbar button spacing */
+/* Toolbar Buttons: clean borderless by default (CanvasTools style) */
 #tRender QToolButton#btnRender:enabled,
 #tRender QToolButton[wwRenderBtn="true"]:enabled,
 #tAnim QToolButton:enabled,
 #mLight QAbstractButton {
     padding: 1px 1px;
     margin: 0px 0px 0px 1px;
-    border-radius: 2px;
+    border-radius: 3px;
     border: 1px solid transparent;
 }
-
-/* Selected toolbar buttons — flat fill, matching the PBR Material Editor's
-   toggles. */
 #tRender QToolButton#btnRender:enabled:checked,
 #tRender QToolButton[wwRenderBtn="true"]:enabled:checked,
 #tAnim QToolButton:enabled:checked,
 #mLight QAbstractButton:enabled:checked {
-    background: rgba(${rgb}, 255);
+    background: ${bgActive};
     border: 1px solid ${focus};
 }
-
-/* Hovered toolbar buttons */
 #tRender QToolButton#btnRender:enabled:hover,
 #tRender QToolButton[wwRenderBtn="true"]:enabled:hover,
 #tAnim QToolButton:enabled:hover,
 #mLight QAbstractButton:enabled:hover {
-    background: ${bgBtnHover};
-    border: 1px solid ${borderBtn};
+    background: ${bgToolHover};
+    border: 1px solid transparent;
 }
 #tRender QToolButton#btnRender:enabled:checked:hover,
 #tRender QToolButton[wwRenderBtn="true"]:enabled:checked:hover,
 #tAnim QToolButton:enabled:checked:hover,
 #mLight QAbstractButton:enabled:checked:hover {
-    background: rgba(${rgb}, 200);
+    background: ${bgActive};
     border: 1px solid ${focus};
 }
 
-QToolBar QToolButton { background: ${bgBtn}; border: 1px solid ${borderBtn}; border-radius: 2px; min-height: 23px; padding: 1px 7px; color: ${text}; }
-QToolBar QToolButton:hover { background: ${bgBtnHover}; border-color: ${borderBtn}; color: ${textBright}; }
-QToolBar QToolButton:pressed { background: ${bgBtnDown}; }
+QToolBar QToolButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    min-height: 22px;
+    padding: 1px 6px;
+    color: ${text};
+}
+QToolBar QToolButton:hover { background: ${bgToolHover}; border-color: transparent; color: ${textBright}; }
+QToolBar QToolButton:pressed { background: ${bgToolDown}; border-color: transparent; }
 QToolBar QToolButton:checked { background: ${bgActive}; border-color: ${focus}; color: ${textBright}; }
-QToolBar QToolButton:disabled { background: ${bgWin}; border-color: ${borderDisabled}; color: ${textDisabled}; }
-QToolBar::separator { background: ${borderDim}; width: 1px; height: 1px; margin: 4px 5px; }
+QToolBar QToolButton:disabled { background: transparent; border-color: transparent; color: ${textDisabled}; }
+QToolBar::separator { background: ${borderDim}; width: 1px; height: 1px; margin: 3px 4px; }
 
-QCheckBox, QRadioButton { spacing: 7px; background: transparent; }
+
+/* ------------------------------------------------------------- checkboxes */
+
+QCheckBox, QRadioButton { spacing: 7px; background: transparent; outline: none; }
 QCheckBox:disabled, QRadioButton:disabled { color: ${textDisabled}; }
 
-/* PBRM Editor unified 14x14 checkbox / radio indicator across all widget types */
 QCheckBox::indicator, QGroupBox::indicator,
 QTreeView::indicator, QTreeWidget::indicator,
 QRadioButton::indicator {
@@ -318,11 +512,14 @@ QRadioButton::indicator {
     border: 1px solid ${checkBorder};
 }
 QCheckBox::indicator, QGroupBox::indicator,
-QTreeView::indicator, QTreeWidget::indicator { border-radius: 2px; }
+QTreeView::indicator, QTreeWidget::indicator { border-radius: 3px; }
 QRadioButton::indicator { border-radius: 7px; }
-QCheckBox::indicator:hover, QGroupBox::indicator:hover,
-QTreeView::indicator:hover, QTreeWidget::indicator:hover,
-QRadioButton::indicator:hover { border-color: ${focus}; }
+QCheckBox::indicator:unchecked:hover, QGroupBox::indicator:unchecked:hover,
+QTreeView::indicator:unchecked:hover, QTreeWidget::indicator:unchecked:hover,
+QRadioButton::indicator:unchecked:hover {
+    background: ${checkBgHover};
+    border-color: ${checkBorderHover};
+}
 QCheckBox::indicator:disabled, QGroupBox::indicator:disabled,
 QTreeView::indicator:disabled, QTreeWidget::indicator:disabled,
 QRadioButton::indicator:disabled {
@@ -335,6 +532,11 @@ QTreeView::indicator:checked, QTreeWidget::indicator:checked {
     border: 1px solid ${toggleBorder};
     image: url(:/wnd/check.xpm);
 }
+QCheckBox::indicator:checked:hover, QGroupBox::indicator:checked:hover,
+QTreeView::indicator:checked:hover, QTreeWidget::indicator:checked:hover {
+    background: ${toggleHover};
+    border: 1px solid ${toggleBorderHover};
+}
 QTreeView::indicator:indeterminate, QTreeWidget::indicator:indeterminate {
     background: ${toggleDisabled};
     border: 1px solid ${focus};
@@ -345,5 +547,6 @@ QTreeView::indicator:checked:disabled, QTreeWidget::indicator:checked:disabled,
 QRadioButton::indicator:checked:disabled {
     background: ${toggleDisabled};
     border-color: ${checkDisabledBorder};
+    image: url(:/wnd/check.xpm);
 }
 QLabel { background: transparent; }

@@ -374,11 +374,14 @@ public:
 		scroll = new QScrollArea( splitter );
 		scroll->setObjectName( QStringLiteral( "LodgenSettingsScroll" ) );
 		scroll->setWidgetResizable( true );
+		scroll->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		scroll->setFrameShape( QFrame::NoFrame );
 		scroll->setStyleSheet( QStringLiteral( "QScrollArea#LodgenSettingsScroll { background: %1; border: none; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * page = new QWidget( scroll );
 		page->setObjectName( QStringLiteral( "LodgenSettingsPage" ) );
+		page->setMinimumWidth( 0 );
+		page->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 		page->setStyleSheet( QStringLiteral( "QWidget#LodgenSettingsPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
@@ -391,7 +394,10 @@ public:
 		auto makeCard = [layout, page]( const QString & title, QVBoxLayout *& outLay ) -> QFrame * {
 			auto * card = new QFrame( page );
 			card->setObjectName( QStringLiteral( "Card" ) );
+			card->setMinimumWidth( 0 );
+			card->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 			auto * cl = new QVBoxLayout( card );
+			cl->setSizeConstraint( QLayout::SetMinimumSize );
 			cl->setContentsMargins( 8, 6, 8, 6 );
 			cl->setSpacing( 5 );
 			auto * hdr = wwHeading( title, card );
@@ -451,26 +457,46 @@ public:
 			QLabel * add( QWidget * parent, const QString & label, QWidget * field, Qt::Alignment align = Qt::Alignment() )
 			{
 				auto * l = new QLabel( label, parent );
+				l->setWordWrap( true );
+				if ( field ) {
+					field->setMinimumWidth( 0 );
+					if ( auto * cb = qobject_cast<QComboBox *>( field ) ) {
+						cb->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
+						cb->setMinimumContentsLength( 6 );
+						cb->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
+					} else if ( qobject_cast<QLineEdit *>( field ) ) {
+						field->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
+					} else if ( auto * lbl = qobject_cast<QLabel *>( field ) ) {
+						lbl->setWordWrap( true );
+						lbl->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
+					} else {
+						field->setSizePolicy( QSizePolicy::Ignored, field->sizePolicy().verticalPolicy() );
+					}
+				}
 				g->addWidget( l, row, 0, align );
 				g->addWidget( field, row++, 1 );
 				return l;
 			}
 			void span( QWidget * w ) { g->addWidget( w, row++, 0, 1, 2 ); }
 		};
-		const int labelW = 176;		// fits "Overview samples per cell" under its indent
+		const int labelW = 124;		// compact label column so fields + action buttons never clip
 		auto form = [labelW]( int indent ) {
 			Form f;
 			f.g = new QGridLayout();
 			f.g->setContentsMargins( indent, 0, 0, 0 );
 			f.g->setHorizontalSpacing( 8 );
 			f.g->setVerticalSpacing( 5 );
-			f.g->setColumnMinimumWidth( 0, labelW - indent );
+			f.g->setColumnMinimumWidth( 0, qMax( 60, labelW - indent ) );
 			f.g->setColumnStretch( 1, 1 );
 			return f;
 		};
 		// a path field with its browse button, as one value
 		auto browseHost = [this, page]( QLineEdit * edit, const QString & title ) {
 			auto * host = new QWidget( page );
+			host->setMinimumWidth( 0 );
+			host->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
+			edit->setMinimumWidth( 0 );
+			edit->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 			auto * h = new QHBoxLayout( host );
 			h->setContentsMargins( 0, 0, 0, 0 );
 			h->setSpacing( 4 );
@@ -608,7 +634,9 @@ public:
 		pluginList = new OrderedPathList( page,
 			{ QStringLiteral( ".esm" ), QStringLiteral( ".esp" ), QStringLiteral( ".esl" ) }, false );
 		pluginList->setObjectName( QStringLiteral( "LodgenPluginList" ) );
-		pluginList->setMaximumHeight( 68 );
+		pluginList->setMinimumWidth( 0 );
+		pluginList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
+		pluginList->setMaximumHeight( 56 );
 		{
 			const QStringList saved = settings.value( QStringLiteral( "LodGeneration/plugins" ) ).toStringList();
 			if ( saved.isEmpty() )
@@ -660,7 +688,9 @@ public:
 		resourceList = new OrderedPathList( page,
 			{ QStringLiteral( ".ba2" ), QStringLiteral( ".bsa" ) }, true );
 		resourceList->setObjectName( QStringLiteral( "LodgenResourceList" ) );
-		resourceList->setMaximumHeight( 68 );
+		resourceList->setMinimumWidth( 0 );
+		resourceList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
+		resourceList->setMaximumHeight( 56 );
 		resourceList->addItems( settings.value( QStringLiteral( "LodGeneration/resources" ) ).toStringList() );
 		resourceList->setToolTip( tr(
 			"Mod folders and .ba2 / .bsa archives the meshes, textures and materials come\n"
@@ -717,7 +747,9 @@ public:
 		//! Mod Organizer 2 profile: the resolved stack, read only, lowest first
 		mo2StackList = new QListWidget( page );
 		mo2StackList->setObjectName( QStringLiteral( "LodgenMo2StackList" ) );
-		mo2StackList->setMaximumHeight( 68 );
+		mo2StackList->setMinimumWidth( 0 );
+		mo2StackList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
+		mo2StackList->setMaximumHeight( 56 );
 		mo2StackList->setSelectionMode( QAbstractItemView::NoSelection );
 		mo2StackList->setToolTip( tr( "Where the meshes, textures and materials come from, resolved from the\n"
 			"profile: the game's Data folder first, then each enabled mod from the bottom\n"
@@ -1864,9 +1896,12 @@ public:
 		 * output is ticked: the range means nothing to a whole-worldspace file. */
 		auto * rangeCard = new QFrame( page );
 		rangeCard->setObjectName( QStringLiteral( "Card" ) );
+		rangeCard->setMinimumWidth( 0 );
+		rangeCard->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 		rangeBox = rangeCard;
 		{
 			auto * v = new QVBoxLayout( rangeBox );
+			v->setSizeConstraint( QLayout::SetMinimumSize );
 			v->setContentsMargins( 8, 6, 8, 6 );
 			v->setSpacing( 5 );
 			auto * hdr = wwHeading( tr( "Chunk range" ), rangeBox );
@@ -1940,8 +1975,8 @@ public:
 			.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
 		pl->addWidget( progHdr );
 		map = new LodgenProgressMap( progressCard );
-		map->setMinimumSize( 144, 144 );
-		map->setMaximumHeight( 168 );
+		map->setMinimumSize( 112, 112 );
+		map->setMaximumHeight( 144 );
 		pl->addWidget( map, 1 );
 		progress = new QProgressBar( progressCard );
 		progress->setObjectName( QStringLiteral( "LodgenProgressBar" ) );
@@ -1956,6 +1991,10 @@ public:
 			Form f = form( 0 );
 			previewLabel = new QLabel( tr( "Preview channel" ), progressCard );
 			previewBox = new QComboBox( progressCard );
+			previewBox->setMinimumWidth( 0 );
+			previewBox->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
+			previewBox->setMinimumContentsLength( 6 );
+			previewBox->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 			previewBox->addItem( tr( "Off (normal shading)" ), 0 );
 			previewBox->addItem( tr( "Identity - hashed colour per object" ), 1 );
 			previewBox->addItem( tr( "Identity - raw R+G bytes" ), 2 );
@@ -1975,8 +2014,8 @@ public:
 			} );
 		}
 		splitter->addWidget( progressPage );
-		splitter->setStretchFactor( 0, 3 );
-		splitter->setStretchFactor( 1, 2 );
+		splitter->setStretchFactor( 0, 4 );
+		splitter->setStretchFactor( 1, 1 );
 		{
 			QList<int> sizes;
 			for ( const QVariant & v : settings.value( QStringLiteral( "LodGeneration/split" ) ).toList() )
@@ -1984,7 +2023,7 @@ public:
 			if ( sizes.size() == 2 && sizes[0] > 0 && sizes[1] > 0 )
 				splitter->setSizes( sizes );
 			else
-				splitter->setSizes( { 600, 360 } );
+				splitter->setSizes( { 700, 260 } );
 			connect( splitter, &QSplitter::splitterMoved, this, [this]( int, int ) {
 				QVariantList out;
 				for ( int s : splitter->sizes() )

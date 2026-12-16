@@ -337,6 +337,7 @@ HEADERS += \
 	src/ui/scenewindow.h \
 	src/ui/scenewxrows.h \
 	src/ui/livepanel.h \
+	src/ui/proximityscrollbar.h \
 	src/features/far-lod/impostordraw.h \
 	src/features/far-lod/impostoroct.h \
 	src/features/far-lod/impostorcard.h \
@@ -698,6 +699,7 @@ SOURCES += \
 	src/ui/scenewindow.cpp \
 	src/ui/scenewxrows.cpp \
 	src/ui/livepanel.cpp \
+	src/ui/proximityscrollbar.cpp \
 	src/io/materialfile.cpp \
 	src/io/pbrmfile.cpp \
 	src/io/pbrmresolve.cpp \
@@ -1097,7 +1099,7 @@ win32 {
     # cross-application color eyedropper.
     # -lpsapi: GetProcessMemoryInfo, behind the bake census line's peak
     # working set (lane BAKEPERF1, 2026-09-11)
-    LIBS += -lopengl32 -lgdi32 -lpsapi -lwinmm
+    LIBS += -lopengl32 -lgdi32 -lpsapi -lwinmm -ldwmapi
 }
 
 macx {

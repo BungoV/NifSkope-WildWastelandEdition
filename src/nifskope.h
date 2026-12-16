@@ -523,8 +523,13 @@ protected:
 	void closeEvent( QCloseEvent * e ) override final;
 	//void resizeEvent( QResizeEvent * event ) override final;
 	bool eventFilter( QObject * o, QEvent * e ) override final;
+	void changeEvent( QEvent * e ) override final;
+	void showEvent( QShowEvent * e ) override final;
+	bool nativeEvent( const QByteArray & eventType, void * message, qintptr * result ) override final;
 
 private:
+	void buildCustomTitleBar();
+	void updateTitleBarIcons();
 	void initActions();
 	void initDockWidgets();
 	/* THREE MODES, AND THE WATER PAGE IS NOT ONE OF THEM (lane WATER8).
@@ -1168,6 +1173,14 @@ private:
 	QDockWidget * dAnimWs = nullptr;	// (lane HKXEDIT2)
 	QDockWidget * dLodh = nullptr;		// Wave 160C: native .lodh inspector dock
 	LodhInspectorWidget * lodhInspector = nullptr;
+
+	// Wave 162A: PBRMaterialEditorQt frameless dark title bar (#141517, 32px)
+	QWidget * wwTitleBar = nullptr;
+	QLabel * wwTitleLabel = nullptr;
+	QToolButton * wwMinButton = nullptr;
+	QToolButton * wwMaxButton = nullptr;
+	QToolButton * wwCloseButton = nullptr;
+	bool wwWinFrameInitialized = false;
 
 	/* ---- THE WORKSPACES (lane CELLWORK1, 2026-09-19) -----------------------
 	 *

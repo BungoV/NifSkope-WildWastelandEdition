@@ -244,7 +244,19 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "celltexahead.h"
 #include "features/shared/wwtelemetry.h"	// lane MODULES1
 #include "features/exposure/physunits.h"	// lane PHYSUNITS1: wwPhysEcho on the path's side file
+#include <QLibrary>
+#include <QWindow>
 #include <vector>
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#endif
 
 namespace {
 //! QMenu normally closes after every QAction trigger. Contribution checkboxes
@@ -346,58 +358,75 @@ QColor NifSkope::defaultsLight[6] = {
 //! Skin surfaces — the single source for every colour in `res/style.qss` (as `${name}`) AND for the per-widget
 //! stylesheets in the docks (via wwSkinColor(), declared in wwskin.h).
 static const struct WwSkinVar { const char * name; const char * dark; const char * light; } skinVars[] = {
-	{ "bg",           "#303236", "#f0f0f0" },  // content background
-	{ "bgWin",        "#292b2f", "#e4e4e4" },  // window / dialog plate
-	{ "bgBar",        "#25272a", "#dcdcdc" },  // menu, tool and status bars
-	{ "bgPanel",      "#27292d", "#e8e8e8" },  // docks, views, panels
-	{ "bgAlt",        "#2d3034", "#f6f6f6" },  // alternating rows
-	{ "bgCard",       "#2b2d31", "#ffffff" },  // framed sections, floating panels
-	{ "bgInput",      "#3c3f44", "#ffffff" },  // line edits, combos, spins
+	{ "bg",           "#2d2f33", "#f0f0f0" },  // content background (live PBRMaterialEditorQt)
+	{ "bgWin",        "#141517", "#e4e4e4" },  // window canvas, titlebar, statusbar
+	{ "bgBar",        "#141517", "#dcdcdc" },  // titlebar, menu bar, status bar
+	{ "bgPanel",      "#2d2f33", "#e8e8e8" },  // TopBar, SidePanel, docks
+	{ "bgTree",       "#27292d", "#f4f4f4" },  // QTreeView / QTreeWidget
+	{ "bgAlt",        "#2d3034", "#f8f8f8" },  // alternating rows
+	{ "bgCard",       "#282a2e", "#ffffff" },  // QFrame#Card
+	{ "bgMenu",       "#26282d", "#f5f5f5" },  // QMenu popup / pressed menu item
+	{ "bgMenuHover",  "#2c2f36", "#d8dce2" },  // QMenuBar::item:selected
+	{ "bgTitleHover", "#2a2d33", "#d0d4da" },  // TitleBarButton:hover
+	{ "bgTitleDown",  "#353942", "#c0c5cd" },  // TitleBarButton:pressed
+	{ "bgInput",      "#3c3f44", "#ffffff" },  // line edits, spins
+	{ "bgInputHover", "#43474e", "#f7f9fc" },  // input hover
+	{ "bgCombo",      "#232529", "#ffffff" },  // QComboBox / QTabBar::tab
+	{ "bgComboHover", "#2e3239", "#eef1f5" },  // QComboBox:hover
+	{ "bgComboOn",    "#4772b3", "#3d78ae" },  // QComboBox:on / popup selection
 	{ "bgBtn",        "#3a3d42", "#e9e9e9" },
-	{ "bgBtnHover",   "#484c52", "#dadada" },
+	{ "bgBtnHover",   "#4c515a", "#dadada" },
 	{ "bgBtnDown",    "#355f86", "#c4d6e6" },
-	{ "bgActive",     "#3d6f9f", "#2a82da" },  // PBRM Editor subtle active/selected blue
+	{ "bgToolHover",  "#3a3d43", "#dcdfe3" },  // borderless toolbar button hover
+	{ "bgToolDown",   "#2f3237", "#cdd1d6" },  // borderless toolbar button pressed
+	{ "bgActive",     "#3d6f9f", "#2a82da" },  // subtle active/selected blue
 	{ "bgHeader",     "#2c2f33", "#e0e0e0" },  // header view sections
-	{ "bgTabHover",   "#34373b", "#dcdedf" },  // PBRM Editor tab hover
+	{ "bgTabHover",   "#32353b", "#dcdedf" },  // tab hover
 	{ "border",       "#4d5056", "#b4b4b4" },
-	{ "borderDim",    "#3a3d42", "#c8c8c8" },
-	{ "borderStrong", "#1b1c1f", "#9a9a9a" },  // panel outlines
-	{ "borderCard",   "#474a50", "#c2c6cc" },  // PBRM Editor QFrame#Card
-	{ "borderBtn",    "#50545a", "#adb2b9" },  // PBRM Editor QPushButton / QToolButton
-	{ "borderGroup",  "#55585e", "#b4b8bf" },  // PBRM Editor QGroupBox / QTabWidget::pane
-	{ "borderTab",    "#484b50", "#c0c4ca" },  // PBRM Editor QTabBar::tab / subheading
-	{ "borderDisabled", "#3b3e43", "#d0d3d8" }, // PBRM Editor disabled inputs
-	{ "splitter",     "#1d1f22", "#a0a4aa" },  // PBRM Editor 2px splitter handle
+	{ "borderPanel",  "#444850", "#b8bcc4" },  // TopBar / SidePanel / QMenu / TabPane
+	{ "borderHover",  "#636976", "#8c939e" },  // panel / tab hover border
+	{ "borderDim",    "#3a3d45", "#c8c8c8" },  // separators
+	{ "borderStrong", "#1b1c1f", "#9a9a9a" },
+	{ "borderCard",   "#44474e", "#c2c6cc" },  // QFrame#Card
+	{ "borderBtn",    "#50545a", "#adb2b9" },  // QPushButton / QToolButton
+	{ "borderCombo",  "#3c3f45", "#b4b8bf" },  // QComboBox
+	{ "borderGroup",  "#55585e", "#b4b8bf" },  // QGroupBox
+	{ "borderTab",    "#393c43", "#c0c4ca" },  // QTabBar::tab
+	{ "borderDisabled", "#3b3e43", "#d0d3d8" }, // disabled inputs
+	{ "splitter",     "#141517", "#c4c8ce" },  // 3px splitter handle
+	{ "splitterHover","#6c727e", "#8c939e" },
+	{ "splitterPressed", "#8f96a2", "#6c727e" },
 	{ "focus",        "#5d92c5", "#3d78ae" },
 	{ "scroll",       "#62666c", "#b0b0b0" },  // scrollbar handle
 	{ "scrollHover",  "#777c83", "#909090" },
 	{ "text",         "#e6e8eb", "#202020" },
 	{ "textMuted",    "#aeb3ba", "#5a5f66" },
 	{ "textBright",   "#f2f3f5", "#000000" },
-	{ "accent",       "#f0a54a", "#c07000" },  // selection accent, active toggles
+	{ "accent",       "#f0a54a", "#c07000" },  // selection accent, GroupTitle
 	{ "accentText",   "#ffb54a", "#a05a00" },  // text on an accented toggle
 	{ "accentBg",     "#40331f", "#f6e6c8" },  // amber toggle plate
-	// DISABLED is not the same register as OFF, and the Loaded-NIFs strip is where that stopped being a matter
-	// of taste. Exact PBRM Editor disabled ink (#777c84).
 	{ "textDisabled", "#777c84", "#989da4" },  // inert glyph / label ink
-	{ "accentDisabled", "#8a6a3f", "#d6ab6e" },  // a set mark on an inert control
-	// PBRM Editor 14x14 checkbox / radio plate & ticked state (#3d78ae fill, #77a7d3 border).
+	{ "accentDisabled", "#8a6a3f", "#d6ab6e" },
 	{ "checkBg",             "#202226", "#ffffff" },
+	{ "checkBgHover",        "#2f3238", "#f0f2f5" },
 	{ "checkBorder",         "#696d73", "#8e949c" },
+	{ "checkBorderHover",    "#8890a0", "#5d92c5" },
 	{ "checkDisabledBg",     "#232529", "#e8eaed" },
 	{ "checkDisabledBorder", "#4a4d53", "#c2c6cc" },
 	{ "toggle",              "#3d78ae", "#3d78ae" },  // ticked box field
-	{ "toggleBorder",        "#77a7d3", "#568cc0" },  // ticked box border
-	{ "toggleDisabled",      "#2f5476", "#9fb1cb" },  // ticked, on an inert control
+	{ "toggleHover",         "#4e8bc4", "#4e8bc4" },
+	{ "toggleBorder",        "#77a7d3", "#568cc0" },
+	{ "toggleBorderHover",   "#9bc4ea", "#77a7d3" },
+	{ "toggleDisabled",      "#2c4763", "#9fb1cb" },
 	{ "danger",       "#ff8484", "#c0392b" },  // invalid / error text
-	{ "badgeOkBg",    "#274b3a", "#d6f2e2" },  // PBRM Editor PathBadge ok
+	{ "badgeOkBg",    "#274b3a", "#d6f2e2" },
 	{ "badgeOkText",  "#a9e4c5", "#1c5e3a" },
-	{ "badgeWarnBg",  "#5b4524", "#fae7c8" },  // PBRM Editor PathBadge warning
+	{ "badgeWarnBg",  "#5b4524", "#fae7c8" },
 	{ "badgeWarnText","#ffc56a", "#7a4e0b" },
-	{ "badgeErrBg",   "#6a2d31", "#fad4d7" },  // PBRM Editor PathBadge invalid
+	{ "badgeErrBg",   "#6a2d31", "#fad4d7" },
 	{ "badgeErrText", "#ffd4d6", "#8c1d24" },
-	{ "badgeOverride","#68b7f0", "#1e6ba8" },  // PBRM Editor StateBadge override
-	{ "badgeVersion", "#d6a355", "#8f6218" },  // PBRM Editor VersionBadge
+	{ "badgeOverride","#68b7f0", "#1e6ba8" },
+	{ "badgeVersion", "#d6a355", "#8f6218" },
 	{ "viewport",     "#2b2d31", "#c8ccd0" },  // GL clear colour (Render settings default)
 	// Tree/list selection, shared by every view that highlights rows.
 	{ "selBgActive",   "#4a7ab0", "#4a7ab0" },  // primary selected row
@@ -507,23 +536,20 @@ static void wwStyleCheckedRows( QMenu * m )
 
 QString wwBoxedButtonQss( const QString & padding )
 {
-	// PBRM Editor unified 23px-height #3a3d42 / #50545a 2px-radius button
+	// PBRM Editor clean borderless toolbar button (CanvasTools QToolButton style)
 	QString s = QStringLiteral(
-		"QToolButton { padding: %1; min-height: 23px; border: 1px solid %2; border-radius: 2px;"
-		" background: %3; color: %4; }"
-		"QToolButton:hover { background: %5; color: %6; }"
-		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %7; }"
-		"QToolButton:checked { background: %8; border-color: %9; color: %6; }"
-		"QToolButton:disabled { background: BGWIN; border-color: BORDERDIS; color: TEXTDIS; }"
+		"QToolButton { padding: %1; min-height: 22px; border: 1px solid transparent; border-radius: 2px;"
+		" background: transparent; color: %2; }"
+		"QToolButton:hover { background: %3; color: %4; }"
+		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
+		"QToolButton:checked { background: %6; border-color: %7; color: %4; }"
+		"QToolButton:disabled { background: transparent; border-color: transparent; color: %8; }"
 		"QToolButton::menu-indicator { subcontrol-position: right center;"
 		" subcontrol-origin: padding; }" )
-		.arg( padding, wwSkinColor( "borderBtn" ), wwSkinColor( "bgBtn" ),
-			  wwSkinColor( "text" ), wwSkinColor( "bgBtnHover" ),
-			  wwSkinColor( "textBright" ), wwSkinColor( "bgBtnDown" ),
-			  wwSkinColor( "bgActive" ), wwSkinColor( "focus" ) );
-	s.replace( QLatin1String( "BGWIN" ), wwSkinColor( "bgWin" ) );
-	s.replace( QLatin1String( "BORDERDIS" ), wwSkinColor( "borderDisabled" ) );
-	s.replace( QLatin1String( "TEXTDIS" ), wwSkinColor( "textDisabled" ) );
+		.arg( padding, wwSkinColor( "text" ), wwSkinColor( "bgToolHover" ),
+			  wwSkinColor( "textBright" ), wwSkinColor( "bgToolDown" ),
+			  wwSkinColor( "bgActive" ), wwSkinColor( "focus" ),
+			  wwSkinColor( "textDisabled" ) );
 	return s;
 }
 
@@ -549,22 +575,22 @@ QString wwSegmentedQss( const QString & base, const QString & first,
 	// H is min-height H-8, less the air above and below it.
 	const int minH = rowHeight > 0 ? qMax( 10, rowHeight - 8 - 2 * air ) : 18;
 	const int rightAir = qMax( 0, air - neighbourGap );
-	// PBRM Editor crisp 24px tab strip (#292b2f inactive, #3c3f44 active, #5d92c5 bottom accent, 2px radius)
+	// Live PBRMaterialEditorQt seamless rounded-top tabs (#232529 inactive -> #2d2f33 selected blending into active pane)
 	QString sheet = QStringLiteral(
-		"%1 { min-height: MINHpx; padding: 3px 10px; color: %4; background: %5;"
-		" border: 1px solid %6; border-left: 0; border-radius: 0px; MARGINALL }"
-		"%2 { border-left: 1px solid %6; border-top-left-radius: 2px;"
-		" border-bottom-left-radius: 2px;MARGINFIRST }"
-		"%3 { border-top-right-radius: 2px; border-bottom-right-radius: 2px;"
-		" MARGINLAST }"
-		"%1:hover { background: %7; color: %8; }"
+		"%1 { min-height: MINHpx; padding: 4px 10px; color: %4; background: %5;"
+		" border: 1px solid %6; border-top-left-radius: 3px; border-top-right-radius: 3px;"
+		" border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; MARGINALL }"
+		"%2 { MARGINFIRST }"
+		"%3 { MARGINLAST }"
+		"%1:hover { background: %7; border-color: BORDERHOVER; color: %8; }"
 		"%1:checked, %1:selected { background: %9; color: TEXTBRIGHT;"
-		" border-color: %6; border-bottom: 2px solid FOCUSCOLOR; }" )
-		.arg( base, first, last, wwSkinColor( "textMuted" ), wwSkinColor( "bgWin" ),
+		" border-color: BORDERPANEL; border-bottom: none; }" )
+		.arg( base, first, last, wwSkinColor( "textMuted" ), wwSkinColor( "bgCombo" ),
 			wwSkinColor( "borderTab" ), wwSkinColor( "bgTabHover" ),
-			wwSkinColor( "text" ), wwSkinColor( "bgInput" ) );
+			wwSkinColor( "text" ), wwSkinColor( "bgPanel" ) );
 	sheet.replace( QLatin1String( "TEXTBRIGHT" ), wwSkinColor( "textBright" ) );
-	sheet.replace( QLatin1String( "FOCUSCOLOR" ), wwSkinColor( "focus" ) );
+	sheet.replace( QLatin1String( "BORDERHOVER" ), wwSkinColor( "borderHover" ) );
+	sheet.replace( QLatin1String( "BORDERPANEL" ), wwSkinColor( "borderPanel" ) );
 	sheet.replace( QLatin1String( "MINH" ), QString::number( minH ) );
 	/* The air is on the OUTER edges only. MARGINFIRST carries its own leading
 	 * space, so at air 0 the emitted string is the 18:25:20 sheet byte for
@@ -23808,8 +23834,8 @@ void NifSkope::initDockWidgets()
 	auto * host = new QWidget( dLeft );
 	host->setObjectName( QStringLiteral( "LeftColumnHost" ) );
 	auto * hostLayout = new QVBoxLayout( host );
-	hostLayout->setContentsMargins( 6, 5, 6, 6 );
-	hostLayout->setSpacing( 5 );
+	hostLayout->setContentsMargins( 3, 3, 3, 3 );
+	hostLayout->setSpacing( 3 );
 	leftColumnSelector = new QTabBar( host );
 	leftColumnSelector->setObjectName( QStringLiteral( "LeftColumnModeSelector" ) );
 	leftColumnSelector->setDocumentMode( true );
@@ -23837,7 +23863,7 @@ void NifSkope::initDockWidgets()
 	blockWorkspaceSplitter = new QSplitter( Qt::Vertical, leftColumnStack );
 	blockWorkspaceSplitter->setObjectName( QStringLiteral( "BlockWorkspaceSplitter" ) );
 	blockWorkspaceSplitter->setChildrenCollapsible( false );
-	blockWorkspaceSplitter->setHandleWidth( 2 );
+	blockWorkspaceSplitter->setHandleWidth( 3 );
 	blockWorkspaceSplitter->addWidget( listContents );
 	blockWorkspaceSplitter->addWidget( treeContents );
 	blockWorkspaceSplitter->setStretchFactor( 0, 3 );
@@ -23847,7 +23873,7 @@ void NifSkope::initDockWidgets()
 	nifWorkspaceSplitter = new QSplitter( Qt::Vertical, leftColumnStack );
 	nifWorkspaceSplitter->setObjectName( QStringLiteral( "NifBrowserSplitter" ) );
 	nifWorkspaceSplitter->setChildrenCollapsible( false );
-	nifWorkspaceSplitter->setHandleWidth( 2 );
+	nifWorkspaceSplitter->setHandleWidth( 3 );
 	nifWorkspaceSplitter->setToolTip( tr( "Drag to resize File Browser and Loaded files" ) );
 	nifWorkspaceSplitter->setAccessibleName( tr( "File Browser and Loaded files splitter" ) );
 	nifWorkspaceSplitter->addWidget( browserContents );
@@ -29572,26 +29598,8 @@ void NifSkope::initMenu()
 	// than a resurrection.
 	ui->tRender->removeAction( ui->aPrintView );
 
-	// Menu bar and tool bar share one row:
-	// bungo wants the vertical space back at the top: three stacked rows (title, menus, tools) become two.
-	if ( ui->menubar ) {
-		QMenuBar * mb = ui->menubar;
-		mb->setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Preferred );
-		// Corner-to-corner background would otherwise paint a plate the width of
-		// the window behind the whole toolbar row.
-		mb->setStyleSheet( QStringLiteral( "QMenuBar { background: transparent; border: 0; }" ) );
-		const QList<QAction *> firstActions = ui->tFile->actions();
-		QAction * before = firstActions.isEmpty() ? nullptr : firstActions.first();
-		if ( before )
-			ui->tFile->insertWidget( before, mb );
-		else
-			ui->tFile->addWidget( mb );
-		setMenuWidget( new QWidget( this ) );
-		// A vertical rule between the menus and the first tool, matching every
-		// other group boundary on the row.
-		if ( before )
-			ui->tFile->insertSeparator( before );
-	}
+	// Wave 162A: Port exact PBRMaterialEditorQt 32px #141517 CustomTitleBar (icon + TitleMenuBar + centered TitleBarText + 44x32 Min/Max/Close)
+	buildCustomTitleBar();
 
 	// One bar between groups, not two:
 	// Every toolbar here is assembled by deleting actions out of the designer file and inserting widgets
@@ -30221,7 +30229,7 @@ void NifSkope::restoreUi()
 	// Some styles recreate splitter handles while replaying saved state. Restore
 	// the interaction hint after that replay so the real live divider owns it.
 	if ( nifWorkspaceSplitter ) {
-		nifWorkspaceSplitter->setHandleWidth( 2 );
+		nifWorkspaceSplitter->setHandleWidth( 3 );
 		if ( QSplitterHandle * handle = nifWorkspaceSplitter->handle( 1 ) ) {
 			handle->setToolTip( tr( "Drag to resize File Browser and Loaded files" ) );
 			handle->setAccessibleName( tr( "Resize File Browser and Loaded files" ) );
@@ -30284,8 +30292,7 @@ void NifSkope::restoreUi()
 	 * is the ONE reader of that key -- wwBarRowButtonQss asks it too. */
 	QList<QWidget *> wwBarRowBars =
 		{ ui->tFile, ui->tLOD, ui->tView, viewportHeader, leftColumnSelector };
-	if ( wwCompactTopBars() )
-		wwBarRowBars.prepend( ui->menubar );
+	// ui->menubar now lives in the 32px CustomTitleBar (Wave 162A), not on the toolbar row.
 	// THE LOD GENERATION PANEL'S STRIP IS THE SAME ROW:
 	// bungo's correction of 2026-09-10, verbatim: "What?
 	QTabBar * lodPanelSelector =
@@ -30581,6 +30588,284 @@ void NifSkope::loadTheme()
 
 	qApp->setPalette( pal );
 	qApp->setStyleSheet( styleData );
+	updateTitleBarIcons();
+}
+
+void NifSkope::buildCustomTitleBar()
+{
+	if ( wwTitleBar )
+		return;
+
+	wwTitleBar = new QWidget( this );
+	wwTitleBar->setObjectName( QStringLiteral( "CustomTitleBar" ) );
+	wwTitleBar->setFixedHeight( 32 );
+
+	auto * row = new QHBoxLayout( wwTitleBar );
+	row->setContentsMargins( 8, 0, 0, 0 );
+	row->setSpacing( 6 );
+
+	auto * iconLabel = new QLabel( wwTitleBar );
+	iconLabel->setFixedSize( 16, 16 );
+	iconLabel->setScaledContents( true );
+	iconLabel->setPixmap( QPixmap( QStringLiteral( ":/res/nifskope.png" ) )
+		.scaled( 32, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation ) );
+	row->addWidget( iconLabel, 0, Qt::AlignVCenter );
+
+	if ( ui->menubar ) {
+		ui->menubar->setParent( wwTitleBar );
+		ui->menubar->setObjectName( QStringLiteral( "TitleMenuBar" ) );
+		ui->menubar->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Preferred );
+		for ( QAction * act : ui->menubar->actions() ) {
+			if ( QMenu * m = act ? act->menu() : nullptr )
+				m->setProperty( "barMenu", true );
+		}
+		row->addWidget( ui->menubar, 0, Qt::AlignVCenter );
+	}
+
+	row->addStretch( 1 );
+
+	wwTitleLabel = new QLabel( windowTitle().isEmpty() ? QStringLiteral( "NifSkope" ) : windowTitle(), wwTitleBar );
+	wwTitleLabel->setObjectName( QStringLiteral( "TitleBarText" ) );
+	wwTitleLabel->setAlignment( Qt::AlignCenter );
+	row->addWidget( wwTitleLabel, 0, Qt::AlignVCenter );
+
+	row->addStretch( 1 );
+
+	auto makeBtn = [this]( const QString & objName, const QString & tip ) {
+		auto * btn = new QToolButton( wwTitleBar );
+		btn->setObjectName( objName );
+		btn->setFixedSize( 44, 32 );
+		btn->setFocusPolicy( Qt::NoFocus );
+		btn->setToolTip( tip );
+		return btn;
+	};
+
+	wwMinButton = makeBtn( QStringLiteral( "TitleBarButton" ), tr( "Minimize" ) );
+	wwMaxButton = makeBtn( QStringLiteral( "TitleBarButton" ), tr( "Maximize" ) );
+	wwCloseButton = makeBtn( QStringLiteral( "TitleBarCloseButton" ), tr( "Close" ) );
+
+	connect( wwMinButton, &QToolButton::clicked, this, &QWidget::showMinimized );
+	connect( wwMaxButton, &QToolButton::clicked, this, [this] {
+		if ( isMaximized() ) showNormal();
+		else showMaximized();
+	} );
+	connect( wwCloseButton, &QToolButton::clicked, this, &QWidget::close );
+
+	auto * controls = new QWidget( wwTitleBar );
+	auto * ctrlRow = new QHBoxLayout( controls );
+	ctrlRow->setContentsMargins( 0, 0, 0, 0 );
+	ctrlRow->setSpacing( 0 );
+	ctrlRow->addWidget( wwMinButton );
+	ctrlRow->addWidget( wwMaxButton );
+	ctrlRow->addWidget( wwCloseButton );
+	row->addWidget( controls, 0, Qt::AlignVCenter );
+
+	updateTitleBarIcons();
+	setMenuWidget( wwTitleBar );
+
+	// Fallback OS window move/maximize handler in case WM_NCHITTEST is bypassed by a child widget
+	class TitleBarDragFilter final : public QObject
+	{
+	public:
+		TitleBarDragFilter( QWidget * tb, QMenuBar * mb, QWidget * ctrl, QMainWindow * win )
+			: QObject( tb ), m_tb( tb ), m_mb( mb ), m_ctrl( ctrl ), m_win( win ) {}
+	protected:
+		bool eventFilter( QObject *, QEvent * ev ) override
+		{
+			if ( ev->type() == QEvent::MouseButtonPress ) {
+				auto * me = static_cast<QMouseEvent *>( ev );
+				if ( me->button() == Qt::LeftButton && !onInteractiveChild( me->position().toPoint() ) ) {
+					if ( QWindow * wh = m_win->windowHandle() ) {
+						wh->startSystemMove();
+						return true;
+					}
+				}
+			} else if ( ev->type() == QEvent::MouseButtonDblClick ) {
+				auto * me = static_cast<QMouseEvent *>( ev );
+				if ( me->button() == Qt::LeftButton && !onInteractiveChild( me->position().toPoint() ) ) {
+					m_win->isMaximized() ? m_win->showNormal() : m_win->showMaximized();
+					return true;
+				}
+			}
+			return false;
+		}
+	private:
+		bool onInteractiveChild( const QPoint & p ) const
+		{
+			if ( m_ctrl && m_ctrl->geometry().contains( p ) ) return true;
+			if ( m_mb && m_mb->geometry().contains( p ) && m_mb->actionAt( m_mb->mapFrom( m_tb, p ) ) != nullptr ) return true;
+			return false;
+		}
+		QWidget * m_tb; QMenuBar * m_mb; QWidget * m_ctrl; QMainWindow * m_win;
+	};
+	wwTitleBar->installEventFilter( new TitleBarDragFilter( wwTitleBar, ui->menubar, controls, this ) );
+}
+
+void NifSkope::updateTitleBarIcons()
+{
+	auto paintIcon = []( const std::function<void( QPainter & )> & fn ) {
+		QPixmap pm( 24, 24 );
+		pm.setDevicePixelRatio( 2.0 );
+		pm.fill( Qt::transparent );
+		QPainter p( &pm );
+		p.setRenderHint( QPainter::Antialiasing, true );
+		fn( p );
+		return QIcon( pm );
+	};
+	const QColor fg = wwSkinLightTheme ? QColor( 0x20, 0x22, 0x26 ) : QColor( 0xd4, 0xd8, 0xe0 );
+	const QColor bg = wwSkinLightTheme ? QColor( 0xdc, 0xdc, 0xdc ) : QColor( 0x14, 0x15, 0x17 );
+
+	if ( wwMinButton ) {
+		wwMinButton->setIcon( paintIcon( [fg]( QPainter & p ) {
+			p.setPen( QPen( fg, 1.1 ) );
+			p.drawLine( QPointF( 1.5, 6.0 ), QPointF( 10.5, 6.0 ) );
+		} ) );
+		wwMinButton->setIconSize( QSize( 12, 12 ) );
+	}
+	if ( wwMaxButton ) {
+		const bool maxed = isMaximized();
+		wwMaxButton->setToolTip( maxed ? tr( "Restore" ) : tr( "Maximize" ) );
+		wwMaxButton->setIcon( paintIcon( [fg, bg, maxed]( QPainter & p ) {
+			p.setPen( QPen( fg, 1.1 ) );
+			p.setBrush( Qt::NoBrush );
+			if ( maxed ) {
+				p.drawRect( QRectF( 3.5, 1.5, 7.0, 7.0 ) );
+				p.setBrush( bg );
+				p.drawRect( QRectF( 1.5, 3.5, 7.0, 7.0 ) );
+			} else {
+				p.drawRect( QRectF( 1.5, 1.5, 9.0, 9.0 ) );
+			}
+		} ) );
+		wwMaxButton->setIconSize( QSize( 12, 12 ) );
+	}
+	if ( wwCloseButton ) {
+		wwCloseButton->setIcon( paintIcon( [fg]( QPainter & p ) {
+			p.setPen( QPen( fg, 1.2, Qt::SolidLine, Qt::RoundCap ) );
+			p.drawLine( QPointF( 2.0, 2.0 ), QPointF( 10.0, 10.0 ) );
+			p.drawLine( QPointF( 10.0, 2.0 ), QPointF( 2.0, 10.0 ) );
+		} ) );
+		wwCloseButton->setIconSize( QSize( 12, 12 ) );
+	}
+}
+
+void NifSkope::changeEvent( QEvent * e )
+{
+	QMainWindow::changeEvent( e );
+	if ( !e )
+		return;
+	if ( e->type() == QEvent::WindowStateChange ) {
+		updateTitleBarIcons();
+	} else if ( e->type() == QEvent::WindowTitleChange && wwTitleLabel ) {
+		QString t = windowTitle();
+		t.replace( QLatin1String( "[*]" ), isWindowModified() ? QStringLiteral( "*" ) : QString() );
+		wwTitleLabel->setText( t.isEmpty() ? QStringLiteral( "NifSkope" ) : t );
+	} else if ( e->type() == QEvent::ModifiedChange && wwTitleLabel ) {
+		QString t = windowTitle();
+		t.replace( QLatin1String( "[*]" ), isWindowModified() ? QStringLiteral( "*" ) : QString() );
+		wwTitleLabel->setText( t.isEmpty() ? QStringLiteral( "NifSkope" ) : t );
+	}
+}
+
+void NifSkope::showEvent( QShowEvent * e )
+{
+	QMainWindow::showEvent( e );
+#ifdef Q_OS_WIN
+	if ( !wwWinFrameInitialized ) {
+		wwWinFrameInitialized = true;
+		HWND hwnd = reinterpret_cast<HWND>( winId() );
+		if ( hwnd ) {
+			using DwmSetAttrFn = long( __stdcall * )( void *, unsigned long, const void *, unsigned long );
+			static auto dwmSetAttr = reinterpret_cast<DwmSetAttrFn>(
+				QLibrary::resolve( QStringLiteral( "dwmapi" ), "DwmSetWindowAttribute" ) );
+			if ( dwmSetAttr ) {
+				const unsigned long useDark = wwSkinLightTheme ? 0ul : 1ul;
+				dwmSetAttr( hwnd, 20ul /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &useDark, sizeof( useDark ) );
+				const unsigned long captionColor = 0x00171514ul; // #141517 in COLORREF
+				dwmSetAttr( hwnd, 35ul /*DWMWA_CAPTION_COLOR*/, &captionColor, sizeof( captionColor ) );
+				const unsigned long cornerPref = 2ul /*DWMWCP_ROUND*/;
+				dwmSetAttr( hwnd, 33ul /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &cornerPref, sizeof( cornerPref ) );
+			}
+			struct DwmMargins { int left, right, top, bottom; };
+			using DwmExtendFn = long( __stdcall * )( void *, const DwmMargins * );
+			static auto dwmExtend = reinterpret_cast<DwmExtendFn>(
+				QLibrary::resolve( QStringLiteral( "dwmapi" ), "DwmExtendFrameIntoClientArea" ) );
+			if ( dwmExtend ) {
+				const DwmMargins m { 0, 0, 0, 1 };
+				dwmExtend( hwnd, &m );
+			}
+			SetWindowPos( hwnd, nullptr, 0, 0, 0, 0,
+				SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
+		}
+	}
+#endif
+}
+
+bool NifSkope::nativeEvent( const QByteArray & eventType, void * message, qintptr * result )
+{
+#ifdef Q_OS_WIN
+	if ( eventType == "windows_generic_MSG" && message ) {
+		auto * msg = static_cast<MSG *>( message );
+		if ( msg->message == WM_ERASEBKGND ) {
+			static HBRUSH s_darkBrush = CreateSolidBrush( RGB( 0x14, 0x15, 0x17 ) );
+			RECT rc {};
+			GetClientRect( msg->hwnd, &rc );
+			FillRect( reinterpret_cast<HDC>( msg->wParam ), &rc, s_darkBrush );
+			*result = 1;
+			return true;
+		}
+		if ( msg->message == WM_NCCALCSIZE && msg->wParam == TRUE ) {
+			auto * params = reinterpret_cast<NCCALCSIZE_PARAMS *>( msg->lParam );
+			if ( IsZoomed( msg->hwnd ) ) {
+				HMONITOR mon = MonitorFromWindow( msg->hwnd, MONITOR_DEFAULTTONEAREST );
+				MONITORINFO mi {};
+				mi.cbSize = sizeof( mi );
+				if ( GetMonitorInfoW( mon, &mi ) )
+					params->rgrc[0] = mi.rcWork;
+			}
+			*result = 0;
+			return true;
+		}
+		if ( msg->message == WM_NCHITTEST ) {
+			const int x = GET_X_LPARAM( msg->lParam );
+			const int y = GET_Y_LPARAM( msg->lParam );
+			RECT wr {};
+			GetWindowRect( msg->hwnd, &wr );
+			if ( !IsZoomed( msg->hwnd ) ) {
+				const int b = qMax( 5, int( 6.0 * devicePixelRatioF() ) );
+				const bool left = x >= wr.left && x < wr.left + b;
+				const bool right = x <= wr.right && x > wr.right - b;
+				const bool top = y >= wr.top && y < wr.top + b;
+				const bool bottom = y <= wr.bottom && y > wr.bottom - b;
+				if ( top && left ) { *result = HTTOPLEFT; return true; }
+				if ( top && right ) { *result = HTTOPRIGHT; return true; }
+				if ( bottom && left ) { *result = HTBOTTOMLEFT; return true; }
+				if ( bottom && right ) { *result = HTBOTTOMRIGHT; return true; }
+				if ( left ) { *result = HTLEFT; return true; }
+				if ( right ) { *result = HTRIGHT; return true; }
+				if ( top ) { *result = HTTOP; return true; }
+				if ( bottom ) { *result = HTBOTTOM; return true; }
+			}
+			if ( wwTitleBar ) {
+				const QPoint local = wwTitleBar->mapFromGlobal( QCursor::pos() );
+				if ( wwTitleBar->rect().contains( local ) ) {
+					const bool onMin = wwMinButton && wwMinButton->geometry().contains( wwMinButton->parentWidget()->mapFrom( wwTitleBar, local ) );
+					const bool onMax = wwMaxButton && wwMaxButton->geometry().contains( wwMaxButton->parentWidget()->mapFrom( wwTitleBar, local ) );
+					const bool onClose = wwCloseButton && wwCloseButton->geometry().contains( wwCloseButton->parentWidget()->mapFrom( wwTitleBar, local ) );
+					bool onMenu = false;
+					if ( ui && ui->menubar ) {
+						const QPoint mp = ui->menubar->mapFrom( wwTitleBar, local );
+						onMenu = ui->menubar->rect().contains( mp ) && ui->menubar->actionAt( mp ) != nullptr;
+					}
+					if ( !onMin && !onMax && !onClose && !onMenu ) {
+						*result = HTCAPTION;
+						return true;
+					}
+				}
+			}
+		}
+	}
+#endif
+	return QMainWindow::nativeEvent( eventType, message, result );
 }
 
 void NifSkope::setThemeActions()
