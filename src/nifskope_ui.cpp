@@ -309,7 +309,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 
 	auto * bar = new QFrame( dock );
 	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
-	bar->setFrameShape( QFrame::StyledPanel );
+	bar->setFrameShape( QFrame::NoFrame );
 	bar->setAttribute( Qt::WA_StyledBackground, true );
 	bar->setFixedHeight( 26 );
 
@@ -30339,6 +30339,23 @@ void NifSkope::restoreUi()
 					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
 					if ( !bar->isVisible() )
 						bar->show();
+#ifdef Q_OS_WIN
+					// Clip native Vulkan HWND to 4px rounded corners matching PBRMaterialEditorQt (addRoundedRect 4.0)
+					const qreal dpr = view->devicePixelRatioF();
+					const int pw = qMax( 1, int( qRound( view->width() * dpr ) ) );
+					const int ph = qMax( 1, int( qRound( view->height() * dpr ) ) );
+					const int diam = qMax( 4, int( qRound( 8.0 * dpr ) ) );
+					if ( HWND vh = reinterpret_cast<HWND>( view->winId() ) ) {
+						HRGN rgn = CreateRoundRectRgn( 0, 0, pw + 1, ph + 1, diam, diam );
+						SetWindowRgn( vh, rgn, TRUE );
+					}
+					if ( win && win->getGLView() ) {
+						if ( HWND gh = reinterpret_cast<HWND>( win->getGLView()->winId() ) ) {
+							HRGN rgn2 = CreateRoundRectRgn( 0, 0, pw + 1, ph + 1, diam, diam );
+							SetWindowRgn( gh, rgn2, TRUE );
+						}
+					}
+#endif
 				}
 				bool eventFilter( QObject * obj, QEvent * ev ) override {
 					switch ( ev->type() ) {

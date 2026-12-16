@@ -2846,7 +2846,15 @@ NifSkope::NifSkope( bool background )
 		headerRow->setContentsMargins( 0, 0, 0, 0 );
 		headerRow->setSpacing( 0 );
 
-		col->addWidget( graphicsView, 1 );
+		QFrame * vpCanvasFrame = new QFrame( vpHost );
+		vpCanvasFrame->setObjectName( QStringLiteral( "ViewportCanvasFrame" ) );
+		vpCanvasFrame->setFrameShape( QFrame::NoFrame );
+		vpCanvasFrame->setAttribute( Qt::WA_StyledBackground, true );
+		QVBoxLayout * vpFrameLay = new QVBoxLayout( vpCanvasFrame );
+		vpFrameLay->setContentsMargins( 1, 1, 1, 1 );
+		vpFrameLay->setSpacing( 0 );
+		vpFrameLay->addWidget( graphicsView, 1 );
+		col->addWidget( vpCanvasFrame, 1 );
 		dViewport->setWidget( vpHost );
 		addDockWidget( Qt::LeftDockWidgetArea, dViewport );
 	}

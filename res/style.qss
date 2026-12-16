@@ -206,6 +206,7 @@ QFrame#PbrDockTitle, QWidget#PbrDockTitle {
     border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
+    margin: 0px 0px -1px 0px;
 }
 QFrame#PbrDockTitle:hover, QWidget#PbrDockTitle:hover {
     border-color: ${borderHover};
@@ -266,6 +267,11 @@ QFrame#PreviewViewportPanel, QWidget#LeftColumnHost {
 }
 QFrame#PreviewViewportPanel:hover, QWidget#LeftColumnHost:hover {
     border-color: ${borderHover};
+}
+QFrame#ViewportCanvasFrame {
+    background: transparent;
+    border: 1px solid ${borderPanel};
+    border-radius: 4px;
 }
 QFrame#PreviewPanel { background: transparent; border: none; }
 QFrame#Card {
