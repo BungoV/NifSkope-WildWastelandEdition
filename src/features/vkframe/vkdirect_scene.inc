@@ -20,10 +20,13 @@
 
 #include <gli.hpp>
 
+#include <QApplication>
 #include <QByteArray>
 #include <QHash>
 #include <QImage>
+#include <QPointer>
 #include <QString>
+#include <QTimer>
 
 #include <algorithm>
 #include <cmath>
@@ -1557,6 +1560,97 @@ void emitDirectSkybox( const Scene * scene, const NifSkopeOpenGLContext::GlobalU
 	WwVkPresent::directDraw( d );
 }
 
+// Wave 164C: Cached O(1) lookup of the owning GLView for reading Viewport Shading Popover properties
+GLView * findDirectGlViewForScene( const Scene * scene )
+{
+	if ( !scene )
+		return nullptr;
+	static const Scene * sLastScene = nullptr;
+	static QPointer<GLView> sLastView;
+	if ( sLastScene == scene && sLastView && sLastView->getScene() == scene )
+		return sLastView.data();
+	for ( QWidget * w : QApplication::topLevelWidgets() ) {
+		if ( !w )
+			continue;
+		if ( auto * gv = qobject_cast<GLView *>( w ) ) {
+			if ( gv->getScene() == scene ) {
+				sLastScene = scene;
+				sLastView = gv;
+				return gv;
+			}
+		}
+		const auto views = w->findChildren<GLView *>();
+		for ( GLView * gv : views ) {
+			if ( gv && gv->getScene() == scene ) {
+				sLastScene = scene;
+				sLastView = gv;
+				return gv;
+			}
+		}
+	}
+	return nullptr;
+}
+
+void fillDirectPathTraceSky( GLView * gv, WwVkPresent::PathTraceFrame & frame )
+{
+	const double hour = ( gv && gv->property( "wwSkyHour" ).isValid() )
+		? std::clamp( gv->property( "wwSkyHour" ).toDouble(), 0.0, 24.0 ) : 14.0;
+	const int weather = ( gv && gv->property( "wwSkyWeather" ).isValid() )
+		? std::clamp( gv->property( "wwSkyWeather" ).toInt(), 0, 5 ) : 0;
+
+	// Compute Z-up sun direction from hour (6:00 sunrise +X, 12:00 zenith, 18:00 sunset -X)
+	const double sunAngle = ( hour - 6.0 ) * ( 3.14159265359 / 12.0 );
+	const double elev = std::sin( sunAngle );
+	const double azim = std::cos( sunAngle );
+	float sx = float( azim * 0.82 );
+	float sy = float( 0.52 );
+	float sz = float( std::max( elev, 0.08 ) );
+	const float slen = std::sqrt( sx * sx + sy * sy + sz * sz );
+	if ( slen > 1e-5f ) { sx /= slen; sy /= slen; sz /= slen; }
+	frame.sunDir[0] = sx;
+	frame.sunDir[1] = sy;
+	frame.sunDir[2] = sz;
+
+	const bool night = ( elev < -0.05 );
+	const bool golden = ( weather == 5 ) || ( !night && elev < 0.28 );
+	if ( night ) {
+		frame.sunIntensity = 0.8f;
+		frame.sunColor[0] = 0.55f; frame.sunColor[1] = 0.68f; frame.sunColor[2] = 0.95f;
+		frame.skyZenith[0] = 0.02f; frame.skyZenith[1] = 0.04f; frame.skyZenith[2] = 0.09f;
+		frame.skyHorizon[0] = 0.06f; frame.skyHorizon[1] = 0.09f; frame.skyHorizon[2] = 0.16f;
+		frame.groundColor[0] = 0.04f; frame.groundColor[1] = 0.04f; frame.groundColor[2] = 0.05f;
+		frame.envExposure = 0.8f;
+	} else if ( golden ) {
+		frame.sunIntensity = 5.2f;
+		frame.sunColor[0] = 1.00f; frame.sunColor[1] = 0.68f; frame.sunColor[2] = 0.36f;
+		frame.skyZenith[0] = 0.16f; frame.skyZenith[1] = 0.24f; frame.skyZenith[2] = 0.48f;
+		frame.skyHorizon[0] = 0.92f; frame.skyHorizon[1] = 0.54f; frame.skyHorizon[2] = 0.30f;
+		frame.groundColor[0] = 0.16f; frame.groundColor[1] = 0.13f; frame.groundColor[2] = 0.11f;
+		frame.envExposure = 1.0f;
+	} else if ( weather == 2 || weather == 3 ) {
+		frame.sunIntensity = 1.2f;
+		frame.sunColor[0] = 0.92f; frame.sunColor[1] = 0.94f; frame.sunColor[2] = 0.96f;
+		frame.skyZenith[0] = 0.42f; frame.skyZenith[1] = 0.46f; frame.skyZenith[2] = 0.52f;
+		frame.skyHorizon[0] = 0.64f; frame.skyHorizon[1] = 0.67f; frame.skyHorizon[2] = 0.70f;
+		frame.groundColor[0] = 0.18f; frame.groundColor[1] = 0.18f; frame.groundColor[2] = 0.18f;
+		frame.envExposure = 1.0f;
+	} else if ( weather == 4 ) {
+		frame.sunIntensity = 1.6f;
+		frame.sunColor[0] = 0.68f; frame.sunColor[1] = 0.92f; frame.sunColor[2] = 0.42f;
+		frame.skyZenith[0] = 0.10f; frame.skyZenith[1] = 0.22f; frame.skyZenith[2] = 0.08f;
+		frame.skyHorizon[0] = 0.34f; frame.skyHorizon[1] = 0.48f; frame.skyHorizon[2] = 0.22f;
+		frame.groundColor[0] = 0.12f; frame.groundColor[1] = 0.14f; frame.groundColor[2] = 0.09f;
+		frame.envExposure = 0.95f;
+	} else {
+		frame.sunIntensity = ( weather == 1 ) ? 3.0f : 4.5f;
+		frame.sunColor[0] = 1.00f; frame.sunColor[1] = 0.96f; frame.sunColor[2] = 0.88f;
+		frame.skyZenith[0] = 0.14f; frame.skyZenith[1] = 0.34f; frame.skyZenith[2] = 0.72f;
+		frame.skyHorizon[0] = 0.62f; frame.skyHorizon[1] = 0.76f; frame.skyHorizon[2] = 0.92f;
+		frame.groundColor[0] = 0.16f; frame.groundColor[1] = 0.15f; frame.groundColor[2] = 0.14f;
+		frame.envExposure = 1.0f;
+	}
+}
+
 }  // namespace
 
 void wwVkDirectSceneClearCache()
@@ -1566,6 +1660,7 @@ void wwVkDirectSceneClearCache()
 	directMeshHandleCache().clear();
 	WwVkPresent::directTexFreeAll();
 	WwVkPresent::directMeshFreeAll();
+	WwVkPresent::directPathTraceReset();
 }
 
 bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & viewMat,
@@ -1628,30 +1723,215 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 		return a.sh->viewTrans().translation[2] < b.sh->viewTrans().translation[2];
 	} );
 
-	if ( !WwVkPresent::directBegin( clearRgba, why ) )
-		return false;
+	// Wave 164C: Progressive Vulkan 1.2 VK_KHR_ray_query Path Traced mode (wwShadingMode == 2).
+	// Real-Time (1) and Flat (0) skip this block completely with zero overhead!
+	GLView * ptView = scene->selecting ? nullptr : findDirectGlViewForScene( scene );
+	const int ptShadeMode = ( ptView && ptView->property( "wwShadingMode" ).isValid() )
+		? ptView->property( "wwShadingMode" ).toInt() : 1;
+	const bool ptRequested = ( ptShadeMode == 2 && !scene->selecting && proj.data()[15] == 0.0f
+		&& ( !opaque.empty() || !blended.empty() ) && WwVkPresent::directPathTraceAvailable() );
+	const bool ptSplitOn = ptRequested && ptView && ptView->property( "wwSplitView" ).toBool()
+		&& g_wwVkSplitX > 0.0f && g_wwVkSplitX < 1.0e8f;
 
-	if ( globalUbo.cubeBgndMipLevel >= 0 && proj( 3, 3 ) == 0.0f )
-		emitDirectSkybox( scene, globalUbo, why );
+	bool ptRenderedFull = false;
+	if ( ptRequested ) {
+		// Compute a fast structural + transform + material hash so BLAS/TLAS rebuilds ONLY on scene changes
+		std::uint64_t ptHash = 14695981039346656037ULL;
+		const std::uintptr_t mdlKey = reinterpret_cast<std::uintptr_t>( scene->nifModel );
+		ptHash = fnv1a64( &mdlKey, sizeof( mdlKey ), ptHash );
+		const std::size_t totalShapes = opaque.size() + blended.size();
+		ptHash = fnv1a64( &totalShapes, sizeof( totalShapes ), ptHash );
 
-	for ( const ShapeItem & it : opaque )
-		emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );
-	for ( const ShapeItem & it : blended )
-		emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );
+		std::vector<WwVkPresent::PathTraceMesh> ptMeshes;
+		std::vector<std::vector<float>> ptColorBufs;
+		ptMeshes.reserve( totalShapes );
+		ptColorBufs.reserve( totalShapes );
+
+		auto appendPtShape = [&]( const ShapeItem & it ) {
+			Shape * sh = it.sh;
+			if ( !sh || sh->verts.isEmpty() )
+				return;
+			const bool has32 = !sh->indices32.isEmpty();
+			const std::size_t idxCnt = has32 ? std::size_t( sh->indices32.size() ) : std::size_t( sh->triangles.size() ) * 3u;
+			if ( idxCnt < 3u )
+				return;
+
+			WwVkPresent::PathTraceMesh pm {};
+			pm.verts = &( sh->verts[0][0] );
+			pm.vertCount = std::size_t( sh->verts.size() );
+			if ( sh->norms.size() == sh->verts.size() )
+				pm.norms = &( sh->norms[0][0] );
+			if ( !sh->coords.isEmpty() && sh->coords[0].size() == sh->verts.size() )
+				pm.uv0 = &( sh->coords[0][0][0] );
+			if ( sh->colors.size() == sh->verts.size() ) {
+				ptColorBufs.emplace_back( std::size_t( sh->colors.size() ) * 4u );
+				float * dstC = ptColorBufs.back().data();
+				for ( int vi = 0; vi < sh->colors.size(); vi++ ) {
+					dstC[vi * 4 + 0] = sh->colors[vi][0];
+					dstC[vi * 4 + 1] = sh->colors[vi][1];
+					dstC[vi * 4 + 2] = sh->colors[vi][2];
+					dstC[vi * 4 + 3] = sh->colors[vi][3];
+				}
+				pm.colors = dstC;
+			}
+			if ( has32 )
+				pm.indices32 = sh->indices32.constData();
+			else
+				pm.indices = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+			pm.indexCount = idxCnt;
+
+			const Matrix4 wt = sh->worldTrans().toMatrix4();
+			pm.hasTransform = true;
+			std::memcpy( pm.transform, wt.data(), sizeof( pm.transform ) );
+
+			// Extract PBR material constants from PBRM or legacy BSLightingShaderProperty
+			const auto * sp = sh->wwShaderLighting();
+			if ( sp && sp->pbrmValid ) {
+				const auto & m = sp->pbrm;
+				pm.mat.baseColor[0] = m.baseColorRGB[0];
+				pm.mat.baseColor[1] = m.baseColorRGB[1];
+				pm.mat.baseColor[2] = m.baseColorRGB[2];
+				pm.mat.opacity = m.opacity * m.globalOpacity;
+				pm.mat.emissive[0] = m.emissiveRGB[0] * m.emissiveIntensity;
+				pm.mat.emissive[1] = m.emissiveRGB[1] * m.emissiveIntensity;
+				pm.mat.emissive[2] = m.emissiveRGB[2] * m.emissiveIntensity;
+				pm.mat.roughness = std::clamp( m.roughness, 0.045f, 1.0f );
+				pm.mat.metallic = std::clamp( m.metallic, 0.0f, 1.0f );
+				pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 1.0f );
+				pm.mat.ior = m.specularIor > 1.0f ? m.specularIor : 1.5f;
+			} else if ( const auto * lsp = sh->wwLightingShader() ) {
+				if ( lsp->hasTintColor ) {
+					pm.mat.baseColor[0] = lsp->tintColor.red();
+					pm.mat.baseColor[1] = lsp->tintColor.green();
+					pm.mat.baseColor[2] = lsp->tintColor.blue();
+				} else {
+					pm.mat.baseColor[0] = 0.72f;
+					pm.mat.baseColor[1] = 0.72f;
+					pm.mat.baseColor[2] = 0.72f;
+				}
+				pm.mat.opacity = lsp->alpha;
+				if ( lsp->hasEmittance && lsp->emissiveMult > 0.0f ) {
+					pm.mat.emissive[0] = lsp->emissiveColor.red() * lsp->emissiveMult;
+					pm.mat.emissive[1] = lsp->emissiveColor.green() * lsp->emissiveMult;
+					pm.mat.emissive[2] = lsp->emissiveColor.blue() * lsp->emissiveMult;
+				}
+				const float smooth = ( lsp->specularGloss > 1.0f )
+					? std::clamp( std::log2( lsp->specularGloss ) * ( 1.0f / 8.0f ), 0.0f, 1.0f )
+					: std::clamp( lsp->specularGloss, 0.0f, 1.0f );
+				pm.mat.roughness = std::clamp( 1.0f - smooth * 0.85f, 0.08f, 0.96f );
+				pm.mat.metallic = 0.0f;
+				pm.mat.specWeight = std::clamp( lsp->specularStrength, 0.0f, 1.0f );
+			} else {
+				pm.mat.baseColor[0] = 0.72f;
+				pm.mat.baseColor[1] = 0.72f;
+				pm.mat.baseColor[2] = 0.72f;
+				pm.mat.roughness = 0.55f;
+				pm.mat.metallic = 0.0f;
+			}
+			pm.mat.flags = it.ast.twoSided ? 1u : 0u;
+
+			const std::uintptr_t shKey = reinterpret_cast<std::uintptr_t>( sh );
+			ptHash = fnv1a64( &shKey, sizeof( shKey ), ptHash );
+			ptHash = fnv1a64( &pm.vertCount, sizeof( pm.vertCount ), ptHash );
+			ptHash = fnv1a64( &pm.indexCount, sizeof( pm.indexCount ), ptHash );
+			ptHash = fnv1a64( pm.transform, sizeof( pm.transform ), ptHash );
+			ptHash = fnv1a64( &pm.mat, sizeof( pm.mat ), ptHash );
+			ptMeshes.push_back( pm );
+		};
+
+		for ( const ShapeItem & it : opaque )
+			appendPtShape( it );
+		for ( const ShapeItem & it : blended )
+			appendPtShape( it );
+
+		std::string ptWhy;
+		if ( !ptMeshes.empty() && WwVkPresent::directPathTraceSetScene( ptHash, ptMeshes.data(), ptMeshes.size(), ptWhy ) ) {
+			// If A|B split view is enabled in Path Traced mode, rasterize the Flat channel left half first
+			bool splitBaseOk = true;
+			if ( ptSplitOn ) {
+				if ( WwVkPresent::directBegin( clearRgba, why ) ) {
+					if ( globalUbo.cubeBgndMipLevel >= 0 && proj( 3, 3 ) == 0.0f )
+						emitDirectSkybox( scene, globalUbo, why );
+					for ( const ShapeItem & it : opaque )
+						emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );
+					for ( const ShapeItem & it : blended )
+						emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );
+					splitBaseOk = WwVkPresent::directEnd( why );
+				} else {
+					splitBaseOk = false;
+				}
+			}
+
+			if ( splitBaseOk ) {
+				const float p00 = std::max( std::fabs( proj.data()[0] ), 1e-4f );
+				const float p11 = std::max( std::fabs( proj.data()[5] ), 1e-4f );
+				const float halfW = 1.0f / p00;
+				const float halfH = 1.0f / p11;
+				const Matrix4 invV = viewMat.inverted();
+				const float * iv = invV.data();
+
+				WwVkPresent::PathTraceFrame ptFrame {};
+				ptFrame.camPos[0] = iv[12]; ptFrame.camPos[1] = iv[13]; ptFrame.camPos[2] = iv[14];
+				ptFrame.camForward[0] = -iv[8];  ptFrame.camForward[1] = -iv[9];  ptFrame.camForward[2] = -iv[10];
+				ptFrame.camRight[0]   =  iv[0] * halfW; ptFrame.camRight[1]   =  iv[1] * halfW; ptFrame.camRight[2]   =  iv[2] * halfW;
+				// Negate worldUp for bottom-up ViewSlot::color (vkPart flips Y onto swapchain -> right-side-up & 1:1 with overlays)
+				ptFrame.camUp[0]      = -iv[4] * halfH; ptFrame.camUp[1]      = -iv[5] * halfH; ptFrame.camUp[2]      = -iv[6] * halfH;
+				ptFrame.exposure = std::max( wwSceneExposureScale(), 0.05f );
+				ptFrame.tonemapMode = 1u; // AgX sRGB
+				fillDirectPathTraceSky( ptView, ptFrame );
+				ptFrame.bounces = ( ptView && ptView->property( "wwPtBounces" ).isValid() )
+					? std::clamp( ptView->property( "wwPtBounces" ).toInt(), 1, 8 ) : 3;
+				ptFrame.spp = ( ptView && ptView->property( "wwPtSpp" ).isValid() )
+					? std::clamp( ptView->property( "wwPtSpp" ).toInt(), 1, 4 ) : 1;
+				ptFrame.splitStartX = ptSplitOn ? std::max( 1, int( std::round( g_wwVkSplitX ) ) ) : 0;
+
+				if ( WwVkPresent::directPathTraceDraw( ptFrame, ptWhy ) ) {
+					ptRenderedFull = true;
+					// Schedule smooth progressive convergence while under 128 accumulated frames
+					if ( ptView && WwVkPresent::directPathTraceFrames() < 128u ) {
+						QPointer<GLView> safeView( ptView );
+						QTimer::singleShot( 16, ptView, [safeView]() {
+							if ( safeView && safeView->property( "wwShadingMode" ).toInt() == 2 )
+								safeView->update();
+						} );
+					}
+				} else if ( !ptWhy.empty() ) {
+					std::fprintf( stderr, "vk pathtrace fallback to raster: %s\n", ptWhy.c_str() );
+				}
+			}
+		} else if ( !ptWhy.empty() ) {
+			std::fprintf( stderr, "vk pathtrace scene fallback to raster: %s\n", ptWhy.c_str() );
+		}
+	}
 
 	int totalSprites = 0;
-	for ( Particles * p : particles )
-		totalSprites += emitDirectParticles( scene, p, globalUbo, why );
-
 	int boltsDrawn = 0;
-	for ( ProcLightningController * pl : bolts ) {
-		if ( emitDirectBolt( scene, pl, viewMat, globalUbo, why ) )
-			boltsDrawn++;
-	}
-	scene->pendingBolts.clear();
+	if ( !ptRenderedFull ) {
+		if ( !WwVkPresent::directBegin( clearRgba, why ) )
+			return false;
 
-	if ( !WwVkPresent::directEnd( why ) )
-		return false;
+		if ( globalUbo.cubeBgndMipLevel >= 0 && proj( 3, 3 ) == 0.0f )
+			emitDirectSkybox( scene, globalUbo, why );
+
+		for ( const ShapeItem & it : opaque )
+			emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );
+		for ( const ShapeItem & it : blended )
+			emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );
+
+		for ( Particles * p : particles )
+			totalSprites += emitDirectParticles( scene, p, globalUbo, why );
+
+		for ( ProcLightningController * pl : bolts ) {
+			if ( emitDirectBolt( scene, pl, viewMat, globalUbo, why ) )
+				boltsDrawn++;
+		}
+		scene->pendingBolts.clear();
+
+		if ( !WwVkPresent::directEnd( why ) )
+			return false;
+	} else {
+		scene->pendingBolts.clear();
+	}
 
 	if ( !scene->selecting ) {
 		WwVkPresent::edOvlBegin( proj.data(), scene->currentGLPointSize );

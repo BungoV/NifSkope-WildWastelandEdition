@@ -92,9 +92,9 @@ QToolBar {
     color: ${text};
     border: 1px solid ${borderPanel};
     border-radius: 6px;
-    padding: 1px 4px;
-    margin: 0px 3px 3px 3px;
-    spacing: 2px;
+    padding: 3px 6px;
+    margin: 0px 0px 3px 0px;
+    spacing: 3px;
 }
 /* Viewport-internal toolbars (tMode, tRender) stay flat inside the single centralwidget panel */
 QWidget#centralwidget QToolBar {
@@ -124,6 +124,9 @@ QDockWidget {
     titlebar-close-icon: url(:/wnd/close);
     titlebar-normal-icon: url(:/wnd/undock);
     color: ${textBright};
+}
+QDockWidget > QWidget {
+    background: ${bgPanel};
 }
 QDockWidget::title {
     background: ${bgPanel};
@@ -235,8 +238,8 @@ QTreeView, QTreeWidget, QListView, QListWidget, QTableView, QTableWidget {
     background: ${bgTree};
     alternate-background-color: ${bgAlt};
     border: 1px solid ${border};
-    border-radius: 4px;
-    padding: 2px;
+    border-radius: 3px;
+    padding: 6px;
     outline: none;
 }
 QPlainTextEdit, QTextEdit {
@@ -244,7 +247,7 @@ QPlainTextEdit, QTextEdit {
     color: ${text};
     border: 1px solid ${borderPanel};
     border-radius: 3px;
-    padding: 4px 6px;
+    padding: 6px;
     selection-background-color: ${toggle};
     selection-color: #ffffff;
 }

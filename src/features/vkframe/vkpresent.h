@@ -81,6 +81,72 @@ int viewSamples();
 bool viewSize( int & w, int & h );
 //! Pure-Vulkan full-frame GPU time in ms from VK_QUERY_TYPE_TIMESTAMP (< 0 if unavailable)
 double lastFrameGpuMs();
+
+// Wave 164C: Pure-Vulkan 1.2 Progressive VK_KHR_ray_query Path Tracing (vkpathtrace.{h,inc})
+struct PathTraceMat
+{
+	float baseColor[3] = { 0.8f, 0.8f, 0.8f };
+	float opacity = 1.0f;
+	float emissive[3] = { 0.0f, 0.0f, 0.0f };
+	float roughness = 0.5f;
+	float metallic = 0.0f;
+	float specWeight = 1.0f;
+	float ior = 1.5f;
+	std::uint32_t flags = 0u;
+};
+
+struct PathTraceMesh
+{
+	const float * verts = nullptr;
+	const float * norms = nullptr;
+	const float * colors = nullptr;
+	const float * uv0 = nullptr;
+	std::size_t vertCount = 0;
+	const std::uint16_t * indices = nullptr;
+	const std::uint32_t * indices32 = nullptr;
+	std::size_t indexCount = 0;
+	bool hasTransform = false;
+	float transform[16] = {
+		1.0f, 0.0f, 0.0f, 0.0f,
+		0.0f, 1.0f, 0.0f, 0.0f,
+		0.0f, 0.0f, 1.0f, 0.0f,
+		0.0f, 0.0f, 0.0f, 1.0f
+	};
+	PathTraceMat mat {};
+};
+
+struct PathTraceFrame
+{
+	float camPos[3] = { 0.0f, -200.0f, 80.0f };
+	float camForward[3] = { 0.0f, 1.0f, 0.0f };
+	float camRight[3] = { 1.0f, 0.0f, 0.0f };
+	float camUp[3] = { 0.0f, 0.0f, 1.0f };
+	float exposure = 1.0f;
+	std::uint32_t tonemapMode = 1u;  // 0=linear, 1=AgX, 2=ACES
+	float sunDir[3] = { 0.45f, 0.55f, 0.70f };
+	float sunIntensity = 4.5f;
+	float sunColor[3] = { 1.0f, 0.96f, 0.88f };
+	float skyZenith[3] = { 0.14f, 0.34f, 0.72f };
+	float skyHorizon[3] = { 0.62f, 0.76f, 0.92f };
+	float groundColor[3] = { 0.16f, 0.15f, 0.14f };
+	float envExposure = 1.0f;
+	int bounces = 3;
+	int spp = 1;
+	int splitStartX = 0;  // 0 = full viewport; > 0 = composite only x >= splitStartX (A|B split view)
+};
+
+//! True when Vulkan 1.2 VK_KHR_ray_query + VK_KHR_acceleration_structure are supported on the active device.
+bool directPathTraceAvailable();
+//! Upload/rebuild hardware BLAS+TLAS for the Direct scene when `sceneHash` changes (O(1) no-op if unchanged).
+bool directPathTraceSetScene( std::uint64_t sceneHash, const PathTraceMesh * meshes, std::size_t meshCount, std::string & why );
+//! Reset progressive path-trace accumulation back to frame 0.
+void directPathTraceReset();
+//! Current progressive sample frame count.
+std::uint32_t directPathTraceFrames();
+//! Trace one progressive path-traced frame and composite it into the active native view color target.
+bool directPathTraceDraw( const PathTraceFrame & frame, std::string & why );
+//! Release path tracer GPU resources on shutdown.
+void directPathTraceFree();
 //! the FBO the view is drawn into this frame (0: the back buffer or pure-Vulkan native view)
 unsigned viewFbo();
 //! a view drawn but not presented (present() failed early): GL resolves it into the back buffer for GL's swap

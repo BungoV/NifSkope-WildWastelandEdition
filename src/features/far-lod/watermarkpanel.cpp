@@ -265,8 +265,8 @@ public:
 			card->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 			auto * cl = new QVBoxLayout( card );
 			cl->setSizeConstraint( QLayout::SetMinimumSize );
-			cl->setContentsMargins( 8, 6, 8, 6 );
-			cl->setSpacing( 5 );
+			cl->setContentsMargins( 6, 6, 6, 6 );
+			cl->setSpacing( 6 );
 			if ( !title.isEmpty() ) {
 				auto * hdr = wwHeading( title, card );
 				hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
@@ -310,8 +310,8 @@ public:
 			Form f;
 			f.g = new QGridLayout();
 			f.g->setContentsMargins( indent, 0, 0, 0 );
-			f.g->setHorizontalSpacing( 8 );
-			f.g->setVerticalSpacing( 5 );
+			f.g->setHorizontalSpacing( 6 );
+			f.g->setVerticalSpacing( 6 );
 			f.g->setColumnMinimumWidth( 0, qMax( 60, labelW - indent ) );
 			f.g->setColumnStretch( 1, 1 );
 			return f;
@@ -539,7 +539,7 @@ public:
 		footer->setStyleSheet( QStringLiteral( "#WaterMarkFooter { background: %1; border-top: 1px solid %2; }" )
 			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
 		auto * fv = new QVBoxLayout( footer );
-		fv->setContentsMargins( 8, 6, 8, 8 );
+		fv->setContentsMargins( 6, 6, 6, 6 );
 		fv->setSpacing( 6 );
 
 		summary = new QLabel( footer );

@@ -10726,6 +10726,7 @@ void NifSkope::load()
 		if ( !dLodh ) {
 			dLodh = new QDockWidget( tr( "HLOD Inspector" ), this );
 			dLodh->setObjectName( QStringLiteral( "LodhInspectorDock" ) );
+			dLodh->setTitleBarWidget( new QWidget( dLodh ) );
 			lodhInspector = new LodhInspectorWidget( dLodh );
 			lodhInspector->setRedrawCallback( [this]() {
 				if ( ogl )
@@ -10737,12 +10738,16 @@ void NifSkope::load()
 			} else {
 				addDockWidget( Qt::LeftDockWidgetArea, dLodh );
 			}
-			resizeDocks( { dLodh }, { 340 }, Qt::Horizontal );
+			resizeDocks( { dLodh }, { 320 }, Qt::Horizontal );
 		}
 		if ( lodhInspector )
 			lodhInspector->loadLodh( fname, nif );
 		dLodh->show();
 		dLodh->raise();
+		QTimer::singleShot( 0, this, [this]() {
+			if ( dLodh && dLodh->isVisible() && dLodh->width() < 310 )
+				resizeDocks( { dLodh }, { 320 }, Qt::Horizontal );
+		} );
 	} else if ( dLodh ) {
 		dLodh->hide();
 		if ( lodhInspector )

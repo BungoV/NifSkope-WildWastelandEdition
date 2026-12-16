@@ -4598,6 +4598,7 @@ void shutdown()
 	WwVkPresent::edOvlFree();  // Wave 150B: pure-Vulkan 3D editor overlays
 	WwVkPresent::pickFree();   // Wave 150B.2: pure-Vulkan R32_UINT picking
 	WwVkPresent::directFree(); // Wave 150C: pure-Vulkan direct mesh/tex/scene renderer
+	WwVkPresent::directPathTraceFree(); // Wave 164C: pure-Vulkan 1.2 progressive path tracer
 	ddgiFreeAll();  // lane VKFAR3: the DDGI atlas imports (bakert keeps its own buffer)
 	blFree();  // lane VKOBJ2: the bindless table's set and samplers (it holds the shared targets' views)
 	// lane VKSHARE1: the keyed shared targets (their owners see sharedTargetIs false and make GL's own again)
@@ -12928,3 +12929,433 @@ bool frame( QWindow * w, const std::function<void()> & paint, QOpenGLContext * g
 #include "features/vkframe/vkedovl.inc"    // Wave 150B: pure-Vulkan 3D editor overlays (lines, points, alpha tris)
 #include "features/vkframe/vkpick.inc"     // Wave 150B.2: pure-Vulkan R32_UINT picking (blocks, tris, verts, nodes, Havok)
 #include "features/vkframe/vkobjmesh.inc"  // Wave 150C: pure-Vulkan 1.2 direct asset & scene renderer
+#include "features/vkframe/vkpathtrace.inc"  // Wave 163C + 164C: progressive Vulkan 1.2 VK_KHR_ray_query path tracer
+
+namespace
+{
+
+struct PtHostState
+{
+	bool triedInit = false;
+	bool ready = false;
+	std::uint64_t sceneHash = 0;
+
+	// 1x RGBA8 storage+sampled intermediate image so Path Tracing works on BOTH 1x AND MSAA 4x ViewSlot targets
+	VkImage outImg = VK_NULL_HANDLE;
+	VkDeviceMemory outMem = VK_NULL_HANDLE;
+	VkImageView outView = VK_NULL_HANDLE;
+	int outW = 0, outH = 0;
+
+	// Dedicated 1-set descriptor pool reusing taa().pdsl + taa().rcasPipe (sharpness=0 = exact 1:1 MSAA blit!)
+	VkDescriptorPool blitPool = VK_NULL_HANDLE;
+	VkDescriptorSet blitSet = VK_NULL_HANDLE;
+	VkImageView blitBoundView = VK_NULL_HANDLE;
+
+	// Dedicated one-shot command buffer + fence on the Vulkan worker thread
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+};
+
+PtHostState & ptHost()
+{
+	static PtHostState * p = new PtHostState;
+	return *p;
+}
+
+void ptHostDropOut( PtHostState & P )
+{
+	Vk & v = vk();
+	if ( v.dev ) {
+		if ( P.outView ) v.vkDestroyImageView( v.dev, P.outView, nullptr );
+		if ( P.outImg )  v.vkDestroyImage( v.dev, P.outImg, nullptr );
+		if ( P.outMem )  v.vkFreeMemory( v.dev, P.outMem, nullptr );
+	}
+	P.outView = VK_NULL_HANDLE;
+	P.outImg = VK_NULL_HANDLE;
+	P.outMem = VK_NULL_HANDLE;
+	P.outW = P.outH = 0;
+	P.blitBoundView = VK_NULL_HANDLE;
+}
+
+bool ptHostEnsureInitWorker( void *, std::string & why )
+{
+	PtHostState & P = ptHost();
+	if ( P.ready && WwVkPathTrace::isAvailable() )
+		return true;
+	Vk & v = vk();
+	if ( !v.ok || !v.dev ) {
+		why = "Vulkan device not initialized";
+		return false;
+	}
+	if ( !v.rt ) {
+		why = "VK_KHR_ray_query / VK_KHR_acceleration_structure not available on this GPU";
+		return false;
+	}
+	P.triedInit = true;
+	WwVkPathTrace::DeviceHandles dh {};
+	dh.phys = v.phys;
+	dh.dev = v.dev;
+	dh.queue = v.queue;
+	dh.pool = v.pool;
+	dh.getDeviceProcAddr = v.vkGetDeviceProcAddr;
+	dh.memProps = v.mem;
+	dh.scratchAlign = v.scratchAlign;
+	dh.rtSupported = v.rt;
+	if ( !WwVkPathTrace::init( dh, why ) ) {
+		P.ready = false;
+		return false;
+	}
+	if ( !P.cmd ) {
+		VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+		cai.commandPool = v.pool;
+		cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cai.commandBufferCount = 1;
+		if ( v.vkAllocateCommandBuffers( v.dev, &cai, &P.cmd ) != VK_SUCCESS ) {
+			why = "vkAllocateCommandBuffers (path trace host) failed";
+			return false;
+		}
+	}
+	if ( !P.fence ) {
+		VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &P.fence ) != VK_SUCCESS ) {
+			why = "vkCreateFence (path trace host) failed";
+			return false;
+		}
+	}
+	P.ready = true;
+	return true;
+}
+
+struct PtSetSceneArg
+{
+	std::uint64_t sceneHash = 0;
+	const WwVkPresent::PathTraceMesh * meshes = nullptr;
+	std::size_t count = 0;
+};
+
+bool ptHostSetSceneWorker( void * raw, std::string & why )
+{
+	auto * arg = static_cast<PtSetSceneArg *>( raw );
+	if ( !ptHostEnsureInitWorker( nullptr, why ) )
+		return false;
+	PtHostState & P = ptHost();
+	if ( arg->sceneHash != 0 && P.sceneHash == arg->sceneHash && WwVkPathTrace::stats().hasScene )
+		return true;
+
+	std::vector<WwVkPathTrace::SceneMesh> conv;
+	conv.reserve( arg->count );
+	for ( std::size_t i = 0; i < arg->count; i++ ) {
+		const WwVkPresent::PathTraceMesh & src = arg->meshes[i];
+		WwVkPathTrace::SceneMesh dst {};
+		dst.mesh.verts = src.verts;
+		dst.mesh.norms = src.norms;
+		dst.mesh.colors = src.colors;
+		dst.mesh.uv0 = src.uv0;
+		dst.mesh.vertCount = src.vertCount;
+		dst.mesh.indices = src.indices;
+		dst.mesh.indices32 = src.indices32;
+		dst.mesh.indexCount = src.indexCount;
+		dst.hasTransform = src.hasTransform;
+		std::memcpy( dst.transform, src.transform, sizeof( dst.transform ) );
+		std::memcpy( dst.mat.baseColor, src.mat.baseColor, sizeof( dst.mat.baseColor ) );
+		dst.mat.opacity = src.mat.opacity;
+		std::memcpy( dst.mat.emissive, src.mat.emissive, sizeof( dst.mat.emissive ) );
+		dst.mat.roughness = src.mat.roughness;
+		dst.mat.metallic = src.mat.metallic;
+		dst.mat.specWeight = src.mat.specWeight;
+		dst.mat.ior = src.mat.ior;
+		dst.mat.flags = src.mat.flags;
+		conv.push_back( dst );
+	}
+	if ( !WwVkPathTrace::setScene( conv.data(), conv.size(), why ) ) {
+		P.sceneHash = 0;
+		return false;
+	}
+	P.sceneHash = arg->sceneHash;
+	return true;
+}
+
+bool ptHostDrawWorker( void * raw, std::string & why )
+{
+	const auto * frame = static_cast<const WwVkPresent::PathTraceFrame *>( raw );
+	if ( !ptHostEnsureInitWorker( nullptr, why ) )
+		return false;
+	Vk & v = vk();
+	View & V = view();
+	PtHostState & P = ptHost();
+	if ( V.cur < 0 || V.cur >= kViewSlots || V.w <= 0 || V.h <= 0 || !V.slot[V.cur].color ) {
+		why = "directPathTraceDraw: no active Vulkan view slot";
+		return false;
+	}
+	const int w = V.w;
+	const int h = V.h;
+
+	// Ensure 1x RGBA8 storage+sampled intermediate image matches current view size
+	if ( !P.outImg || P.outW != w || P.outH != h ) {
+		v.vkDeviceWaitIdle( v.dev );
+		ptHostDropOut( P );
+		double dummyMb = 0.0;
+		if ( !makeImageNative( P.outImg, P.outMem, VK_FORMAT_R8G8B8A8_UNORM, 1, w, h, false, dummyMb, why ) )
+			return false;
+		P.outView = imageView( P.outImg, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT );
+		if ( !P.outView ) {
+			ptHostDropOut( P );
+			why = "vkCreateImageView (path trace out) failed";
+			return false;
+		}
+		P.outW = w;
+		P.outH = h;
+	}
+
+	const int splitX = std::max( 0, std::min( frame->splitStartX, w ) );
+	const bool needPassBlit = ( V.samples > 1 || splitX > 0 );
+	if ( needPassBlit ) {
+		if ( !taaStatic( why ) || !taaPipes( V.samples, why ) || !taaFbs( why ) )
+			return false;
+		Taa & A = taa();
+		if ( !P.blitPool ) {
+			const VkDescriptorPoolSize ps[3] = {
+				{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5 },
+				{ VK_DESCRIPTOR_TYPE_SAMPLER,       2 },
+				{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 }
+			};
+			VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+			pci.maxSets = 1;
+			pci.poolSizeCount = 3;
+			pci.pPoolSizes = ps;
+			if ( v.vkCreateDescriptorPool( v.dev, &pci, nullptr, &P.blitPool ) != VK_SUCCESS ) {
+				why = "vkCreateDescriptorPool (path trace blit) failed";
+				return false;
+			}
+			VkDescriptorSetAllocateInfo dai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+			dai.descriptorPool = P.blitPool;
+			dai.descriptorSetCount = 1;
+			dai.pSetLayouts = &A.pdsl;
+			if ( v.vkAllocateDescriptorSets( v.dev, &dai, &P.blitSet ) != VK_SUCCESS ) {
+				why = "vkAllocateDescriptorSets (path trace blit) failed";
+				return false;
+			}
+		}
+		if ( P.blitBoundView != P.outView ) {
+			VkDescriptorImageInfo imgs[8] {};
+			VkWriteDescriptorSet ws[8] {};
+			for ( std::uint32_t k = 0; k < 8; k++ ) {
+				ws[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				ws[k].dstSet = P.blitSet;
+				ws[k].dstBinding = k;
+				ws[k].descriptorCount = 1;
+				ws[k].pImageInfo = &imgs[k];
+				if ( k < 5 ) {
+					ws[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+					imgs[k] = { VK_NULL_HANDLE, P.outView, VK_IMAGE_LAYOUT_GENERAL };
+				} else if ( k < 7 ) {
+					ws[k].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+					imgs[k] = { k == 5 ? A.linear : A.point, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+				} else {
+					ws[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+					imgs[k] = { VK_NULL_HANDLE, P.outView, VK_IMAGE_LAYOUT_GENERAL };
+				}
+			}
+			v.vkUpdateDescriptorSets( v.dev, 8, ws, 0, nullptr );
+			P.blitBoundView = P.outView;
+		}
+	}
+
+	WwVkPathTrace::CamParams cam {};
+	std::memcpy( cam.pos,     frame->camPos,     sizeof( cam.pos ) );
+	std::memcpy( cam.forward, frame->camForward, sizeof( cam.forward ) );
+	std::memcpy( cam.right,   frame->camRight,   sizeof( cam.right ) );
+	std::memcpy( cam.up,      frame->camUp,      sizeof( cam.up ) );
+	cam.exposure = frame->exposure;
+	cam.tonemapMode = frame->tonemapMode;
+
+	WwVkPathTrace::SkyParams sky {};
+	std::memcpy( sky.sunDir,      frame->sunDir,      sizeof( sky.sunDir ) );
+	sky.sunIntensity = frame->sunIntensity;
+	std::memcpy( sky.sunColor,    frame->sunColor,    sizeof( sky.sunColor ) );
+	std::memcpy( sky.skyZenith,   frame->skyZenith,   sizeof( sky.skyZenith ) );
+	sky.envExposure = frame->envExposure;
+	std::memcpy( sky.skyHorizon,  frame->skyHorizon,  sizeof( sky.skyHorizon ) );
+	std::memcpy( sky.groundColor, frame->groundColor, sizeof( sky.groundColor ) );
+
+	v.vkResetFences( v.dev, 1, &P.fence );
+	v.vkResetCommandBuffer( P.cmd, 0 );
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if ( v.vkBeginCommandBuffer( P.cmd, &bi ) != VK_SUCCESS ) {
+		why = "vkBeginCommandBuffer (path trace) failed";
+		return false;
+	}
+
+	// 1. Dispatch Vulkan 1.2 VK_KHR_ray_query progressive path tracer into P.outImg
+	if ( !WwVkPathTrace::traceFrameWithView( P.cmd, P.outImg, P.outView,
+			std::uint32_t( w ), std::uint32_t( h ),
+			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+			cam, frame->bounces, frame->spp, sky, why ) )
+	{
+		v.vkEndCommandBuffer( P.cmd );
+		return false;
+	}
+
+	ViewSlot & vsl = V.slot[V.cur];
+
+	// 2. When full-screen Path Traced (no preceding directDraw), clear Reverse-Z depth so edOvlFlush overlays draw cleanly
+	if ( splitX <= 0 && vsl.ds ) {
+		const VkClearDepthStencilValue clrDs { 0.0f, 0u };
+		const VkImageSubresourceRange dsRange { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 };
+		v.vkCmdClearDepthStencilImage( P.cmd, vsl.ds, VK_IMAGE_LAYOUT_GENERAL, &clrDs, 1, &dsRange );
+	}
+
+	// 3. Composite P.outImg into active ViewSlot::color (fast copy for 1x full-screen; MSAA/split fullscreen pass otherwise)
+	if ( !needPassBlit ) {
+		VkImageMemoryBarrier b2[2] {};
+		b2[0].sType = b2[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b2[0].oldLayout = b2[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b2[1].oldLayout = b2[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b2[0].srcQueueFamilyIndex = b2[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b2[1].srcQueueFamilyIndex = b2[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b2[0].image = P.outImg;
+		b2[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		b2[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		b2[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b2[1].image = vsl.color;
+		b2[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		b2[1].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		b2[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		v.vkCmdPipelineBarrier( P.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b2 );
+
+		VkImageCopy cp {};
+		cp.srcSubresource = cp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		cp.extent = { std::uint32_t( w ), std::uint32_t( h ), 1u };
+		v.vkCmdCopyImage( P.cmd, P.outImg, VK_IMAGE_LAYOUT_GENERAL, vsl.color, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+
+		VkMemoryBarrier mbPost { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		mbPost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		mbPost.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		v.vkCmdPipelineBarrier( P.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			0, 1, &mbPost, 0, nullptr, 0, nullptr );
+	} else if ( splitX < w ) {
+		Taa & A = taa();
+		VkMemoryBarrier mbPre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		mbPre.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		mbPre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		v.vkCmdPipelineBarrier( P.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			0, 1, &mbPre, 0, nullptr, 0, nullptr );
+
+		VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+		rbi.renderPass = A.pass;
+		rbi.framebuffer = A.fb[V.cur];
+		rbi.renderArea = { { 0, 0 }, { std::uint32_t( w ), std::uint32_t( h ) } };
+		v.vkCmdBeginRenderPass( P.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
+		const VkViewport vp { 0.0f, 0.0f, float( w ), float( h ), 0.0f, 1.0f };
+		const VkRect2D sc { { splitX, 0 }, { std::uint32_t( w - splitX ), std::uint32_t( h ) } };
+		v.vkCmdSetViewport( P.cmd, 0, 1, &vp );
+		v.vkCmdSetScissor( P.cmd, 0, 1, &sc );
+		v.vkCmdBindPipeline( P.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, A.rcasPipe );
+		v.vkCmdBindDescriptorSets( P.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, A.playout, 0, 1, &P.blitSet, 0, nullptr );
+		WwVkPresent::PfxJob passthrough {}; // sharpness = 0.0, rcasLinear = 0 -> exact 1:1 passthrough copy
+		v.vkCmdPushConstants( P.cmd, A.playout, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			0, std::uint32_t( sizeof( passthrough ) ), &passthrough );
+		v.vkCmdDraw( P.cmd, 3, 1, 0, 0 );
+		v.vkCmdEndRenderPass( P.cmd );
+	}
+
+	if ( v.vkEndCommandBuffer( P.cmd ) != VK_SUCCESS ) {
+		why = "vkEndCommandBuffer (path trace) failed";
+		return false;
+	}
+	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &P.cmd;
+	if ( v.vkQueueSubmit( v.queue, 1, &si, P.fence ) != VK_SUCCESS ) {
+		why = "vkQueueSubmit (path trace) failed";
+		return false;
+	}
+	v.vkWaitForFences( v.dev, 1, &P.fence, VK_TRUE, UINT64_MAX );
+	return true;
+}
+
+bool ptHostDropWorker( void *, std::string & )
+{
+	Vk & v = vk();
+	PtHostState & P = ptHost();
+	if ( v.dev )
+		v.vkDeviceWaitIdle( v.dev );
+	WwVkPathTrace::shutdown();
+	ptHostDropOut( P );
+	if ( v.dev ) {
+		if ( P.blitPool ) v.vkDestroyDescriptorPool( v.dev, P.blitPool, nullptr );
+		if ( P.fence )    v.vkDestroyFence( v.dev, P.fence, nullptr );
+		if ( P.cmd )      v.vkFreeCommandBuffers( v.dev, v.pool, 1, &P.cmd );
+	}
+	P.blitPool = VK_NULL_HANDLE;
+	P.blitSet = VK_NULL_HANDLE;
+	P.fence = VK_NULL_HANDLE;
+	P.cmd = VK_NULL_HANDLE;
+	P.sceneHash = 0;
+	P.ready = false;
+	P.triedInit = false;
+	return true;
+}
+
+} // namespace
+
+namespace WwVkPresent
+{
+
+bool directPathTraceAvailable()
+{
+	std::string why;
+	if ( !vk().dev && !makeDevice( why, true ) )
+		return false;
+	return vk().ok && vk().rt;
+}
+
+bool directPathTraceSetScene( std::uint64_t sceneHash, const PathTraceMesh * meshes, std::size_t meshCount, std::string & why )
+{
+	if ( !vk().dev && !makeDevice( why, true ) )
+		return false;
+	if ( !vk().rt ) {
+		why = "VK_KHR_ray_query not available";
+		return false;
+	}
+	if ( sceneHash != 0 && ptHost().ready && ptHost().sceneHash == sceneHash && WwVkPathTrace::stats().hasScene )
+		return true;
+	PtSetSceneArg arg { sceneHash, meshes, meshCount };
+	return onWorker( ptHostSetSceneWorker, &arg, why );
+}
+
+void directPathTraceReset()
+{
+	WwVkPathTrace::resetAccum();
+}
+
+std::uint32_t directPathTraceFrames()
+{
+	return WwVkPathTrace::accumFrames();
+}
+
+bool directPathTraceDraw( const PathTraceFrame & frame, std::string & why )
+{
+	if ( !vk().dev && !makeDevice( why, true ) )
+		return false;
+	if ( !vk().rt ) {
+		why = "VK_KHR_ray_query not available";
+		return false;
+	}
+	PathTraceFrame copy = frame;
+	return onWorker( ptHostDrawWorker, &copy, why );
+}
+
+void directPathTraceFree()
+{
+	if ( !ptHost().triedInit && !ptHost().ready && !ptHost().outImg && !ptHost().blitPool )
+		return;
+	std::string why;
+	if ( vk().dev )
+		onWorker( ptHostDropWorker, nullptr, why );
+}
+
+} // namespace WwVkPresent

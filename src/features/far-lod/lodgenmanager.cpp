@@ -182,7 +182,7 @@ public:
 		schedule();
 	}
 	void setLabel( const QString & s ) { label = s; schedule(); }
-	QSize sizeHint() const override { return QSize( 144, 144 ); }
+	QSize sizeHint() const override { return QSize( 112, 112 ); }
 
 	//! a whole cell row (pass one)
 	void markRow( int row, State st )
@@ -398,8 +398,8 @@ public:
 			card->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 			auto * cl = new QVBoxLayout( card );
 			cl->setSizeConstraint( QLayout::SetMinimumSize );
-			cl->setContentsMargins( 8, 6, 8, 6 );
-			cl->setSpacing( 5 );
+			cl->setContentsMargins( 6, 6, 6, 6 );
+			cl->setSpacing( 6 );
 			auto * hdr = wwHeading( title, card );
 			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
 			hdr->setStyleSheet( QStringLiteral(
@@ -484,8 +484,8 @@ public:
 			Form f;
 			f.g = new QGridLayout();
 			f.g->setContentsMargins( indent, 0, 0, 0 );
-			f.g->setHorizontalSpacing( 8 );
-			f.g->setVerticalSpacing( 5 );
+			f.g->setHorizontalSpacing( 6 );
+			f.g->setVerticalSpacing( 6 );
 			f.g->setColumnMinimumWidth( 0, qMax( 60, labelW - indent ) );
 			f.g->setColumnStretch( 1, 1 );
 			return f;
@@ -499,7 +499,7 @@ public:
 			edit->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 			auto * h = new QHBoxLayout( host );
 			h->setContentsMargins( 0, 0, 0, 0 );
-			h->setSpacing( 4 );
+			h->setSpacing( 3 );
 			h->addWidget( edit, 1 );
 			h->addWidget( browseDirButton( host, edit, title ), 0 );
 			return host;
@@ -652,10 +652,10 @@ public:
 		{
 			auto * h = new QHBoxLayout( pluginHost );
 			h->setContentsMargins( 0, 0, 0, 0 );
-			h->setSpacing( 4 );
+			h->setSpacing( 3 );
 			h->addWidget( pluginList, 1 );
 			auto * col = new QVBoxLayout();
-			col->setSpacing( 2 );
+			col->setSpacing( 3 );
 			auto * addBtn = new QToolButton( pluginHost );
 			addBtn->setText( QStringLiteral( "+" ) );
 			addBtn->setFixedSize( 23, 23 );
@@ -702,10 +702,10 @@ public:
 		{
 			auto * h = new QHBoxLayout( resourceHost );
 			h->setContentsMargins( 0, 0, 0, 0 );
-			h->setSpacing( 4 );
+			h->setSpacing( 3 );
 			h->addWidget( resourceList, 1 );
 			auto * col = new QVBoxLayout();
-			col->setSpacing( 2 );
+			col->setSpacing( 3 );
 			auto * addDirBtn = new QToolButton( resourceHost );
 			addDirBtn->setObjectName( QStringLiteral( "LodgenResourceAddFolder" ) );
 			addDirBtn->setText( QStringLiteral( "+" ) );
@@ -1902,8 +1902,8 @@ public:
 		{
 			auto * v = new QVBoxLayout( rangeBox );
 			v->setSizeConstraint( QLayout::SetMinimumSize );
-			v->setContentsMargins( 8, 6, 8, 6 );
-			v->setSpacing( 5 );
+			v->setContentsMargins( 6, 6, 6, 6 );
+			v->setSpacing( 6 );
 			auto * hdr = wwHeading( tr( "Chunk range" ), rangeBox );
 			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
 			hdr->setStyleSheet( QStringLiteral(
@@ -1966,8 +1966,8 @@ public:
 		progressCard->setObjectName( QStringLiteral( "Card" ) );
 		pOuter->addWidget( progressCard, 1 );
 		auto * pl = new QVBoxLayout( progressCard );
-		pl->setContentsMargins( 8, 6, 8, 6 );
-		pl->setSpacing( 5 );
+		pl->setContentsMargins( 6, 6, 6, 6 );
+		pl->setSpacing( 6 );
 		auto * progHdr = wwHeading( tr( "Progress" ), progressCard );
 		progHdr->setObjectName( QStringLiteral( "GroupTitle" ) );
 		progHdr->setStyleSheet( QStringLiteral(
@@ -1975,8 +1975,8 @@ public:
 			.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
 		pl->addWidget( progHdr );
 		map = new LodgenProgressMap( progressCard );
-		map->setMinimumSize( 112, 112 );
-		map->setMaximumHeight( 144 );
+		map->setMinimumSize( 96, 96 );
+		map->setMaximumHeight( 112 );
 		pl->addWidget( map, 1 );
 		progress = new QProgressBar( progressCard );
 		progress->setObjectName( QStringLiteral( "LodgenProgressBar" ) );
@@ -2023,7 +2023,7 @@ public:
 			if ( sizes.size() == 2 && sizes[0] > 0 && sizes[1] > 0 )
 				splitter->setSizes( sizes );
 			else
-				splitter->setSizes( { 700, 260 } );
+				splitter->setSizes( { 740, 220 } );
 			connect( splitter, &QSplitter::splitterMoved, this, [this]( int, int ) {
 				QVariantList out;
 				for ( int s : splitter->sizes() )
@@ -2039,7 +2039,7 @@ public:
 		actionBar->setStyleSheet( QStringLiteral( "#LodgenActionBar { background: %1; border-top: 1px solid %2; }" )
 			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
 		auto * ab = new QVBoxLayout( actionBar );
-		ab->setContentsMargins( 8, 6, 8, 8 );
+		ab->setContentsMargins( 6, 6, 6, 6 );
 		ab->setSpacing( 6 );
 		summary = new QLabel( actionBar );
 		summary->setObjectName( QStringLiteral( "LodgenSummaryLabel" ) );
@@ -4080,6 +4080,9 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	// panel though"*.
 	auto * host = new QWidget( dock );
 	host->setObjectName( QStringLiteral( "LodPanelHost" ) );
+	host->setAttribute( Qt::WA_StyledBackground, true );
+	host->setStyleSheet( QStringLiteral( "QWidget#LodPanelHost { background: %1; border-radius: 6px; }" )
+		.arg( wwSkinColor( "bgPanel" ) ) );
 	auto * hostLayout = new QVBoxLayout( host );
 	hostLayout->setContentsMargins( 0, 0, 0, 0 );
 	hostLayout->setSpacing( 0 );

@@ -336,6 +336,13 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 			return;
 		const bool tabified = !mw->tabifiedDockWidgets( dock ).isEmpty();
 		bar->setFixedHeight( tabified ? 0 : 22 );
+		// Also refresh any tabified partner docks so neither shows a redundant inner title bar
+		for ( QDockWidget * peer : mw->tabifiedDockWidgets( dock ) ) {
+			if ( QWidget * pt = peer ? peer->titleBarWidget() : nullptr ) {
+				if ( pt->objectName() == QLatin1String( "PbrDockTitle" ) )
+					pt->setFixedHeight( 0 );
+			}
+		}
 	};
 	QObject::connect( dock, &QDockWidget::dockLocationChanged, bar, [syncTabified]( Qt::DockWidgetArea ) {
 		QTimer::singleShot( 0, syncTabified );
@@ -714,10 +721,10 @@ QString wwBarRowBoxQss()
 {
 	if ( !wwCompactTopBars() )
 		return QString();
-	/* The border is already transparent in res/style.qss; what it costs is the
-	 * 4 px of item margin the style derives from it, which is the whole point
-	 * of taking it away here. */
-	return QStringLiteral( "QToolBar { border: 0px; padding: 0px; margin: 0px; }" );
+	return QStringLiteral(
+		"QToolBar { background: %1; border: 1px solid %2; border-radius: 6px; padding: 3px 6px; margin: 0px 0px 3px 0px; }"
+		"QToolBar:hover { border-color: %3; }" )
+		.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderHover" ) );
 }
 
 QString wwBarRowButtonQss( int contentHeight )
@@ -23837,10 +23844,14 @@ void NifSkope::setLeftColumnMode( LeftColumnMode mode )
 
 void NifSkope::initDockWidgets()
 {
-	// Wave 162C: Tabbed docks (e.g. Left Editor | HLOD Inspector) place seamless rounded-top tabs at the TOP
+	// Wave 162C/164A: 3px #141517 window perimeter margin, top dock tabs, and visible 6px viewport border
+	setContentsMargins( 3, 0, 3, 0 );
 	setTabPosition( Qt::AllDockWidgetAreas, QTabWidget::North );
-	if ( ui->centralwidget )
+	if ( ui->centralwidget ) {
 		ui->centralwidget->setAttribute( Qt::WA_StyledBackground, true );
+		if ( QLayout * cl = ui->centralwidget->layout() )
+			cl->setContentsMargins( 2, 2, 2, 2 );
+	}
 
 	dRefr = ui->RefrDock;
 	dInsp = ui->InspectDock;
@@ -26006,8 +26017,8 @@ void NifSkope::initDockWidgets()
 			auto * card = new QFrame( pop );
 			card->setObjectName( QStringLiteral( "Card" ) );
 			auto * cl = new QVBoxLayout( card );
-			cl->setContentsMargins( 8, 6, 8, 6 );
-			cl->setSpacing( 5 );
+			cl->setContentsMargins( 6, 6, 6, 6 );
+			cl->setSpacing( 6 );
 			auto * hdr = new QLabel( title, card );
 			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
 			cl->addWidget( hdr );
@@ -26019,7 +26030,7 @@ void NifSkope::initDockWidgets()
 		auto * modeLay = makeCard( tr( "Shading Mode" ) );
 		auto * modeRow = new QHBoxLayout();
 		modeRow->setContentsMargins( 0, 0, 0, 0 );
-		modeRow->setSpacing( 4 );
+		modeRow->setSpacing( 3 );
 		auto * modeGrp = new QButtonGroup( pop );
 		modeGrp->setExclusive( true );
 		const QStringList modeLabels = { tr( "Flat" ), tr( "Real-Time" ), tr( "Path Traced" ) };
@@ -26072,8 +26083,8 @@ void NifSkope::initDockWidgets()
 		auto * flatLay = makeCard( tr( "Flat & Split View" ) );
 		auto * flatForm = new QFormLayout();
 		flatForm->setContentsMargins( 0, 0, 0, 0 );
-		flatForm->setHorizontalSpacing( 8 );
-		flatForm->setVerticalSpacing( 5 );
+		flatForm->setHorizontalSpacing( 6 );
+		flatForm->setVerticalSpacing( 6 );
 		flatForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
 		auto * cmbChannel = new QComboBox( pop );
 		cmbChannel->addItems( {
@@ -26117,8 +26128,8 @@ void NifSkope::initDockWidgets()
 
 		auto * rtForm = new QFormLayout();
 		rtForm->setContentsMargins( 0, 0, 0, 0 );
-		rtForm->setHorizontalSpacing( 8 );
-		rtForm->setVerticalSpacing( 5 );
+		rtForm->setHorizontalSpacing( 6 );
+		rtForm->setVerticalSpacing( 6 );
 		rtForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
 
 		auto * hourRow = new QWidget( pop );
@@ -26149,8 +26160,8 @@ void NifSkope::initDockWidgets()
 
 		auto * rtGrid = new QGridLayout();
 		rtGrid->setContentsMargins( 0, 0, 0, 0 );
-		rtGrid->setHorizontalSpacing( 8 );
-		rtGrid->setVerticalSpacing( 2 );
+		rtGrid->setHorizontalSpacing( 6 );
+		rtGrid->setVerticalSpacing( 3 );
 		auto * chkVolClouds = new QCheckBox( tr( "Volumetric Clouds" ), pop );
 		auto * chkVolFog = new QCheckBox( tr( "Volumetric Fog" ), pop );
 		auto * chkSsgi = new QCheckBox( tr( "SSGI" ), pop );
@@ -26175,8 +26186,8 @@ void NifSkope::initDockWidgets()
 		auto * ptLay = makeCard( tr( "Path Traced" ) );
 		auto * ptForm = new QFormLayout();
 		ptForm->setContentsMargins( 0, 0, 0, 0 );
-		ptForm->setHorizontalSpacing( 8 );
-		ptForm->setVerticalSpacing( 5 );
+		ptForm->setHorizontalSpacing( 6 );
+		ptForm->setVerticalSpacing( 6 );
 		ptForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
 		auto * spnBounces = new QSpinBox( pop );
 		spnBounces->setRange( 1, 8 );
@@ -30300,9 +30311,14 @@ void NifSkope::restoreUi()
 	// viewport's content begins on, because the file browser page's Designer layout carries topMargin 4.
 	wwStartContentBelowBar( ui->dockWidgetContents_7 );
 
-	// Apply compact 22px PBRM dock title bar to all docks (auto-hides when tabified)
+	// Apply compact 22px PBRM dock title bar to all docks (auto-hides when tabified) and keep 2px viewport frame margin
 	for ( QDockWidget * dock : findChildren<QDockWidget *>() )
 		setPbrDockTitle( this, dock );
+	if ( ui->centralwidget ) {
+		ui->centralwidget->setAttribute( Qt::WA_StyledBackground, true );
+		if ( QLayout * cl = ui->centralwidget->layout() )
+			cl->setContentsMargins( 2, 2, 2, 2 );
+	}
 
 	aSanitize->setChecked( settings.value( "File/Auto Sanitize", true ).toBool() );
 

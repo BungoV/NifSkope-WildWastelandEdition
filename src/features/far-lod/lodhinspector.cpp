@@ -142,7 +142,7 @@ QFrame * makeCard( const QString & title, QVBoxLayout *& outBody )
 	auto * card = new QFrame;
 	card->setObjectName( QStringLiteral( "Card" ) );
 	auto * lay = new QVBoxLayout( card );
-	lay->setContentsMargins( 10, 8, 10, 10 );
+	lay->setContentsMargins( 6, 6, 6, 6 );
 	lay->setSpacing( 6 );
 
 	auto * hdr = new QLabel( title, card );
@@ -218,8 +218,8 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	sumLay->addLayout( badgeRow );
 
 	auto * grid = new QGridLayout;
-	grid->setHorizontalSpacing( 10 );
-	grid->setVerticalSpacing( 4 );
+	grid->setHorizontalSpacing( 6 );
+	grid->setVerticalSpacing( 3 );
 	auto addRow = [&]( int r, const QString & key ) -> QLabel * {
 		auto * k = new QLabel( key, sumCard );
 		k->setObjectName( QStringLiteral( "Muted" ) );
@@ -298,7 +298,7 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	m_texTree->setMinimumHeight( 125 );
 	m_texTree->setMaximumHeight( 160 );
 	m_texTree->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
-	m_texTree->header()->setMinimumSectionSize( 44 );
+	m_texTree->header()->setMinimumSectionSize( 38 );
 	m_texTree->header()->setStretchLastSection( false );
 	m_texTree->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
 	m_texTree->header()->setSectionResizeMode( 1, QHeaderView::ResizeToContents );
