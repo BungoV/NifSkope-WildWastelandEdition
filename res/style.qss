@@ -149,14 +149,19 @@ QDockWidget {
 QDockWidget > QWidget {
     background: ${bgPanel};
     border: 1px solid ${borderPanel};
-    border-radius: 6px;
+    border-top-left-radius: 0px;
+    border-top-right-radius: 6px;
+    border-bottom-left-radius: 6px;
+    border-bottom-right-radius: 6px;
 }
 QDockWidget > QWidget:hover {
     border-color: ${borderHover};
 }
 QMainWindow > QTabBar {
     background: transparent;
-    margin-left: 6px;
+    border: none;
+    margin: 0px;
+    qproperty-drawBase: 0;
 }
 QDockWidget::title {
     background: ${bgPanel};
@@ -450,7 +455,8 @@ QTabBar::tab:selected {
     color: ${textBright};
     border-color: ${borderPanel};
 }
-QTabWidget QTabBar::tab:selected {
+QTabWidget QTabBar::tab:selected,
+QMainWindow > QTabBar::tab:selected {
     border-bottom: none;
     margin-bottom: -1px;
     padding-bottom: 6px;
