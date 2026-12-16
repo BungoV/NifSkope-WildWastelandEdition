@@ -4773,8 +4773,9 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		qint64 leafTrisBefore = 0, leafTrisAfter = 0;
 	};
 	QHash<QString, TreeLod4Cached> treeLod4Cache;
-	const float nearDimMult = ( dim >= 32 ) ? 4.0f : ( dim >= 16 ) ? 2.0f : 1.0f;
+	const float nearDimMult = ( dim >= 32 ) ? 4.0f : ( dim >= 16 ) ? 2.0f : ( dim >= 8 ) ? 1.0f : 0.5f;
 	const float nearMinRadForDim = opts.hlodNearMinRadius * nearDimMult;
+	const bool hlodRemeshActive = opts.hlodFromNear && ( lodLevel >= 1 || rawOut != nullptr );
 	auto isNearExcludedName = []( const QString & s ) -> bool {
 		if ( s.isEmpty() )
 			return false;
@@ -4895,7 +4896,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	// Wave 121F + 129 + 137: exclude thin floating street banners/wires, thin metal rooftop/facade clutter,
 	// SetDressing exterior stairs/scaffolding/catwalks, and thin poles/architecture\scaffold at LOD8+
 	// (LOD4 untouched; buntings/fire escapes/wall signs route to obj-bakeonly via isBakeOnlyFacadeProp!).
-	auto isThinFloatingPropModel = []( const QString & p ) -> bool {
+	auto isThinFloatingPropModel = [dim]( const QString & p ) -> bool {
 		if ( p.isEmpty() )
 			return false;
 		QString lo = p.toLower();
@@ -4906,6 +4907,10 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "scaffolding" ) )
 			|| lo.contains( QLatin1String( "catwalk" ) ) ) )
 			return true;
+		// Wave 157: Preserve prominent perimeter chainlink fences & railings at LOD4/LOD8
+		// (filtered by radius >= 96u at LOD4 / 192u at LOD8 once localMaxDist is measured).
+		const bool keepRailing = ( dim <= 8 ) && lo.contains( QLatin1String( "railing" ) )
+			&& !lo.contains( QLatin1String( "balconyrail" ) );
 		return lo.contains( QLatin1String( "banner" ) )
 			|| lo.contains( QLatin1String( "flag" ) )
 			|| lo.contains( QLatin1String( "stringlight" ) )
@@ -4918,7 +4923,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "roofvent" ) )
 			|| lo.contains( QLatin1String( "exhaustvent" ) )
 			|| lo.contains( QLatin1String( "duct" ) )
-			|| lo.contains( QLatin1String( "railing" ) )
+			|| ( !keepRailing && lo.contains( QLatin1String( "railing" ) ) )
 			|| lo.contains( QLatin1String( "balconyrail" ) )
 			|| lo.contains( QLatin1String( "telephonepoleset" ) )
 			|| lo.contains( QLatin1String( "streetlamps" ) )
@@ -5233,7 +5238,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		}
 		bool usedNearFallback = false;
 		bool usedNearTreeLod4 = false;
-		const bool isBakeOnlyModel = opts.hlodFromNear && lodLevel >= 1 && !isLod32 && isBakeOnlyFacadeProp( base.model );
+		const bool isBakeOnlyModel = hlodRemeshActive && !isLod32 && isBakeOnlyFacadeProp( base.model );
 		if ( cardShapes.isEmpty() ) {
 			const bool isFoliage = isFoliageOrPlantModel( base.model );
 			const bool isThinProp = !isFoliage && !isBakeOnlyModel && isThinFloatingPropModel( base.model );
@@ -5248,7 +5253,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					|| lo32.contains( QLatin1String( "\\props\\" ) ) || lo32.startsWith( QLatin1String( "props\\" ) )
 					|| lo32.contains( QLatin1String( "\\critters\\" ) ) || lo32.startsWith( QLatin1String( "critters\\" ) );
 			}
-			if ( opts.hlodFromNear && lodLevel >= 1 && ( baseIsTree || isFoliage || isThinProp || isLod32SkipProp ) ) {
+			if ( hlodRemeshActive && ( baseIsTree || isFoliage || isThinProp || isLod32SkipProp ) ) {
 				if ( !baseIsTree ) {
 					if ( isFoliage ) nearFoliageSkipped++;
 					else nearThinPropSkipped++;
@@ -5397,7 +5402,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		bool isSlenderBakeOnly = false;
 		if ( usedNearFallback ) {
 			const bool isStructuralKit = !isLod32 && isArchStructuralKit( base.model );
-			const float openingMinRad = ( dim >= 32 ) ? 192.0f : ( dim >= 16 ) ? 96.0f : 48.0f;
+			const float openingMinRad = ( dim >= 32 ) ? 192.0f : ( dim >= 16 ) ? 96.0f : ( dim >= 8 ) ? 48.0f : 24.0f;
 			const float effectiveMinRad = usedNearTreeLod4 ? ( nearMinRadForDim * 0.5f )
 				: ( isOpening || isStructuralKit ) ? std::min( nearMinRadForDim, openingMinRad ) : nearMinRadForDim;
 			const bool scaleOk = std::isfinite( r.scale ) && r.scale > 0.0f;
@@ -5415,7 +5420,13 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			if ( lodLevel >= 1 && !isBakeOnlyModel && !isDoorBase && localMax[0] >= localMin[0] ) {
 				QString mlSl = model.toLower();
 				mlSl.replace( QChar( '/' ), QChar( '\\' ) );
-				const bool isStructuralShell = mlSl.contains( QLatin1String( "\\shell\\" ) )
+				const bool isProminentFence = ( dim <= 8 )
+					&& ( mlSl.contains( QLatin1String( "chainlink" ) )
+						|| mlSl.contains( QLatin1String( "fence" ) )
+						|| mlSl.contains( QLatin1String( "railing" ) ) )
+					&& ( localMaxDist * r.scale >= ( ( dim <= 4 ) ? 96.0f : 192.0f ) );
+				const bool isStructuralShell = isProminentFence
+					|| mlSl.contains( QLatin1String( "\\shell\\" ) )
 					|| mlSl.contains( QLatin1String( "corner" ) )
 					|| mlSl.contains( QLatin1String( "brickcor" ) )
 					|| mlSl.contains( QLatin1String( "wall" ) )
@@ -5602,17 +5613,17 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			const bool shapeG2p = usedNearFallback && s.g2pFlag && !s.g2pTex.isEmpty();
 			const float shapeG2pScale = ( shapeG2p && base.hasColorRemap && s.g2pScale == 1.0f )
 				? base.colorRemap : s.g2pScale;
-			const bool shapeBakeOnly = opts.hlodFromNear && lodLevel >= 1 && !isCanonProto
+			const bool shapeBakeOnly = hlodRemeshActive && !isCanonProto
 				&& ( isBakeOnlyModel || isSlenderBakeOnly || isBakeOnlySubShape( s.matName ) || isBakeOnlySubShape( s.tex0 )
 					|| isBakeOnlySubShape( s.nearFacts.name ) );
-			const QString shapeCat = ( opts.hlodFromNear && lodLevel >= 1 )
+			const QString shapeCat = hlodRemeshActive
 				? ( shapeBakeOnly ? QStringLiteral( "bakeonly" )
 					: isDoorBase ? QStringLiteral( "arch" ) : classifyHlodCategory( model ) )
 				: QString();
-			const QString shapeXesp = ( opts.hlodFromNear && lodLevel >= 1 && r.enableParent != 0 && !isCanonProto )
+			const QString shapeXesp = ( hlodRemeshActive && r.enableParent != 0 && !isCanonProto )
 				? QString( "xesp_%1_%2" ).arg( r.enableParent, 8, 16, QChar( '0' ) ).arg( r.enableOpposite ? 1 : 0 )
 				: QString();
-			const bool shapeDecal = opts.hlodFromNear && lodLevel >= 1 && s.nearFacts.decal;
+			const bool shapeDecal = hlodRemeshActive && s.nearFacts.decal;
 			// One bucket per distinct material: textures, the specular slot, the constants and the source
 			// material's name, so two sources sharing a diffuse but not a material never merge into one shape
 			// (they used to: the key was the diffuse and normal alone).

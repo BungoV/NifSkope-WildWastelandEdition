@@ -22,6 +22,7 @@ namespace hlodvk_spv {
 #include "features/far-lod/hlod_bc7.spv.h"
 #include "features/far-lod/hlod_ray_rt.spv.h"
 #include "features/far-lod/hlod_ray_bvh.spv.h"
+#include "features/far-lod/hlod_primary_rt.spv.h"
 }
 
 struct HlodVkScene
@@ -57,6 +58,12 @@ struct HlodRayPush
 };
 static_assert( sizeof( HlodRayPush ) == 16, "HlodRayPush must be 16 bytes" );
 
+struct HlodPrimaryPush
+{
+	uint32_t first, count, pad0, pad1;
+};
+static_assert( sizeof( HlodPrimaryPush ) == 16, "HlodPrimaryPush must be 16 bytes" );
+
 struct HlodVkState
 {
 	bool bc7Tried = false, bc7Ok = false;
@@ -81,6 +88,14 @@ struct HlodVkState
 	Buf dummyBuf;
 	Buf vertInBuf, vertOutBuf;
 	Buf texInBuf, texOutBuf, lightBuf;
+
+	bool primaryTried = false, primaryRtOk = false;
+	VkDescriptorSetLayout dslPrimaryRt = VK_NULL_HANDLE;
+	VkPipelineLayout plPrimaryRt = VK_NULL_HANDLE;
+	VkPipeline pipePrimaryRt = VK_NULL_HANDLE;
+	VkDescriptorPool dpoolPrimaryRt = VK_NULL_HANDLE;
+	VkDescriptorSet dsPrimaryRt = VK_NULL_HANDLE;
+	Buf primaryInBuf, primaryOutBuf;
 };
 
 HlodVkState & hlodVkState()
@@ -251,6 +266,70 @@ bool hlodEnsureRayPipes( Dev & D )
 	}
 
 	return S.rayRtOk || S.rayBvhOk;
+}
+
+bool hlodEnsurePrimaryRtPipe( Dev & D )
+{
+	HlodVkState & S = hlodVkState();
+	if ( S.primaryTried )
+		return S.primaryRtOk;
+	S.primaryTried = true;
+	if ( !D.ok || !D.rt )
+		return false;
+
+	std::array<VkDescriptorSetLayoutBinding, 3> binds{};
+	binds[0].binding = 0;
+	binds[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+	binds[0].descriptorCount = 1;
+	binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	for ( uint32_t i = 1; i < 3; i++ ) {
+		binds[i].binding = i;
+		binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		binds[i].descriptorCount = 1;
+		binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo dli{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	dli.bindingCount = uint32_t( binds.size() );
+	dli.pBindings = binds.data();
+	if ( vk.vkCreateDescriptorSetLayout( D.dev, &dli, nullptr, &S.dslPrimaryRt ) != VK_SUCCESS )
+		return false;
+
+	VkPushConstantRange pcr{};
+	pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	pcr.offset = 0;
+	pcr.size = sizeof( HlodPrimaryPush );
+	VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	pli.setLayoutCount = 1;
+	pli.pSetLayouts = &S.dslPrimaryRt;
+	pli.pushConstantRangeCount = 1;
+	pli.pPushConstantRanges = &pcr;
+	if ( vk.vkCreatePipelineLayout( D.dev, &pli, nullptr, &S.plPrimaryRt ) != VK_SUCCESS )
+		return false;
+
+	S.pipePrimaryRt = pipeline( D, hlodvk_spv::hlod_vk_hlod_primary_rt_spv, sizeof( hlodvk_spv::hlod_vk_hlod_primary_rt_spv ), S.plPrimaryRt );
+	if ( !S.pipePrimaryRt )
+		return false;
+
+	std::array<VkDescriptorPoolSize, 2> poolSizes{ {
+		{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 },
+	} };
+	VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	dpi.maxSets = 1;
+	dpi.poolSizeCount = uint32_t( poolSizes.size() );
+	dpi.pPoolSizes = poolSizes.data();
+	if ( vk.vkCreateDescriptorPool( D.dev, &dpi, nullptr, &S.dpoolPrimaryRt ) != VK_SUCCESS )
+		return false;
+
+	VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	dai.descriptorPool = S.dpoolPrimaryRt;
+	dai.descriptorSetCount = 1;
+	dai.pSetLayouts = &S.dslPrimaryRt;
+	if ( vk.vkAllocateDescriptorSets( D.dev, &dai, &S.dsPrimaryRt ) != VK_SUCCESS )
+		return false;
+
+	S.primaryRtOk = true;
+	return true;
 }
 
 void hlodWriteRayDescriptors( Dev & D, const HlodVkScene & sc,
@@ -723,6 +802,72 @@ bool hlodVkBakeBentAoAndLights( HlodVkScene * sc, const HlodVkTexelIn * texels, 
 			return false;
 
 		std::memcpy( outTexels + off, S.texOutBuf.map, size_t( cnt ) * sizeof( HlodVkTexelOut ) );
+	}
+	return true;
+}
+
+bool hlodVkTracePrimaryBatch( HlodVkScene * sc, const HlodVkPrimaryRay * rays, int rayCount, HlodVkPrimaryHit * outHits )
+{
+	if ( !sc || !sc->useRt || !sc->tlas || !rays || !outHits || rayCount <= 0 )
+		return false;
+	auto & D = bakert::dev();
+	if ( !D.ok || !D.rt )
+		return false;
+	std::lock_guard<std::mutex> lock( D.m );
+	if ( !bakert::hlodEnsurePrimaryRtPipe( D ) )
+		return false;
+	auto & S = bakert::hlodVkState();
+
+	constexpr int kBatch = 1048576;
+	const int batchCap = std::min( rayCount, kBatch );
+	if ( !bakert::hlodEnsureHostBuf( D, S.primaryInBuf, VkDeviceSize( batchCap ) * sizeof( HlodVkPrimaryRay ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT )
+		|| !bakert::hlodEnsureHostBuf( D, S.primaryOutBuf, VkDeviceSize( batchCap ) * sizeof( HlodVkPrimaryHit ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true ) )
+	{
+		return false;
+	}
+
+	VkWriteDescriptorSetAccelerationStructureKHR asInfo{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR };
+	asInfo.accelerationStructureCount = 1;
+	asInfo.pAccelerationStructures = &sc->tlas;
+	const VkDescriptorBufferInfo biIn{ S.primaryInBuf.b, 0, VK_WHOLE_SIZE };
+	const VkDescriptorBufferInfo biOut{ S.primaryOutBuf.b, 0, VK_WHOLE_SIZE };
+	VkWriteDescriptorSet ws[3]{};
+	ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	ws[0].pNext = &asInfo;
+	ws[0].dstSet = S.dsPrimaryRt;
+	ws[0].dstBinding = 0;
+	ws[0].descriptorCount = 1;
+	ws[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+	ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	ws[1].dstSet = S.dsPrimaryRt;
+	ws[1].dstBinding = 1;
+	ws[1].descriptorCount = 1;
+	ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	ws[1].pBufferInfo = &biIn;
+	ws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	ws[2].dstSet = S.dsPrimaryRt;
+	ws[2].dstBinding = 2;
+	ws[2].descriptorCount = 1;
+	ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	ws[2].pBufferInfo = &biOut;
+	bakert::vk.vkUpdateDescriptorSets( D.dev, 3, ws, 0, nullptr );
+
+	for ( int off = 0; off < rayCount; off += kBatch ) {
+		const int cnt = std::min( kBatch, rayCount - off );
+		std::memcpy( S.primaryInBuf.map, rays + off, size_t( cnt ) * sizeof( HlodVkPrimaryRay ) );
+
+		bakert::HlodPrimaryPush pc{ 0u, uint32_t( cnt ), 0u, 0u };
+		if ( !bakert::begin( D ) )
+			return false;
+		bakert::vk.vkCmdBindPipeline( D.cb, VK_PIPELINE_BIND_POINT_COMPUTE, S.pipePrimaryRt );
+		bakert::vk.vkCmdBindDescriptorSets( D.cb, VK_PIPELINE_BIND_POINT_COMPUTE, S.plPrimaryRt, 0, 1, &S.dsPrimaryRt, 0, nullptr );
+		bakert::vk.vkCmdPushConstants( D.cb, S.plPrimaryRt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( pc ), &pc );
+		bakert::vk.vkCmdDispatch( D.cb, uint32_t( ( cnt + 63 ) / 64 ), 1, 1 );
+		bakert::hlodHostReadBarrier( D );
+		if ( !bakert::submitWait( D ) )
+			return false;
+
+		std::memcpy( outHits + off, S.primaryOutBuf.map, size_t( cnt ) * sizeof( HlodVkPrimaryHit ) );
 	}
 	return true;
 }

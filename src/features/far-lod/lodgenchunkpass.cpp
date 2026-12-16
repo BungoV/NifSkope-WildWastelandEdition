@@ -172,7 +172,7 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 
 	if ( opts.wantBto ) {
 		QString manifest, cerr;
-		const bool willRemeshBto = ( object.hlodFromNear && job.dim >= 8 );
+		const bool willRemeshBto = ( object.hlodFromNear && job.dim >= 4 );
 		const bool nativeLodh = ( willRemeshBto && !opts.btoScratchDir.isEmpty() );
 		std::vector<HlodProtoGroup> chunkProtoGroups;
 		// The scratch directory when the `.BTO` is scaffolding, `meshDir` when it is an output.

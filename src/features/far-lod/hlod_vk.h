@@ -117,4 +117,24 @@ bool hlodVkVertexAo( HlodVkScene * sc, const HlodVkVertIn * verts, int vertCount
 bool hlodVkBakeBentAoAndLights( HlodVkScene * sc, const HlodVkTexelIn * texels, int texelCount,
 	const HlodVkLight * lights, int lightCount, HlodVkTexelOut * outTexels );
 
+//! Batch primary-surface ray input (32 B = 2 x vec4, std430).
+struct HlodVkPrimaryRay
+{
+	float ox, oy, oz, tMin;
+	float dx, dy, dz, tMax;
+};
+static_assert( sizeof( HlodVkPrimaryRay ) == 32, "HlodVkPrimaryRay must match std430 2xvec4" );
+
+//! Batch primary-surface closest-hit output (16 B = 1 x vec4, std430).
+struct HlodVkPrimaryHit
+{
+	int32_t triIdx; //!< -1 on miss, else 0-based primitive index in triVerts3x3
+	float u, v, t;  //!< barycentrics (u, v) and ray hit distance t (tMax on miss)
+};
+static_assert( sizeof( HlodVkPrimaryHit ) == 16, "HlodVkPrimaryHit must match std430 1xvec4" );
+
+//! Trace batch primary-surface closest-hit rays against `sc`'s existing BLAS+TLAS (TDR-safe <= 1M rays/batch).
+//! Returns false when hardware RT is unavailable on `sc` (caller falls back to CPU BVH).
+bool hlodVkTracePrimaryBatch( HlodVkScene * sc, const HlodVkPrimaryRay * rays, int rayCount, HlodVkPrimaryHit * outHits );
+
 #endif

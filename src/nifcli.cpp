@@ -2919,6 +2919,8 @@ static bool gLgPatchCharts = false;
 static bool gLgObjectBased = true;
 static QString gLgHlodPlanPath;
 static bool gLgHlodFromNear = false;
+static bool gLgHlodLadder = false;
+static bool gLgHlodLadder4 = false;
 static bool gLgHlodPbrm = false;
 static bool gLgHlodPbrmExplicit = false;
 static bool gLgHlodAllQuestStates = false;
@@ -4325,7 +4327,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		};
 		const QString nativeDataRoot = dataRoot.isEmpty()
 			? QStringLiteral( "E:/Tools/Fallout 4/DataUnpacked/Data" ) : dataRoot;
-		if ( !nativeDir.isEmpty() ) {
+		const bool skipRedundantLodo = gLgHlodFromNear && !aggregate && impostors.isEmpty();
+		if ( !nativeDir.isEmpty() && !skipRedundantLodo ) {
 			// the v4/v5 knobs are sticky and read by Begin; set them first
 			lodgenNativeLadderOptions( libraryNear, ladderFoliage, silhouetteMin, placementAo );
 			lodgenNativeVertexAoOption( vertexAo );
@@ -4406,23 +4409,36 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		 * see the same sequence a one-thread run produces. `--threads 1` is
 		 * the exact way back. */
 		QVector<LodgenChunkJob> jobs;
-		for ( int cy = y0; cy <= region[3]; cy += d )
-			for ( int cx = x0; cx <= region[2]; cx += d )
-				jobs.append( LodgenChunkJob{ d, cx, cy } );
-		/* `--dim all`: the wider rings follow the ring-4 jobs, in the panel's
-		 * queue order (LodgenManager::buildQueue: ring, then row, then column).
-		 * Each job carries its own ring; the pass sets the terrain and object
-		 * options from it per job (lodgenchunkpass.cpp). */
-		/* `--incremental` takes all four since lane INCR2 (2026-09-26): the diff
-		 * keys, digests and widens each chunk at its own ring. */
-		if ( gLgAllRings ) {
-			for ( int rd : { 8, 16, 32 } ) {
+		if ( gLgHlodLadder || gLgHlodLadder4 ) {
+			const QVector<int> ladderDims = gLgHlodLadder4
+				? QVector<int>{ 4, 8, 16, 32 } : QVector<int>{ 8, 16, 32 };
+			for ( int rd : ladderDims ) {
 				const int rx0 = floorTo( region[0], rd ), ry0 = floorTo( region[1], rd );
 				for ( int cy = ry0; cy <= region[3]; cy += rd )
 					for ( int cx = rx0; cx <= region[2]; cx += rd )
 						jobs.append( LodgenChunkJob{ rd, cx, cy } );
 			}
-			out() << "rings: 4+8+16+32 (--dim all), " << jobs.size() << " chunk job(s)" << Qt::endl;
+			out() << "rings: " << ( gLgHlodLadder4 ? "4+8+16+32 (--hlod-ladder-4)" : "8+16+32 (--hlod-ladder)" )
+				  << ", " << jobs.size() << " chunk job(s)" << Qt::endl;
+		} else {
+			for ( int cy = y0; cy <= region[3]; cy += d )
+				for ( int cx = x0; cx <= region[2]; cx += d )
+					jobs.append( LodgenChunkJob{ d, cx, cy } );
+			/* `--dim all`: the wider rings follow the ring-4 jobs, in the panel's
+			 * queue order (LodgenManager::buildQueue: ring, then row, then column).
+			 * Each job carries its own ring; the pass sets the terrain and object
+			 * options from it per job (lodgenchunkpass.cpp). */
+			/* `--incremental` takes all four since lane INCR2 (2026-09-26): the diff
+			 * keys, digests and widens each chunk at its own ring. */
+			if ( gLgAllRings ) {
+				for ( int rd : { 8, 16, 32 } ) {
+					const int rx0 = floorTo( region[0], rd ), ry0 = floorTo( region[1], rd );
+					for ( int cy = ry0; cy <= region[3]; cy += rd )
+						for ( int cx = rx0; cx <= region[2]; cx += rd )
+							jobs.append( LodgenChunkJob{ rd, cx, cy } );
+				}
+				out() << "rings: 4+8+16+32 (--dim all), " << jobs.size() << " chunk job(s)" << Qt::endl;
+			}
 		}
 
 		/* ===== INCREMENTAL REGENERATION AND THE BAKE RECORD ===============
@@ -8706,6 +8722,8 @@ int nifskopeCliMain( const QStringList & args )
 	bool bodiesOnly = false;
 	gLgIncremental.clear();
 	gLgAllRings = false;
+	gLgHlodLadder = false;
+	gLgHlodLadder4 = false;
 	gLgOneRoot = false;
 	gLgKeepBto = false;
 	gLgNearLibrary.clear();
@@ -9598,6 +9616,16 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--hlod-all-quest-states" ) )
 			gLgHlodAllQuestStates = true;
 		else if ( t == QLatin1String( "--hlod-from-near" ) ) {
+			gLgHlodFromNear = true;
+			if ( !gLgHlodPbrmExplicit )
+				gLgHlodPbrm = true;
+			if ( !lgSimplify8Set ) lgSimplify.ratio8 = 0.30f;
+			if ( !lgSimplify16Set ) lgSimplify.ratio16 = 0.12f;
+			if ( !lgSimplify32Set ) lgSimplify.ratio32 = 0.05f;
+		}
+		else if ( t == QLatin1String( "--hlod-ladder" ) || t == QLatin1String( "--hlod-ladder-4" ) ) {
+			gLgHlodLadder = ( t == QLatin1String( "--hlod-ladder" ) );
+			gLgHlodLadder4 = ( t == QLatin1String( "--hlod-ladder-4" ) );
 			gLgHlodFromNear = true;
 			if ( !gLgHlodPbrmExplicit )
 				gLgHlodPbrm = true;
