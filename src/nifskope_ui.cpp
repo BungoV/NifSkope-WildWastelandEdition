@@ -314,7 +314,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setFixedHeight( 26 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 8, 4, 6, 2 );
+	lay->setContentsMargins( 6, 4, 6, 2 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -26887,13 +26887,13 @@ void NifSkope::initDockWidgets()
 			animBtn->setToolTip( have ? tr( "Animation — %1%2" )
 											.arg( label, playing ? tr( ", playing" ) : QString() )
 									  : tr( "This file has nothing to animate" ) );
-			// Grey the TEXT too, not just the glyph:
-			// The button deliberately stays ENABLED with nothing to animate, because its popup holds two
-			// things that are not about this file - the stored "Animations" preference and the Timeline dock -
-			// and disabling the button would take those with it.
-			animBtn->setStyleSheet( have ? boxQss
-				: boxQss + QStringLiteral( "QToolButton { color:%1; }" )
-					.arg( wwSkinColor( "textMuted" ) ) );
+			// Grey the TEXT too, not just the glyph, via dynamic property so CustomTitleBar's 22px QSS is never clobbered.
+			animBtn->setProperty( "animEmpty", !have );
+			if ( QStyle * st = animBtn->style() ) {
+				st->unpolish( animBtn );
+				st->polish( animBtn );
+			}
+			animBtn->update();
 		};
 		connect( seqCombo, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
 			[this, seqCombo, seqGuard]( int ix ) {
@@ -30292,6 +30292,13 @@ void NifSkope::restoreUi()
 				tb->setStyleSheet( QStringLiteral(
 					"QToolBar { background: transparent; border: none; border-radius: 0px; padding: 0px; margin: 0px; spacing: 2px; }"
 					"QToolBar::separator { width: 1px; height: 14px; margin: 5px 2px; background: rgba(255, 255, 255, 32); }" ) );
+				tb->setAttribute( Qt::WA_TranslucentBackground, true );
+				tb->setAttribute( Qt::WA_NoSystemBackground, true );
+				tb->setAutoFillBackground( false );
+				tb->setStyleSheet( QStringLiteral(
+					"QToolBar { background: rgba(32, 34, 38, 215); border: 1px solid %1; border-radius: 5px; padding: 1px 4px; margin: 0px; spacing: 2px; }"
+					"QToolBar::separator { width: 1px; height: 14px; margin: 3px 2px; background: rgba(255, 255, 255, 28); }" )
+					.arg( wwSkinColor( "borderPanel" ) ) );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					btn->setFixedHeight( 20 );
 					btn->setStyleSheet( vpBtnQss );
@@ -30299,12 +30306,13 @@ void NifSkope::restoreUi()
 				for ( QComboBox * cb : tb->findChildren<QComboBox *>() ) {
 					cb->setFixedHeight( 20 );
 				}
-				tb->setSizePolicy( tb == ui->tMode ? QSizePolicy::Maximum : QSizePolicy::Ignored, QSizePolicy::Fixed );
+				tb->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 				tb->setMinimumWidth( 0 );
 				tb->show();
 			}
 			headerRow->addWidget( ui->tMode, 0, Qt::AlignVCenter );
-			headerRow->addWidget( ui->tRender, 1, Qt::AlignVCenter );
+			headerRow->addStretch( 1 );
+			headerRow->addWidget( ui->tRender, 0, Qt::AlignVCenter );
 		}
 		if ( !viewportHeader->property( "wwFloatingOverlay" ).toBool() ) {
 			viewportHeader->setProperty( "wwFloatingOverlay", true );
@@ -30313,6 +30321,7 @@ void NifSkope::restoreUi()
 			viewportHeader->setAttribute( Qt::WA_NoSystemBackground, true );
 			viewportHeader->setAttribute( Qt::WA_StyledBackground, false );
 			viewportHeader->setAttribute( Qt::WA_ShowWithoutActivating, true );
+			viewportHeader->setAutoFillBackground( false );
 			viewportHeader->setMinimumWidth( 0 );
 			viewportHeader->setStyleSheet( QStringLiteral( "QWidget#ViewportHeaderBar { background: transparent; border: none; }" ) );
 
@@ -30358,6 +30367,14 @@ void NifSkope::restoreUi()
 #endif
 				}
 				bool eventFilter( QObject * obj, QEvent * ev ) override {
+					if ( obj == bar && ev->type() == QEvent::Paint && bar ) {
+						QPainter p( bar );
+						p.setCompositionMode( QPainter::CompositionMode_Source );
+						p.fillRect( bar->rect(), Qt::transparent );
+						return true;
+					}
+					if ( obj == bar )
+						return QObject::eventFilter( obj, ev );
 					switch ( ev->type() ) {
 					case QEvent::Move:
 					case QEvent::Resize:
@@ -30374,6 +30391,7 @@ void NifSkope::restoreUi()
 				}
 			};
 			auto * syncObj = new ViewportOverlaySync( this, graphicsView, viewportHeader );
+			viewportHeader->installEventFilter( syncObj );
 			this->installEventFilter( syncObj );
 			if ( graphicsView )
 				graphicsView->installEventFilter( syncObj );
@@ -30410,10 +30428,11 @@ void NifSkope::restoreUi()
 				"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
 				"QToolButton:checked { background: %6; border-color: %7; color: %4; }"
 				"QToolButton:disabled { background: transparent; border-color: transparent; color: %8; }"
+				"QToolButton[animEmpty=\"true\"] { color: %9; }"
 				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
 				.arg( wwSkinColor( "text" ), wwSkinColor( "bgTitleHover" ), wwSkinColor( "borderPanel" ),
 				      wwSkinColor( "textBright" ), wwSkinColor( "bgTitleDown" ), wwSkinColor( "bgActive" ),
-				      wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ) );
+				      wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ), wwSkinColor( "textMuted" ) );
 			if ( !wwTitleBar->findChild<QFrame *>( QStringLiteral( "TitleBarToolSep" ) ) ) {
 				auto * sep = new QFrame( wwTitleBar );
 				sep->setObjectName( QStringLiteral( "TitleBarToolSep" ) );
@@ -30839,14 +30858,12 @@ void NifSkope::buildCustomTitleBar()
 		row->addWidget( ui->menubar, 0, Qt::AlignVCenter );
 	}
 
-	row->addStretch( 1 );
-
 	wwTitleLabel = new QLabel( windowTitle().isEmpty() ? QStringLiteral( "NifSkope" ) : windowTitle(), wwTitleBar );
 	wwTitleLabel->setObjectName( QStringLiteral( "TitleBarText" ) );
 	wwTitleLabel->setAlignment( Qt::AlignCenter );
-	row->addWidget( wwTitleLabel, 0, Qt::AlignVCenter );
-
-	row->addStretch( 1 );
+	wwTitleLabel->setAttribute( Qt::WA_TransparentForMouseEvents, true );
+	wwTitleLabel->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
+	row->addWidget( wwTitleLabel, 1, Qt::AlignVCenter );
 
 	auto makeBtn = [this]( const QString & objName, const QString & tip ) {
 		auto * btn = new QToolButton( wwTitleBar );

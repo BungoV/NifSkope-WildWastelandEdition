@@ -390,6 +390,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QAbstractSpinBox {
     border: 1px solid ${border};
     border-radius: 3px;
     min-height: 24px;
+    max-height: 24px;
     padding: 0px 6px;
     selection-background-color: ${toggle};
 }
@@ -411,7 +412,8 @@ QComboBox {
     border: 1px solid ${borderCombo};
     border-radius: 3px;
     min-height: 24px;
-    padding: 0px 24px 0px 8px;
+    max-height: 24px;
+    padding: 0px 24px 0px 10px;
     color: ${text};
     selection-background-color: ${toggle};
     outline: none;
@@ -481,7 +483,7 @@ QTabWidget::pane {
     border-bottom-left-radius: 4px;
     border-bottom-right-radius: 4px;
     background: ${bgPanel};
-    padding: 3px;
+    padding: 0px;
     top: -1px;
 }
 QTabBar { background: transparent; border: none; outline: none; }
@@ -549,6 +551,7 @@ QProgressBar {
     text-align: center;
     color: ${text};
     min-height: 18px;
+    max-height: 18px;
 }
 QProgressBar::chunk { background: ${toggle}; border-radius: 2px; }
 
@@ -560,6 +563,7 @@ QPushButton {
     border: 1px solid ${borderBtn};
     border-radius: 3px;
     min-height: 24px;
+    max-height: 24px;
     padding: 0px 8px;
     outline: none;
 }
@@ -578,46 +582,7 @@ QPushButton::menu-indicator {
 /* Flyout menus need padding for down arrow */
 #btnFlyoutMenu { padding-left: 2px; padding-right: 10px; }
 
-/* Toolbar Buttons: clean borderless by default (CanvasTools style) */
-#tRender QToolButton#btnRender:enabled,
-#tRender QToolButton[wwRenderBtn="true"]:enabled,
-#tAnim QToolButton:enabled,
-#mLight QAbstractButton {
-    padding: 1px 1px;
-    margin: 0px 0px 0px 1px;
-    border-radius: 3px;
-    border: 1px solid transparent;
-}
-#tRender QToolButton#btnRender:enabled:checked,
-#tRender QToolButton[wwRenderBtn="true"]:enabled:checked,
-#tAnim QToolButton:enabled:checked,
-#mLight QAbstractButton:enabled:checked {
-    background: ${bgActive};
-    border: 1px solid ${focus};
-}
-#tRender QToolButton#btnRender:enabled:hover,
-#tRender QToolButton[wwRenderBtn="true"]:enabled:hover,
-#tAnim QToolButton:enabled:hover,
-#mLight QAbstractButton:enabled:hover {
-    background: ${bgToolHover};
-    border: 1px solid transparent;
-}
-#tRender QToolButton#btnRender:enabled:checked:hover,
-#tRender QToolButton[wwRenderBtn="true"]:enabled:checked:hover,
-#tAnim QToolButton:enabled:checked:hover,
-#mLight QAbstractButton:enabled:checked:hover {
-    background: ${bgActive};
-    border: 1px solid ${focus};
-}
-
-QToolBar QToolButton {
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 3px;
-    min-height: 22px;
-    padding: 1px 6px;
-    color: ${text};
-}
+/* Toolbar hover / checked states (single authoritative block; base geometry defined above) */
 QToolBar QToolButton:hover { background: ${bgToolHover}; border-color: transparent; color: ${textBright}; }
 QToolBar QToolButton:pressed { background: ${bgToolDown}; border-color: transparent; }
 QToolBar QToolButton:checked { background: ${bgActive}; border-color: ${focus}; color: ${textBright}; }

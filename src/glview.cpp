@@ -4735,14 +4735,20 @@ void GLView::paintGL()
 					painter.drawText( pr, Qt::AlignCenter, pill );
 				}
 				if ( !fpsLine.isEmpty() ) {
-					QFont f = painter.font();
-					f.setPointSizeF( 9.5 );
-					f.setBold( true );
+					painter.setRenderHint( QPainter::Antialiasing, true );
+					painter.setRenderHint( QPainter::TextAntialiasing, true );
+					QFont f( QStringLiteral( "Segoe UI" ) );
+					f.setPointSizeF( 8.5 );
+					f.setWeight( QFont::Medium );
 					painter.setFont( f );
-					painter.setPen( QColor( 0, 0, 0, 210 ) );
-					painter.drawText( QPointF( 11, 21 ), fpsLine );
-					painter.setPen( QColor( 235, 240, 200 ) );
-					painter.drawText( QPointF( 10, 20 ), fpsLine );
+					const QFontMetricsF fm( f );
+					const qreal pw = fm.horizontalAdvance( fpsLine ) + 14.0;
+					const QRectF pr( 8.0, 8.0, pw, 20.0 );
+					painter.setBrush( QColor( 20, 21, 23, 185 ) );
+					painter.setPen( QPen( QColor( 68, 72, 80, 220 ), 1.0 ) );
+					painter.drawRoundedRect( pr, 3.0, 3.0 );
+					painter.setPen( QColor( 214, 217, 223 ) );
+					painter.drawText( pr, Qt::AlignCenter, fpsLine );
 				}
 				if ( model && showCursor )
 					drawCursorOverlay( painter );
@@ -5671,17 +5677,21 @@ void GLView::paintGL()
 			f.setPointSizeF( base );
 			painter.setFont( f );
 		}
-		if ( !fpsLine.isEmpty() ) {	// F3: top left
-			QFont f = painter.font();
-			f.setPointSizeF( 9.5 );
-			f.setBold( true );
+		if ( !fpsLine.isEmpty() ) {	// F3: top left PBRM translucent HUD pill
+			painter.setRenderHint( QPainter::Antialiasing, true );
+			painter.setRenderHint( QPainter::TextAntialiasing, true );
+			QFont f( QStringLiteral( "Segoe UI" ) );
+			f.setPointSizeF( 8.5 );
+			f.setWeight( QFont::Medium );
 			painter.setFont( f );
-			painter.setPen( QColor( 0, 0, 0, 210 ) );
-			painter.drawText( QPointF( 11, 21 ), fpsLine );
-			painter.setPen( QColor( 235, 240, 200 ) );
-			painter.drawText( QPointF( 10, 20 ), fpsLine );
-			f.setBold( false );
-			painter.setFont( f );
+			const QFontMetricsF fm( f );
+			const qreal pw = fm.horizontalAdvance( fpsLine ) + 14.0;
+			const QRectF pr( 8.0, 8.0, pw, 20.0 );
+			painter.setBrush( QColor( 20, 21, 23, 185 ) );
+			painter.setPen( QPen( QColor( 68, 72, 80, 220 ), 1.0 ) );
+			painter.drawRoundedRect( pr, 3.0, 3.0 );
+			painter.setPen( QColor( 214, 217, 223 ) );
+			painter.drawText( pr, Qt::AlignCenter, fpsLine );
 		}
 		if ( !passTimeLines.isEmpty() ) {	// top right, one pass a line (CPU / GPU ms)
 			QFont f = painter.font();
@@ -7846,13 +7856,18 @@ void GLView::drawNavGizmo( QPainter & painter )
 		float alpha = 0.35f + 0.65f * t;
 		QColor col = axisCol[k];
 
-		// line from centre to the positive axis balls (Blender style)
+		// line from centre to the positive axis ball edge (clipped at ballR with FlatCap like PBRM Editor)
 		if ( positive ) {
-			QColor lc = col; lc.setAlphaF( alpha );
-			QPen pen( lc, 2.2f );
-			pen.setCapStyle( Qt::RoundCap );
-			painter.setPen( pen );
-			painter.drawLine( center, pos[i] );
+			const QPointF delta = pos[i] - center;
+			const qreal len = std::hypot( delta.x(), delta.y() );
+			if ( len > ballR ) {
+				const QPointF stemEnd = pos[i] - delta * ( ballR / len );
+				QColor lc = col; lc.setAlphaF( alpha );
+				QPen pen( lc, 2.2f );
+				pen.setCapStyle( Qt::FlatCap );
+				painter.setPen( pen );
+				painter.drawLine( center, stemEnd );
+			}
 		}
 
 		if ( positive || hover ) {

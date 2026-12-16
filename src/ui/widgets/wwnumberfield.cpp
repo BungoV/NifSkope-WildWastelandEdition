@@ -712,22 +712,22 @@ void WwScrubChrome::restyle()
 		 * Manager, where a compiled body greys Motion and Quality but the
 		 * numbers stayed bright.
 		 */
-		sb->setStyleSheet( QStringLiteral(
-			"QAbstractSpinBox { background: %1; border: none; border-radius: 3px; color: %2; }"
-			"QAbstractSpinBox:disabled { background: %4; color: %5; }"
-			"QLineEdit { background: transparent; border: none; color: %2;"
-			" selection-background-color: %3; selection-color: %6; }"
-			"QLineEdit:disabled { background: transparent; color: %5; }" )
-			.arg( wwSkinColor( "bgInput" ), wwSkinColor( "text" ),
-				/* NOT bgBtnDown. That is #355f86, a saturated blue, and because a
-				 * plain click selects the whole number, every field the pointer
-				 * touched came up as a blue block - a selection highlight loud
-				 * enough to read as a state the field was in. A click-to-type
-				 * selection should say "typing replaces this", quietly.
-				 */
-				wwSkinColor( "bgBtnHover" ),
-				wwSkinColor( "bgAlt" ), wwSkinColor( "textMuted" ),
-				wwSkinColor( "textBright" ) ) );
+		// PBRM Editor exact 24px bordered spinbox chrome (style.qss:128-145)
+		QString qss = QStringLiteral(
+			"QAbstractSpinBox { background: %1; border: 1px solid %2; border-radius: 3px;"
+			" min-height: 24px; max-height: 24px; color: %3; }"
+			"QAbstractSpinBox:hover { background: %4; border-color: %5; }"
+			"QAbstractSpinBox:focus { border-color: %6; }"
+			"QAbstractSpinBox:disabled { background: %7; border-color: %8; color: %9; }"
+			"QLineEdit { background: transparent; border: none; min-height: 0px; color: %3;"
+			" selection-background-color: SELBG; selection-color: SELFG; }"
+			"QLineEdit:disabled { background: transparent; color: %9; }" )
+			.arg( wwSkinColor( "bgInput" ), wwSkinColor( "border" ), wwSkinColor( "text" ),
+				  wwSkinColor( "bgInputHover" ), wwSkinColor( "borderHover" ), wwSkinColor( "focus" ),
+				  wwSkinColor( "bgWin" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) );
+		qss.replace( QLatin1String( "SELBG" ), wwSkinColor( "bgBtnHover" ) );
+		qss.replace( QLatin1String( "SELFG" ), wwSkinColor( "textBright" ) );
+		sb->setStyleSheet( qss );
 	}
 	update();
 }

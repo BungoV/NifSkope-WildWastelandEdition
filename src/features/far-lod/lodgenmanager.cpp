@@ -397,14 +397,10 @@ public:
 			card->setMinimumWidth( 0 );
 			card->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 			auto * cl = new QVBoxLayout( card );
-			cl->setSizeConstraint( QLayout::SetMinimumSize );
 			cl->setContentsMargins( 6, 6, 6, 6 );
 			cl->setSpacing( 6 );
-			auto * hdr = wwHeading( title, card );
+			auto * hdr = new QLabel( title, card );
 			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
-			hdr->setStyleSheet( QStringLiteral(
-				"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
-				.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
 			cl->addWidget( hdr );
 			layout->addWidget( card );
 			outLay = cl;
@@ -462,7 +458,7 @@ public:
 					field->setMinimumWidth( 0 );
 					if ( auto * cb = qobject_cast<QComboBox *>( field ) ) {
 						cb->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
-						cb->setMinimumContentsLength( 6 );
+						cb->setMinimumContentsLength( 8 );
 						cb->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 					} else if ( qobject_cast<QLineEdit *>( field ) ) {
 						field->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
@@ -862,7 +858,7 @@ public:
 			ovSpin->setRange( 0, 32 );
 			ovSpin->setValue( settings.value( QStringLiteral( "LodGeneration/overviewSamples" ), 8 ).toInt() );
 			ovSpin->setToolTip( tr( "The always-resident coarse height grid a renderer draws the horizon from." ) );
-			QLabel * ovLabel = f.add( page, tr( "Overview samples per cell" ), ovSpin );
+			QLabel * ovLabel = f.add( page, tr( "Overview samples" ), ovSpin );
 			lodtSection->body()->setLayout( f.g );
 			auto syncLodt = [this, aoLabel, ovLabel]() {
 				const bool on = lodtCheck->isChecked();
@@ -1908,14 +1904,10 @@ public:
 		rangeBox = rangeCard;
 		{
 			auto * v = new QVBoxLayout( rangeBox );
-			v->setSizeConstraint( QLayout::SetMinimumSize );
 			v->setContentsMargins( 6, 6, 6, 6 );
 			v->setSpacing( 6 );
-			auto * hdr = wwHeading( tr( "Chunk range" ), rangeBox );
+			auto * hdr = new QLabel( tr( "Chunk range" ), rangeBox );
 			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
-			hdr->setStyleSheet( QStringLiteral(
-				"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
-				.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
 			v->addWidget( hdr );
 			auto * hint = new QLabel( tr( "Object and legacy terrain chunks only. The landscape file and the "
 				"heightmap always cover the whole worldspace." ), rangeBox );
@@ -1975,11 +1967,8 @@ public:
 		auto * pl = new QVBoxLayout( progressCard );
 		pl->setContentsMargins( 6, 6, 6, 6 );
 		pl->setSpacing( 6 );
-		auto * progHdr = wwHeading( tr( "Progress" ), progressCard );
+		auto * progHdr = new QLabel( tr( "Progress" ), progressCard );
 		progHdr->setObjectName( QStringLiteral( "GroupTitle" ) );
-		progHdr->setStyleSheet( QStringLiteral(
-			"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
-			.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
 		pl->addWidget( progHdr );
 		map = new LodgenProgressMap( progressCard );
 		map->setMinimumSize( 96, 96 );
@@ -2069,10 +2058,11 @@ public:
 			startButton = new QPushButton( tr( "Generate" ), actionBar );
 			startButton->setObjectName( QStringLiteral( "LodgenGenerateButton" ) );
 			startButton->setDefault( true );
-			startButton->setMinimumHeight( 26 );
+			startButton->setMinimumHeight( 24 );
+			startButton->setMaximumHeight( 24 );
 			startButton->setStyleSheet( QStringLiteral(
 				"QPushButton#LodgenGenerateButton { background: #3d6f9f; border: 1px solid #5d92c5; "
-				"border-radius: 2px; color: #ffffff; font-weight: 600; min-height: 26px; padding: 2px 14px; }"
+				"border-radius: 3px; color: #ffffff; font-weight: 600; min-height: 24px; max-height: 24px; padding: 0px 12px; }"
 				"QPushButton#LodgenGenerateButton:hover { background: #4a82b8; border-color: #77a7d3; }"
 				"QPushButton#LodgenGenerateButton:pressed { background: #325c84; }"
 				"QPushButton#LodgenGenerateButton:disabled { background: %1; border-color: %2; color: %3; }" )
@@ -2080,9 +2070,10 @@ public:
 			cancelButton = new QPushButton( tr( "Cancel" ), actionBar );
 			cancelButton->setObjectName( QStringLiteral( "LodgenCancelButton" ) );
 			cancelButton->setEnabled( false );
-			cancelButton->setMinimumHeight( 26 );
+			cancelButton->setMinimumHeight( 24 );
+			cancelButton->setMaximumHeight( 24 );
 			cancelButton->setStyleSheet( QStringLiteral(
-				"QPushButton#LodgenCancelButton { min-height: 26px; padding: 2px 12px; }" ) );
+				"QPushButton#LodgenCancelButton { border-radius: 3px; min-height: 24px; max-height: 24px; padding: 0px 12px; }" ) );
 			btnRow->addWidget( startButton, 0 );
 			btnRow->addWidget( cancelButton, 0 );
 			ab->addLayout( btnRow );
@@ -4087,9 +4078,6 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	// panel though"*.
 	auto * host = new QWidget( dock );
 	host->setObjectName( QStringLiteral( "LodPanelHost" ) );
-	host->setAttribute( Qt::WA_StyledBackground, true );
-	host->setStyleSheet( QStringLiteral( "QWidget#LodPanelHost { background: %1; border-radius: 6px; }" )
-		.arg( wwSkinColor( "bgPanel" ) ) );
 	auto * hostLayout = new QVBoxLayout( host );
 	hostLayout->setContentsMargins( 0, 0, 0, 0 );
 	hostLayout->setSpacing( 0 );
@@ -4100,7 +4088,15 @@ QDockWidget * tlCreateLodGenerationDock( NifModel *, QMainWindow * mw, GLView * 
 	tabs->setDrawBase( false );
 	tabs->setExpanding( false );
 	tabs->setUsesScrollButtons( false );
-	tabs->setStyleSheet( wwSegmentedTabBarQss() );
+	tabs->setStyleSheet( QStringLiteral(
+		"QTabBar { background: transparent; border: none; margin: 0px; padding: 0px; }"
+		"QTabBar::tab { background: %1; color: %2; border: 1px solid %3; border-bottom: none; "
+		"border-top-left-radius: 4px; border-top-right-radius: 4px; padding: 4px 10px; margin: 0px 2px 0px 0px; }"
+		"QTabBar::tab:hover { background: %4; color: %5; }"
+		"QTabBar::tab:selected { background: %6; color: %5; border-color: %7; margin-bottom: -1px; }" )
+		.arg( wwSkinColor( "bgInput" ), wwSkinColor( "textMuted" ), wwSkinColor( "borderTab" ),
+			wwSkinColor( "bgTabHover" ), wwSkinColor( "textBright" ),
+			wwSkinColor( "bgPanel" ), wwSkinColor( "borderCard" ) ) );
 	tabs->setAccessibleName( QObject::tr( "LOD Generation panel mode" ) );
 
 	auto * stack = new QStackedWidget( host );

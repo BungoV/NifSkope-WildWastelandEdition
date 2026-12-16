@@ -1761,19 +1761,25 @@ NifSkope::NifSkope( bool background )
 	// view-only and never changes the NIF or object selection.
 	QWidget * blockNavigation = new QWidget( ui->dockWidgetContents_4 );
 	blockNavigation->setObjectName( QStringLiteral( "BlockListToolbar" ) );
-	QHBoxLayout * blockNavigationLayout = new QHBoxLayout( blockNavigation );
+	QVBoxLayout * blockNavigationCol = new QVBoxLayout( blockNavigation );
+	blockNavigationCol->setContentsMargins( 0, 0, 0, 0 );
+	blockNavigationCol->setSpacing( 3 );
+	QHBoxLayout * blockSearchRow = new QHBoxLayout();
+	blockSearchRow->setContentsMargins( 0, 0, 0, 0 );
+	blockSearchRow->setSpacing( 3 );
+	QHBoxLayout * blockNavigationLayout = new QHBoxLayout();
 	blockNavigationLayout->setContentsMargins( 0, 0, 0, 0 );
-	blockNavigationLayout->setSpacing( 2 );
-	// Themed grey chevrons instead of Qt's black standard arrow icons, which
-	// clashed with the rest of the toolbar.
+	blockNavigationLayout->setSpacing( 3 );
 	const QColor navIconColor( 210, 210, 214 );
 	blockListBack = new QToolButton( blockNavigation );
 	blockListBack->setAutoRaise( true );
+	blockListBack->setFixedSize( 22, 22 );
 	blockListBack->setIcon( tlMakeIcon( QStringLiteral( "chevron_left" ), navIconColor ) );
 	blockListBack->setToolTip( tr( "Previous selected block" ) );
 	blockListBack->setAccessibleName( tr( "Previous selected block" ) );
 	blockListForward = new QToolButton( blockNavigation );
 	blockListForward->setAutoRaise( true );
+	blockListForward->setFixedSize( 22, 22 );
 	blockListForward->setIcon( tlMakeIcon( QStringLiteral( "chevron_right" ), navIconColor ) );
 	blockListForward->setToolTip( tr( "Next selected block" ) );
 	blockListForward->setAccessibleName( tr( "Next selected block" ) );
@@ -1784,10 +1790,12 @@ NifSkope::NifSkope( bool background )
 	blockListSearch->setClearButtonEnabled( true );
 	blockListSearch->setPlaceholderText( tr( "Search blocks…" ) );
 	blockListSearch->setToolTip( tr( "Space-separated terms must all match. Ctrl+F focuses this field; Esc clears it." ) );
-	blockNavigationLayout->addWidget( blockListSearch, 1 );
+	blockListSearch->setMinimumWidth( 100 );
+	blockSearchRow->addWidget( blockListSearch, 1 );
 	blockListPin = new QToolButton( blockNavigation );
 	blockListPin->setObjectName( QStringLiteral( "BlockListPin" ) );
 	blockListPin->setAutoRaise( true );
+	blockListPin->setFixedHeight( 22 );
 	blockListPin->setCheckable( true );
 	blockListPin->setText( QString::fromUtf8( "\xE2\x98\x85" ) );
 	blockListPin->setToolTip( tr( "Pin this block; use the arrow to revisit pinned blocks" ) );
@@ -1797,20 +1805,17 @@ NifSkope::NifSkope( bool background )
 	blockListRelations = new QToolButton( blockNavigation );
 	blockListRelations->setObjectName( QStringLiteral( "BlockListRelations" ) );
 	blockListRelations->setAutoRaise( true );
+	blockListRelations->setFixedHeight( 22 );
 	blockListRelations->setText( tr( "0→ 0←" ) );
 	blockListRelations->setToolTip( tr( "References for the selected block: 0 outgoing, 0 incoming" ) );
 	blockListRelations->setAccessibleName( tr( "Block references" ) );
 	blockListRelations->setPopupMode( QToolButton::InstantPopup );
 	blockListRelations->setMenu( new QMenu( blockListRelations ) );
+	blockNavigationCol->addLayout( blockSearchRow );
+	blockNavigationCol->addLayout( blockNavigationLayout );
 	ui->verticalLayout_2->removeWidget( ui->listButtonFrame );
 	ui->listButtonFrame->hide();
 	ui->verticalLayout_2->insertWidget( 0, blockNavigation );
-	// The Block List dock must fold down to a sliver when the user wants the
-	// viewport: none of the header rows may impose a minimum width. The search
-	// field compresses first (it is the stretch item); past its minimum the
-	// rows simply clip from the right.
-	blockListSearch->setMinimumWidth( 48 );
-	blockNavigation->setMinimumWidth( 1 );
 
 	/* One advanced-search dropdown attached to the search field, not eight chips
 	 * and four scope toggles spread across the row.
@@ -1929,14 +1934,16 @@ NifSkope::NifSkope( bool background )
 			blockListSearch->clear();
 			setBlockListQuickFilter( 0 );
 		} );
-	blockNavigationLayout->addWidget( blockListFilterButton );
+	blockListFilterButton->setFixedHeight( 24 );
+	blockSearchRow->addWidget( blockListFilterButton, 0 );
 	blockNavigationLayout->addWidget( blockListPin );
 	blockNavigationLayout->addWidget( blockListRelations );
+	blockNavigationLayout->addStretch( 1 );
 	QToolButton * blockListOptions = new QToolButton( blockNavigation );
 	blockListOptions->setObjectName( QStringLiteral( "BlockListOptions" ) );
 	blockListOptions->setAutoRaise( true );
 	blockListOptions->setText( QString( QChar( 0x22EF ) ) );
-	blockListOptions->setFixedWidth( 22 );
+	blockListOptions->setFixedSize( 22, 22 );
 	blockListOptions->setToolTip( tr( "More Block List actions" ) );
 	blockListOptions->setAccessibleName( tr( "More Block List actions" ) );
 	blockListOptions->setPopupMode( QToolButton::InstantPopup );
