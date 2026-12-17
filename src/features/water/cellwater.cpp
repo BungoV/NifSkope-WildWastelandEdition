@@ -1285,20 +1285,32 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 	putPs( "waterMat", waterMat, sizeof( waterMat ) );
 
 	// Sky reflection rows (horizon, lower, upper, linear) — matches wwCellWaterUniforms:617-626
-	float skyRows[3][3];
-	const bool fromWeather = wwLookdevWaterSky( skyRows[0], skyRows[1], skyRows[2] );
-	if ( !fromWeather ) {
-		for ( int k = 0; k < 3; k++ )
-			for ( int c = 0; c < 3; c++ )
-				skyRows[k][c] = b.mat.reflection[c];
-	}
-	// Wave 257: Scale water sky reflection to physical cd/m^2 when Physical Sky is active
-	// (wwLookdevWaterSky returns 0..1 linear weather rows which go pitch black under physical exposure).
+	float skyRows[3][3] = {};
+	bool havePhysWaterSky = false;
+	// Wave 258: In Physical Sky mode, derive waterSky directly from the physical Hillaire sky DALC
+	// (E / pi -> radiance in cd/m^2: dalc[5] = zenith, mean(dalc[0..3]) = horizon).
+	// Using vanilla WTHR rows * physLight made night water glow bright blue while the physical night sky was dark.
 	if ( wwPhysSkyOn() ) {
-		const float skyPhys = wwLookdevPhysLight();
-		for ( int k = 0; k < 3; k++ )
-			for ( int c = 0; c < 3; c++ )
-				skyRows[k][c] *= skyPhys;
+		float dalc[6][3] = {};
+		if ( wwLookdevDalc( dalc ) ) {
+			constexpr float kInvPi = 0.31830988618f;
+			for ( int c = 0; c < 3; c++ ) {
+				const float hz = 0.25f * ( dalc[0][c] + dalc[1][c] + dalc[2][c] + dalc[3][c] ) * kInvPi;
+				const float up = std::max( dalc[5][c], 0.0f ) * kInvPi;
+				skyRows[0][c] = std::max( hz, 0.0f );
+				skyRows[2][c] = up;
+				skyRows[1][c] = 0.5f * ( skyRows[0][c] + skyRows[2][c] );
+			}
+			havePhysWaterSky = true;
+		}
+	}
+	if ( !havePhysWaterSky ) {
+		const bool fromWeather = wwLookdevWaterSky( skyRows[0], skyRows[1], skyRows[2] );
+		if ( !fromWeather ) {
+			for ( int k = 0; k < 3; k++ )
+				for ( int c = 0; c < 3; c++ )
+					skyRows[k][c] = b.mat.reflection[c];
+		}
 	}
 	float waterSky[12] = {};
 	for ( int k = 0; k < 3; k++ ) {

@@ -4748,7 +4748,8 @@ void GLView::paintGL()
 					sSsShad = wantSsShad;
 					wwShadowSetContactTier( wantSsShad ? 3 : 0 );
 				}
-				const bool wantClouds = volClouds || ( physSky && cloudDensity > 0.01 );
+				// Wave 258: When Physical Sky is active and weather override is OFF, let the loaded Fallout 4 weather drive clouds & fog.
+				const bool wantClouds = volClouds || ( physSky && ( !wxOverride || cloudDensity > 0.01 ) );
 				if ( int( wantClouds ) != sVolClouds ) {
 					sVolClouds = int( wantClouds );
 					wwLookdevSetClouds( wantClouds );
@@ -4757,7 +4758,7 @@ void GLView::paintGL()
 					wwCloudVolSetVariety( wantClouds ? 1 : 0 );
 					wwCloudShadowSetTier( wantClouds ? 2 : 0 );
 				}
-				const bool wantFog = volFog || ( physSky && fogDensity > 0.01 );
+				const bool wantFog = volFog || ( physSky && ( !wxOverride || fogDensity > 0.01 ) );
 				if ( int( wantFog ) != sVolFog ) {
 					sVolFog = int( wantFog );
 					wwLookdevSetFog( wantFog );

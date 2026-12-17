@@ -4996,6 +4996,9 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			: QStringLiteral( "off(no terrain heights)" );
 	}
 
+	WwCellLightsNative ln;
+	const bool haveLights = wwCellLightsNativeUpdate( scene, ln ) && ln.lightsBufKey != 0 && ln.lightCount > 0;
+
 	auto packCommon = [&]( WwVkPresent::FxNativePack & pk, int stage ) {
 		pk.i1( "fogOn", 1 );
 		pk.f4v( "fogK", &fog.K[0][0], 6 );
@@ -5032,6 +5035,12 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		pk.i2( "volGbufSize", W, H );
 		pk.i1( "cellOn", 1 );
 		pk.i1( "cellInterior", L && L->interior ? 1 : 0 );
+		pk.i1( "cellLightCount", haveLights ? ln.lightCount : 0 );
+		if ( haveLights ) {
+			pk.f4( "cellLightPhys", ln.cellLightPhys[0], ln.cellLightPhys[1], ln.cellLightPhys[2], ln.cellLightPhys[3] );
+			pk.f4( "cellLightPhysB", ln.cellLightPhysB[0], ln.cellLightPhysB[1], ln.cellLightPhysB[2], ln.cellLightPhysB[3] );
+			pk.i1( "cellRed", ln.cellRed );
+		}
 		pk.i1( "cellHasDir", 1 );
 		pk.f3( "cellDirColor", sunDiff[0], sunDiff[1], sunDiff[2] );
 		pk.f3( "cellDirTo", sunDir[0], sunDir[1], sunDir[2] ); // Wave 253: world-space sun dir (not sunView!) so VolAir sun scattering aligns with the sun
@@ -5101,6 +5110,8 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			tr.native.addImg( "atSkyTransTex", ak.transKey );
 		if ( g.terrOn )
 			tr.native.addImg( "airTerr", terrKey );
+		if ( haveLights )
+			tr.native.addBuf( "cellLights", ln.lightsBufKey );
 		WwVkPresent::WaterRun & wr = WwVkPresent::airTemporalScratch( true, true );
 		wr = WwVkPresent::WaterRun();
 		std::memset( wr.psLoose, 0, sizeof( wr.psLoose ) );
