@@ -617,7 +617,9 @@ QToolButton#BlockListTypeFilter:pressed, QToolButton#BlockListTypeFilter:checked
     border-color: ${focus};
     color: ${textBright};
 }
-QToolButton#BlockDetailsPinnedOnly {
+QToolButton#BlockDetailsPinnedOnly,
+QToolButton#BlockDetailsOptions,
+QToolButton#HeaderOptions {
     background: ${bgBtn};
     border: 1px solid ${borderBtn};
     border-radius: 3px;
@@ -628,12 +630,16 @@ QToolButton#BlockDetailsPinnedOnly {
     padding: 0px;
     color: ${textMuted};
 }
-QToolButton#BlockDetailsPinnedOnly:hover {
+QToolButton#BlockDetailsPinnedOnly:hover,
+QToolButton#BlockDetailsOptions:hover,
+QToolButton#HeaderOptions:hover {
     background: ${bgBtnHover};
     border-color: ${borderHover};
     color: ${textBright};
 }
-QToolButton#BlockDetailsPinnedOnly:checked {
+QToolButton#BlockDetailsPinnedOnly:checked,
+QToolButton#BlockDetailsOptions:pressed,
+QToolButton#HeaderOptions:pressed {
     background: ${bgBtnDown};
     border-color: ${focus};
     color: ${accentText};
