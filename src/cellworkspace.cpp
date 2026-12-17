@@ -395,6 +395,18 @@ void CellWorkspacePanel::buildUi()
 	};
 	QVBoxLayout * refsLay = box( refsL, "CellWorkspaceReferences", 1 );
 	refsBox = refsLay->parentWidget();
+	/* Wave 192: showCellParts(false) hides the whole references band until a
+	 * cell opens, and the tab it lives on was then a blank page with nothing
+	 * saying why or where to go. This stands in for it (showCellParts). */
+	{
+		auto * hint = new QLabel( tr( "No cell is open.\nPick one on the Cells tab to list its placed references here." ) );
+		hint->setObjectName( QStringLiteral( "CellWorkspaceReferencesEmpty" ) );
+		hint->setAlignment( Qt::AlignCenter );
+		hint->setWordWrap( true );
+		hint->setStyleSheet( QStringLiteral( "QLabel { color: %1; }" ).arg( wwSkinColor( "textDisabled" ) ) );
+		hint->setVisible( false );
+		refsL->addWidget( hint, 1 );
+	}
 	QVBoxLayout * page = refsLay;
 
 	QWidget * filterRow = new QWidget( this );
@@ -1850,6 +1862,8 @@ void CellWorkspacePanel::showCellParts( bool on )
 	for ( QWidget * w : { refsBox, modsBox, prtpBox, findChild<QWidget *>( QStringLiteral( "CellWorkspaceAirZones" ) ) } )
 		if ( w )
 			w->setVisible( on );
+	if ( auto * hint = findChild<QLabel *>( QStringLiteral( "CellWorkspaceReferencesEmpty" ) ) )
+		hint->setVisible( !on );
 }
 
 bool CellWorkspacePanel::cellPartsShown() const
@@ -2230,7 +2244,9 @@ void CellWorkspacePanel::rebuildLegendAndCensus()
 	const int refs = refModel.size();
 	if ( g_path.isEmpty() && refs == 0 ) {
 		census->setText( QString() );
-		say( tr( "no cell is open" ), true );
+		// a state, not a failure: muted at rest (the actions below stay red,
+		// because there it answers a click that could not be done)
+		say( tr( "no cell is open" ), false );
 		rebuildProbeKinds();
 		return;
 	}
