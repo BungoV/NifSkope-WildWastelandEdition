@@ -30694,23 +30694,6 @@ void NifSkope::restoreUi()
 						bar->clearMask();
 					if ( !bar->isVisible() )
 						bar->show();
-#ifdef Q_OS_WIN
-					// Clip native Vulkan HWND to 4px rounded corners matching PBRMaterialEditorQt (addRoundedRect 4.0)
-					const qreal dpr = view->devicePixelRatioF();
-					const int pw = qMax( 1, int( qRound( view->width() * dpr ) ) );
-					const int ph = qMax( 1, int( qRound( view->height() * dpr ) ) );
-					const int diam = qMax( 4, int( qRound( 8.0 * dpr ) ) );
-					if ( HWND vh = reinterpret_cast<HWND>( view->winId() ) ) {
-						HRGN rgn = CreateRoundRectRgn( 0, 0, pw + 1, ph + 1, diam, diam );
-						SetWindowRgn( vh, rgn, TRUE );
-					}
-					if ( win && win->getGLView() ) {
-						if ( HWND gh = reinterpret_cast<HWND>( win->getGLView()->winId() ) ) {
-							HRGN rgn2 = CreateRoundRectRgn( 0, 0, pw + 1, ph + 1, diam, diam );
-							SetWindowRgn( gh, rgn2, TRUE );
-						}
-					}
-#endif
 				}
 				bool eventFilter( QObject * obj, QEvent * ev ) override {
 					if ( obj == bar && ev->type() == QEvent::Paint && bar ) {
@@ -31363,14 +31346,14 @@ void NifSkope::buildCustomTitleBar()
 
 	auto * topBarWrap = new QWidget( wwTopChrome );
 	auto * topBarWrapLay = new QHBoxLayout( topBarWrap );
-	topBarWrapLay->setContentsMargins( 0, 3, 0, 3 );
+	topBarWrapLay->setContentsMargins( 3, 0, 3, 3 );
 	topBarWrapLay->setSpacing( 0 );
 
 	wwDocTopBar = new QFrame( topBarWrap );
 	wwDocTopBar->setObjectName( QStringLiteral( "TopBar" ) );
 	auto * topLay = new QHBoxLayout( wwDocTopBar );
-	topLay->setContentsMargins( 6, 6, 6, 6 );
-	topLay->setSpacing( 6 );
+	topLay->setContentsMargins( 3, 3, 3, 3 );
+	topLay->setSpacing( 3 );
 
 	wwDocTabs = new QTabBar( wwDocTopBar );
 	wwDocTabs->setObjectName( QStringLiteral( "DocumentTabs" ) );
@@ -31390,16 +31373,16 @@ void NifSkope::buildCustomTitleBar()
 	wwNewTabBtn->setFixedSize( 26, 26 );
 	wwNewTabBtn->setFocusPolicy( Qt::NoFocus );
 	{
-		QPixmap pm( 24, 24 );
+		QPixmap pm( 28, 28 );
 		pm.setDevicePixelRatio( 2.0 );
 		pm.fill( Qt::transparent );
 		QPainter p( &pm );
 		p.setRenderHint( QPainter::Antialiasing, true );
-		p.setPen( QPen( QColor( wwSkinColor( "textBright" ) ), 1.4, Qt::SolidLine, Qt::RoundCap ) );
-		p.drawLine( QPointF( 6.0, 2.0 ), QPointF( 6.0, 10.0 ) );
-		p.drawLine( QPointF( 2.0, 6.0 ), QPointF( 10.0, 6.0 ) );
+		p.setPen( QPen( QColor( 0xd8, 0xdc, 0xe4 ), 1.7, Qt::SolidLine, Qt::RoundCap ) );
+		p.drawLine( QPointF( 7.0, 2.5 ), QPointF( 7.0, 11.5 ) );
+		p.drawLine( QPointF( 2.5, 7.0 ), QPointF( 11.5, 7.0 ) );
 		wwNewTabBtn->setIcon( QIcon( pm ) );
-		wwNewTabBtn->setIconSize( QSize( 12, 12 ) );
+		wwNewTabBtn->setIconSize( QSize( 14, 14 ) );
 	}
 	connect( wwNewTabBtn, &QToolButton::clicked, this, [this]() {
 		if ( ui && ui->aOpen )

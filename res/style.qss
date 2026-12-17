@@ -285,9 +285,10 @@ QFrame#PreviewViewportPanel[wwHovered="true"], QWidget#LeftColumnHost[wwHovered=
     border-color: ${borderHover};
 }
 QFrame#ViewportCanvasFrame {
-    background: transparent;
+    background: #1a1a1d;
     border: 1px solid ${borderPanel};
     border-radius: 4px;
+    padding: 2px;
 }
 QFrame#PreviewPanel { background: transparent; border: none; }
 QFrame#Card {
@@ -643,7 +644,6 @@ QTabBar#DocumentTabs::tab:selected {
     border: 1px solid ${focus};
     border-radius: 3px;
     margin-bottom: 0px;
-    font-weight: 600;
 }
 QToolButton#TabCloseButton {
     background: transparent;
@@ -662,14 +662,16 @@ QToolButton#TabCloseButton:hover {
     color: ${textBright};
 }
 QToolButton#NewTabButton {
-    background: ${bgBtn};
-    border: 1px solid ${borderBtn};
+    background: ${bgCombo};
+    color: #c8cdd4;
+    border: 1px solid ${borderTab};
     border-radius: 3px;
-    min-width: 26px;
-    max-width: 26px;
-    min-height: 26px;
-    max-height: 26px;
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
     padding: 0px;
+    font-weight: 600;
 }
 QToolButton#NewTabButton:hover {
     background: ${bgBtnHover};
