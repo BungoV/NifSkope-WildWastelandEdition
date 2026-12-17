@@ -31700,6 +31700,12 @@ public:
 		if ( e->type() != QEvent::Show || !o->isWidgetType() )
 			return false;
 		auto * w = static_cast<QWidget *>( o );
+		/* Wave 177: the number in a QInputDialog::getInt / getDouble (Gizmo Snap Distance, 37 call sites in the
+		 * spells, rigging, collision and timeline code) was a bare spin box with Windows' cramped native arrows.
+		 * It becomes the house scrub field here, at Show, when the layout has given it its width (the gutters
+		 * need 64 px). wwMakeScrubFields keeps its own exclusions (full-span ints) and is a no-op the 2nd time. */
+		if ( auto * input = qobject_cast<QInputDialog *>( w ) )
+			wwMakeScrubFields( input );
 		if ( !w->isWindow() || w->property( "wwDarkCaption" ).isValid()
 			|| ( w->windowFlags() & Qt::FramelessWindowHint ) )
 			return false;
