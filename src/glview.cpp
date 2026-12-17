@@ -4627,6 +4627,7 @@ void GLView::paintGL()
 		const bool wwSplitOn = property( "wwSplitView" ).toBool();
 		{
 			const bool physSky = property( "wwPhysicalSky" ).toBool();
+			const bool wxOverride = property( "wwOverrideWeather" ).toBool();
 			const double skyHour = property( "wwSkyHour" ).isValid() ? property( "wwSkyHour" ).toDouble() : 12.0;
 			const double cloudDensity = property( "wwCloudDensity" ).isValid() ? std::clamp( property( "wwCloudDensity" ).toDouble(), 0.0, 1.0 ) : 0.35;
 			const double fogDensity = property( "wwFogDensity" ).isValid() ? std::clamp( property( "wwFogDensity" ).toDouble(), 0.0, 1.0 ) : 0.15;
@@ -4668,7 +4669,7 @@ void GLView::paintGL()
 			}
 
 			if ( wantRtSuite ) {
-				static int sPhysSky = -1, sCsm = -1, sSsShad = -1;
+				static int sPhysSky = -1, sCsm = -1, sSsShad = -1, sWxOverride = -1;
 				static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
 				static double sSkyHour = -1.0, sCloudDensity = -1.0, sFogDensity = -1.0;
 
@@ -4702,7 +4703,20 @@ void GLView::paintGL()
 					sSkyHour = skyHour;
 					wwLookdevSetHour( skyHour );
 				}
-				if ( std::abs( cloudDensity - sCloudDensity ) > 1e-3 ) {
+				if ( int( wxOverride ) != sWxOverride ) {
+					sWxOverride = int( wxOverride );
+					if ( !wxOverride ) {
+						// Wave 253: Clear cloud/fog slider overrides so the selected weather + time of day drive clouds/fog/haze natively
+						wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray(), true );
+						wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray(), true );
+						wwSwitchSet( QByteArrayLiteral( "WW_WX_AIR_DENSITY" ), QByteArray(), true );
+						wwSwitchSet( QByteArrayLiteral( "WW_WX_FOG_MAX" ), QByteArray(), true );
+						wwSwitchSet( QByteArrayLiteral( "WW_WX_HAZE_VISIBILITY" ), QByteArray(), true );
+						sCloudDensity = -1.0;
+						sFogDensity = -1.0;
+					}
+				}
+				if ( wxOverride && std::abs( cloudDensity - sCloudDensity ) > 1e-3 ) {
 					sCloudDensity = cloudDensity;
 					// Wave 245: Map Cloud Density [0..1] to realistic clear -> heavy broken cumulus
 					// (coverage 0..0.65, density 0..0.90) instead of coverage=1.0 / density=2.0,
@@ -4711,7 +4725,7 @@ void GLView::paintGL()
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray::number( cloudDensity * 0.65, 'f', 3 ), false );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray::number( cloudDensity * 0.90, 'f', 3 ), false );
 				}
-				if ( std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
+				if ( wxOverride && std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
 					sFogDensity = fogDensity;
 					// Exact .recx physical froxel fog + atmospheric haze overrides:
 					// 0% = crystal clear (air=0, haze=300 km), 100% = dense fog (air=15/km, haze=300 m)

@@ -2206,6 +2206,7 @@ void wwLookdevSetWeather( const QString & key )
 		return;
 	s.weatherKey = key;
 	s.dirtyWeather = true;
+	s.snapFlags |= unsigned( WwSnapFastTravel ); // Wave 253: snap immediately on manual UI pick (no 60s 8fps cloudmap rebuild blend)
 	if ( !s.pinWeather && !wwR2aRed( "nosave" ) )
 		QSettings().setValue( QLatin1StringView( kWeatherKey ), key );
 }

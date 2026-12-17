@@ -5021,7 +5021,7 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		pk.i1( "cellInterior", L && L->interior ? 1 : 0 );
 		pk.i1( "cellHasDir", 1 );
 		pk.f3( "cellDirColor", sunDiff[0], sunDiff[1], sunDiff[2] );
-		pk.f3( "cellDirTo", sunView[0], sunView[1], sunView[2] );
+		pk.f3( "cellDirTo", sunDir[0], sunDir[1], sunDir[2] ); // Wave 253: world-space sun dir (not sunView!) so VolAir sun scattering aligns with the sun
 		pk.f1( "cellSunScale", wwLookdevSunlightScale() );
 		float dalc[6][3] = {};
 		if ( wwLookdevDalc( dalc ) ) {

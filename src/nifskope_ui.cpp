@@ -26394,6 +26394,7 @@ void NifSkope::initDockWidgets()
 		shadeButton->setToolTip( tr( "Viewport shading" ) );
 		QMenu * shadeMenu = new PersistentActionMenu( shadeButton );
 		shadeMenu->setObjectName( QStringLiteral( "ViewportShadingMenu" ) );
+		shadeMenu->setProperty( "wwAlignRight", true ); // Wave 253: unfold leftward over the viewport instead of spilling over right dock
 
 		auto * pop = new QWidget( shadeMenu );
 		pop->setObjectName( QStringLiteral( "ShadingPopover" ) );
@@ -26786,6 +26787,14 @@ void NifSkope::initDockWidgets()
 		envRow->addWidget( envSettingsBtn, 0 );
 		rtLay->addLayout( envRow );
 
+		// Wave 253: Toggle to override active weather's clouds/fog with the sliders below (default OFF so picked weathers + ToD drive clouds & fog natively)
+		auto * chkWxOverride = new QCheckBox( tr( "Override Weather Sliders" ), pop );
+		chkWxOverride->setObjectName( QStringLiteral( "ShadingOverrideWeatherCheck" ) );
+		chkWxOverride->setToolTip( tr( "When off, the selected weather and time of day drive clouds, fog, and haze from plugin WTHR / .recx records. Turn on to override them with the Cloud Density and Fog Density sliders below." ) );
+		const bool initWxOverride = QSettings().value( QStringLiteral( "GLView/Shading/OverrideWeather" ), false ).toBool();
+		chkWxOverride->setChecked( initWxOverride );
+		rtLay->addWidget( chkWxOverride );
+
 		auto * rtForm = new QFormLayout();
 		rtForm->setContentsMargins( 0, 0, 0, 0 );
 		rtForm->setHorizontalSpacing( 6 );
@@ -27058,15 +27067,38 @@ void NifSkope::initDockWidgets()
 		ptForm->setContentsMargins( 0, 0, 0, 0 );
 		ptForm->setHorizontalSpacing( 6 );
 		ptForm->setVerticalSpacing( 6 );
+		ptForm->setLabelAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+		ptForm->setFormAlignment( Qt::AlignLeft | Qt::AlignTop );
 		ptForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
-		auto * spnBounces = new QSpinBox( pop );
-		spnBounces->setRange( 1, 8 );
-		spnBounces->setValue( QSettings().value( QStringLiteral( "GLView/Shading/PtBounces" ), 3 ).toInt() );
-		auto * spnSpp = new QSpinBox( pop );
-		spnSpp->setRange( 1, 4 );
-		spnSpp->setValue( QSettings().value( QStringLiteral( "GLView/Shading/PtSpp" ), 1 ).toInt() );
-		ptForm->addRow( tr( "Max Bounces" ), spnBounces );
-		ptForm->addRow( tr( "Samples / Frame" ), spnSpp );
+		auto * bouncesRow = new QWidget( pop );
+		auto * bouncesLay = new QHBoxLayout( bouncesRow );
+		bouncesLay->setContentsMargins( 0, 0, 0, 0 );
+		bouncesLay->setSpacing( 6 );
+		auto * sldBounces = new QSlider( Qt::Horizontal, bouncesRow );
+		sldBounces->setRange( 1, 8 );
+		sldBounces->setValue( std::clamp( QSettings().value( QStringLiteral( "GLView/Shading/PtBounces" ), 3 ).toInt(), 1, 8 ) );
+		auto * lblBounces = new QLabel( QString::number( sldBounces->value() ), bouncesRow );
+		lblBounces->setObjectName( QStringLiteral( "Muted" ) );
+		lblBounces->setFixedWidth( 38 );
+		lblBounces->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		bouncesLay->addWidget( sldBounces, 1 );
+		bouncesLay->addWidget( lblBounces, 0 );
+		ptForm->addRow( makeFormLabel( tr( "Max Bounces" ) ), bouncesRow );
+
+		auto * sppRow = new QWidget( pop );
+		auto * sppLay = new QHBoxLayout( sppRow );
+		sppLay->setContentsMargins( 0, 0, 0, 0 );
+		sppLay->setSpacing( 6 );
+		auto * sldSpp = new QSlider( Qt::Horizontal, sppRow );
+		sldSpp->setRange( 1, 4 );
+		sldSpp->setValue( std::clamp( QSettings().value( QStringLiteral( "GLView/Shading/PtSpp" ), 1 ).toInt(), 1, 4 ) );
+		auto * lblSpp = new QLabel( QString::number( sldSpp->value() ), sppRow );
+		lblSpp->setObjectName( QStringLiteral( "Muted" ) );
+		lblSpp->setFixedWidth( 38 );
+		lblSpp->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		sppLay->addWidget( sldSpp, 1 );
+		sppLay->addWidget( lblSpp, 0 );
+		ptForm->addRow( makeFormLabel( tr( "Samples / Frame" ) ), sppRow );
 		ptLay->addLayout( ptForm );
 
 		auto * btnResetPt = new QPushButton( tr( "Reset Accumulation" ), pop );
@@ -27142,6 +27174,17 @@ void NifSkope::initDockWidgets()
 			lblHour->setText( QString::asprintf( "%04.1fh", h ) );
 			pushProp( "wwSkyHour", h, QStringLiteral( "GLView/Shading/SkyHour" ) );
 		} );
+		auto syncWxOverrideUi = [sldCloud, lblCloud, sldFog, lblFog]( bool on ) {
+			sldCloud->setEnabled( on );
+			lblCloud->setEnabled( on );
+			sldFog->setEnabled( on );
+			lblFog->setEnabled( on );
+		};
+		syncWxOverrideUi( initWxOverride );
+		connect( chkWxOverride, &QCheckBox::toggled, this, [syncWxOverrideUi, pushProp]( bool on ) {
+			syncWxOverrideUi( on );
+			pushProp( "wwOverrideWeather", on, QStringLiteral( "GLView/Shading/OverrideWeather" ) );
+		} );
 		connect( sldCloud, &QSlider::valueChanged, this, [lblCloud, pushProp]( int v ) {
 			lblCloud->setText( QString::asprintf( "%d%%", v ) );
 			pushProp( "wwCloudDensity", double( v ) * 0.01, QStringLiteral( "GLView/Shading/CloudDensity" ) );
@@ -27150,10 +27193,12 @@ void NifSkope::initDockWidgets()
 			lblFog->setText( QString::asprintf( "%d%%", v ) );
 			pushProp( "wwFogDensity", double( v ) * 0.01, QStringLiteral( "GLView/Shading/FogDensity" ) );
 		} );
-		connect( spnBounces, qOverload<int>( &QSpinBox::valueChanged ), this, [pushProp]( int v ) {
+		connect( sldBounces, &QSlider::valueChanged, this, [lblBounces, pushProp]( int v ) {
+			lblBounces->setText( QString::number( v ) );
 			pushProp( "wwPtBounces", v, QStringLiteral( "GLView/Shading/PtBounces" ) );
 		} );
-		connect( spnSpp, qOverload<int>( &QSpinBox::valueChanged ), this, [pushProp]( int v ) {
+		connect( sldSpp, &QSlider::valueChanged, this, [lblSpp, pushProp]( int v ) {
+			lblSpp->setText( QString::number( v ) );
 			pushProp( "wwPtSpp", v, QStringLiteral( "GLView/Shading/PtSpp" ) );
 		} );
 
@@ -27167,6 +27212,7 @@ void NifSkope::initDockWidgets()
 				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );
 				ogl->setProperty( "wwPhysicalSky", s.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
+				ogl->setProperty( "wwOverrideWeather", initWxOverride );
 				ogl->setProperty( "wwSkyHour", initHour );
 				ogl->setProperty( "wwCloudDensity", initCloud );
 				ogl->setProperty( "wwFogDensity", initFog );
@@ -27179,8 +27225,8 @@ void NifSkope::initDockWidgets()
 				ogl->setProperty( "wwRtxgi", s.value( QStringLiteral( "GLView/Shading/Rtxgi" ), false ).toBool() );
 				ogl->setProperty( "wwBloomGlare", s.value( QStringLiteral( "GLView/Shading/BloomGlare" ), false ).toBool() );
 				ogl->setProperty( "wwTaa", s.value( QStringLiteral( "GLView/Shading/Taa" ), false ).toBool() );
-				ogl->setProperty( "wwPtBounces", spnBounces->value() );
-				ogl->setProperty( "wwPtSpp", spnSpp->value() );
+				ogl->setProperty( "wwPtBounces", sldBounces->value() );
+				ogl->setProperty( "wwPtSpp", sldSpp->value() );
 			}
 			btnWire->setChecked( s.value( QStringLiteral( "GLView/Display/Wireframe" ), false ).toBool() );
 			ogl->wireframeOverlay = btnWire->isChecked();

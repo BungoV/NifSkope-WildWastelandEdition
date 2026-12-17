@@ -918,9 +918,10 @@ const WwCloudMap & wwCloudMapUpdate( Scene * scene )
 	m.centerY = s.anchor[1];
 	if ( !red( "domeproj" ) )	// SKYLIGHT1 round 3: the laid map's texels depend on where the square lies
 		key += QStringLiteral( "|a%1,%2" ).arg( double( s.anchor[0] ), 0, 'f', 0 ).arg( double( s.anchor[1] ), 0, 'f', 0 );
+	const float zRef = world ? std::max( 0.0f, eye[2] ) : eye[2]; // Wave 253: keep cloud deck above high aerial camera so it never slabs below a floating .lodh chunk
 	for ( int b = 0; b < 3; b++ ) {
-		m.band[b].baseZ = ( world ? 0.0f : eye[2] ) + shown[b].baseM * kUnitsPerM;
-		m.band[b].topZ = ( world ? 0.0f : eye[2] ) + shown[b].topM * kUnitsPerM;
+		m.band[b].baseZ = zRef + shown[b].baseM * kUnitsPerM;
+		m.band[b].topZ = zRef + shown[b].topM * kUnitsPerM;
 		m.band[b].depthZ = ( shown[b].topM - shown[b].baseM ) * kUnitsPerM;
 	}
 	/* lane CLOUD5: Cloud Variety on: the Low band reaches the tallest type its sky can hold (a cumulonimbus' tower over a

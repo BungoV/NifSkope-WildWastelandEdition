@@ -1006,3 +1006,52 @@ QRadioButton::indicator:checked:disabled {
     image: url(:/wnd/radio.png);
 }
 QLabel { background: transparent; }
+
+/* Wave 253: Flat (zero-gradient) QSlider matching PBRMaterialEditorQt palette */
+QSlider::groove:horizontal {
+    height: 4px;
+    background: ${bgCombo};
+    border: 1px solid ${borderCombo};
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    height: 4px;
+    background: ${toggle};
+    border: 1px solid ${toggleBorder};
+    border-radius: 2px;
+}
+QSlider::add-page:horizontal {
+    height: 4px;
+    background: ${bgCombo};
+    border: 1px solid ${borderCombo};
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    width: 12px;
+    height: 12px;
+    margin: -5px 0px;
+    background: #4c5059;
+    border: 1px solid #6c727e;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal:hover {
+    background: #5c616c;
+    border-color: ${borderHover};
+}
+QSlider::handle:horizontal:pressed {
+    background: ${toggle};
+    border-color: ${toggleBorderHover};
+}
+QSlider::groove:horizontal:disabled,
+QSlider::add-page:horizontal:disabled {
+    background: ${checkDisabledBg};
+    border-color: ${checkDisabledBorder};
+}
+QSlider::sub-page:horizontal:disabled {
+    background: ${toggleDisabled};
+    border-color: ${checkDisabledBorder};
+}
+QSlider::handle:horizontal:disabled {
+    background: ${checkDisabledBg};
+    border-color: ${checkDisabledBorder};
+}
