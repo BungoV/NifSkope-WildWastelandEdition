@@ -247,10 +247,10 @@ QWidget#PbrDockTitle:hover QToolButton#PbrDockCloseBtn { color: ${textMuted}; }
 QToolButton#PbrDockCloseBtn:hover { background: ${bgToolHover}; color: ${textBright}; }
 QToolButton#PbrDockCloseBtn:pressed { background: ${bgToolDown}; }
 QMainWindow::separator { background: ${splitter}; width: 3px; height: 3px; }
-QMainWindow::separator:horizontal:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
-QMainWindow::separator:horizontal:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
-QMainWindow::separator:vertical:hover { background: ${splitterHover}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
-QMainWindow::separator:vertical:pressed { background: ${splitterPressed}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
+QMainWindow::separator:vertical:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
+QMainWindow::separator:vertical:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
+QMainWindow::separator:horizontal:hover { background: ${splitterHover}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
+QMainWindow::separator:horizontal:pressed { background: ${splitterPressed}; border-top: 1px solid ${splitter}; border-bottom: 1px solid ${splitter}; margin-left: 5px; margin-right: 5px; }
 QSplitter { background: ${splitter}; }
 QSplitter::handle { background: ${splitter}; width: 3px; height: 3px; }
 QDockWidget QSplitter, QDockWidget QSplitter::handle { background: transparent; }
@@ -542,6 +542,7 @@ QTabBar#LeftColumnModeSelector::tab, QTabBar#LodPanelModeSelector::tab {
     background: ${bgCombo};
     color: ${textMuted};
     border: 1px solid ${borderTab};
+    border-bottom: 1px solid ${borderPanel};
     border-top-left-radius: 3px;
     border-top-right-radius: 3px;
     border-bottom-left-radius: 0px;
