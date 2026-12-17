@@ -6,6 +6,7 @@ BSD License - see nifskope.h
 
 #include "btdterrain.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
+#include "ui/widgets/wwnumberfield.h"	// Wave 179: the cell-range dialogs' scrub fields
 
 #include "model/nifmodel.h"
 #include "spells/blocks.h"
@@ -1014,6 +1015,10 @@ bool btdQueryRegion( QWidget * parent, const QString & path,
 		auto spin = new QSpinBox( &dlg );
 		spin->setRange( qMin( info.cellMinX, info.cellMinY ), qMax( info.cellMaxX, info.cellMaxY ) );
 		spin->setValue( value );
+		// Wave 179: the house scrub field (gutters need 64 px), not native arrows
+		spin->setMinimumWidth( 80 );
+		spin->resize( 80, spin->height() );
+		wwMakeScrubField( spin );
 		grid->addWidget( spin, row, col + 1 );
 		return spin;
 	};
@@ -3109,6 +3114,10 @@ bool lodtQueryRegion( QWidget * parent, const QString & path,
 		auto spin = new QSpinBox( &dlg );
 		spin->setRange( qMin( info.cellMinX, info.cellMinY ), qMax( info.cellMaxX, info.cellMaxY ) );
 		spin->setValue( value );
+		// Wave 179: the house scrub field (gutters need 64 px), not native arrows
+		spin->setMinimumWidth( 80 );
+		spin->resize( 80, spin->height() );
+		wwMakeScrubField( spin );
 		grid->addWidget( spin, row, col + 1 );
 		return spin;
 	};

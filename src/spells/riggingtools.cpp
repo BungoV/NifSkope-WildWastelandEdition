@@ -5765,6 +5765,10 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 	maxInfluences->setRange( 1, 4 );
 	maxInfluences->setToolTip( QObject::tr(
 		"Cap the influences per vertex (FO4 stores up to 4). Lower caps re-normalize the strongest bones." ) );
+	// Wave 179: the house scrub field like every other count in the panel, not native arrows
+	maxInfluences->setMinimumWidth( 80 );
+	maxInfluences->resize( 80, maxInfluences->height() );
+	wwMakeScrubField( maxInfluences );
 	mappingRow->addWidget( maxInfluences );
 	{
 		QSettings transferSettings;
