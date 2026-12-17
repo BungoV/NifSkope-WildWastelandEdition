@@ -1328,6 +1328,11 @@ void stampCellFrameUniformsFast( const CellTwinLayout & lay,
 			zr[k] = vt.rotation( k, 2 ) / sc;
 			zr[3] -= vt.rotation( k, 2 ) * vt.translation[k] / sc;
 		}
+		if ( !g.cellInterior ) {
+			float gzFrame = 0.0f, gxyFrame[2] = { 0.0f, 0.0f }, ghFrame = 0.0f;
+			wwLookdevGroundFrame( const_cast<Scene *>( scene ), gzFrame, gxyFrame, ghFrame );
+			zr[3] -= gzFrame;
+		}
 		putVec4( psBuf, P.fogView, zr[0], zr[1], zr[2], zr[3] );
 		putFloat( psBuf, P.fogDistScale, 1.0f / sc );
 	}

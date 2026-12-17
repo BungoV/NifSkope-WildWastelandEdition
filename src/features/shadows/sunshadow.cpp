@@ -45,6 +45,7 @@ static bool shadowCacheCheck()
 	return on;
 }
 #include "features/far-lod/cellfarlod.h"	// lane SHADOWSHIMMER2: the far sway sample the colour pass takes
+#include "features/far-lod/impostorchunk.h"	// Wave 254: alpha-tested sun-facing impostor card CSM casters
 
 #include "features/shadows/shadowatsampler.h"	// lane VKSHADOW9 (R1): the alpha test samples with anisotropy 1
 
@@ -1219,6 +1220,9 @@ static void sunShadowPassImpl( Scene * scene )
 		std::vector<float> mats;
 		std::vector<std::uint32_t> mdrawsByCasc[kCascades][2]; // [cascade][0=culled, 1=twoSided]
 		std::vector<std::uint32_t> cullRanges;
+		QVector<ImpostorChunk::FarCardShadowBatch> impBatches;
+		quint64 impGen = 0;
+		const bool haveImpCards = ImpostorChunk::cellFarShadowCards( sunDir, impBatches, impGen );
 		std::uint64_t totalTris = 0;
 		const int nC = std::clamp( s.nCasc, 1, kCascades );
 
@@ -1231,6 +1235,7 @@ static void sunShadowPassImpl( Scene * scene )
 			float clip[kCascades][16] = {};
 			bool bothFaces = false, decalsPass = false, noBias = false;
 			std::uint64_t gen = 0;
+			quint64 impGen = 0;
 			bool valid = false;
 		} sCsmNativeCache;
 		const std::uintptr_t csmKey = reinterpret_cast<std::uintptr_t>( &s.tex );
@@ -1245,6 +1250,7 @@ static void sunShadowPassImpl( Scene * scene )
 			&& sCsmNativeCache.map == s.map && sCsmNativeCache.D == s.D
 			&& sCsmNativeCache.bothFaces == bothFaces && sCsmNativeCache.decalsPass == decalsPass
 			&& sCsmNativeCache.noBias == noBias && sCsmNativeCache.gen == cacheGen
+			&& sCsmNativeCache.impGen == impGen
 			&& clipsSame && WwVkPresent::sharedTargetIs( csmKey, 0u ) ) {
 			s.last = QStringLiteral( "native-vk-cached" );
 			return;
@@ -1315,6 +1321,31 @@ static void sunShadowPassImpl( Scene * scene )
 			totalTris += std::uint64_t( nTris );
 		}
 
+		// Wave 254: alpha-tested sun-facing impostor card CSM casters (batched per _BC.DDS twinKey)
+		struct ImpDrawRec { std::uint32_t meshIdx, matIdx, idxCount; std::uintptr_t twinKey; };
+		std::vector<ImpDrawRec> impDraws;
+		if ( haveImpCards && !impBatches.isEmpty() ) {
+			const std::uint32_t viewMatIdx = std::uint32_t( mats.size() / 16 );
+			const Matrix4 viewMv = scene->view.toMatrix4();
+			mats.insert( mats.end(), viewMv.data(), viewMv.data() + 16 );
+			for ( const ImpostorChunk::FarCardShadowBatch & b : impBatches ) {
+				if ( !b.twinKey || b.pos.isEmpty() || b.uv.isEmpty() || b.idx.isEmpty() )
+					continue;
+				const std::uint32_t meshIdx = std::uint32_t( meshes.size() );
+				WwVkPresent::CsmMesh m;
+				m.key = std::uintptr_t( 0x5A1D0000u ) ^ b.twinKey;
+				m.gen = std::uint64_t( impGen );
+				m.pos = b.pos.constData();
+				m.verts = std::uint32_t( b.pos.size() / 3 );
+				m.uv = b.uv.constData();
+				m.idx32 = reinterpret_cast<const std::uint32_t *>( b.idx.constData() );
+				m.indices = std::uint32_t( b.idx.size() );
+				meshes.push_back( m );
+				impDraws.push_back( { meshIdx, viewMatIdx, m.indices, b.twinKey } );
+				totalTris += std::uint64_t( m.indices / 3 );
+			}
+		}
+
 		std::vector<std::uint32_t> flatMDraws;
 		WwVkPresent::CsmRun run;
 		run.map = s.map;
@@ -1343,6 +1374,29 @@ static void sunShadowPassImpl( Scene * scene )
 				flatMDraws.insert( flatMDraws.end(), src.begin(), src.end() );
 				run.d.push_back( d );
 			}
+			for ( const ImpDrawRec & ir : impDraws ) {
+				WwVkPresent::CsmDraw d;
+				d.target = 0;
+				d.layer = i;
+				d.vw = c.vw;
+				d.vh = c.vh;
+				std::memcpy( d.clip, c.clipFromView, sizeof( d.clip ) );
+				d.unit = noBias ? 0.0f : s.unitBias;
+				d.slope = noBias ? 0.0f : s.slopeBias;
+				d.clamp = 0.0f;
+				d.cull = false;
+				d.mesh = true;
+				d.atFarTwinKey = ir.twinKey;
+				d.atAlpha = 1.0f;
+				d.atRef = 0.5f;
+				d.first = std::uint32_t( flatMDraws.size() / 4 );
+				d.n = 1u;
+				flatMDraws.push_back( ir.meshIdx );
+				flatMDraws.push_back( ir.matIdx );
+				flatMDraws.push_back( 0u );
+				flatMDraws.push_back( ir.idxCount );
+				run.d.push_back( d );
+			}
 		}
 		run.mats = mats.data();
 		run.nMats = mats.size() / 16;
@@ -1367,6 +1421,7 @@ static void sunShadowPassImpl( Scene * scene )
 			sCsmNativeCache.decalsPass = decalsPass;
 			sCsmNativeCache.noBias = noBias;
 			sCsmNativeCache.gen = cacheGen;
+			sCsmNativeCache.impGen = impGen;
 			sCsmNativeCache.valid = true;
 		} else {
 			sCsmNativeCache.valid = false;

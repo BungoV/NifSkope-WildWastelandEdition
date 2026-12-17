@@ -607,6 +607,7 @@ struct CsmDraw
 	 * same through features/shadows/shadowatsampler.h); every mesh the draws use needs CsmMesh::uv */
 	unsigned atTex = 0;
 	std::uint64_t atDirectTex = 0;          //!< Wave 150D.1: native directTexUpload handle for alpha-tested shadow casters
+	std::uintptr_t atFarTwinKey = 0;        //!< Wave 254: native farTwinNative key (impostor _BC.DDS alpha-tested CSM casters)
 	float uvScale[2] = { 1.0f, 1.0f }, uvOffset[2] = { 0.0f, 0.0f }, atAlpha = 1.0f, atRef = 0.0f;
 	/* lane VKSHADOW10: sway (mesh draws only, not alpha-tested): lookdev_csmdepth.vert's far wind with lodTreeAnim 1
 	 * (csm_sway_view_vs.hlsl): farSwayAmp, this cascade's farSwayTime, farSwayBlock (view space centre, half size) and

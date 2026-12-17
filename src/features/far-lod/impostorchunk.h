@@ -97,6 +97,17 @@ struct FarCasterPiece
 int cellFarCasters( QVector<FarCasterPiece> & out, float apexScale = 1.0f, const float * keep = nullptr, int * cut = nullptr );
 quint64 cellFarGen();
 
+//! Wave 254: alpha-tested sun-facing impostor billboard batch for Pure-Vulkan CSM shadow casting.
+struct FarCardShadowBatch
+{
+	std::uintptr_t twinKey = 0;
+	QVector<float> pos;            //!< 3 floats per vertex (scene space, 4 verts per card)
+	QVector<float> uv;             //!< 2 floats per vertex (atlas cell UV, 4 verts per card)
+	QVector<quint32> idx;          //!< 6 indices per card (2 triangles)
+};
+//! Build (or return cached) sun-facing alpha-tested impostor shadow quads grouped by albedo twinKey.
+bool cellFarShadowCards( const float sunDirWorld[3], QVector<FarCardShadowBatch> & out, quint64 & outGen );
+
 /* the cells the stream holds loaded (cellfarhide.h); a far card placed in one does not draw nor cast.
  * The key is the card's placement cell, armCellFar's hole test. Empty = every card. */
 inline qint64 cellFarCellKey( int x, int y ) { return ( qint64( x ) << 32 ) ^ qint64( quint32( y ) ); }

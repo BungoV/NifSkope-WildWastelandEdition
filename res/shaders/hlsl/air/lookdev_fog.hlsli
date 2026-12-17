@@ -801,13 +801,13 @@ float4 wwVolAirSky( float3 dirView )
 	bool groundEnd = ( volAirFlags & 65536 ) != 0 && s < -1e-4;
 	if ( groundEnd ) {
 		gD = wwAirGroundRay( dirView * ( far / max( fogDistScale, 1e-12 ) ), dirView, 1e7, s );
-		groundEnd = z0 > gD.x;
 	}
 	bool curve = ( volAirFlags & 131072 ) != 0 && abs( s ) < 0.3;	// lane SKYSEA1: the curved ground (flat past 0.2..0.3)
 	if ( groundEnd ) {
-		dEnd = far + min( ( z0 - gD.x ) / -s, 1e7 );
-		float tau = volAirMed.x * wwAirCol( gD.x, z0, gD ) / -s;
-		if ( curve ) {
+		float zHi = max( z0, gD.x );
+		dEnd = far + min( ( zHi - gD.x ) / -s, 1e7 );
+		float tau = volAirMed.x * wwAirCol( gD.x, zHi, gD ) / -s;
+		if ( curve && z0 > gD.x ) {
 			bool hit;
 			float tc = wwAirCurvedTau( z0, s, gD.x, wwAirEnd( volAirMed, gD ), gD, hit );
 			tau = lerp( tc, tau, smoothstep( 0.2, 0.3, -s ) );

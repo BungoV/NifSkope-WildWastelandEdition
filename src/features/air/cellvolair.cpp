@@ -4884,11 +4884,14 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	float camZw = 0.0f;
 	for ( int j = 0; j < 3; j++ )
 		camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
-	const float fogView[4] = { vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw };
+	float gzFrame = 0.0f, gxyFrame[2] = { 0.0f, 0.0f }, ghFrame = 0.0f;
+	if ( !( L && L->interior ) )
+		wwLookdevGroundFrame( scene, gzFrame, gxyFrame, ghFrame );
+	const float fogView[4] = { vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw - gzFrame };
 	const float distScale = 1.0f / sc;
 	const BoundSphere bs = scene->bounds();
 	const float topW = s.sphereTop ? bs.center[2] + bs.radius : vaShapesTop( scene, bs );
-	const float zTop = topW;
+	const float zTop = topW - gzFrame;
 	WW_SWITCH_STATIC( bool, topFallRed, wwEnv( "WW_CELL_AIR_TOPFALL_RED" ).trimmed() == "1" );
 	const float invTopH = topFallRed || ( L && L->interior ) ? 0.0f : 1.0f / ( 0.120f * kUnitsPerKm );
 
@@ -5214,6 +5217,10 @@ bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool pro
 	float camZw = 0.0f;
 	for ( int j = 0; j < 3; j++ )
 		camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
+	float gzFrame = 0.0f, gxyFrame[2] = { 0.0f, 0.0f }, ghFrame = 0.0f;
+	const WwCellLighting * Lsky = wwCellLightsWanted( scene ) ? wwCellLightsFor( scene->nifModel ) : nullptr;
+	if ( !( Lsky && Lsky->interior ) )
+		wwLookdevGroundFrame( scene, gzFrame, gxyFrame, ghFrame );
 	float sunDir[3] = { 0, 0, 1 }, sunDiff[4] = { 1, 1, 1, 1 }, sunAmb[4] = {};
 	wwLookdevLight( sunDir, sunDiff, sunAmb );
 	float sunView[3] = {};
@@ -5223,7 +5230,7 @@ bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool pro
 	WwVkPresent::FxNativePack pk( WwVkPresent::kT_volsky, int( std::size( WwVkPresent::kT_volsky ) ), t.loose );
 	pk.i1( "fogOn", 1 );
 	pk.f4v( "fogK", &fog.K[0][0], 6 );
-	pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw );
+	pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw - gzFrame );
 	pk.f1( "fogDistScale", 1.0f / sc );
 	pk.f4( "fogSun", sunView[0], sunView[1], sunView[2], 0.0f );
 	pk.f4( "fogSunColour", sunDiff[0], sunDiff[1], sunDiff[2], 0.0f );

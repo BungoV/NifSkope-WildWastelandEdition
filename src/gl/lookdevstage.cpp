@@ -935,16 +935,19 @@ MoonGeo moonGeo( const LdState & s, const float gamePos[3] )
 		for ( int k = 0; k < 3; k++ )
 			g.D[k] = len > 1e-9 ? gamePos[k] / len : ( k == 2 ? 1.0 : 0.0 );
 		g.P[0] = 0.0;
-		g.P[1] = std::cos( wwSkyPlaceNow().latDeg * wwskydisc::kRad );	// lane INTSKY1: the place's latitude
-		g.P[2] = std::sin( wwSkyPlaceNow().latDeg * wwskydisc::kRad );
+		const wwplace::Place effPlace = wwplace::effectivePlace( wwSkyPlaceNow() );
+		const double latRad = effPlace.latDeg * wwskydisc::kRad;
+		g.P[1] = std::cos( latRad );	// lane INTSKY1: the place's latitude
+		g.P[2] = std::sin( latRad );
 		const int p = std::max( 0, wwMoonPhase( s.gameDay, s.clim.tnam[5] ) );
 		double elong = 180.0 + 45.0 * p;
 		if ( !wwMoonRed( "phase8" ) ) {
 			/* lane FIX1101A (moon, LATE ITEMs 24c / 24d): the phase from the ephemeris elongation on the game's date and
 			 * hour (skyephem.h, the EPHEM1 calendar: 2287-10-23 + the day), continuous, as the real sky's; the vanilla
 			 * 8-step phase (45 degree steps at midnight every 4 days) only as the red phase8 */
-			const wwephem::Date d = wwephem::dateFromGameDay( s.gameDay, s.hour );
-			elong = wwephem::elongationDeg( wwephem::julianDayLmt( d, wwephem::kBostonLon ) );
+			const double effGameDay = wwplace::userOverride().hasDate ? 0.0 : s.gameDay;
+			const wwephem::Date d = wwephem::dateFromGameDay( effGameDay, s.hour, effPlace.startYear, effPlace.startMonth, effPlace.startDay );
+			elong = wwephem::elongationDeg( wwephem::julianDayLmt( d, effPlace.lonDeg ) );
 		}
 		wwskydisc::sunFromElongation( g.D, g.P, elong, g.S );
 	}
@@ -1064,6 +1067,7 @@ LdLight currentLight()
 	static QString moonRed;	// lane FIX1101A (moon): WW_MOON_RED, live
 	static bool physSky = false;	// lane PHYSUNITS1: real units while the cell's HDR camera draws
 	static unsigned long long wxOv = 0;	// lane MODULES1 item 12: a live sun / ambient override
+	static quint64 placeGen = 0;	// live user coordinate / date override from Shading popover
 	static LdLight memo;
 	// lane SKYA (NIGHT1): the Moon Phase and Stars row with the moon's phase (the game day moves it)
 	int atmoKey = wwAtmoSunKey() + 3 * 16 * wwAtmoNightKey( wwMoonPhase( s.gameDay, s.clim.tnam[5] ) );
@@ -1082,8 +1086,9 @@ LdLight currentLight()
 	WW_SWITCH_STATIC( QString, mrKept, mrNow() );
 	const QString mr = wwCamUniRed( "envkeys" ) ? mrNow() : mrKept;
 	if ( gen != s.gen || hour != s.hour || sun != s.sun || atmoSun != atmoKey || !( sunPath == sunKey ) || wxStamp != wx
-		|| mr != moonRed || physSky != wwPhysSkyOn() || wxOv != wwWxOvStamp() ) {
+		|| mr != moonRed || physSky != wwPhysSkyOn() || wxOv != wwWxOvStamp() || placeGen != wwplace::userOverrideGen() ) {
 		physSky = wwPhysSkyOn();
+		placeGen = wwplace::userOverrideGen();
 		memo = computeLight();
 		wxOv = wwWxOvStamp();
 		wwWxOv3( WwWx::SunColor, memo.sun );

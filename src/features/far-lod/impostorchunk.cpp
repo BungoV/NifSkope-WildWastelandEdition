@@ -14,7 +14,8 @@ BSD License - see nifskope.h
 
 #include "gl/glscene.h"
 #include "gl/renderer.h"
-#include "features/vkframe/vkpresent.h"	// Wave 151C: viewIsNative() for native stationary-camera far-card cache
+#include "features/vkframe/vkpresent.h"
+#include "features/vkframe/vkobjmesh.h"	// Wave 151C: viewIsNative() for native stationary-camera far-card cache
 #include "lodgen.h"
 #include "model/nifmodel.h"
 
@@ -1169,4 +1170,179 @@ int ImpostorChunk::cellFarCasters( QVector<FarCasterPiece> & out, float apexScal
 		used++;
 	}
 	return used;
+}
+
+bool ImpostorChunk::cellFarShadowCards( const float sunDirWorld[3], QVector<FarCardShadowBatch> & out, quint64 & outGen )
+{
+	out.clear();
+	outGen = 0;
+	const CellFarState & F = farSt();
+	const ChunkState & s = F.cards;
+	if ( s.placed.isEmpty() || s.sets.isEmpty() || !sunDirWorld )
+		return false;
+
+	// Normalize sun direction (world vector TO the sun, clamped slightly above horizon for upper-hemisphere octahedral cards)
+	float sDir[3] = { sunDirWorld[0], sunDirWorld[1], std::fmax( sunDirWorld[2], 0.05f ) };
+	const float sLen = std::sqrt( sDir[0] * sDir[0] + sDir[1] * sDir[1] + sDir[2] * sDir[2] );
+	if ( sLen < 1e-6f )
+		return false;
+	sDir[0] /= sLen;
+	sDir[1] /= sLen;
+	sDir[2] /= sLen;
+
+	// Quantize sun direction (~0.5 deg) so static/slowly-moving sun reuses cached quads with zero per-frame CPU rebuild
+	const int qx = int( std::lround( sDir[0] * 128.0f ) );
+	const int qy = int( std::lround( sDir[1] * 128.0f ) );
+	const int qz = int( std::lround( sDir[2] * 128.0f ) );
+	const quint64 curFarGen = farGen();
+	const quint64 curHideGen = cardHide().gen;
+	const std::uint64_t devGen = WwVkPresent::directCacheGen();
+
+	struct ShadowCardCache
+	{
+		bool valid = false;
+		quint64 farGen = 0, hideGen = 0, outGen = 1;
+		std::uint64_t devGen = 0;
+		int qx = 0, qy = 0, qz = 0;
+		qsizetype placedCount = -1, setsCount = -1;
+		QVector<FarCardShadowBatch> batches;
+	};
+	static ShadowCardCache sc;
+	if ( sc.valid && sc.farGen == curFarGen && sc.hideGen == curHideGen && sc.devGen == devGen
+		&& sc.qx == qx && sc.qy == qy && sc.qz == qz
+		&& sc.placedCount == s.placed.size() && sc.setsCount == s.sets.size() ) {
+		out = sc.batches;
+		outGen = sc.outGen;
+		return !out.isEmpty();
+	}
+
+	// Precompute per-set sun-facing frame rect, billboard basis, and native albedo twinKey
+	struct SetSunFrame
+	{
+		std::uintptr_t twinKey = 0;
+		float u0 = 0.0f, v0 = 0.0f, dU = 1.0f, dV = 1.0f;
+		float right[3] = { 1.0f, 0.0f, 0.0f };
+		float up[3] = { 0.0f, 0.0f, 1.0f };
+		float offR = 0.0f, offU = 0.0f;
+	};
+	QVector<SetSunFrame> setFrames( s.sets.size() );
+	for ( int si = 0; si < s.sets.size(); si++ ) {
+		const ImpostorCardSet & set = s.sets.at( si );
+		if ( !set.ok )
+			continue;
+		const std::uintptr_t tk = ImpostorDraw::nativeAlbedoTwinKey( set );
+		if ( !tk )
+			continue;
+		SetSunFrame & sf = setFrames[si];
+		sf.twinKey = tk;
+
+		const ImpostorOct::Convention conv = set.legacyBake()
+			? ImpostorOct::Convention::AsBaked : ImpostorOct::Convention::SpecLiteral;
+		const ImpostorOct::Convention saved = ImpostorOct::g_convention;
+		ImpostorOct::g_convention = conv;
+
+		int ci = 0, cj = 0;
+		float frameDir[3] = { sDir[0], sDir[1], sDir[2] };
+		if ( set.ring() ) {
+			float az = std::atan2( sDir[1], sDir[0] );
+			if ( az < 0.0f )
+				az += 6.28318530718f;
+			ci = int( std::lround( az / 6.28318530718f * float( set.views ) ) ) % std::max( set.views, 1 );
+			cj = 0;
+			const float du = 1.0f / float( std::max( set.cols(), 1 ) );
+			sf.u0 = float( ci ) * du;
+			sf.v0 = 0.0f;
+			sf.dU = du;
+			sf.dV = 1.0f;
+			const float p = 6.28318530718f * float( ci ) / float( std::max( set.views, 1 ) );
+			frameDir[0] = std::cos( p );
+			frameDir[1] = std::sin( p );
+			frameDir[2] = 0.0f;
+			ImpostorOct::g_convention = ImpostorOct::Convention::SpecLiteral;
+		} else {
+			float look[3] = {};
+			ImpostorOct::gridLookupDir( sDir, look );
+			float fi = 0.0f, fj = 0.0f;
+			ImpostorOct::dirToGrid( look, set.oct, &fi, &fj );
+			ci = std::clamp( int( std::lround( fi ) ), 0, std::max( set.oct - 1, 0 ) );
+			cj = std::clamp( int( std::lround( fj ) ), 0, std::max( set.oct - 1, 0 ) );
+			ImpostorOct::frameRect( ci, cj, set.oct, &sf.u0, &sf.v0, &sf.dU, &sf.dV );
+			ImpostorOct::frameDir( ci, cj, set.oct, frameDir );
+		}
+		float fwd[3] = {};
+		ImpostorOct::frameBasis( frameDir, sf.right, sf.up, fwd );
+		ImpostorOct::g_convention = saved;
+		set.frameOffsetOf( ci, cj, &sf.offR, &sf.offU );
+	}
+
+	QHash<std::uintptr_t, int> batchIdx;
+	QVector<FarCardShadowBatch> batches;
+	for ( const Placed & p : s.placed ) {
+		if ( p.setIndex < 0 || p.setIndex >= s.sets.size() )
+			continue;
+		const SetSunFrame & sf = setFrames.at( p.setIndex );
+		if ( !sf.twinKey )
+			continue;
+		if ( cardHidden( p ) )
+			continue;
+		if ( p.ladderRef && p.ladderSteps && ( CellFarHide::ladderCast( p.ladderRef ) & p.ladderSteps )
+			&& CellFarHide::ladderCast( p.ladderRef ) != 0xFF )
+			continue;
+		const ImpostorCardSet & set = s.sets.at( p.setIndex );
+		const float scAbs = std::fabs( p.scale );
+		const float hw = set.halfW * scAbs;
+		const float hh = set.halfH * scAbs;
+		if ( hw <= 0.0f || hh <= 0.0f )
+			continue;
+
+		auto it = batchIdx.constFind( sf.twinKey );
+		int bi = -1;
+		if ( it == batchIdx.constEnd() ) {
+			bi = int( batches.size() );
+			batchIdx.insert( sf.twinKey, bi );
+			FarCardShadowBatch b;
+			b.twinKey = sf.twinKey;
+			batches.append( std::move( b ) );
+		} else {
+			bi = it.value();
+		}
+		FarCardShadowBatch & b = batches[bi];
+		const quint32 vBase = quint32( b.pos.size() / 3 );
+
+		const float cx = ( p.world[0] - F.shift[0] ) + set.center[0] * scAbs + sf.right[0] * ( sf.offR * scAbs ) + sf.up[0] * ( sf.offU * scAbs );
+		const float cy = ( p.world[1] - F.shift[1] ) + set.center[1] * scAbs + sf.right[1] * ( sf.offR * scAbs ) + sf.up[1] * ( sf.offU * scAbs );
+		const float cz = ( p.world[2] - F.shift[2] ) + set.center[2] * scAbs + sf.right[2] * ( sf.offR * scAbs ) + sf.up[2] * ( sf.offU * scAbs );
+
+		// 4 corners matching kQuadPos / kQuadUv in impostordraw.cpp: (-1,-1)->(u0,v0+dV), (+1,-1)->(u0+dU,v0+dV), (-1,+1)->(u0,v0), (+1,+1)->(u0+dU,v0)
+		const float rx = sf.right[0] * hw, ry = sf.right[1] * hw, rz = sf.right[2] * hw;
+		const float ux = sf.up[0] * hh, uy = sf.up[1] * hh, uz = sf.up[2] * hh;
+		const float u1 = sf.u0 + sf.dU, v1 = sf.v0 + sf.dV;
+
+		b.pos << ( cx - rx - ux ) << ( cy - ry - uy ) << ( cz - rz - uz )
+		      << ( cx + rx - ux ) << ( cy + ry - uy ) << ( cz + rz - uz )
+		      << ( cx - rx + ux ) << ( cy - ry + uy ) << ( cz - rz + uz )
+		      << ( cx + rx + ux ) << ( cy + ry + uy ) << ( cz + rz + uz );
+		b.uv  << sf.u0 << v1
+		      << u1    << v1
+		      << sf.u0 << sf.v0
+		      << u1    << sf.v0;
+		b.idx << ( vBase + 0u ) << ( vBase + 1u ) << ( vBase + 2u )
+		      << ( vBase + 2u ) << ( vBase + 1u ) << ( vBase + 3u );
+	}
+
+	sc.farGen = curFarGen;
+	sc.hideGen = curHideGen;
+	sc.devGen = devGen;
+	sc.qx = qx;
+	sc.qy = qy;
+	sc.qz = qz;
+	sc.placedCount = s.placed.size();
+	sc.setsCount = s.sets.size();
+	sc.batches = std::move( batches );
+	sc.outGen++;
+	sc.valid = true;
+
+	out = sc.batches;
+	outGen = sc.outGen;
+	return !out.isEmpty();
 }

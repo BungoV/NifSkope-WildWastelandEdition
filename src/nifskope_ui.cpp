@@ -40,6 +40,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/clouds/cloudvol.h"	// and for the clouds' coverage tables (built on workers)
 #include "features/clouds/cloudshadow.h"	// and for the cloud shadow map's sliced rebuild
 #include "features/shadows/shadowset.h"	// ... and for the terrain shadow sweep
+#include "features/sky/atmosphere.h"
+#include "features/sky/skyplace.h"
 #include "features/far-lod/lodgen.h"
 #include "features/far-lod/lodgengpu.h"
 #include "features/far-lod/lodgenlayout.h"
@@ -99,7 +101,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <thread>
 
 #include <QProcessEnvironment>
+#include <QDoubleValidator>
+#include <QDynamicPropertyChangeEvent>
 #include <QEventLoop>
+#include <QIntValidator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -26470,7 +26475,11 @@ void NifSkope::initDockWidgets()
 		modeLay->addWidget( chkPbrmAuto );
 
 		// Wave 252A: Shared label width & PBRMaterialEditorQt 1:1 searchable combo styling across Shading popover cards
-		const int formLabelW = pop->fontMetrics().horizontalAdvance( tr( "Cloud Density" ) ) + 6;
+		const int formLabelW = std::max( {
+			pop->fontMetrics().horizontalAdvance( tr( "Samples / Frame" ) ),
+			pop->fontMetrics().horizontalAdvance( tr( "Cloud Density" ) ),
+			pop->fontMetrics().horizontalAdvance( tr( "Coordinates" ) ),
+		} ) + 10;
 		auto makeFormLabel = [pop, formLabelW]( const QString & text ) -> QLabel * {
 			auto * l = new QLabel( text, pop );
 			l->setFixedWidth( formLabelW );
@@ -26723,10 +26732,14 @@ void NifSkope::initDockWidgets()
 
 		// --- Card 3: Real-Time Graphics ---
 		auto * rtLay = makeCard( tr( "Real-Time Graphics" ) );
-		auto * envRow = new QHBoxLayout();
+
+		// 1. HDRI / EXR selection (only visible when NO physical sky is enabled in graphics)
+		auto * envRowWidget = new QWidget( pop );
+		envRowWidget->setObjectName( QStringLiteral( "ShadingEnvRow" ) );
+		auto * envRow = new QHBoxLayout( envRowWidget );
 		envRow->setContentsMargins( 0, 0, 0, 0 );
 		envRow->setSpacing( 4 );
-		auto * envCombo = new QComboBox( pop );
+		auto * envCombo = new QComboBox( envRowWidget );
 		envCombo->setObjectName( QStringLiteral( "ShadingEnvCombo" ) );
 		envCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
 		envCombo->setMinimumContentsLength( 8 );
@@ -26763,7 +26776,7 @@ void NifSkope::initDockWidgets()
 				ogl->update();
 			}
 		} );
-		auto * envSettingsBtn = new QToolButton( pop );
+		auto * envSettingsBtn = new QToolButton( envRowWidget );
 		envSettingsBtn->setText( QStringLiteral( "..." ) );
 		envSettingsBtn->setFixedSize( 24, 24 );
 		envSettingsBtn->setToolTip( tr( "Manage Preview Environments in Settings" ) );
@@ -26785,15 +26798,36 @@ void NifSkope::initDockWidgets()
 		} );
 		envRow->addWidget( envCombo, 1 );
 		envRow->addWidget( envSettingsBtn, 0 );
-		rtLay->addLayout( envRow );
+		rtLay->addWidget( envRowWidget );
 
-		// Wave 253: Toggle to override active weather's clouds/fog with the sliders below (default OFF so picked weathers + ToD drive clouds & fog natively)
-		auto * chkWxOverride = new QCheckBox( tr( "Override Weather Sliders" ), pop );
-		chkWxOverride->setObjectName( QStringLiteral( "ShadingOverrideWeatherCheck" ) );
-		chkWxOverride->setToolTip( tr( "When off, the selected weather and time of day drive clouds, fog, and haze from plugin WTHR / .recx records. Turn on to override them with the Cloud Density and Fog Density sliders below." ) );
-		const bool initWxOverride = QSettings().value( QStringLiteral( "GLView/Shading/OverrideWeather" ), false ).toBool();
-		chkWxOverride->setChecked( initWxOverride );
-		rtLay->addWidget( chkWxOverride );
+		auto syncEnvVisibility = [this, envRowWidget, pop, shadeMenu]() {
+			const bool physSkyOn = ( ogl && ogl->property( "wwPhysicalSky" ).toBool() )
+				|| ( wwLookdevSky() && wwAtmoTier() > 0 );
+			const bool showEnv = !physSkyOn;
+			if ( envRowWidget->isVisibleTo( pop ) != showEnv ) {
+				envRowWidget->setVisible( showEnv );
+				pop->adjustSize();
+				if ( shadeMenu && shadeMenu->isVisible() )
+					shadeMenu->adjustSize();
+			}
+		};
+		if ( ogl ) {
+			struct WwPhysSkyWatch final : public QObject
+			{
+				std::function<void()> onChange;
+				WwPhysSkyWatch( QObject * parent, std::function<void()> cb ) : QObject( parent ), onChange( std::move( cb ) ) {}
+				bool eventFilter( QObject *, QEvent * ev ) override
+				{
+					if ( ev->type() == QEvent::DynamicPropertyChange ) {
+						const auto * de = static_cast<QDynamicPropertyChangeEvent *>( ev );
+						if ( de->propertyName() == "wwPhysicalSky" && onChange )
+							onChange();
+					}
+					return false;
+				}
+			};
+			ogl->installEventFilter( new WwPhysSkyWatch( pop, syncEnvVisibility ) );
+		}
 
 		auto * rtForm = new QFormLayout();
 		rtForm->setContentsMargins( 0, 0, 0, 0 );
@@ -26803,7 +26837,247 @@ void NifSkope::initDockWidgets()
 		rtForm->setFormAlignment( Qt::AlignLeft | Qt::AlignTop );
 		rtForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
 
-		// Wave 252A: Searchable Weather dropdown (loaded ESM/ESP plugins + .recx weathers), 1:1 PBRM combo style
+		// 2. Tonemapper
+		auto * cmbTonemap = new QComboBox( pop );
+		cmbTonemap->setObjectName( QStringLiteral( "ShadingTonemapCombo" ) );
+		cmbTonemap->addItem( tr( "GT7 (Physical)" ), int( WwViewGT7 ) );
+		cmbTonemap->addItem( tr( "ACES" ), int( WwViewACES ) );
+		cmbTonemap->addItem( tr( "AgX" ), int( WwViewAgX ) );
+		cmbTonemap->addItem( tr( "Khronos PBR Neutral" ), int( WwViewPbrNeutral ) );
+		cmbTonemap->addItem( tr( "Reinhard" ), int( WwViewReinhard ) );
+		cmbTonemap->addItem( tr( "Linear (None)" ), int( WwViewStandard ) );
+		cmbTonemap->addItem( tr( "FO4 Filmic (Vanilla)" ), int( WwViewVanilla ) );
+		cmbTonemap->setToolTip( tr( "HDR-to-display tone mapping operator. GT7 (Physical) is Polyphony Digital's Gran Turismo 7 ICtCp operator (250-nit SDR paper white), ACES is filmic and punchy, AgX keeps saturated emissives from skewing hue, Khronos PBR Neutral preserves base material colours, Reinhard is soft legacy compression, Linear clamps raw output, and FO4 Filmic matches vanilla Fallout 4." ) );
+		auto syncTonemapCombo = [cmbTonemap]() {
+			QSignalBlocker blk( cmbTonemap );
+			const int cur = wwSceneViewTransform();
+			const int idx = cmbTonemap->findData( cur );
+			cmbTonemap->setCurrentIndex( idx >= 0 ? idx : 0 );
+		};
+		syncTonemapCombo();
+		connect( cmbTonemap, qOverload<int>( &QComboBox::activated ), this, [this, cmbTonemap]( int idx ) {
+			const int vt = cmbTonemap->itemData( idx ).toInt();
+			wwSetSceneViewTransform( vt );
+			wwSceneSaveSettings();
+			if ( ogl )
+				ogl->update();
+		} );
+		rtForm->addRow( makeFormLabel( tr( "Tonemapper" ) ), cmbTonemap );
+
+		// 3. Exposure
+		auto * expRow = new QWidget( pop );
+		auto * expLay = new QHBoxLayout( expRow );
+		expLay->setContentsMargins( 0, 0, 0, 0 );
+		expLay->setSpacing( 6 );
+		auto * sldExposure = new QSlider( Qt::Horizontal, expRow );
+		sldExposure->setObjectName( QStringLiteral( "ShadingExposureSlider" ) );
+		sldExposure->setRange( -400, 400 );
+		sldExposure->setSingleStep( 10 );
+		sldExposure->setPageStep( 50 );
+		sldExposure->setToolTip( tr( "Exposure bias in EV (-4.0 to +4.0 EV)" ) );
+		auto * lblExposure = new QLabel( expRow );
+		lblExposure->setObjectName( QStringLiteral( "Muted" ) );
+		lblExposure->setFixedWidth( 48 );
+		lblExposure->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		auto * btnExpReset = new QToolButton( expRow );
+		btnExpReset->setObjectName( QStringLiteral( "ShadingExposureResetBtn" ) );
+		btnExpReset->setText( QStringLiteral( "0" ) );
+		btnExpReset->setFixedSize( 20, 20 );
+		btnExpReset->setToolTip( tr( "Reset Exposure to 0.0 EV" ) );
+		auto syncExposureSlider = [sldExposure, lblExposure]() {
+			QSignalBlocker blk( sldExposure );
+			const double ev = double( wwSceneExposureEV() );
+			sldExposure->setValue( int( std::lround( std::clamp( ev, -4.0, 4.0 ) * 100.0 ) ) );
+			lblExposure->setText( QString::asprintf( "%+.1f EV", ev ) );
+		};
+		syncExposureSlider();
+		connect( sldExposure, &QSlider::valueChanged, this, [this, lblExposure]( int v ) {
+			const double ev = double( v ) * 0.01;
+			lblExposure->setText( QString::asprintf( "%+.1f EV", ev ) );
+			wwSetSceneExposureEV( float( ev ) );
+			wwSceneSaveSettings();
+			if ( ogl )
+				ogl->update();
+		} );
+		connect( btnExpReset, &QToolButton::clicked, sldExposure, [sldExposure]() {
+			sldExposure->setValue( 0 );
+		} );
+		expLay->addWidget( sldExposure, 1 );
+		expLay->addWidget( lblExposure, 0 );
+		expLay->addWidget( btnExpReset, 0 );
+		rtForm->addRow( makeFormLabel( tr( "Exposure" ) ), expRow );
+
+		// 4. Coordinates on Earth (Default: Boston, MA, USA: 42.3601, -71.0589)
+		const QString kFlatEditQss = QStringLiteral(
+			"QLineEdit { background: #1c1e22; border: 1px solid #3c3f45; border-radius: 3px; "
+			"color: #e6e8eb; padding: 1px 4px; min-height: 22px; max-height: 22px; } "
+			"QLineEdit:focus { border-color: #528bff; }" );
+		const QString coordsTip = tr( "Coordinates on Earth (Default: Boston, MA, USA: 42.3601, -71.0589)" );
+		auto * coordsRow = new QWidget( pop );
+		coordsRow->setObjectName( QStringLiteral( "ShadingCoordsRow" ) );
+		coordsRow->setToolTip( coordsTip );
+		auto * coordsLay = new QHBoxLayout( coordsRow );
+		coordsLay->setContentsMargins( 0, 0, 0, 0 );
+		coordsLay->setSpacing( 4 );
+		auto * lblLat = new QLabel( tr( "Lat" ), coordsRow );
+		lblLat->setObjectName( QStringLiteral( "Muted" ) );
+		auto * edtLat = new QLineEdit( coordsRow );
+		edtLat->setObjectName( QStringLiteral( "ShadingLatEdit" ) );
+		edtLat->setStyleSheet( kFlatEditQss );
+		edtLat->setMinimumWidth( 0 );
+		edtLat->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		edtLat->setToolTip( coordsTip );
+		auto * latVal = new QDoubleValidator( -90.0, 90.0, 4, edtLat );
+		latVal->setNotation( QDoubleValidator::StandardNotation );
+		edtLat->setValidator( latVal );
+		auto * lblLon = new QLabel( tr( "Lon" ), coordsRow );
+		lblLon->setObjectName( QStringLiteral( "Muted" ) );
+		auto * edtLon = new QLineEdit( coordsRow );
+		edtLon->setObjectName( QStringLiteral( "ShadingLonEdit" ) );
+		edtLon->setStyleSheet( kFlatEditQss );
+		edtLon->setMinimumWidth( 0 );
+		edtLon->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		edtLon->setToolTip( coordsTip );
+		auto * lonVal = new QDoubleValidator( -180.0, 180.0, 4, edtLon );
+		lonVal->setNotation( QDoubleValidator::StandardNotation );
+		edtLon->setValidator( lonVal );
+		{
+			QSettings s;
+			const bool hasSavedCoords = s.contains( QStringLiteral( "GLView/Shading/SkyLat" ) )
+				|| s.contains( QStringLiteral( "GLView/Shading/SkyLon" ) );
+			const double initLat = std::clamp( s.value( QStringLiteral( "GLView/Shading/SkyLat" ), 42.3601 ).toDouble(), -90.0, 90.0 );
+			const double initLon = std::clamp( s.value( QStringLiteral( "GLView/Shading/SkyLon" ), -71.0589 ).toDouble(), -180.0, 180.0 );
+			edtLat->setText( QString::number( initLat, 'f', 4 ) );
+			edtLon->setText( QString::number( initLon, 'f', 4 ) );
+			if ( hasSavedCoords )
+				wwplace::setUserCoords( initLat, initLon );
+		}
+		auto applyCoords = [this, edtLat, edtLon]() {
+			bool okLat = false, okLon = false;
+			double lat = edtLat->text().trimmed().toDouble( &okLat );
+			double lon = edtLon->text().trimmed().toDouble( &okLon );
+			if ( !okLat ) lat = 42.3601;
+			if ( !okLon ) lon = -71.0589;
+			lat = std::clamp( lat, -90.0, 90.0 );
+			lon = std::clamp( lon, -180.0, 180.0 );
+			{
+				QSignalBlocker b1( edtLat ), b2( edtLon );
+				edtLat->setText( QString::number( lat, 'f', 4 ) );
+				edtLon->setText( QString::number( lon, 'f', 4 ) );
+			}
+			QSettings s;
+			s.setValue( QStringLiteral( "GLView/Shading/SkyLat" ), lat );
+			s.setValue( QStringLiteral( "GLView/Shading/SkyLon" ), lon );
+			wwplace::setUserCoords( lat, lon );
+			if ( ogl )
+				ogl->update();
+		};
+		connect( edtLat, &QLineEdit::editingFinished, this, applyCoords );
+		connect( edtLon, &QLineEdit::editingFinished, this, applyCoords );
+		coordsLay->addWidget( lblLat, 0 );
+		coordsLay->addWidget( edtLat, 1 );
+		coordsLay->addWidget( lblLon, 0 );
+		coordsLay->addWidget( edtLon, 1 );
+		auto * lblCoords = makeFormLabel( tr( "Coordinates" ) );
+		lblCoords->setToolTip( coordsTip );
+		rtForm->addRow( lblCoords, coordsRow );
+
+		// 5. Date (Day, Month, Year — Default: Fallout 4's 23 Oct 2287)
+		const QString dateTip = tr( "Calendar date for sun & moon ephemeris (Default: 23 Oct 2287)" );
+		auto * dateRow = new QWidget( pop );
+		dateRow->setObjectName( QStringLiteral( "ShadingDateRow" ) );
+		dateRow->setToolTip( dateTip );
+		auto * dateLay = new QHBoxLayout( dateRow );
+		dateLay->setContentsMargins( 0, 0, 0, 0 );
+		dateLay->setSpacing( 4 );
+		auto * edtDay = new QLineEdit( dateRow );
+		edtDay->setObjectName( QStringLiteral( "ShadingDayEdit" ) );
+		edtDay->setStyleSheet( kFlatEditQss );
+		edtDay->setFixedWidth( 34 );
+		edtDay->setAlignment( Qt::AlignCenter );
+		edtDay->setToolTip( tr( "Day of month (1-31)" ) );
+		edtDay->setValidator( new QIntValidator( 1, 31, edtDay ) );
+		auto * cmbMonth = new QComboBox( dateRow );
+		cmbMonth->setObjectName( QStringLiteral( "ShadingMonthCombo" ) );
+		cmbMonth->setMinimumWidth( 0 );
+		cmbMonth->setToolTip( tr( "Month" ) );
+		static const char * const kMonths[12] = {
+			"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+		};
+		for ( int m = 1; m <= 12; m++ )
+			cmbMonth->addItem( tr( kMonths[m - 1] ), m );
+		auto * edtYear = new QLineEdit( dateRow );
+		edtYear->setObjectName( QStringLiteral( "ShadingYearEdit" ) );
+		edtYear->setStyleSheet( kFlatEditQss );
+		edtYear->setFixedWidth( 50 );
+		edtYear->setAlignment( Qt::AlignCenter );
+		edtYear->setToolTip( tr( "Year (Default: 2287)" ) );
+		edtYear->setValidator( new QIntValidator( 1, 9999, edtYear ) );
+		{
+			static const int kDim[13] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+			QSettings s;
+			const bool hasSavedDate = s.contains( QStringLiteral( "GLView/Shading/SkyYear" ) )
+				|| s.contains( QStringLiteral( "GLView/Shading/SkyMonth" ) )
+				|| s.contains( QStringLiteral( "GLView/Shading/SkyDay" ) );
+			const int initYear = std::clamp( s.value( QStringLiteral( "GLView/Shading/SkyYear" ), 2287 ).toInt(), 1, 9999 );
+			const int initMonth = std::clamp( s.value( QStringLiteral( "GLView/Shading/SkyMonth" ), 10 ).toInt(), 1, 12 );
+			const int initDay = std::clamp( s.value( QStringLiteral( "GLView/Shading/SkyDay" ), 23 ).toInt(), 1, kDim[initMonth] );
+			edtDay->setText( QString::number( initDay ) );
+			cmbMonth->setCurrentIndex( initMonth - 1 );
+			edtYear->setText( QString::number( initYear ) );
+			if ( hasSavedDate )
+				wwplace::setUserDate( initYear, initMonth, initDay );
+		}
+		auto applyDate = [this, edtDay, cmbMonth, edtYear]() {
+			static const int kDim[13] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+			bool okDay = false, okYear = false;
+			const int month = std::clamp( cmbMonth->currentData().toInt(), 1, 12 );
+			int day = edtDay->text().trimmed().toInt( &okDay );
+			int year = edtYear->text().trimmed().toInt( &okYear );
+			if ( !okDay ) day = 23;
+			if ( !okYear ) year = 2287;
+			day = std::clamp( day, 1, kDim[month] );
+			year = std::clamp( year, 1, 9999 );
+			{
+				QSignalBlocker b1( edtDay ), b2( edtYear );
+				edtDay->setText( QString::number( day ) );
+				edtYear->setText( QString::number( year ) );
+			}
+			QSettings s;
+			s.setValue( QStringLiteral( "GLView/Shading/SkyYear" ), year );
+			s.setValue( QStringLiteral( "GLView/Shading/SkyMonth" ), month );
+			s.setValue( QStringLiteral( "GLView/Shading/SkyDay" ), day );
+			wwplace::setUserDate( year, month, day );
+			if ( ogl )
+				ogl->update();
+		};
+		connect( edtDay, &QLineEdit::editingFinished, this, applyDate );
+		connect( edtYear, &QLineEdit::editingFinished, this, applyDate );
+		connect( cmbMonth, qOverload<int>( &QComboBox::activated ), this, [applyDate]( int ) { applyDate(); } );
+		dateLay->addWidget( edtDay, 0 );
+		dateLay->addWidget( cmbMonth, 1 );
+		dateLay->addWidget( edtYear, 0 );
+		auto * lblDate = makeFormLabel( tr( "Date" ) );
+		lblDate->setToolTip( dateTip );
+		rtForm->addRow( lblDate, dateRow );
+
+		// 6. Time (renamed from Hour)
+		auto * hourRow = new QWidget( pop );
+		auto * hourLay = new QHBoxLayout( hourRow );
+		hourLay->setContentsMargins( 0, 0, 0, 0 );
+		hourLay->setSpacing( 6 );
+		auto * sldHour = new QSlider( Qt::Horizontal, hourRow );
+		sldHour->setRange( 0, 240 );
+		const double initHour = QSettings().value( QStringLiteral( "GLView/Shading/SkyHour" ), 12.0 ).toDouble();
+		sldHour->setValue( int( std::lround( std::clamp( initHour, 0.0, 24.0 ) * 10.0 ) ) );
+		auto * lblHour = new QLabel( QString::asprintf( "%04.1fh", initHour ), hourRow );
+		lblHour->setObjectName( QStringLiteral( "Muted" ) );
+		lblHour->setFixedWidth( 38 );
+		hourLay->addWidget( sldHour, 1 );
+		hourLay->addWidget( lblHour, 0 );
+		rtForm->addRow( makeFormLabel( tr( "Time" ) ), hourRow );
+
+		// 7. Weather dropdown (loaded ESM/ESP plugins + .recx weathers), 1:1 PBRM combo style
 		auto * weatherRow = new QWidget( pop );
 		auto * weatherRowLay = new QHBoxLayout( weatherRow );
 		weatherRowLay->setContentsMargins( 0, 0, 0, 0 );
@@ -26924,21 +27198,15 @@ void NifSkope::initDockWidgets()
 		} );
 		rtForm->addRow( makeFormLabel( tr( "Weather" ) ), weatherRow );
 
-		auto * hourRow = new QWidget( pop );
-		auto * hourLay = new QHBoxLayout( hourRow );
-		hourLay->setContentsMargins( 0, 0, 0, 0 );
-		hourLay->setSpacing( 6 );
-		auto * sldHour = new QSlider( Qt::Horizontal, hourRow );
-		sldHour->setRange( 0, 240 );
-		const double initHour = QSettings().value( QStringLiteral( "GLView/Shading/SkyHour" ), 12.0 ).toDouble();
-		sldHour->setValue( int( std::lround( std::clamp( initHour, 0.0, 24.0 ) * 10.0 ) ) );
-		auto * lblHour = new QLabel( QString::asprintf( "%04.1fh", initHour ), hourRow );
-		lblHour->setObjectName( QStringLiteral( "Muted" ) );
-		lblHour->setFixedWidth( 38 );
-		hourLay->addWidget( sldHour, 1 );
-		hourLay->addWidget( lblHour, 0 );
-		rtForm->addRow( makeFormLabel( tr( "Hour" ) ), hourRow );
+		// 8. Override Weather Settings checkbox (renamed from Override Weather Sliders)
+		auto * chkWxOverride = new QCheckBox( tr( "Override Weather Settings" ), pop );
+		chkWxOverride->setObjectName( QStringLiteral( "ShadingOverrideWeatherCheck" ) );
+		chkWxOverride->setToolTip( tr( "When off, the selected weather and time of day drive clouds, fog, and haze from plugin WTHR / .recx records. Turn on to override them with the Cloud Density and Fog Density sliders below." ) );
+		const bool initWxOverride = QSettings().value( QStringLiteral( "GLView/Shading/OverrideWeather" ), false ).toBool();
+		chkWxOverride->setChecked( initWxOverride );
+		rtForm->addRow( chkWxOverride );
 
+		// 9. Cloud Density slider
 		auto * cloudRow = new QWidget( pop );
 		auto * cloudLay = new QHBoxLayout( cloudRow );
 		cloudLay->setContentsMargins( 0, 0, 0, 0 );
@@ -26954,6 +27222,7 @@ void NifSkope::initDockWidgets()
 		cloudLay->addWidget( lblCloud, 0 );
 		rtForm->addRow( makeFormLabel( tr( "Cloud Density" ) ), cloudRow );
 
+		// 10. Fog Density slider
 		auto * fogRow = new QWidget( pop );
 		auto * fogLay = new QHBoxLayout( fogRow );
 		fogLay->setContentsMargins( 0, 0, 0, 0 );
@@ -26969,97 +27238,14 @@ void NifSkope::initDockWidgets()
 		fogLay->addWidget( lblFog, 0 );
 		rtForm->addRow( makeFormLabel( tr( "Fog Density" ) ), fogRow );
 
-		// Wave 236C: Tonemapper & Exposure moved from Scene window into Shading popover
-		auto * cmbTonemap = new QComboBox( pop );
-		cmbTonemap->setObjectName( QStringLiteral( "ShadingTonemapCombo" ) );
-		cmbTonemap->addItem( tr( "GT7 (Physical)" ), int( WwViewGT7 ) );
-		cmbTonemap->addItem( tr( "ACES" ), int( WwViewACES ) );
-		cmbTonemap->addItem( tr( "AgX" ), int( WwViewAgX ) );
-		cmbTonemap->addItem( tr( "Khronos PBR Neutral" ), int( WwViewPbrNeutral ) );
-		cmbTonemap->addItem( tr( "Reinhard" ), int( WwViewReinhard ) );
-		cmbTonemap->addItem( tr( "Linear (None)" ), int( WwViewStandard ) );
-		cmbTonemap->addItem( tr( "FO4 Filmic (Vanilla)" ), int( WwViewVanilla ) );
-		cmbTonemap->setToolTip( tr( "HDR-to-display tone mapping operator. GT7 (Physical) is Polyphony Digital's Gran Turismo 7 ICtCp operator (250-nit SDR paper white), ACES is filmic and punchy, AgX keeps saturated emissives from skewing hue, Khronos PBR Neutral preserves base material colours, Reinhard is soft legacy compression, Linear clamps raw output, and FO4 Filmic matches vanilla Fallout 4." ) );
-		auto syncTonemapCombo = [cmbTonemap]() {
-			QSignalBlocker blk( cmbTonemap );
-			const int cur = wwSceneViewTransform();
-			const int idx = cmbTonemap->findData( cur );
-			cmbTonemap->setCurrentIndex( idx >= 0 ? idx : 0 );
-		};
-		syncTonemapCombo();
-		connect( cmbTonemap, qOverload<int>( &QComboBox::activated ), this, [this, cmbTonemap]( int idx ) {
-			const int vt = cmbTonemap->itemData( idx ).toInt();
-			wwSetSceneViewTransform( vt );
-			wwSceneSaveSettings();
-			if ( ogl )
-				ogl->update();
-		} );
-		rtForm->addRow( makeFormLabel( tr( "Tonemapper" ) ), cmbTonemap );
-
-		auto * expRow = new QWidget( pop );
-		auto * expLay = new QHBoxLayout( expRow );
-		expLay->setContentsMargins( 0, 0, 0, 0 );
-		expLay->setSpacing( 6 );
-		auto * sldExposure = new QSlider( Qt::Horizontal, expRow );
-		sldExposure->setObjectName( QStringLiteral( "ShadingExposureSlider" ) );
-		sldExposure->setRange( -400, 400 );
-		sldExposure->setSingleStep( 10 );
-		sldExposure->setPageStep( 50 );
-		sldExposure->setToolTip( tr( "Exposure bias in EV (-4.0 to +4.0 EV)" ) );
-		auto * lblExposure = new QLabel( expRow );
-		lblExposure->setObjectName( QStringLiteral( "Muted" ) );
-		lblExposure->setFixedWidth( 48 );
-		lblExposure->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
-		auto * btnExpReset = new QToolButton( expRow );
-		btnExpReset->setObjectName( QStringLiteral( "ShadingExposureResetBtn" ) );
-		btnExpReset->setText( QStringLiteral( "0" ) );
-		btnExpReset->setFixedSize( 20, 20 );
-		btnExpReset->setToolTip( tr( "Reset Exposure to 0.0 EV" ) );
-		auto syncExposureSlider = [sldExposure, lblExposure]() {
-			QSignalBlocker blk( sldExposure );
-			const double ev = double( wwSceneExposureEV() );
-			sldExposure->setValue( int( std::lround( std::clamp( ev, -4.0, 4.0 ) * 100.0 ) ) );
-			lblExposure->setText( QString::asprintf( "%+.1f EV", ev ) );
-		};
-		syncExposureSlider();
-		connect( sldExposure, &QSlider::valueChanged, this, [this, lblExposure]( int v ) {
-			const double ev = double( v ) * 0.01;
-			lblExposure->setText( QString::asprintf( "%+.1f EV", ev ) );
-			wwSetSceneExposureEV( float( ev ) );
-			wwSceneSaveSettings();
-			if ( ogl )
-				ogl->update();
-		} );
-		connect( btnExpReset, &QToolButton::clicked, sldExposure, [sldExposure]() {
-			sldExposure->setValue( 0 );
-		} );
-		expLay->addWidget( sldExposure, 1 );
-		expLay->addWidget( lblExposure, 0 );
-		expLay->addWidget( btnExpReset, 0 );
-		rtForm->addRow( makeFormLabel( tr( "Exposure" ) ), expRow );
-
-		connect( shadeMenu, &QMenu::aboutToShow, pop, [pop, syncTonemapCombo, syncExposureSlider]() {
+		connect( shadeMenu, &QMenu::aboutToShow, pop, [pop, syncEnvVisibility, syncTonemapCombo, syncExposureSlider]() {
+			syncEnvVisibility();
 			syncTonemapCombo();
 			syncExposureSlider();
 			pop->adjustSize();
 		} );
 
 		rtLay->addLayout( rtForm );
-
-		auto * btnSceneSettings = new QPushButton( tr( "Scene Graphics Settings..." ), pop );
-		btnSceneSettings->setObjectName( QStringLiteral( "ShadingSceneSettingsBtn" ) );
-		btnSceneSettings->setToolTip( tr( "Open the Scene window to configure Physical Sky, Clouds, Shadows, AO, GI, Fog, Bloom, and TAA." ) );
-		connect( btnSceneSettings, &QPushButton::clicked, this, [this, shadeMenu]() {
-			if ( shadeMenu ) shadeMenu->close();
-			if ( auto * sceneBtn = findChild<QToolButton *>( QStringLiteral( "ViewportSceneButton" ) ) ) {
-				QTimer::singleShot( 0, sceneBtn, [sceneBtn]() { sceneBtn->showMenu(); } );
-			} else if ( QWidget * w = wwSceneWindowEnsure( this ) ) {
-				w->show();
-				w->raise();
-				w->activateWindow();
-			}
-		} );
-		rtLay->addWidget( btnSceneSettings );
 
 		// --- Card 4: Path Traced ---
 		auto * ptLay = makeCard( tr( "Path Traced" ) );
@@ -27212,6 +27398,7 @@ void NifSkope::initDockWidgets()
 				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );
 				ogl->setProperty( "wwPhysicalSky", s.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
+				syncEnvVisibility();
 				ogl->setProperty( "wwOverrideWeather", initWxOverride );
 				ogl->setProperty( "wwSkyHour", initHour );
 				ogl->setProperty( "wwCloudDensity", initCloud );
@@ -32738,6 +32925,7 @@ void NifSkope::showEvent( QShowEvent * e )
 								btn = qobject_cast<QAbstractButton *>( menu->parentWidget() );
 							if ( btn && !menu->property( "wwBarWeld" ).toBool() ) {
 								QWidget * bridge = nullptr;
+								QWidget * tabBridge = nullptr;
 								if ( !menu->property( "wwWeldBridgePtr" ).isValid() && !menu->property( "wwSeamlessWeld" ).toBool() ) {
 									menu->setProperty( "wwSeamlessWeld", true );
 									bridge = new QWidget( menu );
@@ -32746,7 +32934,18 @@ void NifSkope::showEvent( QShowEvent * e )
 									bridge->setStyleSheet( QStringLiteral( "background: %1; border: none;" ).arg( wwSkinColor( "bgMenu" ) ) );
 									bridge->hide();
 									menu->setProperty( "wwWeldBridgePtr", QVariant::fromValue<QObject *>( bridge ) );
-									QObject::connect( menu, &QMenu::aboutToHide, btn, [btn, menu, bridge]() {
+									if ( QWidget * barParent = btn->parentWidget() ) {
+										tabBridge = new QWidget( barParent );
+										tabBridge->setObjectName( QStringLiteral( "MenuWeldTabBridge" ) );
+										tabBridge->setAttribute( Qt::WA_TransparentForMouseEvents, true );
+										tabBridge->setStyleSheet( QStringLiteral(
+											"background: %1; border-left: 1px solid #444850; border-right: 1px solid #444850; "
+											"border-top: none; border-bottom: none;" ).arg( wwSkinColor( "bgMenu" ) ) );
+										tabBridge->hide();
+										menu->setProperty( "wwWeldTabBridgePtr", QVariant::fromValue<QObject *>( tabBridge ) );
+									}
+									QPointer<QWidget> tabBridgeGuard( tabBridge );
+									QObject::connect( menu, &QMenu::aboutToHide, btn, [btn, menu, bridge, tabBridgeGuard]() {
 										btn->setProperty( "menuOpen", false );
 										btn->setProperty( "menuOpenUp", false );
 										btn->style()->unpolish( btn );
@@ -32757,9 +32956,13 @@ void NifSkope::showEvent( QShowEvent * e )
 										menu->setProperty( "barMenuRight", false );
 										menu->setProperty( "barMenuUpRight", false );
 										bridge->hide();
+										if ( tabBridgeGuard )
+											tabBridgeGuard->hide();
 									} );
 								} else if ( menu->property( "wwWeldBridgePtr" ).isValid() ) {
 									bridge = qobject_cast<QWidget *>( menu->property( "wwWeldBridgePtr" ).value<QObject *>() );
+									if ( menu->property( "wwWeldTabBridgePtr" ).isValid() )
+										tabBridge = qobject_cast<QWidget *>( menu->property( "wwWeldTabBridgePtr" ).value<QObject *>() );
 								}
 								if ( bridge ) {
 									const QPoint btnTL = btn->mapToGlobal( QPoint( 0, 0 ) );
@@ -32769,8 +32972,13 @@ void NifSkope::showEvent( QShowEvent * e )
 									const int menuH = menu->height();
 									const bool alignRight = menu->property( "wwAlignRight" ).toBool();
 									const bool opensUp = ( menu->y() + menuH <= btnTop + 6 );
+									QWidget * barParent = btn->parentWidget();
+									const int barTop = qobject_cast<QToolBar *>( barParent )
+										? barParent->mapToGlobal( QPoint( 0, 0 ) ).y()
+										: ( btnTop - 3 );
+									const int upAnchorY = std::min( btnTop, barTop );
 									int wantX = alignRight ? ( btnTL.x() + btn->width() - menuW ) : btnTL.x();
-									int wantY = opensUp ? ( btnTop - menuH + 1 ) : ( btnBot - 1 );
+									int wantY = opensUp ? ( upAnchorY - menuH ) : ( btnBot - 1 );
 									if ( alignRight ) {
 										QScreen * scr = QApplication::screenAt( btnTL );
 										if ( !scr )
@@ -32810,6 +33018,18 @@ void NifSkope::showEvent( QShowEvent * e )
 										bridge->setGeometry( bx, menuH - 1, bw, 1 );
 										bridge->show();
 										bridge->raise();
+										if ( tabBridge && barParent ) {
+											const int gapTop = wantY + menuH;
+											const int gapH = ( btnTop + 1 ) - gapTop;
+											if ( gapH > 0 ) {
+												const QPoint localTL = barParent->mapFromGlobal( QPoint( btnTL.x(), gapTop ) );
+												tabBridge->setGeometry( localTL.x(), localTL.y(), btn->width(), gapH );
+												tabBridge->show();
+												tabBridge->raise();
+											} else {
+												tabBridge->hide();
+											}
+										}
 										menu->update();
 									} else {
 										const bool wantDown = !alignRight;
@@ -32834,6 +33054,8 @@ void NifSkope::showEvent( QShowEvent * e )
 										bridge->setGeometry( bx, 0, bw, 1 );
 										bridge->show();
 										bridge->raise();
+										if ( tabBridge )
+											tabBridge->hide();
 										menu->update();
 									}
 								}

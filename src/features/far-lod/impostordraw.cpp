@@ -1505,6 +1505,20 @@ static bool nativeSheetTwin( const ImpostorSheet & sheet, int layer, WwVkPresent
 	return true;
 }
 
+} // namespace
+
+std::uintptr_t ImpostorDraw::nativeAlbedoTwinKey( const ImpostorCardSet & set )
+{
+	if ( !set.ok )
+		return 0;
+	WwVkPresent::FarCardTex tex;
+	if ( !nativeSheetTwin( set.colour, set.layer, tex ) )
+		return 0;
+	return tex.twinKey;
+}
+
+namespace {
+
 struct FarCardsOff
 {
 	int vsCardBase = -1, vsFrameTableBase = -1, vsCardOrtho = -1, vsCardEyeModel = -1, vsModelViewMatrix = -1, vsUseDepthOffset = -1;
@@ -1833,6 +1847,11 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 	for ( int k = 0; k < 3; k++ ) {
 		fogView[k] = vt.rotation( k, 2 ) / sc;
 		fogView[3] -= vt.rotation( k, 2 ) * vt.translation[k] / sc;
+	}
+	if ( !( haveLn && ln.cellInterior ) ) {
+		float gzFrame = 0.0f, gxyFrame[2] = { 0.0f, 0.0f }, ghFrame = 0.0f;
+		wwLookdevGroundFrame( scene, gzFrame, gxyFrame, ghFrame );
+		fogView[3] -= gzFrame;
 	}
 	const float fogDistScale = 1.0f / sc;
 

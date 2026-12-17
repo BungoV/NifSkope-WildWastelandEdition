@@ -1168,7 +1168,6 @@ float4 wwVolAirSky(float3 dirView)
         float lenArg2 = 10000000.0f;
         float sArg4 = s;
         gD = wwAirGroundRay(p0Arg2, dirVArg2, lenArg2, sArg4);
-        groundEnd = z0 > gD.x;
     }
     bool cond19 = (volAirFlags & 131072) != 0;
     bool curvePick;
@@ -1186,12 +1185,13 @@ float4 wwVolAirSky(float3 dirView)
     float Tt;
     if (groundEnd)
     {
-        dEnd = far + min((z0 - gD.x) / (-s), 10000000.0f);
+        float zHi = max(z0, gD.x);
+        dEnd = far + min((zHi - gD.x) / (-s), 10000000.0f);
         float loArg9 = gD.x;
-        float hiArg9 = z0;
+        float hiArg9 = zHi;
         float4 groundArg9 = gD;
         float tau = (volAirMed.x * wwAirCol(loArg9, hiArg9, groundArg9)) / (-s);
-        if (curve)
+        if (curve && (z0 > gD.x))
         {
             float4 medArg5 = volAirMed;
             float4 groundArg8 = gD;

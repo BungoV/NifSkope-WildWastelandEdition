@@ -11230,7 +11230,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 	// lane VKSHADOW8: an alpha-tested draw is a mesh draw, and every mesh it draws carries its uvs
 	bool alphas = false;
 	for ( const CsmDraw & D : t.d ) {
-		if ( !D.atTex && !D.atDirectTex )
+		if ( !D.atTex && !D.atDirectTex && !D.atFarTwinKey )
 			continue;
 		alphas = true;
 		if ( !D.mesh || D.remap )
@@ -11245,7 +11245,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 		if ( !D.sway )
 			continue;
 		nSway++;
-		if ( !D.mesh || D.remap || D.atTex || D.atDirectTex )
+		if ( !D.mesh || D.remap || D.atTex || D.atDirectTex || D.atFarTwinKey )
 			return refuse( "a sway draw that is not a plain mesh draw" );
 		for ( std::uint32_t k = D.first; k < D.first + D.n; k++ )
 			if ( !t.meshes[t.mdraws[4 * std::size_t( k )]].wind )
@@ -11285,7 +11285,8 @@ bool csmRun( const CsmRun & t, std::string & why )
 			return refuse( "the alpha maps' twins: " + w );
 		std::map<std::uint64_t, VkDescriptorSet> sets;
 		for ( std::size_t k = 0; k < t.d.size(); k++ ) {
-			const std::uint64_t keyId = t.d[k].atDirectTex ? ( t.d[k].atDirectTex | ( 1ull << 63 ) ) : std::uint64_t( t.d[k].atTex );
+			const std::uint64_t keyId = t.d[k].atFarTwinKey ? ( std::uint64_t( t.d[k].atFarTwinKey ) | ( 1ull << 62 ) )
+				: t.d[k].atDirectTex ? ( t.d[k].atDirectTex | ( 1ull << 63 ) ) : std::uint64_t( t.d[k].atTex );
 			if ( !keyId )
 				continue;
 			auto it = sets.find( keyId );
@@ -11294,7 +11295,13 @@ bool csmRun( const CsmRun & t, std::string & why )
 					return refuse( "more than " + std::to_string( kCsmAtSets ) + " alpha maps in one run" );
 				VkImageView iv = VK_NULL_HANDLE;
 				VkSampler sm = VK_NULL_HANDLE;
-				if ( t.d[k].atDirectTex ) {
+				if ( t.d[k].atFarTwinKey ) {
+					const Shared * fsh = farTwinFind( t.d[k].atFarTwinKey );
+					iv = fsh ? fsh->view : VK_NULL_HANDLE;
+					sm = directTexSamplerOf( 3 );
+					if ( !iv || !sm )
+						return refuse( "native far-twin alpha caster map missing" );
+				} else if ( t.d[k].atDirectTex ) {
 					iv = directTexViewOf( t.d[k].atDirectTex );
 					sm = directTexSamplerOf( 3 );
 					if ( !iv || !sm )

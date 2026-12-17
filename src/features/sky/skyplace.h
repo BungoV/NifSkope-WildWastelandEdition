@@ -277,6 +277,79 @@ inline bool placeFromKeys( bool haveLat, double lat, bool haveLon, double lon, b
 	return true;
 }
 
+/*! Live user overrides for Earth coordinates & calendar date (from the Viewport Shading popover).
+ *  Appended as inline helpers without altering Place / World / Resolved layouts. */
+struct UserOverride
+{
+	bool hasCoords = false;
+	double latDeg = kBostonLat;
+	double lonDeg = kBostonLon;
+	bool hasDate = false;
+	int year = 2287;
+	int month = 10;
+	int day = 23;
+	std::uint64_t gen = 0;
+};
+
+inline UserOverride & userOverride()
+{
+	static UserOverride u;
+	return u;
+}
+
+inline std::uint64_t userOverrideGen()
+{
+	return userOverride().gen;
+}
+
+inline void setUserCoords( double latDeg, double lonDeg )
+{
+	UserOverride & u = userOverride();
+	const double lat = std::isfinite( latDeg ) ? ( latDeg < -90.0 ? -90.0 : ( latDeg > 90.0 ? 90.0 : latDeg ) ) : kBostonLat;
+	const double lon = std::isfinite( lonDeg ) ? ( lonDeg < -180.0 ? -180.0 : ( lonDeg > 180.0 ? 180.0 : lonDeg ) ) : kBostonLon;
+	if ( u.hasCoords && u.latDeg == lat && u.lonDeg == lon )
+		return;
+	u.hasCoords = true;
+	u.latDeg = lat;
+	u.lonDeg = lon;
+	u.gen++;
+}
+
+inline void setUserDate( int year, int month, int day )
+{
+	static const int dim[13] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	const int y = year < 1 ? 1 : ( year > 9999 ? 9999 : year );
+	const int m = month < 1 ? 1 : ( month > 12 ? 12 : month );
+	const int d = day < 1 ? 1 : ( day > dim[m] ? dim[m] : day );
+	UserOverride & u = userOverride();
+	if ( u.hasDate && u.year == y && u.month == m && u.day == d )
+		return;
+	u.hasDate = true;
+	u.year = y;
+	u.month = m;
+	u.day = d;
+	u.gen++;
+}
+
+inline Place effectivePlace( const Place & base )
+{
+	const UserOverride & u = userOverride();
+	if ( !u.hasCoords && !u.hasDate )
+		return base;
+	Place p = base;
+	if ( u.hasCoords ) {
+		p.latDeg = u.latDeg;
+		p.lonDeg = u.lonDeg;
+		p.tzHours = NAN;	// local mean time at the chosen longitude
+	}
+	if ( u.hasDate ) {
+		p.startYear = u.year;
+		p.startMonth = u.month;
+		p.startDay = u.day;
+	}
+	return p;
+}
+
 }	// namespace wwplace
 
 #endif // SKYPLACE_H

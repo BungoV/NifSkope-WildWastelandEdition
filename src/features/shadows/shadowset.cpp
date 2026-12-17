@@ -1815,13 +1815,14 @@ namespace {
  * worldspace, else Boston); lat and the clock's zone ride out beside the longitude */
 wwephem::Date ephemDate( double hour, double gameDay, double & lon, double * lat = nullptr, double * tz = nullptr )
 {
-	const wwplace::Place & p = wwSkyPlaceNow();
+	const wwplace::Place p = wwplace::effectivePlace( wwSkyPlaceNow() );
 	lon = p.lonDeg;
 	if ( lat )
 		*lat = p.latDeg;
 	if ( tz )
 		*tz = p.tzHours;
-	wwephem::Date d = wwephem::dateFromGameDay( gameDay, hour, p.startYear, p.startMonth, p.startDay );
+	const double effGameDay = wwplace::userOverride().hasDate ? 0.0 : gameDay;
+	wwephem::Date d = wwephem::dateFromGameDay( effGameDay, hour, p.startYear, p.startMonth, p.startDay );
 	if ( wwEnvStr( "WW_SKY_EPHEM_RED" ) == QLatin1String( "june" ) ) {
 		d.month = 6;
 		d.day = 21;
@@ -1849,10 +1850,16 @@ static double sunPathRealRaw( double hour, double gameDay, double out[3] )
 		return b.elevDeg;
 	}
 	// the game starts on 23 October (day 296 of the year); solar time = the game hour
-	const double n = std::fmod( 296.0 + std::floor( std::max( gameDay, 0.0 ) ), 365.0 ) + 1.0;
+	const wwplace::Place p = wwplace::effectivePlace( wwSkyPlaceNow() );
+	double n = std::fmod( 296.0 + std::floor( std::max( gameDay, 0.0 ) ), 365.0 ) + 1.0;
+	if ( wwplace::userOverride().hasDate ) {
+		static const int doyOff[13] = { 0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+		const int m = std::clamp( p.startMonth, 1, 12 );
+		n = double( doyOff[m] + std::clamp( p.startDay, 1, 31 ) );
+	}
 	const double decl = 23.44 * kDeg * std::sin( 2.0 * kPi * ( 284.0 + n ) / 365.0 );
 	const double H = ( hour - 12.0 ) * 15.0 * kDeg;
-	const double phi = wwSkyPlaceNow().latDeg * kDeg;	// lane INTSKY1: the place's latitude (kLatitude = Boston, the default)
+	const double phi = p.latDeg * kDeg;	// lane INTSKY1: the place's latitude (kLatitude = Boston, the default)
 	out[0] = -std::cos( decl ) * std::sin( H );
 	out[1] = std::cos( phi ) * std::sin( decl ) - std::sin( phi ) * std::cos( decl ) * std::cos( H );
 	out[2] = std::sin( phi ) * std::sin( decl ) + std::cos( phi ) * std::cos( decl ) * std::cos( H );
@@ -1870,7 +1877,7 @@ namespace {
 struct SunClock
 {
 	double gameRise = -1.0, gameSet = -1.0;
-	double key[4] = { -1e9, 0.0, 0.0, 0.0 };	// the day, the place and the reds the real crossings were found for
+	double key[5] = { -1e9, 0.0, 0.0, 0.0, 0.0 };	// the day, the place, the reds, and the calendar date the real crossings were found for
 	double realRise = -1.0, realSet = -1.0;
 	double lastIn = -1.0, lastOut = -1.0, lastElev = 0.0;
 	bool lastOn = false;
@@ -1889,11 +1896,12 @@ double sunClockHour( double hour, double gameDay )
 	if ( ss().sunPin || c.gameRise < 0.0 || !( c.gameSet > c.gameRise )
 		|| wwEnvStr( "WW_SUNPATH_RED" ).trimmed() == QLatin1String( "realclock" ) )
 		return hour;
-	const wwplace::Place & p = wwSkyPlaceNow();
-	const double key[4] = { std::floor( gameDay ), p.latDeg, p.lonDeg, ( wwLookOn( WwLook::Ephemeris ) ? 1.0 : 0.0 )
-		+ ( wwEnvStr( "WW_SKY_EPHEM_RED" ) == QLatin1String( "june" ) ? 2.0 : 0.0 ) };
-	if ( !std::equal( key, key + 4, c.key ) ) {
-		std::copy( key, key + 4, c.key );
+	const wwplace::Place p = wwplace::effectivePlace( wwSkyPlaceNow() );
+	const double key[5] = { std::floor( gameDay ), p.latDeg, p.lonDeg, ( wwLookOn( WwLook::Ephemeris ) ? 1.0 : 0.0 )
+		+ ( wwEnvStr( "WW_SKY_EPHEM_RED" ) == QLatin1String( "june" ) ? 2.0 : 0.0 ),
+		double( p.startYear * 10000 + p.startMonth * 100 + p.startDay ) };
+	if ( !std::equal( key, key + 5, c.key ) ) {
+		std::copy( key, key + 5, c.key );
 		c.realRise = c.realSet = -1.0;
 		double o[3], prev = sunPathRealRaw( 0.0, gameDay, o );
 		for ( int i = 1; i <= 240; i++ ) {

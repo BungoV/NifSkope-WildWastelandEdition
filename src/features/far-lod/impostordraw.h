@@ -260,6 +260,9 @@ bool instancedOn( Scene * scene );
 bool drawCardsInstanced( Scene * scene, const QVector< InstCard > & cards, const Options & opt,
 						quint64 tableKey, InstStats * stats );
 
+//! Wave 254: ensure & return the native Vulkan farTwinNative key for `set.colour` (alpha-tested CSM casters).
+std::uintptr_t nativeAlbedoTwinKey( const ImpostorCardSet & set );
+
 //! The slider's two ends, in depth-search steps (lane IMPOSTORDEPTH2).
 constexpr int kCrispSearchSteps  = 0;
 constexpr int kSmoothSearchSteps = 16;

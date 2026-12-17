@@ -295,9 +295,11 @@ bool wwCellFogBloomRun( Scene * scene, unsigned hdrFbo, unsigned ds, int W, int 
 			float camZw = 0.0f;
 			for ( int j = 0; j < 3; j++ )
 				camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
+			float gzFrame = 0.0f, gxyFrame[2] = { 0.0f, 0.0f }, ghFrame = 0.0f;
+			wwLookdevGroundFrame( scene, gzFrame, gxyFrame, ghFrame );
 			pk.i1( "fogOn", 1 );
 			pk.f4v( "fogK", &fog.K[0][0], 6 );
-			pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw );
+			pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw - gzFrame );
 			pk.f1( "fogDistScale", 1.0f / sc );
 			pk.f1( "fogUnit", 1.0f );
 		}

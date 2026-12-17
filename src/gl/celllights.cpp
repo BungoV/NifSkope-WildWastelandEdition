@@ -747,17 +747,21 @@ int wwCellFarDotsDraw( Scene * scene )
 			const bool directMode = !wwCellHdrActive();
 			const bool physUnits = !directMode && wwPhysSkyOn();
 			const float nightK = lodhNightFactor();
-			constexpr float kLodhBulb = 14.0f;
-			constexpr float kArea = 6.283185482025146484375f * kLodhBulb * kLodhBulb;
+			// Wave 254: per-light physical bulb radius tiers (world units: small fixture, standard lamp, streetlamp, large beacon/hero)
+			static constexpr int kBulbTiers = 4;
+			static constexpr float kTierBulb[kBulbTiers] = { 4.5f, 8.5f, 13.5f, 21.0f };
 			const auto & src = *itLodh;
-			std::vector<float> pos, I;
-			pos.reserve( src.size() * 3u );
-			I.reserve( src.size() * 3u );
+			std::vector<float> tierPos[kBulbTiers], tierI[kBulbTiers];
 			for ( const LodhLightDot & dot : src ) {
 				const float nightMul = ( dot.flags & 1u ) ? nightK : 1.0f;
 				if ( nightMul <= 0.001f )
 					continue;
 				const bool isHero = ( dot.flags & 4u ) != 0u;
+				const int tier = ( isHero || dot.radius >= 512.0f ) ? 3
+					: ( dot.radius >= 256.0f ) ? 2
+					: ( dot.radius >= 128.0f ) ? 1 : 0;
+				const float bulb = kTierBulb[tier];
+				const float area = 6.283185482025146484375f * bulb * bulb;
 				const float heroBoost = isHero ? 1.8f : 1.0f;
 				const float radScale = std::clamp( std::sqrt( std::max( dot.radius, 32.0f ) / 256.0f ), 0.65f, 1.8f );
 				const float inten = std::clamp( dot.intensity, 0.25f, 3.0f );
@@ -767,15 +771,18 @@ int wwCellFarDotsDraw( Scene * scene )
 				const float cr = std::pow( std::max( float( dot.rgb[0] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
 				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
 				const float cb = std::pow( std::max( float( dot.rgb[2] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
-				const float gain = peak * kArea;
-				pos.push_back( dot.pos[0] );
-				pos.push_back( dot.pos[1] );
-				pos.push_back( dot.pos[2] );
-				I.push_back( cr * gain );
-				I.push_back( cg * gain );
-				I.push_back( cb * gain );
+				const float gain = peak * area;
+				tierPos[tier].push_back( dot.pos[0] );
+				tierPos[tier].push_back( dot.pos[1] );
+				tierPos[tier].push_back( dot.pos[2] );
+				tierI[tier].push_back( cr * gain );
+				tierI[tier].push_back( cg * gain );
+				tierI[tier].push_back( cb * gain );
 			}
-			if ( pos.empty() ) {
+			int totalDots = 0;
+			for ( int ti = 0; ti < kBulbTiers; ti++ )
+				totalDots += int( tierPos[ti].size() / 3u );
+			if ( totalDots == 0 ) {
 				s.dotsLast = 0;
 				return 0;
 			}
@@ -804,35 +811,42 @@ int wwCellFarDotsDraw( Scene * scene )
 				t.red = 0;
 			}
 			t.vp[0] = 0; t.vp[1] = 0; t.vp[2] = t.w; t.vp[3] = t.h;
-			t.n = int( pos.size() / 3u );
-			t.pos = pos.data();
-			t.value = I.data();
 			std::memcpy( t.dotRow, row, sizeof( t.dotRow ) );
 			std::memcpy( t.dotProj, &pm[0][0], sizeof( t.dotProj ) );
 			std::memcpy( t.dotCam, cam, sizeof( t.dotCam ) );
 			t.dotBand[0] = 0.0f;
 			t.dotBand[1] = 1.0f;
 			t.dotFocal = pm[1][1] * 0.5f * float( t.h );
-			t.dotBulb = kLodhBulb;
 			t.dotRed = 1;
 			static const int kType[5] = { 1, 2, 0, 1, 0 };
 			for ( int k = 0; k < 5; k++ )
 				t.tex[k].type = kType[k];
+			int drawnTotal = 0;
 			std::string why;
-			const bool ok = WwVkPresent::farDotsRun( t, why );
+			for ( int ti = 0; ti < kBulbTiers; ti++ ) {
+				const int tn = int( tierPos[ti].size() / 3u );
+				if ( tn <= 0 )
+					continue;
+				t.n = tn;
+				t.pos = tierPos[ti].data();
+				t.value = tierI[ti].data();
+				t.dotBulb = kTierBulb[ti];
+				if ( WwVkPresent::farDotsRun( t, why ) )
+					drawnTotal += tn;
+			}
 			{
-				static int sLastN = -1, sLastOk = -1;
-				if ( sLastN != t.n || sLastOk != ( ok ? 1 : 0 ) ) {
-					sLastN = t.n; sLastOk = ok ? 1 : 0;
-					std::fprintf( stderr, "far dots lodh: drawn=%d ok=%d direct=%d phys=%d night=%.2f why='%s'\n",
-						t.n, ok ? 1 : 0, directMode ? 1 : 0, physUnits ? 1 : 0, double( nightK ), why.c_str() );
+				static int sLastN = -1;
+				if ( sLastN != drawnTotal ) {
+					sLastN = drawnTotal;
+					std::fprintf( stderr, "far dots lodh: drawn=%d/%d (tiers=%d,%d,%d,%d) direct=%d phys=%d night=%.2f why='%s'\n",
+						drawnTotal, totalDots,
+						int( tierPos[0].size() / 3u ), int( tierPos[1].size() / 3u ),
+						int( tierPos[2].size() / 3u ), int( tierPos[3].size() / 3u ),
+						directMode ? 1 : 0, physUnits ? 1 : 0, double( nightK ), why.c_str() );
 				}
 			}
-			if ( ok ) {
-				s.dotsLast = t.n;
-				return t.n;
-			}
-			return 0;
+			s.dotsLast = drawnTotal;
+			return drawnTotal;
 		}
 	}
 
