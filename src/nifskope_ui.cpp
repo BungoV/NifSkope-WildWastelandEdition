@@ -30940,9 +30940,12 @@ void NifSkope::restoreUi()
 			ui->tView->setFixedHeight( 18 );
 			ui->tView->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 			ui->tView->setStyleSheet( inlineToolbarQss );
+			const QString vpTitleBtnQss = QString( titleToolBtnQss )
+				.replace( QStringLiteral( "min-height: 20px; max-height: 20px;" ),
+				          QStringLiteral( "min-height: 16px; max-height: 16px;" ) );
 			for ( QToolButton * btn : ui->tView->findChildren<QToolButton *>() ) {
 				btn->setFixedHeight( 18 );
-				btn->setStyleSheet( titleToolBtnQss );
+				btn->setStyleSheet( vpTitleBtnQss );
 			}
 			if ( vpLay->indexOf( ui->tView ) < 0 ) {
 				int insertAt = vpLay->count();
@@ -31366,7 +31369,7 @@ void NifSkope::buildCustomTitleBar()
 
 	auto * topBarWrap = new QWidget( wwTopChrome );
 	auto * topBarWrapLay = new QHBoxLayout( topBarWrap );
-	topBarWrapLay->setContentsMargins( 3, 0, 3, 3 );
+	topBarWrapLay->setContentsMargins( 0, 0, 0, 3 );
 	topBarWrapLay->setSpacing( 0 );
 
 	wwDocTopBar = new QFrame( topBarWrap );
