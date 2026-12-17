@@ -30710,10 +30710,24 @@ void NifSkope::restoreUi()
 				tb->setAutoFillBackground( false );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) ) {
-						btn->setFixedSize( 18, 18 );
+						btn->setFixedSize( 16, 18 );
+						btn->setIconSize( QSize( 12, 12 ) );
+						{
+							QPixmap pm( 24, 24 );
+							pm.setDevicePixelRatio( 2.0 );
+							pm.fill( Qt::transparent );
+							QPainter p( &pm );
+							p.setRenderHint( QPainter::Antialiasing, true );
+							p.setPen( QPen( QColor( 0xb8, 0xbe, 0xc7 ), 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+							p.drawLine( QPointF( 2.5, 3.0 ), QPointF( 5.5, 6.0 ) );
+							p.drawLine( QPointF( 5.5, 6.0 ), QPointF( 2.5, 9.0 ) );
+							p.drawLine( QPointF( 6.8, 3.0 ), QPointF( 9.8, 6.0 ) );
+							p.drawLine( QPointF( 9.8, 6.0 ), QPointF( 6.8, 9.0 ) );
+							btn->setIcon( QIcon( pm ) );
+						}
 						btn->setStyleSheet( QStringLiteral(
-							"QToolButton#qt_toolbar_ext_button { min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;"
-							" padding: 0px 4px 0px 0px; margin: 0px 3px 0px 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
+							"QToolButton#qt_toolbar_ext_button { min-width: 16px; max-width: 16px; min-height: 18px; max-height: 18px;"
+							" padding: 0px; margin: 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
 							"QToolButton#qt_toolbar_ext_button:hover { background: %2; }" )
 							.arg( wwSkinColor( "textBright" ), wwSkinColor( "bgInput" ) ) );
 						continue;
@@ -30876,6 +30890,18 @@ void NifSkope::restoreUi()
 					}
 					if ( QLayout * l = bar->layout() )
 						l->activate();
+					// Wave 204: QToolBarLayout pins qt_toolbar_ext_button flush to the right border,
+					// ignoring QToolBar padding-right. Inset it by 4px so '»' never touches the border.
+					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
+						if ( auto * ext = tb->findChild<QToolButton *>( QLatin1String( "qt_toolbar_ext_button" ) ) ) {
+							if ( ext->isVisible() ) {
+								const int wantX = qMax( 0, tb->width() - ext->width() - 4 );
+								const int wantY = ( tb->height() - ext->height() ) / 2;
+								if ( ext->x() != wantX || ext->y() != wantY )
+									ext->move( wantX, wantY );
+							}
+						}
+					}
 					// Wave 169: Exact Win32 CreateRoundRectRgn mask on floating ViewportHeaderBar HWND only
 					// (never on ogl/graphicsView) so zero #000000 corner triangles or inter-pill gap pixels composite over Vulkan.
 					const QRect barBounds = bar->rect();
