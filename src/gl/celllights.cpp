@@ -3249,6 +3249,7 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 	if ( lightsSame ) {
 		out.lightsBufKey = lk;
 		out.lightCount = PassTime::lightLoopOff() ? 0 : nL;
+		out.fogScaleBase = useLodhLights ? ( nL * kTexelsPerLight ) : -1;
 	} else {
 		std::vector<float> & t = g.texels;
 		t.clear();
@@ -3261,13 +3262,12 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 			for ( int i = 0; i < nL; i++ ) {
 				const LodhLightDot & dot = dots[i];
 				const float nightMul = ( dot.flags & 1u ) ? lodhNightK : 1.0f;
-				const bool isHero = ( dot.flags & 4u ) != 0u;
-				const float rad = isHero ? std::max( dot.radius * 1.5f, 960.0f ) : std::max( dot.radius, 192.0f );
+				const float rad = std::max( dot.radius, 192.0f );
 				const float cr = std::pow( std::max( float( dot.rgb[0] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
 				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
 				const float cb = std::pow( std::max( float( dot.rgb[2] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
 				const float physMul = physOn ? ( wwPhysLighK( rad ) * lodhPhysK ) : 1.0f;
-				const float inten = std::clamp( dot.intensity, 0.25f, 4.0f ) * ( isHero ? 2.0f : 1.0f ) * nightMul * physMul;
+				const float inten = std::clamp( dot.intensity, 0.25f, 3.0f ) * nightMul * physMul;
 				g.spheres.push_back( dot.pos[0] );
 				g.spheres.push_back( dot.pos[1] );
 				g.spheres.push_back( dot.pos[2] );
@@ -3282,6 +3282,15 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 					0.0f, 0.0f, 0.0f, 0.0f,
 					0.0f, 0.0f, 0.0f, 0.0f };
 				t.insert( t.end(), tex, tex + kTexelsPerLight * 4 );
+			}
+			// Wave 259: Append per-light fogScale tail (cellFogK in cell_volair_ps.hlsl) so unshadowed .lodh lights
+			// create subtle volumetric halos instead of blinding white spheres at night.
+			const std::size_t fogTexels = std::size_t( ( nL + 3 ) / 4 );
+			const std::size_t fogStart = t.size();
+			t.resize( fogStart + fogTexels * 4u, 0.0f );
+			for ( int i = 0; i < nL; i++ ) {
+				const float r = std::max( dots[i].radius, 192.0f );
+				t[fogStart + std::size_t( i )] = ( r >= 1024.0f ) ? 0.035f : ( r >= 512.0f ) ? 0.06f : 0.10f;
 			}
 		} else {
 			for ( int i = 0; i < nL; i++ ) {
@@ -3326,6 +3335,7 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 		if ( WwVkPresent::farTexelBufferSetNative( lk, t.data(), t.size() * sizeof( float ), 0x8814u /* GL_RGBA32F */, why ) ) {
 			out.lightsBufKey = lk;
 			out.lightCount = PassTime::lightLoopOff() ? 0 : nL;
+			out.fogScaleBase = useLodhLights ? ( nL * kTexelsPerLight ) : -1;
 			sLightCache.doc = scene->nifModel;
 			sLightCache.ver = docVer;
 			sLightCache.nL = nL;

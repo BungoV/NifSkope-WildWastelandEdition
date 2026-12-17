@@ -447,6 +447,7 @@ struct WwCellLightsNative
 	std::uintptr_t farSlotsBufKey = 0;
 	std::uintptr_t farRecsBufKey = 0;
 	int lightCount = 0;
+	int fogScaleBase = -1;
 	bool cellOn = false;
 	bool cellInterior = false;
 	bool cellHasDir = false;

@@ -278,7 +278,9 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 		return refuse( D.brokenWhy );
 	if ( !toneFrameIs( t.color ) || !T.colorView || !T.dsView )
 		return refuse( "the frame is not the shared tone frame" );
-	if ( T.w != t.w || T.h != t.h || T.samples != t.samples )
+	const bool native = view().native;
+	const int useSamples = ( native && t.samples <= 1 ) ? T.samples : t.samples;
+	if ( T.w != t.w || T.h != t.h || T.samples != useSamples )
 		return refuse( "the pass's size / samples are not the tone frame's" );
 	if ( t.vp[2] < 1 || t.vp[3] < 1 )
 		return refuse( "an empty viewport" );
@@ -290,7 +292,6 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 	std::memcpy( &flash, t.loose + kT_cloudfrontFlashAt, 4 );
 	if ( flash != 0 )  // cloudfrontview flash job: 1.5 % of the halves off, up to 7 ulp (GL's km altitude off the 6360 km radius)
 		return refuse( "a lightning flash (cvLtOn 1): GL draws the flash frames" );
-	const bool native = view().native;
 	if ( !v.ok || ( !native && ( !g.ok || g.ctx != reinterpret_cast<void *>( wglGetCurrentContext() ) ) ) )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !native && !g.copyImageSubData )
@@ -302,7 +303,7 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 	}
 	const int variant = t.red & 3;
 	std::string w;
-	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !cfStatic( w ) || !cfPipe( t.samples, variant, w ) )
+	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !cfStatic( w ) || !cfPipe( useSamples, variant, w ) )
 		return breakOff( w );
 	FxNames names;
 	if ( !native ) {

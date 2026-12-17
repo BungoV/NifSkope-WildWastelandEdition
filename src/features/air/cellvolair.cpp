@@ -4881,7 +4881,9 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		M.invH = hM > 0.0f ? 1.0f / ( hM * unitsPerM ) : 0.0f;
 	}
 	const float nearD = kNearMin;
-	const float farD = std::max( M.farD, kNearMin * 4.0f );
+	// Wave 259: Match Fusion Shaders extended exterior froxel reach on large .lodh vistas so lit fog doesn't pop off at mid-range.
+	const float extMinFar = ( L && L->interior ) ? ( kNearMin * 4.0f ) : 32768.0f;
+	const float farD = std::max( M.farD, extMinFar );
 	const float logRatio = std::log( farD / nearD );
 
 	const Transform & vt = scene->view;
@@ -5040,6 +5042,10 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			pk.f4( "cellLightPhys", ln.cellLightPhys[0], ln.cellLightPhys[1], ln.cellLightPhys[2], ln.cellLightPhys[3] );
 			pk.f4( "cellLightPhysB", ln.cellLightPhysB[0], ln.cellLightPhysB[1], ln.cellLightPhysB[2], ln.cellLightPhysB[3] );
 			pk.i1( "cellRed", ln.cellRed );
+			if ( ln.fogScaleBase >= 0 ) {
+				pk.i1( "cellFogScaleOn", 1 );
+				pk.i1( "cellFogScaleBase", ln.fogScaleBase );
+			}
 		}
 		pk.i1( "cellHasDir", 1 );
 		pk.f3( "cellDirColor", sunDiff[0], sunDiff[1], sunDiff[2] );

@@ -1833,7 +1833,8 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 	t.tex[1].shared = g.hist[g.frontHist].key + 1;
 	t.tex[1].sampler = WwVkPresent::kFxLinearClamp;
 	t.tex[2].type = 0;
-	t.tex[2].shared = sceneDepthKey;
+	// Wave 259: Bind valid dummy R32F history depth when sceneDepthKey == 0 (sceneZ.w == 0 ignores it) so fxSlot never refuses k=2.
+	t.tex[2].shared = sceneDepthKey ? sceneDepthKey : ( g.hist[g.frontHist].key + 1 );
 	t.tex[2].sampler = WwVkPresent::kFxNearestClamp;
 	std::memset( t.loose, 0, sizeof( t.loose ) );
 	const CvFrontFields & ff = CvFrontFields::get();
@@ -1853,7 +1854,15 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 		fp.f3( ff.camKm, km[0], km[1], km[2] );
 	}
 	std::string why;
-	return WwVkPresent::cloudFrontRun( t, why );
+	const bool ok = WwVkPresent::cloudFrontRun( t, why );
+	if ( !ok ) {
+		static std::string sLastWhy;
+		if ( why != sLastWhy ) {
+			sLastWhy = why;
+			std::fprintf( stderr, "volclouds frontNative FAIL: %s\n", why.c_str() );
+		}
+	}
+	return ok;
 }
 
 QString refusal( CvState & s, const QString & why )

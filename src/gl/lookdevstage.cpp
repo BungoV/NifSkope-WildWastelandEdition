@@ -3405,8 +3405,8 @@ bool drawMoonGlobe( Scene * scene, const SkyFrame & f, float mul, QStringList & 
 	// the real moon is up whenever it is above the horizon (faint by day); the game's fades with the engine's clock
 	float alpha = g.real ? 1.0f : wwMoonAlpha( f.c, s.gmst, masser ? s.gmst.masserFadeStart : s.gmst.secundaFadeStart,
 		masser ? s.gmst.masserFadeEnd : s.gmst.secundaFadeEnd );
-	// Wave 257: Real physical moon uses wwskydisc::moonTerms, not vanilla WTHR moonGlare; don't hide when moonGlare is black.
-	const bool black = !g.real && f.moonGlare[0] <= 0.0f && f.moonGlare[1] <= 0.0f && f.moonGlare[2] <= 0.0f;
+	// Wave 259: Physical moon globe uses wwskydisc::moonTerms, never vanilla WTHR moonGlare; don't hide when moonGlare is black.
+	const bool black = false;
 	const bool full = mul >= 1.0f;
 	if ( full && ( black || alpha <= 0.0f || g.D[2] < -0.01 ) ) {
 		drew << QString( "moon:globe:hidden(alpha=%1%2)" ).arg( f3( alpha ), black ? QStringLiteral( ",moonglare black" ) : QString() );
@@ -5134,8 +5134,8 @@ bool drawMoonGlobeNative( Scene * scene, const SkyFrame & f, float mul, const vo
 	const bool masser = moons & 0x80;
 	float alpha = g.real ? 1.0f : wwMoonAlpha( f.c, s.gmst, masser ? s.gmst.masserFadeStart : s.gmst.secundaFadeStart,
 		masser ? s.gmst.masserFadeEnd : s.gmst.secundaFadeEnd );
-	// Wave 257: Real physical moon uses wwskydisc::moonTerms, not vanilla WTHR moonGlare; don't hide when moonGlare is black.
-	const bool black = !g.real && f.moonGlare[0] <= 0.0f && f.moonGlare[1] <= 0.0f && f.moonGlare[2] <= 0.0f;
+	// Wave 259: Physical moon globe uses wwskydisc::moonTerms, never vanilla WTHR moonGlare; don't hide when moonGlare is black.
+	const bool black = false;
 	const bool full = mul >= 1.0f;
 	if ( full && ( black || alpha <= 0.0f || g.D[2] < -0.01 ) ) {
 		drew << QString( "moon:globe:hidden(alpha=%1%2)" ).arg( f3( alpha ), black ? QStringLiteral( ",moonglare black" ) : QString() );
