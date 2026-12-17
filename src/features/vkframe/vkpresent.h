@@ -625,7 +625,8 @@ struct CsmMesh
 	std::uint64_t gen = 0;
 	const float * pos = nullptr;          //!< vec3 positions
 	std::uint32_t verts = 0;
-	const std::uint16_t * idx = nullptr;  //!< triangle list, mesh-local
+	const std::uint16_t * idx = nullptr;  //!< triangle list, mesh-local (16-bit)
+	const std::uint32_t * idx32 = nullptr; //!< Wave 227: optional 32-bit triangle list (.lodh CellMesh)
 	std::uint32_t indices = 0;
 	const float * uv = nullptr;           //!< lane VKSHADOW7: vec2 per vertex (alpha-tested draws; gen covers it too)
 	const float * wind = nullptr;         //!< lane VKSHADOW10: vec4 colours per vertex, .a = the wind weight (sway draws; gen covers it)

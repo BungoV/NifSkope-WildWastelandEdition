@@ -1238,7 +1238,8 @@ static void sunShadowPassImpl( Scene * scene )
 				continue;
 			if ( !red( "watercasts" ) && wwCellWaterIsShape( scene->nifModel, sh->id() ) )
 				continue;
-			if ( sh->wwFarInstData() || sh->verts.isEmpty() || sh->triangles.isEmpty() )
+			const bool hasIdx32 = !sh->indices32.isEmpty();
+			if ( sh->wwFarInstData() || sh->verts.isEmpty() || ( !hasIdx32 && sh->triangles.isEmpty() ) )
 				continue;
 			if ( decalsPass && sh->wwSurfaceDecal() )
 				continue;
@@ -1251,7 +1252,7 @@ static void sunShadowPassImpl( Scene * scene )
 			const Matrix4 mv = sh->viewTrans().toMatrix4();
 			bool anyCasc = false;
 			const int sideIdx = ( bothFaces || sh->wwDoubleSided() ) ? 1 : 0;
-			const std::int64_t nTris = std::int64_t( sh->triangles.size() );
+			const std::int64_t nTris = hasIdx32 ? std::int64_t( sh->indices32.size() / 3 ) : std::int64_t( sh->triangles.size() );
 			for ( int i = 0; i < nC; i++ ) {
 				cullRanges.clear();
 				const bool culled = wwCellCullCaster( scene, sh, sh->id(), i, s.c[i].clipFromView, cullRanges );
@@ -1282,11 +1283,16 @@ static void sunShadowPassImpl( Scene * scene )
 			m.gen = sh->wwDataGen + 1u;
 			m.pos = &( sh->verts.constData()[0][0] );
 			m.verts = std::uint32_t( sh->verts.size() );
-			m.idx = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
-			m.indices = std::uint32_t( sh->triangles.size() * 3 );
+			if ( hasIdx32 ) {
+				m.idx32 = reinterpret_cast<const std::uint32_t *>( sh->indices32.constData() );
+				m.indices = std::uint32_t( sh->indices32.size() );
+			} else {
+				m.idx = reinterpret_cast<const std::uint16_t *>( sh->triangles.constData() );
+				m.indices = std::uint32_t( sh->triangles.size() * 3 );
+			}
 			meshes.push_back( m );
 			mats.insert( mats.end(), mv.data(), mv.data() + 16 );
-			totalTris += std::uint64_t( sh->triangles.size() );
+			totalTris += std::uint64_t( nTris );
 		}
 
 		std::vector<std::uint32_t> flatMDraws;

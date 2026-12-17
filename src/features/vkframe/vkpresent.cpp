@@ -10909,7 +10909,7 @@ bool csmPool( const WwVkPresent::CsmRun & t, int red, std::string & why )
 	}
 	// lane CRASH1116: the vertices must fit the uvs and the wind too (11-16 flight: positions held 2796202, uvs 2097152)
 	if ( !S.mpos.buf || !S.midx.buf || !S.muv.buf || !S.mwind.buf
-		|| S.posUsed + missV > WwCsmPool::vertCap( S.mpos.cap, S.muv.cap, S.mwind.cap ) || S.idxUsed + missI > S.midx.cap / 2 ) {
+		|| S.posUsed + missV > WwCsmPool::vertCap( S.mpos.cap, S.muv.cap, S.mwind.cap ) || S.idxUsed + missI > S.midx.cap / 4 ) {
 		S.st.repacks++;
 		if ( red != 2 ) {
 			S.pool.clear();
@@ -10917,7 +10917,7 @@ bool csmPool( const WwVkPresent::CsmRun & t, int red, std::string & why )
 		}
 		const std::uint64_t needV = 2 * ( red == 2 ? S.posUsed + missV : liveV ), needI = 2 * ( red == 2 ? S.idxUsed + missI : liveI );
 		if ( !csmBuf( S.mpos, VkDeviceSize( needV ) * 12, false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, why, "the cascades' mesh positions" )
-			|| !csmBuf( S.midx, VkDeviceSize( needI ) * 2, false, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, why, "the cascades' mesh indices" )
+			|| !csmBuf( S.midx, VkDeviceSize( needI ) * 4, false, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, why, "the cascades' mesh indices" )
 			|| !csmBuf( S.muv, VkDeviceSize( needV ) * 8, false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, why, "the cascades' mesh uvs" )
 			|| !csmBuf( S.mwind, VkDeviceSize( needV ) * 4, false, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, why, "the cascades' mesh wind" ) ) {
 			S.pool.clear();
@@ -10949,7 +10949,13 @@ bool csmPool( const WwVkPresent::CsmRun & t, int red, std::string & why )
 		p.baseVertex = std::int32_t( S.posUsed );
 		p.firstIndex = std::uint32_t( S.idxUsed );
 		std::memcpy( static_cast<char *>( S.mpos.ptr ) + std::size_t( S.posUsed ) * 12, me.pos, std::size_t( me.verts ) * 12 );
-		std::memcpy( static_cast<char *>( S.midx.ptr ) + std::size_t( S.idxUsed ) * 2, me.idx, std::size_t( me.indices ) * 2 );
+		std::uint32_t * dstIdx = static_cast<std::uint32_t *>( S.midx.ptr ) + std::size_t( S.idxUsed );
+		if ( me.idx32 ) {
+			std::memcpy( dstIdx, me.idx32, std::size_t( me.indices ) * 4 );
+		} else {
+			for ( std::uint32_t ii = 0; ii < me.indices; ii++ )
+				dstIdx[ii] = std::uint32_t( me.idx[ii] );
+		}
 		S.posUsed += me.verts;
 		S.idxUsed += me.indices;
 		p.uv = me.uv != nullptr;  // lane VKSHADOW8: the uvs at the same base vertex
@@ -11039,7 +11045,8 @@ bool csmWork( std::string & why )
 			if ( int( D.mesh ) != form ) {
 				form = int( D.mesh );
 				v.vkCmdBindVertexBuffers( S.cmd, 0, D.mesh ? 4 : 2, D.mesh ? mvbs : vbs, vbo );
-				v.vkCmdBindIndexBuffer( S.cmd, D.mesh ? S.midx.buf : S.idx.buf, 0, VK_INDEX_TYPE_UINT16 );
+				v.vkCmdBindIndexBuffer( S.cmd, D.mesh ? S.midx.buf : S.idx.buf, 0,
+					D.mesh ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16 );
 			}
 			const VkViewport vp { 0.0f, 0.0f, float( D.vw ), float( D.vh ), 0.0f, 1.0f };
 			VkRect2D sc { { 0, 0 }, { std::uint32_t( F.w ), std::uint32_t( F.h ) } };

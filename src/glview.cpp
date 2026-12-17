@@ -48,6 +48,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/ao/cellaomethod.h"
 #include "features/air/cellvolair.h"
 #include "features/clouds/cloudvol.h"
+#include "features/clouds/cloudmap.h"
 #include "features/clouds/cloudshadow.h"
 #include "features/exposure/physunits.h"
 #include "features/gi/cellssgi.h"
@@ -4717,6 +4718,7 @@ void GLView::paintGL()
 				if ( int( volClouds ) != sVolClouds ) {
 					sVolClouds = int( volClouds );
 					wwLookdevSetClouds( volClouds );
+					wwCloudMapSetTier( volClouds ? 3 : 0 );
 					wwCloudVolSetTier( volClouds ? 3 : 0 );
 					wwCloudShadowSetTier( volClouds ? 2 : 0 );
 				}
