@@ -32182,7 +32182,13 @@ void NifSkope::showEvent( QShowEvent * e )
 												continue;
 											if ( cand->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
 												continue;
-											const QRect cr( cand->mapToGlobal( QPoint( 0, 0 ) ), cand->size() );
+											QRect cr( cand->mapToGlobal( QPoint( 0, 0 ) ), cand->size() );
+											if ( QWidget * cp = cand->parentWidget() ) {
+												const QRect pr( cp->mapToGlobal( QPoint( 0, 0 ) ), cp->size() );
+												cr = cr.intersected( pr );
+											}
+											if ( cr.width() < 8 || cr.height() < 8 )
+												continue;
 											if ( cr.contains( gpos ) ) {
 												QPointer<QToolButton> nextBtn( cand );
 												menu->close();
@@ -32485,19 +32491,20 @@ void NifSkope::ensureTransientLine()
 		return;
 	// A CHILD widget cannot be used: the viewport is a native window container
 	// and paints over any sibling. Same reason, same shape as the redo panels.
-	auto * f = new QFrame( this, Qt::Tool | Qt::FramelessWindowHint );
+	auto * f = new QFrame( this, Qt::Tool | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
 	f->setObjectName( QStringLiteral( "TransientMessageLine" ) );
 	f->setFrameShape( QFrame::StyledPanel );
 	f->setAttribute( Qt::WA_TranslucentBackground, true );
+	f->setAttribute( Qt::WA_StyledBackground, true );
 	f->setAutoFillBackground( false );
 	f->setAttribute( Qt::WA_ShowWithoutActivating );
 	f->setFocusPolicy( Qt::NoFocus );
 	f->setStyleSheet( QStringLiteral(
-		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 4px; }"
+		"QFrame#TransientMessageLine { background-color: %1; border: 1px solid %2; border-radius: 6px; }"
 		"QLabel { color: %3; background: transparent; }"
 		"QProgressBar { background: transparent; border: none; text-align: center; color: %3; }"
 		"QProgressBar::chunk { background-color: %4; }" )
-		.arg( wwSkinColor( "bgCard" ), wwSkinColor( "borderCard" ),
+		.arg( wwSkinColor( "bgMenu" ), wwSkinColor( "borderPanel" ),
 			  wwSkinColor( "text" ), wwSkinColor( "focus" ) ) );
 	auto * lay = new QHBoxLayout( f );
 	lay->setContentsMargins( 10, 4, 10, 4 );
@@ -32523,6 +32530,7 @@ void NifSkope::positionTransientLine()
 {
 	if ( !transientLine || !graphicsView || !transientLine->isVisible() )
 		return;
+	transientLine->setMaximumWidth( std::max( 160, graphicsView->width() - 12 ) );
 	transientLine->adjustSize();
 	// stack above whichever redo panel is up, rather than under it
 	int lift = 0;
@@ -32535,15 +32543,6 @@ void NifSkope::positionTransientLine()
 	const int h = transientLine->height();
 	transientLine->move( graphicsView->mapToGlobal(
 		QPoint( 6, std::max( 6, graphicsView->height() - h - bottomClear - lift ) ) ) );
-#ifdef Q_OS_WIN
-	if ( HWND th = reinterpret_cast<HWND>( transientLine->winId() ) ) {
-		const qreal dpr = transientLine->devicePixelRatioF();
-		const int diam = qMax( 4, int( qRound( 6.0 * dpr ) ) );
-		const int tw = int( qRound( transientLine->width() * dpr ) );
-		const int thPx = int( qRound( transientLine->height() * dpr ) );
-		SetWindowRgn( th, CreateRoundRectRgn( 0, 0, tw + 1, thPx + 1, diam, diam ), TRUE );
-	}
-#endif
 	transientLine->raise();
 }
 
@@ -32752,6 +32751,8 @@ bool NifSkope::eventFilter( QObject * o, QEvent * e )
 					break;
 				}
 			}
+			if ( transientLine && transientLine->isVisible() )
+				positionTransientLine();
 		}
 		break;
 
