@@ -1210,6 +1210,14 @@ float4 wwVolAirSky(float3 dirView)
                 dEnd = far + min(((-2.0f) * s) * 445969984.0f, 10000000.0f);
             }
         }
+        float belowW = 1.0f - smoothstep(0.0f, 1024.0f, z0 - gD.x);
+        if (belowW > 0.0f)
+        {
+            float dBelow = min(50000.0f / max(-s, 0.02f), 10000000.0f);
+            float tauBelow = volAirMed.x * wwAirRhoLaw(gD.x, volAirMed, volAirLayer, gD) * dBelow;
+            tau = lerp(tau, tauBelow, belowW);
+            dEnd = lerp(dEnd, far + dBelow, belowW);
+        }
         float3 pAArg2 = dirView * (far / max(fogDistScale, 9.9999999600419720025001879548654e-13f));
         float3 pBArg2 = dirView * (dEnd / max(fogDistScale, 9.9999999600419720025001879548654e-13f));
         Tt = exp((-tau) - wwAirRainTau(pAArg2, pBArg2));

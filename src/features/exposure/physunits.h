@@ -22,7 +22,7 @@ constexpr float kEmitCdm2 = 500.0f;		//!< one emissive unit in cd/m2: the middle
 //! lane MODULES1 item 5: one emissive unit = the geometric middle of the lamp law (22.9, no glow) and 500 (blown out),
 //! 107 cd/m2, inside CIE 150's illuminated-sign limits for dark surroundings (50 E1 .. 400 E2)
 constexpr float kEmitMidCdm2 = 107.0f;
-constexpr float kDiscCap = 6.0e4f;			//!< the sun disc's cap in cd/m2: the RGBA16F frame's head room (65504)
+constexpr float kDiscCap = 2.5e6f;			//!< Wave 255: sun disc cap in cd/m2 on RGBA32F frame (~65 exposed in f16 bloom -> visible physical solar glare)
 constexpr float kPi = 3.14159265f;
 }
 

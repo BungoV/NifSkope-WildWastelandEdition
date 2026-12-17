@@ -814,6 +814,13 @@ float4 wwVolAirSky( float3 dirView )
 			if ( !hit )
 				dEnd = far + min( -2.0 * s * kAirEarthU, 1e7 );
 		}
+		float belowW = 1.0 - smoothstep( 0.0, 1024.0, z0 - gD.x );
+		if ( belowW > 0.0 ) {
+			float dBelow = min( 50000.0 / max( -s, 0.02 ), 1e7 );
+			float tauBelow = volAirMed.x * wwAirRhoLaw( gD.x, volAirMed, volAirLayer, gD ) * dBelow;
+			tau = lerp( tau, tauBelow, belowW );
+			dEnd = lerp( dEnd, far + dBelow, belowW );
+		}
 		Tt = exp( -tau
 			- wwAirRainTau( dirView * ( far / max( fogDistScale, 1e-12 ) ), dirView * ( dEnd / max( fogDistScale, 1e-12 ) ) ) );
 	} else if ( s > 1e-4 ) {
