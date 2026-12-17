@@ -4677,6 +4677,10 @@ void GLView::paintGL()
 					wwCellImageSpaceSetOn( true );
 					wwPhysSetMaster( 1 );
 					wwAtmoSetTier( physSky ? 3 : 0 );
+					wwAtmoSetAp( physSky ? 1 : 0 );
+					wwAtmoSetSun( physSky ? 2 : 0 );
+					wwAtmoSetNight( physSky ? 1 : 0 );
+					wwAtmoSetGi( physSky ? 1 : 0 );
 					wwLookdevSetGround( false );
 					wwLookdevSetSky( physSky );
 					wwLookdevSetSun( physSky );
@@ -4715,12 +4719,15 @@ void GLView::paintGL()
 					wwLookdevSetClouds( volClouds );
 					wwCloudMapSetTier( volClouds ? 3 : 0 );
 					wwCloudVolSetTier( volClouds ? 3 : 0 );
+					wwCloudVolSetVariety( volClouds ? 1 : 0 );
 					wwCloudShadowSetTier( volClouds ? 2 : 0 );
 				}
 				if ( int( volFog ) != sVolFog ) {
 					sVolFog = int( volFog );
 					wwLookdevSetFog( volFog );
 					wwVolAirSetOn( volFog );
+					wwVolAirSetFarTier( volFog ? 3 : 0 );
+					wwVolAirSetDriftOn( volFog );
 				}
 				if ( aoMethod != sAo ) {
 					sAo = aoMethod;
