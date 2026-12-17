@@ -15,6 +15,9 @@ BSD License - see nifskope.h
 #include "lodofile.h"
 #include "model/nifmodel.h"
 #include "nativeemit.h"
+#include "recx.h"
+#include "features/lights/nifxlights.h"
+#include "features/lights/cellnifxlights.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -26,6 +29,7 @@ BSD License - see nifskope.h
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSaveFile>
@@ -354,49 +358,109 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 				}
 				std::vector<HlodBakeLight> chunkLights;
 				if ( w.world ) {
+					const QStringList pluginList = opts.plugins.split( QLatin1Char( ',' ), Qt::SkipEmptyParts );
+					const QStringList recxRoots = wwRecxRoots( pluginList, remeshDataRoot );
+					QHash<QString, nifxl::Lights> nifxCache;
 					QSet<quint32> seenLights;
 					auto collectLightRef = [&]( const EsmRefr & r ) {
 						if ( r.deleted || r.initiallyDisabled || !r.base )
 							return;
-						if ( std::memcmp( &r.baseType, "LIGH", 4 ) != 0 )
+						if ( std::memcmp( &r.baseType, "LIGH", 4 ) == 0 ) {
+							if ( r.formID != 0 && seenLights.contains( r.formID ) )
+								return;
+							const EsmLight & L = w.world->light( r.base );
+							if ( !L.exists )
+								return;
+							if ( ( L.flags & ( 0x10U | 0x20U | 0x2000U ) ) != 0 )
+								return;
+							const float effRadius = float( L.radius ) + ( r.hasRadius ? r.radius : 0.0f );
+							const float effFade = L.fade + ( r.xligCount >= 2 ? r.xlig[1] : 0.0f );
+							if ( !std::isfinite( effRadius ) || effRadius < 64.0f
+								|| !std::isfinite( effFade ) || effFade <= 0.05f )
+								return;
+							float dx = 1.0f, dy = 0.0f, dz = 0.0f, cone = -2.0f;
+							const bool isHemi = ( L.flags & 0x800U ) != 0;
+							const bool isSpot = !isHemi && ( ( L.flags & ( 0x400U | 0x4000U ) ) != 0 );
+							if ( isHemi || isSpot ) {
+								Matrix rm;
+								rm.fromEuler( -r.rot[0], -r.rot[1], -r.rot[2] );
+								const Vector3 d = rm * Vector3( 1.0f, 0.0f, 0.0f );
+								const float dl = d.length();
+								if ( dl > 1e-5f ) {
+									dx = d[0] / dl; dy = d[1] / dl; dz = d[2] / dl;
+								}
+								if ( isHemi ) {
+									cone = -1.0f;
+								} else {
+									const float effFov = std::clamp( L.fov + ( r.xligCount >= 1 ? r.xlig[0] : 0.0f ), 5.0f, 175.0f );
+									cone = std::cos( effFov * ( 3.14159265358979f / 360.0f ) );
+								}
+							}
+							if ( r.formID != 0 )
+								seenLights.insert( r.formID );
+							chunkLights.push_back( HlodBakeLight{
+								r.pos[0], r.pos[1], r.pos[2], effRadius,
+								float( L.color[0] ) / 255.0f, float( L.color[1] ) / 255.0f, float( L.color[2] ) / 255.0f,
+								effFade, dx, dy, dz, cone
+							} );
 							return;
-						if ( r.formID != 0 && seenLights.contains( r.formID ) )
-							return;
-						const EsmLight & L = w.world->light( r.base );
-						if ( !L.exists )
-							return;
-						if ( ( L.flags & ( 0x10U | 0x20U | 0x2000U ) ) != 0 )
-							return;
-						const float effRadius = float( L.radius ) + ( r.hasRadius ? r.radius : 0.0f );
-						const float effFade = L.fade + ( r.xligCount >= 2 ? r.xlig[1] : 0.0f );
-						if ( !std::isfinite( effRadius ) || effRadius < 64.0f
-							|| !std::isfinite( effFade ) || effFade <= 0.05f )
-							return;
-						float dx = 1.0f, dy = 0.0f, dz = 0.0f, cone = -2.0f;
-						const bool isHemi = ( L.flags & 0x800U ) != 0;
-						const bool isSpot = !isHemi && ( ( L.flags & ( 0x400U | 0x4000U ) ) != 0 );
-						if ( isHemi || isSpot ) {
+						}
+						// Wave 257: Reusable .nifx mesh lights on placed STAT/MSTT/ACTI/FURN fixtures
+						if ( std::memcmp( &r.baseType, "STAT", 4 ) == 0 || std::memcmp( &r.baseType, "MSTT", 4 ) == 0
+							|| std::memcmp( &r.baseType, "ACTI", 4 ) == 0 || std::memcmp( &r.baseType, "FURN", 4 ) == 0 )
+						{
+							const QString model = w.world->lodBase( r.base ).model;
+							if ( model.isEmpty() )
+								return;
+							auto itN = nifxCache.constFind( model );
+							if ( itN == nifxCache.constEnd() ) {
+								nifxl::Lights parsed;
+								const QString sidecar = wwNifxSidecarFind( recxRoots, model );
+								if ( !sidecar.isEmpty() ) {
+									QFile nf( sidecar );
+									if ( nf.open( QIODevice::ReadOnly ) ) {
+										const QByteArray raw = nf.read( nifxl::kMaxBytes + 1 );
+										parsed = nifxl::read( std::string( raw.constData(), std::size_t( raw.size() ) ) );
+									}
+								}
+								itN = nifxCache.insert( model, std::move( parsed ) );
+							}
+							if ( !itN->hasLights || itN->lights.empty() )
+								return;
+							if ( r.formID != 0 && seenLights.contains( r.formID ) )
+								return;
+							if ( r.formID != 0 )
+								seenLights.insert( r.formID );
 							Matrix rm;
 							rm.fromEuler( -r.rot[0], -r.rot[1], -r.rot[2] );
-							const Vector3 d = rm * Vector3( 1.0f, 0.0f, 0.0f );
-							const float dl = d.length();
-							if ( dl > 1e-5f ) {
-								dx = d[0] / dl; dy = d[1] / dl; dz = d[2] / dl;
-							}
-							if ( isHemi ) {
-								cone = -1.0f;
-							} else {
-								const float effFov = std::clamp( L.fov + ( r.xligCount >= 1 ? r.xlig[0] : 0.0f ), 5.0f, 175.0f );
-								cone = std::cos( effFov * ( 3.14159265358979f / 360.0f ) );
+							const float sc = ( r.scale > 1e-4f && std::isfinite( r.scale ) ) ? r.scale : 1.0f;
+							for ( const nifxl::Light & nl : itN->lights ) {
+								if ( nl.tier == nifxl::Bulb )
+									continue;
+								const nifxl::Converted conv = nifxl::convert( nl );
+								const float effRadius = float( conv.radius ) * sc;
+								const float effFade = float( conv.fade );
+								if ( effRadius < 64.0f || effFade <= 0.05f )
+									continue;
+								const Vector3 lp( float( nl.position[0] ) * sc, float( nl.position[1] ) * sc, float( nl.position[2] ) * sc );
+								const Vector3 wp = Vector3( r.pos[0], r.pos[1], r.pos[2] ) + ( rm * lp );
+								float dx = 1.0f, dy = 0.0f, dz = 0.0f, cone = -2.0f;
+								if ( nl.type == nifxl::Hemisphere || nl.type == nifxl::Spot ) {
+									const Vector3 d = rm * Vector3( float( nl.direction[0] ), float( nl.direction[1] ), float( nl.direction[2] ) );
+									const float dl = d.length();
+									if ( dl > 1e-5f ) {
+										dx = d[0] / dl; dy = d[1] / dl; dz = d[2] / dl;
+									}
+									cone = ( nl.type == nifxl::Hemisphere ) ? -1.0f
+										: std::cos( float( std::clamp( nl.cone, 5.0, 175.0 ) ) * ( 3.14159265358979f / 360.0f ) );
+								}
+								chunkLights.push_back( HlodBakeLight{
+									wp[0], wp[1], wp[2], effRadius,
+									float( conv.color[0] ) / 255.0f, float( conv.color[1] ) / 255.0f, float( conv.color[2] ) / 255.0f,
+									effFade, dx, dy, dz, cone
+								} );
 							}
 						}
-						if ( r.formID != 0 )
-							seenLights.insert( r.formID );
-						chunkLights.push_back( HlodBakeLight{
-							r.pos[0], r.pos[1], r.pos[2], effRadius,
-							float( L.color[0] ) / 255.0f, float( L.color[1] ) / 255.0f, float( L.color[2] ) / 255.0f,
-							effFade, dx, dy, dz, cone
-						} );
 					};
 					for ( int lcy = job.cy - 1; lcy <= job.cy + job.dim; lcy++ ) {
 						for ( int lcx = job.cx - 1; lcx <= job.cx + job.dim; lcx++ ) {
@@ -412,6 +476,47 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 					const QVector<EsmRefr> prefs = w.world->persistentRefrsIn( pMinX, pMinY, pMaxX, pMaxY );
 					for ( const EsmRefr & r : prefs )
 						collectLightRef( r );
+
+					// Wave 257: Reusable Worldspaces/<edid>.recx `lodLights` array (e.g. Diamond City stadium floodlights)
+					const quint32 wsForm = w.world->worldspace();
+					const quint32 wsLocal = wsForm & 0x00FFFFFFu;
+					const QString wsPlugin = ( !pluginList.isEmpty() ) ? QFileInfo( pluginList.first().trimmed() ).fileName() : QStringLiteral( "Fallout4.esm" );
+					const WwRecxHit recxHit = wwRecxFind( recxRoots, pluginList, QStringLiteral( "Worldspaces" ),
+						QStringLiteral( "worldspace" ), wsPlugin, wsLocal, opts.worldEdid,
+						QStringLiteral( "lodLights" ), true, true );
+					if ( recxHit.ok ) {
+						const QJsonArray arr = wwRecxBlockValue( recxHit.entry, QStringLiteral( "lodLights" ), true ).toArray();
+						for ( const QJsonValue & v : arr ) {
+							const QJsonObject o = v.toObject();
+							const QJsonArray pos = o.value( QStringLiteral( "pos" ) ).toArray();
+							if ( pos.size() < 3 )
+								continue;
+							const float px = float( pos[0].toDouble() );
+							const float py = float( pos[1].toDouble() );
+							const float pz = float( pos[2].toDouble() );
+							const float rad = float( o.value( QStringLiteral( "radius" ) ).toDouble( 1024.0 ) );
+							if ( px + rad < pMinX || px - rad > pMaxX || py + rad < pMinY || py - rad > pMaxY || rad < 64.0f )
+								continue;
+							const QJsonArray col = o.value( QStringLiteral( "color" ) ).toArray();
+							const float cr = col.size() >= 3 ? float( col[0].toDouble( 1.0 ) ) : 1.0f;
+							const float cg = col.size() >= 3 ? float( col[1].toDouble( 1.0 ) ) : 1.0f;
+							const float cb = col.size() >= 3 ? float( col[2].toDouble( 1.0 ) ) : 1.0f;
+							const float inten = float( o.value( QStringLiteral( "intensity" ) ).toDouble( 1.5 ) );
+							float dx = 0.0f, dy = 0.0f, dz = -1.0f, cone = -2.0f;
+							const QJsonArray dir = o.value( QStringLiteral( "dir" ) ).toArray();
+							if ( dir.size() >= 3 ) {
+								dx = float( dir[0].toDouble() );
+								dy = float( dir[1].toDouble() );
+								dz = float( dir[2].toDouble() );
+								const float dl = std::sqrt( dx * dx + dy * dy + dz * dz );
+								if ( dl > 1e-5f ) { dx /= dl; dy /= dl; dz /= dl; }
+								const double fov = o.value( QStringLiteral( "fov" ) ).toDouble( 0.0 );
+								if ( fov > 0.0 )
+									cone = std::cos( float( std::clamp( fov, 5.0, 175.0 ) ) * ( 3.14159265358979f / 360.0f ) );
+							}
+							chunkLights.push_back( HlodBakeLight{ px, py, pz, rad, cr, cg, cb, inten, dx, dy, dz, cone } );
+						}
+					}
 				}
 				const float chunkWaterZ = w.world ? w.world->defaultWaterHeight() : -1e30f;
 				HlodWorldDensityCtx wdCtx;

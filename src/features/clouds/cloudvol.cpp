@@ -117,7 +117,8 @@ CvState & cs()
 			s.tier = 0;	// a harness measures what it pins
 			s.pinned = true;
 		} else {
-			s.tier = std::clamp( QSettings().value( QLatin1StringView( kKey ), 0 ).toInt(), 0, 4 );
+			// Wave 257: Default volumetric clouds to Medium (2) when unset so Fallout 4 weather clouds render out of the box.
+			s.tier = std::clamp( QSettings().value( QLatin1StringView( kKey ), 2 ).toInt(), 0, 4 );
 		}
 		// lane CLOUD5: Cloud Variety, its own pin; a harness run measures what it pins (Off)
 		s.varietyPinned = false;

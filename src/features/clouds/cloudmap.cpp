@@ -138,7 +138,10 @@ CmState & cs()
 			s.tier = 0;	// a harness measures what it pins
 			s.pinned = true;
 		} else {
-			s.tier = std::clamp( QSettings().value( QLatin1StringView( kKey ), 0 ).toInt(), 0, 4 );
+			// Wave 257: Default cloud map to Medium (2) when unset, and follow Cloud Volume tier if Cloud Map was saved 0.
+			s.tier = std::clamp( QSettings().value( QLatin1StringView( kKey ), 2 ).toInt(), 0, 4 );
+			if ( s.tier == 0 && wwCloudVolTier() >= 2 )
+				s.tier = wwCloudVolTier();
 		}
 	}
 	return s;

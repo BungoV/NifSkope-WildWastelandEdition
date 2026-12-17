@@ -25,7 +25,8 @@ void main( uint3 id : SV_DispatchThreadID )
 #ifdef BLOOM_SRC_RED
 			const bool lit = true;
 #else
-			const bool lit = ( BloomFrameStencil.Load( xy, s ) & 3u ) == 1u;
+			// Wave 257: Include sky/sun (stencil 0) alongside lit geometry (stencil 1); exclude only sRGB UI/overlays (stencil 2).
+			const bool lit = ( BloomFrameStencil.Load( xy, s ) & 3u ) != 2u;
 #endif
 			c += F4FX_BloomSourceSample( BloomFrameColor.Load( xy, s ).rgb, p.x, lit, BloomJobPc.ints.x != 0 );
 		}

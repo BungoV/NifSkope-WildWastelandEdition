@@ -504,7 +504,6 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QAbstractSpinBox
 }
 
 QComboBox {
-    combobox-popup: 0;
     background: ${bgCombo};
     border: 1px solid ${borderCombo};
     border-radius: 3px;
@@ -520,6 +519,8 @@ QComboBox:on {
     background: ${bgMenu};
     border: 1px solid ${borderPanel};
     border-bottom-color: ${bgMenu};
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
     border-bottom-left-radius: 0px;
     border-bottom-right-radius: 0px;
     color: ${textBright};
@@ -550,7 +551,7 @@ QComboBox QAbstractItemView {
     background: ${bgMenu};
     color: ${text};
     border: 1px solid ${borderPanel};
-    border-top-color: ${bgMenu};
+    border-top: none;
     border-top-left-radius: 0px;
     border-top-right-radius: 0px;
     border-bottom-left-radius: 6px;
@@ -561,8 +562,8 @@ QComboBox QAbstractItemView {
     outline: 0;
 }
 QComboBox QAbstractItemView[popupAbove="true"] {
-    border-top-color: ${borderPanel};
-    border-bottom-color: ${bgMenu};
+    border: 1px solid ${borderPanel};
+    border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
     border-bottom-left-radius: 0px;

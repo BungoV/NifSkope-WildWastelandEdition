@@ -2,11 +2,13 @@
 
 #include "gl/celllights.h"
 #include "model/nifmodel.h"
+#include "recx.h"
 
 #include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 
 #include <algorithm>
 #include <cmath>
@@ -443,13 +445,58 @@ int lodhAttachLightDotSprites( NifModel * nif, const QModelIndex & iRoot, const 
 	( void ) iRoot;
 	if ( !nif )
 		return 0;
-	if ( chunk.lightDots.empty() ) {
+	std::vector<LodhLightDot> dots = chunk.lightDots;
+	// Wave 257: Merge reusable Worldspaces/<worldEdid>.recx `lodLights` (world-space -> chunk-local)
+	if ( !chunk.worldEdid.isEmpty() ) {
+		const QStringList roots = wwRecxRoots( QStringList(), QString() );
+		const WwRecxHit hit = wwRecxFind( roots, QStringList(), QStringLiteral( "Worldspaces" ),
+			QStringLiteral( "worldspace" ), QString(), 0u, chunk.worldEdid,
+			QStringLiteral( "lodLights" ), true, true );
+		if ( hit.ok ) {
+			const float span = float( std::max( chunk.dim, 1 ) ) * 4096.0f;
+			const QJsonArray arr = wwRecxBlockValue( hit.entry, QStringLiteral( "lodLights" ), true ).toArray();
+			int added = 0;
+			for ( const QJsonValue & v : arr ) {
+				const QJsonObject o = v.toObject();
+				const QJsonArray pos = o.value( QStringLiteral( "pos" ) ).toArray();
+				if ( pos.size() < 3 )
+					continue;
+				const float lx = float( pos[0].toDouble() ) - chunk.chunkOrigin[0];
+				const float ly = float( pos[1].toDouble() ) - chunk.chunkOrigin[1];
+				const float lz = float( pos[2].toDouble() ) - chunk.chunkOrigin[2];
+				const float rad = float( o.value( QStringLiteral( "radius" ) ).toDouble( 1024.0 ) );
+				if ( lx + rad < -4096.0f || lx - rad > span + 4096.0f
+					|| ly + rad < -4096.0f || ly - rad > span + 4096.0f || rad < 64.0f )
+					continue;
+				const QJsonArray col = o.value( QStringLiteral( "color" ) ).toArray();
+				auto toByte = []( double x ) -> std::uint8_t {
+					return static_cast<std::uint8_t>( std::clamp( std::lround( x * 255.0 ), 0l, 255l ) );
+				};
+				LodhLightDot d {};
+				d.pos[0] = lx;
+				d.pos[1] = ly;
+				d.pos[2] = lz;
+				d.radius = rad;
+				d.rgb[0] = col.size() >= 3 ? toByte( col[0].toDouble( 1.0 ) ) : 255u;
+				d.rgb[1] = col.size() >= 3 ? toByte( col[1].toDouble( 1.0 ) ) : 255u;
+				d.rgb[2] = col.size() >= 3 ? toByte( col[2].toDouble( 1.0 ) ) : 255u;
+				const bool nightOnly = o.value( QStringLiteral( "nightOnly" ) ).toBool( true );
+				const bool isHero = o.value( QStringLiteral( "hero" ) ).toBool( false );
+				d.flags = ( nightOnly ? 1u : 0u ) | ( isHero ? 4u : 0u );
+				d.intensity = float( o.value( QStringLiteral( "intensity" ) ).toDouble( 1.5 ) );
+				dots.push_back( d );
+				added++;
+			}
+			if ( added > 0 )
+				std::fprintf( stderr, "lodh recx lodLights: +%d from %s (%s)\n", added,
+					qPrintable( hit.file ), qPrintable( chunk.worldEdid ) );
+		}
+	}
+	if ( dots.empty() ) {
 		wwCellFarDotsClearLodh( nif );
 		return 0;
 	}
-	// Wave 238A: Feed chunk.lightDots straight into FusionSkope's Pure-Vulkan camera-facing
-	// additive Gaussian billboard renderer (wwCellFarDotsDraw / vkfardots.inc) instead of
-	// emitting 3D faceted UV sphere BSTriShape geometry.
-	wwCellFarDotsSetLodh( nif, chunk.lightDots );
-	return static_cast<int>( chunk.lightDots.size() );
+	// Wave 238A / Wave 257: Feed chunk + .recx lodLights into Pure-Vulkan billboards and cellLights
+	wwCellFarDotsSetLodh( nif, dots );
+	return static_cast<int>( dots.size() );
 }

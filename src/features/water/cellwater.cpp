@@ -28,6 +28,7 @@
 #include "features/vkframe/vkwater.h"
 #include "features/vkframe/vkcell_scene.h"
 #include "features/vkframe/vkobjmesh.h"
+#include "features/exposure/physunits.h"
 #include "ddstxt16.hpp"
 #include "features/near/cellbindless.h"	// lane VKWATER3: a pooled shape's range
 
@@ -1290,6 +1291,14 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		for ( int k = 0; k < 3; k++ )
 			for ( int c = 0; c < 3; c++ )
 				skyRows[k][c] = b.mat.reflection[c];
+	}
+	// Wave 257: Scale water sky reflection to physical cd/m^2 when Physical Sky is active
+	// (wwLookdevWaterSky returns 0..1 linear weather rows which go pitch black under physical exposure).
+	if ( wwPhysSkyOn() ) {
+		const float skyPhys = wwLookdevPhysLight();
+		for ( int k = 0; k < 3; k++ )
+			for ( int c = 0; c < 3; c++ )
+				skyRows[k][c] *= skyPhys;
 	}
 	float waterSky[12] = {};
 	for ( int k = 0; k < 3; k++ ) {

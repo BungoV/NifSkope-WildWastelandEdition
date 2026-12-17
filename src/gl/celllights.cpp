@@ -750,6 +750,19 @@ int wwCellFarDotsDraw( Scene * scene )
 			// Wave 254: per-light physical bulb radius tiers (world units: small fixture, standard lamp, streetlamp, large beacon/hero)
 			static constexpr int kBulbTiers = 4;
 			static constexpr float kTierBulb[kBulbTiers] = { 4.5f, 8.5f, 13.5f, 21.0f };
+			const Transform & vt = scene->view;
+			const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+			float cam[3], row[12];
+			for ( int j = 0; j < 3; j++ ) {
+				row[j * 4 + 0] = vt.rotation( j, 0 ) * sc;
+				row[j * 4 + 1] = vt.rotation( j, 1 ) * sc;
+				row[j * 4 + 2] = vt.rotation( j, 2 ) * sc;
+				row[j * 4 + 3] = vt.translation[j];
+				float w = 0.0f;
+				for ( int k = 0; k < 3; k++ )
+					w -= vt.rotation( k, j ) * vt.translation[k];
+				cam[j] = w / sc;
+			}
 			const auto & src = *itLodh;
 			std::vector<float> tierPos[kBulbTiers], tierI[kBulbTiers];
 			for ( const LodhLightDot & dot : src ) {
@@ -772,9 +785,19 @@ int wwCellFarDotsDraw( Scene * scene )
 				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
 				const float cb = std::pow( std::max( float( dot.rgb[2] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
 				const float gain = peak * area;
-				tierPos[tier].push_back( dot.pos[0] );
-				tierPos[tier].push_back( dot.pos[1] );
-				tierPos[tier].push_back( dot.pos[2] );
+				// Wave 257: Pull billboard slightly toward camera so orbs near simplified LOD walls aren't clipped in half
+				float px = dot.pos[0], py = dot.pos[1], pz = dot.pos[2];
+				const float dx = cam[0] - px, dy = cam[1] - py, dz = cam[2] - pz;
+				const float dLen = std::sqrt( dx * dx + dy * dy + dz * dz );
+				if ( dLen > 1.0f ) {
+					const float pull = std::min( bulb * 1.15f, std::min( 16.0f, dLen * 0.25f ) ) / dLen;
+					px += dx * pull;
+					py += dy * pull;
+					pz += dz * pull;
+				}
+				tierPos[tier].push_back( px );
+				tierPos[tier].push_back( py );
+				tierPos[tier].push_back( pz );
 				tierI[tier].push_back( cr * gain );
 				tierI[tier].push_back( cg * gain );
 				tierI[tier].push_back( cb * gain );
@@ -785,19 +808,6 @@ int wwCellFarDotsDraw( Scene * scene )
 			if ( totalDots == 0 ) {
 				s.dotsLast = 0;
 				return 0;
-			}
-			const Transform & vt = scene->view;
-			const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
-			float cam[3], row[12];
-			for ( int j = 0; j < 3; j++ ) {
-				row[j * 4 + 0] = vt.rotation( j, 0 ) * sc;
-				row[j * 4 + 1] = vt.rotation( j, 1 ) * sc;
-				row[j * 4 + 2] = vt.rotation( j, 2 ) * sc;
-				row[j * 4 + 3] = vt.translation[j];
-				float w = 0.0f;
-				for ( int k = 0; k < 3; k++ )
-					w -= vt.rotation( k, j ) * vt.translation[k];
-				cam[j] = w / sc;
 			}
 			static WwVkPresent::FarDotsRun t;
 			t = WwVkPresent::FarDotsRun();
@@ -3203,11 +3213,11 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 		}
 	}
 
-	// Wave 151B / Wave 256: cache placed lights + .lodh point lights (for night stadium/street/rubble illumination)
+	// Wave 151B / Wave 256 / Wave 257: cache placed lights + .lodh point lights (1:1 physical lumen law with cellview.cpp)
 	const auto itLodhDots = lodhDotsMap().constFind( scene->nifModel );
 	const bool useLodhLights = L->lights.empty() && itLodhDots != lodhDotsMap().constEnd() && !itLodhDots->empty();
 	const float lodhNightK = useLodhLights ? lodhNightFactor() : 0.0f;
-	const float lodhPhysK = ( useLodhLights && wwPhysSkyOn() ) ? wwLookdevPhysLight() : 1.0f;
+	const float lodhPhysK = ( useLodhLights && wwPhysOn() ) ? wwPhysGameLights() : 1.0f;
 	const int nL = useLodhLights ? int( itLodhDots->size() ) : int( L->lights.size() );
 	const quint64 docVer = s.version.value( scene->nifModel );
 	const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
@@ -3247,7 +3257,7 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 		g.spheres.reserve( std::size_t( nL ) * 4u );
 		if ( useLodhLights ) {
 			const auto & dots = *itLodhDots;
-			const float gameBright = wwPhysSkyOn() ? wwPhysGameLights() : 1.0f;
+			const bool physOn = wwPhysOn();
 			for ( int i = 0; i < nL; i++ ) {
 				const LodhLightDot & dot = dots[i];
 				const float nightMul = ( dot.flags & 1u ) ? lodhNightK : 1.0f;
@@ -3256,7 +3266,8 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 				const float cr = std::pow( std::max( float( dot.rgb[0] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
 				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
 				const float cb = std::pow( std::max( float( dot.rgb[2] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
-				const float inten = std::clamp( dot.intensity, 0.25f, 4.0f ) * ( isHero ? 2.5f : 1.25f ) * nightMul * gameBright * lodhPhysK;
+				const float physMul = physOn ? ( wwPhysLighK( rad ) * lodhPhysK ) : 1.0f;
+				const float inten = std::clamp( dot.intensity, 0.25f, 4.0f ) * ( isHero ? 2.0f : 1.0f ) * nightMul * physMul;
 				g.spheres.push_back( dot.pos[0] );
 				g.spheres.push_back( dot.pos[1] );
 				g.spheres.push_back( dot.pos[2] );
