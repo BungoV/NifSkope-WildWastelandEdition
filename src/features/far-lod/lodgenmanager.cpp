@@ -369,7 +369,7 @@ public:
 		sidePanel->setStyleSheet( QStringLiteral(
 			"QFrame#LodgenBody { background: transparent; border: none; }" ) );
 		auto * sideLay = new QVBoxLayout( sidePanel );
-		sideLay->setContentsMargins( 0, 0, 0, 0 );
+		sideLay->setContentsMargins( 6, 6, 6, 6 );
 		sideLay->setSpacing( 0 );
 		outer->addWidget( sidePanel, 1 );
 
@@ -392,7 +392,7 @@ public:
 		page->setStyleSheet( QStringLiteral( "QWidget#LodgenSettingsPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
-		layout->setContentsMargins( 3, 3, 3, 3 );
+		layout->setContentsMargins( 0, 0, 6, 0 );
 		layout->setSpacing( 6 );
 		scroll->setWidget( page );
 		splitter->addWidget( scroll );
@@ -2078,7 +2078,7 @@ public:
 		actionBar->setStyleSheet( QStringLiteral( "#LodgenActionBar { background: %1; border-top: 1px solid %2; }" )
 			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
 		auto * ab = new QVBoxLayout( actionBar );
-		ab->setContentsMargins( 6, 6, 6, 6 );
+		ab->setContentsMargins( 0, 6, 0, 0 );
 		ab->setSpacing( 6 );
 		summary = new QLabel( actionBar );
 		summary->setObjectName( QStringLiteral( "LodgenSummaryLabel" ) );

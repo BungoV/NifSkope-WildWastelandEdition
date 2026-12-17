@@ -362,7 +362,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setFixedHeight( 26 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 6, 4, 6, 2 );
+	lay->setContentsMargins( 6, 3, 6, 3 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -30937,11 +30937,11 @@ void NifSkope::restoreUi()
 			ui->tView->setFloatable( false );
 			ui->tView->setIconSize( QSize( 13, 13 ) );
 			ui->tView->setContentsMargins( 0, 0, 0, 0 );
-			ui->tView->setFixedHeight( 22 );
+			ui->tView->setFixedHeight( 20 );
 			ui->tView->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 			ui->tView->setStyleSheet( inlineToolbarQss );
 			for ( QToolButton * btn : ui->tView->findChildren<QToolButton *>() ) {
-				btn->setFixedHeight( 20 );
+				btn->setFixedHeight( 18 );
 				btn->setStyleSheet( titleToolBtnQss );
 			}
 			if ( vpLay->indexOf( ui->tView ) < 0 ) {
