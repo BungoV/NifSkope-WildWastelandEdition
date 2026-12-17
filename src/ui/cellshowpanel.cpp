@@ -143,6 +143,7 @@ struct Builder
 		arrow->setAutoRaise( true );
 		arrow->setCheckable( true );
 		arrow->setToolButtonStyle( Qt::ToolButtonIconOnly );
+		arrow->setAccessibleName( title );	// Wave 198: the section it folds (checked = open)
 		hl->addWidget( arrow );
 		QLabel * label = heading && style.heading ? style.heading( title, head ) : new QLabel( title, head );
 		hl->addWidget( label, 1 );
@@ -842,6 +843,8 @@ struct DisplayBuilder
 				arrow->hide();
 			} else {
 				arrow->setObjectName( QStringLiteral( "CellShowFold_settings_" ) + key );
+				// Wave 198: a name for screen readers and UIA (checked = open)
+				arrow->setAccessibleName( QString( label ).remove( QLatin1Char( '&' ) ) + QStringLiteral( " options" ) );
 			}
 			hl->addWidget( arrow );
 		}
