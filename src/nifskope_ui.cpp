@@ -26474,42 +26474,65 @@ void NifSkope::initDockWidgets()
 		flatForm->setHorizontalSpacing( 6 );
 		flatForm->setVerticalSpacing( 6 );
 		flatForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
-		// Wave 248: Single-border searchable dropdown menu (Search bar integrated inside popup, no double QComboBox border)
-		auto * btnChannel = new QToolButton( pop );
-		btnChannel->setPopupMode( QToolButton::InstantPopup );
-		btnChannel->setToolButtonStyle( Qt::ToolButtonTextOnly );
+		// Wave 251A: PBRMaterialEditorQt 1:1 QComboBox-styled searchable Channel dropdown (QPushButton for true left-aligned text + thin V-chevron + seamless weld)
+		auto * btnChannel = new QPushButton( pop );
+		btnChannel->setObjectName( QStringLiteral( "ChannelComboButton" ) );
 		btnChannel->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
 		btnChannel->setStyleSheet( QStringLiteral(
-			"QToolButton { background: #262930; color: #e2e6ee; border: 1px solid #3c424f; border-radius: 4px; "
-			"padding: 4px 22px 4px 8px; text-align: left; } "
-			"QToolButton:hover { border-color: #556075; background: #2c3038; } "
-			"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 7px; width: 10px; }" ) );
+			"QPushButton { background: #232529; color: #e6e8eb; border: 1px solid #3c3f45; border-radius: 3px; "
+			"min-height: 24px; max-height: 24px; padding: 0px 24px 0px 10px; text-align: left; outline: none; } "
+			"QPushButton:hover { background: #2e3239; border-color: #707887; } "
+			"QPushButton:pressed, QPushButton[menuOpen=\"true\"] { background: #26282d; border: 1px solid #444850; "
+			"border-bottom-color: #26282d; border-top-left-radius: 3px; border-top-right-radius: 3px; "
+			"border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; color: #e6e8eb; } "
+			"QPushButton[menuOpenUp=\"true\"] { background: #26282d; border: 1px solid #444850; "
+			"border-top-color: #26282d; border-top-left-radius: 0px; border-top-right-radius: 0px; "
+			"border-bottom-left-radius: 3px; border-bottom-right-radius: 3px; color: #e6e8eb; } "
+			"QPushButton:disabled { background: #212327; border-color: #32353a; color: #777c84; } "
+			"QPushButton::menu-indicator { image: url(:/wnd/chevron_down.xpm); subcontrol-origin: padding; "
+			"subcontrol-position: center right; right: 7px; width: 10px; height: 6px; } "
+			"QPushButton::menu-indicator:disabled { image: url(:/wnd/chevron_down_disabled.xpm); }" ) );
 		auto * chanMenu = new QMenu( btnChannel );
+		chanMenu->setObjectName( QStringLiteral( "ChannelComboMenu" ) );
+		chanMenu->setProperty( "wwComboPopup", true );
 		chanMenu->setStyleSheet( QStringLiteral(
-			"QMenu { background: #1e2127; border: 1px solid #3c424f; border-radius: 5px; padding: 0px; }" ) );
+			"QMenu { background: #26282d; color: #e6e8eb; border: 1px solid #444850; border-top: none; "
+			"border-top-left-radius: 0px; border-top-right-radius: 0px; "
+			"border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; padding: 3px; } "
+			"QMenu[barMenuUp=\"true\"] { border: 1px solid #444850; border-bottom: none; "
+			"border-top-left-radius: 6px; border-top-right-radius: 6px; "
+			"border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; }" ) );
 		auto * chanPop = new QWidget( chanMenu );
+		chanPop->setStyleSheet( QStringLiteral( "background: transparent; border: none;" ) );
 		auto * chanPopLay = new QVBoxLayout( chanPop );
-		chanPopLay->setContentsMargins( 6, 6, 6, 6 );
-		chanPopLay->setSpacing( 5 );
+		chanPopLay->setContentsMargins( 0, 0, 0, 0 );
+		chanPopLay->setSpacing( 2 );
 		auto * edtChanSearch = new QLineEdit( chanPop );
 		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
 		edtChanSearch->setClearButtonEnabled( true );
 		edtChanSearch->setStyleSheet( QStringLiteral(
-			"QLineEdit { background: #16181d; color: #e2e6ee; border: 1px solid #353b47; border-radius: 3px; padding: 3px 6px; } "
-			"QLineEdit:focus { border-color: #4f80c8; }" ) );
+			"QLineEdit { background: #1c1e22; border: 1px solid #3c3f45; border-radius: 3px; "
+			"color: #e6e8eb; padding: 3px 6px; margin: 2px 2px 4px 2px; min-height: 20px; max-height: 22px; } "
+			"QLineEdit:focus { border-color: #528bff; }" ) );
 		chanPopLay->addWidget( edtChanSearch );
 		auto * lstChannel = new QListWidget( chanPop );
 		lstChannel->setFrameShape( QFrame::NoFrame );
 		lstChannel->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		lstChannel->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
-		lstChannel->setMinimumWidth( 235 );
+		lstChannel->setMinimumWidth( 0 );
 		lstChannel->setFixedHeight( 260 );
 		lstChannel->setStyleSheet( QStringLiteral(
-			"QListWidget { background: transparent; border: none; outline: none; } "
-			"QListWidget::item { padding: 4px 8px; border-radius: 3px; color: #e2e6ee; } "
-			"QListWidget::item:hover:enabled { background: #2d333f; } "
-			"QListWidget::item:selected:enabled { background: #365c96; color: #ffffff; } "
-			"QListWidget::item:disabled { color: #6e7482; background: transparent; }" ) );
+			"QListWidget { background: transparent; border: none; outline: 0; padding: 0px; } "
+			"QListWidget::item { padding: 4px 8px 4px 6px; min-height: 20px; border-radius: 3px; "
+			"margin: 0px 0px 2px 0px; color: #e6e8eb; } "
+			"QListWidget::item:hover:!selected:enabled { background: #32353b; color: #e6e8eb; } "
+			"QListWidget::item:selected { background: #334d80; color: #ffffff; } "
+			"QListWidget::item:disabled { color: #7c828d; background: transparent; } "
+			"QScrollBar:vertical { background: transparent; width: 10px; margin: 0px; border: none; } "
+			"QScrollBar::handle:vertical { background: #4e535d; min-height: 28px; border-radius: 3px; margin: 2px; } "
+			"QScrollBar::handle:vertical:hover { background: #636976; } "
+			"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { width: 0px; height: 0px; border: none; background: none; } "
+			"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }" ) );
 		chanPopLay->addWidget( lstChannel );
 		auto * chanWa = new QWidgetAction( chanMenu );
 		chanWa->setDefaultWidget( chanPop );
@@ -26641,7 +26664,10 @@ void NifSkope::initDockWidgets()
 		};
 		populateFlatChannels();
 		connect( shadeMenu, &QMenu::aboutToShow, btnChannel, populateFlatChannels );
-		connect( chanMenu, &QMenu::aboutToShow, btnChannel, [edtChanSearch, populateFlatChannels]() {
+		connect( chanMenu, &QMenu::aboutToShow, btnChannel, [btnChannel, chanMenu, chanPop, edtChanSearch, populateFlatChannels]() {
+			const int popW = std::max( 220, btnChannel->width() );
+			chanMenu->setFixedWidth( popW );
+			chanPop->setFixedWidth( std::max( 200, popW - 8 ) );
 			if ( edtChanSearch ) {
 				edtChanSearch->clear();
 				edtChanSearch->setFocus();
@@ -26664,6 +26690,8 @@ void NifSkope::initDockWidgets()
 		envRow->setSpacing( 4 );
 		auto * envCombo = new QComboBox( pop );
 		envCombo->setObjectName( QStringLiteral( "ShadingEnvCombo" ) );
+		envCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
+		envCombo->setMinimumContentsLength( 8 );
 		envCombo->setToolTip( tr( "Active HDRI / EXR / Cubemap environment (manage list in Settings > Preview Environments)" ) );
 		auto populateEnvCombo = [envCombo]() {
 			QSignalBlocker blk( envCombo );
@@ -27020,6 +27048,7 @@ void NifSkope::initDockWidgets()
 			sceneButton->setToolTip( tr( "Scene graphics & lighting settings" ) );
 			QMenu * sceneMenu = new PersistentActionMenu( sceneButton );
 			sceneMenu->setObjectName( QStringLiteral( "ViewportSceneMenu" ) );
+			sceneMenu->setProperty( "wwAlignRight", true );
 			sceneButton->setMenu( sceneMenu );
 			ui->tRender->addWidget( sceneButton );
 
@@ -27059,8 +27088,12 @@ void NifSkope::initDockWidgets()
 				return sceneWin->data();
 			};
 			wwSceneWindowSetMaker( this, makeScene );
-			connect( sceneMenu, &QMenu::aboutToShow, this, [makeScene]() {
+			connect( sceneMenu, &QMenu::aboutToShow, this, [makeScene, sceneHost, sceneMenu]() {
 				makeScene();
+				if ( sceneHost )
+					sceneHost->adjustSize();
+				if ( sceneMenu )
+					sceneMenu->adjustSize();
 			} );
 			if ( wwStartupEager() ) {
 				makeScene();
@@ -32494,8 +32527,10 @@ void NifSkope::showEvent( QShowEvent * e )
 					}
 					if ( t == QEvent::Show && o->isWidgetType() ) {
 						if ( auto * menu = qobject_cast<QMenu *>( o ) ) {
-							if ( auto * btn = qobject_cast<QToolButton *>( menu->parentWidget() );
-								btn && !menu->property( "wwBarWeld" ).toBool() ) {
+							QAbstractButton * btn = qobject_cast<QToolButton *>( menu->parentWidget() );
+							if ( !btn && menu->property( "wwComboPopup" ).toBool() )
+								btn = qobject_cast<QAbstractButton *>( menu->parentWidget() );
+							if ( btn && !menu->property( "wwBarWeld" ).toBool() ) {
 								QWidget * bridge = nullptr;
 								if ( !menu->property( "wwWeldBridgePtr" ).isValid() && !menu->property( "wwSeamlessWeld" ).toBool() ) {
 									menu->setProperty( "wwSeamlessWeld", true );
@@ -32513,6 +32548,8 @@ void NifSkope::showEvent( QShowEvent * e )
 										btn->update();
 										menu->setProperty( "barMenu", false );
 										menu->setProperty( "barMenuUp", false );
+										menu->setProperty( "barMenuRight", false );
+										menu->setProperty( "barMenuUpRight", false );
 										bridge->hide();
 									} );
 								} else if ( menu->property( "wwWeldBridgePtr" ).isValid() ) {
@@ -32522,40 +32559,73 @@ void NifSkope::showEvent( QShowEvent * e )
 									const QPoint btnTL = btn->mapToGlobal( QPoint( 0, 0 ) );
 									const int btnTop = btnTL.y();
 									const int btnBot = btnTop + btn->height();
-									const bool opensUp = ( menu->y() + menu->height() <= btnTop + 6 );
+									const int menuW = menu->width();
+									const int menuH = menu->height();
+									const bool alignRight = menu->property( "wwAlignRight" ).toBool();
+									const bool opensUp = ( menu->y() + menuH <= btnTop + 6 );
+									int wantX = alignRight ? ( btnTL.x() + btn->width() - menuW ) : btnTL.x();
+									int wantY = opensUp ? ( btnTop - menuH + 1 ) : ( btnBot - 1 );
+									if ( alignRight ) {
+										QScreen * scr = QApplication::screenAt( btnTL );
+										if ( !scr )
+											scr = QApplication::primaryScreen();
+										if ( scr ) {
+											const QRect sg = scr->availableGeometry();
+											const int minX = sg.left() + 4;
+											const int maxX = std::max( minX, sg.right() - menuW - 4 );
+											wantX = std::clamp( wantX, minX, maxX );
+											const int minY = sg.top() + 4;
+											const int maxY = std::max( minY, sg.bottom() - menuH - 4 );
+											wantY = std::clamp( wantY, minY, maxY );
+										}
+									}
+									const int bx = std::clamp( btnTL.x() - wantX + 1, 1, std::max( 1, menuW - 2 ) );
+									const int bw = std::clamp( qMin( btn->width(), menuW ) - 2, 1, std::max( 1, menuW - 1 - bx ) );
 									if ( opensUp ) {
-										if ( menu->property( "barMenu" ).toBool() || !menu->property( "barMenuUp" ).toBool() ) {
+										const bool wantUp = !alignRight;
+										const bool wantUpRight = alignRight;
+										if ( menu->property( "barMenu" ).toBool() || menu->property( "barMenuRight" ).toBool()
+											|| menu->property( "barMenuUp" ).toBool() != wantUp
+											|| menu->property( "barMenuUpRight" ).toBool() != wantUpRight ) {
 											menu->setProperty( "barMenu", false );
-											menu->setProperty( "barMenuUp", true );
+											menu->setProperty( "barMenuRight", false );
+											menu->setProperty( "barMenuUp", wantUp );
+											menu->setProperty( "barMenuUpRight", wantUpRight );
 											menu->style()->unpolish( menu );
 											menu->style()->polish( menu );
 										}
-										const QPoint want( btnTL.x(), btnTop - menu->height() + 1 );
+										const QPoint want( wantX, wantY );
 										if ( menu->pos() != want ) menu->move( want );
 										btn->setProperty( "menuOpen", false );
 										btn->setProperty( "menuOpenUp", true );
 										btn->style()->unpolish( btn );
 										btn->style()->polish( btn );
 										btn->update();
-										bridge->setGeometry( 1, menu->height() - 1, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
+										bridge->setGeometry( bx, menuH - 1, bw, 1 );
 										bridge->show();
 										bridge->raise();
 										menu->update();
 									} else {
-										if ( menu->property( "barMenuUp" ).toBool() || !menu->property( "barMenu" ).toBool() ) {
+										const bool wantDown = !alignRight;
+										const bool wantDownRight = alignRight;
+										if ( menu->property( "barMenuUp" ).toBool() || menu->property( "barMenuUpRight" ).toBool()
+											|| menu->property( "barMenu" ).toBool() != wantDown
+											|| menu->property( "barMenuRight" ).toBool() != wantDownRight ) {
 											menu->setProperty( "barMenuUp", false );
-											menu->setProperty( "barMenu", true );
+											menu->setProperty( "barMenuUpRight", false );
+											menu->setProperty( "barMenu", wantDown );
+											menu->setProperty( "barMenuRight", wantDownRight );
 											menu->style()->unpolish( menu );
 											menu->style()->polish( menu );
 										}
-										const QPoint want( btnTL.x(), btnBot - 1 );
+										const QPoint want( wantX, wantY );
 										if ( menu->pos() != want ) menu->move( want );
 										btn->setProperty( "menuOpenUp", false );
 										btn->setProperty( "menuOpen", true );
 										btn->style()->unpolish( btn );
 										btn->style()->polish( btn );
 										btn->update();
-										bridge->setGeometry( 1, 0, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
+										bridge->setGeometry( bx, 0, bw, 1 );
 										bridge->show();
 										bridge->raise();
 										menu->update();

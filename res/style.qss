@@ -81,6 +81,8 @@ QMenu {
 }
 QMenu[barMenu="true"] { border-top-left-radius: 0px; }
 QMenu[barMenuUp="true"] { border-bottom-left-radius: 0px; }
+QMenu[barMenuRight="true"] { border-top-right-radius: 0px; }
+QMenu[barMenuUpRight="true"] { border-bottom-right-radius: 0px; }
 QToolButton[menuOpen="true"] {
     background: ${bgMenu};
     border: 1px solid ${borderPanel};
@@ -575,9 +577,14 @@ QComboBox QAbstractItemView::item:selected {
     background: ${bgComboOn};
     color: #ffffff;
 }
-QComboBox QAbstractItemView QScrollBar:vertical {
-    width: 15px;
+QComboBox QAbstractItemView::item:disabled {
+    color: ${textDisabled};
     background: transparent;
+}
+QComboBox QAbstractItemView QScrollBar:vertical {
+    width: 10px;
+    background: transparent;
+    border: none;
 }
 
 /* Keep inline tree/table cell editors compact so 22px rows never clip */

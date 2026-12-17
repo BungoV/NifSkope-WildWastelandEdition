@@ -286,7 +286,7 @@ struct SPIRV_Cross_Input
 struct SPIRV_Cross_Output
 {
     float4 fragColor : SV_Target0;
-    float gl_FragDepth : SV_DepthLessEqual;
+    float gl_FragDepth : SV_Depth;
 };
 
 static bool wwAirFree;

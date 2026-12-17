@@ -1222,7 +1222,7 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 	r.eboBytes = d.idxBytes;
 	r.vp[0] = 0; r.vp[1] = 0; r.vp[2] = w; r.vp[3] = h;
 	r.depthTest = true;
-	r.depthMask = true;
+	r.depthMask = ( d.rayDepthKey == 0 );
 	r.cullOn = false;
 	r.key = reinterpret_cast<std::uintptr_t>( g_vkWaterKeys );
 	// Vertex attributes: loc 0 = pos (float3), loc 2 = norm (float3), loc 7 = uv (float2)

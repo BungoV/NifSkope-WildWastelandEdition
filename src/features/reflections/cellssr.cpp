@@ -507,8 +507,9 @@ void wwCellSsrPass( Scene * scene, bool run )
 		if ( !ao.depthKey || !wwVkCellRenderSsrScene( scene, kScene, ao.depthKey, W, H, why ) )
 			return;
 		// Wave 248: Render Pure-Vulkan water reflection rays into kWray so Crest Water 4 gets live SSR!
+		std::string wrayWhy;
 		if ( g.waterPart )
-			g.haveWater = wwVkCellRenderSsrWaterRays( scene, kWray, ao.depthKey, W, H, why );
+			g.haveWater = wwVkCellRenderSsrWaterRays( scene, kWray, ao.depthKey, W, H, wrayWhy );
 		float p00 = 1.0f, p11 = 1.0f, farZ = 100000.0f;
 		if ( const FloatVector4 * pm = scene->activeProjection() ) {
 			p00 = pm[0][0];
@@ -562,6 +563,15 @@ void wwCellSsrPass( Scene * scene, bool run )
 		v.i[1] = g.haveWater ? 1 : 0;
 		v.i[2] = g.waterOnly ? 0 : 1;
 		const bool ssrOk = sceneOnly || WwVkPresent::ssrRun( v, why );
+		{
+			static int sLastLog[5] = { -1, -1, -1, -1, -1 };
+			const int curLog[5] = { g.waterPart ? 1 : 0, g.haveWater ? 1 : 0, ssrOk ? 1 : 0, v.waterLook ? 1 : 0, int( farZ ) };
+			if ( std::memcmp( sLastLog, curLog, sizeof( curLog ) ) != 0 ) {
+				std::memcpy( sLastLog, curLog, sizeof( curLog ) );
+				std::fprintf( stderr, "ssr native: waterPart=%d haveWater=%d ssrOk=%d waterLook=%d farZ=%.0f wrayWhy='%s' ssrWhy='%s'\n",
+					curLog[0], curLog[1], curLog[2], curLog[3], double( farZ ), wrayWhy.c_str(), why.c_str() );
+			}
+		}
 		if ( ssrOk ) {
 			g_ssrNatKeys.sceneKey = kScene;
 			g_ssrNatKeys.rawKey = sceneOnly ? 0 : kRaw;

@@ -10,6 +10,8 @@ BSD License - see nifskope.h
 #include "gamemanager.h"
 #include "gl/celllights.h"
 #include "features/clouds/cloudshadow.h"	// lane DEBUGVIEW1 item 2: the cards' sun under the clouds
+#include "features/sky/atmosphere.h"	// Wave 251: aerial perspective (atApTex) parity on Pure-Vulkan impostors
+#include "features/air/cellvolair.h"	// Wave 251: volumetric air (volTex) parity on Pure-Vulkan impostors
 #include "features/exposure/cellhdr.h"
 #include "features/shared/cellpasstime.h"
 #include "gl/cellunits.h"
@@ -1515,6 +1517,11 @@ struct FarCardsOff
 	int psCellIsExposure = -1, psCellIsE = -1, psCellIsAdapted = -1, psCellIsCine = -1, psCellIsTint = -1;
 	int psCellIsWbD = -1, psFogOn = -1, psFogUnit = -1, psFogK = -1, psFogSun = -1, psFogSunColour = -1;
 	int psUssCloudOn = -1, psUssCloudFromView = -1, psUssCloudFar = -1;
+	int psAtAp = -1, psAtApProj = -1, psAtApCamR = -1, psAtApDouble = -1, psAtApSkyRule = -1;
+	int psVolOn = -1, psVolFarClamp = -1, psVolSlices = -1, psVolFar = -1, psVolPack = -1, psVolPackDims = -1;
+	int psVolRect = -1, psVolAirMed = -1, psVolAirLayer = -1, psVolAirGround = -1;
+	int psVolAirTerrU = -1, psVolAirTerrV = -1, psVolAirTerrFU = -1, psVolAirTerrFV = -1;
+	int psVolAirTerrRef = -1, psVolAirFlags = -1, psVolFogBlend = -1;
 
 	static int findOff( const WwVkPresent::FxField * tab, int n, const char * name )
 	{
@@ -1585,6 +1592,28 @@ struct FarCardsOff
 			f.psUssCloudOn = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudOn" );
 			f.psUssCloudFromView = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudFromView" );
 			f.psUssCloudFar = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudFar" );
+			f.psAtAp = findOff( WwVkPresent::kT_farcards, nPs, "atAp" );
+			f.psAtApProj = findOff( WwVkPresent::kT_farcards, nPs, "atApProj" );
+			f.psAtApCamR = findOff( WwVkPresent::kT_farcards, nPs, "atApCamR" );
+			f.psAtApDouble = findOff( WwVkPresent::kT_farcards, nPs, "atApDouble" );
+			f.psAtApSkyRule = findOff( WwVkPresent::kT_farcards, nPs, "atApSkyRule" );
+			f.psVolOn = findOff( WwVkPresent::kT_farcards, nPs, "volOn" );
+			f.psVolFarClamp = findOff( WwVkPresent::kT_farcards, nPs, "volFarClamp" );
+			f.psVolSlices = findOff( WwVkPresent::kT_farcards, nPs, "volSlices" );
+			f.psVolFar = findOff( WwVkPresent::kT_farcards, nPs, "volFar" );
+			f.psVolPack = findOff( WwVkPresent::kT_farcards, nPs, "volPack" );
+			f.psVolPackDims = findOff( WwVkPresent::kT_farcards, nPs, "volPackDims" );
+			f.psVolRect = findOff( WwVkPresent::kT_farcards, nPs, "volRect" );
+			f.psVolAirMed = findOff( WwVkPresent::kT_farcards, nPs, "volAirMed" );
+			f.psVolAirLayer = findOff( WwVkPresent::kT_farcards, nPs, "volAirLayer" );
+			f.psVolAirGround = findOff( WwVkPresent::kT_farcards, nPs, "volAirGround" );
+			f.psVolAirTerrU = findOff( WwVkPresent::kT_farcards, nPs, "volAirTerrU" );
+			f.psVolAirTerrV = findOff( WwVkPresent::kT_farcards, nPs, "volAirTerrV" );
+			f.psVolAirTerrFU = findOff( WwVkPresent::kT_farcards, nPs, "volAirTerrFU" );
+			f.psVolAirTerrFV = findOff( WwVkPresent::kT_farcards, nPs, "volAirTerrFV" );
+			f.psVolAirTerrRef = findOff( WwVkPresent::kT_farcards, nPs, "volAirTerrRef" );
+			f.psVolAirFlags = findOff( WwVkPresent::kT_farcards, nPs, "volAirFlags" );
+			f.psVolFogBlend = findOff( WwVkPresent::kT_farcards, nPs, "volFogBlend" );
 			return f;
 		}();
 		return o;
@@ -1867,6 +1896,77 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 			t.tex[17].type = 0;
 			t.tex[17].sharedKey = cloudKey;
 			t.tex[17].wrap[0] = t.tex[17].wrap[1] = 0x812F; // GL_CLAMP_TO_EDGE
+		}
+	}
+	// Wave 251: Wire Aerial Perspective (t0) & Volumetric Air (t1, t3, t4, t5) into Pure-Vulkan impostors
+	// so far trees receive the exact same volumetric fog & sky haze as terrain and buildings (never legacy fogK blowout).
+	{
+		const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+		const bool apOn = ak.valid && ( ak.apKey != 0 ) && wwAtmoApActive();
+		const float atAp[4] = { apOn ? 1.0f : 0.0f, ak.apMaxKm, ak.apKmPerView, float( std::max( ak.apN, 1 ) ) };
+		FarCardsOff::putAt( tmplPs, off.psAtAp, atAp, 16 );
+		FarCardsOff::putAt( tmplPs, off.psAtApProj, ak.apProj, 16 );
+		FarCardsOff::putAt( tmplPs, off.psAtApCamR, &ak.apCamR, 4 );
+		FarCardsOff::putAt( tmplPs, off.psAtApDouble, &ak.apDouble, 4 );
+		FarCardsOff::putAt( tmplPs, off.psAtApSkyRule, &ak.apSkyRule, 4 );
+		if ( apOn ) {
+			t.tex[0] = WwVkPresent::FarCardTex();
+			t.tex[0].type = 1; // Texture3D
+			t.tex[0].sharedKey = ak.apKey;
+			t.tex[0].wrap[0] = t.tex[0].wrap[1] = t.tex[0].wrap[2] = 0x812F;
+		}
+	}
+	{
+		const WwVolAirNativeKeys vk = wwVolAirNativeKeys( scene );
+		WwVolAirShare vs {};
+		const bool volOn = vk.on && wwVolAirShareOf( scene, vs ) && vs.on;
+		const std::int32_t iVolOn = volOn ? 1 : 0;
+		FarCardsOff::putAt( tmplPs, off.psVolOn, &iVolOn, 4 );
+		if ( volOn ) {
+			const std::uintptr_t vTexKey = vk.integKey ? vk.integKey : vs.integKey;
+			const std::int32_t iFarClamp = vs.volFarClamp ? 1 : 0;
+			const float volRect[4] = { 0.0f, 0.0f, 1.0f / float( std::max( t.w, 1 ) ), 1.0f / float( std::max( t.h, 1 ) ) };
+			FarCardsOff::putAt( tmplPs, off.psVolFarClamp, &iFarClamp, 4 );
+			FarCardsOff::putAt( tmplPs, off.psVolSlices, vs.volSlices, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolFar, vs.volFar, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolPack, vs.volPack, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolPackDims, vs.volPackDims, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolRect, volRect, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirMed, vs.volAirMed, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirLayer, vs.volAirLayer, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirGround, vs.volAirGround, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirTerrU, vs.volAirTerrU, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirTerrV, vs.volAirTerrV, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirTerrFU, vs.volAirTerrFU, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirTerrFV, vs.volAirTerrFV, 16 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirTerrRef, &vs.volAirTerrRef, 4 );
+			FarCardsOff::putAt( tmplPs, off.psVolAirFlags, &vs.volAirFlags, 4 );
+			FarCardsOff::putAt( tmplPs, off.psVolFogBlend, &vs.volFogBlend, 4 );
+			if ( vk.terrKey ) {
+				t.tex[1] = WwVkPresent::FarCardTex();
+				t.tex[1].type = 0; // Texture2D
+				t.tex[1].sharedKey = vk.terrKey;
+				t.tex[1].wrap[0] = t.tex[1].wrap[1] = 0x812F;
+			}
+			if ( vTexKey ) {
+				t.tex[3] = WwVkPresent::FarCardTex();
+				t.tex[3].type = 1; // Texture3D
+				t.tex[3].sharedKey = vTexKey;
+				t.tex[3].wrap[0] = t.tex[3].wrap[1] = t.tex[3].wrap[2] = 0x812F;
+			}
+			if ( vk.tileKey ) {
+				t.tex[4] = WwVkPresent::FarCardTex();
+				t.tex[4].type = 0; // Texture2D
+				t.tex[4].sharedKey = vk.tileKey;
+				t.tex[4].minF = t.tex[4].magF = 0x2600; // GL_NEAREST
+				t.tex[4].wrap[0] = t.tex[4].wrap[1] = 0x812F;
+			}
+			if ( vk.noiseKey ) {
+				t.tex[5] = WwVkPresent::FarCardTex();
+				t.tex[5].type = 1; // Texture3D
+				t.tex[5].sharedKey = vk.noiseKey;
+				t.tex[5].wrap[0] = t.tex[5].wrap[1] = t.tex[5].wrap[2] = 0x2901; // GL_REPEAT
+			}
 		}
 	}
 

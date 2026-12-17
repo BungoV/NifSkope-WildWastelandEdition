@@ -229,7 +229,9 @@ struct SceneCard
 		QWidget * host = inAdvanced ? advWidget : bodyWidget;
 		QGridLayout * grid = inAdvanced ? advGrid : primaryGrid;
 		if ( auto * cb = qobject_cast<QComboBox *>( field ) ) {
-			cb->setSizeAdjustPolicy( QComboBox::AdjustToContents );
+			cb->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
+			cb->setMinimumContentsLength( 8 );
+			cb->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
 			cb->installEventFilter( new SceneClosedComboWheelGuard( cb ) );
 		}
 
@@ -460,7 +462,7 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	auto * area = new QScrollArea( this );
 	area->setObjectName( QStringLiteral( "SceneRows" ) );
 	area->setWidgetResizable( true );
-	area->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
+	area->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 	area->setVerticalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	area->setFrameShape( QFrame::NoFrame );
 	tree = new QWidget( area );
@@ -502,7 +504,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 		box->setObjectName( QLatin1StringView( name ) );
 		box->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
 		box->setCurrentIndex( std::clamp( tier, 0, 4 ) );
-		wwMatchFieldStyle( box );
 	};
 
 	const QSettings settings;
@@ -515,7 +516,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	modeBox->setObjectName( QStringLiteral( "sceneMode" ) );
 	modeBox->addItems( { tr( "Legacy" ), tr( "Studio" ), tr( "Lookdev" ) } );
 	modeBox->setCurrentIndex( std::clamp( wwSceneMode(), 0, 2 ) );
-	wwMatchFieldStyle( modeBox );
 	cardScene->addRow( tr( "Lighting" ), modeBox, false );
 
 	physUnitsBox = new QComboBox( tree );
@@ -523,7 +523,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	physUnitsBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	physUnitsBox->setCurrentIndex( std::clamp( wwPhysMaster(), 0, 1 ) );
 	physUnitsBox->setToolTip( tr( "Off is the game's own lighting. On lights the scene in real units: lamps, sun, sky, glowing surfaces and the camera's exposure." ) );
-	wwMatchFieldStyle( physUnitsBox );
 	cardScene->addRow( tr( "Physical Light Units" ), physUnitsBox, true );
 
 	gameLightsBox = new QDoubleSpinBox( tree );
@@ -552,7 +551,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 
 	weatherBox = new QComboBox( tree );
 	weatherBox->setObjectName( QStringLiteral( "lookdevWeather" ) );
-	wwMatchFieldStyle( weatherBox );
 	cardWeather->addRow( tr( "Weather" ), weatherBox, false );
 
 	hourBox = new QDoubleSpinBox( tree );
@@ -566,7 +564,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 
 	pluginBox = new QComboBox( tree );
 	pluginBox->setObjectName( QStringLiteral( "lookdevPlugin" ) );
-	wwMatchFieldStyle( pluginBox );
 	cardWeather->addRow( tr( "Plugin" ), pluginBox, true );
 
 	gameDayBox = new QDoubleSpinBox( tree );
@@ -596,28 +593,24 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	aerialPerspectiveBox->setObjectName( QStringLiteral( "aerialPerspective" ) );
 	aerialPerspectiveBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	aerialPerspectiveBox->setCurrentIndex( std::clamp( wwAtmoAp(), 0, 1 ) );
-	wwMatchFieldStyle( aerialPerspectiveBox );
 	cardSky->addRow( tr( "Aerial Perspective" ), aerialPerspectiveBox, true );
 
 	sunlightFromSkyBox = new QComboBox( tree );
 	sunlightFromSkyBox->setObjectName( QStringLiteral( "sunlightFromSky" ) );
 	sunlightFromSkyBox->addItems( { tr( "Off" ), tr( "Tint" ), tr( "Full" ) } );
 	sunlightFromSkyBox->setCurrentIndex( std::clamp( wwAtmoSun(), 0, 2 ) );
-	wwMatchFieldStyle( sunlightFromSkyBox );
 	cardSky->addRow( tr( "Sunlight From Sky" ), sunlightFromSkyBox, true );
 
 	skyColorBox = new QComboBox( tree );
 	skyColorBox->setObjectName( QStringLiteral( "skyColor" ) );
 	skyColorBox->addItems( { tr( "Physical" ), tr( "Weather Tint" ) } );
 	skyColorBox->setCurrentIndex( std::clamp( wwAtmoTint(), 0, 1 ) );
-	wwMatchFieldStyle( skyColorBox );
 	cardSky->addRow( tr( "Sky Color" ), skyColorBox, true );
 
 	giSkyFromPhysicalBox = new QComboBox( tree );
 	giSkyFromPhysicalBox->setObjectName( QStringLiteral( "giSkyFromPhysicalSky" ) );
 	giSkyFromPhysicalBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	giSkyFromPhysicalBox->setCurrentIndex( std::clamp( wwAtmoGi(), 0, 1 ) );
-	wwMatchFieldStyle( giSkyFromPhysicalBox );
 	cardSky->addRow( tr( "GI Sky From Physical Sky" ), giSkyFromPhysicalBox, true );
 
 	makeCheck( sunBox, "lookdevSun", wwLookdevSun() );
@@ -627,7 +620,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	sunPathBox->setObjectName( QStringLiteral( "sunPath" ) );
 	sunPathBox->addItems( { tr( "Engine" ), tr( "Real" ) } );
 	sunPathBox->setCurrentIndex( std::clamp( wwSunPathMode(), 0, 1 ) );
-	wwMatchFieldStyle( sunPathBox );
 	cardSky->addRow( tr( "Sun Path" ), sunPathBox, true );
 
 	makeCheck( moonBox, "lookdevMoon", wwLookdevMoon() );
@@ -637,7 +629,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	moonPhaseStarsBox->setObjectName( QStringLiteral( "moonPhaseStars" ) );
 	moonPhaseStarsBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	moonPhaseStarsBox->setCurrentIndex( std::clamp( wwAtmoNight(), 0, 1 ) );
-	wwMatchFieldStyle( moonPhaseStarsBox );
 	cardSky->addRow( tr( "Moon Phase and Stars" ), moonPhaseStarsBox, true );
 
 	bodySizeBox = new QComboBox( tree );
@@ -645,14 +636,12 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	bodySizeBox->addItems( { tr( "Physical" ), tr( "Medium" ), tr( "Game" ), tr( "Large" ) } );
 	bodySizeBox->setCurrentIndex( std::clamp( wwAtmoBodySize(), 0, 3 ) );
 	bodySizeBox->setToolTip( tr( "The drawn size of the sun and the moon. Physical is the real size in the sky, Medium draws the moon 4 degrees across, Game is the game's own, Large is half again bigger. The light does not change." ) );
-	wwMatchFieldStyle( bodySizeBox );
 	cardSky->addRow( tr( "Sun and Moon Size" ), bodySizeBox, true );
 
 	exposureFromSkyBox = new QComboBox( tree );
 	exposureFromSkyBox->setObjectName( QStringLiteral( "exposureFromSky" ) );
 	exposureFromSkyBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	exposureFromSkyBox->setCurrentIndex( std::clamp( wwAtmoExpo(), 0, 1 ) );
-	wwMatchFieldStyle( exposureFromSkyBox );
 	cardSky->addRow( tr( "Exposure From Sky" ), exposureFromSkyBox, true );
 
 	/* ---- 4. Volumetric Clouds (master = cloudsBox, collapsed) ---- */
@@ -671,14 +660,12 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	cloudVarietyBox->setObjectName( QStringLiteral( "cloudVariety" ) );
 	cloudVarietyBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	cloudVarietyBox->setCurrentIndex( std::clamp( wwCloudVolVariety(), 0, 1 ) );
-	wwMatchFieldStyle( cloudVarietyBox );
 	cardClouds->addRow( tr( "Cloud Variety" ), cloudVarietyBox, true );
 
 	cloudShadowsBox = new QComboBox( tree );
 	cloudShadowsBox->setObjectName( QStringLiteral( "cloudShadows" ) );
 	cloudShadowsBox->addItems( { tr( "Follows Clouds" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
 	cloudShadowsBox->setCurrentIndex( std::clamp( wwCloudShadowChoice(), 0, 4 ) );
-	wwMatchFieldStyle( cloudShadowsBox );
 	cardClouds->addRow( tr( "Cloud Shadows" ), cloudShadowsBox, true );
 
 	makeTierCombo( flyThroughCloudsBox, "flyThroughClouds", wwCloudFlyTier() );
@@ -723,7 +710,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	aoMethodBox->setObjectName( QStringLiteral( "aoMethod" ) );
 	aoMethodBox->addItems( { tr( "Off" ), tr( "GTAO" ), tr( "GTAO-VB" ), tr( "XeGTAO" ), tr( "XeGTAO-VB" ), tr( "HBAO+" ) } );
 	aoMethodBox->setCurrentIndex( initAoMethod );
-	wwMatchFieldStyle( aoMethodBox );
 	cardAo->addRow( tr( "AO Method" ), aoMethodBox, false );
 
 	/* ---- 7. Global Illumination (master = giMasterBox, collapsed) ---- */
@@ -772,7 +758,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	bloomBox->setObjectName( QStringLiteral( "cellBloom" ) );
 	bloomBox->addItems( { tr( "Vanilla" ), tr( "Fusion Shaders" ) } );
 	bloomBox->setCurrentIndex( wwCellBloomSettings().fo4cs ? 1 : 0 );
-	wwMatchFieldStyle( bloomBox );
 	cardBloom->addRow( tr( "Bloom Mode" ), bloomBox, false );
 	bloomBox->setEnabled( !wwCellBloomPinned( "mode" ) );
 

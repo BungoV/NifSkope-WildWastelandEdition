@@ -45,6 +45,7 @@ static bool shadowCacheCheck()
 	return on;
 }
 #include "features/far-lod/cellfarlod.h"	// lane SHADOWSHIMMER2: the far sway sample the colour pass takes
+#include "features/far-lod/impostorchunk.h"	// Wave 251: impostor tree crown casters in native Vulkan CSM
 
 #include "features/shadows/shadowatsampler.h"	// lane VKSHADOW9 (R1): the alpha test samples with anisotropy 1
 
@@ -1231,10 +1232,12 @@ static void sunShadowPassImpl( Scene * scene )
 			float clip[kCascades][16] = {};
 			bool bothFaces = false, decalsPass = false, noBias = false;
 			std::uint64_t gen = 0;
+			std::uint64_t cardGen = 0;
 			bool valid = false;
 		} sCsmNativeCache;
 		const std::uintptr_t csmKey = reinterpret_cast<std::uintptr_t>( &s.tex );
 		const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
+		const std::uint64_t cardGen = ImpostorChunk::cellFarCount() > 0 ? ( ImpostorChunk::cellFarGen() + 1ull ) : 0ull;
 		const int nNodes = int( scene->nodes.list().size() );
 		const int nShapes = int( scene->shapes.size() );
 		bool clipsSame = ( sCsmNativeCache.nC == nC );
@@ -1244,7 +1247,7 @@ static void sunShadowPassImpl( Scene * scene )
 			&& sCsmNativeCache.nNodes == nNodes && sCsmNativeCache.nShapes == nShapes
 			&& sCsmNativeCache.map == s.map && sCsmNativeCache.D == s.D
 			&& sCsmNativeCache.bothFaces == bothFaces && sCsmNativeCache.decalsPass == decalsPass
-			&& sCsmNativeCache.noBias == noBias && sCsmNativeCache.gen == cacheGen
+			&& sCsmNativeCache.noBias == noBias && sCsmNativeCache.gen == cacheGen && sCsmNativeCache.cardGen == cardGen
 			&& clipsSame && WwVkPresent::sharedTargetIs( csmKey, 0u ) ) {
 			s.last = QStringLiteral( "native-vk-cached" );
 			return;
@@ -1315,6 +1318,41 @@ static void sunShadowPassImpl( Scene * scene )
 			totalTris += std::uint64_t( nTris );
 		}
 
+		// Wave 251: Batch placed far tree impostor crown casters into native Vulkan CSM so impostor trees cast sun shadows
+		static std::uint64_t sCardCasterGen = 0ull;
+		static QVector<ImpostorChunk::FarCasterPiece> sCardCasters;
+		if ( cardGen != 0ull ) {
+			if ( sCardCasterGen != cardGen ) {
+				ImpostorChunk::cellFarCasters( sCardCasters, 1.0f, nullptr, nullptr );
+				sCardCasterGen = cardGen;
+			}
+			const Matrix4 viewM = scene->view.toMatrix4();
+			for ( int pi = 0; pi < sCardCasters.size(); pi++ ) {
+				const ImpostorChunk::FarCasterPiece & pc = sCardCasters.at( pi );
+				if ( pc.verts.isEmpty() || pc.tris.isEmpty() )
+					continue;
+				const std::uint32_t mi = std::uint32_t( meshes.size() );
+				const std::uint32_t nIdx = std::uint32_t( pc.tris.size() * 3 );
+				for ( int i = 0; i < nC; i++ ) {
+					auto & dst = mdrawsByCasc[i][1]; // double-sided crown pyramids
+					dst.push_back( mi );
+					dst.push_back( mi );
+					dst.push_back( 0u );
+					dst.push_back( nIdx );
+				}
+				WwVkPresent::CsmMesh m;
+				m.key = 0xFA2C0001ull + std::uintptr_t( pi );
+				m.gen = cardGen;
+				m.pos = &( pc.verts.constData()[0][0] );
+				m.verts = std::uint32_t( pc.verts.size() );
+				m.idx = reinterpret_cast<const std::uint16_t *>( pc.tris.constData() );
+				m.indices = nIdx;
+				meshes.push_back( m );
+				mats.insert( mats.end(), viewM.data(), viewM.data() + 16 );
+				totalTris += std::uint64_t( pc.tris.size() );
+			}
+		}
+
 		std::vector<std::uint32_t> flatMDraws;
 		WwVkPresent::CsmRun run;
 		run.map = s.map;
@@ -1367,6 +1405,7 @@ static void sunShadowPassImpl( Scene * scene )
 			sCsmNativeCache.decalsPass = decalsPass;
 			sCsmNativeCache.noBias = noBias;
 			sCsmNativeCache.gen = cacheGen;
+			sCsmNativeCache.cardGen = cardGen;
 			sCsmNativeCache.valid = true;
 		} else {
 			sCsmNativeCache.valid = false;
