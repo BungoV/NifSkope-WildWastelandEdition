@@ -1075,7 +1075,6 @@ void frag_main()
 		float3 rawEmit = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );
 		flatEmitLin = rawEmit;
 		pbrEmitLin = rawEmit * lerp( 1.0, hlodNightFactor, nightSwitch ) * hlodPhysEmitBoost;
-		color.rgb += pbrEmitLin;
 	}
 	if ( hasHlodSkyVisMap ) {
 		float hlodIsProto = 1.0 - step( 0.975, C.a );
@@ -1084,18 +1083,22 @@ void frag_main()
 		flatEmitLin += vEmit;
 		float3 vEmitLit = vEmit * hlodNightFactor * hlodPhysEmitBoost;
 		pbrEmitLin += vEmitLit;
-		color.rgb += vEmitLit;
 	}
 
 #ifdef WW_CELLLIGHTS
-	float3 cellSsrScene = color.rgb;	// what the reflections' march samples (probe 60)
+	float3 cellSsrScene = color.rgb + pbrEmitLin;	// what the reflections' march samples (probe 60, includes emissives)
 	if ( cellOn && cellProbe == 60 ) {
 		float3 em = clamp( pbrEmitLin, (float3)( 0.0 ), max( cellSsrScene, (float3)( 0.0 ) ) );	// coverage in a
 		cellEmitOut = float4( em, dot( em, float3( 0.2126, 0.7152, 0.0722 ) ) > 1.0e-6 ? 1.0 : 0.0 );
 	}
-	// lane AO1: the ambient obscurance on the whole lit colour, before the fog
+	// lane AO1 / Wave 252: AO modulates lit diffuse/specular ONLY; self-emission is purely additive (OpenPBR)
 	if ( cellOn )
 		color.rgb *= cellAoShared( wwFarAo );	// MODULES1 10c: near (screen) and far (baked) through one rule
+	color.rgb += pbrEmitLin;
+#else
+	color.rgb += pbrEmitLin;
+#endif
+#ifdef WW_CELLLIGHTS
 #ifdef WW_DV
 	float3 wwDvLit = max( color.rgb, (float3)( 0.0 ) );	// lane DEBUGVIEW1: the lit colour before the fog
 #endif

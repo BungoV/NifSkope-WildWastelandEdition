@@ -60,6 +60,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "harnesswindow.h"
 #include "gl/campath.h"		// WW_RENDER_PATH
 #include "gl/lookdevstage.h"	// the path's hour step
+#include "features/weather/esmweather.h"	// WwWeatherEntry for Shading popover Weather dropdown
 #include "features/post/gametaa.h"
 #include "features/post/cellpost.h"
 #include "features/gi/cellssgi.h"
@@ -26467,61 +26468,63 @@ void NifSkope::initDockWidgets()
 		} );
 		modeLay->addWidget( chkPbrmAuto );
 
-		// --- Card 2: Flat & Split View ---
-		auto * flatLay = makeCard( tr( "Flat & Split View" ) );
-		auto * flatForm = new QFormLayout();
-		flatForm->setContentsMargins( 0, 0, 0, 0 );
-		flatForm->setHorizontalSpacing( 6 );
-		flatForm->setVerticalSpacing( 6 );
-		flatForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
-		// Wave 251A: PBRMaterialEditorQt 1:1 QComboBox-styled searchable Channel dropdown (QPushButton for true left-aligned text + thin V-chevron + seamless weld)
-		auto * btnChannel = new QPushButton( pop );
-		btnChannel->setObjectName( QStringLiteral( "ChannelComboButton" ) );
-		btnChannel->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
-		btnChannel->setStyleSheet( QStringLiteral(
-			"QPushButton { background: #232529; color: #e6e8eb; border: 1px solid #3c3f45; border-radius: 3px; "
-			"min-height: 24px; max-height: 24px; padding: 0px 24px 0px 10px; text-align: left; outline: none; } "
-			"QPushButton:hover { background: #2e3239; border-color: #707887; } "
-			"QPushButton:pressed, QPushButton[menuOpen=\"true\"] { background: #26282d; border: 1px solid #444850; "
-			"border-bottom-color: #26282d; border-top-left-radius: 3px; border-top-right-radius: 3px; "
-			"border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; color: #e6e8eb; } "
-			"QPushButton[menuOpenUp=\"true\"] { background: #26282d; border: 1px solid #444850; "
-			"border-top-color: #26282d; border-top-left-radius: 0px; border-top-right-radius: 0px; "
-			"border-bottom-left-radius: 3px; border-bottom-right-radius: 3px; color: #e6e8eb; } "
-			"QPushButton:disabled { background: #212327; border-color: #32353a; color: #777c84; } "
-			"QPushButton::menu-indicator { image: url(:/wnd/chevron_down.xpm); subcontrol-origin: padding; "
+		// Wave 252A: Shared label width & PBRMaterialEditorQt 1:1 searchable combo styling across Shading popover cards
+		const int formLabelW = pop->fontMetrics().horizontalAdvance( tr( "Cloud Density" ) ) + 6;
+		auto makeFormLabel = [pop, formLabelW]( const QString & text ) -> QLabel * {
+			auto * l = new QLabel( text, pop );
+			l->setFixedWidth( formLabelW );
+			l->setAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+			return l;
+		};
+		const QString kComboBtnQss = QStringLiteral(
+			"QPushButton#ChannelComboButton, QPushButton#WeatherComboButton { background: #232529; color: #e6e8eb; "
+			"border: 1px solid #3c3f45; border-radius: 3px; min-height: 24px; max-height: 24px; "
+			"padding: 0px 24px 0px 10px; padding-left: 10px; padding-right: 24px; text-align: left; outline: none; } "
+			"QPushButton#ChannelComboButton:hover, QPushButton#WeatherComboButton:hover { background: #2e3239; border-color: #707887; } "
+			"QPushButton#ChannelComboButton:pressed, QPushButton#ChannelComboButton[menuOpen=\"true\"], "
+			"QPushButton#WeatherComboButton:pressed, QPushButton#WeatherComboButton[menuOpen=\"true\"] { "
+			"background: #26282d; border: 1px solid #444850; border-bottom-color: #26282d; "
+			"border-top-left-radius: 3px; border-top-right-radius: 3px; border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; color: #e6e8eb; } "
+			"QPushButton#ChannelComboButton[menuOpenUp=\"true\"], QPushButton#WeatherComboButton[menuOpenUp=\"true\"] { "
+			"background: #26282d; border: 1px solid #444850; border-top-color: #26282d; "
+			"border-top-left-radius: 0px; border-top-right-radius: 0px; border-bottom-left-radius: 3px; border-bottom-right-radius: 3px; color: #e6e8eb; } "
+			"QPushButton#ChannelComboButton:disabled, QPushButton#WeatherComboButton:disabled { "
+			"background: #212327; border-color: #32353a; color: #777c84; } "
+			"QPushButton#ChannelComboButton::menu-indicator, QPushButton#WeatherComboButton::menu-indicator { "
+			"image: url(:/wnd/chevron_down.xpm); subcontrol-origin: border; "
 			"subcontrol-position: center right; right: 7px; width: 10px; height: 6px; } "
-			"QPushButton::menu-indicator:disabled { image: url(:/wnd/chevron_down_disabled.xpm); }" ) );
-		auto * chanMenu = new QMenu( btnChannel );
-		chanMenu->setObjectName( QStringLiteral( "ChannelComboMenu" ) );
-		chanMenu->setProperty( "wwComboPopup", true );
-		chanMenu->setStyleSheet( QStringLiteral(
+			"QPushButton#ChannelComboButton::menu-indicator:disabled, QPushButton#WeatherComboButton::menu-indicator:disabled { "
+			"image: url(:/wnd/chevron_down_disabled.xpm); }" );
+		struct WwComboButton final : public QPushButton
+		{
+			using QPushButton::QPushButton;
+			void paintEvent( QPaintEvent * ) override
+			{
+				QPainter p( this );
+				QStyleOptionButton opt;
+				initStyleOption( &opt );
+				const QString savedText = opt.text;
+				opt.text.clear();
+				style()->drawControl( QStyle::CE_PushButton, &opt, &p, this );
+				// Exact 10px left padding & 24px right padding (1px border + 10px / 24px), 1:1 with QComboBox
+				const QRect textRect = rect().adjusted( 11, 0, -25, 0 );
+				p.setPen( isEnabled() ? QColor( 0xe6, 0xe8, 0xeb ) : QColor( 0x77, 0x7c, 0x84 ) );
+				const QString elided = fontMetrics().elidedText( savedText, Qt::ElideRight, std::max( 0, textRect.width() ) );
+				p.drawText( textRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided );
+			}
+		};
+		const QString kComboMenuQss = QStringLiteral(
 			"QMenu { background: #26282d; color: #e6e8eb; border: 1px solid #444850; border-top: none; "
 			"border-top-left-radius: 0px; border-top-right-radius: 0px; "
 			"border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; padding: 3px; } "
 			"QMenu[barMenuUp=\"true\"] { border: 1px solid #444850; border-bottom: none; "
 			"border-top-left-radius: 6px; border-top-right-radius: 6px; "
-			"border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; }" ) );
-		auto * chanPop = new QWidget( chanMenu );
-		chanPop->setStyleSheet( QStringLiteral( "background: transparent; border: none;" ) );
-		auto * chanPopLay = new QVBoxLayout( chanPop );
-		chanPopLay->setContentsMargins( 0, 0, 0, 0 );
-		chanPopLay->setSpacing( 2 );
-		auto * edtChanSearch = new QLineEdit( chanPop );
-		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
-		edtChanSearch->setClearButtonEnabled( true );
-		edtChanSearch->setStyleSheet( QStringLiteral(
+			"border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; }" );
+		const QString kComboSearchQss = QStringLiteral(
 			"QLineEdit { background: #1c1e22; border: 1px solid #3c3f45; border-radius: 3px; "
 			"color: #e6e8eb; padding: 3px 6px; margin: 2px 2px 4px 2px; min-height: 20px; max-height: 22px; } "
-			"QLineEdit:focus { border-color: #528bff; }" ) );
-		chanPopLay->addWidget( edtChanSearch );
-		auto * lstChannel = new QListWidget( chanPop );
-		lstChannel->setFrameShape( QFrame::NoFrame );
-		lstChannel->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
-		lstChannel->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
-		lstChannel->setMinimumWidth( 0 );
-		lstChannel->setFixedHeight( 260 );
-		lstChannel->setStyleSheet( QStringLiteral(
+			"QLineEdit:focus { border-color: #528bff; }" );
+		const QString kComboListQss = QStringLiteral(
 			"QListWidget { background: transparent; border: none; outline: 0; padding: 0px; } "
 			"QListWidget::item { padding: 4px 8px 4px 6px; min-height: 20px; border-radius: 3px; "
 			"margin: 0px 0px 2px 0px; color: #e6e8eb; } "
@@ -26532,7 +26535,40 @@ void NifSkope::initDockWidgets()
 			"QScrollBar::handle:vertical { background: #4e535d; min-height: 28px; border-radius: 3px; margin: 2px; } "
 			"QScrollBar::handle:vertical:hover { background: #636976; } "
 			"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { width: 0px; height: 0px; border: none; background: none; } "
-			"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }" ) );
+			"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }" );
+
+		// --- Card 2: Flat & Split View ---
+		auto * flatLay = makeCard( tr( "Flat & Split View" ) );
+		auto * chanRow = new QHBoxLayout();
+		chanRow->setContentsMargins( 0, 0, 0, 0 );
+		chanRow->setSpacing( 6 );
+		// Wave 251A/252A: PBRMaterialEditorQt 1:1 QComboBox-styled searchable Channel dropdown (WwComboButton for exact 10px left-aligned text + thin V-chevron + seamless weld)
+		auto * btnChannel = new WwComboButton( pop );
+		btnChannel->setObjectName( QStringLiteral( "ChannelComboButton" ) );
+		btnChannel->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
+		btnChannel->setMinimumWidth( 0 );
+		btnChannel->setStyleSheet( kComboBtnQss );
+		auto * chanMenu = new QMenu( btnChannel );
+		chanMenu->setObjectName( QStringLiteral( "ChannelComboMenu" ) );
+		chanMenu->setProperty( "wwComboPopup", true );
+		chanMenu->setStyleSheet( kComboMenuQss );
+		auto * chanPop = new QWidget( chanMenu );
+		chanPop->setStyleSheet( QStringLiteral( "background: transparent; border: none;" ) );
+		auto * chanPopLay = new QVBoxLayout( chanPop );
+		chanPopLay->setContentsMargins( 0, 0, 0, 0 );
+		chanPopLay->setSpacing( 2 );
+		auto * edtChanSearch = new QLineEdit( chanPop );
+		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
+		edtChanSearch->setClearButtonEnabled( true );
+		edtChanSearch->setStyleSheet( kComboSearchQss );
+		chanPopLay->addWidget( edtChanSearch );
+		auto * lstChannel = new QListWidget( chanPop );
+		lstChannel->setFrameShape( QFrame::NoFrame );
+		lstChannel->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		lstChannel->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
+		lstChannel->setMinimumWidth( 0 );
+		lstChannel->setFixedHeight( 260 );
+		lstChannel->setStyleSheet( kComboListQss );
 		chanPopLay->addWidget( lstChannel );
 		auto * chanWa = new QWidgetAction( chanMenu );
 		chanWa->setDefaultWidget( chanPop );
@@ -26675,8 +26711,9 @@ void NifSkope::initDockWidgets()
 			populateFlatChannels();
 		} );
 		connect( edtChanSearch, &QLineEdit::textChanged, lstChannel, populateFlatChannels );
-		flatForm->addRow( tr( "Channel" ), btnChannel );
-		flatLay->addLayout( flatForm );
+		chanRow->addWidget( makeFormLabel( tr( "Channel" ) ), 0 );
+		chanRow->addWidget( btnChannel, 1 );
+		flatLay->addLayout( chanRow );
 
 		auto * chkSplit = new QCheckBox( tr( "A|B Split View" ), pop );
 		chkSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
@@ -26753,7 +26790,130 @@ void NifSkope::initDockWidgets()
 		rtForm->setContentsMargins( 0, 0, 0, 0 );
 		rtForm->setHorizontalSpacing( 6 );
 		rtForm->setVerticalSpacing( 6 );
+		rtForm->setLabelAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+		rtForm->setFormAlignment( Qt::AlignLeft | Qt::AlignTop );
 		rtForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
+
+		// Wave 252A: Searchable Weather dropdown (loaded ESM/ESP plugins + .recx weathers), 1:1 PBRM combo style
+		auto * weatherRow = new QWidget( pop );
+		auto * weatherRowLay = new QHBoxLayout( weatherRow );
+		weatherRowLay->setContentsMargins( 0, 0, 0, 0 );
+		weatherRowLay->setSpacing( 0 );
+		auto * btnWeather = new WwComboButton( tr( "Default Weather" ), weatherRow );
+		btnWeather->setObjectName( QStringLiteral( "WeatherComboButton" ) );
+		btnWeather->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
+		btnWeather->setMinimumWidth( 0 );
+		btnWeather->setStyleSheet( kComboBtnQss );
+		auto * weatherMenu = new QMenu( btnWeather );
+		weatherMenu->setObjectName( QStringLiteral( "WeatherComboMenu" ) );
+		weatherMenu->setProperty( "wwComboPopup", true );
+		weatherMenu->setStyleSheet( kComboMenuQss );
+		auto * weatherPop = new QWidget( weatherMenu );
+		weatherPop->setStyleSheet( QStringLiteral( "background: transparent; border: none;" ) );
+		auto * weatherPopLay = new QVBoxLayout( weatherPop );
+		weatherPopLay->setContentsMargins( 0, 0, 0, 0 );
+		weatherPopLay->setSpacing( 2 );
+		auto * edtWeatherSearch = new QLineEdit( weatherPop );
+		edtWeatherSearch->setPlaceholderText( tr( "Search weathers..." ) );
+		edtWeatherSearch->setClearButtonEnabled( true );
+		edtWeatherSearch->setStyleSheet( kComboSearchQss );
+		weatherPopLay->addWidget( edtWeatherSearch );
+		auto * lstWeather = new QListWidget( weatherPop );
+		lstWeather->setFrameShape( QFrame::NoFrame );
+		lstWeather->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		lstWeather->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
+		lstWeather->setMinimumWidth( 0 );
+		lstWeather->setFixedHeight( 260 );
+		lstWeather->setStyleSheet( kComboListQss );
+		weatherPopLay->addWidget( lstWeather );
+		auto * weatherWa = new QWidgetAction( weatherMenu );
+		weatherWa->setDefaultWidget( weatherPop );
+		weatherMenu->addAction( weatherWa );
+		btnWeather->setMenu( weatherMenu );
+		weatherRowLay->addWidget( btnWeather, 1 );
+
+		auto populateWeathers = [btnWeather, lstWeather, edtWeatherSearch]() {
+			const QString filter = edtWeatherSearch ? edtWeatherSearch->text().trimmed() : QString();
+			const QVector<WwWeatherEntry> list = wwLookdevWeathers();
+			const QString key = wwLookdevWeatherKey();
+			const QString region = wwLookdevRegion();
+			QString curLabel;
+			QString curTip;
+			QSignalBlocker blk( lstWeather );
+			lstWeather->clear();
+			QListWidgetItem * selItem = nullptr;
+			for ( const WwWeatherEntry & e : list ) {
+				const QString id = QString( "%1" ).arg( e.formID, 8, 16, QChar( '0' ) ).toUpper();
+				const QString lbl = QStringLiteral( "%1 [%2]" ).arg( e.edid, id );
+				const QString itemKey = e.edid.isEmpty() ? id : e.edid;
+				QString tip = lbl;
+				if ( !e.srcFile.isEmpty() ) {
+					if ( e.override() && !e.ownerFile.isEmpty() )
+						tip = QStringLiteral( "%1\nSource: %2 (overrides %3)" ).arg( lbl, e.srcFile, e.ownerFile );
+					else
+						tip = QStringLiteral( "%1\nSource: %2" ).arg( lbl, e.srcFile );
+				}
+				const bool isCur = ( e.edid.compare( key, Qt::CaseInsensitive ) == 0
+					|| id.compare( key, Qt::CaseInsensitive ) == 0
+					|| key.endsWith( QStringLiteral( "[" ) + id + QStringLiteral( "]" ), Qt::CaseInsensitive ) );
+				if ( isCur ) {
+					curLabel = lbl;
+					curTip = tip;
+				}
+				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive )
+					&& !e.srcFile.contains( filter, Qt::CaseInsensitive ) )
+					continue;
+				auto * it = new QListWidgetItem( lbl, lstWeather );
+				it->setData( Qt::UserRole, itemKey );
+				it->setToolTip( tip );
+				if ( isCur )
+					selItem = it;
+			}
+			if ( list.isEmpty() ) {
+				auto * emptyIt = new QListWidgetItem( QObject::tr( "No weathers loaded" ), lstWeather );
+				emptyIt->setFlags( Qt::NoItemFlags );
+				curLabel = key.isEmpty() ? QObject::tr( "No weathers loaded" ) : key;
+			} else if ( curLabel.isEmpty() ) {
+				const WwWeatherEntry & first = list.first();
+				const QString id = QString( "%1" ).arg( first.formID, 8, 16, QChar( '0' ) ).toUpper();
+				curLabel = key.isEmpty() ? QStringLiteral( "%1 [%2]" ).arg( first.edid, id ) : key;
+			}
+			btnWeather->setText( curLabel );
+			QString btnTip = curTip.isEmpty() ? curLabel : curTip;
+			if ( !region.isEmpty() )
+				btnTip += QStringLiteral( "\n" ) + QObject::tr( "Region: %1" ).arg( region );
+			btnWeather->setToolTip( btnTip );
+			if ( selItem ) {
+				lstWeather->setCurrentItem( selItem );
+				lstWeather->scrollToItem( selItem, QAbstractItemView::PositionAtCenter );
+			}
+		};
+		connect( shadeMenu, &QMenu::aboutToShow, btnWeather, populateWeathers );
+		connect( weatherMenu, &QMenu::aboutToShow, btnWeather, [btnWeather, weatherMenu, weatherPop, edtWeatherSearch, populateWeathers]() {
+			const int popW = std::max( 220, btnWeather->width() );
+			weatherMenu->setFixedWidth( popW );
+			weatherPop->setFixedWidth( std::max( 200, popW - 8 ) );
+			if ( edtWeatherSearch ) {
+				edtWeatherSearch->clear();
+				edtWeatherSearch->setFocus();
+			}
+			populateWeathers();
+		} );
+		connect( edtWeatherSearch, &QLineEdit::textChanged, lstWeather, populateWeathers );
+		connect( lstWeather, &QListWidget::itemClicked, this, [this, btnWeather, weatherMenu]( QListWidgetItem * it ) {
+			if ( !it || !( it->flags() & Qt::ItemIsEnabled ) ) return;
+			const QString key = it->data( Qt::UserRole ).toString();
+			if ( key.isEmpty() ) return;
+			wwLookdevSetWeather( key );
+			const QString lbl = it->text();
+			btnWeather->setText( lbl );
+			btnWeather->setToolTip( it->toolTip().isEmpty() ? lbl : it->toolTip() );
+			if ( ogl )
+				ogl->update();
+			if ( weatherMenu )
+				weatherMenu->close();
+		} );
+		rtForm->addRow( makeFormLabel( tr( "Weather" ) ), weatherRow );
 
 		auto * hourRow = new QWidget( pop );
 		auto * hourLay = new QHBoxLayout( hourRow );
@@ -26768,7 +26928,7 @@ void NifSkope::initDockWidgets()
 		lblHour->setFixedWidth( 38 );
 		hourLay->addWidget( sldHour, 1 );
 		hourLay->addWidget( lblHour, 0 );
-		rtForm->addRow( tr( "Hour" ), hourRow );
+		rtForm->addRow( makeFormLabel( tr( "Hour" ) ), hourRow );
 
 		auto * cloudRow = new QWidget( pop );
 		auto * cloudLay = new QHBoxLayout( cloudRow );
@@ -26783,7 +26943,7 @@ void NifSkope::initDockWidgets()
 		lblCloud->setFixedWidth( 38 );
 		cloudLay->addWidget( sldCloud, 1 );
 		cloudLay->addWidget( lblCloud, 0 );
-		rtForm->addRow( tr( "Cloud Density" ), cloudRow );
+		rtForm->addRow( makeFormLabel( tr( "Cloud Density" ) ), cloudRow );
 
 		auto * fogRow = new QWidget( pop );
 		auto * fogLay = new QHBoxLayout( fogRow );
@@ -26798,7 +26958,7 @@ void NifSkope::initDockWidgets()
 		lblFog->setFixedWidth( 38 );
 		fogLay->addWidget( sldFog, 1 );
 		fogLay->addWidget( lblFog, 0 );
-		rtForm->addRow( tr( "Fog Density" ), fogRow );
+		rtForm->addRow( makeFormLabel( tr( "Fog Density" ) ), fogRow );
 
 		// Wave 236C: Tonemapper & Exposure moved from Scene window into Shading popover
 		auto * cmbTonemap = new QComboBox( pop );
@@ -26825,7 +26985,7 @@ void NifSkope::initDockWidgets()
 			if ( ogl )
 				ogl->update();
 		} );
-		rtForm->addRow( tr( "Tonemapper" ), cmbTonemap );
+		rtForm->addRow( makeFormLabel( tr( "Tonemapper" ) ), cmbTonemap );
 
 		auto * expRow = new QWidget( pop );
 		auto * expLay = new QHBoxLayout( expRow );
@@ -26867,7 +27027,7 @@ void NifSkope::initDockWidgets()
 		expLay->addWidget( sldExposure, 1 );
 		expLay->addWidget( lblExposure, 0 );
 		expLay->addWidget( btnExpReset, 0 );
-		rtForm->addRow( tr( "Exposure" ), expRow );
+		rtForm->addRow( makeFormLabel( tr( "Exposure" ) ), expRow );
 
 		connect( shadeMenu, &QMenu::aboutToShow, pop, [pop, syncTonemapCombo, syncExposureSlider]() {
 			syncTonemapCombo();

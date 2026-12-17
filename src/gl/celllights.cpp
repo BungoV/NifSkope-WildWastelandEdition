@@ -737,12 +737,12 @@ int wwCellFarDotsDraw( Scene * scene )
 	if ( !scene )
 		return 0;
 
-	// Wave 238A: .lodh light dots -> Pure-Vulkan instanced Gaussian billboard sprites (Direct View & HDR Cell View)
+	// Wave 238A / Wave 252: .lodh light dots -> Pure-Vulkan instanced Gaussian billboard sprites (Direct View & HDR Cell View)
 	if ( scene->nifModel ) {
 		const auto itLodh = lodhDotsMap().constFind( scene->nifModel );
 		if ( itLodh != lodhDotsMap().constEnd() && !itLodh->empty() && WwVkPresent::viewIsNative() ) {
-			Renderer * r = scene->renderer;
-			if ( !r || !r->globalUniforms )
+			const FloatVector4 * pm = scene->activeProjection();
+			if ( !pm )
 				return 0;
 			const bool directMode = !wwCellHdrActive();
 			const bool physUnits = !directMode && wwPhysSkyOn();
@@ -792,7 +792,6 @@ int wwCellFarDotsDraw( Scene * scene )
 					w -= vt.rotation( k, j ) * vt.translation[k];
 				cam[j] = w / sc;
 			}
-			const auto & pm = r->globalUniforms->projectionMatrix;
 			static WwVkPresent::FarDotsRun t;
 			t = WwVkPresent::FarDotsRun();
 			if ( directMode ) {
@@ -820,7 +819,16 @@ int wwCellFarDotsDraw( Scene * scene )
 			for ( int k = 0; k < 5; k++ )
 				t.tex[k].type = kType[k];
 			std::string why;
-			if ( WwVkPresent::farDotsRun( t, why ) ) {
+			const bool ok = WwVkPresent::farDotsRun( t, why );
+			{
+				static int sLastN = -1, sLastOk = -1;
+				if ( sLastN != t.n || sLastOk != ( ok ? 1 : 0 ) ) {
+					sLastN = t.n; sLastOk = ok ? 1 : 0;
+					std::fprintf( stderr, "far dots lodh: drawn=%d ok=%d direct=%d phys=%d night=%.2f why='%s'\n",
+						t.n, ok ? 1 : 0, directMode ? 1 : 0, physUnits ? 1 : 0, double( nightK ), why.c_str() );
+				}
+			}
+			if ( ok ) {
 				s.dotsLast = t.n;
 				return t.n;
 			}

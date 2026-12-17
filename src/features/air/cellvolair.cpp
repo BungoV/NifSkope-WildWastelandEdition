@@ -5142,6 +5142,20 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	pub.t.start();
 
 	s.last = QStringLiteral( "on(native,%1x%2x%3,terr=%4)" ).arg( cols ).arg( rows ).arg( slices ).arg( g.terrNote );
+	{
+		static QString sLastNote;
+		const QString cur = QStringLiteral( "terr=%1 sigma0=%2 invH=%3 G.s=%4 invHg=%5 zTop=%6" )
+			.arg( g.terrNote )
+			.arg( double( M.sigma0 ), 0, 'g', 4 )
+			.arg( double( M.invH ), 0, 'g', 4 )
+			.arg( double( G.s ), 0, 'f', 3 )
+			.arg( double( G.invHg ), 0, 'g', 4 )
+			.arg( double( zTop ), 0, 'f', 0 );
+		if ( cur != sLastNote ) {
+			sLastNote = cur;
+			std::fprintf( stderr, "volair native: %s\n", qPrintable( cur ) );
+		}
+	}
 	return true;
 }
 
