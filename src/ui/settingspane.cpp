@@ -249,6 +249,17 @@ void SettingsPane::writePane( QWidget * w, QSettings & settings )
  * General
  */
 
+/*! Each ColorLineEdit lays out its own title, so the swatch bars stacked in a
+ *  column started wherever their own title ended. One shared title width per
+ *  column lines them up.
+ */
+static void wwAlignColorTitles( ColorLineEdit * a, ColorLineEdit * b )
+{
+	const int w = std::max( a->titleLabel()->sizeHint().width(), b->titleLabel()->sizeHint().width() );
+	a->titleLabel()->setFixedWidth( w );
+	b->titleLabel()->setFixedWidth( w );
+}
+
 SettingsGeneral::SettingsGeneral( QWidget * parent ) :
 	SettingsPane( parent ),
 	ui( new Ui::SettingsGeneral )
@@ -260,6 +271,11 @@ SettingsGeneral::SettingsGeneral( QWidget * parent ) :
 	// A sweep rather than per-widget calls because these come out of setupUi;
 	// wwNeverScrub above marks the ones that must stay type-only.
 	wwMakeScrubFields( this );
+	// The sweep skips int spans of 1,000,000 or more (meant for full-span ids).
+	// These are bounded triangle counts (0..1,000,000, step 1) sitting beside
+	// scrubbed Target/Max-error fields, so they opt in by name.
+	for ( QSpinBox * minTri : { ui->sfLODGenMinTriCnt1, ui->sfLODGenMinTriCnt2, ui->sfLODGenMinTriCnt3 } )
+		wwMakeScrubField( minTri );
 
 	QLocale locale( "en" );
 	QString txtLang = QLocale::languageToString( locale.language() );
@@ -322,6 +338,10 @@ SettingsGeneral::SettingsGeneral( QWidget * parent ) :
 	color( "Base Highlight", ui->colorHighlight, ui->highlight, colors[Highlight] );
 	color( "Text Highlight", ui->colorHighlightText, ui->highlightText, colors[HighlightText] );
 	color( "Bright Text", ui->colorBrightText, ui->brightText, colors[BrightText] );
+	// three columns: Base over Base Highlight, Base Alt over Text Highlight, Text over Bright Text
+	wwAlignColorTitles( ui->baseColor, ui->highlight );
+	wwAlignColorTitles( ui->baseColorAlt, ui->highlightText );
+	wwAlignColorTitles( ui->text, ui->brightText );
 
 	// NifSkope library folder: Browse picks a directory. The line edit itself is
 	// read/written by the generic pane machinery (key Settings/Library/Library
@@ -444,15 +464,9 @@ SettingsRender::SettingsRender( QWidget * parent ) :
 	color( "Highlight", ui->colorHighlight, ui->highlight, QColor( 255, 255, 0 ) );
 	color( "Grid", ui->colorGrid, ui->gridColor, QColor( 100, 100, 100 ) );
 
-	// Each ColorLineEdit lays out its own title, so the four swatch bars started
-	// wherever their own title ended. One shared title width per column lines
-	// them up (Background/Highlight on the left, Wireframe/Grid on the right).
-	for ( auto pair : { std::pair{ ui->background, ui->highlight }, std::pair{ ui->wireframe, ui->gridColor } } ) {
-		const int w = std::max( pair.first->titleLabel()->sizeHint().width(),
-		                        pair.second->titleLabel()->sizeHint().width() );
-		pair.first->titleLabel()->setFixedWidth( w );
-		pair.second->titleLabel()->setFixedWidth( w );
-	}
+	// Background/Highlight on the left, Wireframe/Grid on the right
+	wwAlignColorTitles( ui->background, ui->highlight );
+	wwAlignColorTitles( ui->wireframe, ui->gridColor );
 
 
 	auto alphaSlider = [this]( ColorWheel * c, ColorLineEdit * e, QHBoxLayout * l, float a = 1.0f ) {
