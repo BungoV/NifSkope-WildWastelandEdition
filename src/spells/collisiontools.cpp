@@ -6739,8 +6739,15 @@ QDockWidget * tlCreateCollisionManagerDock( NifModel * nif, QMainWindow * mw, GL
 	 *
 	 * 560 fitted seven columns exactly; Parent made eight and the scroll bar
 	 * came back, so this is re-measured rather than nudged.
+	 *
+	 * Wave 188: and dropped. At 640 the eight columns STILL overflowed (the tree
+	 * scrolls its own columns, Parent ends past 700), so the floor bought nothing
+	 * for the list -- while in the Collision workspace's ~440px dock the whole
+	 * panel scrolled sideways: the Collision Simulation tab read "Col", the
+	 * Create buttons and More... ran off the right edge and the budget line was
+	 * cut. The panel now takes its layout's own minimum; the tree keeps its own
+	 * horizontal scroll bar for the columns, which is where that sign belongs.
 	 */
-	panel->setMinimumWidth( 640 );
 	scroll->setWidget( panel );
 	dock->setWidget( scroll );
 	mw->addDockWidget( Qt::RightDockWidgetArea, dock );
