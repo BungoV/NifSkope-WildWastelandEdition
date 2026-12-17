@@ -400,6 +400,10 @@ QLabel#BlockListFooter {
 QListWidget#categoryList { padding: 8px; }
 QListWidget#categoryList::item { height: 22px; padding: 8px; }
 QListWidget#categoryList::item::text { padding-left: 8px; }
+/* Wave 180: the current page is marked in an inactive window too. With ::item styled, the selected row fell back
+   to the palette's Inactive highlight, which is the background: nothing showed which page was open. */
+QListWidget#categoryList::item:selected { background: ${bgActive}; color: ${textBright}; }
+QListWidget#categoryList::item:hover:!selected { background: ${bgBtnHover}; }
 
 
 /* ------------------------------------------------------------ scroll bars */
