@@ -1758,6 +1758,10 @@ NifSkope::NifSkope( bool background )
 				const int nameW = qMax( 40, avail - blockW );
 				hdr->resizeSection( blockCol, blockW );
 				hdr->resizeSection( nameCol, nameW );
+			} else if ( hdr->length() < vw ) {
+				// Wave 187: a WIDER panel left the slack empty right of Vis (Fixed, so no stretch last section)
+				// while names were cut ("CharacterB...") -- the slack goes to Name, Vis stays at the right edge.
+				hdr->resizeSection( nameCol, qMax( 40, avail - hdr->sectionSize( blockCol ) ) );
 			}
 		}
 		bool eventFilter( QObject * obj, QEvent * ev ) override {
@@ -8593,6 +8597,8 @@ void NifSkope::setListMode()
 			const int nameW = qMax( 40, avail - blockW );
 			hdr->resizeSection( blockCol, blockW );
 			hdr->resizeSection( nameCol, nameW );
+		} else if ( hdr->length() < vw ) {
+			hdr->resizeSection( nameCol, qMax( 40, avail - hdr->sectionSize( blockCol ) ) );	// Wave 187, as above
 		}
 	} );
 	wireBlockListSelection();
