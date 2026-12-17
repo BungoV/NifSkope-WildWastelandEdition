@@ -3052,7 +3052,7 @@ NifSkope::NifSkope( bool background )
 		vpHost->setFrameShape( QFrame::NoFrame );
 		vpHost->setAttribute( Qt::WA_StyledBackground, true );
 		QVBoxLayout * col = new QVBoxLayout( vpHost );
-		col->setContentsMargins( 6, 4, 6, 6 );
+		col->setContentsMargins( 6, 0, 6, 6 );
 		col->setSpacing( 0 );
 
 		// ViewportHeaderBar floats directly over the bottom of graphicsView (configured in restoreUi)
