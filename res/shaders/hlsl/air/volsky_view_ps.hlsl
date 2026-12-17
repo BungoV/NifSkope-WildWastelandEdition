@@ -2095,14 +2095,17 @@ void frag_main()
             }
             a = float4(aPick, tr);
         }
-        // Wave 272: Smoothly fade out the sky-fog / froxel-far-slice band on steep downward void rays
-        // below the horizon so orbiting above a single floating chunk shows clean sky instead of
-        // blocky froxel-edge notches or clamped volAirTerr heightmap seams.
+        // Wave 272c: Below the horizon (looking down past a floating chunk), smoothly blend from the
+        // horizon fog band into the smooth analytical horizon aerial-perspective color (no blocky
+        // 58x75 froxel notches, no clamped volAirTerr seam, and no black planet void from atSunView).
         if (mu < muH)
         {
+            float3 vrH = normalize(vr - viewMatrix[2] * (mu - muH));
+            float4 apH = wwAtmoApAt(vrH * (atAp.y / max(atAp.z, 9.9999999600419720025001879548654e-13f)));
+            float4 smoothBelow = float4(apH.xyz, 0.0f);
             float belowFade = smoothstep(muH - 0.14f, muH - 0.02f, mu);
-            a = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), a, belowFade);
-            air = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), air, belowFade);
+            a = lerp(smoothBelow, a, belowFade);
+            air = lerp(smoothBelow, air, belowFade);
         }
     }
     bool cond37 = (volSkyMode == 0) && volSkyOn;
