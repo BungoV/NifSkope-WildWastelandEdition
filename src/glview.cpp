@@ -4628,7 +4628,8 @@ void GLView::paintGL()
 		{
 			const bool physSky = property( "wwPhysicalSky" ).toBool();
 			const double skyHour = property( "wwSkyHour" ).isValid() ? property( "wwSkyHour" ).toDouble() : 12.0;
-			const int skyWeather = property( "wwSkyWeather" ).isValid() ? property( "wwSkyWeather" ).toInt() : 0;
+			const double cloudDensity = property( "wwCloudDensity" ).isValid() ? std::clamp( property( "wwCloudDensity" ).toDouble(), 0.0, 1.0 ) : 0.35;
+			const double fogDensity = property( "wwFogDensity" ).isValid() ? std::clamp( property( "wwFogDensity" ).toDouble(), 0.0, 1.0 ) : 0.15;
 			const bool csmOn = property( "wwCascadedShadows" ).isValid() ? property( "wwCascadedShadows" ).toBool() : true;
 			const bool ssShadOn = property( "wwScreenSpaceShadows" ).isValid() ? property( "wwScreenSpaceShadows" ).toBool() : true;
 			const bool volClouds = property( "wwVolClouds" ).toBool();
@@ -4666,9 +4667,9 @@ void GLView::paintGL()
 			}
 
 			if ( wantRtSuite ) {
-				static int sPhysSky = -1, sSkyWeather = -1, sCsm = -1, sSsShad = -1;
+				static int sPhysSky = -1, sCsm = -1, sSsShad = -1;
 				static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
-				static double sSkyHour = -1.0;
+				static double sSkyHour = -1.0, sCloudDensity = -1.0, sFogDensity = -1.0;
 
 				if ( int( physSky ) != sPhysSky ) {
 					sPhysSky = int( physSky );
@@ -4685,25 +4686,18 @@ void GLView::paintGL()
 					sSkyHour = skyHour;
 					wwLookdevSetHour( skyHour );
 				}
-				if ( skyWeather != sSkyWeather ) {
-					sSkyWeather = skyWeather;
-					static const char * const kWeatherNeedles[6] = {
-						"CommonwealthClear", "CommonwealthCloudy", "CommonwealthOvercast",
-						"CommonwealthFoggy", "Radstorm", "CommonwealthClear"
-					};
-					const QString needle = QLatin1String( kWeatherNeedles[std::clamp( skyWeather, 0, 5 )] );
-					const QVector<WwWeatherEntry> ws = wwLookdevWeathers();
-					QString bestKey;
-					for ( const WwWeatherEntry & e : ws ) {
-						if ( e.edid.compare( needle, Qt::CaseInsensitive ) == 0 ) {
-							bestKey = QStringLiteral( "%1 [%2]" ).arg( e.edid ).arg( e.formID, 8, 16, QLatin1Char( '0' ) );
-							break;
-						}
-						if ( bestKey.isEmpty() && e.edid.contains( needle, Qt::CaseInsensitive ) )
-							bestKey = QStringLiteral( "%1 [%2]" ).arg( e.edid ).arg( e.formID, 8, 16, QLatin1Char( '0' ) );
-					}
-					if ( !bestKey.isEmpty() )
-						wwLookdevSetWeather( bestKey );
+				if ( std::abs( cloudDensity - sCloudDensity ) > 1e-3 ) {
+					sCloudDensity = cloudDensity;
+					// Exact .recx physical cloud overrides: coverage [0..1] + extinction density [0..2]
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray::number( cloudDensity, 'f', 3 ), false );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray::number( cloudDensity * 2.0, 'f', 3 ), false );
+				}
+				if ( std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
+					sFogDensity = fogDensity;
+					// Exact .recx physical froxel fog override: air extinction density per km + fog max
+					const double airPerKm = fogDensity * fogDensity * 15.0;
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_AIR_DENSITY" ), QByteArray::number( airPerKm, 'f', 3 ), false );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_FOG_MAX" ), QByteArray::number( fogDensity, 'f', 3 ), false );
 				}
 				const int wantCsm = ( physSky && csmOn ) ? 1 : 0;
 				if ( wantCsm != sCsm ) {

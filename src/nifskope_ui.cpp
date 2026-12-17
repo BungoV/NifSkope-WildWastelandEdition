@@ -26550,10 +26550,35 @@ void NifSkope::initDockWidgets()
 		hourLay->addWidget( lblHour, 0 );
 		rtForm->addRow( tr( "Hour" ), hourRow );
 
-		auto * cmbWeather = new QComboBox( pop );
-		cmbWeather->addItems( { tr( "Clear" ), tr( "Cloudy" ), tr( "Overcast" ), tr( "Foggy" ), tr( "Radstorm" ), tr( "Sunset" ) } );
-		cmbWeather->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/SkyWeather" ), 0 ).toInt() );
-		rtForm->addRow( tr( "Weather" ), cmbWeather );
+		auto * cloudRow = new QWidget( pop );
+		auto * cloudLay = new QHBoxLayout( cloudRow );
+		cloudLay->setContentsMargins( 0, 0, 0, 0 );
+		cloudLay->setSpacing( 6 );
+		auto * sldCloud = new QSlider( Qt::Horizontal, cloudRow );
+		sldCloud->setRange( 0, 100 );
+		const double initCloud = std::clamp( QSettings().value( QStringLiteral( "GLView/Shading/CloudDensity" ), 0.35 ).toDouble(), 0.0, 1.0 );
+		sldCloud->setValue( int( std::lround( initCloud * 100.0 ) ) );
+		auto * lblCloud = new QLabel( QString::asprintf( "%d%%", sldCloud->value() ), cloudRow );
+		lblCloud->setObjectName( QStringLiteral( "Muted" ) );
+		lblCloud->setFixedWidth( 38 );
+		cloudLay->addWidget( sldCloud, 1 );
+		cloudLay->addWidget( lblCloud, 0 );
+		rtForm->addRow( tr( "Cloud Density" ), cloudRow );
+
+		auto * fogRow = new QWidget( pop );
+		auto * fogLay = new QHBoxLayout( fogRow );
+		fogLay->setContentsMargins( 0, 0, 0, 0 );
+		fogLay->setSpacing( 6 );
+		auto * sldFog = new QSlider( Qt::Horizontal, fogRow );
+		sldFog->setRange( 0, 100 );
+		const double initFog = std::clamp( QSettings().value( QStringLiteral( "GLView/Shading/FogDensity" ), 0.15 ).toDouble(), 0.0, 1.0 );
+		sldFog->setValue( int( std::lround( initFog * 100.0 ) ) );
+		auto * lblFog = new QLabel( QString::asprintf( "%d%%", sldFog->value() ), fogRow );
+		lblFog->setObjectName( QStringLiteral( "Muted" ) );
+		lblFog->setFixedWidth( 38 );
+		fogLay->addWidget( sldFog, 1 );
+		fogLay->addWidget( lblFog, 0 );
+		rtForm->addRow( tr( "Fog Density" ), fogRow );
 		rtLay->addLayout( rtForm );
 
 		auto * btnSceneSettings = new QPushButton( tr( "Scene Graphics Settings..." ), pop );
@@ -26656,8 +26681,13 @@ void NifSkope::initDockWidgets()
 			lblHour->setText( QString::asprintf( "%04.1fh", h ) );
 			pushProp( "wwSkyHour", h, QStringLiteral( "GLView/Shading/SkyHour" ) );
 		} );
-		connect( cmbWeather, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
-			pushProp( "wwSkyWeather", idx, QStringLiteral( "GLView/Shading/SkyWeather" ) );
+		connect( sldCloud, &QSlider::valueChanged, this, [lblCloud, pushProp]( int v ) {
+			lblCloud->setText( QString::asprintf( "%d%%", v ) );
+			pushProp( "wwCloudDensity", double( v ) * 0.01, QStringLiteral( "GLView/Shading/CloudDensity" ) );
+		} );
+		connect( sldFog, &QSlider::valueChanged, this, [lblFog, pushProp]( int v ) {
+			lblFog->setText( QString::asprintf( "%d%%", v ) );
+			pushProp( "wwFogDensity", double( v ) * 0.01, QStringLiteral( "GLView/Shading/FogDensity" ) );
 		} );
 		connect( spnBounces, qOverload<int>( &QSpinBox::valueChanged ), this, [pushProp]( int v ) {
 			pushProp( "wwPtBounces", v, QStringLiteral( "GLView/Shading/PtBounces" ) );
@@ -26676,7 +26706,8 @@ void NifSkope::initDockWidgets()
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );
 				ogl->setProperty( "wwPhysicalSky", s.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
 				ogl->setProperty( "wwSkyHour", initHour );
-				ogl->setProperty( "wwSkyWeather", cmbWeather->currentIndex() );
+				ogl->setProperty( "wwCloudDensity", initCloud );
+				ogl->setProperty( "wwFogDensity", initFog );
 				ogl->setProperty( "wwCascadedShadows", s.value( QStringLiteral( "GLView/Shading/CascadedShadows" ), true ).toBool() );
 				ogl->setProperty( "wwScreenSpaceShadows", s.value( QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ), true ).toBool() );
 				ogl->setProperty( "wwVolClouds", s.value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool() );
@@ -30126,7 +30157,7 @@ void NifSkope::initToolBars()
 	if ( QStatusBar * sb = statusBar() ) {
 		sb->setSizeGripEnabled( false );
 		sb->setFixedHeight( 24 );
-		auto * verBadge = new QLabel( QStringLiteral( "Vulkan 1.2 \u2022 Reverse-Z \u2022 NifSkope WW 0.3.5" ), sb );
+		auto * verBadge = new QLabel( QStringLiteral( "Vulkan 1.2 \u2022 Reverse-Z \u2022 FusionSkope " WW_EDITION_VERSION ), sb );
 		verBadge->setObjectName( QStringLiteral( "VersionBadge" ) );
 		sb->addPermanentWidget( verBadge );
 		sb->show();

@@ -573,9 +573,9 @@ int main( int argc, char * argv[] )
 			buildRev = QStringLiteral( NIFSKOPE_REVISION );
 #endif
 		if ( !buildRev.isEmpty() )
-			a->setApplicationDisplayName( QStringLiteral( "NifSkope - Wild Wasteland Edition " WW_EDITION_VERSION " (build " ) + buildRev + ", " + __DATE__ + ")" );
+			a->setApplicationDisplayName( QStringLiteral( "FusionSkope " WW_EDITION_VERSION " (build " ) + buildRev + ", " + __DATE__ + ")" );
 		else
-			a->setApplicationDisplayName( QStringLiteral( "NifSkope - Wild Wasteland Edition " WW_EDITION_VERSION " (" ) + __DATE__ + ")" );
+			a->setApplicationDisplayName( QStringLiteral( "FusionSkope " WW_EDITION_VERSION " (" ) + __DATE__ + ")" );
 
 		// Must set current directory or this causes issues with several features
 		QDir::setCurrent( qApp->applicationDirPath() );

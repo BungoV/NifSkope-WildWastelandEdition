@@ -24,7 +24,7 @@ AboutDialog::AboutDialog( QWidget * parent )
 	QString text = tr( R"rhtml(
 	<p>NifSkope is a tool for opening and editing the NetImmerse file format (NIF).</p>
 
-	<p><b>Wild Wasteland Edition</b> is a Fallout 4 focused fork of
+	<p><b>FusionSkope</b> (formerly NifSkope Wild Wasteland Edition) is a Fallout 4 &amp; Fusion Shaders focused fork of
 	<a href='https://github.com/fo76utils/nifskope'>fo76utils/nifskope</a>, which is in turn
 	a fork of <a href='https://github.com/niftools/nifskope'>niftools/nifskope</a>.
 	Source, changelog and builds:
