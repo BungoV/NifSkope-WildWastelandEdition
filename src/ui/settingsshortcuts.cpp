@@ -177,7 +177,12 @@ void SettingsShortcuts::read()
 	if ( win ) {
 		// map every menu action to its top-level menu title
 		QMap<QAction *, QString> menuOf;
-		if ( QMenuBar * mb = win->menuBar() ) {
+		/* NOT QMainWindow::menuBar(). The main window's menu widget is wwTopChrome (setMenuWidget), a plain
+		 * QWidget holding the title bar, the real menu bar and the document tabs; menuBar() finds no QMenuBar
+		 * there, so it CREATES an empty one and setMenuBar() hides and deleteLater()s wwTopChrome. Opening
+		 * Settings took away the title bar, every menu and the document tabs for the rest of the session.
+		 * The real bar is ui->menubar, renamed TitleMenuBar when it moved into the title bar. */
+		if ( QMenuBar * mb = win->findChild<QMenuBar *>( QStringLiteral( "TitleMenuBar" ) ) ) {
 			const auto tops = mb->actions();
 			for ( QAction * top : tops ) {
 				if ( !top->menu() )
