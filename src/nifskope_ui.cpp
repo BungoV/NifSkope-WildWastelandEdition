@@ -1703,6 +1703,11 @@ void NifSkope::wwPlaceHeadlessWindow( QWidget * w )
 {
 	if ( !w || !NifSkope::wwHeadlessRun() )
 		return;
+	// Wave 216: NEVER teleport/resize/sink popups, menus, combo dropdowns, tooltips, or tool overlays
+	// (previously this moved every QMenu to monitor 2 at 1024x993 behind all windows on click #1!).
+	const Qt::WindowType wt = w->windowType();
+	if ( wt == Qt::Popup || wt == Qt::ToolTip || wt == Qt::Tool || qobject_cast<QMenu *>( w ) )
+		return;
 	w->setWindowState( w->windowState() & ~( Qt::WindowMaximized | Qt::WindowFullScreen ) );
 	// A WINDOW THAT REMEMBERS ITS OWN GEOMETRY KEEPS IT when that geometry lies wholly on a screen that is not
 	// the primary one.
@@ -25935,9 +25940,8 @@ void NifSkope::initDockWidgets()
 		// Blender-style dropdowns: a flat button showing the current choice's
 		// icon (and text, where Blender shows text), opening the checkable
 		// menu with a section title
-		auto makeDropdown = [this]( QMenu * menu, QActionGroup * grp, const QString & section,
+		auto makeDropdown = [this]( QMenu * menu, QActionGroup * grp, const QString & /*section*/,
 			const QString & tip, bool showText ) {
-			menu->insertSection( menu->actions().value( 0 ), section );
 			QToolButton * btn = new QToolButton( this );
 			menu->setParent( btn, menu->windowFlags() );
 			btn->setPopupMode( QToolButton::InstantPopup );
@@ -30713,9 +30717,9 @@ void NifSkope::restoreUi()
 			headerRow->setContentsMargins( 0, 0, 0, 0 );
 			headerRow->setSpacing( 3 );
 			const QString vpBtnQss = QStringLiteral(
-				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 5px; margin: 0px;"
-				" background: transparent; border: none; border-radius: 3px; color: %1; }"
-				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 14px 0px 6px; }"
+				"QToolButton { min-height: 16px; max-height: 16px; padding: 0px 4px; margin: 0px;"
+				" background: transparent; border: 1px solid transparent; border-radius: 3px; color: %1; }"
+				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 13px 0px 5px; }"
 				"QToolButton:hover { background: %2; color: %3; }"
 				"QToolButton:pressed, QToolButton::menu-button:pressed { background: %4; }"
 				"QToolButton:checked { background: %5; color: %3; }"

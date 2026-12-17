@@ -256,7 +256,7 @@ protected:
 			// The two visibility toggles. Named short because the column is only
 			// as wide as two glyphs; what they do is on the section tooltip.
 			option.text = tr( "Vis" );
-			option.textAlignment = Qt::AlignRight | Qt::AlignVCenter;
+			option.textAlignment = Qt::AlignLeft | Qt::AlignVCenter;
 		}
 		style()->drawControl( QStyle::CE_Header, &option, painter, this );
 	}
