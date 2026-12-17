@@ -1504,7 +1504,10 @@ void ColorLineEdit::setWheel( ColorWheel * cw, const QString & str )
 
 	connect( wheel, &ColorWheel::sigColor, this, &ColorLineEdit::setColor );
 	connect( wheel, &ColorWheel::sigColor, [this]() {
-		lblColor->setStyleSheet( "background-color: " + wheel->getColor().name( QColor::HexArgb ) + ";" );
+		// Bordered: Settings > Theme's Base (#303236) and Base Alt (#2d3034) swatches are the page's own grey,
+		// and without an edge they vanished, leaving a label and a hex code with nothing between them.
+		lblColor->setStyleSheet( QStringLiteral( "QLabel { background-color: %1; border: 1px solid %2; border-radius: 3px; }" )
+			.arg( wheel->getColor().name( QColor::HexArgb ), wwSkinColor( "borderHover" ) ) );
 	} );
 
 	connect( color, &QLineEdit::cursorPositionChanged, [this]() {

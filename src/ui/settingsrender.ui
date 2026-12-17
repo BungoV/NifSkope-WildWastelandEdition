@@ -232,9 +232,15 @@
              </item>
              <item row="3" column="1">
               <widget class="QSpinBox" name="boundSphereQuality">
+               <property name="minimumSize">
+                <size>
+                 <width>80</width>
+                 <height>0</height>
+                </size>
+               </property>
                <property name="maximumSize">
                 <size>
-                 <width>60</width>
+                 <width>80</width>
                  <height>26</height>
                 </size>
                </property>
