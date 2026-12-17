@@ -224,15 +224,15 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	const int onlyCl = ( isSharedP != 0 ) ? wantCl : -1;
 	float3 bentSum = float3( 0.0, 0.0, 0.0 );
 	float visSum = 0.0;
-	for ( int rk = 0; rk < 24; rk++ ) {
-		const float r2 = ( float( rk ) + 0.5 ) * ( 1.0 / 24.0 );
+	for ( int rk = 0; rk < 64; rk++ ) {
+		const float r2 = ( float( rk ) + 0.5 ) * ( 1.0 / 64.0 );
 		const float r = sqrt( r2 );
 		const float phi = float( rk ) * 2.39996323;
 		const float lz = sqrt( max( 0.0, 1.0 - r2 ) );
 		const float3 rayDir = Tj * ( r * cos( phi ) ) + Bj * ( r * sin( phi ) ) + Nc * lz;
 		float hitD = 512.0;
 		float occ = 0.0;
-		if ( traceClosestDistBvh( rayO, rayDir, 0.0, 512.0, onlyCl, hitD ) ) {
+		if ( traceClosestDistBvh( rayO, rayDir, 2.0, 512.0, onlyCl, hitD ) ) {
 			occ = pow( max( 0.0, 1.0 - hitD * ( 1.0 / 512.0 ) ), 1.5 );
 		}
 		const float vis = 1.0 - occ;
@@ -244,7 +244,7 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	Nren = ( nrLen > 1e-6 ) ? ( Nren / nrLen ) : Nc;
 	const float bLen = length( bentSum );
 	const float3 bentWorld = ( bLen > 1e-6 ) ? ( bentSum / bLen ) : Nren;
-	const float aoMacro = visSum * ( 1.0 / 24.0 );
+	const float aoMacro = visSum * ( 1.0 / 64.0 );
 	const float bx = saturate( dot( bentWorld, Bren ) * 0.5 + 0.5 );
 	const float by = saturate( dot( bentWorld, Tren ) * 0.5 + 0.5 );
 

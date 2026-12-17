@@ -4612,7 +4612,7 @@ void GLView::paintGL()
 
 		// Wave 163B: read Viewport Shading Popover dynamic properties (Flat channel, A|B split, RT toggles)
 		const int wwShadeMode = property( "wwShadingMode" ).isValid() ? property( "wwShadingMode" ).toInt() : 1;
-		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 9 ) : 0;
+		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 10 ) : 0;
 		const bool wwSplitOn = property( "wwSplitView" ).toBool();
 		{
 			auto syncBoolEnv = [&]( const char * propName, const char * envName, int & lastVal ) {
@@ -4706,9 +4706,9 @@ void GLView::paintGL()
 			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
 				QPainter painter( painterDevice );
 				if ( wwSplitOn && wwShadeMode != 0 ) {
-					static const char * const kFlatNames[10] = {
-						"Albedo", "Normal", "Roughness", "Metallic", "AO",
-						"SpecWeight", "Emissive", "Bent Normal", "Vertex Color", "Alpha"
+					static const char * const kFlatNames[11] = {
+						"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "AO",
+						"SpecWeight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility"
 					};
 					const qreal sx = qreal( wwSplitPos ) * qreal( width() );
 					painter.setRenderHint( QPainter::Antialiasing, false );

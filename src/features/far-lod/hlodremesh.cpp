@@ -8288,6 +8288,82 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 			{
 				usedVkBent = true;
 				vkBentMs = tVk.elapsed();
+				// Wave 222: 2-pass edge-stopping normal/position-aware A-Trous bilateral denoise
+				// on baked (aoMacro, bentX, bentY) over valid UV texels so 64-ray R2 jitter never
+				// leaves salt-and-pepper grain or BC3/BC7 block blotchiness, while preserving UV seams
+				// and 90-degree corners.
+				{
+					std::vector<int> pixToK( nPix, -1 );
+					for ( size_t k = 0; k < allPix.size(); k++ )
+						pixToK[size_t( allPix[k] )] = int( k );
+					std::vector<float> aoA( allIn.size() ), aoB( allIn.size() );
+					std::vector<float> bxA( allIn.size() ), bxB( allIn.size() );
+					std::vector<float> byA( allIn.size() ), byB( allIn.size() );
+					for ( size_t k = 0; k < allIn.size(); k++ ) {
+						aoA[k] = allOut[k].aoMacro;
+						bxA[k] = allOut[k].bentX;
+						byA[k] = allOut[k].bentY;
+					}
+					static constexpr float kGauss3[3] = { 0.25f, 0.5f, 0.25f };
+					static constexpr float kInvTwoSigmaPos2 = 1.0f / ( 2.0f * 96.0f * 96.0f );
+					for ( int pass = 0; pass < 2; pass++ ) {
+						const int step = 1 << pass;
+						const auto & srcAo = ( pass == 0 ) ? aoA : aoB;
+						const auto & srcBx = ( pass == 0 ) ? bxA : bxB;
+						const auto & srcBy = ( pass == 0 ) ? byA : byB;
+						auto & dstAo = ( pass == 0 ) ? aoB : aoA;
+						auto & dstBx = ( pass == 0 ) ? bxB : bxA;
+						auto & dstBy = ( pass == 0 ) ? byB : byA;
+						for ( size_t k = 0; k < allIn.size(); k++ ) {
+							const HlodVkTexelIn & c = allIn[k];
+							const int cx = int( c.pxPy & 0xFFFFu );
+							const int cy = int( c.pxPy >> 16u );
+							float sumW = 0.0f, sumAo = 0.0f, sumBx = 0.0f, sumBy = 0.0f;
+							for ( int dy = -1; dy <= 1; dy++ ) {
+								const int ny = cy + dy * step;
+								if ( ny < 0 || ny >= atlasH ) continue;
+								const float wy = kGauss3[dy + 1];
+								const size_t rowOff = size_t( ny ) * size_t( atlasW );
+								for ( int dx = -1; dx <= 1; dx++ ) {
+									const int nx = cx + dx * step;
+									if ( nx < 0 || nx >= atlasW ) continue;
+									const int nk = pixToK[rowOff + size_t( nx )];
+									if ( nk < 0 ) continue;
+									const HlodVkTexelIn & n = allIn[size_t( nk )];
+									if ( n.wantCl != c.wantCl ) continue;
+									const float ndot = c.nc[0] * n.nc[0] + c.nc[1] * n.nc[1] + c.nc[2] * n.nc[2];
+									if ( ndot <= 0.5f ) continue;
+									const float dpx = n.pc[0] - c.pc[0];
+									const float dpy = n.pc[1] - c.pc[1];
+									const float dpz = n.pc[2] - c.pc[2];
+									const float d2 = dpx * dpx + dpy * dpy + dpz * dpz;
+									const float wN = std::pow( ndot, 16.0f );
+									const float wP = std::exp( -d2 * kInvTwoSigmaPos2 );
+									const float w = wy * kGauss3[dx + 1] * wN * wP;
+									sumW += w;
+									sumAo += w * srcAo[size_t( nk )];
+									sumBx += w * srcBx[size_t( nk )];
+									sumBy += w * srcBy[size_t( nk )];
+								}
+							}
+							if ( sumW > 1e-6f ) {
+								const float invW = 1.0f / sumW;
+								dstAo[k] = sumAo * invW;
+								dstBx[k] = sumBx * invW;
+								dstBy[k] = sumBy * invW;
+							} else {
+								dstAo[k] = srcAo[k];
+								dstBx[k] = srcBx[k];
+								dstBy[k] = srcBy[k];
+							}
+						}
+					}
+					for ( size_t k = 0; k < allIn.size(); k++ ) {
+						allOut[k].aoMacro = aoA[k];
+						allOut[k].bentX = bxA[k];
+						allOut[k].bentY = byA[k];
+					}
+				}
 				double aoSum = 0.0;
 				quint64 litAdded = 0;
 				for ( size_t k = 0; k < allIn.size(); k++ ) {

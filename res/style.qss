@@ -101,7 +101,7 @@ QToolButton[menuOpenUp="true"] {
     border-bottom-right-radius: 5px;
     color: ${textBright};
 }
-QMenu::item { padding: 5px 30px 5px 12px; border-radius: 4px; }
+QMenu::item { padding: 5px 30px 5px 12px; margin: 1px 0px; border-radius: 4px; }
 QMenu::right-arrow { right: 8px; }
 QMenu::item:selected { background: ${bgActive}; color: ${textBright}; }
 QMenu::item:disabled { color: ${textDisabled}; background: transparent; }
@@ -565,8 +565,12 @@ QComboBox QAbstractItemView[popupAbove="true"] {
     border-bottom-left-radius: 0px;
     border-bottom-right-radius: 0px;
 }
-QComboBox QAbstractItemView::item { padding: 4px 8px 4px 3px; min-height: 20px; border-radius: 4px; }
-QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected {
+QComboBox QAbstractItemView::item { padding: 4px 8px 4px 3px; margin: 1px 0px; min-height: 20px; border-radius: 4px; }
+QComboBox QAbstractItemView::item:hover:!selected {
+    background: ${bgTabHover};
+    color: ${text};
+}
+QComboBox QAbstractItemView::item:selected {
     background: ${bgComboOn};
     color: #ffffff;
 }

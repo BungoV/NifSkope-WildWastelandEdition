@@ -1319,6 +1319,7 @@ void frag_main()
 		else if ( wwFlatChannel == 7 ) flatCol = normal * 0.5 + 0.5;
 		else if ( wwFlatChannel == 8 ) flatCol = C.rgb;
 		else if ( wwFlatChannel == 9 ) flatCol = (float3)( color.a );
+		else if ( wwFlatChannel == 10 ) flatCol = (float3)( clamp( wwFarSkyVis, 0.0, 1.0 ) );
 		fragColor = float4( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ), 1.0 );
 	}
 #ifdef WW_CELLLIGHTS
