@@ -29,6 +29,14 @@ struct FarDots
 	VkPipeline pipe[3] = {};  // [0] GL's state, [1] red: no blend, [2] red: stencil write mask 0
 	VkRenderPass pipePass = VK_NULL_HANDLE;
 	int pipeSamples = 0, pipelines = 0;
+	// Wave 238A: Direct-view target (ViewSlot R8G8B8A8_UNORM + activeDsFormat, LOAD_OP_LOAD) for standalone .lodh light dots
+	VkRenderPass directPass = VK_NULL_HANDLE;
+	int directSamples = 0;
+	VkPipeline directPipe = VK_NULL_HANDLE;
+	VkFramebuffer directFb = VK_NULL_HANDLE;
+	VkImageView directFbColor = VK_NULL_HANDLE, directFbDs = VK_NULL_HANDLE;
+	int directFbW = 0, directFbH = 0;
+	bool useDirect = false;
 	double buildMs = 0.0;
 	// this run's job (the drawing thread writes it before the hand, the worker records it)
 	int n = 0, pipeIx = 0;
@@ -279,19 +287,112 @@ std::uintptr_t farSharedOf( unsigned tex )
 	return 0;
 }
 
-// the worker (fxWork, F.kind 2): the instanced quads into the tone frame
+// Wave 238A: Direct-view render pass + pipeline + framebuffer over ViewSlot (R8G8B8A8_UNORM + activeDsFormat, LOAD_OP_LOAD)
+bool farDirectTarget( int w, int h, int samples, VkImageView colView, VkImageView dsView, std::string & why )
+{
+	Vk & v = vk();
+	FarDots & D = farDots();
+	if ( !D.directPass || D.directSamples != samples || !D.directPipe ) {
+		if ( D.directFb ) { v.vkDestroyFramebuffer( v.dev, D.directFb, nullptr ); D.directFb = VK_NULL_HANDLE; }
+		D.directFbColor = VK_NULL_HANDLE;
+		D.directFbDs = VK_NULL_HANDLE;
+		if ( D.directPipe ) { v.vkDestroyPipeline( v.dev, D.directPipe, nullptr ); D.directPipe = VK_NULL_HANDLE; }
+		if ( D.directPass ) { v.vkDestroyRenderPass( v.dev, D.directPass, nullptr ); D.directPass = VK_NULL_HANDLE; }
+		VkAttachmentDescription atts[2] {};
+		atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+		atts[0].samples = VkSampleCountFlagBits( samples );
+		atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		atts[0].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+		atts[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+		atts[1].format = activeDsFormat();
+		atts[1].samples = VkSampleCountFlagBits( samples );
+		atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+		atts[1].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+		atts[1].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+		VkAttachmentReference colRef { 0, VK_IMAGE_LAYOUT_GENERAL };
+		VkAttachmentReference depRef { 1, VK_IMAGE_LAYOUT_GENERAL };
+		VkSubpassDescription sub {};
+		sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+		sub.colorAttachmentCount = 1;
+		sub.pColorAttachments = &colRef;
+		sub.pDepthStencilAttachment = &depRef;
+		VkSubpassDependency deps[2] {};
+		deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+		deps[0].dstSubpass = 0;
+		deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+			| VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+		deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+			| VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		deps[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		deps[1].srcSubpass = 0;
+		deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+		deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+			| VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+			| VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+		VkRenderPassCreateInfo rpci { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+		rpci.attachmentCount = 2;
+		rpci.pAttachments = atts;
+		rpci.subpassCount = 1;
+		rpci.pSubpasses = &sub;
+		rpci.dependencyCount = 2;
+		rpci.pDependencies = deps;
+		if ( v.vkCreateRenderPass( v.dev, &rpci, nullptr, &D.directPass ) != VK_SUCCESS ) {
+			why = "vkCreateRenderPass (direct far dots) failed";
+			return false;
+		}
+		D.directSamples = samples;
+		if ( !farPipe( 2, D.directPass, samples, D.directPipe, why ) )
+			return false;
+	}
+	if ( !D.directFb || D.directFbColor != colView || D.directFbDs != dsView || D.directFbW != w || D.directFbH != h ) {
+		if ( D.directFb ) { v.vkDestroyFramebuffer( v.dev, D.directFb, nullptr ); D.directFb = VK_NULL_HANDLE; }
+		const VkImageView att[2] = { colView, dsView };
+		VkFramebufferCreateInfo fbci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+		fbci.renderPass = D.directPass;
+		fbci.attachmentCount = 2;
+		fbci.pAttachments = att;
+		fbci.width = std::uint32_t( w );
+		fbci.height = std::uint32_t( h );
+		fbci.layers = 1;
+		if ( v.vkCreateFramebuffer( v.dev, &fbci, nullptr, &D.directFb ) != VK_SUCCESS ) {
+			why = "vkCreateFramebuffer (direct far dots) failed";
+			return false;
+		}
+		D.directFbColor = colView;
+		D.directFbDs = dsView;
+		D.directFbW = w;
+		D.directFbH = h;
+	}
+	return true;
+}
+
+// the worker (fxWork, F.kind 2): the instanced quads into the tone frame (or ViewSlot when D.useDirect)
 bool farRecord( std::string & why )
 {
 	Vk & v = vk();
 	Fx & F = fx();
 	FarDots & D = farDots();
-	if ( !F.fbAir || !D.pipe[D.pipeIx] || !D.vb ) {
+	const VkRenderPass rp = D.useDirect ? D.directPass : F.airPass;
+	const VkFramebuffer fb = D.useDirect ? D.directFb : F.fbAir;
+	const VkPipeline pipe = D.useDirect ? D.directPipe : D.pipe[D.pipeIx];
+	if ( !rp || !fb || !pipe || !D.vb ) {
 		why = "no framebuffer / pipeline / instance buffer for the far dots";
 		return false;
 	}
 	VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-	rbi.renderPass = F.airPass;
-	rbi.framebuffer = F.fbAir;
+	rbi.renderPass = rp;
+	rbi.framebuffer = fb;
 	rbi.renderArea = { { 0, 0 }, { std::uint32_t( F.w ), std::uint32_t( F.h ) } };
 	v.vkCmdBeginRenderPass( F.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
 	// GL's viewport rows from the bottom = the image's rows from the top in memory: no flip (FragCoord.y = GL's)
@@ -301,7 +402,7 @@ bool farRecord( std::string & why )
 	const VkRect2D sc { { x0, y0 }, { std::uint32_t( std::max( x1 - x0, 0 ) ), std::uint32_t( std::max( y1 - y0, 0 ) ) } };
 	v.vkCmdSetViewport( F.cmd, 0, 1, &vpt );
 	v.vkCmdSetScissor( F.cmd, 0, 1, &sc );
-	v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.pipe[D.pipeIx] );
+	v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe );
 	v.vkCmdSetStencilReference( F.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1u );
 	v.vkCmdBindDescriptorSets( F.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &D.set, 0, nullptr );
 	const VkBuffer bufs[2] = { D.vb, D.vb };
@@ -337,10 +438,21 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 	};
 	if ( D.broken )
 		return refuse( D.brokenWhy );
-	if ( !toneFrameIs( t.color ) || !T.colorView || !T.dsView )
-		return refuse( "the draw target is not the shared tone frame" );
-	if ( T.w != t.w || T.h != t.h )
-		return refuse( "the far dots' size is not the tone frame's" );
+	const bool directMode = ( t.red & 8 ) != 0;
+	if ( directMode ) {
+		if ( !view().native || view().cur < 0 || view().cur >= kViewSlots )
+			return refuse( "direct far dots: no active native Vulkan view slot" );
+		const ViewSlot & vs = view().slot[view().cur];
+		if ( !vs.colorView || !vs.dsView )
+			return refuse( "direct far dots: view slot missing colorView/dsView" );
+		if ( view().w != t.w || view().h != t.h )
+			return refuse( "direct far dots: size mismatch with view slot" );
+	} else {
+		if ( !toneFrameIs( t.color ) || !T.colorView || !T.dsView )
+			return refuse( "the draw target is not the shared tone frame" );
+		if ( T.w != t.w || T.h != t.h )
+			return refuse( "the far dots' size is not the tone frame's" );
+	}
 	if ( t.vp[2] < 1 || t.vp[3] < 1 )
 		return refuse( "an empty viewport" );
 	if ( t.n < 1 || !t.pos || !t.value )
@@ -357,17 +469,26 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 	}
 	F.pending = false;
 	std::string w;
-	const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
-	if ( !fxStatic( w ) || ( !view().native && !fxSems( w ) ) || !fxPasses( samples, w ) || !farStatic( w ) || !farPipes( w ) )
-		return breakOff( w );
-	if ( F.airSamples != T.samples )
-		return breakOff( "the far dots' pipelines are not at the frame's sample count" );
+	if ( directMode ) {
+		const ViewSlot & vs = view().slot[view().cur];
+		const int samples = std::max( view().samples, 1 );
+		if ( !fxStatic( w ) || !farStatic( w ) || !farDirectTarget( view().w, view().h, samples, vs.colorView, vs.dsView, w ) )
+			return breakOff( w );
+	} else {
+		const int samples = T.samples > 0 ? T.samples : std::max( F.airSamples, 1 );
+		if ( !fxStatic( w ) || ( !view().native && !fxSems( w ) ) || !fxPasses( samples, w ) || !farStatic( w ) || !farPipes( w ) )
+			return breakOff( w );
+		if ( F.airSamples != T.samples )
+			return breakOff( "the far dots' pipelines are not at the frame's sample count" );
+	}
 	const VkDeviceSize half = VkDeviceSize( t.n ) * 12;
 	if ( !farVertices( 2 * half, w ) )
 		return breakOff( w );
 	FxNames names;
-	names.add( T.colorTex );
-	names.add( T.dsTex );
+	if ( !directMode ) {
+		names.add( T.colorTex );
+		names.add( T.dsTex );
+	}
 	VkImageView views[5] = {};
 	int smp[5] = {};
 	for ( int k = 0; k < 5; k++ ) {
@@ -378,9 +499,11 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 			return refuse( "the far dots' input t" + std::to_string( k ) + ": " + w );
 		smp[k] = x.sampler;
 	}
-	const VkImageView att[2] = { T.colorView, T.dsView };
-	if ( !fxFb( F.fbAir, F.airPass, att, 2, T.w, T.h ) )
-		return breakOff( "the far dots' framebuffer over the tone frame failed" );
+	if ( !directMode ) {
+		const VkImageView att[2] = { T.colorView, T.dsView };
+		if ( !fxFb( F.fbAir, F.airPass, att, 2, T.w, T.h ) )
+			return breakOff( "the far dots' framebuffer over the tone frame failed" );
+	}
 	// the instances, the vertex block (cell_fardots_view_vs FarDotsView), the fragment's b31
 	std::memcpy( D.vbPtr, t.pos, size_t( half ) );
 	std::memcpy( D.vbPtr + half, t.value, size_t( half ) );
@@ -428,6 +551,7 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 	D.n = t.n;
 	D.valueAt = half;
 	D.pipeIx = ( t.red & 2 ) ? 1 : ( t.red & 1 ) ? 2 : 0;
+	D.useDirect = directMode;
 	F.kind = 2;
 	F.w = t.w;
 	F.h = t.h;

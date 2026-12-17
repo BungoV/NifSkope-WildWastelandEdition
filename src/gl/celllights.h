@@ -391,6 +391,11 @@ void wwCellFarSetOn( bool on );
 int wwCellFarRed();
 /*! The far bulbs as dots on the skyline, added into the linear frame after the scene draw. Returns the dots drawn. */
 int wwCellFarDotsDraw( Scene * scene );
+struct LodhLightDot;
+//! Wave 238A: Register/clear .lodh chunk light dots for camera-facing additive Gaussian sprite rendering (vkfardots.inc)
+void wwCellFarDotsSetLodh( const void * nif, const std::vector<LodhLightDot> & dots );
+void wwCellFarDotsClearLodh( const void * nif );
+bool wwCellFarDotsHasLodh( const void * nif );
 
 //! the Cell lights row (ships off); the pin WW_CELL_LIT wins
 bool wwCellLightsOn();

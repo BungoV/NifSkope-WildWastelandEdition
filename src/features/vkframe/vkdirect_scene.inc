@@ -1932,6 +1932,10 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 
 		if ( !WwVkPresent::directEnd( why ) )
 			return false;
+
+		// Wave 238A: Draw .lodh camera-facing additive Gaussian light dot sprites into ViewSlot (zero GL)
+		if ( !scene->selecting && wwCellFarDotsHasLodh( scene->nifModel ) )
+			wwCellFarDotsDraw( scene );
 	} else {
 		scene->pendingBolts.clear();
 	}

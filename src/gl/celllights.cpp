@@ -78,6 +78,7 @@ BSD License - see nifskope.h
 #include "features/exposure/physunits.h"	// lane PHYSUNITS1: real units
 #include "gl/dalcfit.h"	// lane SKYLIGHT1: the up / down poles read exactly
 #include "features/overlays/debugview.h"	// lane DEBUGVIEW1: a debug view is a probe pass
+#include "features/far-lod/lodhfile.h"	// Wave 238A: LodhLightDot camera-facing Gaussian glow sprites
 #include "features/vkframe/vkpresent.h"	// lane VKFAR1 (row G3): the far dots on the Vulkan view
 #include "features/vkframe/vkfarcards.h"	// Wave 150D.2: farTexelBufferSetNative
 #include "features/vkframe/vkobjmesh.h"	// Wave 151B: directCacheGen()
@@ -450,6 +451,33 @@ void wwCellLightsPublish( const void * nif, const WwCellLighting & lighting )
 	}
 }
 
+// Wave 238A: Per-document .lodh light dots fed into vkfardots.inc (Gaussian camera-facing billboards)
+static QHash<const void *, std::vector<LodhLightDot>> & lodhDotsMap()
+{
+	static QHash<const void *, std::vector<LodhLightDot>> m;
+	return m;
+}
+
+static float lodhNightFactor()
+{
+	if ( !wwLookdevActive() )
+		return 0.75f;
+	float hr = std::fmod( wwLookdevHour(), 24.0f );
+	if ( hr < 0.0f )
+		hr += 24.0f;
+	auto smooth = []( float a, float b, float x ) {
+		const float t = std::clamp( ( x - a ) / ( b - a ), 0.0f, 1.0f );
+		return t * t * ( 3.0f - 2.0f * t );
+	};
+	if ( hr >= 20.5f || hr <= 5.0f )
+		return 1.0f;
+	if ( hr > 18.0f )
+		return smooth( 18.0f, 20.5f, hr );
+	if ( hr < 7.5f )
+		return 1.0f - smooth( 5.0f, 7.5f, hr );
+	return 0.0f;
+}
+
 void wwCellLightsRemove( const void * nif )
 {
 	ClState & s = st();
@@ -458,6 +486,7 @@ void wwCellLightsRemove( const void * nif )
 		s.nifxStamp.remove( nif );
 		s.nifx.remove( nif );
 	}
+	lodhDotsMap().remove( nif );
 }
 
 int wwCellLightsNifxStamp( const void * nif )
@@ -675,12 +704,129 @@ static bool farDotsOnVulkan( Renderer * r, NifSkopeOpenGLContext::Program * prog
 	return drew;
 }
 
+void wwCellFarDotsSetLodh( const void * nif, const std::vector<LodhLightDot> & dots )
+{
+	if ( !nif )
+		return;
+	if ( dots.empty() ) {
+		lodhDotsMap().remove( nif );
+		return;
+	}
+	lodhDotsMap().insert( nif, dots );
+}
+
+void wwCellFarDotsClearLodh( const void * nif )
+{
+	if ( nif )
+		lodhDotsMap().remove( nif );
+}
+
+bool wwCellFarDotsHasLodh( const void * nif )
+{
+	if ( !nif )
+		return false;
+	const auto it = lodhDotsMap().constFind( nif );
+	return it != lodhDotsMap().constEnd() && !it->empty();
+}
+
 /* The far bulb dots: intensity I spread over a normalized Gaussian, I (f / d)^2 G / (2 pi sigma^2), so the summed
  * dot equals the bulb's own emissive at any size. Depth-tested, not written; the stencil marks them as linear light. */
 int wwCellFarDotsDraw( Scene * scene )
 {
 	ClState & s = st();
-	if ( !s.farOn || !scene || !wwCellLightsWanted( scene ) || !wwCellHdrActive() )
+	if ( !scene )
+		return 0;
+
+	// Wave 238A: .lodh light dots -> Pure-Vulkan instanced Gaussian billboard sprites (Direct View & HDR Cell View)
+	if ( scene->nifModel ) {
+		const auto itLodh = lodhDotsMap().constFind( scene->nifModel );
+		if ( itLodh != lodhDotsMap().constEnd() && !itLodh->empty() && WwVkPresent::viewIsNative() ) {
+			Renderer * r = scene->renderer;
+			if ( !r || !r->globalUniforms )
+				return 0;
+			const bool directMode = !wwCellHdrActive();
+			const float nightK = lodhNightFactor();
+			constexpr float kLodhBulb = 6.0f;
+			constexpr float kArea = 6.283185482025146484375f * kLodhBulb * kLodhBulb;
+			const auto & src = *itLodh;
+			std::vector<float> pos, I;
+			pos.reserve( src.size() * 3u );
+			I.reserve( src.size() * 3u );
+			for ( const LodhLightDot & dot : src ) {
+				const float nightMul = ( dot.flags & 1u ) ? nightK : 1.0f;
+				if ( nightMul <= 0.001f )
+					continue;
+				const bool isHero = ( dot.flags & 4u ) != 0u;
+				const float heroBoost = isHero ? 1.6f : 1.0f;
+				const float radScale = std::clamp( std::sqrt( std::max( dot.radius, 32.0f ) / 256.0f ), 0.65f, 1.8f );
+				const float inten = std::clamp( dot.intensity, 0.25f, 3.0f );
+				const float peak = inten * heroBoost * radScale * ( directMode ? 1.15f : 3.0f ) * nightMul;
+				const float gamma = directMode ? 1.6f : 2.2f;
+				const float cr = std::pow( std::max( float( dot.rgb[0] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
+				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
+				const float cb = std::pow( std::max( float( dot.rgb[2] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
+				const float gain = peak * kArea;
+				pos.push_back( dot.pos[0] );
+				pos.push_back( dot.pos[1] );
+				pos.push_back( dot.pos[2] );
+				I.push_back( cr * gain );
+				I.push_back( cg * gain );
+				I.push_back( cb * gain );
+			}
+			if ( pos.empty() ) {
+				s.dotsLast = 0;
+				return 0;
+			}
+			const Transform & vt = scene->view;
+			const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+			float cam[3], row[12];
+			for ( int j = 0; j < 3; j++ ) {
+				row[j * 4 + 0] = vt.rotation( j, 0 ) * sc;
+				row[j * 4 + 1] = vt.rotation( j, 1 ) * sc;
+				row[j * 4 + 2] = vt.rotation( j, 2 ) * sc;
+				row[j * 4 + 3] = vt.translation[j];
+				float w = 0.0f;
+				for ( int k = 0; k < 3; k++ )
+					w -= vt.rotation( k, j ) * vt.translation[k];
+				cam[j] = w / sc;
+			}
+			const auto & pm = r->globalUniforms->projectionMatrix;
+			static WwVkPresent::FarDotsRun t;
+			t = WwVkPresent::FarDotsRun();
+			if ( directMode ) {
+				if ( !WwVkPresent::viewSize( t.w, t.h ) || t.w < 1 || t.h < 1 )
+					return 0;
+				t.red = 8;
+			} else {
+				if ( !WwVkPresent::toneFrameSize( t.w, t.h ) || t.w < 1 || t.h < 1 )
+					return 0;
+				t.red = 0;
+			}
+			t.vp[0] = 0; t.vp[1] = 0; t.vp[2] = t.w; t.vp[3] = t.h;
+			t.n = int( pos.size() / 3u );
+			t.pos = pos.data();
+			t.value = I.data();
+			std::memcpy( t.dotRow, row, sizeof( t.dotRow ) );
+			std::memcpy( t.dotProj, &pm[0][0], sizeof( t.dotProj ) );
+			std::memcpy( t.dotCam, cam, sizeof( t.dotCam ) );
+			t.dotBand[0] = 0.0f;
+			t.dotBand[1] = 1.0f;
+			t.dotFocal = pm[1][1] * 0.5f * float( t.h );
+			t.dotBulb = kLodhBulb;
+			t.dotRed = 1;
+			static const int kType[5] = { 1, 2, 0, 1, 0 };
+			for ( int k = 0; k < 5; k++ )
+				t.tex[k].type = kType[k];
+			std::string why;
+			if ( WwVkPresent::farDotsRun( t, why ) ) {
+				s.dotsLast = t.n;
+				return t.n;
+			}
+			return 0;
+		}
+	}
+
+	if ( !s.farOn || !wwCellLightsWanted( scene ) || !wwCellHdrActive() )
 		return 0;
 	const WwCellFar * Fr = wwCellFarFor( scene->nifModel );
 	if ( !Fr || Fr->dots.size() < 8 )

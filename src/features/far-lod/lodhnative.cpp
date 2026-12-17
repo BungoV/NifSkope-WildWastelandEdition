@@ -16,6 +16,7 @@ BSD License - see nifskope.h
 #include "features/water/cellwaterinfo.h"
 #include "features/water/esmwater.h"
 #include "gamemanager.h"
+#include "gl/celllights.h"
 #include "gl/fogterrain.h"
 #include "model/nifmodel.h"
 #include "spells/blocks.h"
@@ -287,6 +288,8 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	ring.y0 = y0;
 	ring.x1 = x1;
 	ring.y1 = y1;
+	// Keep cx0..cx1 equal to [x0..x1] because nifAppendLodlFarRings takes qMin(r.x0, cx0)/qMax(r.x1, cx1);
+	// noCut = true disables the inner cut everywhere in btdterrain.cpp.
 	ring.cx0 = x0;
 	ring.cy0 = y0;
 	ring.cx1 = x1;
@@ -396,6 +399,10 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	wr.y0 = y0;
 	wr.x1 = x1;
 	wr.y1 = y1;
+	wr.cx0 = 0;
+	wr.cy0 = 0;
+	wr.cx1 = -1;
+	wr.cy1 = -1;
 	wr.noCut = true;
 	wr.texels = 4;
 	wr.prefix = QStringLiteral( "WaterLOD" );
@@ -571,6 +578,7 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 
 	cellMeshClear( nif );
 	wwCellWaterBegin( nif );
+	wwCellFarDotsClearLodh( nif );
 	nif->holdUpdates( true );
 	QModelIndex iRoot = nif->insertNiBlock( QStringLiteral( "NiNode" ) );
 	nif->set<QString>( iRoot, "Name",

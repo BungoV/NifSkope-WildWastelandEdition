@@ -1,14 +1,12 @@
 #include "features/far-lod/lodhfile.h"
 
-#include "cellmesh.h"
+#include "gl/celllights.h"
 #include "model/nifmodel.h"
-#include "spells/blocks.h"
 
 #include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSharedPointer>
 
 #include <algorithm>
 #include <cmath>
@@ -442,180 +440,16 @@ bool lodhRead( const QString & filePath, LodhChunkData & out, QString * errorOut
 
 int lodhAttachLightDotSprites( NifModel * nif, const QModelIndex & iRoot, const LodhChunkData & chunk )
 {
-	if ( !nif || !iRoot.isValid() || chunk.lightDots.empty() )
+	( void ) iRoot;
+	if ( !nif )
 		return 0;
-
-	// Build ONE batched BSTriShape of smooth radial-falloff additive glow spheres (1 draw call for all light dots).
-	// Using a back-face culled UV sphere with BSEffectShaderProperty Use_Falloff (abs(dot(N, V))) + flat normal map
-	// produces a rotation-invariant, camera-facing radial glow sprite from every angle with zero X-plane seams!
-	constexpr int kSegs = 8;
-	constexpr int kRings = 4; // 3 interior latitude rings + 2 poles => 26 verts, 48 tris per light dot
-	constexpr float kPi = 3.14159265358979323846f;
-
-	// Precompute unit sphere template (positions == outward normals, plus orthonormal tangents & bitangents)
-	struct UnitVert {
-		float nx, ny, nz;
-		float tx, ty, tz;
-		float bx, by, bz;
-		float u, v;
-	};
-	std::vector<UnitVert> tplVerts;
-	tplVerts.reserve( 2 + ( kRings - 1 ) * kSegs );
-	auto makeVert = []( float nx, float ny, float nz, float u, float v ) -> UnitVert {
-		float ux, uy, uz, vx, vy, vz;
-		makeTangentBasis( nx, ny, nz, ux, uy, uz, vx, vy, vz );
-		return UnitVert{ nx, ny, nz, ux, uy, uz, vx, vy, vz, u, v };
-	};
-	// Index 0: North pole (+Z)
-	tplVerts.push_back( makeVert( 0.0f, 0.0f, 1.0f, 0.5f, 0.0f ) );
-	for ( int r = 1; r < kRings; r++ ) {
-		const float phi = kPi * float( r ) / float( kRings );
-		const float sp = std::sin( phi );
-		const float cp = std::cos( phi );
-		for ( int s = 0; s < kSegs; s++ ) {
-			const float theta = kTwoPi * float( s ) / float( kSegs );
-			tplVerts.push_back( makeVert( sp * std::cos( theta ), sp * std::sin( theta ), cp,
-				float( s ) / float( kSegs ), float( r ) / float( kRings ) ) );
-		}
+	if ( chunk.lightDots.empty() ) {
+		wwCellFarDotsClearLodh( nif );
+		return 0;
 	}
-	// Last index: South pole (-Z)
-	const std::uint32_t southPoleIdx = static_cast<std::uint32_t>( tplVerts.size() );
-	tplVerts.push_back( makeVert( 0.0f, 0.0f, -1.0f, 0.5f, 1.0f ) );
-
-	std::vector<std::uint32_t> tplIdx;
-	tplIdx.reserve( size_t( kSegs ) * size_t( kRings - 1 ) * 6u );
-	// Top cap (CCW outward)
-	for ( int s = 0; s < kSegs; s++ ) {
-		const std::uint32_t a = 1u + static_cast<std::uint32_t>( s );
-		const std::uint32_t b = 1u + static_cast<std::uint32_t>( ( s + 1 ) % kSegs );
-		tplIdx.push_back( 0u );
-		tplIdx.push_back( a );
-		tplIdx.push_back( b );
-	}
-	// Middle quads
-	for ( int r = 0; r < kRings - 2; r++ ) {
-		const std::uint32_t r0 = 1u + static_cast<std::uint32_t>( r * kSegs );
-		const std::uint32_t r1 = 1u + static_cast<std::uint32_t>( ( r + 1 ) * kSegs );
-		for ( int s = 0; s < kSegs; s++ ) {
-			const std::uint32_t sn = static_cast<std::uint32_t>( ( s + 1 ) % kSegs );
-			const std::uint32_t v00 = r0 + static_cast<std::uint32_t>( s );
-			const std::uint32_t v01 = r0 + sn;
-			const std::uint32_t v10 = r1 + static_cast<std::uint32_t>( s );
-			const std::uint32_t v11 = r1 + sn;
-			tplIdx.push_back( v00 ); tplIdx.push_back( v10 ); tplIdx.push_back( v11 );
-			tplIdx.push_back( v00 ); tplIdx.push_back( v11 ); tplIdx.push_back( v01 );
-		}
-	}
-	// Bottom cap
-	const std::uint32_t lastRing = 1u + static_cast<std::uint32_t>( ( kRings - 2 ) * kSegs );
-	for ( int s = 0; s < kSegs; s++ ) {
-		const std::uint32_t a = lastRing + static_cast<std::uint32_t>( s );
-		const std::uint32_t b = lastRing + static_cast<std::uint32_t>( ( s + 1 ) % kSegs );
-		tplIdx.push_back( a );
-		tplIdx.push_back( southPoleIdx );
-		tplIdx.push_back( b );
-	}
-
-	const std::size_t nDots = chunk.lightDots.size();
-	const int totalVerts = static_cast<int>( nDots * tplVerts.size() );
-	const int totalIdx = static_cast<int>( nDots * tplIdx.size() );
-
-	QSharedPointer<CellMesh> cm( new CellMesh );
-	cm->withColour = true;
-	cm->verts.resize( totalVerts );
-	cm->norms.resize( totalVerts );
-	cm->tangents.resize( totalVerts );
-	cm->bitangents.resize( totalVerts );
-	cm->coords.resize( totalVerts );
-	cm->colors.resize( totalVerts );
-	cm->indices32.resize( totalIdx );
-
-	Vector3 lo( 3.4e38f, 3.4e38f, 3.4e38f );
-	Vector3 hi( -3.4e38f, -3.4e38f, -3.4e38f );
-	int vCursor = 0;
-	int iCursor = 0;
-	for ( std::size_t di = 0; di < nDots; di++ ) {
-		const LodhLightDot & dot = chunk.lightDots[di];
-		const bool isHero = ( dot.flags & 4u ) != 0u;
-		const float rVis = isHero
-			? std::clamp( dot.radius * 0.11f, 36.0f, 140.0f )
-			: std::clamp( dot.radius * 0.08f, 18.0f, 96.0f );
-		const float cr = static_cast<float>( dot.rgb[0] ) * ( 1.0f / 255.0f );
-		const float cg = static_cast<float>( dot.rgb[1] ) * ( 1.0f / 255.0f );
-		const float cb = static_cast<float>( dot.rgb[2] ) * ( 1.0f / 255.0f );
-		const float ca = std::clamp( dot.intensity * ( isHero ? 0.60f : 0.45f ), 0.25f, 1.0f );
-		const Color4 col( cr, cg, cb, ca );
-
-		const quint32 baseV = static_cast<quint32>( vCursor );
-		for ( const UnitVert & uv : tplVerts ) {
-			const Vector3 p(
-				dot.pos[0] + uv.nx * rVis,
-				dot.pos[1] + uv.ny * rVis,
-				dot.pos[2] + uv.nz * rVis );
-			for ( int k = 0; k < 3; k++ ) {
-				lo[k] = std::min( lo[k], p[k] );
-				hi[k] = std::max( hi[k], p[k] );
-			}
-			cm->verts[vCursor] = p;
-			cm->norms[vCursor] = Vector3( uv.nx, uv.ny, uv.nz );
-			cm->tangents[vCursor] = Vector3( uv.tx, uv.ty, uv.tz );
-			cm->bitangents[vCursor] = Vector3( uv.bx, uv.by, uv.bz );
-			cm->coords[vCursor] = Vector2( uv.u, uv.v );
-			cm->colors[vCursor] = col;
-			vCursor++;
-		}
-		for ( std::uint32_t ti : tplIdx )
-			cm->indices32[iCursor++] = baseV + ti;
-	}
-
-	// Additive BSEffectShaderProperty with view-angle radial falloff + NiAlphaProperty (SRC_ALPHA, ONE)
-	QModelIndex iShader = nif->insertNiBlock( QStringLiteral( "BSEffectShaderProperty" ) );
-	// SF1: ZBuffer_Test (1<<31) | Use_Falloff (1<<6) | Vertex_Alpha (1<<3)
-	nif->set<quint32>( iShader, "Shader Flags 1", 0x80000048u );
-	// SF2: Vertex_Colors (1<<5); ZBuffer_Write OFF, Double_Sided OFF (front-hemisphere radial glow)
-	nif->set<quint32>( iShader, "Shader Flags 2", 0x00000020u );
-	nif->set<Vector2>( iShader, "UV Scale", Vector2( 1.0f, 1.0f ) );
-	nif->set<Vector2>( iShader, "UV Offset", Vector2( 0.0f, 0.0f ) );
-	nif->set<QString>( iShader, "Source Texture", QStringLiteral( "#FFFFFFFF" ) );
-	nif->set<QString>( iShader, "Normal Texture", QStringLiteral( "#8080FFFF" ) );
-	nif->set<Color4>( iShader, "Base Color", Color4( 1.0f, 1.0f, 1.0f, 1.0f ) );
-	nif->set<float>( iShader, "Base Color Scale", 1.6f );
-	nif->set<float>( iShader, "Falloff Start Angle", 0.08f );
-	nif->set<float>( iShader, "Falloff Stop Angle", 0.92f );
-	nif->set<float>( iShader, "Falloff Start Opacity", 0.0f );
-	nif->set<float>( iShader, "Falloff Stop Opacity", 1.0f );
-
-	QModelIndex iAlpha = nif->insertNiBlock( QStringLiteral( "NiAlphaProperty" ) );
-	// Flags 0x200D: alphaBlend=1, src=GL_SRC_ALPHA (6), dst=GL_ONE (0), no-sort (0x2000)
-	nif->set<quint16>( iAlpha, "Flags", 0x200Du );
-	nif->set<quint8>( iAlpha, "Threshold", 0u );
-
-	// Full-precision FO4 BSTriShape descriptor: VF_VERTEX | VF_UV | VF_NORMALS | VF_TANGENTS | VF_COLORS
-	BSVertexDesc vertexDesc( 0x0041B00000650407ULL );
-	vertexDesc.SetFlag( VertexFlags::VF_COLORS );
-	vertexDesc.ResetAttributeOffsets( 130 );
-
-	QModelIndex iShape = nif->insertNiBlock( QStringLiteral( "BSTriShape" ) );
-	nif->set<QString>( iShape, "Name", QStringLiteral( "LodhLightDots" ) );
-	nif->set<quint32>( iShape, "Flags", 14 );
-	nif->set<float>( iShape, "Scale", 1.0f );
-	nif->set<Vector3>( iShape, "Translation", Vector3( 0.0f, 0.0f, 0.0f ) );
-	nif->set<BSVertexDesc>( iShape, "Vertex Desc", vertexDesc );
-	nif->set<quint32>( iShape, "Num Vertices", 0u );
-	nif->set<quint32>( iShape, "Num Triangles", 0u );
-	nif->set<quint32>( iShape, "Data Size", 0u );
-
-	QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
-	if ( iBound.isValid() ) {
-		const Vector3 center = ( lo + hi ) * 0.5f;
-		nif->set<Vector3>( iBound, "Center", center );
-		nif->set<float>( iBound, "Radius", ( hi - center ).length() );
-	}
-
-	cellMeshPut( nif, iShape, cm );
-	nif->setLink( iShape, "Shader Property", nif->getBlockNumber( iShader ) );
-	nif->setLink( iShape, "Alpha Property", nif->getBlockNumber( iAlpha ) );
-	addLink( nif, iRoot, QStringLiteral( "Children" ), nif->getBlockNumber( iShape ) );
-
-	return static_cast<int>( nDots );
+	// Wave 238A: Feed chunk.lightDots straight into FusionSkope's Pure-Vulkan camera-facing
+	// additive Gaussian billboard renderer (wwCellFarDotsDraw / vkfardots.inc) instead of
+	// emitting 3D faceted UV sphere BSTriShape geometry.
+	wwCellFarDotsSetLodh( nif, chunk.lightDots );
+	return static_cast<int>( chunk.lightDots.size() );
 }

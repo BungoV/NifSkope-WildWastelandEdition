@@ -979,16 +979,39 @@ void frag_main()
 	float3 flatEmitLin = (float3)( 0.0 );	// Wave 236B: full un-dimmed baked emissive for Flat Emissive inspection (wwFlatChannel == 6)
 	float hlodNightFactor = 1.0;
 	{
+		// Wave 238B: Determine day/night for HLOD baked lights without being fooled by the moon.
+		// At night (e.g. Hour = 24.0h), cellDirTo / LightDir switches to the MOON direction (z > 0.25),
+		// and in pure Vulkan Cell View (vkcell_scene.inc) fogNight is not uploaded (fogNight.a == 0)
+		// and fogOn is false when Fog Density = 0%.
+		// When Physical Sky is active (wwApOn() or fogUnit > 2.0), cellDirColor + cellDalc are in physical cd/m^2:
+		//   Midday (clear/overcast): dirLum + ambLum ~ 2,000..38,000 cd/m^2 -> 0.0 (night-only lamps off)
+		//   Dusk/Dawn (twilight):    dirLum + ambLum ~ 15..800 cd/m^2       -> smooth ramp ~0.5
+		//   Midnight (moon up):      dirLum + ambLum ~ 0.5..8 cd/m^2 (< 15) -> 1.0 (baked lights full on)
+		// When neither Physical Sky (wwApOn()) nor fog (fogOn) is active (Default Studio), keep 1.0.
+		const float3 kLuma = float3( 0.2126, 0.7152, 0.0722 );
+		const bool apOn = wwApOn();
+		const bool physUnits = apOn || ( fogOn && fogUnit > 2.0 );
 #ifdef WW_CELLLIGHTS
-		float3 wSun = cellOn ? cellDirTo : mul( LightDir, envMapRotation );
-		float wSunLen = length( wSun );
-		float sunDirZ = ( wSunLen > 1.0e-5 ) ? ( wSun.z / wSunLen ) : 1.0;
-		hlodNightFactor = ( cellOn && cellInterior ) ? 1.0 : max( fogOn ? fogNight.a : 0.0, smoothstep( 0.25, 0.05, sunDirZ ) );
+		if ( !cellOn || cellInterior ) {
+			hlodNightFactor = 1.0;
+		} else if ( apOn || fogOn ) {
+			float dirLum = cellHasDir ? dot( max( cellDirColor, (float3)( 0.0 ) ), kLuma ) : 0.0;
+			float3 ambG = max( float3( cellDalc[0].w, cellDalc[1].w, cellDalc[2].w ), (float3)( 0.0 ) );
+			float ambLum = ( cellHasDalc || cellExtDalc ) ? dot( pow( ambG, (float3)( 2.2 ) ), kLuma ) : 0.0;
+			float skyLum = dirLum + ambLum;
+			float lumNight = physUnits ? smoothstep( 800.0, 15.0, skyLum ) : smoothstep( 0.40, 0.12, skyLum );
+			hlodNightFactor = max( fogOn ? fogNight.a : 0.0, lumNight );
+		} else {
+			hlodNightFactor = 1.0;
+		}
 #else
-		float3 wSun = mul( LightDir, envMapRotation );
-		float wSunLen = length( wSun );
-		float sunDirZ = ( wSunLen > 1.0e-5 ) ? ( wSun.z / wSunLen ) : 1.0;
-		hlodNightFactor = max( fogOn ? fogNight.a : 0.0, smoothstep( 0.25, 0.05, sunDirZ ) );
+		if ( apOn || fogOn ) {
+			float dirLum = dot( max( lightSourceDiffuse[0].rgb, (float3)( 0.0 ) ), kLuma );
+			float lumNight = physUnits ? smoothstep( 800.0, 15.0, dirLum ) : smoothstep( 0.40, 0.12, dirLum );
+			hlodNightFactor = max( fogOn ? fogNight.a : 0.0, lumNight );
+		} else {
+			hlodNightFactor = 1.0;
+		}
 #endif
 	}
 	if ( pbrEmissiveIntensity > 0.0 && r3Term == 0 ) {
