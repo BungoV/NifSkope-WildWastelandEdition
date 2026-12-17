@@ -24522,7 +24522,7 @@ void NifSkope::initDockWidgets()
 	// shared PBRM Editor card styling for the floating redo panels
 	const QString redoPanelQss = QStringLiteral(
 		"QFrame#GizmoRedoPanel, QFrame#OperatorRedoPanel, QFrame#BoxSelectRedoPanel, QFrame#OperatorExRedoPanel {"
-		" background: %1; border: 1px solid %2; border-radius: 2px; }"
+		" background: %1; border: 1px solid %2; border-radius: 4px; }"
 		"QCheckBox { color: %3; background: transparent; }"
 		"QLabel { color: %3; background: transparent; }"
 		"QToolButton { color: %3; background: transparent; border: none; }"
@@ -24542,7 +24542,8 @@ void NifSkope::initDockWidgets()
 		QFrame * rp = new QFrame( this, Qt::Tool | Qt::FramelessWindowHint );
 		rp->setObjectName( QStringLiteral( "GizmoRedoPanel" ) );
 		rp->setFrameShape( QFrame::StyledPanel );
-		rp->setAutoFillBackground( true );
+		rp->setAttribute( Qt::WA_TranslucentBackground, true );
+		rp->setAutoFillBackground( false );
 		rp->setStyleSheet( redoPanelQss );
 		// pop up after a gesture without pulling focus off the viewport,
 		// so chained G/R/S shortcuts keep working
@@ -25936,6 +25937,7 @@ void NifSkope::initDockWidgets()
 			const QString & tip, bool showText ) {
 			menu->insertSection( menu->actions().value( 0 ), section );
 			QToolButton * btn = new QToolButton( this );
+			menu->setParent( btn, menu->windowFlags() );
 			btn->setPopupMode( QToolButton::InstantPopup );
 			btn->setAutoRaise( true );
 			btn->setToolTip( tip );
@@ -30708,10 +30710,10 @@ void NifSkope::restoreUi()
 				tb->setAutoFillBackground( false );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) ) {
-						btn->setFixedSize( 16, 18 );
+						btn->setFixedSize( 18, 18 );
 						btn->setStyleSheet( QStringLiteral(
-							"QToolButton#qt_toolbar_ext_button { min-width: 16px; max-width: 16px; min-height: 18px; max-height: 18px;"
-							" padding: 0px 2px 0px 0px; margin: 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
+							"QToolButton#qt_toolbar_ext_button { min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;"
+							" padding: 0px 4px 0px 0px; margin: 0px 3px 0px 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
 							"QToolButton#qt_toolbar_ext_button:hover { background: %2; }" )
 							.arg( wwSkinColor( "textBright" ), wwSkinColor( "bgInput" ) ) );
 						continue;
@@ -30890,7 +30892,8 @@ void NifSkope::restoreUi()
 								const int y1 = int( qRound( r.top() * dpr ) );
 								const int x2 = int( qRound( ( r.right() + 1 ) * dpr ) );
 								const int y2 = int( qRound( ( r.bottom() + 1 ) * dpr ) );
-								HRGN pill = CreateRoundRectRgn( x1, y1, x2, y2, diam, diam );
+								// Win32 CreateRoundRectRgn draws 1px inside (x2, y2), so +1 preserves the right & bottom 1px border
+								HRGN pill = CreateRoundRectRgn( x1, y1, x2 + 1, y2 + 1, diam, diam );
 								if ( !combined ) {
 									combined = pill;
 								} else {
@@ -32054,6 +32057,15 @@ void NifSkope::positionRedoPanel()
 		if ( p ) {
 			p->move( graphicsView->mapToGlobal(
 				QPoint( 6, std::max( 6, graphicsView->height() - p->height() - bottomClear ) ) ) );
+#ifdef Q_OS_WIN
+			if ( HWND ph = reinterpret_cast<HWND>( p->winId() ) ) {
+				const qreal dpr = p->devicePixelRatioF();
+				const int diam = qMax( 4, int( qRound( 6.0 * dpr ) ) );
+				const int w = int( qRound( p->width() * dpr ) );
+				const int h = int( qRound( p->height() * dpr ) );
+				SetWindowRgn( ph, CreateRoundRectRgn( 0, 0, w + 1, h + 1, diam, diam ), TRUE );
+			}
+#endif
 			if ( p->isVisible() )
 				p->raise();
 		}
@@ -32077,11 +32089,12 @@ void NifSkope::ensureTransientLine()
 	auto * f = new QFrame( this, Qt::Tool | Qt::FramelessWindowHint );
 	f->setObjectName( QStringLiteral( "TransientMessageLine" ) );
 	f->setFrameShape( QFrame::StyledPanel );
-	f->setAutoFillBackground( true );
+	f->setAttribute( Qt::WA_TranslucentBackground, true );
+	f->setAutoFillBackground( false );
 	f->setAttribute( Qt::WA_ShowWithoutActivating );
 	f->setFocusPolicy( Qt::NoFocus );
 	f->setStyleSheet( QStringLiteral(
-		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 3px; }"
+		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 4px; }"
 		"QLabel { color: %3; background: transparent; }"
 		"QProgressBar { background: transparent; border: none; text-align: center; color: %3; }"
 		"QProgressBar::chunk { background-color: %4; }" )
@@ -32123,6 +32136,15 @@ void NifSkope::positionTransientLine()
 	const int h = transientLine->height();
 	transientLine->move( graphicsView->mapToGlobal(
 		QPoint( 6, std::max( 6, graphicsView->height() - h - bottomClear - lift ) ) ) );
+#ifdef Q_OS_WIN
+	if ( HWND th = reinterpret_cast<HWND>( transientLine->winId() ) ) {
+		const qreal dpr = transientLine->devicePixelRatioF();
+		const int diam = qMax( 4, int( qRound( 6.0 * dpr ) ) );
+		const int tw = int( qRound( transientLine->width() * dpr ) );
+		const int thPx = int( qRound( transientLine->height() * dpr ) );
+		SetWindowRgn( th, CreateRoundRectRgn( 0, 0, tw + 1, thPx + 1, diam, diam ), TRUE );
+	}
+#endif
 	transientLine->raise();
 }
 
@@ -32822,6 +32844,31 @@ bool NifSkope::eventFilter( QObject * o, QEvent * e )
 		break;
 	}
 	case QEvent::MouseButtonPress: {
+		// Wave 203: When the embedded Vulkan/GL QWindow (ogl) or another top-level window
+		// (e.g. NifSkope vs floating ViewportHeaderBar) holds Win32 focus, clicking an
+		// InstantPopup QToolButton synchronously opens QMenu::exec() while the focus/activation
+		// transition fires WindowDeactivate and dismisses the popup before its first paint,
+		// forcing a 2nd click. Activate the button's window first and open the menu on the next tick.
+		if ( !QApplication::activePopupWidget() ) {
+			if ( auto * btn = qobject_cast<QToolButton *>( o ) ) {
+				auto * me = static_cast<QMouseEvent *>( e );
+				if ( me->button() == Qt::LeftButton && btn->isEnabled() && btn->menu()
+					&& btn->popupMode() == QToolButton::InstantPopup ) {
+					QWidget * top = btn->window();
+					QWindow * btnWin = top ? top->windowHandle() : nullptr;
+					if ( btnWin && QApplication::focusWindow() != btnWin ) {
+						btnWin->requestActivate();
+						QPointer<QToolButton> safeBtn( btn );
+						QTimer::singleShot( 0, btn, [safeBtn]() {
+							if ( safeBtn && safeBtn->isVisible() && safeBtn->isEnabled() )
+								safeBtn->showMenu();
+						} );
+						e->accept();
+						return true;
+					}
+				}
+			}
+		}
 		// Right-clicking an entry in the Recent Files / Recent Archives menus
 		// (or the toolbar Open flyout) offers opening in a new window instead
 		// of replacing this window's document. Scoped to exactly these menus.

@@ -2444,7 +2444,28 @@ NifSkope::NifSkope( bool background )
 
 	auto * sourcesButton = compactTool( QStringLiteral( "NifBrowserSources" ),
 		tr( "Choose which file sources are shown" ) );
-	sourcesButton->setIcon( style()->standardIcon( QStyle::SP_DriveHDIcon ) );
+	auto makeMonoBrowserIcon = []( auto && drawFn ) {
+		QPixmap pm( 28, 28 );
+		pm.setDevicePixelRatio( 2.0 );
+		pm.fill( Qt::transparent );
+		QPainter p( &pm );
+		p.setRenderHint( QPainter::Antialiasing, true );
+		const QColor fg( 0xc8, 0xcd, 0xd4 );
+		QPen pen( fg, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin );
+		p.setPen( pen );
+		p.setBrush( Qt::NoBrush );
+		drawFn( p, fg );
+		return QIcon( pm );
+	};
+	sourcesButton->setIconSize( QSize( 14, 14 ) );
+	sourcesButton->setIcon( makeMonoBrowserIcon( []( QPainter & p, const QColor & fg ) {
+		p.drawRoundedRect( QRectF( 2.0, 2.5, 10.0, 4.0 ), 1.2, 1.2 );
+		p.drawRoundedRect( QRectF( 2.0, 8.0, 10.0, 4.0 ), 1.2, 1.2 );
+		p.setPen( Qt::NoPen );
+		p.setBrush( fg );
+		p.drawEllipse( QPointF( 9.8, 4.5 ), 0.9, 0.9 );
+		p.drawEllipse( QPointF( 9.8, 10.0 ), 0.9, 0.9 );
+	} ) );
 	sourcesButton->setPopupMode( QToolButton::InstantPopup );
 	auto * sourcesMenu = new QMenu( sourcesButton );
 	nifBrowserArchivesToggle = sourcesMenu->addAction( tr( "Archives" ) );
@@ -2459,13 +2480,30 @@ NifSkope::NifSkope( bool background )
 
 	auto * loadBrowserSelection = compactTool( QStringLiteral( "NifBrowserLoadSelected" ),
 		tr( "Load every selected file as a document" ) );
-	loadBrowserSelection->setIcon( QIcon( QStringLiteral( ":/btn/load" ) ) );
+	loadBrowserSelection->setIconSize( QSize( 14, 14 ) );
+	loadBrowserSelection->setIcon( makeMonoBrowserIcon( []( QPainter & p, const QColor & ) {
+		QPainterPath folder;
+		folder.moveTo( 1.8, 4.2 );
+		folder.lineTo( 1.8, 11.4 );
+		folder.lineTo( 12.2, 11.4 );
+		folder.lineTo( 12.2, 5.2 );
+		folder.lineTo( 6.6, 5.2 );
+		folder.lineTo( 5.4, 3.2 );
+		folder.lineTo( 2.6, 3.2 );
+		folder.closeSubpath();
+		p.drawPath( folder );
+	} ) );
 	loadBrowserSelection->setToolTip( tr( "Load every selected file as a document" ) );
 	connect( loadBrowserSelection, &QToolButton::clicked,
 		this, &NifSkope::openNifBrowserSelection );
 	auto * refreshBrowser = compactTool( QStringLiteral( "NifBrowserRefresh" ),
 		tr( "Reload available files from the resource paths configured in Settings" ) );
-	refreshBrowser->setIcon( QIcon( QStringLiteral( ":/img/update" ) ) );
+	refreshBrowser->setIconSize( QSize( 14, 14 ) );
+	refreshBrowser->setIcon( makeMonoBrowserIcon( []( QPainter & p, const QColor & ) {
+		p.drawArc( QRectF( 2.5, 2.5, 9.0, 9.0 ), 35 * 16, 290 * 16 );
+		p.drawLine( QPointF( 11.4, 2.6 ), QPointF( 11.4, 5.6 ) );
+		p.drawLine( QPointF( 11.4, 5.6 ), QPointF( 8.4, 5.6 ) );
+	} ) );
 	refreshBrowser->setToolTip( tr( "Reload available files from the resource paths configured in Settings" ) );
 	connect( refreshBrowser, &QToolButton::clicked, this, [this]() {
 		// Refresh means "re-read the disk" — drop the cached signatures so the
@@ -2491,7 +2529,7 @@ NifSkope::NifSkope( bool background )
 	loadedNifsPane = new QWidget( this );
 	loadedNifsPane->setObjectName( QStringLiteral( "LoadedNifsPane" ) );
 	auto * loadedLayout = new QVBoxLayout( loadedNifsPane );
-	loadedLayout->setContentsMargins( 5, 4, 5, 0 );
+	loadedLayout->setContentsMargins( 0, 3, 0, 0 );
 	loadedLayout->setSpacing( 3 );
 	auto * loadedWorkspaceView = new LoadedNifsTreeView( loadedNifsPane );
 	loadedNifsView = loadedWorkspaceView;
