@@ -80,6 +80,27 @@ QMenu {
     padding: 4px;
 }
 QMenu[barMenu="true"] { border-top-left-radius: 0px; }
+QMenu[barMenuUp="true"] { border-bottom-left-radius: 0px; }
+QToolButton[menuOpen="true"] {
+    background: ${bgMenu};
+    border: 1px solid ${borderPanel};
+    border-bottom: 1px solid ${bgMenu};
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+    color: ${textBright};
+}
+QToolButton[menuOpenUp="true"] {
+    background: ${bgMenu};
+    border: 1px solid ${borderPanel};
+    border-top: 1px solid ${bgMenu};
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
+    border-bottom-left-radius: 5px;
+    border-bottom-right-radius: 5px;
+    color: ${textBright};
+}
 QMenu::item { padding: 5px 30px 5px 12px; border-radius: 4px; }
 QMenu::right-arrow { right: 8px; }
 QMenu::item:selected { background: ${bgActive}; color: ${textBright}; }
@@ -328,8 +349,8 @@ QToolTip {
     color: ${text};
     background-color: ${bgMenu};
     border: 1px solid ${borderPanel};
-    border-radius: 3px;
-    padding: 4px 7px;
+    border-radius: 6px;
+    padding: 6px 9px;
 }
 
 
@@ -505,18 +526,16 @@ QComboBox::down-arrow {
 QComboBox::down-arrow:disabled { image: url(:/wnd/chevron_down_disabled.xpm); }
 QComboBox:disabled { background: ${bgCombo}; border-color: ${borderDisabled}; color: ${textDisabled}; }
 QComboBox QAbstractItemView {
-    background: ${bgCombo};
+    background: ${bgMenu};
     color: ${text};
-    border: 1px solid ${borderCombo};
-    border-top: none;
-    border-bottom-left-radius: 3px;
-    border-bottom-right-radius: 3px;
+    border: 1px solid ${borderPanel};
+    border-radius: 6px;
+    padding: 4px;
     selection-background-color: ${bgComboOn};
     selection-color: #ffffff;
     outline: 0;
-    padding: 4px;
 }
-QComboBox QAbstractItemView::item { padding: 4px 8px 4px 4px; min-height: 20px; border-radius: 3px; }
+QComboBox QAbstractItemView::item { padding: 4px 8px; min-height: 20px; border-radius: 4px; }
 QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected {
     background: ${bgComboOn};
     color: #ffffff;

@@ -362,10 +362,10 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
 	bar->setFrameShape( QFrame::NoFrame );
 	bar->setAttribute( Qt::WA_StyledBackground, false );
-	bar->setFixedHeight( 33 );
+	bar->setFixedHeight( 28 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 7, 7, 7, 6 );
+	lay->setContentsMargins( 7, 7, 7, 1 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -376,7 +376,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 		auto * closeBtn = new QToolButton( bar );
 		closeBtn->setObjectName( QStringLiteral( "PbrDockCloseBtn" ) );
 		closeBtn->setAutoRaise( true );
-		closeBtn->setFixedSize( 20, 20 );
+		closeBtn->setFixedSize( 18, 18 );
 		closeBtn->setFocusPolicy( Qt::NoFocus );
 		closeBtn->setToolTip( QObject::tr( "Close %1" ).arg( dock->windowTitle() ) );
 		{
@@ -31643,6 +31643,40 @@ void NifSkope::buildCustomTitleBar()
 				const QString clean = m->title().remove( QLatin1Char( '&' ) );
 				if ( clean != m->title() )
 					m->setTitle( clean );
+				if ( !m->property( "wwBarWeld" ).toBool() ) {
+					m->setProperty( "wwBarWeld", true );
+					auto * bridge = new QWidget( m );
+					bridge->setObjectName( QStringLiteral( "MenuWeldBridge" ) );
+					bridge->setAttribute( Qt::WA_TransparentForMouseEvents, true );
+					bridge->setStyleSheet( QStringLiteral( "background: %1; border: none;" ).arg( wwSkinColor( "bgMenu" ) ) );
+					bridge->hide();
+					class MenuBarWeldFilter final : public QObject {
+					public:
+						QPointer<QMenuBar> mb;
+						QPointer<QAction> act;
+						QPointer<QMenu> menu;
+						QPointer<QWidget> bridge;
+						MenuBarWeldFilter( QMenuBar * b, QAction * a, QMenu * m, QWidget * br )
+							: QObject( m ), mb( b ), act( a ), menu( m ), bridge( br ) {}
+						bool eventFilter( QObject * obj, QEvent * ev ) override {
+							if ( obj == menu && ev->type() == QEvent::Show && mb && act && menu ) {
+								const QRect ar = mb->actionGeometry( act );
+								if ( !ar.isEmpty() ) {
+									const QPoint want = mb->mapToGlobal( QPoint( ar.left(), ar.bottom() ) );
+									if ( menu->pos() != want )
+										menu->move( want );
+									if ( bridge ) {
+										bridge->setGeometry( 1, 0, qMax( 1, qMin( ar.width(), menu->width() ) - 2 ), 1 );
+										bridge->show();
+										bridge->raise();
+									}
+								}
+							}
+							return false;
+						}
+					};
+					m->installEventFilter( new MenuBarWeldFilter( ui->menubar, act, m, bridge ) );
+				}
 			}
 		}
 		row->addWidget( ui->menubar, 0, Qt::AlignVCenter );
@@ -32066,6 +32100,97 @@ void NifSkope::showEvent( QShowEvent * e )
 		if ( !captionFilterInstalled ) {
 			captionFilterInstalled = true;
 			qApp->installEventFilter( new WwDarkCaptionFilter( qApp ) );
+			// Wave 213: Universal translucent rounded corners for EVERY QMenu, QComboBox popup,
+			// and QToolTip (set on Polish, never Show, so it never hides a popup on 1st click),
+			// plus automatic seamless up/down weld for every QToolButton-parented QMenu.
+			class WwRoundedPopupFilter final : public QObject {
+			public:
+				using QObject::QObject;
+				bool eventFilter( QObject * o, QEvent * e ) override {
+					const QEvent::Type t = e->type();
+					if ( t == QEvent::Polish && o->isWidgetType() ) {
+						auto * w = static_cast<QWidget *>( o );
+						const bool isMenu = qobject_cast<QMenu *>( w ) != nullptr;
+						const bool isComboPop = w->inherits( "QComboBoxPrivateContainer" );
+						const bool isTip = w->inherits( "QTipLabel" );
+						if ( ( isMenu || isComboPop || isTip ) && !w->testAttribute( Qt::WA_TranslucentBackground ) ) {
+							w->setWindowFlags( w->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
+							w->setAttribute( Qt::WA_TranslucentBackground, true );
+						}
+						if ( isMenu ) {
+							auto * menu = static_cast<QMenu *>( w );
+							if ( auto * btn = qobject_cast<QToolButton *>( menu->parentWidget() );
+								btn && !menu->property( "wwSeamlessWeld" ).toBool() && !menu->property( "wwBarWeld" ).toBool() ) {
+								menu->setProperty( "wwSeamlessWeld", true );
+								auto * bridge = new QWidget( menu );
+								bridge->setObjectName( QStringLiteral( "MenuWeldBridge" ) );
+								bridge->setAttribute( Qt::WA_TransparentForMouseEvents, true );
+								bridge->setStyleSheet( QStringLiteral( "background: %1; border: none;" ).arg( wwSkinColor( "bgMenu" ) ) );
+								bridge->hide();
+								menu->setProperty( "wwWeldBridgePtr", QVariant::fromValue<QObject *>( bridge ) );
+								QObject::connect( menu, &QMenu::aboutToHide, btn, [btn, menu, bridge]() {
+									btn->setProperty( "menuOpen", false );
+									btn->setProperty( "menuOpenUp", false );
+									btn->style()->unpolish( btn );
+									btn->style()->polish( btn );
+									btn->update();
+									menu->setProperty( "barMenu", false );
+									menu->setProperty( "barMenuUp", false );
+									bridge->hide();
+								} );
+							}
+						}
+					} else if ( t == QEvent::Show && o->isWidgetType() ) {
+						if ( auto * menu = qobject_cast<QMenu *>( o ) ) {
+							if ( auto * btn = qobject_cast<QToolButton *>( menu->parentWidget() );
+								btn && menu->property( "wwWeldBridgePtr" ).isValid() ) {
+								auto * bridge = qobject_cast<QWidget *>( menu->property( "wwWeldBridgePtr" ).value<QObject *>() );
+								const QPoint btnTL = btn->mapToGlobal( QPoint( 0, 0 ) );
+								const int btnTop = btnTL.y();
+								const int btnBot = btnTop + btn->height();
+								const bool opensUp = ( menu->y() + menu->height() <= btnTop + 6 );
+								if ( opensUp ) {
+									menu->setProperty( "barMenu", false );
+									menu->setProperty( "barMenuUp", true );
+									menu->style()->unpolish( menu );
+									menu->style()->polish( menu );
+									const QPoint want( btnTL.x(), btnTop - menu->height() + 1 );
+									if ( menu->pos() != want ) menu->move( want );
+									btn->setProperty( "menuOpen", false );
+									btn->setProperty( "menuOpenUp", true );
+									btn->style()->unpolish( btn );
+									btn->style()->polish( btn );
+									btn->update();
+									if ( bridge ) {
+										bridge->setGeometry( 1, menu->height() - 1, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
+										bridge->show();
+										bridge->raise();
+									}
+								} else {
+									menu->setProperty( "barMenuUp", false );
+									menu->setProperty( "barMenu", true );
+									menu->style()->unpolish( menu );
+									menu->style()->polish( menu );
+									const QPoint want( btnTL.x(), btnBot - 1 );
+									if ( menu->pos() != want ) menu->move( want );
+									btn->setProperty( "menuOpenUp", false );
+									btn->setProperty( "menuOpen", true );
+									btn->style()->unpolish( btn );
+									btn->style()->polish( btn );
+									btn->update();
+									if ( bridge ) {
+										bridge->setGeometry( 1, 0, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
+										bridge->show();
+										bridge->raise();
+									}
+								}
+							}
+						}
+					}
+					return false;
+				}
+			};
+			qApp->installEventFilter( new WwRoundedPopupFilter( qApp ) );
 		}
 		HWND hwnd = reinterpret_cast<HWND>( winId() );
 		if ( hwnd ) {
