@@ -638,6 +638,11 @@ void AnimWorkspace::buildUi()
 	split->setStretchFactor( 1, 1 );
 	split->setStretchFactor( 2, 0 );
 	split->setCollapsible( 1, false );
+	/* Wave 186: the side panel closes by HIDING (the › toggle, View > Side panel, N), never by collapsing.
+	   Collapsible, a drag to the right edge or a saved state with a 0 third size left it collapsed: QSplitter
+	   parks a collapsed pane off-screen, so the toggle read "open" (checked, blue) over no panel at all, and
+	   setSidePanelOpen could not reopen it from the constructor, where every size is still 0. */
+	split->setCollapsible( 2, false );
 	{
 		QSettings s;
 		const QByteArray st = s.value( QStringLiteral( "AnimWorkspace/splitter" ) ).toByteArray();
@@ -1078,6 +1083,14 @@ QWidget * AnimWorkspace::buildSettings()
 	}
 
 	v->addWidget( editSection );
+	/* Wave 186: with nothing selected every section is hidden and the open panel was a bare grey slab. */
+	sideEmptyHint = new QLabel( tr( "Select an animation, a track, keys or a marker to edit it here." ), page );
+	sideEmptyHint->setObjectName( QStringLiteral( "AnimWsSideEmptyHint" ) );
+	sideEmptyHint->setWordWrap( true );
+	sideEmptyHint->setAlignment( Qt::AlignHCenter | Qt::AlignTop );
+	sideEmptyHint->setContentsMargins( 4, 8, 4, 0 );
+	sideEmptyHint->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textDisabled" ) ) );
+	v->addWidget( sideEmptyHint );
 	v->addStretch( 1 );
 	settingsArea->setWidget( page );
 	// every field in a scroll area takes the wheel only while focused
@@ -1225,6 +1238,8 @@ void AnimWorkspace::updateSections()
 	   sections that show ONLY when their subject is selected". One section per
 	   kind, in this order of precedence; the Clip section is the subject of the
 	   whole dock, so it stays while a clip is open. */
+	if ( sideEmptyHint )
+		sideEmptyHint->setVisible( ( !seqSection || seqSection->isHidden() ) && ( !editSection || editSection->isHidden() ) );
 	if ( !clipSection || !sheet )
 		return;
 	const HkxClipDocument * d = document();

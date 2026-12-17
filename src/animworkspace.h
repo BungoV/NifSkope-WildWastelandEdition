@@ -341,6 +341,7 @@ private:
 	QDoubleSpinBox * startBox = nullptr;
 	QDoubleSpinBox * stopBox = nullptr;
 	QWidget * editSection = nullptr;
+	QLabel * sideEmptyHint = nullptr;	//!< shown in the side panel when no section has a subject
 	/* ---- ruling 6: one section per KIND of selection, inside editSection. */
 	QWidget * clipSection = nullptr;
 	QWidget * keySection = nullptr;
