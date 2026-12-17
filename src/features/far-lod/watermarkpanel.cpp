@@ -503,7 +503,10 @@ public:
 				"are world coordinates, so this can change without losing them." ) );
 			wwMatchFieldStyle( flowRateBox );
 			Form f2 = form( 18 );
-			f2.add( bodyW, tr( "Flow samples per cell" ), flowRateBox );
+			// "Flow samples", as the LOD panel says it: "... per cell" was wider
+			// than the folded 102 px label column and pushed this value edge right
+			// of every other row in the tab. The tooltip says per cell.
+			f2.add( bodyW, tr( "Flow samples" ), flowRateBox );
 			bv->addLayout( f2.g );
 		}
 		bakeCardLay->addWidget( bakeSection );

@@ -30699,7 +30699,29 @@ void NifSkope::restoreUi()
 					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
 					// Wave 168L: Responsive icon-only collapse for icon+text buttons (Object Mode, Global, Overlays)
 					// when the 3D viewport is narrow so controls stay visible instead of disappearing behind '»'
-					const bool compact = ( view->width() < 640 );
+					// Wave 170: MEASURE whether the labelled pills fit, do not guess a width.
+					// A fixed `view->width() < 640` left a ~700 px viewport labelled and
+					// overflowing: Select, Add and the shading buttons went behind both '»'.
+					// Each pill's full (text-beside-icon) hint is cached whenever it is
+					// measured labelled, since QToolBarLayout::sizeHint spans every action.
+					int fullNeed = 0;
+					bool measured = true;
+					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
+						bool labelled = true;
+						for ( QToolButton * btn : tb->findChildren<QToolButton *>() )
+							if ( !btn->icon().isNull() && !btn->text().isEmpty()
+								&& btn->toolButtonStyle() == Qt::ToolButtonIconOnly )
+								labelled = false;
+						if ( labelled )
+							tb->setProperty( "wwFullHintW", tb->sizeHint().width() );
+						const int fw = tb->property( "wwFullHintW" ).toInt();
+						if ( fw <= 0 )
+							measured = false;
+						fullNeed += fw;
+					}
+					const int rowGap = bar->layout() ? bar->layout()->spacing() : 3;
+					// +16: separators the orphan pass below may have hidden while measured
+					const bool compact = measured ? ( fullNeed + rowGap + 16 > w ) : ( view->width() < 640 );
 					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
 						for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 							if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
@@ -31147,6 +31169,8 @@ void NifSkope::restoreUi()
 	// As with Block Details, keep saved widths but discard the old hard section
 	// floor so the unified left column can fold around Header mode too.
 	header->header()->setMinimumSectionSize( 44 );
+	// a restored blob carries Type visible; Header mode is Name | Value only
+	header->setColumnHidden( NifModel::TypeCol, true );
 	header->setMinimumWidth( 1 );
 	kfmtree->header()->restoreState( settings.value( "Kfmtree Header"_uip ).toByteArray() );
 

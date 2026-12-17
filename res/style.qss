@@ -619,7 +619,11 @@ QToolButton#BlockListTypeFilter:pressed, QToolButton#BlockListTypeFilter:checked
 }
 QToolButton#BlockDetailsPinnedOnly,
 QToolButton#BlockDetailsOptions,
-QToolButton#HeaderOptions {
+QToolButton#HeaderOptions,
+QToolButton#NifBrowserFavouritesOnly,
+QToolButton#NifBrowserSources,
+QToolButton#NifBrowserLoadSelected,
+QToolButton#NifBrowserRefresh {
     background: ${bgBtn};
     border: 1px solid ${borderBtn};
     border-radius: 3px;
@@ -632,14 +636,22 @@ QToolButton#HeaderOptions {
 }
 QToolButton#BlockDetailsPinnedOnly:hover,
 QToolButton#BlockDetailsOptions:hover,
-QToolButton#HeaderOptions:hover {
+QToolButton#HeaderOptions:hover,
+QToolButton#NifBrowserFavouritesOnly:hover,
+QToolButton#NifBrowserSources:hover,
+QToolButton#NifBrowserLoadSelected:hover,
+QToolButton#NifBrowserRefresh:hover {
     background: ${bgBtnHover};
     border-color: ${borderHover};
     color: ${textBright};
 }
 QToolButton#BlockDetailsPinnedOnly:checked,
 QToolButton#BlockDetailsOptions:pressed,
-QToolButton#HeaderOptions:pressed {
+QToolButton#HeaderOptions:pressed,
+QToolButton#NifBrowserFavouritesOnly:checked,
+QToolButton#NifBrowserSources:pressed,
+QToolButton#NifBrowserLoadSelected:pressed,
+QToolButton#NifBrowserRefresh:pressed {
     background: ${bgBtnDown};
     border-color: ${focus};
     color: ${accentText};
@@ -658,6 +670,20 @@ QToolButton#BlockListOptions, QToolButton#BlockDetailsOptions, QToolButton#Heade
     padding: 0px;
 }
 QToolButton#BlockListOptions::menu-indicator, QToolButton#BlockDetailsOptions::menu-indicator, QToolButton#HeaderOptions::menu-indicator {
+    image: none;
+    width: 0px;
+}
+/* The LeftColumnHost popup rule above (#LeftColumnHost QToolButton[popupMode])
+ * outranks a bare #id selector and gave these InstantPopup overflow buttons
+ * 0 14px 0 6px padding: they drew 45px wide beside the 24px star. Two ids win. */
+QWidget#LeftColumnHost QToolButton#BlockDetailsOptions,
+QWidget#LeftColumnHost QToolButton#HeaderOptions,
+QWidget#LeftColumnHost QToolButton#NifBrowserSources {
+    padding: 0px;
+    min-width: 24px;
+    max-width: 24px;
+}
+QToolButton#NifBrowserSources::menu-indicator {
     image: none;
     width: 0px;
 }

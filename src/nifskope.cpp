@@ -2274,6 +2274,9 @@ NifSkope::NifSkope( bool background )
 	header->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	header->setColumnHidden( NifModel::WwRefCol, true );
 	header->setColumnHidden( NifModel::WwVisCol, true );
+	// Type sat after Value (moveSection above) as the stretched last section,
+	// off-screen behind a horizontal scrollbar; Header mode shows Name | Value.
+	header->setColumnHidden( NifModel::TypeCol, true );
 	header->header()->setMinimumSectionSize( 44 );
 	header->setMinimumWidth( 1 );
 	class WwFitHeaderColumnsFilter final : public QObject {
@@ -2704,8 +2707,12 @@ NifSkope::NifSkope( bool background )
 	bsaView->setModel( bsaProxyModel );
 	bsaView->setSortingEnabled( true );
 	bsaView->hideColumn( 1 );
-	bsaView->setColumnWidth( 0, 300 );
-	bsaView->setColumnWidth( 2, 70 );
+	/* File stretches to the pane and Size takes its contents: a fixed 300 px
+	 * File column in a ~250 px Inspector put Size off-screen behind a stray
+	 * horizontal scrollbar (Wave 170 spot-check). */
+	bsaView->header()->setStretchLastSection( false );
+	bsaView->header()->setSectionResizeMode( 0, QHeaderView::Stretch );
+	bsaView->header()->setSectionResizeMode( 2, QHeaderView::ResizeToContents );
 	bsaProxyModel->sort( 0, Qt::AscendingOrder );
 	ui->bsaFilter->setEnabled( true );
 	ui->bsaFilenameOnly->setEnabled( true );
