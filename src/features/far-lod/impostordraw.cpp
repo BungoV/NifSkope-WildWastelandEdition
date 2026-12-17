@@ -1881,7 +1881,7 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		}
 		const bool haveMask = nativeSheetTwin( set.mask, set.layer, cs.sheet[2] );
 		const bool haveEmiss = nativeSheetTwin( set.emissive, set.layer, cs.sheet[3] );
-		nativeSheetTwin( set.subsurface, set.layer, cs.sheet[4] );
+		nativeSheetTwin( set.subsurface, set.nLayer(), cs.sheet[4] );
 		cs.count = count.at( s );
 		const std::int32_t cardBase = first.at( s );
 		const std::int32_t tabBase = gNat.tabBase.value( &set );

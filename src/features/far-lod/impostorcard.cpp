@@ -331,6 +331,9 @@ ImpostorCardSet impostorCardLoad( const QString & lodmPath, int layer )
 		fillSheet( set.normal,   dir, mat.normal );
 		fillSheet( set.mask,     dir, mat.mask );
 		fillSheet( set.emissive, dir, mat.emissive );
+		const QString cardSss = card.value( "subsurface" ).toString();
+		if ( !cardSss.isEmpty() )
+			fillSheet( set.subsurface, dir, cardSss );
 
 	} else if ( mat.kind == QLatin1String( "cardArray" ) ) {
 		// A cardArray's SHEETS are the array's (one texture array, N x N frames per layer, spec 335..389) and

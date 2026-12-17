@@ -3889,16 +3889,18 @@ void frag_main()
 
         float3 dSpec = OpenPBR_DirectSpecular(F0, rS, NoL, NdotV, NoH, VoH);
         float3 dDiff = base * NoL * OpenPBR_DirectDiffuseWeight(F0, NdotV, NoL, LoH, 0.0f);
+        float3 sssT = sssCol * sssW; // docs/LODGEN_LODM_FORMAT.md 4.3: T = sRGB->linear(RGB) * A already holds stacked w*0.5*(1+g)*S
         if (sssW > 0.001f)
         {
-            // Wave 249: Real baked _sss.DDS (RGB sRGB subsurface colour, A weight) thin-walled foliage SSS (openpbr-thin-back-1).
+            // Wave 250: Proper openpbr-thin-back-1 decoding (no double 0.5*(1+g) or double AO crush).
             // Only leaves (sssTex.a > 0) transmit; opaque trunks (sssTex.a == 0) stay solid silhouettes.
             float3 frontSss = saturate(1.0f - OpenPBR_F_Schlick(F0, LoH)) * base * (0.5f * (1.0f - sssG)) * NoL;
             float NoLBack = saturate(dot(-Nw, Ld));
             float viewBack = saturate(dot(Vw, -Ld));
-            float fwdLobe = pow(viewBack, 5.0f) * 2.2f * saturate(NoLBack + 0.35f);
-            float3 backSss = keepInd * sssCol * (0.5f * (1.0f + sssG) * NoLBack + fwdLobe) * lerp(0.45f, 1.0f, combinedAo);
-            dDiff = lerp(dDiff, frontSss, sssW) + sssW * backSss;
+            float backCos = max(NoLBack, 0.35f * viewBack);
+            float fwdLobe = pow(viewBack, 4.0f) * 3.0f;
+            float3 backSss = keepInd * sssT * (backCos + fwdLobe);
+            dDiff = lerp(dDiff, frontSss, saturate(sssW * 2.0f)) + backSss;
         }
         outDiff += dDiff * sunC;
         outSpec += dSpec * sunC;
@@ -3918,8 +3920,8 @@ void frag_main()
             backAmbLin *= skyK;
             reflAmbLin *= skyK;
         }
-        outDiff += (ambLin * lerp(1.0f, 0.5f * (1.0f - sssG), sssW) + backAmbLin * (sssW * 0.5f * (1.0f + sssG)))
-            * base * keepInd * diffAo;
+        outDiff += ambLin * lerp(1.0f, 0.5f * (1.0f - sssG), saturate(sssW * 2.0f)) * base * keepInd * diffAo
+            + backAmbLin * sssT * keepInd;
         outSpec += reflAmbLin * Espec * specAo;
 
         // Local cell point/spot lights, far surfels, and SSGI
