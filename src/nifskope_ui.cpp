@@ -30603,19 +30603,19 @@ void NifSkope::restoreUi()
 			headerRow->setContentsMargins( 0, 0, 0, 0 );
 			headerRow->setSpacing( 3 );
 			const QString vpBtnQss = QStringLiteral(
-				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 3px; margin: 0px;"
+				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 5px; margin: 0px;"
 				" background: transparent; border: none; border-radius: 3px; color: %1; }"
-				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 12px 0px 4px; }"
+				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 14px 0px 6px; }"
 				"QToolButton:hover { background: %2; color: %3; }"
 				"QToolButton:pressed, QToolButton::menu-button:pressed { background: %4; }"
 				"QToolButton:checked { background: %5; color: %3; }"
 				"QToolButton:disabled { background: transparent; color: %6; }"
-				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 2px; width: 8px; }" )
+				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 8px; }" )
 				.arg( wwSkinColor( "text" ), wwSkinColor( "bgInput" ), wwSkinColor( "textBright" ),
 				      wwSkinColor( "bgToolDown" ), wwSkinColor( "bgActive" ), wwSkinColor( "textDisabled" ) );
 			const QString vpPillQss = QStringLiteral(
-				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 4px 1px 2px; margin: 0px; spacing: 0px; }"
-				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 1px; background: %3; }" )
+				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 4px 1px 3px; margin: 0px; spacing: 2px; }"
+				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 3px; background: %3; }" )
 				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderDim" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
