@@ -32164,6 +32164,40 @@ void NifSkope::showEvent( QShowEvent * e )
 				using QObject::QObject;
 				bool eventFilter( QObject * o, QEvent * e ) override {
 					const QEvent::Type t = e->type();
+					if ( t == QEvent::MouseMove && o->isWidgetType() ) {
+						// Wave 217: QMenuBar-style hover-to-switch between sibling QToolButton dropdowns
+						// (e.g. Select / Add / Object / Global / Pivot / Snap / Overlays / Shading, or LOD 0 / Animation / Collision).
+						if ( auto * menu = qobject_cast<QMenu *>( o ); menu && menu->isVisible() ) {
+							if ( auto * ownerBtn = qobject_cast<QToolButton *>( menu->parentWidget() ) ) {
+								auto * me = static_cast<QMouseEvent *>( e );
+								if ( !menu->rect().contains( me->position().toPoint() ) ) {
+									const QPoint gpos = me->globalPosition().toPoint();
+									QWidget * scope = ownerBtn->parentWidget();
+									if ( scope && scope->parentWidget()
+										&& scope->parentWidget()->objectName() == QLatin1String( "ViewportHeaderBar" ) )
+										scope = scope->parentWidget();
+									if ( scope ) {
+										for ( QToolButton * cand : scope->findChildren<QToolButton *>() ) {
+											if ( !cand || cand == ownerBtn || !cand->isVisible() || !cand->isEnabled() || !cand->menu() )
+												continue;
+											if ( cand->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
+												continue;
+											const QRect cr( cand->mapToGlobal( QPoint( 0, 0 ) ), cand->size() );
+											if ( cr.contains( gpos ) ) {
+												QPointer<QToolButton> nextBtn( cand );
+												menu->close();
+												QTimer::singleShot( 0, nextBtn, [nextBtn]() {
+													if ( nextBtn && nextBtn->isVisible() && nextBtn->isEnabled() )
+														nextBtn->showMenu();
+												} );
+												return true;
+											}
+										}
+									}
+								}
+							}
+						}
+					}
 					if ( t == QEvent::Show && o->isWidgetType() ) {
 						if ( auto * menu = qobject_cast<QMenu *>( o ) ) {
 							if ( auto * btn = qobject_cast<QToolButton *>( menu->parentWidget() );
