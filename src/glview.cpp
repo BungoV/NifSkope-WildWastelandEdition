@@ -52,6 +52,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/exposure/physunits.h"
 #include "features/gi/cellssgi.h"
 #include "features/post/cellbloom.h"
+#include "features/sky/atmosphere.h"
 #include "features/weather/esmweather.h"
 #include "gl/scenelighting.h"
 #include "wwflyfix.h"	// FLYFIX1's free-camera rules (their old way is a test twin now)
@@ -4649,10 +4650,12 @@ void GLView::paintGL()
 						L.showSky = true;
 						L.skyLighting = true;
 						L.useSkyLighting = true;
+						L.hasImageSpace = true;
 						L.summary = QStringLiteral( "standalone-realtime-suite" );
 						wwCellLightsPublish( scene->nifModel, L );
 						wwSetSceneMode( WwSceneLookdev );
 						wwCellLightsSetOn( true );
+						wwCellImageSpaceSetOn( true );
 						wwPhysSetMaster( 1 );
 					}
 				} else if ( curCl && curCl->summary == QLatin1String( "standalone-realtime-suite" ) ) {
@@ -4669,7 +4672,9 @@ void GLView::paintGL()
 				if ( int( physSky ) != sPhysSky ) {
 					sPhysSky = int( physSky );
 					wwSetSceneMode( WwSceneLookdev );
+					wwCellImageSpaceSetOn( true );
 					wwPhysSetMaster( 1 );
+					wwAtmoSetTier( physSky ? 3 : 0 );
 					wwLookdevSetSky( physSky );
 					wwLookdevSetSun( physSky );
 					wwLookdevSetMoon( physSky );
