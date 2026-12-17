@@ -31689,8 +31689,8 @@ namespace {
 /*! Wave 172: ONE TITLE BAR COLOUR FOR EVERY WINDOW. Only this main window asked DWM for the dark caption, so
  *  in the dark theme every other framed window -- the colour picker, the Water window, message boxes, Qt's
  *  own dialogs -- opened under Windows' white title bar. QEvent::Show reaches a widget after its native
- *  window exists and before it is mapped, so the caption is right on the first frame. Popups, tool windows
- *  and frameless windows have no caption and are left alone. */
+ *  window exists and before it is mapped, so the caption is right on the first frame. Popups, tooltips,
+ *  splash screens and frameless windows have no caption and are left alone. */
 class WwDarkCaptionFilter final : public QObject
 {
 public:
@@ -31704,7 +31704,7 @@ public:
 			|| ( w->windowFlags() & Qt::FramelessWindowHint ) )
 			return false;
 		const Qt::WindowType t = w->windowType();
-		if ( t != Qt::Window && t != Qt::Dialog )
+		if ( t != Qt::Window && t != Qt::Dialog && t != Qt::Tool )	// Settings is a Qt::Tool, with a caption
 			return false;
 		w->setProperty( "wwDarkCaption", true );
 		using DwmSetAttrFn = long( __stdcall * )( void *, unsigned long, const void *, unsigned long );
