@@ -5246,8 +5246,14 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		if ( nearEligible && !lodgenIsRaisedRoadModel( base.model )
 			&& ( lodgenIsRoadModel( base.model ) || ( lodLevel >= 1 && isFlatGroundBridgeModel( base.model ) ) ) )
 		{
-			nearRoadDecalSkipped++;
-			continue;
+			// Wave 265: Only skip flat ground roads/sidewalks/plazas when they actually sit on terrain.
+			// Elevated riverbank promenades, canal decks, and bridge approaches (> 64u above terrain) must be
+			// kept or they leave rectangular holes straight down into the water.
+			const float terrZWorld = terrainFloorAt( ( r.pos[0] - cwX ) * invDim, ( r.pos[1] - cwY ) * invDim ) * float( dim );
+			if ( r.pos[2] <= terrZWorld + 64.0f ) {
+				nearRoadDecalSkipped++;
+				continue;
+			}
 		}
 		if ( !base.hasLod && !nearEligible && !nearTreeLod4Eligible )
 			continue;

@@ -1423,6 +1423,10 @@ bool wwCellHdrBegin( Scene * scene )
 		s.w = W;
 		s.h = H;
 		s.samples = S;
+		// Wave 265: Keep physical-sky mode alive for every active cell/LODH HDR frame even when all opaque
+		// geometry is frustum-culled (e.g. looking straight up at the sky/sun). Otherwise wwPhysSkyOn() times
+		// out after 3 frames and snaps exposure from ~2e-5 to ~1.0 (instant binary full-screen whiteout).
+		wwPhysNoteCellFrame();
 		return true;
 	}
 	if ( !scene || !scene->renderer || scene->selecting || !wwCellImageSpaceWanted( scene ) || wwCellProbePass( scene ) )
@@ -1804,9 +1808,10 @@ void wwCellHdrEnd( Scene * scene )
 		}
 		const float adapted = wwCellImageSpaceAdapted( scene );
 		float exposure = 1.0f;
-		if ( wwPhysSkyOn() )
-			exposure = 1.0f / ( 1.2f * std::exp2( wwPhysLastEvApplied() ) );
-		else if ( hdr && adapted >= 0.0f )
+		if ( wwPhysSkyOn() ) {
+			wwPhysNoteOutdoor( !L || !L->interior || !L->hasLighting );
+			exposure = wwPhysExposure( hdr, adapted >= 0.0f ? adapted : 0.25f );
+		} else if ( hdr && adapted >= 0.0f )
 			exposure = wwCellExposure( hdr, adapted );
 		t.job.wbExposure[3] = exposure * wwSceneExposureScale();
 		t.job.bloomRect[0] = 0.0f;
