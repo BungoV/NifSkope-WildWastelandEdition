@@ -26586,11 +26586,9 @@ void NifSkope::initDockWidgets()
 		btnSceneSettings->setToolTip( tr( "Open the Scene window to configure Physical Sky, Clouds, Shadows, AO, GI, Fog, Bloom, and TAA." ) );
 		connect( btnSceneSettings, &QPushButton::clicked, this, [this, shadeMenu]() {
 			if ( shadeMenu ) shadeMenu->close();
-			if ( auto * act = findChild<QAction *>( QStringLiteral( "aSceneWindow" ) ) ) {
-				if ( !act->isChecked() )
-					act->setChecked( true );
-			}
-			if ( QWidget * w = wwSceneWindowEnsure( this ) ) {
+			if ( auto * sceneBtn = findChild<QToolButton *>( QStringLiteral( "ViewportSceneButton" ) ) ) {
+				QTimer::singleShot( 0, sceneBtn, [sceneBtn]() { sceneBtn->showMenu(); } );
+			} else if ( QWidget * w = wwSceneWindowEnsure( this ) ) {
 				w->show();
 				w->raise();
 				w->activateWindow();
@@ -26733,21 +26731,38 @@ void NifSkope::initDockWidgets()
 			applyShadingMode( s.value( QStringLiteral( "GLView/Shading/Mode" ), 1 ).toInt() );
 		}
 
-		/* The Scene window: one
-		 * non-modal tool window above NifSkope only, opened from View > Scene and
-		 * from this toolbar button, remembering its size and position. */
+		/* Wave 233: Scene graphics & lighting dropdown popover (same toolbar popover style as Shading & Overlays). */
 		{
 			wwSceneLoadSettings();
-			// the stored lookdev plugin/weather/hour/ground (pins win), whether or not the Scene window is built
+			// the stored lookdev plugin/weather/hour/ground (pins win), whether or not the Scene popover is built
 			wwLookdevLoadSettings();
+			QToolButton * sceneButton = new QToolButton( this );
+			sceneButton->setObjectName( QStringLiteral( "ViewportSceneButton" ) );
+			sceneButton->setIcon( tlMakeIcon( QStringLiteral( "bulb" ), icoColHdr ) );
+			sceneButton->setPopupMode( QToolButton::InstantPopup );
+			sceneButton->setAutoRaise( true );
+			sceneButton->setToolTip( tr( "Scene graphics & lighting settings" ) );
+			QMenu * sceneMenu = new PersistentActionMenu( sceneButton );
+			sceneMenu->setObjectName( QStringLiteral( "ViewportSceneMenu" ) );
+			sceneButton->setMenu( sceneMenu );
+			ui->tRender->addWidget( sceneButton );
+
 			QAction * aScene = new QAction( tlMakeIcon( QStringLiteral( "bulb" ), icoColHdr ), tr( "Scene" ), this );
 			aScene->setObjectName( QStringLiteral( "aSceneWindow" ) );
 			aScene->setCheckable( true );
 			wwStartupMark( "docks: shade menu" );
-			/* lane STARTSPEED1: the window is built on its first show (about 0.3 s of rows at start);
-			 * red WW_STARTUP_EAGER=1 builds it here as before */
+
 			auto sceneWin = std::make_shared< QPointer<SceneWindow> >();
-			auto makeScene = [this, aScene, sceneWin]() -> QWidget * {
+			auto sceneHost = new QWidget( sceneMenu );
+			sceneHost->setObjectName( QStringLiteral( "ScenePopover" ) );
+			auto * sceneHostLay = new QVBoxLayout( sceneHost );
+			sceneHostLay->setContentsMargins( 0, 0, 0, 0 );
+			sceneHostLay->setSpacing( 0 );
+			auto * sceneAct = new QWidgetAction( sceneMenu );
+			sceneAct->setDefaultWidget( sceneHost );
+			sceneMenu->addAction( sceneAct );
+
+			auto makeScene = [this, aScene, sceneWin, sceneHostLay]() -> QWidget * {
 				if ( !*sceneWin ) {
 					QElapsedTimer t;
 					t.start();
@@ -26759,17 +26774,22 @@ void NifSkope::initDockWidgets()
 						[aScene]( bool shown ) {
 							const QSignalBlocker block( aScene );
 							aScene->setChecked( shown );
-						} );
-					std::fprintf( stderr, "scene window: built %lld ms (%s)\n", (long long) t.elapsed(),
+						},
+						/*embedded=*/true );
+					sceneHostLay->addWidget( *sceneWin );
+					std::fprintf( stderr, "scene popover: built %lld ms (%s)\n", (long long) t.elapsed(),
 						wwStartupEager() ? "at start, WW_STARTUP_EAGER=1" : "on first show" );
 				}
 				return sceneWin->data();
 			};
 			wwSceneWindowSetMaker( this, makeScene );
+			connect( sceneMenu, &QMenu::aboutToShow, this, [makeScene]() {
+				makeScene();
+			} );
 			if ( wwStartupEager() ) {
 				makeScene();
 			} else {
-				// the cloud scroll (SceneWindow::syncCloudTimer) until the window exists
+				// the cloud scroll (SceneWindow::syncCloudTimer) until the popover exists
 				QTimer * clouds = new QTimer( this );
 				clouds->setInterval( 100 );
 				connect( clouds, &QTimer::timeout, this, [this, sceneWin, clouds]() {
@@ -26780,22 +26800,16 @@ void NifSkope::initDockWidgets()
 				} );
 				clouds->start();
 			}
-			connect( aScene, &QAction::toggled, this, [sceneWin, makeScene]( bool on ) {
+			connect( aScene, &QAction::toggled, this, [sceneButton, sceneMenu]( bool on ) {
 				if ( on ) {
-					if ( QWidget * w = makeScene() ) {
-						w->show();
-						w->raise();
-					}
-				} else if ( *sceneWin ) {
-					( *sceneWin )->hide();
+					if ( sceneMenu && !sceneMenu->isVisible() )
+						sceneButton->showMenu();
+				} else if ( sceneMenu && sceneMenu->isVisible() ) {
+					sceneMenu->close();
 				}
 			} );
 			if ( ui->mView )
 				ui->mView->addAction( aScene );
-			QToolButton * sceneButton = new QToolButton( this );
-			sceneButton->setDefaultAction( aScene );
-			sceneButton->setAutoRaise( true );
-			ui->tRender->addWidget( sceneButton );
 		}
 		// the viewport fills the screen; F11 or Esc leaves
 		{

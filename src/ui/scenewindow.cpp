@@ -357,15 +357,19 @@ const char * SceneWindow::geometryKey()
 	return "Settings/Scene Window/Geometry";
 }
 
-SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, std::function<void( bool )> visibility )
-	: QWidget( mainWindow, Qt::Tool ), m_repaint( std::move( repaint ) ), m_visibility( std::move( visibility ) )
+SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, std::function<void( bool )> visibility, bool embedded )
+	: QWidget( mainWindow, embedded ? Qt::WindowFlags{} : Qt::Tool ), m_repaint( std::move( repaint ) ), m_visibility( std::move( visibility ) ), m_embedded( embedded )
 {
 	setObjectName( QStringLiteral( "SceneWindow" ) );
 	setWindowTitle( tr( "Scene" ) );
 	setAttribute( Qt::WA_DeleteOnClose, false );
-	// the headless backstop keeps a remembered geometry off the primary screen
-	// (NifSkope::wwPlaceHeadlessWindow)
-	setProperty( "wwOwnGeometry", true );
+	if ( !m_embedded ) {
+		// the headless backstop keeps a remembered geometry off the primary screen
+		// (NifSkope::wwPlaceHeadlessWindow)
+		setProperty( "wwOwnGeometry", true );
+	} else {
+		setFixedSize( 430, 600 );
+	}
 
 	setStyleSheet( QStringLiteral(
 		"QFrame#sceneCard { background-color: #25272b; border: 1px solid #3a3d45; border-radius: 5px; }"
@@ -1331,22 +1335,24 @@ void SceneWindow::refreshStatus()
 
 void SceneWindow::saveGeometryNow()
 {
-	if ( wwR2aRed( "nosave" ) )
+	if ( m_embedded || wwR2aRed( "nosave" ) )
 		return;
 	QSettings().setValue( QLatin1StringView( geometryKey() ), saveGeometry() );
 }
 
 void SceneWindow::showEvent( QShowEvent * e )
 {
-	const QSize want = wwSceneWantedSize( tree, this );	// lane MODULES1 item 4: never too small for its rows
-	if ( want.isValid() && ( width() < want.width() || height() < want.height() ) )
-		resize( std::max( width(), want.width() ), std::max( height(), want.height() ) );
-	if ( !m_placed ) {
-		m_placed = true;
-		// first ever open: beside the main window's right edge, on its screen
-		if ( QWidget * mw = parentWidget() ) {
-			const QRect r = mw->frameGeometry();
-			move( r.right() - width() - 40, r.top() + 80 );
+	if ( !m_embedded ) {
+		const QSize want = wwSceneWantedSize( tree, this );	// lane MODULES1 item 4: never too small for its rows
+		if ( want.isValid() && ( width() < want.width() || height() < want.height() ) )
+			resize( std::max( width(), want.width() ), std::max( height(), want.height() ) );
+		if ( !m_placed ) {
+			m_placed = true;
+			// first ever open: beside the main window's right edge, on its screen
+			if ( QWidget * mw = parentWidget() ) {
+				const QRect r = mw->frameGeometry();
+				move( r.right() - width() - 40, r.top() + 80 );
+			}
 		}
 	}
 	QWidget::showEvent( e );
@@ -1356,7 +1362,8 @@ void SceneWindow::showEvent( QShowEvent * e )
 
 void SceneWindow::hideEvent( QHideEvent * e )
 {
-	saveGeometryNow();
+	if ( !m_embedded )
+		saveGeometryNow();
 	QWidget::hideEvent( e );
 	if ( m_visibility )
 		m_visibility( false );
@@ -1365,14 +1372,14 @@ void SceneWindow::hideEvent( QHideEvent * e )
 void SceneWindow::moveEvent( QMoveEvent * e )
 {
 	QWidget::moveEvent( e );
-	if ( isVisible() && m_saveTimer )
+	if ( !m_embedded && isVisible() && m_saveTimer )
 		m_saveTimer->start();
 }
 
 void SceneWindow::resizeEvent( QResizeEvent * e )
 {
 	QWidget::resizeEvent( e );
-	if ( isVisible() && m_saveTimer )
+	if ( !m_embedded && isVisible() && m_saveTimer )
 		m_saveTimer->start();
 }
 

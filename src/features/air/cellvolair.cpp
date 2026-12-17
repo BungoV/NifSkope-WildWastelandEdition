@@ -4236,7 +4236,25 @@ bool wwVolAirShareOf( Scene * scene, WwVolAirShare & o )
 		o.volAirLayer[i] = g.layer[i];
 		o.volAirGround[i] = g.ground[i];
 	}
-	o.volAirFlags = vaAirFlagsOf( scene, s, g, g.terrOn && g.terr );
+	const bool terrLive = g.terrOn && ( native ? WwVkPresent::sharedTargetIs( g.vkKeys.at( VaVkKeys::Terr ), 0 ) : ( g.terr != 0 ) );
+	o.volAirFlags = vaAirFlagsOf( scene, s, g, terrLive );
+	if ( terrLive ) {
+		const Transform & vt = scene->view;
+		const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+		float row[2][4];
+		for ( int k = 0; k < 2; k++ ) {
+			float wv = 0.0f;
+			for ( int j = 0; j < 3; j++ )
+				wv -= vt.rotation( j, k ) * vt.translation[j];
+			row[k][0] = vt.rotation( 0, k ) / sc;
+			row[k][1] = vt.rotation( 1, k ) / sc;
+			row[k][2] = vt.rotation( 2, k ) / sc;
+			row[k][3] = wv / sc;
+		}
+		wwFogTerrainViewRows( row[0], row[1], g.terrXf, o.volAirTerrU, o.volAirTerrV );
+		wwFogTerrainViewRows( row[0], row[1], g.terrFineXf, o.volAirTerrFU, o.volAirTerrFV );
+		o.volAirTerrRef = g.terrRef;
+	}
 	o.volProbe = s.probe;
 	o.volFogBlend = s.fogBlend;
 	o.volFarClamp = g.tileValid && !( s.red & 2097152 );
@@ -4919,6 +4937,52 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	const float airGroundV[4] = { G.zg, G.invHg, invTopH, vaSunDifRed() ? 0.0f : 1.0f + ph.gi[3] };
 	const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
 
+	const std::uintptr_t terrKey = g.vkKeys.at( VaVkKeys::Terr );
+	{
+		const WwFogTerrGrid & tg = wwFogTerrainGrid();
+		float gz = 0.0f, gxy[2] = { 0.0f, 0.0f }, gh = 0.0f;
+		const bool exterior = !( L && L->interior );
+		const bool wantTerr = wwFogTerrainWanted();
+		if ( wantTerr && exterior )
+			wwLookdevGroundFrame( scene, gz, gxy, gh );
+		if ( wantTerr && exterior && G.s > 0.0f )
+			wwFogTerrainRequest();
+		const bool flat = tg.gen != 0 && wwFogTerrainFlatAt( tg, gz );
+		bool terrOn = wantTerr && exterior && G.s > 0.0f && tg.gen != 0 && tg.nx > 1 && tg.ny > 1 && !flat;
+		if ( terrOn ) {
+			const bool fine = tg.fnx == tg.nx && tg.F.size() == tg.H.size();
+			const bool needUpload = ( g.terrGen != tg.gen ) || !WwVkPresent::sharedTargetIs( terrKey, 0 );
+			if ( needUpload ) {
+				std::string twhy;
+				const std::size_t layerBytes = tg.H.size() * sizeof( float );
+				const bool okAlloc = WwVkPresent::sharedTargetNative( terrKey, 2, tg.nx, tg.ny, 2, GL_R32F, twhy );
+				const bool okL0 = okAlloc && WwVkPresent::sharedUploadNative( terrKey, tg.H.data(), layerBytes, 0, 0, false, twhy );
+				const bool okL1 = okL0 && WwVkPresent::sharedUploadNative( terrKey, fine ? tg.F.data() : tg.H.data(), layerBytes, 0, 1, false, twhy );
+				if ( okL1 )
+					g.terrGen = tg.gen;
+				else
+					terrOn = false;
+			}
+			if ( terrOn ) {
+				wwFogTerrainXf( tg, false, g.terrXf );
+				wwFogTerrainXf( tg, fine, g.terrFineXf );
+				if ( !fine )
+					wwFogTerrainXf( WwFogTerrGrid(), false, g.terrFineXf );
+				g.terrRef = gz;
+			}
+		}
+		g.terrOn = terrOn;
+		g.terrNote = terrOn
+			? QStringLiteral( "on(native %1x%2 cell=%3 ref=%4 shapes=%5 water=%6 wet=%7)" )
+				.arg( tg.nx ).arg( tg.ny ).arg( tg.cell, 0, 'f', 0 ).arg( double( gz ), 0, 'f', 1 )
+				.arg( tg.shapes ).arg( tg.water ).arg( tg.wet )
+			: !wantTerr ? QStringLiteral( "off(red absolute)" )
+			: !exterior ? QStringLiteral( "off(interior)" )
+			: !( G.s > 0.0f ) ? QStringLiteral( "off(no ground layer)" )
+			: flat ? QStringLiteral( "off(flat)" )
+			: QStringLiteral( "off(no terrain heights)" );
+	}
+
 	auto packCommon = [&]( WwVkPresent::FxNativePack & pk, int stage ) {
 		pk.i1( "fogOn", 1 );
 		pk.f4v( "fogK", &fog.K[0][0], 6 );
@@ -4930,6 +4994,12 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		pk.f4( "airMed", airMedV[0], airMedV[1], airMedV[2], airMedV[3] );
 		pk.f4( "airLayer", airLayerV[0], airLayerV[1], airLayerV[2], airLayerV[3] );
 		pk.f4( "airGround", airGroundV[0], airGroundV[1], airGroundV[2], airGroundV[3] );
+		pk.i1( "airTerrOn", g.terrOn ? 1 : 0 );
+		if ( g.terrOn ) {
+			pk.f4( "airTerrXf", g.terrXf[0], g.terrXf[1], g.terrXf[2], g.terrXf[3] );
+			pk.f4( "airTerrFineXf", g.terrFineXf[0], g.terrFineXf[1], g.terrFineXf[2], g.terrFineXf[3] );
+			pk.f1( "airTerrRef", g.terrRef );
+		}
 		pk.i1( "airSunLayer", s.sunColumn ? 0 : 1 );
 		pk.i1( "airEnvFogHue", s.envHue ? 0 : 1 );
 		pk.i1( "volRed", s.red & ~1 );
@@ -5016,6 +5086,8 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			tr.native.addImg( "volTile", tileKey, 0x2600, 0x2600 );
 		if ( ak.transKey )
 			tr.native.addImg( "atSkyTransTex", ak.transKey );
+		if ( g.terrOn )
+			tr.native.addImg( "airTerr", terrKey );
 		WwVkPresent::WaterRun & wr = WwVkPresent::airTemporalScratch( true, true );
 		wr = WwVkPresent::WaterRun();
 		std::memset( wr.psLoose, 0, sizeof( wr.psLoose ) );
@@ -5069,7 +5141,7 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	std::copy( g.ground, g.ground + 2, pub.ground );
 	pub.t.start();
 
-	s.last = QStringLiteral( "on(native,%1x%2x%3)" ).arg( cols ).arg( rows ).arg( slices );
+	s.last = QStringLiteral( "on(native,%1x%2x%3,terr=%4)" ).arg( cols ).arg( rows ).arg( slices ).arg( g.terrNote );
 	return true;
 }
 
@@ -5155,7 +5227,28 @@ bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool pro
 	pk.f4( "volAirMed", g.med[0], g.med[1], g.med[2], g.med[3] );
 	pk.f4( "volAirLayer", g.layer[0], g.layer[1], g.layer[2], g.layer[3] );
 	pk.f4( "volAirGround", g.ground[0], g.ground[1], g.ground[2], g.ground[3] );
-	pk.i1( "volAirFlags", vaAirFlagsOf( scene, s, g, false ) );
+	const bool terrSky = ( vk.terrKey != 0 );
+	pk.i1( "volAirFlags", vaAirFlagsOf( scene, s, g, terrSky ) );
+	if ( terrSky ) {
+		float row[2][4];
+		for ( int k = 0; k < 2; k++ ) {
+			float wv = 0.0f;
+			for ( int j = 0; j < 3; j++ )
+				wv -= vt.rotation( j, k ) * vt.translation[j];
+			row[k][0] = vt.rotation( 0, k ) / sc;
+			row[k][1] = vt.rotation( 1, k ) / sc;
+			row[k][2] = vt.rotation( 2, k ) / sc;
+			row[k][3] = wv / sc;
+		}
+		float U[4], V[4];
+		wwFogTerrainViewRows( row[0], row[1], g.terrXf, U, V );
+		pk.f4( "volAirTerrU", U[0], U[1], U[2], U[3] );
+		pk.f4( "volAirTerrV", V[0], V[1], V[2], V[3] );
+		wwFogTerrainViewRows( row[0], row[1], g.terrFineXf, U, V );
+		pk.f4( "volAirTerrFU", U[0], U[1], U[2], U[3] );
+		pk.f4( "volAirTerrFV", V[0], V[1], V[2], V[3] );
+		pk.f1( "volAirTerrRef", g.terrRef );
+	}
 	pk.i1( "volSkyMode", 0 );
 	pk.i1( "volSkyOn", 1 );
 	pk.i1( "volSkySea", wwEndlessSeaReach( scene ) > 0.0f && wwEndlessSeaAirFlat() ? 1 : 0 );

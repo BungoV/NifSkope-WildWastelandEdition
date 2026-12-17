@@ -249,20 +249,23 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	const float bx = saturate( dot( bentWorld, Bren ) * 0.5 + 0.5 );
 	const float by = saturate( dot( bentWorld, Tren ) * 0.5 + 0.5 );
 
-	// Wave 229: 32-ray long-range (6144 u) cosine-weighted upper-hemisphere (+Z) Sky Visibility
+	// Wave 229 + 233: 48-ray long-range (6144 u) upper-hemisphere (+Z) Sky Visibility normalized by valid front-facing rays
+	// so exposed vertical walls facing open sky reach 1.0 (white), alleys/courtyards darken naturally, and overhangs stay 0.0!
 	float skySum = 0.0;
-	for ( int sk = 0; sk < 32; sk++ ) {
-		const float sr2 = ( float( sk ) + 0.5 ) * ( 1.0 / 32.0 );
+	float skyValid = 0.0;
+	for ( int sk = 0; sk < 48; sk++ ) {
+		const float sr2 = ( float( sk ) + 0.5 ) * ( 1.0 / 48.0 );
 		const float sr = sqrt( sr2 );
 		const float sphi = float( sk ) * 2.39996323 + jitAng;
 		const float sz = sqrt( max( 0.0, 1.0 - sr2 ) );
 		const float3 sDir = float3( sr * cos( sphi ), sr * sin( sphi ), sz );
 		if ( dot( sDir, Nc ) <= 0.02 )
 			continue;
+		skyValid += 1.0;
 		if ( !traceAnyHitBvh( rayO, sDir, 2.0, 6144.0, onlyCl ) )
 			skySum += 1.0;
 	}
-	const float skyVis = skySum * ( 1.0 / 32.0 );
+	const float skyVis = ( skyValid > 0.5 ) ? ( skySum / skyValid ) : 0.0;
 
 	float3 lRgb = float3( 0.0, 0.0, 0.0 );
 	float litFlag = 0.0;
@@ -292,12 +295,13 @@ void main( uint3 dtid : SV_DispatchThreadID )
 					coneAtt = pow( saturate( ( spotCos - cone ) / max( 1.0 - cone, 1e-4 ) ), 1.5 );
 				}
 			}
-			if ( d > 12.0 && traceAnyHitBvh( rayO, toL, 0.0, d - 8.0, -1 ) )
+			const float clipR = max( 48.0, rad * 0.05 );
+			if ( d > clipR + 4.0 && traceAnyHitBvh( rayO, toL, 0.0, d - clipR, -1 ) )
 				continue;
 			const float u = d / rad;
 			const float f = 1.0 - u * u;
-			const float att = f * f * ndotl * coneAtt * min( L.col_int.w, 4.0 ) * 0.85;
-			lRgb += alb * L.col_int.xyz * att;
+			const float att = f * f * ndotl * coneAtt * min( L.col_int.w, 4.0 ) * 2.25;
+			lRgb += max( alb, float3( 0.18, 0.18, 0.18 ) ) * L.col_int.xyz * att;
 		}
 		if ( lRgb.x > 1e-3 || lRgb.y > 1e-3 || lRgb.z > 1e-3 )
 			litFlag = 1.0;

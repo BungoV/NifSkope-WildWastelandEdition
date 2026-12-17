@@ -38,8 +38,8 @@ class QWidget;
 class SceneWindow final : public QWidget
 {
 public:
-	//! repaint: redraw the viewport; visibility: the window was shown (true) or hidden
-	SceneWindow( QWidget * mainWindow, std::function<void()> repaint, std::function<void( bool )> visibility );
+	//! repaint: redraw the viewport; visibility: the window was shown (true) or hidden; embedded: hosted inside toolbar dropdown popover
+	SceneWindow( QWidget * mainWindow, std::function<void()> repaint, std::function<void( bool )> visibility, bool embedded = false );
 
 	QLineEdit * searchBox = nullptr;
 	QWidget * tree = nullptr;	// R6-11: the rows' body (SceneRowsBody inside SceneRows QScrollArea), the parent of every field
@@ -125,6 +125,7 @@ private:
 	QTimer * m_saveTimer = nullptr;
 	QTimer * m_cloudTimer = nullptr;
 	bool m_placed = false;
+	bool m_embedded = false;
 };
 
 /* lane STARTSPEED1: the Scene window is built on its first show (red WW_STARTUP_EAGER=1 builds it at start).

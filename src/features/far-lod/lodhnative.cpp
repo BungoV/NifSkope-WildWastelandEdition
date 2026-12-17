@@ -9,15 +9,21 @@ BSD License - see nifskope.h
 #include "lodgenlayout.h"
 
 #include "cellmesh.h"
+#include "features/water/cellwater.h"
+#include "features/water/esmwater.h"
+#include "gl/fogterrain.h"
 #include "model/nifmodel.h"
 #include "spells/blocks.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QVector>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace
@@ -97,6 +103,293 @@ qint32 createSharedLodhShader( NifModel * nif,
 	return nif->getBlockNumber( iShader );
 }
 
+QString findMatchingBtr( const QString & dataRoot, const QString & lodhDir,
+	const QString & wsLabel, int dim, int cx, int cy )
+{
+	const QString stem = QStringLiteral( "%1.%2.%3.%4" ).arg( wsLabel ).arg( dim ).arg( cx ).arg( cy );
+	const QString fileBtr = stem + QStringLiteral( ".BTR" );
+	const QString candidates[4] = {
+		QDir( dataRoot ).filePath( fileBtr ),
+		QDir( dataRoot ).filePath( QStringLiteral( "Meshes/Terrain/%1/%2" ).arg( wsLabel, fileBtr ) ),
+		QDir( lodhDir ).filePath( fileBtr ),
+		QDir( dataRoot ).filePath( QStringLiteral( "FO4CSLOD/%1/%2" ).arg( wsLabel, fileBtr ) ),
+	};
+	for ( const QString & cand : candidates ) {
+		const QFileInfo cfi( cand );
+		if ( cfi.exists() && cfi.isFile() )
+			return cfi.absoluteFilePath();
+	}
+	return QString();
+}
+
+Transform btrWorldTransform( const NifModel & src, const QModelIndex & iShape )
+{
+	Transform t( &src, iShape );
+	QModelIndex p = src.getBlockIndex( src.getParent( src.getBlockNumber( iShape ) ) );
+	for ( int hop = 0; hop < 64 && p.isValid() && src.blockInherits( p, "NiAVObject" ); hop++ ) {
+		t = Transform( &src, p ) * t;
+		p = src.getBlockIndex( src.getParent( src.getBlockNumber( p ) ) );
+	}
+	return t;
+}
+
+bool btrShapeIsWater( const NifModel & src, const QModelIndex & iShape )
+{
+	const qint32 sp = src.getLink( iShape, "Shader Property" );
+	const QModelIndex iSh = src.getBlockIndex( sp );
+	if ( iSh.isValid() && ( src.isNiBlock( iSh, "BSWaterShaderProperty" ) || src.isNiBlock( iSh, "BSEffectShaderProperty" ) ) )
+		return true;
+	if ( src.get<QString>( iShape, "Name" ).compare( QLatin1String( "WATER" ), Qt::CaseInsensitive ) == 0 )
+		return true;
+	QModelIndex p = src.getBlockIndex( src.getParent( src.getBlockNumber( iShape ) ) );
+	for ( int hop = 0; hop < 16 && p.isValid() && src.blockInherits( p, "NiAVObject" ); hop++ ) {
+		if ( src.get<QString>( p, "Name" ).compare( QLatin1String( "WATER" ), Qt::CaseInsensitive ) == 0 )
+			return true;
+		p = src.getBlockIndex( src.getParent( src.getBlockNumber( p ) ) );
+	}
+	return false;
+}
+
+void rasterTriToHeightGrid( const Vector3 & p0, const Vector3 & p1, const Vector3 & p2,
+	std::vector<float> & gridH, int gridN, double x0, double y0, double cellSize )
+{
+	const double x10 = double( p1[0] ) - double( p0[0] );
+	const double y10 = double( p1[1] ) - double( p0[1] );
+	const double x20 = double( p2[0] ) - double( p0[0] );
+	const double y20 = double( p2[1] ) - double( p0[1] );
+	const double area2 = x10 * y20 - y10 * x20;
+	if ( std::fabs( area2 ) < 1e-3 )
+		return;	// vertical skirt or degenerate triangle
+
+	const double invArea2 = 1.0 / area2;
+	const double minX = std::min( { double( p0[0] ), double( p1[0] ), double( p2[0] ) } );
+	const double maxX = std::max( { double( p0[0] ), double( p1[0] ), double( p2[0] ) } );
+	const double minY = std::min( { double( p0[1] ), double( p1[1] ), double( p2[1] ) } );
+	const double maxY = std::max( { double( p0[1] ), double( p1[1] ), double( p2[1] ) } );
+
+	const int ix0 = std::max( 0, int( std::floor( ( minX - x0 ) / cellSize - 0.5 ) ) );
+	const int ix1 = std::min( gridN - 1, int( std::ceil( ( maxX - x0 ) / cellSize - 0.5 ) ) );
+	const int iy0 = std::max( 0, int( std::floor( ( minY - y0 ) / cellSize - 0.5 ) ) );
+	const int iy1 = std::min( gridN - 1, int( std::ceil( ( maxY - y0 ) / cellSize - 0.5 ) ) );
+	if ( ix0 > ix1 || iy0 > iy1 )
+		return;
+
+	for ( int j = iy0; j <= iy1; j++ ) {
+		const double py = y0 + ( double( j ) + 0.5 ) * cellSize;
+		for ( int i = ix0; i <= ix1; i++ ) {
+			const double px = x0 + ( double( i ) + 0.5 ) * cellSize;
+			const double w1 = ( ( px - double( p0[0] ) ) * y20 - ( py - double( p0[1] ) ) * x20 ) * invArea2;
+			if ( w1 < -1e-4 )
+				continue;
+			const double w2 = ( x10 * ( py - double( p0[1] ) ) - y10 * ( px - double( p0[0] ) ) ) * invArea2;
+			if ( w2 < -1e-4 || w1 + w2 > 1.0 + 1e-4 )
+				continue;
+			const double w0 = 1.0 - w1 - w2;
+			const float z = float( w0 * double( p0[2] ) + w1 * double( p1[2] ) + w2 * double( p2[2] ) );
+			float & dst = gridH[size_t( j ) * size_t( gridN ) + size_t( i )];
+			if ( z > dst )
+				dst = z;
+		}
+	}
+}
+
+WwWaterRecord defaultLodhWaterRecord()
+{
+	WwWaterRecord rec;
+	rec.editorId = QStringLiteral( "DefaultWaterLOD" );
+	rec.opacity = 85;
+	rec.depthAmount = 2048.0f;
+	rec.shallow[0] = 32; rec.shallow[1] = 74; rec.shallow[2] = 82; rec.shallow[3] = 255;
+	rec.deep[0] = 10; rec.deep[1] = 28; rec.deep[2] = 38; rec.deep[3] = 255;
+	rec.reflection[0] = 190; rec.reflection[1] = 210; rec.reflection[2] = 225; rec.reflection[3] = 255;
+	rec.underwater[0] = 18; rec.underwater[1] = 44; rec.underwater[2] = 52; rec.underwater[3] = 255;
+	rec.reflectivity = 0.75f;
+	rec.fresnel = 0.04f;
+	rec.normalMagnitude = 0.35f;
+	rec.sunSpecPower = 80.0f;
+	rec.sunSpecMagnitude = 1.0f;
+	rec.amplitude[0] = 0.25f; rec.amplitude[1] = 0.15f; rec.amplitude[2] = 0.08f;
+	rec.uvScale[0] = 180.0f; rec.uvScale[1] = 90.0f; rec.uvScale[2] = 45.0f;
+	rec.ssr = true;
+	return rec;
+}
+
+struct BtrAttachResult
+{
+	bool attached = false;
+	qint32 btrRootBlock = -1;
+	int terrainShapes = 0;
+	int waterShapes = 0;
+	int fogGridN = 0;
+	int fogWetTexels = 0;
+	QString btrPath;
+};
+
+BtrAttachResult attachMatchingBtrAndFogGrid( NifModel * nif, const LodhChunkData & chunk,
+	const QString & dataRoot, const QString & lodhDir, const QString & wsLabel )
+{
+	BtrAttachResult res;
+	const QString btrPath = findMatchingBtr( dataRoot, lodhDir, wsLabel, chunk.dim, chunk.cx, chunk.cy );
+	if ( btrPath.isEmpty() )
+		return res;
+
+	QFile btrFile( btrPath );
+	if ( !btrFile.open( QIODevice::ReadOnly ) )
+		return res;
+
+	NifModel src;
+	const bool loaded = src.load( btrFile, btrPath.toLocal8Bit().constData() );
+	src.resetState();
+	if ( !loaded || src.getBlockCount() <= 0 )
+		return res;
+
+	const Vector3 btrOffset(
+		float( chunk.cx ) * 4096.0f - chunk.chunkOrigin[0],
+		float( chunk.cy ) * 4096.0f - chunk.chunkOrigin[1],
+		-chunk.chunkOrigin[2] );
+
+	// Collect all BSTriShape-derived blocks in the .BTR
+	QList<int> shapeBlocks;
+	std::vector<bool> isWater;
+	for ( int b = 0; b < src.getBlockCount(); b++ ) {
+		const QModelIndex iBlk = src.getBlockIndex( b );
+		if ( src.blockInherits( iBlk, "BSTriShape" ) ) {
+			shapeBlocks.append( b );
+			isWater.push_back( btrShapeIsWater( src, iBlk ) );
+		}
+	}
+	if ( shapeBlocks.isEmpty() )
+		return res;
+
+	// Rasterize terrain + water into a low-pass WwFogTerrGrid in .lodh chunk-local coordinates
+	constexpr int kGridN = 256;
+	constexpr float kNoHeight = -1.0e30f;
+	const double span = double( std::max( 1, int( chunk.dim ) ) ) * 4096.0;
+	const double cellSize = span / double( kGridN );
+	const double gridX0 = double( btrOffset[0] );
+	const double gridY0 = double( btrOffset[1] );
+	std::vector<float> terrH( size_t( kGridN ) * size_t( kGridN ), kNoHeight );
+	std::vector<float> waterH( size_t( kGridN ) * size_t( kGridN ), kNoHeight );
+	int terrCount = 0;
+	int waterCount = 0;
+
+	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
+		const QModelIndex iS = src.getBlockIndex( shapeBlocks[si] );
+		const quint32 nv = src.get<quint32>( iS, "Num Vertices" );
+		const QModelIndex iVD = src.getIndex( iS, "Vertex Data" );
+		const QModelIndex iTri = src.getIndex( iS, "Triangles" );
+		if ( !nv || !iVD.isValid() || !iTri.isValid() )
+			continue;
+		const QVector<Triangle> tris = src.getArray<Triangle>( iTri );
+		if ( tris.isEmpty() )
+			continue;
+		const Transform xf = btrWorldTransform( src, iS );
+		const BSVertexDesc vdesc = src.get<BSVertexDesc>( iS, "Vertex Desc" );
+		const quint16 vflags = quint16( ( vdesc.Value() >> 44 ) & 0xFFFF );
+		const bool fullPrec = ( vflags & VF_FULLPREC ) != 0;
+
+		std::vector<Vector3> pts( nv );
+		for ( quint32 vi = 0; vi < nv; vi++ ) {
+			const QModelIndex row = src.index( int( vi ), 0, iVD );
+			const Vector3 loc = fullPrec ? src.get<Vector3>( row, "Vertex" ) : Vector3( src.get<HalfVector3>( row, "Vertex" ) );
+			pts[vi] = ( xf * loc ) + btrOffset;
+		}
+		std::vector<float> & dstGrid = isWater[size_t( si )] ? waterH : terrH;
+		for ( const Triangle & t : tris ) {
+			if ( t.v1() >= nv || t.v2() >= nv || t.v3() >= nv )
+				continue;
+			rasterTriToHeightGrid( pts[t.v1()], pts[t.v2()], pts[t.v3()], dstGrid, kGridN, gridX0, gridY0, cellSize );
+		}
+		if ( isWater[size_t( si )] )
+			waterCount++;
+		else
+			terrCount++;
+	}
+
+	if ( terrCount > 0 || waterCount > 0 ) {
+		const int wet = ( waterCount > 0 ) ? wwFogTerrainWaterMerge( terrH, waterH, kNoHeight ) : 0;
+		WwFogTerrGrid fg;
+		const double sigma = std::max( cellSize, kFogTerrSigma );
+		wwFogTerrainLowpass( terrH, kGridN, cellSize, gridX0, gridY0, kNoHeight, sigma, fg, cellSize );
+		fg.shapes = terrCount;
+		fg.water = waterCount;
+		fg.wet = wet;
+		res.fogGridN = fg.nx;
+		res.fogWetTexels = wet;
+		wwFogTerrainPublish( std::move( fg ) );
+	}
+
+	// Fix up shaders for NifSkope preview (matching cellfarvanilla.cpp):
+	// 1. Retype Land Shader Type 18 (LOD landscape) to 0 + Model_Space_Normals
+	// 2. Replace BSEffectShaderProperty on Water with a clean BSLightingShaderProperty
+	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
+		const QModelIndex iS = src.getBlockIndex( shapeBlocks[si] );
+		const QModelIndex iSh = src.getBlockIndex( src.getLink( iS, "Shader Property" ) );
+		if ( !isWater[size_t( si )] ) {
+			if ( iSh.isValid() && src.isNiBlock( iSh, "BSLightingShaderProperty" )
+				&& src.get<quint32>( iSh, "Shader Type" ) == 18u ) {
+				src.set<quint32>( iSh, "Shader Type", 0u );
+				src.set<quint32>( iSh, "Shader Flags 1", ( src.get<quint32>( iSh, "Shader Flags 1" ) | 0x1000u ) & ~0x1u );
+				src.set<quint32>( iSh, "Shader Flags 2", src.get<quint32>( iSh, "Shader Flags 2" ) | 0x2u );
+			}
+		} else if ( !iSh.isValid() || src.isNiBlock( iSh, "BSEffectShaderProperty" ) ) {
+			const QModelIndex iShader = src.insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
+			src.set<quint32>( iShader, "Shader Type", 0u );
+			src.set<quint32>( iShader, "Shader Flags 1", 2151677953U );
+			src.set<quint32>( iShader, "Shader Flags 2", 0x21U );
+			const QModelIndex iTexSet = src.insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
+			src.setLink( iShader, "Texture Set", src.getBlockNumber( iTexSet ) );
+			src.set<uint>( iTexSet, "Num Textures", 10 );
+			src.updateArraySize( iTexSet, "Textures" );
+			const QModelIndex iTexArr = src.getIndex( iTexSet, "Textures" );
+			src.set<QString>( src.getIndex( iTexArr, 0 ), QStringLiteral( "#FF1B3B48" ) );
+			src.set<QString>( src.getIndex( iTexArr, 1 ), QStringLiteral( "#FFFF8080" ) );
+			src.setLink( iS, "Shader Property", src.getBlockNumber( iShader ) );
+		}
+	}
+
+	// Offset BTR root into .lodh chunk-local space before moving blocks
+	const QModelIndex iSrcRoot = src.getBlockIndex( 0 );
+	if ( iSrcRoot.isValid() && src.blockInherits( iSrcRoot, "NiAVObject" ) ) {
+		const Vector3 t0 = src.get<Vector3>( iSrcRoot, "Translation" );
+		src.set<Vector3>( iSrcRoot, "Translation", t0 + btrOffset );
+	}
+
+	const QMap<qint32, qint32> blockMap = src.moveAllNiBlocks( nif, false );
+	const qint32 mappedRoot = blockMap.value( 0, -1 );
+	if ( mappedRoot < 0 )
+		return res;
+
+	nif->set<QString>( nif->getBlockIndex( mappedRoot ), "Name", QStringLiteral( "TerrainLOD" ) );
+
+	const WwWaterRecord waterRec = defaultLodhWaterRecord();
+	int tIdx = 0;
+	int wIdx = 0;
+	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
+		const qint32 mappedShape = blockMap.value( shapeBlocks[si], -1 );
+		if ( mappedShape < 0 )
+			continue;
+		const QModelIndex iMapped = nif->getBlockIndex( mappedShape );
+		if ( isWater[size_t( si )] ) {
+			const QString wName = ( wIdx == 0 ) ? QStringLiteral( "WaterLOD" ) : QStringLiteral( "WaterLOD_%1" ).arg( wIdx );
+			nif->set<QString>( iMapped, "Name", wName );
+			wwCellWaterShape( nif, mappedShape, waterRec );
+			wIdx++;
+		} else {
+			const QString tName = ( tIdx == 0 ) ? QStringLiteral( "TerrainLOD" ) : QStringLiteral( "TerrainLOD_%1" ).arg( tIdx );
+			nif->set<QString>( iMapped, "Name", tName );
+			tIdx++;
+		}
+	}
+
+	res.attached = true;
+	res.btrRootBlock = mappedRoot;
+	res.terrainShapes = tIdx;
+	res.waterShapes = wIdx;
+	res.btrPath = btrPath;
+	return res;
+}
+
 }  // namespace
 
 bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * errorOut, QStringList * notesOut )
@@ -148,6 +441,7 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 	const QString wsLabel = chunk.worldEdid.isEmpty() ? fi.completeBaseName() : chunk.worldEdid;
 
 	cellMeshClear( nif );
+	wwCellWaterBegin( nif );
 	nif->holdUpdates( true );
 	QModelIndex iRoot = nif->insertNiBlock( QStringLiteral( "NiNode" ) );
 	nif->set<QString>( iRoot, "Name",
@@ -274,6 +568,10 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 		totalTris += std::size_t( cm->indices32.size() / 3 );
 	}
 
+	const BtrAttachResult btrRes = attachMatchingBtrAndFogGrid( nif, chunk, dataRoot, lodhDir, wsLabel );
+	if ( btrRes.attached && btrRes.btrRootBlock >= 0 )
+		rootChildren.append( btrRes.btrRootBlock );
+
 	for ( const qint32 childBlock : rootChildren )
 		addLink( nif, iRoot, QStringLiteral( "Children" ), childBlock );
 
@@ -291,6 +589,14 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			.arg( qulonglong( groups.size() ) )
 			.arg( shapeCount )
 			.arg( pbrmResolved.isEmpty() ? QStringLiteral( "none" ) : pbrmResolved ) );
+		if ( btrRes.attached ) {
+			notesOut->append( QStringLiteral( "lodh btr: %1 terrain=%2 water=%3 fogGrid=%4x%4 wet=%5" )
+				.arg( btrRes.btrPath )
+				.arg( btrRes.terrainShapes )
+				.arg( btrRes.waterShapes )
+				.arg( btrRes.fogGridN )
+				.arg( btrRes.fogWetTexels ) );
+		}
 	}
 	return true;
 }

@@ -261,6 +261,11 @@ struct CellPsOff
 	CellLooseSlot volAirMed;
 	CellLooseSlot volAirLayer;
 	CellLooseSlot volAirGround;
+	CellLooseSlot volAirTerrU;
+	CellLooseSlot volAirTerrV;
+	CellLooseSlot volAirTerrFU;
+	CellLooseSlot volAirTerrFV;
+	CellLooseSlot volAirTerrRef;
 	CellLooseSlot volAirFlags;
 	CellLooseSlot volProbe;
 	CellLooseSlot volFogBlend;
@@ -510,6 +515,11 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.ps.volAirMed = psS( "volAirMed" );
 		lay.ps.volAirLayer = psS( "volAirLayer" );
 		lay.ps.volAirGround = psS( "volAirGround" );
+		lay.ps.volAirTerrU = psS( "volAirTerrU" );
+		lay.ps.volAirTerrV = psS( "volAirTerrV" );
+		lay.ps.volAirTerrFU = psS( "volAirTerrFU" );
+		lay.ps.volAirTerrFV = psS( "volAirTerrFV" );
+		lay.ps.volAirTerrRef = psS( "volAirTerrRef" );
 		lay.ps.volAirFlags = psS( "volAirFlags" );
 		lay.ps.volProbe = psS( "volProbe" );
 		lay.ps.volFogBlend = psS( "volFogBlend" );
@@ -1396,6 +1406,11 @@ void stampCellFrameUniformsFast( const CellTwinLayout & lay,
 	putVec4( psBuf, P.volAirMed, g.volAirMed[0], g.volAirMed[1], g.volAirMed[2], g.volAirMed[3] );
 	putVec4( psBuf, P.volAirLayer, g.volAirLayer[0], g.volAirLayer[1], g.volAirLayer[2], g.volAirLayer[3] );
 	putVec4( psBuf, P.volAirGround, g.volAirGround[0], g.volAirGround[1], g.volAirGround[2], g.volAirGround[3] );
+	putVec4( psBuf, P.volAirTerrU, g.volAirTerrU[0], g.volAirTerrU[1], g.volAirTerrU[2], g.volAirTerrU[3] );
+	putVec4( psBuf, P.volAirTerrV, g.volAirTerrV[0], g.volAirTerrV[1], g.volAirTerrV[2], g.volAirTerrV[3] );
+	putVec4( psBuf, P.volAirTerrFU, g.volAirTerrFU[0], g.volAirTerrFU[1], g.volAirTerrFU[2], g.volAirTerrFU[3] );
+	putVec4( psBuf, P.volAirTerrFV, g.volAirTerrFV[0], g.volAirTerrFV[1], g.volAirTerrFV[2], g.volAirTerrFV[3] );
+	putFloat( psBuf, P.volAirTerrRef, g.volAirTerrRef );
 	putInt( psBuf, P.volAirFlags, g.volAirFlags );
 	putInt( psBuf, P.volProbe, g.volProbe );
 	putInt( psBuf, P.volFogBlend, g.volFogBlend );
@@ -2272,6 +2287,11 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 			std::memcpy( fg.volAirMed, vs.volAirMed, sizeof( fg.volAirMed ) );
 			std::memcpy( fg.volAirLayer, vs.volAirLayer, sizeof( fg.volAirLayer ) );
 			std::memcpy( fg.volAirGround, vs.volAirGround, sizeof( fg.volAirGround ) );
+			std::memcpy( fg.volAirTerrU, vs.volAirTerrU, sizeof( fg.volAirTerrU ) );
+			std::memcpy( fg.volAirTerrV, vs.volAirTerrV, sizeof( fg.volAirTerrV ) );
+			std::memcpy( fg.volAirTerrFU, vs.volAirTerrFU, sizeof( fg.volAirTerrFU ) );
+			std::memcpy( fg.volAirTerrFV, vs.volAirTerrFV, sizeof( fg.volAirTerrFV ) );
+			fg.volAirTerrRef = vs.volAirTerrRef;
 			fg.volAirFlags = vs.volAirFlags;
 			fg.volProbe = vs.volProbe;
 			fg.volFogBlend = vs.volFogBlend;

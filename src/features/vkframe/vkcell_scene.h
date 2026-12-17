@@ -130,6 +130,11 @@ struct WwVkCellFrameGlobals
 	float volAirMed[4] = {};
 	float volAirLayer[4] = {};
 	float volAirGround[4] = {};
+	float volAirTerrU[4] = {};
+	float volAirTerrV[4] = {};
+	float volAirTerrFU[4] = {};
+	float volAirTerrFV[4] = {};
+	float volAirTerrRef = 0.0f;
 	int volAirFlags = 0;
 	int volProbe = 0;
 	int volFogBlend = 0;

@@ -148,6 +148,9 @@ struct WwVolAirShare
 	float volFar[4] = {};	//!< the far grid: start, log(end / start), slices, on
 	float volPack[4] = {}, volPackDims[4] = {};
 	float volAirMed[4] = {}, volAirLayer[4] = {}, volAirGround[4] = {};
+	float volAirTerrU[4] = {}, volAirTerrV[4] = {};
+	float volAirTerrFU[4] = {}, volAirTerrFV[4] = {};
+	float volAirTerrRef = 0.0f;
 	int volAirFlags = 0, volProbe = 0, volFogBlend = 0;
 	bool volFarClamp = false;	//!< the tile clamp is read (volTile = tileTex)
 	unsigned tileTex = 0;

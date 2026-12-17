@@ -502,7 +502,8 @@ bool isTerrainShape( const Shape * sh )
 {
 	if ( ss().terrainAll )
 		return true;
-	if ( sh->getName().startsWith( QLatin1StringView( "FarLOD terrain" ) ) )
+	if ( sh->getName().startsWith( QLatin1StringView( "FarLOD terrain" ) )
+		|| sh->getName().startsWith( QLatin1StringView( "TerrainLOD" ) ) )
 		return true;
 	for ( const Node * p = sh->parentNode(); p; p = p->parentNode() ) {
 		const QString & n = p->getName();
