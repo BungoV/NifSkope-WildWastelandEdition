@@ -766,6 +766,8 @@ int wwCellFarDotsDraw( Scene * scene )
 			const auto & src = *itLodh;
 			std::vector<float> tierPos[kBulbTiers], tierI[kBulbTiers];
 			for ( const LodhLightDot & dot : src ) {
+				if ( ( dot.flags & 8u ) != 0u )
+					continue; // Wave 266: orb=false (floodlights/fill lights without a floating billboard orb)
 				const float nightMul = ( dot.flags & 1u ) ? nightK : 1.0f;
 				if ( nightMul <= 0.001f )
 					continue;

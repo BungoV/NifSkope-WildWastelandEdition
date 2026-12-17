@@ -482,7 +482,8 @@ int lodhAttachLightDotSprites( NifModel * nif, const QModelIndex & iRoot, const 
 				d.rgb[2] = col.size() >= 3 ? toByte( col[2].toDouble( 1.0 ) ) : 255u;
 				const bool nightOnly = o.value( QStringLiteral( "nightOnly" ) ).toBool( true );
 				const bool isHero = o.value( QStringLiteral( "hero" ) ).toBool( false );
-				d.flags = ( nightOnly ? 1u : 0u ) | ( isHero ? 4u : 0u );
+				const bool showOrb = o.value( QStringLiteral( "orb" ) ).toBool( true );
+				d.flags = ( nightOnly ? 1u : 0u ) | ( isHero ? 4u : 0u ) | ( showOrb ? 0u : 8u );
 				d.intensity = float( o.value( QStringLiteral( "intensity" ) ).toDouble( 1.5 ) );
 				dots.push_back( d );
 				added++;
