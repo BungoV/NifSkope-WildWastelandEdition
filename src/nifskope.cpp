@@ -2415,7 +2415,29 @@ NifSkope::NifSkope( bool background )
 	designerBrowserView->deleteLater();
 	bsaView = browserWorkspaceView;
 	connect( bsaView, &QTreeView::doubleClicked, this,
-		[this]( const QModelIndex & index ) { openArchiveFile( index ); } );
+		[this]( const QModelIndex & index ) {
+			const QString p = index.sibling( index.row(), 1 ).data( Qt::EditRole ).toString();
+			if ( p.isEmpty() )
+				return;
+			const bool emptyCurrent = currentFile.isEmpty() && ( !nif || nif->getBlockCount() == 0 )
+				&& workspaceBackgroundDocuments().isEmpty();
+			const bool openInNewTab = !emptyCurrent && !wwFilesTabIsAnimation( p );
+			const int beforeCnt = sessionDocumentWindows.size();
+			const QRect prevGeom = geometry();
+			const bool wasMax = isMaximized();
+			openArchiveFile( index, openInNewTab );
+			if ( openInNewTab && sessionDocumentWindows.size() > beforeCnt ) {
+				if ( NifSkope * created = sessionDocumentWindows.last(); created && created != this ) {
+					if ( wasMax ) created->showMaximized();
+					else created->setGeometry( prevGeom );
+					created->show();
+					created->raise();
+					created->activateWindow();
+					this->hide();
+					NifSkope::refreshAllDocumentSessions();
+				}
+			}
+		} );
 	bsaView->setSelectionMode( QAbstractItemView::ExtendedSelection );
 	bsaView->setSelectionBehavior( QAbstractItemView::SelectRows );
 	bsaView->setDragEnabled( true );
@@ -2803,11 +2825,11 @@ NifSkope::NifSkope( bool background )
 			const bool useSelection = selectedRows.size() > 1
 				&& selectedRows.contains( index.sibling( index.row(), 0 ) );
 			QMenu menu( this );
-			QAction * open = menu.addAction( tr( "Open" ) );
-			QAction * openNew = menu.addAction( tr( "Open in New Window" ) );
+			QAction * openTab = menu.addAction( tr( "Open in New Tab" ) );
 			QAction * add = menu.addAction( useSelection
 				? tr( "Add %1 Selected to Loaded files" ).arg( selectedRows.size() )
 				: tr( "Add to Loaded files" ) );
+			QAction * replaceCur = menu.addAction( tr( "Replace Current Tab" ) );
 			QAction * favourite = nullptr;
 			if ( path.endsWith( QStringLiteral( ".nif" ), Qt::CaseInsensitive ) ) {
 				const bool starred = isNifBrowserFavourite( index );
@@ -2817,9 +2839,25 @@ NifSkope::NifSkope( bool background )
 				favourite->setIcon( nifBrowserStarIcon() );
 			}
 			QAction * chosen = menu.exec( bsaView->viewport()->mapToGlobal( pos ) );
-			if ( chosen == open ) openArchiveFile( index );
-			else if ( chosen == openNew ) openArchiveFile( index, true );
-			else if ( chosen == add ) {
+			if ( chosen == openTab ) {
+				const int beforeCnt = sessionDocumentWindows.size();
+				const QRect prevGeom = geometry();
+				const bool wasMax = isMaximized();
+				openArchiveFile( index, true );
+				if ( sessionDocumentWindows.size() > beforeCnt ) {
+					if ( NifSkope * created = sessionDocumentWindows.last(); created && created != this ) {
+						if ( wasMax ) created->showMaximized();
+						else created->setGeometry( prevGeom );
+						created->show();
+						created->raise();
+						created->activateWindow();
+						this->hide();
+						NifSkope::refreshAllDocumentSessions();
+					}
+				}
+			} else if ( chosen == replaceCur ) {
+				openArchiveFile( index, false );
+			} else if ( chosen == add ) {
 				if ( useSelection ) addNifBrowserSelectionToLoaded();
 				else queueNifBrowserIndexToLoaded( index );
 			}
@@ -3345,14 +3383,15 @@ void NifSkope::onWwDocumentTabChanged( int idx )
 	if ( kind == QLatin1String( "win" ) && ptrVal ) {
 		auto * doc = reinterpret_cast<NifSkope *>( quintptr( ptrVal ) );
 		if ( doc && doc != this && sessionDocumentWindows.contains( doc ) ) {
+			if ( isMaximized() )
+				doc->showMaximized();
+			else
+				doc->setGeometry( geometry() );
+			doc->show();
 			doc->raise();
 			doc->activateWindow();
-		}
-	} else if ( kind == QLatin1String( "bg" ) && ptrVal ) {
-		auto * bg = reinterpret_cast<BackgroundNifDocument *>( quintptr( ptrVal ) );
-		if ( bg && workspaceBackgroundDocuments().contains( bg ) ) {
-			openBackgroundDocumentHere( bg );
-			refreshDocumentTabs();
+			this->hide();
+			doc->refreshDocumentTabs();
 		}
 	}
 }
@@ -3403,9 +3442,18 @@ void NifSkope::refreshDocumentTabs()
 				if ( !doc || !sessionDocumentWindows.contains( doc ) )
 					return;
 				if ( doc == this ) {
-					if ( sessionDocumentWindows.size() > 1 )
+					if ( sessionDocumentWindows.size() > 1 ) {
+						const int myPos = sessionDocumentWindows.indexOf( doc );
+						NifSkope * nextDoc = ( myPos > 0 ) ? sessionDocumentWindows.at( myPos - 1 ) : sessionDocumentWindows.at( 1 );
+						if ( nextDoc && nextDoc != this ) {
+							if ( isMaximized() ) nextDoc->showMaximized();
+							else nextDoc->setGeometry( geometry() );
+							nextDoc->show();
+							nextDoc->raise();
+							nextDoc->activateWindow();
+						}
 						doc->close();
-					else if ( nif ) {
+					} else if ( nif ) {
 						nif->clear();
 						currentFile.clear();
 						refreshDocumentTabs();
@@ -3426,23 +3474,37 @@ void NifSkope::refreshDocumentTabs()
 
 	int currentIdx = -1;
 	bool sawSelf = false;
+	// Wave 207: Top bar lists isolated Scene containers (each NifSkope tab owns its own
+	// independent Loaded files list). Extra loaded files stay in Loaded files at the bottom
+	// and show as a (+N) count badge on their parent top tab rather than spawning extra tabs.
 	for ( NifSkope * doc : std::as_const( sessionDocumentWindows ) ) {
-		if ( !sharesWorkspaceGroup( doc ) )
+		if ( !doc )
 			continue;
 		if ( doc == this )
 			sawSelf = true;
+		const QList<BackgroundNifDocument *> extraLoaded = doc->workspaceBackgroundDocuments();
 		QString label = doc->documentDisplayName();
 		if ( label.isEmpty() )
 			label = tr( "Untitled" );
-		if ( doc->isWindowModified() )
+		if ( !extraLoaded.isEmpty() )
+			label += QStringLiteral( " (+%1)" ).arg( extraLoaded.size() );
+		bool anyDirty = doc->isWindowModified();
+		QStringList tipLines;
+		tipLines << ( doc->currentFile.isEmpty() ? doc->documentDisplayName() : QDir::toNativeSeparators( doc->currentFile ) );
+		for ( BackgroundNifDocument * bg : extraLoaded ) {
+			if ( !bg ) continue;
+			if ( bg->isModified() ) anyDirty = true;
+			tipLines << QStringLiteral( "  + %1" ).arg( bg->displayName() );
+		}
+		if ( anyDirty )
 			label += QStringLiteral( " *" );
 		const int idx = wwDocTabs->addTab( label );
 		QVariantMap data;
 		data.insert( QStringLiteral( "kind" ), QStringLiteral( "win" ) );
 		data.insert( QStringLiteral( "ptr" ), qulonglong( reinterpret_cast<quintptr>( doc ) ) );
 		wwDocTabs->setTabData( idx, data );
-		wwDocTabs->setTabToolTip( idx, doc->currentFile.isEmpty() ? label : QDir::toNativeSeparators( doc->currentFile ) );
-		const bool canClose = ( doc != this ) || !doc->currentFile.isEmpty() || ( doc->nif && doc->nif->getBlockCount() > 0 );
+		wwDocTabs->setTabToolTip( idx, tipLines.join( QLatin1Char( '\n' ) ) );
+		const bool canClose = ( sessionDocumentWindows.size() > 1 ) || !doc->currentFile.isEmpty() || ( doc->nif && doc->nif->getBlockCount() > 0 );
 		attachCloseBtn( idx, QStringLiteral( "win" ), qulonglong( reinterpret_cast<quintptr>( doc ) ), canClose );
 		if ( doc == this )
 			currentIdx = idx;
@@ -3461,22 +3523,6 @@ void NifSkope::refreshDocumentTabs()
 		wwDocTabs->setTabToolTip( idx, currentFile.isEmpty() ? label : QDir::toNativeSeparators( currentFile ) );
 		attachCloseBtn( idx, QStringLiteral( "win" ), qulonglong( reinterpret_cast<quintptr>( this ) ), !currentFile.isEmpty() );
 		currentIdx = idx;
-	}
-	for ( BackgroundNifDocument * bg : workspaceBackgroundDocuments() ) {
-		if ( !bg )
-			continue;
-		QString label = bg->displayName();
-		if ( label.isEmpty() )
-			label = tr( "Untitled" );
-		if ( bg->isModified() )
-			label += QStringLiteral( " *" );
-		const int idx = wwDocTabs->addTab( label );
-		QVariantMap data;
-		data.insert( QStringLiteral( "kind" ), QStringLiteral( "bg" ) );
-		data.insert( QStringLiteral( "ptr" ), qulonglong( reinterpret_cast<quintptr>( bg ) ) );
-		wwDocTabs->setTabData( idx, data );
-		wwDocTabs->setTabToolTip( idx, bg->currentFile.isEmpty() ? label : QDir::toNativeSeparators( bg->currentFile ) );
-		attachCloseBtn( idx, QStringLiteral( "bg" ), qulonglong( reinterpret_cast<quintptr>( bg ) ), true );
 	}
 	if ( currentIdx >= 0 )
 		wwDocTabs->setCurrentIndex( currentIdx );
@@ -9018,17 +9064,8 @@ void NifSkope::populateConfiguredNifBrowserNow()
 		bsaModel->removeRows( 0, bsaModel->rowCount() );
 	if ( bsaModel->columnCount() < 3 ) bsaModel->init();
 
-	auto * available = new QStandardItem( tr( "Available files" ) );
-	available->setToolTip( tr( "Merged archive and loose files from the configured %1 resource paths" )
-		.arg( Game::StringForMode( game ) ) );
-	QHash<QString, QStandardItem *> folders;
-	folders.insert( QString(), available );
-
-	// The normal renderer resource cache deliberately excludes NIFs for modern
-	// Bethesda games. Build a dedicated mesh-only virtual filesystem from the
-	// exact same configured paths so archives and loose mesh folders both work.
-	// Reuse the previously built index when the (game, paths) signature matches
-	// — a source-toggle flip re-filters the tree but must not re-read the disk.
+	// Wave 207: Separate top-level folders per Mod (loose folder) and per Archive (.ba2/.bsa),
+	// with load-order overwrite rank (1 = winner, 2 = 2nd, ...) shown only when a file has overwrites.
 	if ( !( configuredIndexLive && indexSignature == nifBrowserIndexSignature ) ) {
 		if ( currentArchive ) delete currentArchive;
 		currentArchive = new BA2File();
@@ -9037,9 +9074,6 @@ void NifSkope::populateConfiguredNifBrowserNow()
 		nifBrowserSkippedResources = 0;
 		for ( const QString & resourcePath : resourceFolders ) {
 			if ( resourcePath.isEmpty() ) continue;
-			// Resource lists commonly contain dedicated texture and material folders.
-			// They cannot contain meshes and BA2File reports them as invalid archive
-			// roots, so do not feed them to the NIF-only browser indexer.
 			const QFileInfo resourceInfo( resourcePath );
 			const QString leafName = resourceInfo.fileName();
 			if ( resourceInfo.isDir()
@@ -9057,37 +9091,120 @@ void NifSkope::populateConfiguredNifBrowserNow()
 					resourcePath.toStdString().c_str(), &archiveFilterFunction );
 #endif
 			} catch ( const std::exception & ) {
-				// A bad or non-mesh configured entry is not an application error. In
-				// particular, never use qWarning here: the application-wide Qt message
-				// handler presents every warning as a modal dialog.
 				++nifBrowserSkippedResources;
 			}
 		}
 		nifBrowserIndexSignature = indexSignature;
 	}
-	if ( nifBrowserSkippedResources > 0 ) {
-		available->setToolTip( available->toolTip() + tr( "\n%1 non-mesh or unreadable resource path(s) skipped." )
-			.arg( nifBrowserSkippedResources ) );
+
+	struct BrowserSourceEntry {
+		QString sourceLabel;
+		QString sourceTip;
+		QString virtualPath; // meshes/...
+		QString diskPath;    // non-empty for loose files
+		bool isLoose = false;
+	};
+	QVector<BrowserSourceEntry> entries;
+	QHash<QString, QStringList> providersByVirtual;
+	QStringList sourceOrder;
+	QHash<QString, QString> sourceTips;
+
+	auto friendlyModLabel = []( const QString & resourcePath ) {
+		QString norm = QDir::cleanPath( resourcePath ).replace( '\\', '/' );
+		// If it is ".../mods/<ModName>" or ".../mods/<ModName>/Data" or ".../mods/<ModName>/meshes", use <ModName>
+		const QStringList parts = norm.split( '/', Qt::SkipEmptyParts );
+		for ( int i = parts.size() - 1; i >= 1; --i ) {
+			if ( parts.at( i - 1 ).compare( QLatin1String( "mods" ), Qt::CaseInsensitive ) == 0 )
+				return parts.at( i );
+		}
+		QString leaf = parts.isEmpty() ? norm : parts.last();
+		if ( ( leaf.compare( QLatin1String( "data" ), Qt::CaseInsensitive ) == 0
+			|| leaf.compare( QLatin1String( "meshes" ), Qt::CaseInsensitive ) == 0 ) && parts.size() >= 2 )
+			return parts.at( parts.size() - 2 ) + QLatin1Char( '/' ) + leaf;
+		return leaf;
+	};
+
+	// Scan each configured resourcePath individually in load-order precedence so we preserve
+	// every mod/archive copy and compute exact overwrite ranks (1, 2, 3...) across the load order.
+	for ( const QString & resourcePath : resourceFolders ) {
+		if ( resourcePath.isEmpty() ) continue;
+		const QFileInfo resourceInfo( resourcePath );
+		const QString leafName = resourceInfo.fileName();
+		if ( resourceInfo.isDir()
+			&& ( leafName.compare( QStringLiteral( "textures" ), Qt::CaseInsensitive ) == 0
+				|| leafName.compare( QStringLiteral( "materials" ), Qt::CaseInsensitive ) == 0 ) )
+			continue;
+		BA2File probe;
+		try {
+#ifdef Q_OS_WIN32
+			probe.loadArchivePath( resourcePath.toLocal8Bit().constData(), &archiveFilterFunction );
+#else
+			probe.loadArchivePath( resourcePath.toStdString().c_str(), &archiveFilterFunction );
+#endif
+		} catch ( const std::exception & ) {
+			continue;
+		}
+		std::vector<std::string_view> subFiles;
+		probe.getFileList( subFiles, false, &archiveFilterFunction );
+		const QString modLabel = friendlyModLabel( resourcePath );
+		for ( const std::string_view & fpView : subFiles ) {
+			const BA2File::FileInfo * fi = probe.findFile( fpView );
+			const bool isLoose = fi && fi->archiveType < 0;
+			if ( ( isLoose && !includeLoose ) || ( !isLoose && !includeArchives ) )
+				continue;
+			QString fullPath = QString::fromUtf8( fpView.data(), qsizetype( fpView.size() ) ).replace( '\\', '/' );
+			if ( !fullPath.startsWith( QStringLiteral( "meshes/" ), Qt::CaseInsensitive ) )
+				continue;
+			QString srcLabel;
+			QString srcTip;
+			QString diskPath;
+			if ( isLoose ) {
+				srcLabel = modLabel;
+				srcTip = QDir::toNativeSeparators( resourcePath );
+				if ( fi && fi->fileData && fi->packedSize > 0 )
+					diskPath = QString::fromLocal8Bit( reinterpret_cast<const char *>( fi->fileData ), int( fi->packedSize ) );
+			} else {
+				const std::string & archFull = fi ? probe.getArchiveFileName( fi->archiveFile ) : std::string();
+				const QString archQ = QString::fromLocal8Bit( archFull.c_str(), int( archFull.size() ) );
+				srcLabel = archQ.isEmpty() ? modLabel : QFileInfo( archQ ).fileName();
+				srcTip = archQ.isEmpty() ? QDir::toNativeSeparators( resourcePath ) : QDir::toNativeSeparators( archQ );
+			}
+			if ( !sourceTips.contains( srcLabel ) ) {
+				sourceOrder.append( srcLabel );
+				sourceTips.insert( srcLabel, srcTip );
+			}
+			const QString vKey = fullPath.toLower();
+			QStringList & provs = providersByVirtual[vKey];
+			if ( !provs.contains( srcLabel ) )
+				provs.append( srcLabel );
+			entries.push_back( { srcLabel, srcTip, fullPath, diskPath, isLoose } );
+		}
 	}
-	std::vector<std::string_view> resourceFiles;
-	currentArchive->getFileList( resourceFiles, false, &archiveFilterFunction );
+
+	bsaModel->setHorizontalHeaderLabels( { tr( "File" ), tr( "Path" ), tr( "#" ) } );
+	QHash<QString, QStandardItem *> folders;
+	QList<QStandardItem *> rootItems;
 	int fileCount = 0;
-	for ( const std::string_view & filePathView : resourceFiles ) {
-		const BA2File::FileInfo * fileInfo = currentArchive->findFile( filePathView );
-		const bool isLooseFile = fileInfo && fileInfo->archiveType < 0;
-		if ( ( isLooseFile && !includeLoose ) || ( !isLooseFile && !includeArchives ) )
-			continue;
-		QString fullPath = QString::fromUtf8( filePathView.data(), qsizetype( filePathView.size() ) )
-			.replace( '\\', '/' );
-		if ( !fullPath.startsWith( QStringLiteral( "meshes/" ), Qt::CaseInsensitive ) )
-			continue;
-		QString relativePath = fullPath.mid( 7 );
+
+	for ( const QString & srcLabel : sourceOrder ) {
+		auto * root = new QStandardItem( srcLabel );
+		root->setData( srcLabel, NifBrowserFolderPathRole );
+		root->setToolTip( sourceTips.value( srcLabel ) );
+		QFont rf = root->font();
+		rf.setWeight( QFont::DemiBold );
+		root->setFont( rf );
+		folders.insert( srcLabel, root );
+		rootItems.append( root );
+	}
+
+	for ( const BrowserSourceEntry & e : entries ) {
+		QStandardItem * parent = folders.value( e.sourceLabel );
+		if ( !parent ) continue;
+		QString relativePath = e.virtualPath.mid( 7 );
 		QString folderPath = relativePath.section( '/', 0, -2 );
-		QStandardItem * parent = available;
-		QString accumulated;
+		QString accumulated = e.sourceLabel;
 		for ( const QString & part : folderPath.split( '/', Qt::SkipEmptyParts ) ) {
-			if ( !accumulated.isEmpty() ) accumulated += QChar( '/' );
-			accumulated += part;
+			accumulated += QChar( '/' ) + part;
 			if ( !folders.contains( accumulated ) ) {
 				auto * folder = new QStandardItem( part );
 				folder->setData( accumulated, NifBrowserFolderPathRole );
@@ -9097,14 +9214,35 @@ void NifSkope::populateConfiguredNifBrowserNow()
 			parent = folders.value( accumulated );
 		}
 
+		const QString vKey = e.virtualPath.toLower();
+		const QStringList & provs = providersByVirtual[vKey];
+		const int totalProvs = provs.size();
+		const int rank = ( totalProvs > 1 ) ? ( provs.indexOf( e.sourceLabel ) + 1 ) : 0;
+
 		auto * name = new QStandardItem( relativePath.section( '/', -1 ) );
-		name->setToolTip( isLooseFile ? tr( "Loose file" ) : tr( "Archive file" ) );
-		name->setData( NifBrowserConfiguredResource, NifBrowserSourceRole );
+		QString tip = e.isLoose ? tr( "Loose file (%1)" ).arg( e.sourceLabel ) : tr( "Archive (%1)" ).arg( e.sourceLabel );
+		if ( rank > 0 )
+			tip += tr( "\nOverwrite #%1 of %2: %3" ).arg( rank ).arg( totalProvs ).arg( provs.join( QStringLiteral( " > " ) ) );
+		name->setToolTip( tip );
+		if ( e.isLoose && !e.diskPath.isEmpty() ) {
+			name->setData( NifBrowserLooseFile, NifBrowserSourceRole );
+		} else {
+			name->setData( NifBrowserConfiguredResource, NifBrowserSourceRole );
+		}
 		name->setData( int( game ), NifBrowserGameRole );
-		auto * path = new QStandardItem( fullPath );
-		path->setData( NifBrowserConfiguredResource, NifBrowserSourceRole );
-		path->setData( int( game ), NifBrowserGameRole );
-		parent->appendRow( { name, path, new QStandardItem() } );
+
+		auto * pathItem = new QStandardItem( ( e.isLoose && !e.diskPath.isEmpty() ) ? e.diskPath : e.virtualPath );
+		pathItem->setData( ( e.isLoose && !e.diskPath.isEmpty() ) ? NifBrowserLooseFile : NifBrowserConfiguredResource, NifBrowserSourceRole );
+		pathItem->setData( int( game ), NifBrowserGameRole );
+
+		auto * rankItem = new QStandardItem();
+		if ( rank > 0 ) {
+			rankItem->setText( QString::number( rank ) );
+			rankItem->setTextAlignment( Qt::AlignRight | Qt::AlignVCenter );
+			rankItem->setForeground( rank == 1 ? QColor( 0xd4, 0xa2, 0x59 ) : QColor( 0x8e, 0x94, 0xa0 ) );
+			rankItem->setToolTip( tip );
+		}
+		parent->appendRow( { name, pathItem, rankItem } );
 		++fileCount;
 	}
 
@@ -9112,9 +9250,11 @@ void NifSkope::populateConfiguredNifBrowserNow()
 		auto * empty = new QStandardItem( tr( "No configured file resources for %1" )
 			.arg( Game::StringForMode( game ) ) );
 		empty->setEnabled( false );
-		available->appendRow( { empty, new QStandardItem(), new QStandardItem() } );
+		bsaModel->appendRow( { empty, new QStandardItem(), new QStandardItem() } );
+	} else {
+		for ( QStandardItem * root : rootItems )
+			bsaModel->appendRow( { root, new QStandardItem(), new QStandardItem() } );
 	}
-	bsaModel->insertRow( 0, { available, new QStandardItem(), new QStandardItem() } );
 	rebuildLoadedNifsBrowserGroup();
 	applyNifBrowserFavourites();
 
@@ -9124,8 +9264,10 @@ void NifSkope::populateConfiguredNifBrowserNow()
 	bsaView->hideColumn( 1 );
 	bsaProxyModel->sort( 0, Qt::AscendingOrder );
 	ui->bsaName->setText( tr( "%1 configured resources" ).arg( Game::StringForMode( game ) ) );
-	QModelIndex visibleAvailable = bsaProxyModel->mapFromSource( available->index() );
-	if ( visibleAvailable.isValid() ) bsaView->expand( visibleAvailable );
+	if ( rootItems.size() == 1 ) {
+		QModelIndex onlyRoot = bsaProxyModel->mapFromSource( rootItems.first()->index() );
+		if ( onlyRoot.isValid() ) bsaView->expand( onlyRoot );
+	}
 
 	// Re-open the folders that were expanded before the rebuild, so loading a nif
 	// (or hitting Refresh) leaves the tree where the user had it.

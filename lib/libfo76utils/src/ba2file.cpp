@@ -754,6 +754,7 @@ void BA2File::loadArchiveFile(const char *fileName, size_t prefixLen)
       return;
     }
     archiveFiles.push_back(bufp);
+    archiveFileNames.push_back(fileName ? std::string(fileName) : std::string());
   }
   catch (...)
   {
@@ -799,6 +800,8 @@ void BA2File::clear()
 {
   for (size_t i = 0; i < archiveFiles.size(); i++)
     delete archiveFiles[i];
+  archiveFiles.clear();
+  archiveFileNames.clear();
   std::free(fileMap);
 }
 

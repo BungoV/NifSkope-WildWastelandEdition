@@ -35,6 +35,7 @@ class BA2File
   size_t  fileMapFileCnt;
   AllocBuffers  fileInfoBufs;
   std::vector< FileBuffer * >   archiveFiles;
+  std::vector< std::string >    archiveFileNames;
   AllocBuffers  fileNameBufs;
   // User defined function that returns true if the path in 's'
   // should be included.
@@ -155,6 +156,11 @@ class BA2File
   inline size_t getArchiveFileCnt() const
   {
     return archiveFiles.size();
+  }
+  inline const std::string& getArchiveFileName(size_t n) const
+  {
+    static const std::string  emptyName;
+    return (n < archiveFileNames.size() ? archiveFileNames[n] : emptyName);
   }
 };
 

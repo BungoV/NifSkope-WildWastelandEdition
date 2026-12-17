@@ -31681,12 +31681,102 @@ void NifSkope::buildCustomTitleBar()
 		wwNewTabBtn->setIcon( QIcon( pm ) );
 		wwNewTabBtn->setIconSize( QSize( 14, 14 ) );
 	}
+	wwNewTabBtn->setToolTip( tr( "Open file in a new tab..." ) );
 	connect( wwNewTabBtn, &QToolButton::clicked, this, [this]() {
-		if ( ui && ui->aOpen )
-			ui->aOpen->trigger();
+		QStringList filters;
+		for ( const QString & ext : NifSkope::fileExtensions() )
+			filters << QStringLiteral( "*.%1" ).arg( ext );
+		const QString startDir = currentFile.isEmpty() ? QString() : QFileInfo( currentFile ).absolutePath();
+		const QStringList picked = QFileDialog::getOpenFileNames(
+			this, tr( "Open File in New Tab" ), startDir,
+			tr( "Supported Files (%1);;All Files (*)" ).arg( filters.join( QLatin1Char( ' ' ) ) ) );
+		if ( picked.isEmpty() )
+			return;
+		const QRect prevGeom = geometry();
+		const bool wasMax = isMaximized();
+		NifSkope * lastCreated = nullptr;
+		for ( const QString & fp : picked ) {
+			if ( fp.isEmpty() ) continue;
+			lastCreated = NifSkope::createWindow( fp );
+		}
+		if ( lastCreated && lastCreated != this ) {
+			if ( wasMax ) lastCreated->showMaximized();
+			else lastCreated->setGeometry( prevGeom );
+			lastCreated->show();
+			lastCreated->raise();
+			lastCreated->activateWindow();
+			this->hide();
+			NifSkope::refreshAllDocumentSessions();
+		}
 	} );
 	topLay->addWidget( wwNewTabBtn, 0, Qt::AlignVCenter );
 	topLay->addStretch( 1 );
+
+	// Wave 207: Drag a file from Inspector -> Files (or OS Explorer) straight onto the top tab bar
+	// to open it in a new isolated top tab (matching PBRM Editor).
+	wwDocTopBar->setAcceptDrops( true );
+	wwDocTabs->setAcceptDrops( true );
+	class TopBarDropFilter final : public QObject {
+	public:
+		QPointer<NifSkope> win;
+		explicit TopBarDropFilter( NifSkope * w ) : QObject( w ), win( w ) {}
+		bool eventFilter( QObject *, QEvent * ev ) override {
+			if ( !win ) return false;
+			if ( ev->type() == QEvent::DragEnter || ev->type() == QEvent::DragMove ) {
+				auto * de = static_cast<QDragMoveEvent *>( ev );
+				const bool fromBrowser = ( win->bsaView && de->source() == win->bsaView );
+				const bool hasUrls = ( de->mimeData() && de->mimeData()->hasUrls() );
+				if ( fromBrowser || hasUrls ) {
+					de->setDropAction( Qt::CopyAction );
+					de->accept();
+					return true;
+				}
+			} else if ( ev->type() == QEvent::Drop ) {
+				auto * de = static_cast<QDropEvent *>( ev );
+				const QRect prevGeom = win->geometry();
+				const bool wasMax = win->isMaximized();
+				const int beforeCnt = NifSkope::openDocuments().size();
+				if ( win->bsaView && de->source() == win->bsaView ) {
+					QModelIndexList rows;
+					if ( win->bsaView->selectionModel() )
+						rows = win->bsaView->selectionModel()->selectedRows( 0 );
+					for ( const QModelIndex & row : rows ) {
+						const QString p = row.sibling( row.row(), 1 ).data( Qt::EditRole ).toString();
+						if ( !p.isEmpty() )
+							win->openArchiveFile( row, true );
+					}
+					de->setDropAction( Qt::CopyAction );
+					de->accept();
+				} else if ( de->mimeData() && de->mimeData()->hasUrls() ) {
+					for ( const QUrl & url : de->mimeData()->urls() ) {
+						if ( url.isLocalFile() )
+							NifSkope::createWindow( url.toLocalFile() );
+					}
+					de->setDropAction( Qt::CopyAction );
+					de->accept();
+				} else {
+					return false;
+				}
+				const QList<NifSkope *> docs = NifSkope::openDocuments();
+				if ( docs.size() > beforeCnt ) {
+					if ( NifSkope * created = docs.last(); created && created != win ) {
+						if ( wasMax ) created->showMaximized();
+						else created->setGeometry( prevGeom );
+						created->show();
+						created->raise();
+						created->activateWindow();
+						win->hide();
+						NifSkope::refreshAllDocumentSessions();
+					}
+				}
+				return true;
+			}
+			return false;
+		}
+	};
+	auto * topDrop = new TopBarDropFilter( this );
+	wwDocTopBar->installEventFilter( topDrop );
+	wwDocTabs->installEventFilter( topDrop );
 
 	topBarWrapLay->addWidget( wwDocTopBar );
 	chromeCol->addWidget( topBarWrap );
