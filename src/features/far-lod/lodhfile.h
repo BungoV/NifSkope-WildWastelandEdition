@@ -12,7 +12,8 @@ constexpr std::uint32_t kLodhFlagHasEmissive = 1u << 0;
 constexpr std::uint32_t kLodhFlagHasPbrm     = 1u << 1;
 constexpr std::uint32_t kLodhFlagHasSkyVis   = 1u << 2;
 constexpr std::uint32_t kLodhFlagHasLightDots = 1u << 3;
-constexpr std::uint32_t kLodhFlagsKnown      = kLodhFlagHasEmissive | kLodhFlagHasPbrm | kLodhFlagHasSkyVis | kLodhFlagHasLightDots;
+constexpr std::uint32_t kLodhFlagMergedTerrain = 1u << 4;
+constexpr std::uint32_t kLodhFlagsKnown      = kLodhFlagHasEmissive | kLodhFlagHasPbrm | kLodhFlagHasSkyVis | kLodhFlagHasLightDots | kLodhFlagMergedTerrain;
 constexpr std::uint32_t kLodhPathAbsent      = 0xFFFFFFFFu;
 constexpr std::uint64_t kLodhPayloadAlign    = 4096u;
 

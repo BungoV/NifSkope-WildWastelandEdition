@@ -488,14 +488,17 @@ float wwSunShadowGeo( float3 posView )
 	if ( ussOn != 0 )
 		return ussCompose( posView );
 	float dv = -posView.z * csmParams.x;
-	if ( dv > csmParams.y + csmParams.w )
-		return 1.0;
-	float sh = csmBlended( posView );
-	if ( ( csmRed & 2 ) == 0 ) {
-		float s = clamp( dot( posView, posView ) * csmParams.x * csmParams.x / ( csmParams.y * csmParams.y ), 0.0, 1.0 );
-		float s2 = s * s;
-		sh = 1.0 - ( 1.0 - sh ) * ( 1.0 - s2 * s2 );
+	float sh = 1.0;
+	if ( dv <= csmParams.y + csmParams.w ) {
+		sh = csmBlended( posView );
+		if ( ( csmRed & 2 ) == 0 ) {
+			float s = clamp( dot( posView, posView ) * csmParams.x * csmParams.x / ( csmParams.y * csmParams.y ), 0.0, 1.0 );
+			float s2 = s * s;
+			sh = 1.0 - ( 1.0 - sh ) * ( 1.0 - s2 * s2 );
+		}
 	}
+	if ( ussContactOn != 0 )
+		sh = min( sh, ussContact() );
 	return sh;
 }
 

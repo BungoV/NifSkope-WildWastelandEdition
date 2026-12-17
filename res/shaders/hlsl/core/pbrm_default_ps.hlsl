@@ -597,7 +597,9 @@ void frag_main()
 			+ pbrTintColors[1] * masks.g + pbrTintColors[2] * masks.b + pbrTintColors[3] * masks.a );
 		base *= tintMix;
 	}
-	if ( !hasHlodSkyVisMap )
+	// Wave 242A: LOD16/LOD32 per-vertex AO & SkyVis mode (lodhnative.cpp packs C = (skyVis, 1.0, 1.0, ao))
+	bool isLodVtxAoSky = ( !hasHlodSkyVisMap && !hasFeature( F_RMAOS ) && !hasHlodBentNormalBA && !hasModelSpaceNormals && C.g > 0.95 && C.b > 0.95 );
+	if ( !hasHlodSkyVisMap && !isLodVtxAoSky )
 		base *= C.rgb;
 
 	float4 color = float4( base, 1.0 );
@@ -702,6 +704,9 @@ void frag_main()
 			else
 				f0ior = min( rm.a, 0.16 );
 		}
+	} else if ( isLodVtxAoSky ) {
+		s.ao *= clamp( C.a, 0.0, 1.0 );
+		wwFarSkyVis *= clamp( C.r, 0.0, 1.0 );
 	}
 	// Wave 144A: fold directional horizon/sky alignment of baked HLOD bent normal (_n.ba) into ambient/IBL AO
 	// (1:1 parity with Fusion Shaders deferred_prepass.hlsl Wave 141B).
@@ -776,6 +781,12 @@ void frag_main()
 	// Linear throughout. The sun's irradiance is the uploaded diffuse color x PI, so a white Lambert surface
 	// facing a sun of 1 reads 1; D.rgb is sqrt(diffuse), so read the uniform rather than square a sqrt.
 	float3 sunE = lightSourceDiffuse[0].rgb * M_PI * ( sceneMode >= 1 ? studioSun : 1.0 );
+#ifdef WW_CELLLIGHTS
+	// Wave 243A: In exterior Cell View (Pure-Vulkan / .lodh), match farcards_view_ps.hlsl by reading
+	// cellDirColor (which carries physical-sky irradiance * cellSunScale) directly.
+	if ( cellOn && !cellInterior && cellHasDir )
+		sunE = max( cellDirColor, (float3)( 0.0 ) ) * M_PI;
+#endif
 	float3 dDiff, dSpec;
 	directLight( s, normalize( LightDir ), V, ms, dDiff, dSpec );
 	float3 outDiff = dDiff * sunE;
@@ -809,6 +820,17 @@ void frag_main()
 #ifdef WW_DV
 	wwDvSun = preAmbDiff;	// lane DEBUGVIEW1: outdoors the key light's direct terms (the cascades and the air in)
 	wwDvSpec = preAmbSpec;
+#endif
+#ifdef WW_CELLLIGHTS
+	if ( cellOn && !cellInterior && cellExtDalc ) {
+		// Wave 243A: Exterior Cell View 6-axis physical-sky DALC diffuse + specular ambient
+		// (1:1 parity with farcards_view_ps.hlsl, avoiding the legacy flat A.rgb^2 fallback when sceneMode==0).
+		float3 PwAmb = cellWorldPos( -ViewDir );
+		float3 NwAmb = cellWorldDir( s.N );
+		float3 RwAmb = cellWorldDir( R );
+		outDiff += max( cellAmbient( NwAmb, PwAmb ), (float3)( 0.0 ) ) * rho * keepInd * diffAo;
+		outSpec += max( cellAmbient( RwAmb, PwAmb ), (float3)( 0.0 ) ) * Espec * specAo;
+	} else
 #endif
 	if ( sceneMode >= 1 && hasStudioCube ) {
 		// Studio: the irradiance cube is the radiance average, so Lambert takes it without 1/PI.
@@ -1037,7 +1059,7 @@ void frag_main()
 			} else {
 				if ( pbrEmissiveMapColor ) ecol = emap;
 				if ( pbrEmissiveMapMask ) emask = em.a;
-				else if ( hasHlodSkyVisMap || hasHlodBentNormalBA || hasModelSpaceNormals ) nightSwitch = em.a;	// Wave 236B/239: HLOD _e.dds & terrain _le.dds alpha Day/Night switch (0=always-on, 1=night-only)
+				else if ( hasHlodSkyVisMap || hasHlodBentNormalBA || hasModelSpaceNormals || isLodVtxAoSky ) nightSwitch = em.a;	// Wave 236B/239/242A: HLOD _e.dds & terrain _le.dds alpha Day/Night switch (0=always-on, 1=night-only)
 			}
 		}
 		float3 rawEmit = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );

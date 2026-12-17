@@ -7,6 +7,8 @@ BSD License - see nifskope.h
 #ifndef WW_SHADOWSET_H
 #define WW_SHADOWSET_H
 
+#include <cstdint>
+
 /* lane TERRSHADOW1: the unified sun-shadow set -- one composition over three producers and one sun.
  *
  *   (A) upgraded cascades  the CSM1 cascades (gl/sunshadow.cpp) with a longer reach, per-cascade bias,
@@ -96,6 +98,8 @@ void wwShadowSetFrame( Scene * scene );
 bool wwContactShadowWantsTargets( Scene * scene );
 //! (B) the contact mask, after wwCellAoPass (glview)
 void wwContactShadowPass( Scene * scene );
+//! Wave 243A: Pure-Vulkan native contact shadow sharedTarget key (0 when off/unavailable)
+std::uintptr_t wwContactShadowNativeKey( int & fullW, int & fullH );
 //! any new producer valid this frame: the receiver runs the composition (and the csm programs are swapped in)
 bool wwShadowSetActive( Scene * scene );
 //! the composition's uniforms on the current program (called from wwSunShadowUniforms)

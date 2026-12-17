@@ -31,7 +31,9 @@ BSD License - see nifskope.h
 #include "ui/widgets/wwnumberfield.h"
 #include "wwskin.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
+#include <QColor>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QEvent>
@@ -41,8 +43,12 @@ BSD License - see nifskope.h
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHash>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPixmap>
+#include <QPolygonF>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
@@ -61,6 +67,49 @@ BSD License - see nifskope.h
 namespace {
 
 constexpr int kCardLabelColWidth = 152;
+
+//! Font-independent HiDPI disclosure triangle matching PBRMaterialEditorQt's DisclosureButton.
+QIcon wwSceneDisclosureIcon( bool expanded, int size, const QColor & color )
+{
+	const QPolygonF down{ { 0.18, 0.32 }, { 0.82, 0.32 }, { 0.50, 0.74 } };
+	const QPolygonF right{ { 0.32, 0.18 }, { 0.32, 0.82 }, { 0.74, 0.50 } };
+	const QPolygonF & unitShape = expanded ? down : right;
+	QIcon icon;
+	for ( int scale : { 1, 2 } ) {
+		QPixmap pm( size * scale, size * scale );
+		pm.setDevicePixelRatio( scale );
+		pm.fill( Qt::transparent );
+		QPainter p( &pm );
+		p.setRenderHint( QPainter::Antialiasing, true );
+		p.setPen( Qt::NoPen );
+		p.setBrush( color );
+		QPolygonF scaled;
+		for ( const QPointF & pt : unitShape )
+			scaled << pt * size;
+		p.drawPolygon( scaled );
+		p.end();
+		icon.addPixmap( pm );
+	}
+	return icon;
+}
+
+//! Prevents closed QComboBoxes from stealing wheel scroll even after they have focus.
+struct SceneClosedComboWheelGuard : QObject
+{
+	explicit SceneClosedComboWheelGuard( QObject * parent ) : QObject( parent ) {}
+	bool eventFilter( QObject * obj, QEvent * ev ) override
+	{
+		if ( ev->type() == QEvent::Wheel ) {
+			if ( auto * cb = qobject_cast<QComboBox *>( obj ) ) {
+				if ( !cb->view() || !cb->view()->isVisible() ) {
+					ev->ignore();
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+};
 
 //! Keeps a row label's enabled state synced with its buddy widget.
 struct SceneRowEnabledWatch : QObject
@@ -148,7 +197,7 @@ struct SceneCard
 		if ( bodyWidget )
 			bodyWidget->setVisible( on );
 		if ( chevronBtn )
-			chevronBtn->setText( on ? QStringLiteral( "\u25BC" ) : QStringLiteral( "\u25B6" ) );
+			chevronBtn->setIcon( wwSceneDisclosureIcon( on, 12, QColor( 223, 226, 230 ) ) );
 	}
 
 	void setAdvExpanded( bool on )
@@ -156,8 +205,10 @@ struct SceneCard
 		advExpanded = on;
 		if ( advWidget )
 			advWidget->setVisible( on );
-		if ( advToggleBtn )
-			advToggleBtn->setText( on ? QObject::tr( "\u25BC Advanced" ) : QObject::tr( "\u25B6 Advanced" ) );
+		if ( advToggleBtn ) {
+			advToggleBtn->setText( QObject::tr( "Advanced" ) );
+			advToggleBtn->setIcon( wwSceneDisclosureIcon( on, 10, QColor( 184, 190, 200 ) ) );
+		}
 	}
 
 	int addSubHeading( const QString & text )
@@ -177,8 +228,10 @@ struct SceneCard
 			return nullptr;
 		QWidget * host = inAdvanced ? advWidget : bodyWidget;
 		QGridLayout * grid = inAdvanced ? advGrid : primaryGrid;
-		if ( auto * cb = qobject_cast<QComboBox *>( field ) )
+		if ( auto * cb = qobject_cast<QComboBox *>( field ) ) {
 			cb->setSizeAdjustPolicy( QComboBox::AdjustToContents );
+			cb->installEventFilter( new SceneClosedComboWheelGuard( cb ) );
+		}
 
 		auto * lbl = new QLabel( name, host );
 		lbl->setObjectName( QStringLiteral( "sceneRowName" ) );
@@ -271,8 +324,11 @@ std::shared_ptr<SceneCard> makeSceneCard( QWidget * parentBody, QVBoxLayout * bo
 
 	card->chevronBtn = new QToolButton( hdr );
 	card->chevronBtn->setObjectName( QStringLiteral( "sceneCardChevron" ) );
-	card->chevronBtn->setAutoRaise( true );
-	card->chevronBtn->setFixedSize( 18, 18 );
+	card->chevronBtn->setAutoRaise( false );
+	card->chevronBtn->setFixedSize( 22, 22 );
+	card->chevronBtn->setIconSize( QSize( 12, 12 ) );
+	card->chevronBtn->setCursor( Qt::PointingHandCursor );
+	card->chevronBtn->setToolTip( QObject::tr( "Expand or collapse %1" ).arg( title ) );
 	hdrLay->addWidget( card->chevronBtn, 0, Qt::AlignVCenter );
 
 	auto * titleBox = new QWidget( hdr );
@@ -315,7 +371,9 @@ std::shared_ptr<SceneCard> makeSceneCard( QWidget * parentBody, QVBoxLayout * bo
 
 	card->advToggleBtn = new QToolButton( card->bodyWidget );
 	card->advToggleBtn->setObjectName( QStringLiteral( "sceneAdvToggle" ) );
-	card->advToggleBtn->setAutoRaise( true );
+	card->advToggleBtn->setAutoRaise( false );
+	card->advToggleBtn->setToolButtonStyle( Qt::ToolButtonTextBesideIcon );
+	card->advToggleBtn->setIconSize( QSize( 10, 10 ) );
 	card->advToggleBtn->setCursor( Qt::PointingHandCursor );
 	card->advToggleBtn->setVisible( false );
 	bodyLay->addWidget( card->advToggleBtn, 0, Qt::AlignLeft );
@@ -377,10 +435,12 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 		"QLabel#sceneCardTitle { font-weight: 600; color: #e6e8ec; background: transparent; border: none; }"
 		"QLabel#sceneCardSub { font-size: 11px; color: #9aa0aa; background: transparent; border: none; }"
 		"QLabel#sceneSubHeading { font-weight: 600; font-size: 11px; color: #9aa0aa; padding-top: 6px; background: transparent; }"
-		"QToolButton#sceneCardChevron { background: transparent; border: none; color: #b8bec8; font-size: 10px; padding: 0px; }"
-		"QToolButton#sceneCardChevron:hover { color: #ffffff; background-color: rgba(255, 255, 255, 18); border-radius: 3px; }"
-		"QToolButton#sceneAdvToggle { background: transparent; border: none; color: #9aa0aa; font-size: 11px; font-weight: 600; padding: 2px 4px; }"
-		"QToolButton#sceneAdvToggle:hover { color: #e6e8ec; }"
+		"QToolButton#sceneCardChevron { background-color: #2d3036; border: 1px solid #454a52; border-radius: 4px; padding: 0px; min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; }"
+		"QToolButton#sceneCardChevron:hover { background-color: #3d424b; border-color: #6b7280; }"
+		"QToolButton#sceneCardChevron:pressed { background-color: #4772b3; border-color: #5a8bc0; }"
+		"QToolButton#sceneAdvToggle { background-color: #2d3036; border: 1px solid #454a52; border-radius: 4px; color: #c4cad4; font-size: 11px; font-weight: 600; padding: 2px 8px 2px 6px; }"
+		"QToolButton#sceneAdvToggle:hover { background-color: #3d424b; border-color: #6b7280; color: #f0f2f5; }"
+		"QToolButton#sceneAdvToggle:pressed { background-color: #4772b3; border-color: #5a8bc0; color: #ffffff; }"
 		"QLineEdit#sceneSearch { background-color: #1e2024; border: 1px solid #3a3d45; border-radius: 4px; padding: 4px 8px; color: #e6e8ec; }"
 		"QLineEdit#sceneSearch:focus { border-color: #5b8def; }"
 	) );
@@ -400,6 +460,8 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	auto * area = new QScrollArea( this );
 	area->setObjectName( QStringLiteral( "SceneRows" ) );
 	area->setWidgetResizable( true );
+	area->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
+	area->setVerticalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	area->setFrameShape( QFrame::NoFrame );
 	tree = new QWidget( area );
 	tree->setObjectName( QStringLiteral( "SceneRowsBody" ) );
@@ -1211,11 +1273,13 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	} );
 
 	// the stored geometry, before the first show (so it never flashes elsewhere)
-	const QByteArray g = QSettings().value( QLatin1StringView( geometryKey() ) ).toByteArray();
-	if ( !g.isEmpty() && restoreGeometry( g ) )
-		m_placed = true;
-	else
-		resize( 440, 680 );
+	if ( !m_embedded ) {
+		const QByteArray g = QSettings().value( QLatin1StringView( geometryKey() ) ).toByteArray();
+		if ( !g.isEmpty() && restoreGeometry( g ) )
+			m_placed = true;
+		else
+			resize( 440, 680 );
+	}
 }
 
 void SceneWindow::syncEnabled()

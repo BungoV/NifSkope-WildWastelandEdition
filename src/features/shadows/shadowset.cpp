@@ -2493,12 +2493,156 @@ QString contactFarPass( Renderer * r, Contact & c, unsigned int gbuf, int W, int
 	return QStringLiteral( "far=%1x%2%3" ).arg( fw ).arg( fh ).arg( halo ? QStringLiteral( "(red halo)" ) : QString() );
 }
 
+static std::uintptr_t g_contactNatKey = 0;
+static int g_contactNatW = 0, g_contactNatH = 0;
+
+std::uintptr_t wwContactShadowNativeKey( int & fullW, int & fullH )
+{
+	if ( !WwVkPresent::viewIsNative() || !g_contactNatKey ) {
+		fullW = fullH = 0;
+		return 0;
+	}
+	fullW = g_contactNatW;
+	fullH = g_contactNatH;
+	return g_contactNatKey;
+}
+
 void wwContactShadowPass( Scene * scene )
 {
 	SetState & s = ss();
 	Contact & c = s.c;
 	c.valid = false;
-	if ( !scene || !scene->renderer || WwVkPresent::viewIsNative() || scene->selecting )
+	g_contactNatKey = 0;
+	g_contactNatW = g_contactNatH = 0;
+	if ( !scene || scene->selecting )
+		return;
+	if ( WwVkPresent::viewIsNative() ) {
+		if ( !s.contact || !wwLookdevActive() ) {
+			c.last = QStringLiteral( "off" );
+			return;
+		}
+		WwCellAoNativeKeys aoKeys {};
+		if ( !wwCellAoNativeKeys( scene, aoKeys ) || !aoKeys.gbufKey || aoKeys.w < 1 || aoKeys.h < 1 ) {
+			c.last = QStringLiteral( "on(no native gbuf)" );
+			return;
+		}
+		const FloatVector4 * pmPtr = scene->activeProjection();
+		if ( !pmPtr ) {
+			c.last = QStringLiteral( "refused(no projection)" );
+			return;
+		}
+		FloatVector4 pm[4];
+		for ( int k = 0; k < 4; k++ )
+			pm[k] = pmPtr[k];
+		Matrix4 Pu;
+		if ( wwGameTaaUnjittered( Pu ) ) {
+			const float * u = Pu.data();
+			for ( int k = 0; k < 4; k++ )
+				pm[k] = FloatVector4( u[k * 4 + 0], u[k * 4 + 1], u[k * 4 + 2], u[k * 4 + 3] );
+		}
+		if ( pm[3][3] == 1.0f ) {
+			c.last = QStringLiteral( "refused(orthographic view)" );
+			return;
+		}
+		ContactPreset p = contactPreset( s.contact );
+		const bool par = wwShadowPar( WwParContact );
+		const bool full = wwShadowRed( "contactfull" );
+		if ( par ) {
+			p.samples = full ? 384 : 192;
+			p.scale = full ? p.scale : 2;
+		}
+		const int W = aoKeys.w, H = aoKeys.h;
+		const int mw = ( W + p.scale - 1 ) / p.scale, mh = ( H + p.scale - 1 ) / p.scale;
+		static char sContactMaskKey;
+		const std::uintptr_t kMask = reinterpret_cast<std::uintptr_t>( &sContactMaskKey );
+		std::string why;
+		if ( !WwVkPresent::sharedTargetNative( kMask, 0, mw, mh, 1, 0x8229u /*GL_R8*/, why ) ) {
+			c.last = QStringLiteral( "refused(native target: %1)" ).arg( QString::fromStdString( why ) );
+			return;
+		}
+		float sunDir[3], disc[3];
+		wwLookdevShadowLight( sunDir, disc );
+		const Transform & vt = scene->view;
+		double lv[3];
+		for ( int i = 0; i < 3; i++ )
+			lv[i] = vt.rotation( i, 0 ) * sunDir[0] + vt.rotation( i, 1 ) * sunDir[1] + vt.rotation( i, 2 ) * sunDir[2];
+		norm3( lv );
+		if ( wwShadowRed( "contactflip" ) )
+			for ( double & v : lv )
+				v = -v;
+		const double cx = pm[0][0] * lv[0] + pm[1][0] * lv[1] + pm[2][0] * lv[2];
+		const double cy = pm[0][1] * lv[0] + pm[1][1] * lv[1] + pm[2][1] * lv[2];
+		const double cz = pm[0][2] * lv[0] + pm[1][2] * lv[1] + pm[2][2] * lv[2];
+		double cw = pm[0][3] * lv[0] + pm[1][3] * lv[1] + pm[2][3] * lv[2];
+		if ( std::fabs( cw ) < 1e-6 )
+			cw = cw < 0 ? -1e-6 : 1e-6;
+		const double lx = ( cx / cw * 0.5 + 0.5 ) * mw, ly = ( cy / cw * 0.5 + 0.5 ) * mh, lz = cz / cw * 0.5 + 0.5;
+		const WwContactBands B = wwContactBands( float( lx ), float( ly ), mw, mh );
+		if ( B.waves <= 0 ) {
+			c.last = QStringLiteral( "native-vk(no waves)" );
+			return;
+		}
+		float lineReach[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		{
+			WwCascadePreset cp;
+			const bool reach = wwShadowCascadePreset( cp ) && !wwShadowRed( "contactreach" );
+			c.reach = reach ? kContactReach : 0.0f;
+			lineReach[0] = c.reach;
+			lineReach[2] = reach ? float( cp.D ) : 0.0f;
+		}
+		WwVkPresent::LightRun t;
+		t.pass = WwVkPresent::LightContact;
+		WwVkPresent::LightImage gi;
+		gi.share = aoKeys.gbufKey;
+		gi.glFmt = 0x8814u; // GL_RGBA32F
+		gi.w = W;
+		gi.h = H;
+		t.img.push_back( gi );
+		WwVkPresent::LightImage mi;
+		mi.share = kMask;
+		mi.glFmt = 0x8229u; // GL_R8
+		mi.w = mw;
+		mi.h = mh;
+		t.img.push_back( mi );
+		WwVkPresent::LightDispatch d;
+		d.kernel = WwVkPresent::LightContactK;
+		d.out0 = 1;
+		d.t[0] = 0;
+		d.gx = std::min( B.waves, 32768 );
+		d.gy = ( B.waves + 32767 ) / 32768;
+		const float tanX = pm[0][0] != 0.0f ? 1.0f / pm[0][0] : 1.0f;
+		const float tanY = pm[1][1] != 0.0f ? 1.0f / pm[1][1] : 1.0f;
+		const float thick = par ? 0.005f : 0.02f;
+		const float pc[6][4] = {
+			{ float( lx ), float( ly ), float( lz ), cw > 0 ? 1.0f : -1.0f },
+			{ thick, 0.02f, 4.0f, float( p.samples ) },
+			{ lineReach[0], lineReach[1], lineReach[2], lineReach[3] },
+			{ float( p.scale ), 1.5f, tanX, tanY },
+			{ float( W ), float( H ), float( mw ), float( mh ) },
+			{ float( B.bands.size() ), float( B.waves ), 0.0f, 0.0f }
+		};
+		std::memcpy( d.pc, pc, sizeof( pc ) );
+		std::memcpy( d.pc + 112, B.first, sizeof( B.first ) );
+		t.d.push_back( d );
+		t.buf.resize( B.bands.size() * sizeof( WwContactBand ) );
+		std::memcpy( t.buf.data(), B.bands.data(), t.buf.size() );
+		if ( WwVkPresent::lightRun( t, why ) ) {
+			g_contactNatKey = kMask;
+			g_contactNatW = W;
+			g_contactNatH = H;
+			c.fullW = W;
+			c.fullH = H;
+			c.w = mw;
+			c.h = mh;
+			c.valid = true;
+			c.last = QStringLiteral( "native-vk(%1x%2,s=%3)" ).arg( mw ).arg( mh ).arg( p.samples );
+			WwVkPresent::lightSay( WwVkPresent::LightContact, true, nullptr );
+		} else {
+			c.last = QStringLiteral( "refused(native lightRun: %1)" ).arg( QString::fromStdString( why ) );
+		}
+		return;
+	}
+	if ( !scene->renderer )
 		return;
 	if ( !s.contact || !wwLookdevActive() ) {
 		c.last = QStringLiteral( "off" );

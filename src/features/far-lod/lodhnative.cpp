@@ -367,7 +367,14 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	const int y0 = int( chunk.cy );
 	const int x1 = x0 + dim - 1;
 	const int y1 = y0 + dim - 1;
+	const bool hasMergedTerrain = ( chunk.flags & ( 1u << 4 ) ) != 0u;
 
+	if ( hasMergedTerrain ) {
+		// Wave 242A: LOD32 merges terrain directly into the .lodh mesh + sheet (1 draw call);
+		// skip nifAppendLodlFarRings while still attaching .lodl water, fog heightfield, and .lodi trees.
+		res.attached = true;
+		res.lodlPath = lodlPath;
+	} else {
 	// 1. Append .lodl + .lodt terrain for [cx, cy]..[cx+dim-1, cy+dim-1]
 	std::vector<LodlFarRing> rings( 1 );
 	LodlFarRing & ring = rings[0];
@@ -513,6 +520,7 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 		res.leStatus = terrainLeBound > 0
 			? QStringLiteral( "pbrm(%1)" ).arg( terrainLeBound )
 			: QStringLiteral( "unbound" );
+	}
 
 	// 2. Append .lodl water and register shapes with FusionSkope's Native Cell Water renderer
 	std::vector<LodlFarWater> waterRings( 1 );
@@ -659,8 +667,8 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 		}
 	}
 
-	std::fprintf( stderr, "lodh: attached lodl=%s terrain_shapes=%d terrain_pbrm=%d le=%s water_shapes=%d tree_placed=%lld tree_shapes=%lld tree_cards=%d\n",
-		res.lodlPath.toUtf8().constData(), int( res.terrainShapes ), res.terrainPbrmCount,
+	std::fprintf( stderr, "lodh: attached lodl=%s merged_terrain=%d terrain_shapes=%d terrain_pbrm=%d le=%s water_shapes=%d tree_placed=%lld tree_shapes=%lld tree_cards=%d\n",
+		res.lodlPath.toUtf8().constData(), hasMergedTerrain ? 1 : 0, int( res.terrainShapes ), res.terrainPbrmCount,
 		res.leStatus.toUtf8().constData(), res.waterShapes,
 		static_cast<long long>( res.treePlaced ), static_cast<long long>( res.treeShapes ), res.treeCards );
 	return res;
@@ -735,6 +743,9 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 	std::vector<std::int32_t> vertRemap( chunk.vertices.size(), -1 );
 	std::vector<std::uint32_t> groupVerts;
 	QVector<qint32> rootChildren;
+
+	// Wave 242A: LOD16/LOD32 chunks drop _rmaos.dds and _v.dds into per-vertex AO (lv.ao) and SkyVis (lv.pad[0]>>3).
+	const bool lodVtxAoSkyMode = chunk.rmaosPath.isEmpty() && chunk.skyVisPath.isEmpty();
 
 	int shapeCount = 0;
 	std::size_t totalTris = 0u;
@@ -814,12 +825,17 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 				float( lv.uv[1] ) * ( 1.0f / 65535.0f ) );
 			// Wave 235: Repeated props unpack full RGB565 baked light color in C.rgb + AO in C.a [0..0.95];
 			// unique buildings keep C.a = 1.0 so they use per-pixel _rmaos.b / _v.dds / _e.dds.
+			// Wave 242A: LOD16/LOD32 chunks without _rmaos/_v pack 5-bit SkyVis (pad[0] bits 3..7) in C.r,
+			// sentinel (1.0, 1.0) in C.gb, and 8-bit AO (lv.ao) in C.a.
 			if ( isProto ) {
 				const quint16 rgb565 = quint16( lv.pad[1] ) | ( quint16( lv.pad[2] ) << 8 );
 				const float emR = float( ( rgb565 >> 11 ) & 31U ) * ( 1.0f / 31.0f );
 				const float emG = float( ( rgb565 >> 5 ) & 63U ) * ( 1.0f / 63.0f );
 				const float emB = float( rgb565 & 31U ) * ( 1.0f / 31.0f );
 				cm->colors[v] = Color4( emR, emG, emB, ao * 0.95f );
+			} else if ( lodVtxAoSkyMode ) {
+				const float sv = float( ( lv.pad[0] >> 3 ) & 31u ) * ( 1.0f / 31.0f );
+				cm->colors[v] = Color4( sv, 1.0f, 1.0f, ao );
 			} else {
 				cm->colors[v] = Color4( 0.0f, 0.0f, 0.0f, 1.0f );
 			}

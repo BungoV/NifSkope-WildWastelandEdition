@@ -170,6 +170,18 @@ inline void putMat4( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, c
 	}
 }
 
+inline void putMat4Ptr( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, const float * d )
+{
+	if ( s.off == UINT32_MAX || !d )
+		return;
+	const std::uint32_t colStride = s.matStride >= 16u ? s.matStride : 16u;
+	for ( std::uint32_t c = 0u; c < 4u; c++ ) {
+		const std::uint32_t off = s.off + c * colStride;
+		if ( off + 16u <= buf.size() )
+			std::memcpy( buf.data() + off, d + c * 4u, 16u );
+	}
+}
+
 struct CellVsOff
 {
 	CellLooseSlot modelViewMatrix;
@@ -227,7 +239,10 @@ struct CellPsOff
 	CellLooseSlot ussOn;
 	CellLooseSlot ussCsmOn;
 	CellLooseSlot ussContactOn;
+	CellLooseSlot ussContactInvSize;
 	CellLooseSlot ussCloudOn;
+	CellLooseSlot ussCloudFromView;
+	CellLooseSlot ussCloudFar;
 	CellLooseSlot cellAoOn;
 	CellLooseSlot cellAoRect;
 	CellLooseSlot cellAoEarly;
@@ -481,7 +496,10 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.ps.ussOn = psS( "ussOn" );
 		lay.ps.ussCsmOn = psS( "ussCsmOn" );
 		lay.ps.ussContactOn = psS( "ussContactOn" );
+		lay.ps.ussContactInvSize = psS( "ussContactInvSize" );
 		lay.ps.ussCloudOn = psS( "ussCloudOn" );
+		lay.ps.ussCloudFromView = psS( "ussCloudFromView" );
+		lay.ps.ussCloudFar = psS( "ussCloudFar" );
 		lay.ps.cellAoOn = psS( "cellAoOn" );
 		lay.ps.cellAoRect = psS( "cellAoRect" );
 		lay.ps.cellAoEarly = psS( "cellAoEarly" );
@@ -1265,7 +1283,7 @@ void pushCellFrameGlobalsToDirect( const WwVkCellFrameGlobals & g )
 	addShared( "cellSsr", g.ssrKey, 0, 0, false );
 	addShared( "csmMap", g.csmMapKey, 0, 0, false );
 	addShared( "ussTerrMap", g.ussTerrKey, 0, 0, false );
-	addShared( "ussContactMap", g.ussContactKey, 0, 0, true );
+	addShared( "ussContactMap", g.ussContactKey, 0, 0, false );
 	addShared( "ussCloudMap", g.ussCloudKey, 0, 0, false );
 	addShared( "atApTex", g.atApKey, 0, 0, false );
 	addShared( "volTex", g.volTexKey, 0, 0, false );
@@ -1358,7 +1376,12 @@ void stampCellFrameUniformsFast( const CellTwinLayout & lay,
 	putBool( psBuf, P.ussOn, g.ussOn );
 	putBool( psBuf, P.ussCsmOn, g.ussCsmOn );
 	putBool( psBuf, P.ussContactOn, g.ussContactOn );
+	putVec2( psBuf, P.ussContactInvSize, g.ussContactInvSize[0], g.ussContactInvSize[1] );
 	putBool( psBuf, P.ussCloudOn, g.ussCloudOn );
+	if ( g.ussCloudOn ) {
+		putMat4Ptr( psBuf, P.ussCloudFromView, g.ussCloudFromView );
+		putVec4( psBuf, P.ussCloudFar, g.ussCloudFar[0], g.ussCloudFar[1], g.ussCloudFar[2], g.ussCloudFar[3] );
+	}
 
 	const float invW = g.viewW > 0 ? 1.0f / float( g.viewW ) : 0.0f;
 	const float invH = g.viewH > 0 ? 1.0f / float( g.viewH ) : 0.0f;
@@ -2148,7 +2171,8 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		fg.shadowFrameBytes = sn.shadowFrameBytes;
 	}
 	fg.ussCloudKey = wwCloudShadowNativeKey();
-	fg.ussCloudOn = ( fg.ussCloudKey != 0 );
+	fg.ussCloudOn = ( fg.ussCloudKey != 0 )
+		&& wwCloudShadowNativeParams( scene, fg.ussCloudFromView, fg.ussCloudFar, false, 0.0f );
 	fg.cellSpecMapKey = wwCellReflProbeNativeKey( scene );
 	CellFarGround::pass( scene );
 	{
@@ -2207,9 +2231,20 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		if ( aoKeys.ctKey ) {
 			fg.ussContactKey = aoKeys.ctKey;
 			fg.ussContactOn = true;
+			fg.ussContactInvSize[0] = 1.0f / float( std::max( aoKeys.w, 1 ) );
+			fg.ussContactInvSize[1] = 1.0f / float( std::max( aoKeys.h, 1 ) );
 		}
 		fg.aoDecalKey = aoKeys.decalKey ? aoKeys.decalKey : wwCellAoDecalNativeKey();
 		fg.cellAoDecalOn = ( fg.aoDecalKey != 0 );
+	}
+	{
+		int ctFullW = 0, ctFullH = 0;
+		if ( std::uintptr_t ctKey = wwContactShadowNativeKey( ctFullW, ctFullH ) ) {
+			fg.ussContactKey = ctKey;
+			fg.ussContactOn = true;
+			fg.ussContactInvSize[0] = 1.0f / float( std::max( ctFullW, 1 ) );
+			fg.ussContactInvSize[1] = 1.0f / float( std::max( ctFullH, 1 ) );
+		}
 	}
 	fg.ssgiKey = wwCellSsgiNativeKey( scene );
 	fg.cellSsgiOn = ( fg.ssgiKey != 0 );

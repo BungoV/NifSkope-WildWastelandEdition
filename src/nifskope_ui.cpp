@@ -296,6 +296,29 @@ protected:
 		}
 		QMenu::keyPressEvent( event );
 	}
+
+	void wheelEvent( QWheelEvent * event ) override
+	{
+		if ( !m_forwardingWheel ) {
+			if ( auto * area = findChild<QScrollArea *>() ) {
+				if ( area->isVisible() ) {
+					const QPointF localPos = area->mapFromGlobal( event->globalPosition() );
+					QWheelEvent forwarded( localPos, event->globalPosition(), event->pixelDelta(),
+						event->angleDelta(), event->buttons(), event->modifiers(),
+						event->phase(), event->inverted(), event->source() );
+					m_forwardingWheel = true;
+					QApplication::sendEvent( area, &forwarded );
+					m_forwardingWheel = false;
+					event->accept();
+					return;
+				}
+			}
+		}
+		QMenu::wheelEvent( event );
+	}
+
+private:
+	bool m_forwardingWheel = false;
 };
 
 // The Blender number field lived here, as WwNumberField:

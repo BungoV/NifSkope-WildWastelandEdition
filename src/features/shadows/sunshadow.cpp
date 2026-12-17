@@ -1085,8 +1085,14 @@ static void sunShadowPassImpl( Scene * scene )
 	}
 	s.tanX = 1.0 / double( P[0][0] );
 	s.tanY = 1.0 / double( P[1][1] );
-	s.camNear = double( P[3][2] ) / ( double( P[2][2] ) - 1.0 ) / s.sc;
-	s.camFar = double( P[3][2] ) / ( double( P[2][2] ) + 1.0 ) / s.sc;	// echo only: the judge's ground ends there
+	if ( double( P[3][2] ) > 0.0 && double( P[2][2] ) >= 0.0 ) {
+		// Wave 243A: Reverse-Z [0, 1] projection (Pure-Vulkan): P[2][2] = nr / (fr - nr), P[3][2] = nr * fr / (fr - nr)
+		s.camNear = double( P[3][2] ) / ( double( P[2][2] ) + 1.0 ) / s.sc;
+		s.camFar = ( double( P[2][2] ) > 1e-12 ? double( P[3][2] ) / double( P[2][2] ) : 1e6 ) / s.sc;
+	} else {
+		s.camNear = double( P[3][2] ) / ( double( P[2][2] ) - 1.0 ) / s.sc;
+		s.camFar = double( P[3][2] ) / ( double( P[2][2] ) + 1.0 ) / s.sc;	// echo only: the judge's ground ends there
+	}
 
 	// the light, as it is shaded (spec 2.2 / 2.7)
 	float sunDir[3], disc[3];

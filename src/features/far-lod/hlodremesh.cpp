@@ -9101,16 +9101,27 @@ static bool writePbrmV6( const QString & outPath, const QString & texBase, const
 	vBase.insert( QStringLiteral( "geometry_opacity_override" ), true );
 	vBase.insert( QStringLiteral( "geometry_opacity" ), 1.0 );
 
+	const bool hasNorm = !texNorm.isEmpty();
+	const bool hasRmaos = !texRmaos.isEmpty();
+
 	QJsonObject vNorm;
-	vNorm.insert( QStringLiteral( "geometry_normal_override" ), false );
+	vNorm.insert( QStringLiteral( "geometry_normal_override" ), !hasNorm );
 	vNorm.insert( QStringLiteral( "geometry_normal_strength" ), 1.0 );
 
 	QJsonObject vRmaos;
-	vRmaos.insert( QStringLiteral( "specular_roughness_override" ), false );
-	vRmaos.insert( QStringLiteral( "base_metalness_override" ), false );
-	vRmaos.insert( QStringLiteral( "ambient_occlusion_override" ), false );
+	vRmaos.insert( QStringLiteral( "specular_roughness_override" ), !hasRmaos );
+	if ( !hasRmaos )
+		vRmaos.insert( QStringLiteral( "specular_roughness" ), 0.78 );
+	vRmaos.insert( QStringLiteral( "base_metalness_override" ), !hasRmaos );
+	if ( !hasRmaos )
+		vRmaos.insert( QStringLiteral( "base_metalness" ), 0.0 );
+	vRmaos.insert( QStringLiteral( "ambient_occlusion_override" ), !hasRmaos );
+	if ( !hasRmaos )
+		vRmaos.insert( QStringLiteral( "ambient_occlusion" ), 1.0 );
 	vRmaos.insert( QStringLiteral( "rmaos_alpha_carries" ), QStringLiteral( "Specular Weight" ) );
-	vRmaos.insert( QStringLiteral( "specular_weight_override" ), false );
+	vRmaos.insert( QStringLiteral( "specular_weight_override" ), !hasRmaos );
+	if ( !hasRmaos )
+		vRmaos.insert( QStringLiteral( "specular_weight" ), 0.5 );
 
 	QJsonObject vEmis;
 	vEmis.insert( QStringLiteral( "emission_color_override" ), !hasEmis );
@@ -9120,15 +9131,15 @@ static bool writePbrmV6( const QString & outPath, const QString & texBase, const
 
 	QJsonObject uv;
 	uv.insert( QStringLiteral( "primaryBaseColor" ), makeSlot( true, texBase, vBase ) );
-	uv.insert( QStringLiteral( "primaryNormal" ), makeSlot( true, texNorm, vNorm ) );
-	uv.insert( QStringLiteral( "primaryRmaos" ), makeSlot( true, texRmaos, vRmaos ) );
+	uv.insert( QStringLiteral( "primaryNormal" ), makeSlot( hasNorm, hasNorm ? texNorm : QString(), vNorm ) );
+	uv.insert( QStringLiteral( "primaryRmaos" ), makeSlot( hasRmaos, hasRmaos ? texRmaos : QString(), vRmaos ) );
 	uv.insert( QStringLiteral( "primaryEmissive" ), makeSlot( hasEmis, hasEmis ? texEmis : QString(), vEmis ) );
 
 	QJsonObject root;
 	root.insert( QStringLiteral( "schema" ), QStringLiteral( "FO4.PBRM.Material" ) );
 	root.insert( QStringLiteral( "schemaVersion" ), 6 );
 	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
-	root.insert( QStringLiteral( "hlodBentNormalInNormalBA" ), true );
+	root.insert( QStringLiteral( "hlodBentNormalInNormalBA" ), hasNorm && hasRmaos );
 	if ( !texSkyVis.isEmpty() )
 		root.insert( QStringLiteral( "hlodSkyVisPath" ), texSkyVis );
 	root.insert( QStringLiteral( "primaryUv" ), uv );
@@ -9856,6 +9867,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		return false;
 	}
 	const int tier = ( dim >= 32 ) ? 32 : ( dim >= 16 ) ? 16 : ( dim >= 8 ) ? 8 : 4;
+	const bool isLod16 = emitPbrm && ( dim == 16 );
+	const bool isLod32 = emitPbrm && ( dim >= 32 );
+	const bool wantFullPbrmTex = emitPbrm && !isLod16 && !isLod32;
 	// Wave 132 + 157: LOD4/LOD8/LOD16/LOD32 voxel ladder (11/18/26/48u; maxGridAxis=228 caps per-cluster RAM!)
 	const float baseVox = ( tier == 4 ) ? 11.0f : ( tier == 8 ) ? 18.0f : ( tier == 16 ) ? 26.0f : 48.0f;
 
@@ -10439,15 +10453,20 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			if ( nInst >= 2 ) {
 				const double mult = std::min( 4.0, sRatio * sRatio * ( 1.0 + 0.35 * std::log2( double( nInst ) ) ) );
 				rankArea = a * mult;
-				if ( double( maxExt ) * sRatio >= 240.0 )
+				if ( !isLod16 && !isLod32 && double( maxExt ) * sRatio >= 240.0 )
 					isHero = true;
 			}
 		}
+		// Wave 242B: LOD16 skips non-hero Props; LOD32 keeps only major skyline landmarks (Arch + large Rock).
+		if ( isLod16 && cat == 2 && !isHero )
+			continue;
+		if ( isLod32 && ( cat == 2 || ( cat == 1 && maxExt < 512.0f ) ) )
+			continue;
 		const double minA = ( cat == 0 ) ? minArchArea : minClusterArea;
 		if ( rankArea >= minA )
 			ranked.push_back( { c, rankArea, cat, isHero, pid } );
 	}
-	if ( ranked.empty() ) {
+	if ( ranked.empty() && !( isLod32 && terrainZFn ) ) {
 		if ( errOut ) *errOut = QStringLiteral( "no building clusters above minimum area in BTO" );
 		return false;
 	}
@@ -10791,6 +10810,28 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	}
 	const qint64 pcQemMs = tPcQem.elapsed();
 
+	// Wave 242B: Enforce QEM triangle budgets for LOD16 (~120k tris) and LOD32 (~30k tris) before cluster merge.
+	if ( isLod16 || isLod32 ) {
+		const size_t tierTriBudget = isLod32 ? 30000ULL : 120000ULL;
+		size_t preMergeTris = 0;
+		for ( const ClusterOut & co : clusterOuts )
+			if ( co.valid && co.shell.idx.size() >= 3 )
+				preMergeTris += co.shell.idx.size() / 3;
+		if ( preMergeTris > tierTriBudget ) {
+			const double scale = double( tierTriBudget ) / double( preMergeTris );
+			for ( ClusterOut & co : clusterOuts ) {
+				if ( !co.valid || co.shell.idx.size() < 72 )
+					continue;
+				const size_t curT = co.shell.idx.size() / 3;
+				const int tgtT = std::max( 12, int( std::llround( double( curT ) * scale ) ) );
+				if ( size_t( tgtT ) < curT ) {
+					const auto * cTerrainZ = ( co.cat == 0 ) ? pTerrainZ : nullptr;
+					simplifyShellManifoldQem( co.shell, tgtT, baseVox, 0.0f, &co.qem, cTerrainZ, chunkBoundsXY, nullptr );
+				}
+			}
+		}
+	}
+
 	// Deterministic merge in exact ranked order -> bit-identical cluster IDs & topology!
 	int directHeroClusters = 0;
 	quint64 directHeroInTris = 0, directHeroOutTris = 0;
@@ -10872,11 +10913,93 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		co.shell = ShellMesh{};
 	}
 	std::vector<ClusterOut>().swap( clusterOuts );
+
+	// Wave 242B: LOD32 merged coarse 64x64 quad terrain grid (4,225 verts, 8,192 tris) with finite-difference
+	// vertex normals, packed directly into the same static LOD32 atlas & draw call (kLodhFlagMergedTerrain)!
+	bool mergedTerrain = false;
+	int mergedTerrTris = 0;
+	size_t mergedTerrVertBase = 0;
+	std::vector<Vector3> mergedTerrNormals;
+	if ( isLod32 && terrainZFn ) {
+		constexpr int kGridN = 64;
+		constexpr int kGridV = kGridN + 1; // 65x65 = 4,225 verts
+		const float stepX = chunkSpan / float( kGridN );
+		const float stepY = chunkSpan / float( kGridN );
+		std::vector<float> zGrid( size_t( kGridV ) * size_t( kGridV ), 0.0f );
+		bool anyValidZ = false;
+		for ( int gy = 0; gy < kGridV; gy++ ) {
+			const float wy = chunkOrigin[1] + std::min( float( gy ) * stepY, chunkSpan - 1.0f );
+			for ( int gx = 0; gx < kGridV; gx++ ) {
+				const float wx = chunkOrigin[0] + std::min( float( gx ) * stepX, chunkSpan - 1.0f );
+				float wz = ( waterZ > -1e20f ) ? waterZ : 0.0f;
+				if ( terrainZFn( wx, wy, wz ) )
+					anyValidZ = true;
+				zGrid[size_t( gy ) * size_t( kGridV ) + size_t( gx )] = wz;
+			}
+		}
+		if ( anyValidZ ) {
+			mergedTerrVertBase = combined.pos.size();
+			combined.pos.reserve( mergedTerrVertBase + size_t( kGridV ) * size_t( kGridV ) );
+			vertSelfCluster.reserve( mergedTerrVertBase + size_t( kGridV ) * size_t( kGridV ) );
+			mergedTerrNormals.resize( size_t( kGridV ) * size_t( kGridV ) );
+			for ( int gy = 0; gy < kGridV; gy++ ) {
+				const float wy = chunkOrigin[1] + float( gy ) * stepY;
+				const int ym = std::max( 0, gy - 1 );
+				const int yp = std::min( kGridN, gy + 1 );
+				const float dySpan = std::max( 1.0f, float( yp - ym ) * stepY );
+				for ( int gx = 0; gx < kGridV; gx++ ) {
+					const float wx = chunkOrigin[0] + float( gx ) * stepX;
+					const size_t gi = size_t( gy ) * size_t( kGridV ) + size_t( gx );
+					combined.pos.emplace_back( wx, wy, zGrid[gi] );
+					vertSelfCluster.push_back( -1 );
+					const int xm = std::max( 0, gx - 1 );
+					const int xp = std::min( kGridN, gx + 1 );
+					const float dxSpan = std::max( 1.0f, float( xp - xm ) * stepX );
+					const float dzdx = ( zGrid[size_t( gy ) * size_t( kGridV ) + size_t( xp )] - zGrid[size_t( gy ) * size_t( kGridV ) + size_t( xm )] ) / dxSpan;
+					const float dzdy = ( zGrid[size_t( yp ) * size_t( kGridV ) + size_t( gx )] - zGrid[size_t( ym ) * size_t( kGridV ) + size_t( gx )] ) / dySpan;
+					Vector3 n( -dzdx, -dzdy, 1.0f );
+					if ( n.length() > 1e-6f ) n.normalize();
+					else n = Vector3( 0.0f, 0.0f, 1.0f );
+					mergedTerrNormals[gi] = n;
+				}
+			}
+			const int terrClusterId = activeClusters;
+			combined.idx.reserve( combined.idx.size() + size_t( kGridN ) * size_t( kGridN ) * 6 );
+			for ( int gy = 0; gy < kGridN; gy++ ) {
+				for ( int gx = 0; gx < kGridN; gx++ ) {
+					const unsigned int v00 = unsigned( mergedTerrVertBase + size_t( gy ) * size_t( kGridV ) + size_t( gx ) );
+					const unsigned int v10 = v00 + 1U;
+					const unsigned int v01 = v00 + unsigned( kGridV );
+					const unsigned int v11 = v01 + 1U;
+					combined.idx.push_back( v00 ); combined.idx.push_back( v10 ); combined.idx.push_back( v11 );
+					combined.idx.push_back( v00 ); combined.idx.push_back( v11 ); combined.idx.push_back( v01 );
+					for ( int t = 0; t < 2; t++ ) {
+						triClusterIds.push_back( terrClusterId );
+						triSrcClusterIds.push_back( -2 ); // Sentinel for merged LOD32 terrain
+						triXespKeys.push_back( 0ULL );
+					}
+				}
+			}
+			activeClusterCats.push_back( 1 ); // Rock/Terrain
+			activeClusterUvBoost.push_back( 1.0f );
+			activeClusterHeroProp.push_back( 0 );
+			activeClusterDirect.push_back( 1 );
+			activeClusters++;
+			mergedTerrain = true;
+			mergedTerrTris = kGridN * kGridN * 2;
+		}
+	}
+
 	if ( combined.idx.size() < 3 ) {
 		if ( errOut ) *errOut = QStringLiteral( "chunk remesher produced 0 triangles across all clusters" );
 		return false;
 	}
 	computeNormalsAndBtn( combined );
+	if ( mergedTerrain && mergedTerrVertBase + mergedTerrNormals.size() <= combined.nrm.size() ) {
+		for ( size_t i = 0; i < mergedTerrNormals.size(); i++ )
+			combined.nrm[mergedTerrVertBase + i] = mergedTerrNormals[i];
+	}
+	std::vector<Vector3>().swap( mergedTerrNormals );
 	// Wave 131: capture continuous smooth pre-crease cage normals before unwrap & crease splitting!
 	combined.cageNrm = combined.nrm;
 
@@ -10924,7 +11047,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	constexpr int kNumRungs = int( sizeof( kLadder ) / sizeof( kLadder[0] ) );
 	const int envMaxRes = qEnvironmentVariableIntValue( "WW_HLOD_MAX_RES" );
 	const int minRung = 0;
-	int maxRung = ( tier == 4 ) ? 8 : ( tier == 8 ) ? 7 : ( tier == 16 ) ? 5 : 4;
+	int maxRung = isLod16 ? 7 : isLod32 ? 5 : ( tier == 4 ) ? 8 : ( tier == 8 ) ? 7 : ( tier == 16 ) ? 5 : 4;
 	if ( tier <= 8 && envMaxRes >= 4096 ) maxRung = 8;
 	else if ( tier <= 8 && envMaxRes > 0 && envMaxRes <= 2048 ) maxRung = 6;
 
@@ -11005,16 +11128,134 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const bool wantEmis = emitPbrm || !chunkLights.empty();
 	bakePbrAtlas( combined, bvh, materials, atlasW, atlasH, baseVox, texelWorldSize, bsVer >= 155U,
 		diffPx, nrmX, nrmY, specPx, fo76LPx, fo76RPx, hitPct,
-		emitPbrm, emitPbrm ? &rmaosPx : nullptr, wantEmis ? &emisPx : nullptr,
+		emitPbrm, wantFullPbrmTex ? &rmaosPx : nullptr, wantEmis ? &emisPx : nullptr,
 		wantEmis ? &hasEmis : nullptr, &covMask, &bakeDecalPrio, &bakeBidir, &bakeOnlyHits,
 		chunkLights.empty() ? nullptr : &chunkLights, &bakeLitPx, &bakeLightMs,
-		emitPbrm ? &bentX : nullptr, emitPbrm ? &bentY : nullptr,
+		wantFullPbrmTex ? &bentX : nullptr, wantFullPbrmTex ? &bentY : nullptr,
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
 		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
 		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej, &bakeMatSsaaPx, &macroClassPx,
 		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs, &bakeMissFb,
-		emitPbrm ? &skyVisPx : nullptr, &avgSkyVis );
+		wantFullPbrmTex ? &skyVisPx : nullptr, &avgSkyVis );
 	releaseMaterialTextures( materials, assets );
+
+	// Wave 242B: Shade uncovered LOD32 merged-terrain texels in _bc.dds (+ hero lights in _e.dds) so
+	// terrain areas without source building hits get clean Wasteland terrain shading instead of gray/bleed.
+	if ( mergedTerrain && diffPx.size() == size_t( atlasW ) * size_t( atlasH ) && covMask.size() == diffPx.size() ) {
+		const size_t nCurTris = combined.idx.size() / 3;
+		const bool canEmis = wantEmis && emisPx.size() == diffPx.size() && !chunkLights.empty();
+		std::vector<quint8> terrFilled( diffPx.size(), 0 );
+		std::vector<const HlodBakeLight *> heroLights;
+		if ( canEmis ) {
+			for ( const HlodBakeLight & L : chunkLights )
+				if ( L.intensity > 0.05f && L.radius >= 512.0f )
+					heroLights.push_back( &L );
+		}
+		for ( size_t t = 0; t < nCurTris && t < triSrcClusterIds.size(); t++ ) {
+			if ( triSrcClusterIds[t] != -2 )
+				continue;
+			const unsigned int i0 = combined.idx[t * 3 + 0];
+			const unsigned int i1 = combined.idx[t * 3 + 1];
+			const unsigned int i2 = combined.idx[t * 3 + 2];
+			if ( i0 >= combined.uv.size() || i1 >= combined.uv.size() || i2 >= combined.uv.size() )
+				continue;
+			const float x0 = combined.uv[i0][0] * float( atlasW ), y0 = combined.uv[i0][1] * float( atlasH );
+			const float x1 = combined.uv[i1][0] * float( atlasW ), y1 = combined.uv[i1][1] * float( atlasH );
+			const float x2 = combined.uv[i2][0] * float( atlasW ), y2 = combined.uv[i2][1] * float( atlasH );
+			const float area = ( x1 - x0 ) * ( y2 - y0 ) - ( y1 - y0 ) * ( x2 - x0 );
+			if ( std::fabs( area ) < 1e-6f )
+				continue;
+			const float invA = 1.0f / area;
+			const int minX = qBound( 0, int( std::floor( std::min( x0, std::min( x1, x2 ) ) ) ), atlasW - 1 );
+			const int maxX = qBound( 0, int( std::ceil( std::max( x0, std::max( x1, x2 ) ) ) ), atlasW - 1 );
+			const int minY = qBound( 0, int( std::floor( std::min( y0, std::min( y1, y2 ) ) ) ), atlasH - 1 );
+			const int maxY = qBound( 0, int( std::ceil( std::max( y0, std::max( y1, y2 ) ) ) ), atlasH - 1 );
+			for ( int py = minY; py <= maxY; py++ ) {
+				const float fy = float( py ) + 0.5f;
+				for ( int px = minX; px <= maxX; px++ ) {
+					const float fx = float( px ) + 0.5f;
+					const float w0 = ( ( x1 - fx ) * ( y2 - fy ) - ( y1 - fy ) * ( x2 - fx ) ) * invA;
+					const float w1 = ( ( x2 - fx ) * ( y0 - fy ) - ( y2 - fy ) * ( x0 - fx ) ) * invA;
+					const float w2 = 1.0f - w0 - w1;
+					if ( w0 < -0.02f || w1 < -0.02f || w2 < -0.02f )
+						continue;
+					const size_t idx = size_t( py ) * size_t( atlasW ) + size_t( px );
+					if ( covMask[idx] )
+						continue;
+					const Vector3 P = combined.pos[i0] * w0 + combined.pos[i1] * w1 + combined.pos[i2] * w2;
+					Vector3 N = combined.nrm[i0] * w0 + combined.nrm[i1] * w1 + combined.nrm[i2] * w2;
+					if ( N.length() > 1e-6f ) N.normalize(); else N = Vector3( 0, 0, 1 );
+					const float slope = qBound( 0.0f, ( 0.90f - N[2] ) * 4.0f, 1.0f );
+					const float macroVar = 0.92f + 0.08f * std::sin( P[0] * 0.00037f ) * std::cos( P[1] * 0.00041f );
+					float tr = ( 0.36f * ( 1.0f - slope ) + 0.34f * slope ) * macroVar;
+					float tg = ( 0.34f * ( 1.0f - slope ) + 0.32f * slope ) * macroVar;
+					float tb = ( 0.27f * ( 1.0f - slope ) + 0.30f * slope ) * macroVar;
+					if ( waterZ > -1e20f && P[2] < waterZ + 128.0f ) {
+						const float shore = qBound( 0.0f, ( waterZ + 128.0f - P[2] ) / 192.0f, 1.0f );
+						tr = tr * ( 1.0f - 0.20f * shore );
+						tg = tg * ( 1.0f - 0.16f * shore );
+						tb = tb * ( 1.0f - 0.12f * shore );
+					}
+					const quint8 cr = quint8( qBound( 0, int( tr * 255.0f + 0.5f ), 255 ) );
+					const quint8 cg = quint8( qBound( 0, int( tg * 255.0f + 0.5f ), 255 ) );
+					const quint8 cb = quint8( qBound( 0, int( tb * 255.0f + 0.5f ), 255 ) );
+					diffPx[idx] = 0xFF000000U | ( quint32( cr ) << 16 ) | ( quint32( cg ) << 8 ) | quint32( cb );
+					covMask[idx] = 1;
+					terrFilled[idx] = 1;
+					if ( !heroLights.empty() ) {
+						float lR = 0.0f, lG = 0.0f, lB = 0.0f;
+						for ( const HlodBakeLight * lp : heroLights ) {
+							const float dx = lp->x - P[0], dy = lp->y - P[1], dz = lp->z - P[2];
+							const float d2 = dx * dx + dy * dy + dz * dz;
+							if ( d2 >= lp->radius * lp->radius || d2 < 1.0f )
+								continue;
+							const float d = std::sqrt( d2 );
+							const float ndotl = ( dx * N[0] + dy * N[1] + dz * N[2] ) / d;
+							if ( ndotl <= 0.05f )
+								continue;
+							const float uL = d / lp->radius;
+							const float fL = 1.0f - uL * uL;
+							const float att = fL * fL * ndotl * std::min( lp->intensity, 4.0f ) * 0.85f;
+							lR += tr * lp->r * att;
+							lG += tg * lp->g * att;
+							lB += tb * lp->b * att;
+						}
+						if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
+							const quint8 eR = quint8( qBound( 0, int( std::sqrt( qBound( 0.0f, lR * 0.25f, 1.0f ) ) * 255.0f + 0.5f ), 255 ) );
+							const quint8 eG = quint8( qBound( 0, int( std::sqrt( qBound( 0.0f, lG * 0.25f, 1.0f ) ) * 255.0f + 0.5f ), 255 ) );
+							const quint8 eB = quint8( qBound( 0, int( std::sqrt( qBound( 0.0f, lB * 0.25f, 1.0f ) ) * 255.0f + 0.5f ), 255 ) );
+							if ( eR > 2 || eG > 2 || eB > 2 )
+								hasEmis = true;
+							emisPx[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+						}
+					}
+				}
+			}
+		}
+		// 2-pass gutter dilation around newly filled terrain chart border into uncovered pixels
+		for ( int pass = 0; pass < 2; pass++ ) {
+			std::vector<quint8> nextTf = terrFilled;
+			for ( int y = 0; y < atlasH; y++ ) {
+				for ( int x = 0; x < atlasW; x++ ) {
+					const size_t i = size_t( y ) * size_t( atlasW ) + size_t( x );
+					if ( covMask[i] || terrFilled[i] )
+						continue;
+					static constexpr int kOff[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+					for ( const auto & o : kOff ) {
+						const int sx = x + o[0], sy = y + o[1];
+						if ( sx < 0 || sx >= atlasW || sy < 0 || sy >= atlasH ) continue;
+						const size_t j = size_t( sy ) * size_t( atlasW ) + size_t( sx );
+						if ( terrFilled[j] ) {
+							diffPx[i] = diffPx[j];
+							nextTf[i] = 1;
+							break;
+						}
+					}
+				}
+			}
+			terrFilled.swap( nextTf );
+		}
+	}
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
 
 	// Wave 148: Shared-UV Prototype Instance Stamping — stamp N-1 extra instances for every repeated Prop/Rock
@@ -11211,13 +11452,70 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			}
 		}
 	}
+	// Wave 242B: Per-vertex RT-core AO & Sky Visibility for LOD16 and LOD32 (replaces _rmaos.dds + _v.dds!).
+	// Runs on the exact final vertex array right before vkScene.reset() so 8-bit AO goes into lv.ao and
+	// 5-bit SkyVis goes into lv.pad[0] bits 3..7 (with bit 2 = 0, distinct from repeated-prop isProto).
+	std::vector<quint8> lodFarVertSkyVis;
+	int lodFarVtxAoSkyCount = 0;
+	if ( ( isLod16 || isLod32 ) && vkScene && !combined.pos.empty() ) {
+		const size_t nvFar = combined.pos.size();
+		if ( combined.ao.size() < nvFar )
+			combined.ao.resize( nvFar, 1.0f );
+		lodFarVertSkyVis.assign( nvFar, 255 );
+		std::vector<HlodVkTexelIn> vIn;
+		std::vector<size_t> vIdx;
+		vIn.reserve( nvFar );
+		vIdx.reserve( nvFar );
+		for ( size_t v = 0; v < nvFar; v++ ) {
+			if ( v < vertIsSharedProto.size() && vertIsSharedProto[v] ) {
+				lodFarVertSkyVis[v] = ( v < protoVertSkyVis.size() ) ? protoVertSkyVis[v] : 255;
+				lodFarVtxAoSkyCount++;
+				continue;
+			}
+			HlodVkTexelIn tin{};
+			const Vector3 n = ( v < combined.nrm.size() ) ? combined.nrm[v] : Vector3( 0, 0, 1 );
+			const Vector3 b = ( v < combined.bitan.size() ) ? combined.bitan[v] : Vector3( 1, 0, 0 );
+			const Vector3 t = ( v < combined.tang.size() ) ? combined.tang[v] : Vector3( 0, 1, 0 );
+			tin.pc[0] = combined.pos[v][0] + n[0] * 6.0f;
+			tin.pc[1] = combined.pos[v][1] + n[1] * 6.0f;
+			tin.pc[2] = combined.pos[v][2] + n[2] * 6.0f + 4.0f;
+			tin.wantCl = -1;
+			tin.nc[0] = n[0]; tin.nc[1] = n[1]; tin.nc[2] = n[2];
+			tin.pxPy = quint32( v & 0xFFFFu ) | ( quint32( ( v >> 16 ) & 0xFFFFu ) << 16 );
+			tin.bren[0] = b[0]; tin.bren[1] = b[1]; tin.bren[2] = b[2];
+			tin.isSharedP = 0;
+			tin.tren[0] = t[0]; tin.tren[1] = t[1]; tin.tren[2] = t[2];
+			tin.srcAo = 1.0f;
+			tin.alb[0] = 1.0f; tin.alb[1] = 1.0f; tin.alb[2] = 1.0f;
+			vIn.push_back( tin );
+			vIdx.push_back( v );
+		}
+		if ( !vIn.empty() ) {
+			std::vector<HlodVkTexelOut> vOut( vIn.size() );
+			if ( hlodVkBakeBentAoAndLights( vkScene.get(), vIn.data(), int( vIn.size() ),
+				nullptr, 0, vOut.data() ) )
+			{
+				for ( size_t k = 0; k < vIn.size(); k++ ) {
+					const size_t v = vIdx[k];
+					const HlodVkTexelOut & to = vOut[k];
+					combined.ao[v] = qBound( 0.20f, 0.20f + 0.80f * to.aoMacro, 1.0f );
+					const float nz = ( v < combined.nrm.size() ) ? combined.nrm[v][2] : 1.0f;
+					const float minSv = ( nz > 0.2f ) ? 0.25f : 0.0f;
+					const float svClamped = qBound( minSv, to.skyVis, 1.0f );
+					lodFarVertSkyVis[v] = quint8( qBound( 0, int( svClamped * 255.0f + 0.5f ), 255 ) );
+					lodFarVtxAoSkyCount++;
+				}
+			}
+		}
+	}
+
 	// Wave 235: Shared 2D 512x512 Far Lightmap (_le.dds) for .BTR/.lodl terrain & .lodi tree impostors
 	// Baked on RT-core GPU right before vkScene.reset(), using exact .BTR UV orientation (u=W->E, v=N->S, row 0 = North)!
 	constexpr int kTerrLmapRes = 512;
 	std::vector<quint32> terrLmapPx;
 	quint64 terrLmapLitPx = 0;
 	qint64 terrLmapMs = 0;
-	if ( vkScene && terrainZFn && !chunkLights.empty() && emitPbrm ) {
+	if ( vkScene && terrainZFn && !chunkLights.empty() && wantFullPbrmTex ) {
 		QElapsedTimer tTerrLm;
 		tTerrLm.start();
 		const float terrSpan = float( std::max( 1, dim ) ) * 4096.0f;
@@ -11459,7 +11757,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	const QString vPath = atlasBaseOut + QStringLiteral( "_v.dds" );
 	const QString sPath = atlasBaseOut + QStringLiteral( "_s.dds" );
 	const QString rmaosPath = atlasBaseOut + QStringLiteral( "_rmaos.dds" );
-	const bool useBc7BaseColor = ( tier <= 8 && emitPbrm );
+	const bool useBc7BaseColor = emitPbrm;
 	qint64 bc7TotalMs = 0;
 	bool usedVkBc7 = false;
 	if ( useBc7BaseColor ) {
@@ -11475,7 +11773,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	}
 	std::vector<std::vector<float>> toksvigSig2Mips;
 	int skyVisW = 0, skyVisH = 0;
-	if ( emitPbrm ) {
+	if ( wantFullPbrmTex ) {
 		// Wave 141A + 158B (#9): Unified .pbrm v6 BC7 _n.dds (RG = Surface Normal, BA = Bent Normal) with paired 3D normal mip renormalization & Toksvig sig2 pyramid!
 		const size_t nPix = size_t( atlasW ) * size_t( atlasH );
 		std::vector<quint32> normRgba( nPix );
@@ -11529,7 +11827,51 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( vPath );
 			return false;
 		}
-	} else {
+	} else if ( isLod16 ) {
+		// Wave 242B: LOD16 downsamples _n.dds 2x (e.g. 2048x1024) as plain tangent-space BC5_UNORM (no Bent Normals, no _v.dds).
+		const int nW = std::max( 1, atlasW / 2 );
+		const int nH = std::max( 1, atlasH / 2 );
+		std::vector<quint8> nrmXHalf( size_t( nW ) * size_t( nH ), 128 );
+		std::vector<quint8> nrmYHalf( size_t( nW ) * size_t( nH ), 128 );
+		std::vector<quint8> nCovHalf( size_t( nW ) * size_t( nH ), 0 );
+		for ( int y = 0; y < nH; y++ ) {
+			for ( int x = 0; x < nW; x++ ) {
+				float sxC = 0.0f, syC = 0.0f, szC = 0.0f;
+				float sxA = 0.0f, syA = 0.0f, szA = 0.0f;
+				int nCov = 0;
+				for ( int dy = 0; dy < 2; dy++ ) {
+					const int py = std::min( atlasH - 1, y * 2 + dy );
+					for ( int dx = 0; dx < 2; dx++ ) {
+						const int px = std::min( atlasW - 1, x * 2 + dx );
+						const size_t si = size_t( py ) * size_t( atlasW ) + size_t( px );
+						const float fx = float( nrmX[si] ) * ( 2.0f / 255.0f ) - 1.0f;
+						const float fy = float( nrmY[si] ) * ( 2.0f / 255.0f ) - 1.0f;
+						const float fz = std::sqrt( std::max( 0.0f, 1.0f - fx * fx - fy * fy ) );
+						sxA += fx; syA += fy; szA += fz;
+						if ( covMask[si] ) {
+							sxC += fx; syC += fy; szC += fz;
+							nCov++;
+						}
+					}
+				}
+				const float rx = ( nCov > 0 ) ? sxC : sxA;
+				const float ry = ( nCov > 0 ) ? syC : syA;
+				const float rz = ( nCov > 0 ) ? szC : szA;
+				const float rLen = std::sqrt( rx * rx + ry * ry + rz * rz );
+				const float unx = ( rLen > 1e-6f ) ? ( rx / rLen ) : 0.0f;
+				const float uny = ( rLen > 1e-6f ) ? ( ry / rLen ) : 0.0f;
+				const size_t di = size_t( y ) * size_t( nW ) + size_t( x );
+				nrmXHalf[di] = quint8( qBound( 0, int( ( unx * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+				nrmYHalf[di] = quint8( qBound( 0, int( ( uny * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+				if ( nCov > 0 )
+					nCovHalf[di] = 1;
+			}
+		}
+		if ( !writeDdsBc5( nPath, nW, nH, nrmXHalf, nrmYHalf, false, &nCovHalf ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
+			return false;
+		}
+	} else if ( !isLod32 ) {
 		if ( !writeDdsBc5( nPath, atlasW, atlasH, nrmX, nrmY, bsVer >= 155U, &covMask ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
 			return false;
@@ -11605,7 +11947,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 	}
 	// Wave 235: Write shared 512x512 terrain lightmap (_le.dds) only when any pixel has R|G|B > 2
-	if ( emitPbrm && terrLmapLitPx > 0 && !terrLmapPx.empty() ) {
+	if ( wantFullPbrmTex && terrLmapLitPx > 0 && !terrLmapPx.empty() ) {
 		QElapsedTimer tLeBc7;
 		tLeBc7.start();
 		const QString lePath = atlasBaseOut + QStringLiteral( "_le.dds" );
@@ -11619,10 +11961,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	QString pbrmMatRef;
 	bool pbrmValid = false;
 	if ( emitPbrm ) {
-		// Wave 146 + 158B (#9): True BC7_UNORM (DXGI 98) _rmaos.dds with per-mip Toksvig/LEAN roughness folded from _n.dds!
-		if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7, nullptr, &toksvigSig2Mips ) ) {
-			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( rmaosPath );
-			return false;
+		if ( wantFullPbrmTex ) {
+			// Wave 146 + 158B (#9): True BC7_UNORM (DXGI 98) _rmaos.dds with per-mip Toksvig/LEAN roughness folded from _n.dds!
+			if ( !writeDdsBc7( rmaosPath, atlasW, atlasH, rmaosPx, &covMask, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7, nullptr, &toksvigSig2Mips ) ) {
+				if ( errOut ) *errOut = QString( "failed to write %1" ).arg( rmaosPath );
+				return false;
+			}
 		}
 		std::vector<std::vector<float>>().swap( toksvigSig2Mips );
 		const QString normA = QDir::cleanPath( atlasBaseOut );
@@ -11633,8 +11977,11 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			: ( ( tIdx >= 0 )
 				? ( normA.left( tIdx ) + QStringLiteral( "/materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) )
 				: ( QFileInfo( normA ).absolutePath() + QStringLiteral( "/../materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) ) );
-		if ( !writePbrmV6( pbrmOutPath, nifTexRef( dPath ), nifTexRef( nPath ), nifTexRef( rmaosPath ),
-			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid, nifTexRef( vPath ) ) )
+		const QString pbrmNormRef = isLod32 ? QString() : nifTexRef( nPath );
+		const QString pbrmRmaosRef = wantFullPbrmTex ? nifTexRef( rmaosPath ) : QString();
+		const QString pbrmSkyVisRef = wantFullPbrmTex ? nifTexRef( vPath ) : QString();
+		if ( !writePbrmV6( pbrmOutPath, nifTexRef( dPath ), pbrmNormRef, pbrmRmaosRef,
+			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid, pbrmSkyVisRef ) )
 		{
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( pbrmOutPath );
 			return false;
@@ -11653,27 +12000,29 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		lodhData.cx = std::int32_t( lodhCx );
 		lodhData.cy = std::int32_t( lodhCy );
 		lodhData.flags = ( hasEmis ? kLodhFlagHasEmissive : 0u )
-			| ( emitPbrm ? ( kLodhFlagHasPbrm | kLodhFlagHasSkyVis ) : 0u );
+			| ( emitPbrm ? kLodhFlagHasPbrm : 0u )
+			| ( wantFullPbrmTex ? kLodhFlagHasSkyVis : 0u )
+			| ( mergedTerrain ? kLodhFlagMergedTerrain : 0u );
 		lodhData.chunkOrigin[0] = chunkOrigin[0];
 		lodhData.chunkOrigin[1] = chunkOrigin[1];
 		lodhData.chunkOrigin[2] = chunkOrigin[2];
 		lodhData.worldEdid = lodhWorldEdid;
 		lodhData.diffPath = nifTexRef( dPath );
-		lodhData.nrmPath = nifTexRef( nPath );
-		lodhData.rmaosPath = emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath );
+		lodhData.nrmPath = isLod32 ? QString() : nifTexRef( nPath );
+		lodhData.rmaosPath = ( isLod16 || isLod32 ) ? QString() : ( emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath ) );
 		lodhData.emisPath = hasEmis ? nifTexRef( emisPath ) : QString();
 		lodhData.pbrmPath = emitPbrm ? pbrmMatRef : QString();
-		lodhData.skyVisPath = emitPbrm ? nifTexRef( vPath ) : QString();
+		lodhData.skyVisPath = wantFullPbrmTex ? nifTexRef( vPath ) : QString();
 
 		const size_t nv = combined.pos.size();
-		// Wave 158: Track per-vertex cluster category so rock clusters always get macro class 3
+		// Wave 158: Track per-vertex cluster category so rock/terrain clusters always get macro class 3
 		std::vector<quint8> vertIsRock( nv, 0 );
 		{
 			const size_t nCurTris = combined.idx.size() / 3;
 			if ( triSrcClusterIds.size() == nCurTris ) {
 				for ( size_t t = 0; t < nCurTris; t++ ) {
 					const int cl = triSrcClusterIds[t];
-					if ( cl >= 0 && size_t( cl ) < rankedCats.size() && rankedCats[size_t( cl )] == 1 ) {
+					if ( cl == -2 || ( cl >= 0 && size_t( cl ) < rankedCats.size() && rankedCats[size_t( cl )] == 1 ) ) {
 						for ( int k = 0; k < 3; k++ ) {
 							const unsigned int vi = combined.idx[t * 3 + size_t( k )];
 							if ( vi < nv ) vertIsRock[vi] = 1;
@@ -11728,6 +12077,13 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				const quint16 rgb565 = ( v < protoVertRgb565.size() ) ? protoVertRgb565[v] : 0U;
 				lv.pad[1] = std::uint8_t( rgb565 & 0xFFU );
 				lv.pad[2] = std::uint8_t( ( rgb565 >> 8 ) & 0xFFU );
+			} else if ( isLod16 || isLod32 ) {
+				// Wave 242B: LOD16/LOD32 pack 5-bit RT-core SkyVis into pad[0] bits 3..7 with bit 2 = 0 (distinct from isProto)!
+				const std::uint8_t sv8 = ( v < lodFarVertSkyVis.size() ) ? lodFarVertSkyVis[v] : 255U;
+				const std::uint8_t sv5 = std::uint8_t( ( sv8 * 31U + 127U ) / 255U );
+				lv.pad[0] = std::uint8_t( ( macroCls & 3U ) | ( ( sv5 & 31U ) << 3 ) );
+				lv.pad[1] = sv8;
+				lv.pad[2] = 0U;
 			} else {
 				lv.pad[0] = std::uint8_t( macroCls & 3U );
 				if ( skyVisPx.size() == size_t( atlasW ) * size_t( atlasH ) ) {
@@ -11810,9 +12166,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			const float maxX = chunkOrigin[0] + float( std::max( 1, dim ) ) * 4096.0f;
 			const float minY = chunkOrigin[1];
 			const float maxY = chunkOrigin[1] + float( std::max( 1, dim ) ) * 4096.0f;
+			const float minDotRadius = isLod32 ? 512.0f : isLod16 ? 192.0f : 64.0f;
 			lodhData.lightDots.reserve( chunkLights.size() );
 			for ( const HlodBakeLight & L : chunkLights ) {
-				if ( !( L.intensity > 0.05f && L.radius >= 64.0f ) )
+				if ( !( L.intensity > 0.05f && L.radius >= minDotRadius ) )
 					continue;
 				if ( L.x < minX || L.x >= maxX || L.y < minY || L.y >= maxY )
 					continue;
@@ -11943,6 +12300,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				.arg( terrLmapLitPx ).arg( terrLmapMs );
 		if ( isLodh )
 			*reportOut += QString( " w237_lightdots(count=%1)" ).arg( lodhLightDotCount );
+		if ( isLod16 )
+			*reportOut += QString( " w242_lod16(bc5_n=1 vtx_ao_sky=%1 dots=%2)" )
+				.arg( lodFarVtxAoSkyCount ).arg( lodhLightDotCount );
+		if ( isLod32 )
+			*reportOut += QString( " w242_lod32(merged_terr_tris=%1 vtx_ao_sky=%2 dots=%3)" )
+				.arg( mergedTerrTris ).arg( lodFarVtxAoSkyCount ).arg( lodhLightDotCount );
 		if ( w121Probe ) {
 			auto trip = [&]( const quint64 * v ) { return QString( "%1/%2/%3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
 			*reportOut += QString( " w121_probe(open=%1 tris(a/r/p)=%2 est25=%3 est50=%4 est100=%5 regions=%6/%7/%8 dev_only(est25=%9 est50=%10 est100=%11 regions=%12/%13/%14) %15ms)" )

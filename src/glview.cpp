@@ -4775,6 +4775,20 @@ void GLView::paintGL()
 				}
 			}
 		}
+		// Wave 243A: Re-sync GlobalUniforms sun direction/color/ambient after wantRtSuite updates lookdev hour/weather/mode
+		if ( wwLookdevActive() && scene->hasOption( Scene::DoLighting ) && !scene->hasVisMode( Scene::VisSilhouette ) ) {
+			float ld[3];
+			float dif[4] = { globalUbo.lightSourceDiffuse[0][0], globalUbo.lightSourceDiffuse[0][1],
+				globalUbo.lightSourceDiffuse[0][2], globalUbo.lightSourceDiffuse[0][3] };
+			float amb[4] = { globalUbo.lightSourceAmbient[0], globalUbo.lightSourceAmbient[1],
+				globalUbo.lightSourceAmbient[2], globalUbo.lightSourceAmbient[3] };
+			wwLookdevLight( ld, dif, amb );
+			globalUbo.lightSourcePosition[0] = globalUbo.viewMatrix[0] * ld[0];
+			globalUbo.lightSourcePosition[0] += globalUbo.viewMatrix[1] * ld[1];
+			globalUbo.lightSourcePosition[0] += globalUbo.viewMatrix[2] * ld[2];
+			globalUbo.lightSourceDiffuse[0] = FloatVector4( dif[0], dif[1], dif[2], dif[3] );
+			globalUbo.lightSourceAmbient = FloatVector4( amb[0], amb[1], amb[2], amb[3] );
+		}
 		{
 			int vw = 0, vh = 0;
 			WwVkPresent::viewSize( vw, vh );

@@ -108,7 +108,10 @@ struct WwVkCellFrameGlobals
 	bool ussOn = false;
 	bool ussCsmOn = false;
 	bool ussContactOn = false;
+	float ussContactInvSize[2] = { 0.0f, 0.0f };
 	bool ussCloudOn = false;
+	float ussCloudFromView[16] = {};
+	float ussCloudFar[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
 	bool cellAoOn = false;
 	bool cellSsgiOn = false;
 	bool cellSsrOn = false;
