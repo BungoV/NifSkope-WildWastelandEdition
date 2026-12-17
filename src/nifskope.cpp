@@ -1752,16 +1752,21 @@ NifSkope::NifSkope( bool background )
 			}
 			const bool nameVis = ( nameCol < hdr->count() && !view->isColumnHidden( nameCol ) );
 			if ( !nameVis ) {
-				hdr->resizeSection( blockCol, avail );
+				hdr->setSectionResizeMode( blockCol, QHeaderView::Stretch );
 			} else if ( vw < 240 || hdr->length() > vw ) {
+				hdr->setSectionResizeMode( blockCol, QHeaderView::Interactive );
+				hdr->setSectionResizeMode( nameCol, QHeaderView::Stretch );
 				const int blockW = qMax( 72, ( avail * 65 ) / 100 );
-				const int nameW = qMax( 40, avail - blockW );
 				hdr->resizeSection( blockCol, blockW );
-				hdr->resizeSection( nameCol, nameW );
-			} else if ( hdr->length() < vw ) {
+				// Name column uses QHeaderView::Stretch so Block + Name + Vis always fills 100% width
+				(void)blockW;
+				(void)avail;
+			} else {
 				// Wave 187: a WIDER panel left the slack empty right of Vis (Fixed, so no stretch last section)
 				// while names were cut ("CharacterB...") -- the slack goes to Name, Vis stays at the right edge.
-				hdr->resizeSection( nameCol, qMax( 40, avail - hdr->sectionSize( blockCol ) ) );
+				// Wave 205: Stretch mode on Name keeps Vis pinned to the right edge on both dock resize and column drag
+				hdr->setSectionResizeMode( blockCol, QHeaderView::Interactive );
+				hdr->setSectionResizeMode( nameCol, QHeaderView::Stretch );
 			}
 		}
 		bool eventFilter( QObject * obj, QEvent * ev ) override {

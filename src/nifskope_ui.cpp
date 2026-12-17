@@ -30730,6 +30730,27 @@ void NifSkope::restoreUi()
 							" padding: 0px; margin: 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
 							"QToolButton#qt_toolbar_ext_button:hover { background: %2; }" )
 							.arg( wwSkinColor( "textBright" ), wwSkinColor( "bgInput" ) ) );
+						// Wave 205: QToolBarLayout snaps qt_toolbar_ext_button back to tb->width() - ext->width()
+						// on every relayout; keep it permanently inset 4px from the right border on Move/Resize/Show.
+						if ( !btn->property( "wwExtInsetGuard" ).toBool() ) {
+							btn->setProperty( "wwExtInsetGuard", true );
+							class ExtInsetFilter final : public QObject {
+							public:
+								QPointer<QToolBar> tb;
+								QPointer<QToolButton> ext;
+								ExtInsetFilter( QToolBar * bar, QToolButton * b ) : QObject( b ), tb( bar ), ext( b ) {}
+								bool eventFilter( QObject * obj, QEvent * ev ) override {
+									if ( obj == ext && tb && ( ev->type() == QEvent::Move || ev->type() == QEvent::Resize || ev->type() == QEvent::Show ) ) {
+										const int wantX = qMax( 0, tb->width() - ext->width() - 4 );
+										const int wantY = ( tb->height() - ext->height() ) / 2;
+										if ( ext->x() != wantX || ext->y() != wantY )
+											ext->move( wantX, wantY );
+									}
+									return false;
+								}
+							};
+							btn->installEventFilter( new ExtInsetFilter( tb, btn ) );
+						}
 						continue;
 					}
 					btn->setFixedHeight( 18 );
