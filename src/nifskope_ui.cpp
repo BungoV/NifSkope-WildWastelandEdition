@@ -365,7 +365,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setFixedHeight( 28 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 7, 4, 7, 4 );
+	lay->setContentsMargins( 7, 6, 7, 2 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -955,6 +955,8 @@ QString wwBoxedButtonQss( const QString & padding )
 		"QToolButton:hover { background: %3; color: %4; }"
 		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
 		"QToolButton:checked { background: %6; border-color: %7; color: %4; }"
+		"QToolButton[menuOpen=\"true\"] { background: #25272b; border: 1px solid %3; border-bottom: 1px solid #25272b;"
+		" border-top-left-radius: 5px; border-top-right-radius: 5px; border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; color: %4; }"
 		"QToolButton:disabled { background: transparent; border-color: transparent; color: %8; }"
 		"QToolButton::menu-indicator { subcontrol-position: right center;"
 		" subcontrol-origin: padding; }" )
@@ -31031,6 +31033,8 @@ void NifSkope::restoreUi()
 		"QToolButton:hover { background: %2; border-color: %3; color: %4; }"
 		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
 		"QToolButton:checked { background: %6; border-color: %7; color: %4; }"
+		"QToolButton[menuOpen=\"true\"] { background: #25272b; border: 1px solid %3; border-bottom: 1px solid #25272b;"
+		" border-top-left-radius: 5px; border-top-right-radius: 5px; border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; color: %4; }"
 		"QToolButton:disabled { background: transparent; border-color: transparent; color: %8; }"
 		"QToolButton[animEmpty=\"true\"] { color: %9; }"
 		"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 8px; }" )
@@ -31068,6 +31072,54 @@ void NifSkope::restoreUi()
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					btn->setFixedHeight( 22 );
 					btn->setStyleSheet( titleToolBtnQss );
+					if ( QMenu * m = btn->menu(); m && !m->property( "wwSeamlessWeld" ).toBool() ) {
+						m->setProperty( "wwSeamlessWeld", true );
+						m->setProperty( "barMenu", true );
+						m->setWindowFlags( m->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
+						m->setAttribute( Qt::WA_TranslucentBackground, true );
+						auto * bridge = new QWidget( m );
+						bridge->setObjectName( QStringLiteral( "MenuWeldBridge" ) );
+						bridge->setAttribute( Qt::WA_TransparentForMouseEvents, true );
+						bridge->setStyleSheet( QStringLiteral( "background: %1; border: none;" ).arg( wwSkinColor( "bgMenu" ) ) );
+						bridge->hide();
+						connect( m, &QMenu::aboutToShow, btn, [btn, m, bridge]() {
+							btn->setProperty( "menuOpen", true );
+							btn->style()->unpolish( btn );
+							btn->style()->polish( btn );
+							btn->update();
+							bridge->setGeometry( 1, 0, qMax( 1, btn->width() - 2 ), 1 );
+							bridge->show();
+							bridge->raise();
+						} );
+						connect( m, &QMenu::aboutToHide, btn, [btn, bridge]() {
+							btn->setProperty( "menuOpen", false );
+							btn->style()->unpolish( btn );
+							btn->style()->polish( btn );
+							btn->update();
+							bridge->hide();
+						} );
+						class MenuWeldPosFilter final : public QObject {
+						public:
+							QPointer<QToolButton> btn;
+							QPointer<QMenu> menu;
+							QPointer<QWidget> bridge;
+							MenuWeldPosFilter( QToolButton * b, QMenu * m, QWidget * br )
+								: QObject( m ), btn( b ), menu( m ), bridge( br ) {}
+							bool eventFilter( QObject * obj, QEvent * ev ) override {
+								if ( obj == menu && ev->type() == QEvent::Show && btn && menu ) {
+									const QPoint want = btn->mapToGlobal( QPoint( 0, btn->height() - 1 ) );
+									if ( menu->pos() != want )
+										menu->move( want );
+									if ( bridge ) {
+										bridge->setGeometry( 1, 0, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
+										bridge->raise();
+									}
+								}
+								return false;
+							}
+						};
+						m->installEventFilter( new MenuWeldPosFilter( btn, m, bridge ) );
+					}
 				}
 				if ( tbRow->indexOf( tb ) < 0 )
 					tbRow->insertWidget( insertIdx++, tb, 0, Qt::AlignVCenter );
@@ -31585,6 +31637,8 @@ void NifSkope::buildCustomTitleBar()
 		for ( QAction * act : ui->menubar->actions() ) {
 			if ( QMenu * m = act ? act->menu() : nullptr ) {
 				m->setProperty( "barMenu", true );
+				m->setWindowFlags( m->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
+				m->setAttribute( Qt::WA_TranslucentBackground, true );
 				// Strip Qt '&' mnemonics so Fusion style never draws permanent underscores on File/View/Help
 				const QString clean = m->title().remove( QLatin1Char( '&' ) );
 				if ( clean != m->title() )
