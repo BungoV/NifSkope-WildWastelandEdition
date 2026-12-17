@@ -234,18 +234,21 @@ QLabel#PbrDockTitleLabel {
 }
 QToolButton#PbrDockCloseBtn {
     background: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 3px;
-    color: transparent;
+    padding: 0px;
     min-width: 18px;
     max-width: 18px;
     min-height: 18px;
     max-height: 18px;
-    padding: 0px;
 }
-QWidget#PbrDockTitle:hover QToolButton#PbrDockCloseBtn { color: ${textMuted}; }
-QToolButton#PbrDockCloseBtn:hover { background: ${bgToolHover}; color: ${textBright}; }
-QToolButton#PbrDockCloseBtn:pressed { background: ${bgToolDown}; }
+QToolButton#PbrDockCloseBtn:hover {
+    background: #3a3d43;
+    border-color: #555a64;
+}
+QToolButton#PbrDockCloseBtn:pressed {
+    background: #484c54;
+}
 QMainWindow::separator { background: ${splitter}; width: 3px; height: 3px; }
 QMainWindow::separator:vertical:hover { background: ${splitterHover}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
 QMainWindow::separator:vertical:pressed { background: ${splitterPressed}; border-left: 1px solid ${splitter}; border-right: 1px solid ${splitter}; margin-top: 5px; margin-bottom: 5px; }
@@ -285,10 +288,10 @@ QFrame#PreviewViewportPanel[wwHovered="true"], QWidget#LeftColumnHost[wwHovered=
     border-color: ${borderHover};
 }
 QFrame#ViewportCanvasFrame {
-    background: #1a1a1d;
+    background: #2b2d31;
     border: 1px solid ${borderPanel};
     border-radius: 4px;
-    padding: 2px;
+    padding: 1px;
 }
 QFrame#PreviewPanel { background: transparent; border: none; }
 QFrame#Card {

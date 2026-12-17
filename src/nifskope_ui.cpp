@@ -372,11 +372,24 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	if ( dock->features() & QDockWidget::DockWidgetClosable ) {
 		auto * closeBtn = new QToolButton( bar );
 		closeBtn->setObjectName( QStringLiteral( "PbrDockCloseBtn" ) );
-		closeBtn->setText( QStringLiteral( "\u00D7" ) );
+		closeBtn->setAutoRaise( true );
+		closeBtn->setFixedSize( 18, 18 );
 		closeBtn->setFocusPolicy( Qt::NoFocus );
-		closeBtn->setToolTip( QObject::tr( "Close panel" ) );
+		closeBtn->setToolTip( QObject::tr( "Close %1" ).arg( dock->windowTitle() ) );
+		{
+			QPixmap pm( 20, 20 );
+			pm.setDevicePixelRatio( 2.0 );
+			pm.fill( Qt::transparent );
+			QPainter p( &pm );
+			p.setRenderHint( QPainter::Antialiasing, true );
+			p.setPen( QPen( QColor( 0xb0, 0xb5, 0xbd ), 1.3, Qt::SolidLine, Qt::RoundCap ) );
+			p.drawLine( QPointF( 2.5, 2.5 ), QPointF( 7.5, 7.5 ) );
+			p.drawLine( QPointF( 7.5, 2.5 ), QPointF( 2.5, 7.5 ) );
+			closeBtn->setIcon( QIcon( pm ) );
+			closeBtn->setIconSize( QSize( 10, 10 ) );
+		}
 		QObject::connect( closeBtn, &QToolButton::clicked, dock, &QWidget::close );
-		lay->addWidget( closeBtn, 0 );
+		lay->addWidget( closeBtn, 0, Qt::AlignVCenter );
 	}
 
 	QObject::connect( dock, &QDockWidget::windowTitleChanged, lbl, &QLabel::setText );
@@ -24213,10 +24226,10 @@ void NifSkope::initDockWidgets()
 	ui->TreeDock = nullptr;
 	ui->HeaderDock = nullptr;
 	ui->BrowserDock = nullptr;
-	dLeft = new QDockWidget( tr( "Left Editor" ), this );
+	dLeft = new QDockWidget( tr( "Inspector" ), this );
 	dLeft->setObjectName( QStringLiteral( "LeftColumnDock" ) );
 	dLeft->setAllowedAreas( Qt::AllDockWidgetAreas );
-	dLeft->setFeatures( QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable );
+	dLeft->setFeatures( QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable );
 
 	auto * host = new QWidget( dLeft );
 	host->setObjectName( QStringLiteral( "LeftColumnHost" ) );
@@ -30931,8 +30944,15 @@ void NifSkope::restoreUi()
 				btn->setFixedHeight( 20 );
 				btn->setStyleSheet( titleToolBtnQss );
 			}
-			if ( vpLay->indexOf( ui->tView ) < 0 )
-				vpLay->addWidget( ui->tView, 0, Qt::AlignVCenter );
+			if ( vpLay->indexOf( ui->tView ) < 0 ) {
+				int insertAt = vpLay->count();
+				if ( auto * closeBtn = vpTitle->findChild<QToolButton *>( QStringLiteral( "PbrDockCloseBtn" ) ) ) {
+					const int closeIdx = vpLay->indexOf( closeBtn );
+					if ( closeIdx >= 0 )
+						insertAt = closeIdx;
+				}
+				vpLay->insertWidget( insertAt, ui->tView, 0, Qt::AlignVCenter );
+			}
 			if ( !ui->tView->actions().isEmpty() )
 				ui->tView->show();
 			else

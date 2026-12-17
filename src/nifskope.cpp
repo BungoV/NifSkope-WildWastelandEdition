@@ -2918,11 +2918,11 @@ NifSkope::NifSkope( bool background )
 		auto * dViewport = new QDockWidget( tr( "3D Viewport" ), this );
 		dViewport->setObjectName( QStringLiteral( "ViewportDock" ) );
 		dViewport->setAllowedAreas( Qt::AllDockWidgetAreas );
-		dViewport->setFeatures( QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable );
+		dViewport->setFeatures( QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable );
 
 		QFrame * vpHost = new QFrame( dViewport );
 		vpHost->setObjectName( QStringLiteral( "PreviewViewportPanel" ) );
-		vpHost->setFrameShape( QFrame::StyledPanel );
+		vpHost->setFrameShape( QFrame::NoFrame );
 		vpHost->setAttribute( Qt::WA_StyledBackground, true );
 		QVBoxLayout * col = new QVBoxLayout( vpHost );
 		col->setContentsMargins( 6, 4, 6, 6 );
