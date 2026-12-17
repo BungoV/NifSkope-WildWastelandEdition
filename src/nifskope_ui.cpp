@@ -32363,6 +32363,30 @@ bool NifSkope::eventFilter( QObject * o, QEvent * e )
 				graphicsView->setFocus( Qt::MouseFocusReason );
 				ogl->requestActivate();   // the same call the free camera uses to take keys
 			}
+		} else if ( QApplication::applicationState() == Qt::ApplicationActive
+			&& !QApplication::activePopupWidget()
+			&& !( ogl && ogl->flyOwnsShortcuts() ) ) {
+			// Wave 206: Mirror of the focus-follows-mouse above. Hovering the 3D viewport
+			// gave Win32 focus to the embedded child QWindow (ogl), and ViewportHeaderBar is
+			// a separate Qt::Tool window. Restore focus/activation to the button's own window
+			// ON HOVER (before the click) so QToolButton::mousePressEvent opens QMenu natively
+			// on the very first click without WindowDeactivate or MouseButtonRelease dismissal.
+			auto * tb = qobject_cast<QToolButton *>( o );
+			auto * cb = tb ? nullptr : qobject_cast<QComboBox *>( o );
+			auto * mb = ( tb || cb ) ? nullptr : qobject_cast<QMenuBar *>( o );
+			QWidget * target = ( tb && tb->menu() ) ? static_cast<QWidget *>( tb )
+				: ( cb ? static_cast<QWidget *>( cb ) : static_cast<QWidget *>( mb ) );
+			if ( target && target->isEnabled() ) {
+				QWidget * top = target->window();
+				QWindow * targetWin = top ? top->windowHandle() : nullptr;
+				if ( targetWin && QApplication::focusWindow() != targetWin ) {
+					targetWin->requestActivate();
+#ifdef Q_OS_WIN
+					if ( HWND th = reinterpret_cast<HWND>( top->winId() ) )
+						SetFocus( th );
+#endif
+				}
+			}
 		}
 		break;
 
@@ -32891,31 +32915,6 @@ bool NifSkope::eventFilter( QObject * o, QEvent * e )
 		break;
 	}
 	case QEvent::MouseButtonPress: {
-		// Wave 203: When the embedded Vulkan/GL QWindow (ogl) or another top-level window
-		// (e.g. NifSkope vs floating ViewportHeaderBar) holds Win32 focus, clicking an
-		// InstantPopup QToolButton synchronously opens QMenu::exec() while the focus/activation
-		// transition fires WindowDeactivate and dismisses the popup before its first paint,
-		// forcing a 2nd click. Activate the button's window first and open the menu on the next tick.
-		if ( !QApplication::activePopupWidget() ) {
-			if ( auto * btn = qobject_cast<QToolButton *>( o ) ) {
-				auto * me = static_cast<QMouseEvent *>( e );
-				if ( me->button() == Qt::LeftButton && btn->isEnabled() && btn->menu()
-					&& btn->popupMode() == QToolButton::InstantPopup ) {
-					QWidget * top = btn->window();
-					QWindow * btnWin = top ? top->windowHandle() : nullptr;
-					if ( btnWin && QApplication::focusWindow() != btnWin ) {
-						btnWin->requestActivate();
-						QPointer<QToolButton> safeBtn( btn );
-						QTimer::singleShot( 0, btn, [safeBtn]() {
-							if ( safeBtn && safeBtn->isVisible() && safeBtn->isEnabled() )
-								safeBtn->showMenu();
-						} );
-						e->accept();
-						return true;
-					}
-				}
-			}
-		}
 		// Right-clicking an entry in the Recent Files / Recent Archives menus
 		// (or the toolbar Open flyout) offers opening in a new window instead
 		// of replacing this window's document. Scoped to exactly these menus.
