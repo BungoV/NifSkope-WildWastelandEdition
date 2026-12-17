@@ -1319,8 +1319,8 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		waterSky[k * 4 + 2] = skyRows[k][2];
 	}
 	putPs( "waterSky", waterSky, sizeof( waterSky ) );
-	// Wave 241: Sharp depth-tested waterline (bit 16 disables soft shore-edge alpha fade)
-	putPsInt( "waterRed", s.red | 16 );
+	// Wave 261: Restore soft depth-based shore-edge feathering (removing Wave 241 bit 16 hard cutout).
+	putPsInt( "waterRed", s.red );
 	putPsInt( "waterProbe", s.probe );
 	putPsBool( "waterHaveDepth", haveDepth );
 	putPsInt( "waterSslr", d.rayDepthKey ? 1 : 0 );

@@ -64,7 +64,8 @@ constexpr GLenum kTimestamp = 0x8E28;	// GL_TIMESTAMP
 constexpr int kTransW = 256, kTransH = 64;
 /* lane SKYA (ATMO2): the aerial-perspective volume's reach. A Fallout 4 worldspace is ~4 km across (64 cells of
  * 58.5 m) and its far LOD a few km more: 16 km covers it with slice 0's centre at 4 m (quadratic slices) */
-constexpr float kApMaxKm = 16.0f;
+// Wave 261: 32 km (~2.24M game units) covers Fallout 76's ~16.5 km corner-to-corner map diagonal with 2x headroom.
+constexpr float kApMaxKm = 32.0f;
 // the disc's display cap (scene units): bloom (post) still sees a bright disc, never an unbounded one
 constexpr float kDiscCap = 48.0f;
 
