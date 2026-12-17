@@ -338,10 +338,20 @@ QToolTip {
 QTreeView, QTreeWidget, QTableView, QTableWidget {
     background: ${bgTree};
     alternate-background-color: ${bgAlt};
-    border: 1px solid ${borderDim};
-    border-radius: 3px;
+    border: 1px solid ${borderPanel};
+    border-radius: 4px;
     padding: 0px;
     outline: none;
+}
+QTreeView:hover, QTreeWidget:hover, QTableView:hover, QTableWidget:hover {
+    border-color: ${borderHover};
+}
+QTreeView::item:hover:!selected, QTreeWidget::item:hover:!selected, QTableView::item:hover:!selected {
+    background: ${bgTabHover};
+}
+QTreeView::item:selected, QTreeView::branch:selected, QTreeWidget::item:selected, QTreeWidget::branch:selected {
+    background: ${bgActive};
+    color: #ffffff;
 }
 QListView, QListWidget {
     background: ${bgTree};
@@ -373,17 +383,36 @@ QTreeView::branch:open:has-children:has-siblings {
     border-image: none;
     image: url(:/wnd/chevron_down.xpm);
 }
-QHeaderView { background: ${bgHeader}; }
+QHeaderView {
+    background: transparent;
+    border: none;
+}
 QHeaderView::section {
     background: ${bgHeader};
     color: ${textMuted};
     border: none;
     border-right: 1px solid ${borderDim};
     border-bottom: 1px solid ${borderDim};
-    padding: 3px 6px;
+    padding: 4px 6px;
+    font-weight: 600;
     text-align: left;
 }
-QHeaderView::section:hover { color: ${text}; }
+QHeaderView::section:first {
+    border-top-left-radius: 3px;
+}
+QHeaderView::section:last {
+    border-top-right-radius: 3px;
+    border-right: none;
+}
+QHeaderView::section:only-one {
+    border-top-left-radius: 3px;
+    border-top-right-radius: 3px;
+    border-right: none;
+}
+QHeaderView::section:hover {
+    background: ${bgTabHover};
+    color: ${textBright};
+}
 
 QLabel#BlockListBreadcrumb {
     color: ${textMuted};
