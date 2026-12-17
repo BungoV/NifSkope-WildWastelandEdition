@@ -833,6 +833,65 @@ int wwCellFarDotsDraw( Scene * scene )
 			static const int kType[5] = { 1, 2, 0, 1, 0 };
 			for ( int k = 0; k < 5; k++ )
 				t.tex[k].type = kType[k];
+			// Wave 267: Pack native fog, volumetric air (froxel fog), and aerial perspective transmittance
+			// into FarDotsRun::loose (kT_fardots layout) so distant .lodh light cards attenuate cleanly into fog!
+			if ( !directMode ) {
+				auto putF = [&]( int off, float v ) { std::memcpy( t.loose + off, &v, 4 ); };
+				auto putI = [&]( int off, int v ) { std::memcpy( t.loose + off, &v, 4 ); };
+				auto putV = [&]( int off, const float * v, int n ) { std::memcpy( t.loose + off, v, size_t( n ) * 4 ); };
+				WwCellLightsNative nu {};
+				if ( wwCellLightsNativeUpdate( scene, nu ) ) {
+					putV( 80, nu.fogK, 24 );
+					float zr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+					for ( int k = 0; k < 3; k++ ) {
+						zr[k] = vt.rotation( k, 2 ) / sc;
+						zr[3] -= vt.rotation( k, 2 ) * vt.translation[k] / sc;
+					}
+					putF( 272, 1.0f / sc );
+					putV( 432, zr, 4 );
+					putI( 528, nu.fogOn ? 1 : 0 );
+					const float fsun[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+					const float fscol[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+					putV( 544, fsun, 4 );
+					putV( 560, fscol, 4 );
+					putF( 576, nu.fogUnit );
+				}
+				const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
+				if ( ak.valid && ak.apKey && ak.apN > 0 ) {
+					t.tex[0].shared = ak.apKey;
+					const float ap[4] = { 1.0f, ak.apMaxKm, ak.apKmPerView, float( ak.apN ) };
+					putV( 32, ap, 4 );
+					putV( 48, ak.apProj, 4 );
+					putF( 536, ak.apDouble );
+				}
+				const WwVolAirNativeKeys vk = wwVolAirNativeKeys( scene );
+				WwVolAirShare vs {};
+				if ( vk.on && wwVolAirShareOf( scene, vs ) && vs.on ) {
+					t.tex[1].shared = vk.terrKey;
+					t.tex[2].shared = vk.rainKey;
+					t.tex[3].shared = vk.integKey ? vk.integKey : vs.integKey;
+					t.tex[4].shared = vk.tileKey;
+					putV( 176, vs.volAirTerrU, 4 );
+					putV( 192, vs.volAirTerrV, 4 );
+					putV( 208, vs.volAirTerrFU, 4 );
+					putV( 224, vs.volAirTerrFV, 4 );
+					putI( 240, vs.volAirFlags );
+					putV( 256, vs.volAirGround, 4 );
+					putF( 276, vs.volAirTerrRef );
+					putV( 288, vs.volAirMed, 4 );
+					putV( 304, vs.volAirLayer, 4 );
+					putV( 416, vs.volPackDims, 4 );
+					putV( 448, vs.volFar, 4 );
+					putV( 464, vs.volSlices, 4 );
+					putV( 480, vs.volPack, 4 );
+					putI( 496, vs.volFarClamp );
+					const float vrect[4] = { 0.0f, 0.0f, t.w > 0 ? 1.0f / float( t.w ) : 0.0f, t.h > 0 ? 1.0f / float( t.h ) : 0.0f };
+					putV( 512, vrect, 4 );
+					putI( 532, 1 ); // volOn
+					putI( 540, vs.volFogBlend );
+					putI( 608, vs.volProbe );
+				}
+			}
 			int drawnTotal = 0;
 			std::string why;
 			for ( int ti = 0; ti < kBulbTiers; ti++ ) {
