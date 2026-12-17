@@ -23,12 +23,21 @@ void main( uint3 id : SV_DispatchThreadID )
 	} else {
 		for ( uint s = 0; s < samples; s++ ) {
 #ifdef BLOOM_SRC_RED
+			const uint st = 1u;
 			const bool lit = true;
 #else
-			// Wave 257: Include sky/sun (stencil 0) alongside lit geometry (stencil 1); exclude only sRGB UI/overlays (stencil 2).
-			const bool lit = ( BloomFrameStencil.Load( xy, s ) & 3u ) != 2u;
+			// Wave 257/262: Include sky/sun (stencil 0) alongside lit geometry (stencil 1); exclude only sRGB UI/overlays (stencil 2).
+			const uint st = BloomFrameStencil.Load( xy, s ) & 3u;
+			const bool lit = st != 2u;
 #endif
-			c += F4FX_BloomSourceSample( BloomFrameColor.Load( xy, s ).rgb, p.x, lit, BloomJobPc.ints.x != 0 );
+			float4 smp = F4FX_BloomSourceSample( BloomFrameColor.Load( xy, s ).rgb, p.x, lit, BloomJobPc.ints.x != 0 );
+			if ( st == 0u ) {
+				const float peak = max( smp.r, max( smp.g, smp.b ) );
+				const float cap = 24.0;
+				if ( peak > cap )
+					smp.rgb *= ( cap + log2( 1.0 + ( peak - cap ) ) ) / peak;
+			}
+			c += smp;
 		}
 		c /= float( samples );
 		c = f16tof32( f32tof16( c ) );	// nearest even here: a storage store of a float to half may truncate (measured, 1 ulp)
