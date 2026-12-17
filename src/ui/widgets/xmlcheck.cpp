@@ -4,6 +4,7 @@
 #include "model/kfmmodel.h"
 #include "model/nifmodel.h"
 #include "ui/widgets/fileselect.h"
+#include "ui/widgets/wwnumberfield.h"
 
 #include "spells/sanitize.h"
 
@@ -41,6 +42,9 @@ TestShredder * TestShredder::create()
 TestShredder::TestShredder()
 	: QWidget()
 {
+	// a window of its own: with no title it showed only the application name, the main window's caption
+	setWindowTitle( tr( "File Checker" ) );
+
 	QSettings settings;
 	settings.beginGroup( "XML Checker" );
 
@@ -92,6 +96,9 @@ TestShredder::TestShredder()
 
 	count = new QSpinBox();
 	count->setRange( 1, 16 );
+	// the house scrub field: its gutters need a host of 64 px or more at install time (wwnumberfield.cpp)
+	count->setFixedWidth( 80 );
+	wwMakeScrubField( count );
 	count->setValue( settings.value( "Threads", NUM_THREADS ).toInt() );
 	connect( count, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this, &TestShredder::renumberThreads );
 
@@ -145,6 +152,7 @@ TestShredder::TestShredder()
 	hbox->addWidget( chkCheckErrors );
 	hbox->addWidget( repErr );
 	hbox->addWidget( hdrOnly );
+	hbox->addStretch( 1 );	// three checkboxes packed left, not spread a third of the window apart
 
 	lay->addLayout( hbox = new QHBoxLayout() );
 	hbox->addWidget( new QLabel( tr( "Version Match:" ) ) );

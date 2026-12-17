@@ -10,14 +10,16 @@ AboutDialog::AboutDialog( QWidget * parent )
 	/* Both numbers, because they mean different things: WW_EDITION_VERSION is
 	 * this fork's, NIFSKOPE_VERSION is the upstream release it descends from,
 	 * and a bug report needs to name both to be actionable.
+	 *
+	 * Only the upstream half is written here: Qt appends the application display name (main.cpp: "NifSkope -
+	 * Wild Wasteland Edition <version> (build <rev>, <date>)") to every window title, so spelling the edition
+	 * out as well printed it twice in one caption.
 	 */
 #ifdef NIFSKOPE_REVISION
-	this->setWindowTitle( tr( "About NifSkope - Wild Wasteland Edition %1 (on NifSkope %2, revision %3)" )
-		.arg( QStringLiteral( WW_EDITION_VERSION ), QStringLiteral( NIFSKOPE_VERSION ),
-			QStringLiteral( NIFSKOPE_REVISION ) ) );
+	this->setWindowTitle( tr( "About (upstream NifSkope %1, revision %2)" )
+		.arg( QStringLiteral( NIFSKOPE_VERSION ), QStringLiteral( NIFSKOPE_REVISION ) ) );
 #else
-	this->setWindowTitle( tr( "About NifSkope - Wild Wasteland Edition %1 (on NifSkope %2)" )
-		.arg( QStringLiteral( WW_EDITION_VERSION ), QStringLiteral( NIFSKOPE_VERSION ) ) );
+	this->setWindowTitle( tr( "About (upstream NifSkope %1)" ).arg( QStringLiteral( NIFSKOPE_VERSION ) ) );
 #endif
 	QString text = tr( R"rhtml(
 	<p>NifSkope is a tool for opening and editing the NetImmerse file format (NIF).</p>
