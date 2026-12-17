@@ -3324,7 +3324,11 @@ float cardCsmShadow(float3 posView)
     float3 q = mul(float4(posView, 1.0f), csmMat[ci]).xyz;
     if (q.x <= 0.0f || q.x >= 1.0f || q.y <= 0.0f || q.y >= 1.0f || q.z <= 0.0f || q.z >= 1.0f)
         return 1.0f;
-    float zRef = q.z - (36.0f * csmInvRange[ci]);
+    // Wave 272: Bias past the impostor's own flat billboard quad (cardHalf.x) so a tree never
+    // self-shadows half of its depth-displaced crown with a vertical line, while buildings & terrain
+    // behind the tree still shadow sun & SSS cleanly.
+    float selfBias = max(48.0f, cardHalf.x * 1.35f);
+    float zRef = q.z - (selfBias * csmInvRange[ci]);
     float k = 1.5f / csmParams.z;
     float sh = 0.0f;
     sh += csmMap.SampleCmpLevelZero(_csmMap_sampler, float3(q.xy + float2(-k, -k), float(ci)), zRef);

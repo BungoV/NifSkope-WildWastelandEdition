@@ -638,6 +638,10 @@ float wwAirTerrH(float3 p)
     float2 uv = float2(dot(volAirTerrU.xyz, p) + volAirTerrU.w, dot(volAirTerrV.xyz, p) + volAirTerrV.w);
     float2 uf = float2(dot(volAirTerrFU.xyz, p) + volAirTerrFU.w, dot(volAirTerrFV.xyz, p) + volAirTerrFV.w);
     float hc = volAirTerr.Sample(_volAirTerr_sampler, float3(uv, 0.0f)).x;
+    // Wave 272: Fade coarse terrain height back to volAirTerrRef outside [0, 1] so a single
+    // floating chunk never extrudes a clamped vertical height seam across the open sky.
+    float wc = clamp(min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y)) * 16.0f, 0.0f, 1.0f);
+    hc = lerp(volAirTerrRef, hc, wc);
     float wf = clamp(min(min(uf.x, 1.0f - uf.x), min(uf.y, 1.0f - uf.y)) * 16.0f, 0.0f, 1.0f);
     float wwAirTerrHRet;
     if (wf > 0.0f)
@@ -1908,7 +1912,8 @@ float3 wwSkyBandL(float3 fogL, float tFog, float3 apL, float tAp, float tSky, fl
 
 void frag_main()
 {
-    wwAirFree = false;
+    // Wave 272: Sky pixels have no opaque geometry; never clamp sky rays by opaque volTile depth.
+    wwAirFree = true;
     gl_FragDepth = 0.0f;
     if ((!fogOn) || (!volOn))
     {
@@ -2089,6 +2094,15 @@ void frag_main()
                 aPick = wwApFogResidualL(LArg5, tFullArg2, tResArg2);
             }
             a = float4(aPick, tr);
+        }
+        // Wave 272: Smoothly fade out the sky-fog / froxel-far-slice band on steep downward void rays
+        // below the horizon so orbiting above a single floating chunk shows clean sky instead of
+        // blocky froxel-edge notches or clamped volAirTerr heightmap seams.
+        if (mu < muH)
+        {
+            float belowFade = smoothstep(muH - 0.14f, muH - 0.02f, mu);
+            a = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), a, belowFade);
+            air = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), air, belowFade);
         }
     }
     bool cond37 = (volSkyMode == 0) && volSkyOn;

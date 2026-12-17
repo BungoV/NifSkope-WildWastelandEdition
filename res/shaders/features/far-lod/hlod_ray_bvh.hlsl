@@ -249,10 +249,11 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	const float bx = saturate( dot( bentWorld, Bren ) * 0.5 + 0.5 );
 	const float by = saturate( dot( bentWorld, Tren ) * 0.5 + 0.5 );
 
-	// Wave 229 + 233: 48-ray long-range (6144 u) upper-hemisphere (+Z) Sky Visibility normalized by valid front-facing rays
-	// so exposed vertical walls facing open sky reach 1.0 (white), alleys/courtyards darken naturally, and overhangs stay 0.0!
+	// Wave 229 + 272: 48-ray long-range (6144 u) cosine-weighted upper-hemisphere (+Z) Sky Visibility.
+	// Divided by the full 48 upper-hemisphere rays (no skyValid re-normalization) so roofs reach 1.0,
+	// exposed vertical walls sit at ~0.5, alleys/courtyards darken naturally, and overhangs stay 0.0
+	// (matching Fusion Shaders' skylighting & overhead snow-placement coverage semantics).
 	float skySum = 0.0;
-	float skyValid = 0.0;
 	for ( int sk = 0; sk < 48; sk++ ) {
 		const float sr2 = ( float( sk ) + 0.5 ) * ( 1.0 / 48.0 );
 		const float sr = sqrt( sr2 );
@@ -261,11 +262,10 @@ void main( uint3 dtid : SV_DispatchThreadID )
 		const float3 sDir = float3( sr * cos( sphi ), sr * sin( sphi ), sz );
 		if ( dot( sDir, Nc ) <= 0.02 )
 			continue;
-		skyValid += 1.0;
 		if ( !traceAnyHitBvh( rayO, sDir, 2.0, 6144.0, onlyCl ) )
 			skySum += 1.0;
 	}
-	const float skyVis = ( skyValid > 0.5 ) ? ( skySum / skyValid ) : 0.0;
+	const float skyVis = skySum * ( 1.0 / 48.0 );
 
 	float3 lRgb = float3( 0.0, 0.0, 0.0 );
 	float litFlag = 0.0;

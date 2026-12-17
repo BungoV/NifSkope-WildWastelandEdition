@@ -1936,12 +1936,14 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 		if ( !WwVkPresent::directEnd( why ) )
 			return false;
 
-		// Wave 271: Draw far tree impostor cards in Flat / Wireframe / Direct views too
+		// Wave 271+272: Draw far tree impostor cards in Flat / Wireframe / Direct views too (insideHdr==hdrFrame==false)
 		if ( !scene->selecting )
-			wwCellFarLodCards( scene, true, false );
+			wwCellFarLodCards( scene, false, false );
 
-		// Wave 238A: Draw .lodh camera-facing additive Gaussian light dot sprites into ViewSlot (zero GL)
-		if ( !scene->selecting && wwCellFarDotsHasLodh( scene->nifModel ) )
+		// Wave 238A + 272: Draw .lodh camera-facing additive Gaussian light dot sprites into ViewSlot (zero GL).
+		// In full Flat channel inspection mode, only draw light dots when inspecting Emissive (channel 6).
+		if ( !scene->selecting && !( g_wwVkSplitX >= 1.0e8f && g_wwVkFlatChannel != 6 )
+			&& wwCellFarDotsHasLodh( scene->nifModel ) )
 			wwCellFarDotsDraw( scene );
 	} else {
 		scene->pendingBolts.clear();
