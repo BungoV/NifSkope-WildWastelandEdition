@@ -30603,26 +30603,38 @@ void NifSkope::restoreUi()
 			headerRow->setContentsMargins( 0, 0, 0, 0 );
 			headerRow->setSpacing( 3 );
 			const QString vpBtnQss = QStringLiteral(
-				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 5px; margin: 0px;"
+				"QToolButton { min-height: 18px; max-height: 18px; padding: 0px 3px; margin: 0px;"
 				" background: transparent; border: none; border-radius: 3px; color: %1; }"
-				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 5px; }"
+				"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 12px 0px 4px; }"
 				"QToolButton:hover { background: %2; color: %3; }"
 				"QToolButton:pressed, QToolButton::menu-button:pressed { background: %4; }"
 				"QToolButton:checked { background: %5; color: %3; }"
 				"QToolButton:disabled { background: transparent; color: %6; }"
-				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
+				"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 2px; width: 8px; }" )
 				.arg( wwSkinColor( "text" ), wwSkinColor( "bgInput" ), wwSkinColor( "textBright" ),
 				      wwSkinColor( "bgToolDown" ), wwSkinColor( "bgActive" ), wwSkinColor( "textDisabled" ) );
 			const QString vpPillQss = QStringLiteral(
-				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 2px; margin: 0px; spacing: 1px; }"
-				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 2px; background: %3; }" )
+				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 2px; margin: 0px; spacing: 0px; }"
+				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 1px; background: %3; }" )
 				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderDim" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
+				// Strip any leading separator/spacer (e.g. stray '|' before Global in tRender)
+				while ( !tb->actions().isEmpty() ) {
+					QAction * first = tb->actions().first();
+					if ( first->isSeparator() ) {
+						tb->removeAction( first );
+					} else if ( auto * wa = qobject_cast<QWidgetAction *>( first );
+					            wa && wa->defaultWidget() && wa->defaultWidget()->objectName() == QLatin1String( "wwGroupPad" ) ) {
+						tb->removeAction( first );
+					} else {
+						break;
+					}
+				}
 				tb->setMovable( false );
 				tb->setFloatable( false );
 				tb->setIconSize( QSize( 14, 14 ) );
-				tb->setContentsMargins( 0, 0, 2, 0 );
+				tb->setContentsMargins( 0, 0, 0, 0 );
 				tb->setFixedHeight( 24 );
 				tb->setStyleSheet( vpPillQss );
 				tb->setAttribute( Qt::WA_TranslucentBackground, false );
@@ -30685,6 +30697,20 @@ void NifSkope::restoreUi()
 					bar->setMinimumWidth( 0 );
 					bar->setMaximumWidth( w );
 					bar->setGeometry( tl.x(), tl.y(), w, bar->height() );
+					// Wave 168L: Responsive icon-only collapse for icon+text buttons (Object Mode, Global, Overlays)
+					// when the 3D viewport is narrow so controls stay visible instead of disappearing behind '»'
+					const bool compact = ( view->width() < 640 );
+					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
+						for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
+							if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
+								continue;
+							if ( !btn->icon().isNull() && !btn->text().isEmpty() ) {
+								const Qt::ToolButtonStyle want = compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon;
+								if ( btn->toolButtonStyle() != want )
+									btn->setToolButtonStyle( want );
+							}
+						}
+					}
 					if ( QLayout * l = bar->layout() )
 						l->activate();
 					// Wave 168B: Rounded 4px QRegion mask around opaque matte pill QToolBars (tMode, tRender)
