@@ -763,20 +763,20 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "bgAlt",        "#2d3034", "#f8f8f8" },  // alternating rows
 	{ "bgCard",       "#282a2e", "#ffffff" },  // QFrame#Card
 	{ "bgMenu",       "#26282d", "#f5f5f5" },  // QMenu popup / pressed menu item
-	{ "bgMenuHover",  "#2c2f36", "#d8dce2" },  // QMenuBar::item:selected
+	{ "bgMenuHover",  "#32353b", "#d8dce2" },  // QMenuBar::item:selected (neutral gray hover)
 	{ "bgTitleHover", "#2a2d33", "#d0d4da" },  // TitleBarButton:hover
 	{ "bgTitleDown",  "#353942", "#c0c5cd" },  // TitleBarButton:pressed
 	{ "bgInput",      "#3c3f44", "#ffffff" },  // line edits, spins
 	{ "bgInputHover", "#43474e", "#f7f9fc" },  // input hover
 	{ "bgCombo",      "#232529", "#ffffff" },  // QComboBox / QTabBar::tab
 	{ "bgComboHover", "#2e3239", "#eef1f5" },  // QComboBox:hover
-	{ "bgComboOn",    "#4772b3", "#3d78ae" },  // QComboBox:on / popup selection
+	{ "bgComboOn",    "#334d80", "#3d78ae" },  // QComboBox popup primary selection
 	{ "bgBtn",        "#3a3d42", "#e9e9e9" },
 	{ "bgBtnHover",   "#4c515a", "#dadada" },
-	{ "bgBtnDown",    "#355f86", "#c4d6e6" },
+	{ "bgBtnDown",    "#4772b3", "#c4d6e6" },
 	{ "bgToolHover",  "#3a3d43", "#dcdfe3" },  // borderless toolbar button hover
 	{ "bgToolDown",   "#2f3237", "#cdd1d6" },  // borderless toolbar button pressed
-	{ "bgActive",     "#3d6f9f", "#2a82da" },  // subtle active/selected blue
+	{ "bgActive",     "#334d80", "#2a82da" },  // primary selection blue (Blender palette)
 	// A panel's one commit button (Generate, Save). Dark values are the literals the two inline sheets carried.
 	{ "primary",            "#3d6f9f", "#2a82da" },
 	{ "primaryBorder",      "#5d92c5", "#1f6bb8" },
@@ -825,7 +825,7 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "checkBorderHover",    "#8890a0", "#5d92c5" },
 	{ "checkDisabledBg",     "#232529", "#e8eaed" },
 	{ "checkDisabledBorder", "#4a4d53", "#c2c6cc" },
-	{ "toggle",              "#3d78ae", "#3d78ae" },  // ticked box field
+	{ "toggle",              "#4772b3", "#3d78ae" },  // ticked box / accent blue (Blender palette)
 	{ "toggleHover",         "#4e8bc4", "#4e8bc4" },
 	{ "toggleBorder",        "#77a7d3", "#568cc0" },
 	{ "toggleBorderHover",   "#9bc4ea", "#77a7d3" },
@@ -841,8 +841,8 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "badgeVersion", "#d6a355", "#8f6218" },
 	{ "viewport",     "#2b2d31", "#c8ccd0" },  // GL clear colour (Render settings default)
 	// Tree/list selection, shared by every view that highlights rows.
-	{ "selBgActive",   "#4a7ab0", "#4a7ab0" },  // primary selected row
-	{ "selBgInactive", "#2b425f", "#b9cbe0" },  // other selected rows
+	{ "selBgActive",   "#334d80", "#4a7ab0" },  // primary selected row (Blender palette)
+	{ "selBgInactive", "#1d314d", "#b9cbe0" },  // secondary selected row (Blender palette)
 	{ "selTextActive", "#ff9d00", "#a05a00" },  // text on the primary row
 	{ "selTextInactive", "#ff7200", "#8a4a00" },  // text on the others
 	// THE ANIMATION SHEET'S OWN SIX, from bungo's rulings 2, 7b, 8: a selected key must stay VISIBLE and be
@@ -26479,6 +26479,7 @@ void NifSkope::initDockWidgets()
 			envCombo->addItem( QObject::tr( "Default Studio" ), QString() );
 			QSettings s;
 			QStringList list = s.value( QStringLiteral( "GLView/Shading/EnvList" ) ).toStringList();
+			const QVariantMap customNames = s.value( QStringLiteral( "GLView/Shading/EnvNames" ) ).toMap();
 			const QString cur = s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString();
 			if ( !cur.isEmpty() && !list.contains( cur, Qt::CaseInsensitive ) )
 				list.prepend( cur );
@@ -26486,7 +26487,8 @@ void NifSkope::initDockWidgets()
 			for ( const QString & p : list ) {
 				if ( p.trimmed().isEmpty() ) continue;
 				const int idx = envCombo->count();
-				envCombo->addItem( QFileInfo( p ).completeBaseName(), p );
+				const QString friendly = customNames.value( p ).toString().trimmed();
+				envCombo->addItem( friendly.isEmpty() ? QFileInfo( p ).completeBaseName() : friendly, p );
 				envCombo->setItemData( idx, p, Qt::ToolTipRole );
 				if ( p.compare( cur, Qt::CaseInsensitive ) == 0 )
 					curIdx = idx;

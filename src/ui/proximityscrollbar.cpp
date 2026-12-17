@@ -108,7 +108,7 @@ bool ProximityScrollBarController::eventFilter(QObject* watched, QEvent* event)
                     }
                     const QRect r = popupWin->rect();
                     if (r.width() > 8 && r.height() > 8) {
-                        const qreal rad = 5.0;
+                        const qreal rad = 6.0;
                         QPainterPath path;
                         if (above) {
                             path.moveTo(r.left(), r.bottom() + 1);
@@ -180,21 +180,25 @@ void ProximityScrollBarController::paintScrollBar(QScrollBar* sb) const
     QPainter painter(sb);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    const QRect r = sb->rect();
-    // Dedicated recessed track channel behind the scrollbar.
-    // Colours come from the skin table (nifskope_ui.cpp skinVars), so Light follows too.
-    painter.fillRect(r, QColor(wwSkinColor("bg")));
+    const bool horizontal = (sb->orientation() == Qt::Horizontal);
+    // Right/bottom-align 12px track inside wider scrollbars (e.g. 16px combo dropdown -> 4px left gap).
+    QRect r = sb->rect();
+    if (!horizontal && r.width() > 12)
+        r.setLeft(r.right() - 11);
+    else if (horizontal && r.height() > 12)
+        r.setTop(r.bottom() - 11);
+    // Transparent outside the pill track; concentric pill radii on channel and thumb.
     const QRectF channelRect = QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5);
+    const double channelRadius = std::min(channelRect.width(), channelRect.height()) * 0.5;
     painter.setPen(QPen(QColor(wwSkinColor("scrollChannelBorder")), 1.0));
     painter.setBrush(QColor(wwSkinColor("scrollChannel")));
-    painter.drawRoundedRect(channelRect, 3.0, 3.0);
+    painter.drawRoundedRect(channelRect, channelRadius, channelRadius);
 
     const int minVal = sb->minimum();
     const int maxVal = sb->maximum();
     if (maxVal <= minVal)
         return;
 
-    const bool horizontal = (sb->orientation() == Qt::Horizontal);
     const QRect fullGroove = horizontal
         ? r.adjusted(int(kExpandedEndMargin), 0, -int(kExpandedEndMargin), 0)
         : r.adjusted(0, int(kExpandedEndMargin), 0, -int(kExpandedEndMargin));
@@ -226,7 +230,7 @@ void ProximityScrollBarController::paintScrollBar(QScrollBar* sb) const
         + (kExpandedEndMargin - kCollapsedEndMargin) * expand;
     const double thickness = kCollapsedThickness
         + (kExpandedThickness - kCollapsedThickness) * expand;
-    const double radius = (thickness * 0.5) * (1.0 - expand) + 2.5 * expand;
+    const double radius = thickness * 0.5;
 
     const double maxlen = std::max(1.0, (horizontal ? double(r.width()) : double(r.height())) - 2.0 * endMargin);
     double sliderlen = (total > 0.0)
@@ -243,15 +247,15 @@ void ProximityScrollBarController::paintScrollBar(QScrollBar* sb) const
     // in all directions to fill the track when approached/hovered.
     QRectF thumbRect;
     if (horizontal) {
-        const double cy = r.height() * 0.5;
-        thumbRect = QRectF(sliderstart,
+        const double cy = r.top() + r.height() * 0.5;
+        thumbRect = QRectF(r.left() + sliderstart,
                            cy - thickness * 0.5,
                            sliderlen,
                            thickness);
     } else {
-        const double cx = r.width() * 0.5;
+        const double cx = r.left() + r.width() * 0.5;
         thumbRect = QRectF(cx - thickness * 0.5,
-                           sliderstart,
+                           r.top() + sliderstart,
                            thickness,
                            sliderlen);
     }

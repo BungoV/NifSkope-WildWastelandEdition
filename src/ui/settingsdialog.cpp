@@ -7,6 +7,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
@@ -53,10 +54,13 @@ SettingsDialog::SettingsDialog( QWidget * parent ) :
 		envLay->addWidget( hint );
 		auto * envList = new QListWidget( envPage );
 		envList->setObjectName( QStringLiteral( "SettingsEnvironmentsList" ) );
-		const QStringList saved = QSettings().value( QStringLiteral( "GLView/Shading/EnvList" ) ).toStringList();
+		const QSettings envRead;
+		const QStringList saved = envRead.value( QStringLiteral( "GLView/Shading/EnvList" ) ).toStringList();
+		const QVariantMap savedNames = envRead.value( QStringLiteral( "GLView/Shading/EnvNames" ) ).toMap();
 		for ( const QString & p : saved ) {
 			if ( p.trimmed().isEmpty() ) continue;
-			auto * it = new QListWidgetItem( QFileInfo( p ).completeBaseName(), envList );
+			const QString friendly = savedNames.value( p ).toString().trimmed();
+			auto * it = new QListWidgetItem( friendly.isEmpty() ? QFileInfo( p ).completeBaseName() : friendly, envList );
 			it->setData( Qt::UserRole, p );
 			it->setToolTip( p );
 		}
@@ -65,17 +69,44 @@ SettingsDialog::SettingsDialog( QWidget * parent ) :
 		btnRow->setContentsMargins( 0, 0, 0, 0 );
 		btnRow->setSpacing( 6 );
 		auto * addBtn = new QPushButton( tr( "Add Environment..." ), envPage );
+		auto * renameBtn = new QPushButton( tr( "Rename..." ), envPage );
 		auto * remBtn = new QPushButton( tr( "Remove" ), envPage );
 		btnRow->addWidget( addBtn );
+		btnRow->addWidget( renameBtn );
 		btnRow->addWidget( remBtn );
 		btnRow->addStretch( 1 );
 		envLay->addLayout( btnRow );
 		auto persistList = [envList]() {
 			QStringList paths;
-			for ( int i = 0; i < envList->count(); ++i )
-				paths << envList->item( i )->data( Qt::UserRole ).toString();
-			QSettings().setValue( QStringLiteral( "GLView/Shading/EnvList" ), paths );
+			QVariantMap names;
+			for ( int i = 0; i < envList->count(); ++i ) {
+				const QString p = envList->item( i )->data( Qt::UserRole ).toString();
+				const QString label = envList->item( i )->text().trimmed();
+				paths << p;
+				if ( !label.isEmpty() && label != QFileInfo( p ).completeBaseName() )
+					names.insert( p, label );
+			}
+			QSettings s;
+			s.setValue( QStringLiteral( "GLView/Shading/EnvList" ), paths );
+			s.setValue( QStringLiteral( "GLView/Shading/EnvNames" ), names );
 		};
+		auto renameItem = [this, envList, persistList]( QListWidgetItem * it ) {
+			if ( !it ) return;
+			bool ok = false;
+			const QString next = QInputDialog::getText(
+				this, tr( "Rename Environment" ), tr( "Display name:" ),
+				QLineEdit::Normal, it->text(), &ok ).trimmed();
+			if ( !ok || next.isEmpty() ) return;
+			it->setText( next );
+			persistList();
+			emit saveSettings();
+		};
+		connect( renameBtn, &QPushButton::clicked, envPage, [envList, renameItem]() {
+			renameItem( envList->currentItem() );
+		} );
+		connect( envList, &QListWidget::itemDoubleClicked, envPage, [renameItem]( QListWidgetItem * it ) {
+			renameItem( it );
+		} );
 		connect( addBtn, &QPushButton::clicked, envPage, [this, envList, persistList]() {
 			const QStringList picked = QFileDialog::getOpenFileNames(
 				this, tr( "Add Environment Maps" ), QString(),

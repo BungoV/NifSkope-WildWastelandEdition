@@ -406,11 +406,13 @@ QTreeView::branch:has-children:!has-siblings:closed,
 QTreeView::branch:closed:has-children:has-siblings {
     border-image: none;
     image: url(:/wnd/chevron_right.xpm);
+    padding-left: 2px;
 }
 QTreeView::branch:open:has-children:!has-siblings,
 QTreeView::branch:open:has-children:has-siblings {
     border-image: none;
     image: url(:/wnd/chevron_down.xpm);
+    padding-left: 2px;
 }
 QHeaderView {
     background: transparent;
@@ -513,11 +515,20 @@ QComboBox {
 QComboBox:hover { background: ${bgComboHover}; border-color: ${borderHover}; }
 QComboBox:focus { border-color: ${focus}; }
 QComboBox:on {
-    background: ${bgComboOn};
-    border-color: ${focus};
+    background: ${bgMenu};
+    border: 1px solid ${focus};
+    border-bottom-color: ${bgMenu};
     border-bottom-left-radius: 0px;
     border-bottom-right-radius: 0px;
-    color: #ffffff;
+    color: ${textBright};
+}
+QComboBox:on[popupAbove="true"] {
+    border-top-color: ${bgMenu};
+    border-bottom-color: ${focus};
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
+    border-bottom-left-radius: 3px;
+    border-bottom-right-radius: 3px;
 }
 QComboBox::drop-down {
     subcontrol-origin: padding;
@@ -536,17 +547,33 @@ QComboBox:disabled { background: ${bgCombo}; border-color: ${borderDisabled}; co
 QComboBox QAbstractItemView {
     background: ${bgMenu};
     color: ${text};
-    border: 1px solid ${borderPanel};
-    border-radius: 6px;
+    border: 1px solid ${focus};
+    border-top-color: ${bgMenu};
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
+    border-bottom-left-radius: 6px;
+    border-bottom-right-radius: 6px;
     padding: 4px;
     selection-background-color: ${bgComboOn};
     selection-color: #ffffff;
     outline: 0;
 }
-QComboBox QAbstractItemView::item { padding: 4px 8px; min-height: 20px; border-radius: 4px; }
+QComboBox QAbstractItemView[popupAbove="true"] {
+    border-top-color: ${focus};
+    border-bottom-color: ${bgMenu};
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    border-bottom-left-radius: 0px;
+    border-bottom-right-radius: 0px;
+}
+QComboBox QAbstractItemView::item { padding: 4px 8px 4px 3px; min-height: 20px; border-radius: 4px; }
 QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected {
     background: ${bgComboOn};
     color: #ffffff;
+}
+QComboBox QAbstractItemView QScrollBar:vertical {
+    width: 16px;
+    background: transparent;
 }
 
 /* Keep inline tree/table cell editors compact so 22px rows never clip */
