@@ -359,10 +359,10 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
 	bar->setFrameShape( QFrame::NoFrame );
 	bar->setAttribute( Qt::WA_StyledBackground, false );
-	bar->setFixedHeight( 26 );
+	bar->setFixedHeight( 28 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 6, 3, 6, 3 );
+	lay->setContentsMargins( 7, 7, 7, 1 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -456,7 +456,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 		if ( !mw || !dock || !bar )
 			return;
 		const bool tabified = !mw->tabifiedDockWidgets( dock ).isEmpty();
-		bar->setFixedHeight( tabified ? 0 : 26 );
+		bar->setFixedHeight( tabified ? 0 : 28 );
 		// Also refresh any tabified partner docks so neither shows a redundant inner title bar
 		for ( QDockWidget * peer : mw->tabifiedDockWidgets( dock ) ) {
 			if ( QWidget * pt = peer ? peer->titleBarWidget() : nullptr ) {
@@ -30937,7 +30937,7 @@ void NifSkope::restoreUi()
 			ui->tView->setFloatable( false );
 			ui->tView->setIconSize( QSize( 13, 13 ) );
 			ui->tView->setContentsMargins( 0, 0, 0, 0 );
-			ui->tView->setFixedHeight( 20 );
+			ui->tView->setFixedHeight( 18 );
 			ui->tView->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 			ui->tView->setStyleSheet( inlineToolbarQss );
 			for ( QToolButton * btn : ui->tView->findChildren<QToolButton *>() ) {
