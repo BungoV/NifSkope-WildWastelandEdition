@@ -109,6 +109,10 @@ bool wwWaterInfoDump( const WwWaterInfoTables & t, const QString & dir, QString 
 
 //! The cell document's worldspace .lodl ("" = none, an interior). Starts the build on a worker thread.
 void wwCellWaterInfoSet( const void * nif, const QString & lodl );
+//! Wave 241: Optional per-document world origin shift (e.g. .lodh chunk.chunkOrigin) subtracted from
+//! waterInfoGrid / waterFlowGrid / waterSkyGrid / landShoreGrid origins so chunk-local coordinates
+//! [0..32768] sample the exact .lodl world cells.
+void wwCellWaterInfoSetOrigin( const void * nif, float ox, float oy );
 //! With fo4_water.prog bound: uploads the tables once they are built and binds them at units unit..unit+2 when
 //! the program reads them, and the flow tables at the next two units when it reads waterFlowIndex (lane
 //! WATERFLOWBAKE1). Returns the units it used (0, 2, 3 or 5). Lane WATERSKYVISFAR1: the sky plane at

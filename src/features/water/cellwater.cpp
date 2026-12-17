@@ -627,7 +627,8 @@ bool wwCellWaterUniforms( Scene * scene, int block, int unit )
 	for ( int k = 0; k < 3; k++ )
 		sk[k] = FloatVector4( sky[k][0], sky[k][1], sky[k][2], 0.0f );
 	prog->uni4fv( "waterSky", sk, 3 );
-	prog->uni1i( "waterRed", s.red );
+	// Wave 241: Sharp depth-tested waterline (bit 16 disables soft shore-edge alpha fade)
+	prog->uni1i( "waterRed", s.red | 16 );
 	prog->uni1i( "waterProbe", s.probe );
 	{	// lane WATERDEPTH1: its red and (WATERCOMBINE1) its row (only fo4_waterlook reads them)
 		WW_SWITCH_STATIC( QByteArray, dr, wwEnv( "WW_CELL_WATER_DEPTH_RED" ).trimmed() );
@@ -799,7 +800,8 @@ bool wwCellWaterUniforms( Scene * scene, int block, int unit )
 		 * apart every 6 s, 0.3 of the foam between them, 0.85 opaque (Sea of Thieves 2018, Far Cry 5 2018 shapes) */
 		const float waterline = 64.0f, edgeWidth = 256.0f, foamWidth = 192.0f, foamSoft = 0.25f;
 		const float waveLength = 96.0f, wavePeriod = 6.0f, foamFloor = 0.3f, foamOpacity = 0.85f;
-		prog->uni1i( "waterShoreOn", ( wwLookOn( WwLook::WaterSoftEdge ) ? 1 : 0 ) | ( wwLookOn( WwLook::ShoreFoam ) ? 2 : 0 ) );
+		// Wave 241: Sharp waterline — disable bit 0 (soft shore edge), keep bit 1 (shore foam)
+		prog->uni1i( "waterShoreOn", wwLookOn( WwLook::ShoreFoam ) ? 2 : 0 );
 		prog->uni1i( "waterShoreRed", s.shoreRed );
 		prog->uni4f( "waterShoreK0", FloatVector4( waterline, edgeWidth, foamWidth, foamSoft ) );
 		prog->uni4f( "waterShoreK1", FloatVector4( waveLength, wavePeriod, foamFloor, foamOpacity ) );
@@ -1296,7 +1298,8 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		waterSky[k * 4 + 2] = skyRows[k][2];
 	}
 	putPs( "waterSky", waterSky, sizeof( waterSky ) );
-	putPsInt( "waterRed", s.red );
+	// Wave 241: Sharp depth-tested waterline (bit 16 disables soft shore-edge alpha fade)
+	putPsInt( "waterRed", s.red | 16 );
 	putPsInt( "waterProbe", s.probe );
 	putPsBool( "waterHaveDepth", haveDepth );
 	putPsInt( "waterSslr", d.rayDepthKey ? 1 : 0 );
@@ -1324,7 +1327,8 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		float sk[4], k2[4], k3[4];
 		wwCellWaterSurfConsts( sk, k2, k3 );
 		putPs( "waterSurfK", sk, 16 );
-		putPsInt( "waterShoreOn", ( wwLookOn( WwLook::WaterSoftEdge ) ? 1 : 0 ) | ( wwLookOn( WwLook::ShoreFoam ) ? 2 : 0 ) );
+		// Wave 241: Sharp waterline — disable bit 0 (soft shore edge), keep bit 1 (shore foam)
+		putPsInt( "waterShoreOn", wwLookOn( WwLook::ShoreFoam ) ? 2 : 0 );
 		putPsInt( "waterShoreRed", s.shoreRed );
 		const float k0[4] = { 64.0f, 256.0f, 192.0f, 0.25f };
 		const float k1[4] = { 96.0f, 6.0f, 0.3f, 0.85f };
@@ -1725,6 +1729,8 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		addSlot( "waterFlowAtlas", 0, wi.flowAtlasKey, true, true );
 		addSlot( "waterSkyIndex", 0, wi.skyIndexKey, true, true );
 		addSlot( "waterSkyAtlas", 0, wi.skyAtlasKey, true, true );
+	} else if ( wwCellWaterInfoBuilding( scene->nifModel ) ) {
+		wwFarWaterHeldFlag.store( true, std::memory_order_relaxed );
 	}
 	WwOceanNative oc;
 	if ( wwCellOceanNative( b.rec.windDirection[0], oc ) ) {

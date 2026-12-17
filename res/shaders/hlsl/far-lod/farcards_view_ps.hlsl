@@ -6,6 +6,10 @@
 // note: gl_FragDepth layout depth_greater kept as SV_DepthGreaterEqual
 // note: gl_FragCoord is noperspective centroid (D3D asks for it beside SV_Depth*Equal; same value at 1x)
 #include "FarLodBindingsVk.hlsli"
+// Wave 241: Unify octahedral impostor shading with OpenPBR v1.1.1 (pbrm_default_ps.hlsl & PBRMaterialEditorQt)
+#include "../f4fs/Lighting/openpbr_constants.hlsli"
+#include "../core/openpbr_ggx_packed.hlsli"
+#include "../f4fs/Lighting/openpbr_brdf.hlsli"
 cbuffer globalUniforms : register(b0, space0)
 {
     row_major float3x3 viewMatrix : packoffset(c0);
@@ -3835,119 +3839,205 @@ void frag_main()
         VPick = normalize(-mul(float4(cardPosModel, 1.0f), modelViewMatrix).xyz);
     }
     float3 V = VPick;
-    float3 lit = 0.0f.xxx;
-    float3 L = lightSourcePosition[0].xyz;
-    if (dot(L, L) > 9.9999999392252902907785028219223e-09f)
+    float3 cardPosView = mul(float4(cardPosModel, 1.0f), modelViewMatrix).xyz;
+
+    // Wave 241: OpenPBR v1.1.1 BRDF + thin-walled foliage subsurface scattering (parity with pbrm_default_ps.hlsl & PBRMaterialEditorQt).
+    float3 cClamped = clamp(colour.xyz, 0.0f.xxx, 1.0f.xxx);
+    float3 base = lerp(cClamped / 12.92f, pow((cClamped + 0.055f) / 1.055f, 2.4f.xxx), step(0.04045f.xxx, cClamped));
+    float rough = hasMaskSheet ? clamp(mask.r, OPENPBR_MIN_PERCEPTUAL_ROUGHNESS, 1.0f) : 0.78f;
+    float ao = (useBakedAo && hasMaskSheet) ? clamp(mask.b, 0.0f, 1.0f) : 1.0f;
+    float skyVis = (hasMaskSheet && mask.g > 0.002f) ? clamp(mask.g, 0.0f, 1.0f) : 1.0f;
+    float combinedAo = clamp(ao * skyVis, 0.0f, 1.0f);
+    float sssW = hasMaskSheet ? clamp(mask.a, 0.0f, 1.0f) : 0.0f;
+    const float sssG = 0.25f; // OpenPBR v1.1.1 thin-walled foliage scatter anisotropy (forward-biased)
+    const float3 F0 = float3(0.04f, 0.04f, 0.04f);
+
+    float3 outDiff = 0.0f.xxx;
+    float3 outSpec = 0.0f.xxx;
+
+    if (((cellOn && (!cellInterior)) && cellHasDir) && (!cardLightRed))
     {
-        L = normalize(L);
-        float NdotL = dot(nView, L);
-        float NdotLArg4 = NdotL;
-        float NdotVArg = dot(nView, V);
-        float LdotVArg = dot(L, V);
-        float roughnessArg = 1.0f;
-        float VdotHArg = max(dot(V, normalize(L + V)), 1.1920928955078125e-07f);
-        float F0Arg = 0.039999999105930328369140625f;
-        float diff = OrenNayarFull(NdotLArg4, NdotVArg, LdotVArg, roughnessArg) * (1.0f - fresnelSchlick5(VdotHArg, F0Arg));
-        lit = sqrt(max(lightSourceDiffuse[0].xyz, 0.0f.xxx)) * diff;
-        // lane BOUNCE1: the far card takes the near surfaces' sun, x the imagespace Sunlight Scale outdoors
-        if ((cellOn && (!cellInterior)) && (cellSunScale > 0.0f))
+        float3 Pw = cellWorldPos(cardPosView);
+        float3 Nw = cellWorldDir(nView);
+        float3 Vw = cellWorldDir(V);
+        float3 Ld = normalize(cellDirTo);
+        float NdotV = clamp(dot(Nw, Vw), 1e-4f, 1.0f);
+        float2 dfg = OpenPBR_EnvBRDF(rough, NdotV);
+        float3 Espec = max(F0 * dfg.x + dfg.y, 0.0f.xxx);
+        float3 keepInd = clamp(1.0f.xxx - Espec, 0.0f.xxx, 1.0f.xxx);
+        float3 diffAo = OpenPBR_MultiBounceAO(base, combinedAo);
+        float specAo = OpenPBR_SpecularOcclusion(NdotV, rough, combinedAo);
+
+        float vis = 1.0f;
+        float airDif = 0.0f;
+        if (!cardSunRed)
         {
-            lit *= sqrt(cellSunScale);
+            vis = cardCloudT(cardPosView);
+            float2 airTD = wwVolAirSunTD(cardPosView);
+            vis *= airTD.x;
+            airDif = airTD.y;
         }
-    }
-    float aoPick;
-    if (useBakedAo && hasMaskSheet)
-    {
-        aoPick = mask.z;
+        float3 sunC = max(cellDirColor, 0.0f.xxx) * vis;
+        float rS = OpenPBR_FilterPerceptualRoughnessForEmitter(rough, OPENPBR_SUN_ANGULAR_RADIUS);
+        float3 H = normalize(Ld + Vw);
+        float NoL = saturate(dot(Nw, Ld));
+        float NoH = saturate(dot(Nw, H));
+        float VoH = saturate(dot(Vw, H));
+        float LoH = saturate(dot(Ld, H));
+
+        float3 dSpec = OpenPBR_DirectSpecular(F0, rS, NoL, NdotV, NoH, VoH);
+        float3 dDiff = base * NoL * OpenPBR_DirectDiffuseWeight(F0, NdotV, NoL, LoH, 0.0f);
+        if (sssW > 0.001f)
+        {
+            // OpenPBR v1.1.1 thin-walled subsurface (eq. 84-85, parity with PBRMaterialEditorQt pbr_mesh.hlsl)
+            float3 frontSss = saturate(1.0f - OpenPBR_F_Schlick(F0, LoH)) * base * (0.5f * (1.0f - sssG)) * NoL;
+            float NoLBack = saturate(dot(-Nw, Ld));
+            float3 backSss = keepInd * base * (0.5f * (1.0f + sssG)) * NoLBack;
+            dDiff = lerp(dDiff, frontSss, sssW) + sssW * backSss;
+        }
+        outDiff += dDiff * sunC;
+        outSpec += dSpec * sunC;
+
+        // Air-scattered diffuse skylight
+        outDiff += base * keepInd * max(cellDirColor, 0.0f.xxx) * (airDif * (0.5f + 0.5f * Nw.z)) * diffAo;
+
+        // Weather DALC ambient + energy-conserving thin-walled back-ambient + DALC specular reflection
+        float3 ambLin = cellExtDalc ? max(cellAmbient(Nw, Pw), 0.0f.xxx)
+            : (max(lightSourceAmbient.xyz, 0.0f.xxx) * (0.375f * 0.375f));
+        float3 backAmbLin = cellExtDalc ? max(cellAmbient(-Nw, Pw), 0.0f.xxx) : ambLin;
+        float3 reflAmbLin = cellExtDalc ? max(cellAmbient(reflect(-Vw, Nw), Pw), 0.0f.xxx) : ambLin;
+        if (cellGiSky && false && ((cellRed & 131072) == 0))
+        {
+            float skyK = 1.0f - cellGiSkyK(Pw, Nw);
+            ambLin *= skyK;
+            backAmbLin *= skyK;
+            reflAmbLin *= skyK;
+        }
+        outDiff += (ambLin * lerp(1.0f, 0.5f * (1.0f - sssG), sssW) + backAmbLin * (sssW * 0.5f * (1.0f + sssG)))
+            * base * keepInd * diffAo;
+        outSpec += reflAmbLin * Espec * specAo;
+
+        // Local cell point/spot lights, far surfels, and SSGI
+        float3 diffL, diffOnL, specL;
+        cellSumLights(Pw, Nw, Vw, 1.0f - rough, diffL, diffOnL, specL);
+        float3 giL = cellSsgiE(0.0f.xxx) * OPENPBR_INV_PI;
+        float3 farF, farGP;
+        float farW = cellFarTerms(Pw, Nw, farF, farGP);
+        if (farW > 0.0f)
+        {
+            giL = max(giL - farGP * farW, 0.0f.xxx);
+            diffOnL += farF * farW;
+        }
+        outDiff += base * keepInd * (diffOnL + giL);
+        outSpec += specL * F0;
     }
     else
     {
-        aoPick = 1.0f;
+        float NdotV = clamp(dot(nView, V), 1e-4f, 1.0f);
+        float2 dfg = OpenPBR_EnvBRDF(rough, NdotV);
+        float3 Espec = max(F0 * dfg.x + dfg.y, 0.0f.xxx);
+        float3 keepInd = clamp(1.0f.xxx - Espec, 0.0f.xxx, 1.0f.xxx);
+        float3 diffAo = OpenPBR_MultiBounceAO(base, combinedAo);
+        float specAo = OpenPBR_SpecularOcclusion(NdotV, rough, combinedAo);
+
+        float3 L = lightSourcePosition[0].xyz;
+        if (dot(L, L) > 1e-8f)
+        {
+            L = normalize(L);
+            float3 sunC = max(lightSourceDiffuse[0].xyz, 0.0f.xxx);
+            if ((cellOn && (!cellInterior)) && (cellSunScale > 0.0f))
+            {
+                sunC *= cellSunScale;
+            }
+            float rS = OpenPBR_FilterPerceptualRoughnessForEmitter(rough, OPENPBR_SUN_ANGULAR_RADIUS);
+            float3 H = normalize(L + V);
+            float NoL = saturate(dot(nView, L));
+            float NoH = saturate(dot(nView, H));
+            float VoH = saturate(dot(V, H));
+            float LoH = saturate(dot(L, H));
+
+            float3 dSpec = OpenPBR_DirectSpecular(F0, rS, NoL, NdotV, NoH, VoH);
+            float3 dDiff = base * NoL * OpenPBR_DirectDiffuseWeight(F0, NdotV, NoL, LoH, 0.0f);
+            if (sssW > 0.001f)
+            {
+                float3 frontSss = saturate(1.0f - OpenPBR_F_Schlick(F0, LoH)) * base * (0.5f * (1.0f - sssG)) * NoL;
+                float NoLBack = saturate(dot(-nView, L));
+                float3 backSss = keepInd * base * (0.5f * (1.0f + sssG)) * NoLBack;
+                dDiff = lerp(dDiff, frontSss, sssW) + sssW * backSss;
+            }
+            outDiff += dDiff * sunC;
+            outSpec += dSpec * sunC;
+        }
+        float3 ambLin = max(lightSourceAmbient.xyz, 0.0f.xxx) * (0.375f * 0.375f);
+        outDiff += ambLin * base * keepInd * diffAo;
+        outSpec += ambLin * Espec * specAo;
+
+        if (cellOn)
+        {
+            float3 Pw = cellWorldPos(cardPosView);
+            float3 Nw = cellWorldDir(nView);
+            float3 Vw = cellWorldDir(V);
+            float3 diffL, diffOnL, specL;
+            cellSumLights(Pw, Nw, Vw, 1.0f - rough, diffL, diffOnL, specL);
+            float3 giL = cellSsgiE(0.0f.xxx) * OPENPBR_INV_PI;
+            float3 farF, farGP;
+            float farW = cellFarTerms(Pw, Nw, farF, farGP);
+            if (farW > 0.0f)
+            {
+                giL = max(giL - farGP * farW, 0.0f.xxx);
+                diffOnL += farF * farW;
+            }
+            if (cellInterior)
+            {
+                outDiff = base * keepInd * (diffOnL + giL);
+                outSpec = specL * F0;
+                if (cellHasDalc)
+                {
+                    float3 ambI = max(cellAmbient(Nw, Pw), 0.0f.xxx);
+                    if (cellGiAmb != 0)
+                        ambI = cellAmbGi(ambI, giL, Pw, Nw);
+                    outDiff += ambI * base * keepInd * diffAo;
+                    outSpec += max(cellAmbient(reflect(-Vw, Nw), Pw), 0.0f.xxx) * Espec * specAo;
+                }
+                if (cellHasDir)
+                {
+                    float3 LdI = normalize(cellDirTo);
+                    float rSI = OpenPBR_FilterPerceptualRoughnessForEmitter(rough, OPENPBR_SUN_ANGULAR_RADIUS);
+                    float3 HI = normalize(LdI + Vw);
+                    float NoLI = saturate(dot(Nw, LdI));
+                    float NoHI = saturate(dot(Nw, HI));
+                    float VoHI = saturate(dot(Vw, HI));
+                    float LoHI = saturate(dot(LdI, HI));
+                    float3 dSpecI = OpenPBR_DirectSpecular(F0, rSI, NoLI, NdotV, NoHI, VoHI);
+                    float3 dDiffI = base * NoLI * OpenPBR_DirectDiffuseWeight(F0, NdotV, NoLI, LoHI, 0.0f);
+                    if (sssW > 0.001f)
+                    {
+                        float3 frontSssI = saturate(1.0f - OpenPBR_F_Schlick(F0, LoHI)) * base * (0.5f * (1.0f - sssG)) * NoLI;
+                        float NoLBackI = saturate(dot(-Nw, LdI));
+                        float3 backSssI = keepInd * base * (0.5f * (1.0f + sssG)) * NoLBackI;
+                        dDiffI = lerp(dDiffI, frontSssI, sssW) + sssW * backSssI;
+                    }
+                    float3 sunCI = max(cellDirColor, 0.0f.xxx);
+                    outDiff += dDiffI * sunCI;
+                    outSpec += dSpecI * sunCI;
+                }
+            }
+            else
+            {
+                outDiff += base * keepInd * (diffOnL + giL);
+                outSpec += specL * F0;
+            }
+        }
     }
-    // CLAUSE C25 (spec 293..295): the AO the bake measured from the height
-    // neighbourhood, multiplied into the AMBIENT term only -- never into the
-    // direct term, where it would double-count the shading the light already
-    // does. No material model is needed for this, which is why it is here and
-    // the gloss beside it is not.
-    float ao = aoPick;
-    float3 ambient = (sqrt(max(lightSourceAmbient.xyz, 0.0f.xxx)) * 0.375f) * ao;
-    // AND THE TONEMAP, which this shader was the only one in the tree without.
-    // Verbatim `fo4_default.frag`'s curve, with `A.a` = toneMapScale and
-    // `D.a` = brightnessScale, which is what its vertex stage packs there.
-    float3 lc = colour.xyz * (lit + ambient);
-    // lane PERFLOAD1 P2: outdoors with the weather's sun the card takes the near trees' inputs (fo4_default.frag,
-    // SUNCELL1): cellLit gets the weather's directional ambient (DALC, the hour's keys) x the baked AO alone, and adds
-    // the hour's sun itself (cellDirColor, Sunlight Scale in). The viewport sun and the flat NAM0 ambient above follow
-    // the viewport, not the hour: with them the card was lit twice and glowed at 3 AM outside the near square.
-    if (((cellOn && (!cellInterior)) && cellHasDir) && (!cardLightRed))
+
+    float3 lin = max(outDiff + outSpec, 0.0f.xxx);
+    if (hasEmissiveSheet)
     {
-        float3 cardPosV = mul(float4(cardPosModel, 1.0f), modelViewMatrix).xyz;
-        float3 dirViewArg5 = nView;
-        float3 Nw = cellWorldDir(dirViewArg5);
-        float3 AxPick;
-        if (cellExtDalc)
-        {
-            float3 posViewArg13 = cardPosV;
-            float3 NArg22 = Nw;
-            float3 PArg22 = cellWorldPos(posViewArg13);
-            AxPick = sqrt(max(cellAmbient(NArg22, PArg22), 0.0f.xxx));
-        }
-        else
-        {
-            AxPick = sqrt(max(lightSourceAmbient.xyz, 0.0f.xxx)) * 0.375f;
-        }
-        float3 Ax = AxPick;
-        Ax *= ao;
-        bool cond56 = cellGiSky && false;
-        bool cond55;
-        if (cond56)
-        {
-            cond55 = (cellRed & 131072) == 0;
-        }
-        else
-        {
-            cond55 = cond56;
-        }
-        if (cond55)
-        {
-            float3 posViewArg12 = cardPosV;
-            float3 PArg21 = cellWorldPos(posViewArg12);
-            float3 NArg21 = Nw;
-            Ax *= sqrt(1.0f - cellGiSkyK(PArg21, NArg21));
-        }
-        cellExtAmb = Ax * Ax;
-        lc = colour.xyz * Ax;
-        // lane DEBUGVIEW1 item 2: the clouds and the air cut the card's sun as the near trees'
-        if (!cardSunRed)
-        {
-            float3 posViewArg11 = cardPosV;
-            cellDirVis = cardCloudT(posViewArg11);
-            float3 posViewArg10 = cardPosV;
-            float2 airTD = wwVolAirSunTD(posViewArg10);
-            cellDirVis *= airTD.x;
-            cellAirDif = airTD.y;
-        }
+        float3 eClamped = clamp(emissive, 0.0f.xxx, 1.0f.xxx);
+        float3 emLin = lerp(eClamped / 12.92f, pow((eClamped + 0.055f) / 1.055f, 2.4f.xxx), step(0.04045f.xxx, eClamped));
+        lin += emLin * emissiveScale;
     }
-    // lane FARLOD1: the cell path, in fo4_default.frag's order -- the cell's lights on the sqrt-of-linear
-    // colour, the fog on its square, then the cell's imagespace (linear into the HDR frame) in place of
-    // the viewer's curve. Roughness 1, no specular and no cube: the card carries no gloss it shades.
-    float3 cardPosView = mul(float4(cardPosModel, 1.0f), modelViewMatrix).xyz;
-    if (cellOn)
-    {
-        float3 colorArg = lc;
-        float3 albedoArg = colour.xyz;
-        float3 normalViewArg = nView;
-        float3 posViewArg9 = cardPosView;
-        float3 VviewArg = V;
-        float specMaskArg = 0.0f;
-        float3 specColArg = 0.0f.xxx;
-        float alphaRArg = 1.0f;
-        float kSmithArg = 0.5f;
-        float3 emissiveArg = 0.0f.xxx;
-        float3 cubeKArg = 0.0f.xxx;
-        float3 cellLitRet = cellLit(colorArg, albedoArg, normalViewArg, posViewArg9, VviewArg, specMaskArg, specColArg, alphaRArg, kSmithArg, emissiveArg, cubeKArg);
-        lc = cellLitRet;
-    }
+    float3 lc = sqrt(max(lin, 0.0f.xxx));
     bool cond54;
     // lane SKYA: the sky's aerial perspective with the fog off too (the far cards)
     if (!fogOn)

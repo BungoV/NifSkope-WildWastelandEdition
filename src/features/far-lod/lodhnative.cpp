@@ -529,8 +529,10 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	wr.texels = 4;
 	wr.prefix = QStringLiteral( "WaterLOD" );
 
-	// Clear any stale water lookup so farMask=false renders immediately with full waves/reflections/foam
-	wwCellWaterInfoSet( nif, QString() );
+	// Wave 241: Wire .lodl baked water tables (bed depth, shore distance, flow, body class, sky vis)
+	// shifted by chunk.chunkOrigin so chunk-local [0..32768] coordinates sample the exact .lodl world cells.
+	wwCellWaterInfoSet( nif, lodlPath );
+	wwCellWaterInfoSetOrigin( nif, shift[0], shift[1] );
 	QString waterErr;
 	if ( nifAppendLodlFarWater( nif, iRoot, lodlPath, shift, waterRings, &waterErr ) ) {
 		res.waterShapes = wr.shapes;

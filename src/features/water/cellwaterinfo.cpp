@@ -18,6 +18,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QOpenGLContext>
+#include <QPointF>
 #include <QTextStream>
 
 #include <algorithm>
@@ -548,6 +549,7 @@ struct Gpu
 struct State
 {
 	QHash<const void *, std::shared_ptr<Job>> docs;
+	QHash<const void *, QPointF> origins;	// Wave 241: per-document world origin shift (e.g. .lodh chunkOrigin)
 	QHash<QString, std::shared_ptr<Job>> cache;	// path + size + time -> the build (one worldspace kept)
 	QHash<QOpenGLContext *, Gpu> gpu;
 	std::shared_ptr<Job> nativeJob;
@@ -749,6 +751,7 @@ void wwCellWaterInfoSet( const void * nif, const QString & lodl )
 	State & s = st();
 	if ( lodl.isEmpty() ) {
 		s.docs.remove( nif );
+		s.origins.remove( nif );
 		return;
 	}
 	const QFileInfo fi( lodl );
@@ -767,6 +770,16 @@ void wwCellWaterInfoSet( const void * nif, const QString & lodl )
 		} ).detach();
 	}
 	s.docs.insert( nif, job );
+	s.origins.remove( nif );
+}
+
+void wwCellWaterInfoSetOrigin( const void * nif, float ox, float oy )
+{
+	State & s = st();
+	if ( ox == 0.0f && oy == 0.0f )
+		s.origins.remove( nif );
+	else
+		s.origins.insert( nif, QPointF( double( ox ), double( oy ) ) );
 }
 
 int wwCellWaterInfoUniforms( Scene * scene, int unit )
@@ -816,7 +829,8 @@ int wwCellWaterInfoUniforms( Scene * scene, int unit )
 		prog->uni1b( "waterSkyOn", skyOn );
 		if ( skyOn ) {
 			const WwWaterInfoTables & t = job->t;
-			prog->uni4f( "waterSkyGrid", FloatVector4( t.originX, t.originY, t.texel, 254.0f ) );
+			const QPointF orig = s.origins.value( scene->nifModel );
+			prog->uni4f( "waterSkyGrid", FloatVector4( t.originX - float( orig.x() ), t.originY - float( orig.y() ), t.texel, 254.0f ) );
 			prog->uni4f( "waterSkyLayout", FloatVector4( float( t.tilesX ), float( t.tilesY ),
 				float( WwWaterInfoTables::kTileEdge ), float( WwWaterInfoTables::kTilesPerRow ) ) );
 		}
@@ -835,7 +849,8 @@ int wwCellWaterInfoUniforms( Scene * scene, int unit )
 		}
 		if ( g ) {
 			const WwWaterInfoTables & t = job->t;
-			prog->uni4f( "waterInfoGrid", FloatVector4( t.originX, t.originY, t.texel, t.shoreQuantum ) );
+			const QPointF orig = s.origins.value( scene->nifModel );
+			prog->uni4f( "waterInfoGrid", FloatVector4( t.originX - float( orig.x() ), t.originY - float( orig.y() ), t.texel, t.shoreQuantum ) );
 			prog->uni4f( "waterInfoLayout", FloatVector4( float( t.tilesX ), float( t.tilesY ),
 				float( WwWaterInfoTables::kTileEdge ), float( WwWaterInfoTables::kTilesPerRow ) ) );
 		}
@@ -851,7 +866,8 @@ int wwCellWaterInfoUniforms( Scene * scene, int unit )
 		}
 		if ( g && flowReady ) {
 			const WwWaterInfoTables & t = job->t;
-			prog->uni4f( "waterFlowGrid", FloatVector4( t.originX, t.originY, t.flowTexel,
+			const QPointF orig = s.origins.value( scene->nifModel );
+			prog->uni4f( "waterFlowGrid", FloatVector4( t.originX - float( orig.x() ), t.originY - float( orig.y() ), t.flowTexel,
 				float( WwWaterInfoTables::kFlowScale ) ) );
 			prog->uni4f( "waterFlowLayout", FloatVector4( float( t.flowTilesX ), float( t.flowTilesY ),
 				float( WwWaterInfoTables::kTileEdge ), float( WwWaterInfoTables::kTilesPerRow ) ) );
@@ -939,7 +955,8 @@ void wwCellLandShoreUniforms( Scene * scene, bool terrain )
 	prog->uni1b( "landShoreTerrain", terrain );
 	if ( g ) {
 		const WwWaterInfoTables & t = job->t;
-		prog->uni4f( "landShoreGrid", FloatVector4( t.originX, t.originY, t.texel, t.shoreQuantum ) );
+		const QPointF orig = s.origins.value( scene->nifModel );
+		prog->uni4f( "landShoreGrid", FloatVector4( t.originX - float( orig.x() ), t.originY - float( orig.y() ), t.texel, t.shoreQuantum ) );
 		prog->uni4f( "landShoreLayout", FloatVector4( float( t.tilesX ), float( t.tilesY ),
 			float( WwWaterInfoTables::kTileEdge ), float( WwWaterInfoTables::kTilesPerRow ) ) );
 	}
@@ -952,8 +969,10 @@ bool wwCellWaterInfoAt( const void * nif, float x, float y, WwWaterInfoHit & hit
 	if ( !job || job->state.load( std::memory_order_acquire ) != 1 || infoRed() )
 		return false;
 	const WwWaterInfoTables & t = job->t;
+	const QPointF orig = st().origins.value( nif );
 	const int E = WwWaterInfoTables::kTileEdge;
-	const double fx = std::floor( ( double( x ) - t.originX ) / t.texel ), fy = std::floor( ( double( y ) - t.originY ) / t.texel );
+	const double fx = std::floor( ( double( x ) - ( double( t.originX ) - orig.x() ) ) / t.texel ),
+		fy = std::floor( ( double( y ) - ( double( t.originY ) - orig.y() ) ) / t.texel );
 	if ( fx < 0.0 || fy < 0.0 || fx >= double( t.tilesX ) * E || fy >= double( t.tilesY ) * E )
 		return true;	// off the map: dry
 	const int tx = int( fx ), ty = int( fy ), ti = ( ty / E ) * t.tilesX + tx / E;
@@ -1006,16 +1025,19 @@ bool wwCellWaterInfoNative( const void * nif, WwWaterInfoNative & out )
 	out.landAtlasKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[6] );
 	out.skyIndexKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[7] );
 	out.skyAtlasKey = reinterpret_cast<std::uintptr_t>( &g_wiNativeKeys[8] );
-	out.infoGrid[0] = t.originX; out.infoGrid[1] = t.originY; out.infoGrid[2] = t.texel; out.infoGrid[3] = t.shoreQuantum;
+	const QPointF orig = s.origins.value( nif );
+	const float ox = t.originX - float( orig.x() );
+	const float oy = t.originY - float( orig.y() );
+	out.infoGrid[0] = ox; out.infoGrid[1] = oy; out.infoGrid[2] = t.texel; out.infoGrid[3] = t.shoreQuantum;
 	out.infoLayout[0] = float( t.tilesX ); out.infoLayout[1] = float( t.tilesY );
 	out.infoLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.infoLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
-	out.flowGrid[0] = t.originX; out.flowGrid[1] = t.originY; out.flowGrid[2] = t.flowTexel; out.flowGrid[3] = float( WwWaterInfoTables::kFlowScale );
+	out.flowGrid[0] = ox; out.flowGrid[1] = oy; out.flowGrid[2] = t.flowTexel; out.flowGrid[3] = float( WwWaterInfoTables::kFlowScale );
 	out.flowLayout[0] = float( t.flowTilesX ); out.flowLayout[1] = float( t.flowTilesY );
 	out.flowLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.flowLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
-	out.skyGrid[0] = t.originX; out.skyGrid[1] = t.originY; out.skyGrid[2] = t.texel; out.skyGrid[3] = 254.0f;
+	out.skyGrid[0] = ox; out.skyGrid[1] = oy; out.skyGrid[2] = t.texel; out.skyGrid[3] = 254.0f;
 	out.skyLayout[0] = float( t.tilesX ); out.skyLayout[1] = float( t.tilesY );
 	out.skyLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.skyLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
-	out.landGrid[0] = t.originX; out.landGrid[1] = t.originY; out.landGrid[2] = t.texel; out.landGrid[3] = t.shoreQuantum;
+	out.landGrid[0] = ox; out.landGrid[1] = oy; out.landGrid[2] = t.texel; out.landGrid[3] = t.shoreQuantum;
 	out.landLayout[0] = float( t.tilesX ); out.landLayout[1] = float( t.tilesY );
 	out.landLayout[2] = float( WwWaterInfoTables::kTileEdge ); out.landLayout[3] = float( WwWaterInfoTables::kTilesPerRow );
 	return true;
