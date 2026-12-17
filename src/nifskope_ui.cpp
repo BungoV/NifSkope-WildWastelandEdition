@@ -219,6 +219,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <QToolBar>
 #include <QToolButton>
+#include <QAbstractButton>
+#include <QTextDocument>
+#include <QTextDocumentFragment>
 #include <QSpinBox>
 #include <QRadioButton>
 #include <QToolTip>
@@ -31778,9 +31781,68 @@ public:
 } // namespace
 #endif
 
+namespace {
+/*! Wave 197: EVERY ICON BUTTON SAYS WHAT IT IS. A button with no text has no accessible name either, so UI
+ *  Automation (Narrator, NVDA, test rigs) met sixteen "unlabeled button"s on the main window alone: the
+ *  viewport toolbar icons, every dock's close cross, the title bar's minimize / maximize / close and the
+ *  new-tab plus. Each already has a tooltip, which is the sentence a sighted user reads; its first line
+ *  becomes the name. Re-read when the tooltip changes (Maximize <-> Restore), and never over a name that
+ *  was set on purpose. */
+class WwAccessibleNameFilter final : public QObject
+{
+public:
+	using QObject::QObject;
+	bool eventFilter( QObject * o, QEvent * e ) override
+	{
+		if ( e->type() != QEvent::Show && e->type() != QEvent::ToolTipChange )
+			return false;
+		auto * b = qobject_cast<QAbstractButton *>( o );
+		if ( !b || !b->text().isEmpty() )
+			return false;
+		if ( !b->accessibleName().isEmpty() && !b->property( "wwAutoAccName" ).toBool() )
+			return false;
+		QString tip = b->toolTip();
+		if ( tip.isEmpty() )
+			if ( auto * tb = qobject_cast<QToolButton *>( b ) )
+				if ( tb->defaultAction() )
+					tip = tb->defaultAction()->text();
+		if ( Qt::mightBeRichText( tip ) )
+			tip = QTextDocumentFragment::fromHtml( tip ).toPlainText();
+		// a rich-text <br> comes back as U+2028, not '\n'
+		tip.replace( QChar::LineSeparator, QLatin1Char( '\n' ) ).replace( QChar::ParagraphSeparator, QLatin1Char( '\n' ) );
+		const QString full = tip.simplified();
+		tip = tip.section( QLatin1Char( '\n' ), 0, 0 ).remove( QLatin1Char( '&' ) ).trimmed();
+		// A name is a label, not the help sentence: "Toggle X-ray: see through geometry (...)" is
+		// named "Toggle X-ray" and the whole tooltip becomes the description. Short ones stay whole
+		// ("Viewport shading: Real-Time" keeps its state).
+		if ( tip.size() > 40 && tip.indexOf( QLatin1String( ": " ) ) > 0 )
+			tip = tip.left( tip.indexOf( QLatin1String( ": " ) ) );
+		if ( tip.isEmpty() || tip == b->accessibleName() )
+			return false;
+		if ( b->accessibleDescription().isEmpty() || b->property( "wwAutoAccName" ).toBool() )
+			b->setAccessibleDescription( full != tip ? full : QString() );
+		b->setAccessibleName( tip );
+		b->setProperty( "wwAutoAccName", true );
+		return false;
+	}
+};
+} // namespace
+
 void NifSkope::showEvent( QShowEvent * e )
 {
 	QMainWindow::showEvent( e );
+	{
+		static bool accNameFilterInstalled = false;	// once per application
+		if ( !accNameFilterInstalled ) {
+			accNameFilterInstalled = true;
+			qApp->installEventFilter( new WwAccessibleNameFilter( qApp ) );
+			// the widgets already on screen had their Show before the filter existed
+			for ( QAbstractButton * b : findChildren<QAbstractButton *>() ) {
+				QEvent ev( QEvent::ToolTipChange );
+				QCoreApplication::sendEvent( b, &ev );
+			}
+		}
+	}
 #ifdef Q_OS_WIN
 	if ( !wwWinFrameInitialized ) {
 		wwWinFrameInitialized = true;
