@@ -365,7 +365,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setFixedHeight( 28 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 7, 7, 7, 1 );
+	lay->setContentsMargins( 7, 4, 7, 4 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
