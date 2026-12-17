@@ -1537,6 +1537,7 @@ struct FarCardsOff
 	int psVolRect = -1, psVolAirMed = -1, psVolAirLayer = -1, psVolAirGround = -1;
 	int psVolAirTerrU = -1, psVolAirTerrV = -1, psVolAirTerrFU = -1, psVolAirTerrFV = -1;
 	int psVolAirTerrRef = -1, psVolAirFlags = -1, psVolFogBlend = -1;
+	int psCellLightCount = -1, psCellLightPhys = -1, psCellLightPhysB = -1, psCellRed = -1;
 
 	static int findOff( const WwVkPresent::FxField * tab, int n, const char * name )
 	{
@@ -1629,6 +1630,10 @@ struct FarCardsOff
 			f.psVolAirTerrRef = findOff( WwVkPresent::kT_farcards, nPs, "volAirTerrRef" );
 			f.psVolAirFlags = findOff( WwVkPresent::kT_farcards, nPs, "volAirFlags" );
 			f.psVolFogBlend = findOff( WwVkPresent::kT_farcards, nPs, "volFogBlend" );
+			f.psCellLightCount = findOff( WwVkPresent::kT_farcards, nPs, "cellLightCount" );
+			f.psCellLightPhys = findOff( WwVkPresent::kT_farcards, nPs, "cellLightPhys" );
+			f.psCellLightPhysB = findOff( WwVkPresent::kT_farcards, nPs, "cellLightPhysB" );
+			f.psCellRed = findOff( WwVkPresent::kT_farcards, nPs, "cellRed" );
 			return f;
 		}();
 		return o;
@@ -1900,6 +1905,19 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		FarCardsOff::putAt( tmplPs, off.psFogK, ln.fogK, 96 );
 		FarCardsOff::putAt( tmplPs, off.psFogSun, ln.fogSun, 16 );
 		FarCardsOff::putAt( tmplPs, off.psFogSunColour, ln.fogSunColour, 16 );
+		// Wave 268: Wire live local point lights (cellLights t9 + cellLightCount/Phys/Red) into tree impostors
+		if ( ln.lightCount > 0 && ln.lightsBufKey != 0 ) {
+			const std::int32_t iLC = ln.lightCount;
+			const std::int32_t iCR = ln.cellRed;
+			FarCardsOff::putAt( tmplPs, off.psCellLightCount, &iLC, 4 );
+			FarCardsOff::putAt( tmplPs, off.psCellLightPhys, ln.cellLightPhys, 16 );
+			FarCardsOff::putAt( tmplPs, off.psCellLightPhysB, ln.cellLightPhysB, 16 );
+			FarCardsOff::putAt( tmplPs, off.psCellRed, &iCR, 4 );
+			t.tex[9] = WwVkPresent::FarCardTex();
+			t.tex[9].type = 5; // GL_TEXTURE_BUFFER (cellLights)
+			t.tex[9].bufKey = ln.lightsBufKey;
+			t.tex[9].glFmt = 0x8814u; // GL_RGBA32F
+		}
 	}
 	// Wave 246: Wire cloud shadows into Pure-Vulkan far tree impostors so trees match terrain & buildings
 	{
