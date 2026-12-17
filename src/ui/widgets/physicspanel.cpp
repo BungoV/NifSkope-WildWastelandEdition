@@ -149,7 +149,10 @@ PhysicsSimPanel::PhysicsSimPanel( GLView * ogl, NifModel * nif, Mode mode,
 	col->addWidget( showChk );
 	QFrame * showRule = new QFrame( this );
 	showRule->setFrameShape( QFrame::HLine );
-	showRule->setFrameShadow( QFrame::Sunken );
+	// Wave 195: plain and dim, as the Animation popup's rule. Sunken drew from
+	// the palette's light role, a bright white line in the dark skin.
+	showRule->setFrameShadow( QFrame::Plain );
+	showRule->setStyleSheet( QStringLiteral( "color:%1;" ).arg( wwSkinColor( "borderDim" ) ) );
 	col->addWidget( showRule );
 
 	// Run / stop

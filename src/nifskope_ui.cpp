@@ -27307,8 +27307,15 @@ void NifSkope::initDockWidgets()
 		quickScroll->setFrameShape( QFrame::NoFrame );
 		quickScroll->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		quickScroll->setMinimumWidth( quick->minimumSizeHint().width() + 8 );
-		quickScroll->setMinimumHeight( 470 );
 		quickScroll->setMaximumHeight( 640 );
+		// Wave 195: the floor follows the panel. A fixed 470 fell short once the
+		// panel grew, and "More collision tools..." was cut off at the popup's
+		// bottom edge. Re-measured on every open (connected after sync, below),
+		// which is before the menu takes its own size.
+		auto fitQuick = [quickScroll, quick]() {
+			quickScroll->setMinimumHeight( qBound( 200, quick->sizeHint().height(), 640 ) );
+		};
+		fitQuick();
 
 		QWidgetAction * wa = new QWidgetAction( colMenu );
 		wa->setDefaultWidget( quickScroll );
@@ -27328,6 +27335,7 @@ void NifSkope::initDockWidgets()
 		// the keyboard shortcuts change the same state, so the panel re-reads it
 		// every time it is opened rather than trusting what it last wrote
 		connect( colMenu, &QMenu::aboutToShow, quick, &PhysicsSimPanel::sync );
+		connect( colMenu, &QMenu::aboutToShow, quickScroll, fitQuick );
 
 		// Enabled only when the file HAS collision:
 		// Any bhk collision object counts, not only a jointed one: the button is about the file having
