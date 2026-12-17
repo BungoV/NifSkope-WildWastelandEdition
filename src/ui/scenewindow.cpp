@@ -445,9 +445,9 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 
 	const QSettings settings;
 
-	/* ---- 1. Scene & Exposure (expanded) ---- */
-	auto cardScene = addCard( tr( "Scene & Exposure" ),
-		tr( "Lighting mode, exposure, tone mapping, and diagnostics" ), nullptr, true );
+	/* ---- 1. Scene (expanded; Exposure & Tonemapper live in the Shading popover) ---- */
+	auto cardScene = addCard( tr( "Scene" ),
+		tr( "Lighting mode, physical units, and diagnostics" ), nullptr, true );
 
 	modeBox = new QComboBox( tree );
 	modeBox->setObjectName( QStringLiteral( "sceneMode" ) );
@@ -455,24 +455,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	modeBox->setCurrentIndex( std::clamp( wwSceneMode(), 0, 2 ) );
 	wwMatchFieldStyle( modeBox );
 	cardScene->addRow( tr( "Lighting" ), modeBox, false );
-
-	exposureBox = new QDoubleSpinBox( tree );
-	exposureBox->setObjectName( QStringLiteral( "sceneExposure" ) );
-	exposureBox->setRange( -10.0, 10.0 );
-	exposureBox->setSingleStep( 0.1 );
-	exposureBox->setDecimals( 2 );
-	exposureBox->setSuffix( QStringLiteral( " EV" ) );
-	exposureBox->setValue( double( wwSceneExposureEV() ) );
-	wwMakeScrubField( exposureBox );
-	cardScene->addRow( tr( "Exposure" ), exposureBox, false );
-	cardScene->addReset( exposureBox, 0.0 );
-
-	viewBox = new QComboBox( tree );
-	viewBox->setObjectName( QStringLiteral( "sceneViewTransform" ) );
-	viewBox->addItems( { tr( "Standard" ), tr( "AgX" ), tr( "Khronos PBR Neutral" ) } );
-	viewBox->setCurrentIndex( wwSceneViewTransform() );
-	wwMatchFieldStyle( viewBox );
-	cardScene->addRow( tr( "View Transform" ), viewBox, false );
 
 	physUnitsBox = new QComboBox( tree );
 	physUnitsBox->setObjectName( QStringLiteral( "physicalLightUnits" ) );
@@ -877,22 +859,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	connect( gameLightsBox, qOverload<double>( &QDoubleSpinBox::valueChanged ), this, [this, live]( double v ) {
 		if ( live )
 			wwPhysSetGameLights( v );
-		if ( m_repaint )
-			m_repaint();
-	} );
-	connect( exposureBox, qOverload<double>( &QDoubleSpinBox::valueChanged ), this, [this, live]( double v ) {
-		if ( live ) {
-			wwSetSceneExposureEV( float( v ) );
-			wwSceneSaveSettings();
-		}
-		if ( m_repaint )
-			m_repaint();
-	} );
-	connect( viewBox, qOverload<int>( &QComboBox::currentIndexChanged ), this, [this, live]( int i ) {
-		if ( live ) {
-			wwSetSceneViewTransform( i );
-			wwSceneSaveSettings();
-		}
 		if ( m_repaint )
 			m_repaint();
 	} );

@@ -26363,6 +26363,7 @@ void NifSkope::initDockWidgets()
 		ui->tRender->addWidget( btnWire );
 
 		// Wave 163A: PBRM-Editor #Card Viewport Shading Popover
+		wwSceneLoadSettings();
 		QToolButton * shadeButton = new QToolButton( this );
 		shadeButton->setPopupMode( QToolButton::InstantPopup );
 		shadeButton->setAutoRaise( true );
@@ -26579,6 +26580,82 @@ void NifSkope::initDockWidgets()
 		fogLay->addWidget( sldFog, 1 );
 		fogLay->addWidget( lblFog, 0 );
 		rtForm->addRow( tr( "Fog Density" ), fogRow );
+
+		// Wave 236C: Tonemapper & Exposure moved from Scene window into Shading popover
+		auto * cmbTonemap = new QComboBox( pop );
+		cmbTonemap->setObjectName( QStringLiteral( "ShadingTonemapCombo" ) );
+		cmbTonemap->addItem( tr( "GT7 (Physical)" ), int( WwViewGT7 ) );
+		cmbTonemap->addItem( tr( "ACES" ), int( WwViewACES ) );
+		cmbTonemap->addItem( tr( "AgX" ), int( WwViewAgX ) );
+		cmbTonemap->addItem( tr( "Khronos PBR Neutral" ), int( WwViewPbrNeutral ) );
+		cmbTonemap->addItem( tr( "Reinhard" ), int( WwViewReinhard ) );
+		cmbTonemap->addItem( tr( "Linear (None)" ), int( WwViewStandard ) );
+		cmbTonemap->addItem( tr( "FO4 Filmic (Vanilla)" ), int( WwViewVanilla ) );
+		cmbTonemap->setToolTip( tr( "HDR-to-display tone mapping operator. GT7 (Physical) is Polyphony Digital's Gran Turismo 7 ICtCp operator (250-nit SDR paper white), ACES is filmic and punchy, AgX keeps saturated emissives from skewing hue, Khronos PBR Neutral preserves base material colours, Reinhard is soft legacy compression, Linear clamps raw output, and FO4 Filmic matches vanilla Fallout 4." ) );
+		auto syncTonemapCombo = [cmbTonemap]() {
+			QSignalBlocker blk( cmbTonemap );
+			const int cur = wwSceneViewTransform();
+			const int idx = cmbTonemap->findData( cur );
+			cmbTonemap->setCurrentIndex( idx >= 0 ? idx : 0 );
+		};
+		syncTonemapCombo();
+		connect( cmbTonemap, qOverload<int>( &QComboBox::activated ), this, [this, cmbTonemap]( int idx ) {
+			const int vt = cmbTonemap->itemData( idx ).toInt();
+			wwSetSceneViewTransform( vt );
+			wwSceneSaveSettings();
+			if ( ogl )
+				ogl->update();
+		} );
+		rtForm->addRow( tr( "Tonemapper" ), cmbTonemap );
+
+		auto * expRow = new QWidget( pop );
+		auto * expLay = new QHBoxLayout( expRow );
+		expLay->setContentsMargins( 0, 0, 0, 0 );
+		expLay->setSpacing( 6 );
+		auto * sldExposure = new QSlider( Qt::Horizontal, expRow );
+		sldExposure->setObjectName( QStringLiteral( "ShadingExposureSlider" ) );
+		sldExposure->setRange( -400, 400 );
+		sldExposure->setSingleStep( 10 );
+		sldExposure->setPageStep( 50 );
+		sldExposure->setToolTip( tr( "Exposure bias in EV (-4.0 to +4.0 EV)" ) );
+		auto * lblExposure = new QLabel( expRow );
+		lblExposure->setObjectName( QStringLiteral( "Muted" ) );
+		lblExposure->setFixedWidth( 48 );
+		lblExposure->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		auto * btnExpReset = new QToolButton( expRow );
+		btnExpReset->setObjectName( QStringLiteral( "ShadingExposureResetBtn" ) );
+		btnExpReset->setText( QStringLiteral( "0" ) );
+		btnExpReset->setFixedSize( 20, 20 );
+		btnExpReset->setToolTip( tr( "Reset Exposure to 0.0 EV" ) );
+		auto syncExposureSlider = [sldExposure, lblExposure]() {
+			QSignalBlocker blk( sldExposure );
+			const double ev = double( wwSceneExposureEV() );
+			sldExposure->setValue( int( std::lround( std::clamp( ev, -4.0, 4.0 ) * 100.0 ) ) );
+			lblExposure->setText( QString::asprintf( "%+.1f EV", ev ) );
+		};
+		syncExposureSlider();
+		connect( sldExposure, &QSlider::valueChanged, this, [this, lblExposure]( int v ) {
+			const double ev = double( v ) * 0.01;
+			lblExposure->setText( QString::asprintf( "%+.1f EV", ev ) );
+			wwSetSceneExposureEV( float( ev ) );
+			wwSceneSaveSettings();
+			if ( ogl )
+				ogl->update();
+		} );
+		connect( btnExpReset, &QToolButton::clicked, sldExposure, [sldExposure]() {
+			sldExposure->setValue( 0 );
+		} );
+		expLay->addWidget( sldExposure, 1 );
+		expLay->addWidget( lblExposure, 0 );
+		expLay->addWidget( btnExpReset, 0 );
+		rtForm->addRow( tr( "Exposure" ), expRow );
+
+		connect( shadeMenu, &QMenu::aboutToShow, pop, [pop, syncTonemapCombo, syncExposureSlider]() {
+			syncTonemapCombo();
+			syncExposureSlider();
+			pop->adjustSize();
+		} );
+
 		rtLay->addLayout( rtForm );
 
 		auto * btnSceneSettings = new QPushButton( tr( "Scene Graphics Settings..." ), pop );

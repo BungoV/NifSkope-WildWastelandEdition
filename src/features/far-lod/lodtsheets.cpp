@@ -537,20 +537,23 @@ bool LodtSheets::tile( int tx, int ty, LodtSheetTile & out, QString * why )
 		return o.flush();
 	};
 
-	QString colour, msn, emissive;
-	if ( !unpack( d->colourSheet, "c", colour ) )
+	QString colour, msn, rmaos, emissive;
+	if ( !unpack( d->colourSheet, "_bc", colour ) )
 		return no( QString( "could not unpack tile %1,%2's colour sheet" ).arg( tx ).arg( ty ) );
-	if ( !unpack( d->msnSheet, "n", msn ) )
+	if ( !unpack( d->msnSheet, "_n", msn ) )
 		return no( QString( "could not unpack tile %1,%2's msn sheet" ).arg( tx ).arg( ty ) );
+	if ( !unpack( d->maskSheet, "_rmaos", rmaos ) )
+		return no( QString( "could not unpack tile %1,%2's mask sheet" ).arg( tx ).arg( ty ) );
 	int emissiveSheet = -1;
 	for ( int i = 0; i < int( d->h.sheetCount ); i++ )
 		if ( d->h.sheets[i].role == LODV_ROLE_EMISSIVE )
 			emissiveSheet = i;
-	if ( !unpack( emissiveSheet, "e", emissive ) )
+	if ( !unpack( emissiveSheet, "_e", emissive ) )
 		return no( QString( "could not unpack tile %1,%2's emissive sheet" ).arg( tx ).arg( ty ) );
 
 	out.colour = colour;
 	out.msn = msn;
+	out.rmaos = rmaos;
 	out.emissive = emissive;
 	return !colour.isEmpty();
 }

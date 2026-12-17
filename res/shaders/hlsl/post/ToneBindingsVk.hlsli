@@ -36,6 +36,8 @@ struct ToneJob
 #define TONE_F_FOGBLOOM		( 1 << 9 )	// cellFogBloomOn
 #define TONE_F_CELLON		( 1 << 10 )	// cellOn && cellIsOn
 #define TONE_F_BACKDROP		( 1 << 11 )	// hdrBackdropOn
+#define TONE_TM_SHIFT		12			// Wave 236C: bits 12-15 select tonemapOp (0=GT7, 1=Vanilla, 2=ACES, 3=AgX, 4=PBR Neutral, 5=Reinhard, 6=Linear)
+#define TONE_TM_MASK		15
 
 TONE_BIND( 0 ) Texture2DMS<float4> ToneFrame : register( t0 );			// the linear frame (GL draws it, shared)
 TONE_BIND( 1 ) Texture2DMS<uint> ToneStencil : register( t1 );			// its stencil (a stencil-aspect view)
@@ -67,6 +69,9 @@ F4FX_ImageSpace ToneImageSpace( ToneJob j )
 	p.foOn = ( j.ints.x & TONE_F_FOBLOOM ) != 0;
 	p.foEc = j.fo.y;
 	p.foFogCap = j.fo.z;
+	p.tonemapOp = ( j.ints.x >> TONE_TM_SHIFT ) & TONE_TM_MASK;
+	if ( p.tonemapOp == 0 && p.vanCurve )
+		p.tonemapOp = 1;
 	return p;
 }
 

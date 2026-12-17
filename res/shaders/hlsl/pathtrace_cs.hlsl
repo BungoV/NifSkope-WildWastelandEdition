@@ -243,14 +243,11 @@ float3 agxTonemap( float3 x )
 	return saturate( v );
 }
 
-float3 acesTonemap( float3 x )
-{
-	float3 v = max( x, 0.0f ) * 0.6f;
-	return saturate( ( v * ( 2.51f * v + 0.03f ) ) / ( v * ( 2.43f * v + 0.59f ) + 0.14f ) );
-}
+#include "post/ToneCommon.hlsli"
 
 float3 linearToSrgb( float3 c )
 {
+	c = clamp( c, 0.0f, 1.0f );
 	float3 lo = c * 12.92f;
 	float3 hi = 1.055f * pow( max( c, 1e-7f ), 1.0f / 2.4f ) - 0.055f;
 	return lerp( lo, hi, step( 0.0031308f, c ) );
@@ -469,11 +466,27 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	gAccum[dtid.xy] = float4( accumRgb, 1.0f );
 
 	float3 exposed = accumRgb * max( camPosExp.w, 0.0f );
-	float3 displayRgb = exposed;
-	if ( tonemapMode == 1u )
-		displayRgb = linearToSrgb( agxTonemap( exposed ) );
-	else if ( tonemapMode == 2u )
-		displayRgb = linearToSrgb( acesTonemap( exposed ) );
+	float3 displayRgb;
+	// Matches WwViewTransform: 0=Linear, 1=AgX, 2=Khronos PBR Neutral, 4=ACES, 5=Reinhard, 6=GT7 (Physical), 7=FO4 Filmic (Vanilla)
+	if ( tonemapMode == 1u ) {
+		displayRgb = F4FX_TonemapAgXDisplay( exposed );
+	} else if ( tonemapMode == 2u ) {
+		displayRgb = linearToSrgb( F4FX_TonemapPbrNeutral( exposed ) );
+	} else if ( tonemapMode == 4u ) {
+		displayRgb = pow( max( F4FX_TonemapACES( exposed ), 0.0f ), 1.0f / 2.2f );
+	} else if ( tonemapMode == 5u ) {
+		displayRgb = pow( max( F4FX_TonemapReinhard( exposed ), 0.0f ), 1.0f / 2.2f );
+	} else if ( tonemapMode == 6u ) {
+		displayRgb = pow( max( F4FX_TonemapPhysicalSdr( exposed ), 0.0f ), 1.0f / 2.2f );
+	} else if ( tonemapMode == 7u ) {
+		float3 x = max( exposed, 0.0f ) * 2.0f;
+		const float E = 0.02f;
+		float3 c = ( x * ( 0.15f * x + 0.05f ) + 0.2f * E ) / ( x * ( 0.15f * x + 0.5f ) + 0.06f ) - E / 0.3f;
+		c /= ( 0.2f * E + 19.376f ) * 0.040856f - E / 0.3f;
+		displayRgb = pow( max( c, 0.0f ), 1.0f / 2.2f );
+	} else {
+		displayRgb = linearToSrgb( F4FX_TonemapLinear( exposed ) );
+	}
 
 	gOutput[dtid.xy] = float4( displayRgb, 1.0f );
 }

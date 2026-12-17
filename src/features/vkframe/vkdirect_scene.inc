@@ -1880,7 +1880,7 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 				// Negate worldUp for bottom-up ViewSlot::color (vkPart flips Y onto swapchain -> right-side-up & 1:1 with overlays)
 				ptFrame.camUp[0]      = -iv[4] * halfH; ptFrame.camUp[1]      = -iv[5] * halfH; ptFrame.camUp[2]      = -iv[6] * halfH;
 				ptFrame.exposure = std::max( wwSceneExposureScale(), 0.05f );
-				ptFrame.tonemapMode = 1u; // AgX sRGB
+				ptFrame.tonemapMode = static_cast<std::uint32_t>( wwSceneViewTransform() );
 				fillDirectPathTraceSky( ptView, ptFrame );
 				ptFrame.bounces = ( ptView && ptView->property( "wwPtBounces" ).isValid() )
 					? std::clamp( ptView->property( "wwPtBounces" ).toInt(), 1, 8 ) : 3;

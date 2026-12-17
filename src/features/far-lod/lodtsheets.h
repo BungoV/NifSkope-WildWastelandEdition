@@ -43,6 +43,8 @@ struct LodtSheetTile
 	//! and resolvable against the cache directory. Empty when the tile is absent.
 	QString colour;
 	QString msn;
+	//! The MASK sheet (role 5, RMAOS), empty when the container carries none.
+	QString rmaos;
 	//! The EMISSIVE sheet (role 6), empty when the container carries none.
 	//! Unpacked for WW_LODL_CHANNEL=emissive only -- nothing else binds it.
 	QString emissive;

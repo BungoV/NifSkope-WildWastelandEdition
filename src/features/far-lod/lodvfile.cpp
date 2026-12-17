@@ -100,13 +100,22 @@ bool validFormat( quint16 f, int role )
 	/* ONE FORMAT PER ROLE THAT HAS ONE. Height is R16 and horizon is RGBA8
 	 * because both carry a NUMBER a consumer compares, not a colour it looks
 	 * at, and a block-compressed number is a number with a quantisation floor
-	 * nobody declared. Everything else is BC1 or BC3. */
+	 * nobody declared. Everything else is BC1, BC3, BC5, or BC7. */
 	if ( role == LODV_ROLE_HEIGHT )
 		return f == LODV_DXGI_R16_UNORM;
 	if ( role == LODV_ROLE_HORIZON )
 		return f == LODV_DXGI_R8G8B8A8_UNORM;
 	return f == LODV_DXGI_BC1_UNORM || f == LODV_DXGI_BC1_UNORM_SRGB
-		|| f == LODV_DXGI_BC3_UNORM || f == LODV_DXGI_BC3_UNORM_SRGB;
+		|| f == LODV_DXGI_BC3_UNORM || f == LODV_DXGI_BC3_UNORM_SRGB
+		|| f == LODV_DXGI_BC5_UNORM
+		|| f == LODV_DXGI_BC7_UNORM || f == LODV_DXGI_BC7_UNORM_SRGB;
+}
+
+inline bool isBlock16Format( quint16 fmt )
+{
+	return fmt == LODV_DXGI_BC3_UNORM || fmt == LODV_DXGI_BC3_UNORM_SRGB
+		|| fmt == LODV_DXGI_BC5_UNORM
+		|| fmt == LODV_DXGI_BC7_UNORM || fmt == LODV_DXGI_BC7_UNORM_SRGB;
 }
 
 //! Serialise the header fields into 256 bytes. `indexCrc32` is left zero; the
@@ -235,7 +244,7 @@ quint32 lodvSheetMipBytes( const LodvHeaderFields & h, int sheet, int mip, bool 
 	const LodvSheetDesc & sd = h.sheets[sheet];
 	const quint16 fmt = ( cover && sd.dxgiFormatCover != sd.dxgiFormat )
 		? sd.dxgiFormatCover : sd.dxgiFormat;
-	const quint32 blockBytes = ( fmt == LODV_DXGI_BC3_UNORM || fmt == LODV_DXGI_BC3_UNORM_SRGB ) ? 16 : 8;
+	const quint32 blockBytes = isBlock16Format( fmt ) ? 16 : 8;
 	return ( s / 4 ) * ( s / 4 ) * blockBytes;
 }
 
@@ -296,7 +305,7 @@ int lodvSheetUnitBytes( const LodvHeaderFields & h, int sheet, bool cover )
 		return 4;
 	const quint16 fmt = ( cover && sd.dxgiFormatCover != sd.dxgiFormat )
 		? sd.dxgiFormatCover : sd.dxgiFormat;
-	return ( fmt == LODV_DXGI_BC3_UNORM || fmt == LODV_DXGI_BC3_UNORM_SRGB ) ? 16 : 8;
+	return isBlock16Format( fmt ) ? 16 : 8;
 }
 
 namespace {
@@ -367,10 +376,19 @@ quint32 lodvCollapseUniform( const LodvHeaderFields & h, bool cover, const QByte
 		for ( quint32 i = quint32( unit ); one && i < n; i += quint32( unit ) )
 			if ( std::memcmp( p + off, p + off + i, size_t( unit ) ) != 0 )
 				one = false;
-		if ( one && unit == 8 )
+		if ( one && unit == 8 ) {
 			one = bcColourHalfIsOneValue( p + off );
-		else if ( one && unit == 16 )
-			one = bcAlphaHalfIsOneValue( p + off ) && bcColourHalfIsOneValue( p + off + 8 );
+		} else if ( one && unit == 16 ) {
+			const LodvSheetDesc & sd = h.sheets[s];
+			const quint16 fmt = ( cover && sd.dxgiFormatCover != sd.dxgiFormat )
+				? sd.dxgiFormatCover : sd.dxgiFormat;
+			if ( fmt == LODV_DXGI_BC3_UNORM || fmt == LODV_DXGI_BC3_UNORM_SRGB )
+				one = bcAlphaHalfIsOneValue( p + off ) && bcColourHalfIsOneValue( p + off + 8 );
+			else if ( fmt == LODV_DXGI_BC5_UNORM )
+				one = bcAlphaHalfIsOneValue( p + off ) && bcAlphaHalfIsOneValue( p + off + 8 );
+			else
+				one = false; // BC7 block uniformity is not tested without a full BC7 decoder
+		}
 		if ( one )
 			mask |= 1u << s;
 		off += n;
@@ -1081,10 +1099,17 @@ bool lodvValidate( const QString & path, LodvHeaderFields * fieldsOut,
 					// the writer's own block test: a block that is not one colour is refused
 					const unsigned char * u = reinterpret_cast<const unsigned char *>( p.constData() ) + at;
 					bool ok = true;
-					if ( unit == 8 )
+					if ( unit == 8 ) {
 						ok = bcColourHalfIsOneValue( u );
-					else if ( unit == 16 )
-						ok = bcAlphaHalfIsOneValue( u ) && bcColourHalfIsOneValue( u + 8 );
+					} else if ( unit == 16 ) {
+						const LodvSheetDesc & sd = fd.sheets[s];
+						const quint16 fmt = ( tcover && sd.dxgiFormatCover != sd.dxgiFormat )
+							? sd.dxgiFormatCover : sd.dxgiFormat;
+						if ( fmt == LODV_DXGI_BC3_UNORM || fmt == LODV_DXGI_BC3_UNORM_SRGB )
+							ok = bcAlphaHalfIsOneValue( u ) && bcColourHalfIsOneValue( u + 8 );
+						else if ( fmt == LODV_DXGI_BC5_UNORM )
+							ok = bcAlphaHalfIsOneValue( u ) && bcAlphaHalfIsOneValue( u + 8 );
+					}
 					if ( !ok )
 						return fail( QString( "refused: tile %1 sheet %2 one-value record is a block "
 							"that does not decode to one value" ).arg( i ).arg( s ) );

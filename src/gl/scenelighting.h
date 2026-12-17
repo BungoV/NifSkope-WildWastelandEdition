@@ -32,7 +32,16 @@ class NifModel;
 class TexCache;
 
 enum WwSceneMode { WwSceneLegacy = 0, WwSceneStudio = 1, WwSceneLookdev = 2 };	// Lookdev: lane PBRR2B (gl/lookdevstage.h)
-enum WwViewTransform { WwViewStandard = 0, WwViewAgX = 1, WwViewPbrNeutral = 2 };
+enum WwViewTransform {
+	WwViewStandard   = 0,	// Linear (None)
+	WwViewAgX        = 1,	// AgX
+	WwViewPbrNeutral = 2,	// Khronos PBR Neutral
+	// 3 is reserved internally for raw linear sky probe capture (lookdevstage.cpp)
+	WwViewACES       = 4,	// ACES (Filmic)
+	WwViewReinhard   = 5,	// Reinhard
+	WwViewGT7        = 6,	// GT7 (Physical)
+	WwViewVanilla    = 7	// FO4 Filmic (Vanilla)
+};
 
 int wwSceneMode();
 void wwSetSceneMode( int mode );

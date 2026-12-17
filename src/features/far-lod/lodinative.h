@@ -119,6 +119,8 @@ struct LodiSceneSpec
 	 *  instance table (CellMeshInst), drawn instanced; no maxTris drop. Views that store a value per vertex per
 	 *  placement (vertex AO stream, sky/ground streams) stay flat. Red WW_CELL_FARLOD_RED=flat. */
 	bool instanced = false;
+	//! Wave 236A: draw ONLY tree placements (every part carries LODO_MAT_TREE), skipping buildings/rocks
+	bool treesOnly = false;
 };
 
 //! lane FARLOD1: what one append put in, counted at the push.

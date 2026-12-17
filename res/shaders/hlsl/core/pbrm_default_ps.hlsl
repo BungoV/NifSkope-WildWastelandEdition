@@ -976,9 +976,25 @@ void frag_main()
 	// --- emission (ED:2519-2521): color x mask x luminance/100, added before exposure; a map REPLACES the
 	// constant unless overridden. Debug "emitmul": constant x map, "emitraw": no /100.
 	float3 pbrEmitLin = (float3)( 0.0 );	// lane SSGI2: the emission alone (cellEmitOut)
+	float3 flatEmitLin = (float3)( 0.0 );	// Wave 236B: full un-dimmed baked emissive for Flat Emissive inspection (wwFlatChannel == 6)
+	float hlodNightFactor = 1.0;
+	{
+#ifdef WW_CELLLIGHTS
+		float3 wSun = cellOn ? cellDirTo : mul( LightDir, envMapRotation );
+		float wSunLen = length( wSun );
+		float sunDirZ = ( wSunLen > 1.0e-5 ) ? ( wSun.z / wSunLen ) : 1.0;
+		hlodNightFactor = ( cellOn && cellInterior ) ? 1.0 : max( fogOn ? fogNight.a : 0.0, smoothstep( 0.25, 0.05, sunDirZ ) );
+#else
+		float3 wSun = mul( LightDir, envMapRotation );
+		float wSunLen = length( wSun );
+		float sunDirZ = ( wSunLen > 1.0e-5 ) ? ( wSun.z / wSunLen ) : 1.0;
+		hlodNightFactor = max( fogOn ? fogNight.a : 0.0, smoothstep( 0.25, 0.05, sunDirZ ) );
+#endif
+	}
 	if ( pbrEmissiveIntensity > 0.0 && r3Term == 0 ) {
 		float3 ecol = pow( max( pbrEmissiveColor, (float3)( 0.0 ) ), (float3)( 2.2 ) );
 		float emask = pbrEmissiveMask;
+		float nightSwitch = 0.0;
 		if ( hasFeature( F_EMISSIVE ) ) {
 			float4 em = EmissiveMap.Sample( _EmissiveMap_sampler, offset );
 			float3 emap = emissiveIsSrgbTex ? em.rgb : srgbToLinear( em.rgb );
@@ -988,17 +1004,22 @@ void frag_main()
 			} else {
 				if ( pbrEmissiveMapColor ) ecol = emap;
 				if ( pbrEmissiveMapMask ) emask = em.a;
+				else if ( hasHlodSkyVisMap || hasHlodBentNormalBA ) nightSwitch = em.a;	// Wave 236B: HLOD _e.dds alpha Day/Night switch (0=always-on, 1=night-only)
 			}
 		}
-		pbrEmitLin = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );
+		float3 rawEmit = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );
+		flatEmitLin = rawEmit;
+		pbrEmitLin = rawEmit * lerp( 1.0, hlodNightFactor, nightSwitch );
 		color.rgb += pbrEmitLin;
 	}
 	if ( hasHlodSkyVisMap ) {
 		float hlodIsProto = 1.0 - step( 0.975, C.a );
 		float3 vEmLin = 4.0 * C.rgb * C.rgb;
 		float3 vEmit = hlodIsProto * vEmLin * max( s.base, float3( 0.18, 0.18, 0.18 ) );
-		pbrEmitLin += vEmit;
-		color.rgb += vEmit;
+		flatEmitLin += vEmit;
+		float3 vEmitLit = vEmit * hlodNightFactor;
+		pbrEmitLin += vEmitLit;
+		color.rgb += vEmitLit;
 	}
 
 #ifdef WW_CELLLIGHTS
@@ -1046,7 +1067,7 @@ void frag_main()
 		else if ( wwFlatChannel == 3 ) flatCol = (float3)( s.metal );
 		else if ( wwFlatChannel == 4 ) flatCol = (float3)( s.ao );
 		else if ( wwFlatChannel == 5 ) flatCol = (float3)( s.weight );
-		else if ( wwFlatChannel == 6 ) flatCol = pow( max( pbrEmitLin, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+		else if ( wwFlatChannel == 6 ) flatCol = pow( max( flatEmitLin, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
 		else if ( wwFlatChannel == 7 ) flatCol = bentNormalView * 0.5 + 0.5;
 		else if ( wwFlatChannel == 8 ) flatCol = C.rgb;
 		else if ( wwFlatChannel == 9 ) flatCol = (float3)( color.a );

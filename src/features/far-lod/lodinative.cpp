@@ -1306,6 +1306,8 @@ bool nifAppendLodiObjects( NifModel * nif, const QModelIndex & iRoot,
 			for ( const MeshPart & tp : parts )
 				if ( tp.materialId >= lib.materials.size() || !( lib.materials[tp.materialId].flags & LODO_MAT_TREE ) )
 					treeAll = false;
+			if ( spec.treesOnly && !treeAll )
+				continue;
 			bool ladderTree = false;	// lane PERFLOAD1 P7
 			if ( treeAll && spec.treeCardLayer && spec.treeCardsOut && base.cardLayer != LODO_NO_CARD ) {
 				const auto lit = spec.treeCardLayer->constFind( base.formId );

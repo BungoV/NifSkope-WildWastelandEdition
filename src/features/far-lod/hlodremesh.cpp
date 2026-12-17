@@ -11320,7 +11320,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 	}
 
-	const QString dPath = atlasBaseOut + QStringLiteral( "_d.dds" );
+	const QString dPath = atlasBaseOut + ( emitPbrm ? QStringLiteral( "_bc.dds" ) : QStringLiteral( "_d.dds" ) );
 	const QString nPath = atlasBaseOut + QStringLiteral( "_n.dds" );
 	const QString vPath = atlasBaseOut + QStringLiteral( "_v.dds" );
 	const QString sPath = atlasBaseOut + QStringLiteral( "_s.dds" );

@@ -132,6 +132,63 @@ float F4FX_TmGreyInv( float y )
 	return 0.5f * ( lo + hi ) / F4FX_TM_PEAK;
 }
 
+// Wave 236C: PBRMaterialEditorQt tonemap operators (ACES, AgX, Khronos PBR Neutral, Reinhard, Linear)
+// Exact math from PBRMaterialEditorQt/shaders/vk/tonemap_ops.hlsli + lookdev_output.glsl.
+static const float3x3 F4FX_AGX_INSET = float3x3(
+	0.84247906f, 0.07843360f, 0.07922375f,
+	0.04232824f, 0.87846864f, 0.07916613f,
+	0.04237565f, 0.07843360f, 0.87914297f );
+
+float3 F4FX_TonemapACES( float3 c )
+{
+	c = max( c, float3( 0.0f, 0.0f, 0.0f ) );
+	return clamp( ( c * ( 2.51f * c + 0.03f ) ) / ( c * ( 2.43f * c + 0.59f ) + 0.14f ), 0.0f, 1.0f );
+}
+
+float3 F4FX_TonemapAgXDisplay( float3 c )
+{
+	float3 y = mul( F4FX_AGX_INSET, max( c, float3( 1e-6f, 1e-6f, 1e-6f ) ) );
+	float3 x = clamp( ( log2( max( y, float3( 1e-6f, 1e-6f, 1e-6f ) ) ) + 12.47393f ) / 16.5f, 0.0f, 1.0f );
+	float3 x2 = x * x;
+	float3 x4 = x2 * x2;
+	x = 15.5f * x4 * x2 - 40.14f * x4 * x + 31.96f * x4 - 6.868f * x2 * x + 0.4298f * x2 + 0.1191f * x - 0.00232f;
+	return clamp( x, 0.0f, 1.0f );
+}
+
+float3 F4FX_TonemapAgXLinear( float3 c )
+{
+	return pow( max( F4FX_TonemapAgXDisplay( c ), float3( 0.0f, 0.0f, 0.0f ) ), float3( 2.2f, 2.2f, 2.2f ) );
+}
+
+float3 F4FX_TonemapPbrNeutral( float3 color )
+{
+	color = max( color, float3( 0.0f, 0.0f, 0.0f ) );
+	const float startCompression = 0.8f - 0.04f;
+	const float desaturation = 0.15f;
+	float x = min( color.r, min( color.g, color.b ) );
+	float offset = x < 0.08f ? x - 6.25f * x * x : 0.04f;
+	color -= offset;
+	float peak = max( color.r, max( color.g, color.b ) );
+	if ( peak < startCompression )
+		return clamp( color, 0.0f, 1.0f );
+	const float d = 1.0f - startCompression;
+	float newPeak = 1.0f - d * d / ( peak + d - startCompression );
+	color *= newPeak / peak;
+	float g = 1.0f - 1.0f / ( desaturation * ( peak - newPeak ) + 1.0f );
+	return clamp( lerp( color, float3( newPeak, newPeak, newPeak ), g ), 0.0f, 1.0f );
+}
+
+float3 F4FX_TonemapReinhard( float3 c )
+{
+	c = max( c, float3( 0.0f, 0.0f, 0.0f ) );
+	return c / ( c + 1.0f );
+}
+
+float3 F4FX_TonemapLinear( float3 c )
+{
+	return clamp( c, 0.0f, 1.0f );
+}
+
 // the game's imagespace around the curve, the CPU's values (NifSkope: cellhdr.cpp / celllights.cpp uniforms)
 struct F4FX_ImageSpace
 {
@@ -147,6 +204,7 @@ struct F4FX_ImageSpace
 	bool foOn;			// the Fusion Shaders bloom adds before the curve
 	float foEc;			// > 0: the energy-conserving glare's k
 	float foFogCap;
+	int tonemapOp;		// 0 GT7 (Physical), 1 FO4 Filmic (Vanilla), 2 ACES, 3 AgX, 4 Khronos PBR Neutral, 5 Reinhard, 6 Linear
 };
 
 // the curve alone (the glow's shoulder): its input is 2 x the exposed light, out display-linear before the 1 / 2.2
@@ -202,10 +260,21 @@ float3 F4FX_CellImageSpace( float3 sqrtColor, bool measureOn, float3 measureBloo
 	} else if ( p.foOn )
 		x += 2.0f * gain * foHere;
 	float3 c;
-	if ( p.vanCurve ) {
+	const int op = p.tonemapOp != 0 ? p.tonemapOp : ( p.vanCurve ? 1 : 0 );
+	if ( op == 1 ) {
 		float E = p.E;
 		c = ( x * ( 0.15f * x + 0.05f ) + 0.2f * E ) / ( x * ( 0.15f * x + 0.5f ) + 0.06f ) - E / 0.3f;
 		c /= ( 0.2f * E + 19.376f ) * 0.040856f - E / 0.3f;
+	} else if ( op == 2 ) {
+		c = F4FX_TonemapACES( 0.5f * x );
+	} else if ( op == 3 ) {
+		c = F4FX_TonemapAgXLinear( 0.5f * x );
+	} else if ( op == 4 ) {
+		c = F4FX_TonemapPbrNeutral( 0.5f * x );
+	} else if ( op == 5 ) {
+		c = F4FX_TonemapReinhard( 0.5f * x );
+	} else if ( op == 6 ) {
+		c = F4FX_TonemapLinear( 0.5f * x );
 	} else
 		c = F4FX_TonemapPhysicalSdr( 0.5f * x );
 	if ( ( p.red & 4 ) == 0 ) {

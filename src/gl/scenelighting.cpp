@@ -32,7 +32,7 @@ struct WwSceneState
 	int mode = WwSceneLegacy;
 	quint64 liveGen = 0;	// lane TESTDRIVER1: the switch generation last read
 	float ev = 0.0f;
-	int view = WwViewPbrNeutral;	// s5.2: PBR Neutral is the default for judging material colour
+	int view = WwViewGT7;	// Wave 236C: GT7 (Physical) default matching PBRMaterialEditorQt
 	float probe = -1.0f;
 	bool pinMode = false, pinEv = false, pinView = false;
 	QString cube;
@@ -46,13 +46,35 @@ struct WwSceneState
 int wwParseView( const QString & s )
 {
 	const QString v = s.trimmed().toLower();
-	if ( v == QLatin1StringView( "standard" ) || v == QLatin1StringView( "none" ) || v == QLatin1StringView( "0" ) )
+	if ( v == QLatin1StringView( "standard" ) || v == QLatin1StringView( "none" ) || v == QLatin1StringView( "linear" ) || v == QLatin1StringView( "0" ) )
 		return WwViewStandard;
 	if ( v == QLatin1StringView( "agx" ) || v == QLatin1StringView( "1" ) )
 		return WwViewAgX;
 	if ( v == QLatin1StringView( "neutral" ) || v == QLatin1StringView( "pbrneutral" ) || v == QLatin1StringView( "2" ) )
 		return WwViewPbrNeutral;
+	if ( v == QLatin1StringView( "aces" ) || v == QLatin1StringView( "4" ) )
+		return WwViewACES;
+	if ( v == QLatin1StringView( "reinhard" ) || v == QLatin1StringView( "5" ) )
+		return WwViewReinhard;
+	if ( v == QLatin1StringView( "gt7" ) || v == QLatin1StringView( "physical" ) || v == QLatin1StringView( "6" ) )
+		return WwViewGT7;
+	if ( v == QLatin1StringView( "vanilla" ) || v == QLatin1StringView( "fo4" ) || v == QLatin1StringView( "filmic" ) || v == QLatin1StringView( "7" ) )
+		return WwViewVanilla;
 	return -1;
+}
+
+const char * wwViewName( int vt )
+{
+	switch ( vt ) {
+	case WwViewStandard:   return "standard";
+	case WwViewAgX:        return "agx";
+	case WwViewPbrNeutral: return "neutral";
+	case WwViewACES:       return "aces";
+	case WwViewReinhard:   return "reinhard";
+	case WwViewGT7:        return "gt7";
+	case WwViewVanilla:    return "vanilla";
+	default:               return "gt7";
+	}
 }
 
 WwSceneState & st()
@@ -125,7 +147,11 @@ void wwSetSceneMode( int mode ) { st().mode = ( mode == WwSceneStudio || mode ==
 float wwSceneExposureEV() { return st().ev; }
 void wwSetSceneExposureEV( float ev ) { st().ev = std::clamp( ev, -10.0f, 10.0f ); }
 int wwSceneViewTransform() { return st().view; }
-void wwSetSceneViewTransform( int vt ) { if ( vt >= WwViewStandard && vt <= WwViewPbrNeutral ) st().view = vt; }
+void wwSetSceneViewTransform( int vt )
+{
+	if ( ( vt >= WwViewStandard && vt <= WwViewPbrNeutral ) || ( vt >= WwViewACES && vt <= WwViewVanilla ) )
+		st().view = vt;
+}
 float wwStudioProbe() { return st().probe; }
 QString wwStudioCubePath() { return st().cube; }
 
@@ -187,22 +213,20 @@ void wwSceneSaveSettings()
 {
 	if ( wwR2aRed( "nosave" ) )
 		return;
-	static const char * const names[] = { "standard", "agx", "neutral" };
 	QSettings settings;
 	settings.setValue( QLatin1StringView( kExposureKey ), double( st().ev ) );
-	settings.setValue( QLatin1StringView( kViewKey ), QString::fromLatin1( names[st().view] ) );
+	settings.setValue( QLatin1StringView( kViewKey ), QString::fromLatin1( wwViewName( st().view ) ) );
 }
 
 QString wwSceneEcho()
 {
-	static const char * const names[] = { "standard", "agx", "neutral" };
 	const WwSceneState & s = st();
 	QString e = QStringLiteral( "lighting=%1(asked=%2) ev=%3(asked=%4) view=%5(asked=%6)" )
 		.arg( s.mode == WwSceneStudio ? QStringLiteral( "studio" ) : s.mode == WwSceneLookdev ? QStringLiteral( "lookdev" ) : QStringLiteral( "legacy" ),
 			wwEnvIsSet( "WW_LIGHTING_MODE" ) ? wwEnvStr( "WW_LIGHTING_MODE" ) : QStringLiteral( "unset" ) )
 		.arg( double( s.ev ), 0, 'f', 2 )
 		.arg( wwEnvIsSet( "WW_EXPOSURE_EV" ) ? wwEnvStr( "WW_EXPOSURE_EV" ) : QStringLiteral( "unset" ) )
-		.arg( QLatin1StringView( names[s.view] ),
+		.arg( QLatin1StringView( wwViewName( s.view ) ),
 			wwEnvIsSet( "WW_VIEW_TRANSFORM" ) ? wwEnvStr( "WW_VIEW_TRANSFORM" ) : QStringLiteral( "unset" ) );
 	if ( s.probe >= 0.0f )
 		e += QStringLiteral( " probe=%1" ).arg( double( s.probe ), 0, 'f', 4 );

@@ -10,6 +10,7 @@
 #include "features/exposure/cellhdrformat.h"	// lane FRAMEFMT1: the frame's format rule (pure; tests/framefmt)
 #include "gl/celllights.h"
 #include "gl/lookdevstage.h"	// Wave 150D.3B: wwLookdevImageSpace for native toneRun
+#include "gl/scenelighting.h"	// Wave 236C: wwSceneViewTransform & wwSceneExposureScale
 #include "features/reflections/cellssr.h"
 #include "gl/celluniform.h"	// lane CELLUNI4: the known state the frame end's passes take
 #include "gl/glscene.h"
@@ -1807,7 +1808,7 @@ void wwCellHdrEnd( Scene * scene )
 			exposure = 1.0f / ( 1.2f * std::exp2( wwPhysLastEvApplied() ) );
 		else if ( hdr && adapted >= 0.0f )
 			exposure = wwCellExposure( hdr, adapted );
-		t.job.wbExposure[3] = exposure;
+		t.job.wbExposure[3] = exposure * wwSceneExposureScale();
 		t.job.bloomRect[0] = 0.0f;
 		t.job.bloomRect[1] = 0.0f;
 		t.job.bloomRect[2] = s.w > 0 ? 1.0f / float( s.w ) : 0.0f;
@@ -1815,8 +1816,23 @@ void wwCellHdrEnd( Scene * scene )
 		t.job.fo[3] = adapted >= 0.0f ? adapted : 0.0f;
 
 		int flags = 0;
-		if ( wwCellTonemapVanilla() )
-			flags |= 1 << 4;
+		if ( wwEnvIsSet( "WW_TONEMAP_RED" ) ) {
+			if ( wwCellTonemapVanilla() )
+				flags |= ( 1 << 4 ) | ( 1 << 12 );
+		} else {
+			int tmOp = 0; // 0 GT7 (Physical)
+			switch ( wwSceneViewTransform() ) {
+			case WwViewVanilla:    tmOp = 1; flags |= 1 << 4; break;
+			case WwViewACES:       tmOp = 2; break;
+			case WwViewAgX:        tmOp = 3; break;
+			case WwViewPbrNeutral: tmOp = 4; break;
+			case WwViewReinhard:   tmOp = 5; break;
+			case WwViewStandard:   tmOp = 6; break;
+			case WwViewGT7:
+			default:               tmOp = 0; break;
+			}
+			flags |= ( tmOp & 15 ) << 12;
+		}
 		const WwCellToneInputs & ti = wwCellToneInputs();
 		if ( ti.lut )
 			flags |= 1 << 5;
