@@ -7,6 +7,7 @@ BSD License - see nifskope.h
 #include "wwdropdown.h"
 #include "wwswitch.h"
 #include "wwredtwin.h"
+#include "wwskin.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -217,13 +218,24 @@ QString WwDropdown::shownText() const
 
 void WwDropdown::paintEvent( QPaintEvent * e )
 {
-	if ( !elide || shownText() == text() ) {
-		QToolButton::paintEvent( e );
-		return;
-	}
+	Q_UNUSED( e );
+	/* Wave 193: TEXT LEFT, AS A COMBO. A tool button centres its label, which
+	 * is right for a box sized to its longest item but not for one a layout
+	 * stretches: the Cell workspace's Worldspace and Display Preset boxes span
+	 * the dock, and their value sat ~600px from the label it answers. The box,
+	 * border and menu arrow are still the style's; only the text is placed
+	 * here, at the sheet's left padding (border 1 + padding 6). */
 	QStylePainter p( this );
 	QStyleOptionToolButton opt;
 	initStyleOption( &opt );
-	opt.text = shownText();
+	const QString shown = shownText();
+	opt.text.clear();
 	p.drawComplexControl( QStyle::CC_ToolButton, opt );
+	const int left = 7;
+	const QRect tr = rect().adjusted( left, 0, -( kChrome - left ), 0 );
+	// the boxed sheet's colours (wwBoxedButtonQss), which palette() does not carry
+	const char * key = !isEnabled() ? "textDisabled"
+		: ( underMouse() || isDown() || isChecked() ) ? "textBright" : "text";
+	p.setPen( hasStyle( this ) ? QColor( wwSkinColor( key ) ) : palette().color( QPalette::ButtonText ) );
+	p.drawText( tr, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, shown );
 }
