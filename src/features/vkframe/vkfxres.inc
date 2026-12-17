@@ -277,7 +277,7 @@ bool fxrCompPass( int samples, std::string & why )
 	D.compPass = VK_NULL_HANDLE;
 	D.compSamples = 0;
 	VkAttachmentDescription at[2] = {};
-	at[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+	at[0].format = activeToneColorFormat();
 	at[1].format = activeDsFormat();
 	for ( VkAttachmentDescription & a : at ) {
 		a.samples = VkSampleCountFlagBits( samples );

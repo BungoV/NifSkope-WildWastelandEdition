@@ -33,7 +33,7 @@ void main( uint3 id : SV_DispatchThreadID )
 			float4 smp = F4FX_BloomSourceSample( BloomFrameColor.Load( xy, s ).rgb, p.x, lit, BloomJobPc.ints.x != 0 );
 			if ( st == 0u ) {
 				const float peak = max( smp.r, max( smp.g, smp.b ) );
-				const float cap = 24.0;
+				const float cap = 4096.0;
 				if ( peak > cap )
 					smp.rgb *= ( cap + log2( 1.0 + ( peak - cap ) ) ) / peak;
 			}

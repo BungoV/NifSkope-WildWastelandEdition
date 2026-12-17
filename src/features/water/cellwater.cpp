@@ -1197,7 +1197,7 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 			haveScene = g_waterSnapScene;
 			haveDepth = g_waterSnapDepth;
 		} else {
-			haveScene = WwVkPresent::sharedTargetNative( refrColorKey, 0, w, h, 1, 0x881Au, why )
+			haveScene = WwVkPresent::sharedTargetNative( refrColorKey, 0, w, h, 1, 0x8814u, why )
 				&& WwVkPresent::sharedCopyOrResolveNative( WwVkPresent::toneFrameColorKey(), refrColorKey, false, why );
 			haveDepth = WwVkPresent::sharedTargetNative( refrDepthKey, 0, w, h, 1, 0x88F0u, why )
 				&& WwVkPresent::sharedCopyOrResolveNative( WwVkPresent::toneFrameDsKey(), refrDepthKey, true, why );

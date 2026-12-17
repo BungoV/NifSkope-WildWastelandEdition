@@ -2095,12 +2095,18 @@ void frag_main()
             }
             a = float4(aPick, tr);
         }
-        // Wave 272d: Below the horizon (looking down past a floating chunk), smoothly fade volsky
-        // to transparent so the smooth extended horizon sky from atmo_sky_ps shines through with
-        // zero blocky 58x75 froxel notches, zero clamped volAirTerr seam, and zero black void.
-        if (mu < muH)
+    }
+    // Wave 273b: Unconditionally fade volsky smoothly to transparent at the planet horizon
+    // (must run even when ap=0 / wwApOn()==false!) so looking down past a floating LOD chunk
+    // never shows subterranean sunlit fog walls, blue chunk-shadow cutouts, or circular cutoffs.
+    if (volSkyMode == 0 && volSkyOn)
+    {
+        float3 vrSky = wwSkyRay();
+        float muSky = dot(vrSky, viewMatrix[2]);
+        float muHSky = (atSkyCamR > 6360.0f) ? -sqrt(max(0.0f, 1.0f - (40449600.0f / (atSkyCamR * atSkyCamR)))) : 0.0f;
+        if (muSky < muHSky + 0.045f)
         {
-            float belowFade = smoothstep(muH - 0.14f, muH - 0.02f, mu);
+            float belowFade = smoothstep(muHSky, muHSky + 0.045f, muSky);
             a = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), a, belowFade);
             air = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), air, belowFade);
         }

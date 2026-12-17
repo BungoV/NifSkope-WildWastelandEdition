@@ -114,7 +114,7 @@ bool underPass( int samples, std::string & why )
 	D.pass = VK_NULL_HANDLE;
 	D.passSamples = 0;
 	VkAttachmentDescription at {};
-	at.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+	at.format = activeToneColorFormat();
 	at.samples = VkSampleCountFlagBits( samples );
 	at.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;

@@ -398,7 +398,7 @@ void wwCellSsrKeepFrame( Scene * scene, unsigned int hdrFbo, int w, int h )
 			return;
 		const std::uintptr_t kPrev = reinterpret_cast<std::uintptr_t>( &g_ssrNatTags[0] );
 		std::string why;
-		if ( !WwVkPresent::sharedTargetNative( kPrev, 0, w, h, 1, 0x881Au, why )
+		if ( !WwVkPresent::sharedTargetNative( kPrev, 0, w, h, 1, 0x8814u, why )
 			|| !WwVkPresent::sharedCopyOrResolveNative( srcKey, kPrev, false, why ) )
 			return;
 		g.prev.w = w;

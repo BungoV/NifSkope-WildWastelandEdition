@@ -1523,7 +1523,7 @@ bool dmEnsureHdrRpAndFb( std::string & why )
 	}
 	if ( !D.rpHdr ) {
 		VkAttachmentDescription atts[2] {};
-		atts[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+		atts[0].format = activeToneColorFormat();
 		atts[0].samples = VkSampleCountFlagBits( samples );
 		atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2100,7 +2100,7 @@ bool dmRenderWorker( void *, std::string & why )
 		targetW = T.w;
 		targetH = T.h;
 		targetSamples = std::max( T.samples, 1 );
-		targetFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+		targetFmt = activeToneColorFormat();
 		targetColorImg = T.color;
 		activeRp = D.clearOnBegin ? D.rpHdr : D.rpHdrLoad;
 		activeRpLoad = D.rpHdrLoad;

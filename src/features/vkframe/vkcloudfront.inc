@@ -127,7 +127,7 @@ bool cfPipe( int samples, int variant, std::string & why )
 	const double t0 = nowMs();
 	if ( !D.pass ) {
 		VkAttachmentDescription at[2] = {};
-		at[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+		at[0].format = activeToneColorFormat();
 		at[1].format = activeDsFormat();
 		for ( VkAttachmentDescription & a : at ) {
 			a.samples = VkSampleCountFlagBits( samples );

@@ -3122,8 +3122,9 @@ void toneShare( bool on )
 			s.h = T.h;
 			s.samples = T.samples;
 			const VkFormat dsFmt = T.native ? vk().nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT;
-			s.glFmt = i ? ( dsFmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? kDepth32fS8 : kDepth24Stencil8 ) : kRgba16f;
-			s.fmt = i ? dsFmt : VK_FORMAT_R16G16B16A16_SFLOAT;
+			const VkFormat colFmt = T.native ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+			s.glFmt = i ? ( dsFmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? kDepth32fS8 : kDepth24Stencil8 ) : ( T.native ? kRgba32f : kRgba16f );
+			s.fmt = i ? dsFmt : colFmt;
 			shareds()[keys[i]] = s;
 		}
 		moved = true;
@@ -3135,6 +3136,13 @@ void toneShare( bool on )
 inline VkFormat activeDsFormat()
 {
 	return ( view().native || tone().native ) ? vk().nativeDsFmt : VK_FORMAT_D24_UNORM_S8_UINT;
+}
+
+inline VkFormat activeToneColorFormat()
+{
+	// Wave 273: Physical Light Units writes cd/m2 up to ~1e7 on the sun disc (and bright speculars);
+	// RGBA16F clamped/overflowed at 65504 cd/m2 (~3.5 exposed), starving physical solar glare/bloom.
+	return ( view().native || tone().native ) ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
 }
 
 // the shared frame goes (GL alive: its textures and memory objects too); the caller waited the device
@@ -5202,12 +5210,12 @@ bool toneFrameNative( int w, int h, int samples, std::string & why )
 		return false;
 	T.native = true;
 	T.glCtx = nullptr;
-	if ( !makeImageNative( T.color, T.colorMem, VK_FORMAT_R16G16B16A16_SFLOAT, samples, w, h, false, T.frameMb, why )
+	if ( !makeImageNative( T.color, T.colorMem, VK_FORMAT_R32G32B32A32_SFLOAT, samples, w, h, false, T.frameMb, why )
 		|| !makeImageNative( T.ds, T.dsMem, v.nativeDsFmt, samples, w, h, true, T.frameMb, why ) ) {
 		toneFrameFree( false );
 		return false;
 	}
-	T.colorView = imageView( T.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT );
+	T.colorView = imageView( T.color, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT );
 	T.stencilView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_STENCIL_BIT );
 	T.dsView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT );
 	T.depthView = imageView( T.ds, VK_IMAGE_VIEW_TYPE_2D, v.nativeDsFmt, VK_IMAGE_ASPECT_DEPTH_BIT );
@@ -7426,7 +7434,7 @@ bool skyPipes( int samples, std::string & why )
 	const double t0 = nowMs();
 	const VkSampleCountFlagBits sc = VkSampleCountFlagBits( samples );
 	VkAttachmentDescription at {};
-	at.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+	at.format = activeToneColorFormat();
 	at.samples = sc;
 	at.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -8145,7 +8153,7 @@ bool fxPasses( int samples, std::string & why )
 		F.airPass = VK_NULL_HANDLE;
 		F.airSamples = 0;
 		VkAttachmentDescription at[2] = {};
-		at[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+		at[0].format = activeToneColorFormat();
 		at[1].format = activeDsFormat();
 		for ( VkAttachmentDescription & a : at ) {
 			a.samples = VkSampleCountFlagBits( samples );
