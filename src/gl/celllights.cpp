@@ -745,8 +745,9 @@ int wwCellFarDotsDraw( Scene * scene )
 			if ( !r || !r->globalUniforms )
 				return 0;
 			const bool directMode = !wwCellHdrActive();
+			const bool physUnits = !directMode && wwPhysSkyOn();
 			const float nightK = lodhNightFactor();
-			constexpr float kLodhBulb = 6.0f;
+			constexpr float kLodhBulb = 14.0f;
 			constexpr float kArea = 6.283185482025146484375f * kLodhBulb * kLodhBulb;
 			const auto & src = *itLodh;
 			std::vector<float> pos, I;
@@ -757,10 +758,11 @@ int wwCellFarDotsDraw( Scene * scene )
 				if ( nightMul <= 0.001f )
 					continue;
 				const bool isHero = ( dot.flags & 4u ) != 0u;
-				const float heroBoost = isHero ? 1.6f : 1.0f;
+				const float heroBoost = isHero ? 1.8f : 1.0f;
 				const float radScale = std::clamp( std::sqrt( std::max( dot.radius, 32.0f ) / 256.0f ), 0.65f, 1.8f );
 				const float inten = std::clamp( dot.intensity, 0.25f, 3.0f );
-				const float peak = inten * heroBoost * radScale * ( directMode ? 1.15f : 3.0f ) * nightMul;
+				const float unitGain = directMode ? 1.25f : ( physUnits ? 60.0f : 3.5f );
+				const float peak = inten * heroBoost * radScale * unitGain * nightMul;
 				const float gamma = directMode ? 1.6f : 2.2f;
 				const float cr = std::pow( std::max( float( dot.rgb[0] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );
 				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), gamma );

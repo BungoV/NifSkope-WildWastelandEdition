@@ -448,7 +448,7 @@ bool farDotsRun( const FarDotsRun & t, std::string & why )
 		if ( view().w != t.w || view().h != t.h )
 			return refuse( "direct far dots: size mismatch with view slot" );
 	} else {
-		if ( !toneFrameIs( t.color ) || !T.colorView || !T.dsView )
+		if ( ( !view().native && !toneFrameIs( t.color ) ) || !T.colorView || !T.dsView )
 			return refuse( "the draw target is not the shared tone frame" );
 		if ( T.w != t.w || T.h != t.h )
 			return refuse( "the far dots' size is not the tone frame's" );
