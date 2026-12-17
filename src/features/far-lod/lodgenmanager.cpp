@@ -837,7 +837,7 @@ public:
 		}
 		outEdit->setPlaceholderText( tr( "the mod folder the files land in" ) );
 		outEdit->setToolTip( tr( "A mod folder - in Mod Organizer, a folder under its mods folder; it is a Data\n"
-			"folder. Under FO4 Community Shaders everything lands under one root,\n"
+			"folder. Under Fusion Shaders everything lands under one root,\n"
 			"%1\\<worldspace>\\, with the shared impostor cards in %1\\Cards\\ and the\n"
 			"far shadow heightmap in Textures\\Terrain\\. Under the stock engine chunks go to\n"
 			"meshes\\terrain\\ and their sheets to textures\\terrain\\. A folder that does not\n"
@@ -859,9 +859,9 @@ public:
 			Form f = form( 0 );
 			targetBox = new QComboBox( page );
 			targetBox->setObjectName( QStringLiteral( "LodgenTargetBox" ) );
-			targetBox->addItem( tr( "FO4 Community Shaders" ), 0 );
+			targetBox->addItem( tr( "Fusion Shaders" ), 0 );
 			targetBox->addItem( tr( "Stock engine" ), 1 );
-			targetBox->setToolTip( tr( "What will read the files. FO4 Community Shaders takes the landscape file, the\n"
+			targetBox->setToolTip( tr( "What will read the files. Fusion Shaders takes the landscape file, the\n"
 				"shadow heightmap and the identity channels; the stock engine reads only the\n"
 				"object and legacy terrain chunks. Choosing sets the outputs below." ) );
 			targetBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/target" ), 0 ).toInt() == 1 ? 1 : 0 );
@@ -955,7 +955,7 @@ public:
 		nativeCheck = new QCheckBox( tr( "Native object files (.lodo/.lodi)" ), page );
 		nativeCheck->setObjectName( QStringLiteral( "LodgenNativeCheck" ) );
 		nativeCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/native" ), true ).toBool() );
-		nativeCheck->setToolTip( tr( "The object library and its instance table for FO4 Community Shaders, written to\n"
+		nativeCheck->setToolTip( tr( "The object library and its instance table for Fusion Shaders, written to\n"
 			"%1\\<worldspace>\\<worldspace>.lodo and .lodi: every LOD mesh once, a cluster\n"
 			"ladder with screen error, and one 24-byte record per placement." )
 			.arg( lodgenFo4csFolderName() ) );
@@ -1100,7 +1100,7 @@ public:
 			impostorEdit->setPlaceholderText( tr( "optional" ) );
 			impostorEdit->setToolTip( tr( "A directory of cards from bake_impostor_cards.sh. A card stands in for a model\n"
 				"that has no far LOD of its own.\n"
-				"Empty under FO4 Community Shaders means the standard place, %1\\Cards\n"
+				"Empty under Fusion Shaders means the standard place, %1\\Cards\n"
 				"under the output folder, when that folder is there; a folder typed here wins." )
 				.arg( lodgenFo4csFolderName() ) );
 			QWidget * impostorHost = browseHost( impostorEdit, tr( "Impostor card directory" ) );
@@ -1868,7 +1868,7 @@ public:
 				  { tr( "BC3 (eight-bit alpha)" ), 0 } },
 				tr( "How the packed object atlas is compressed. Matching the target is what the\n"
 					"panel has always done: BC1 for the stock engine, which is what vanilla\n"
-					"ships, BC3 for FO4 Community Shaders.\nCommand line: --atlas-bc1" ) );
+					"ships, BC3 for Fusion Shaders.\nCommand line: --atlas-bc1" ) );
 			objModLay->addLayout( f.g );
 		}
 

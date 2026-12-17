@@ -970,10 +970,10 @@ void CellWorkspacePanel::buildUi()
 	cellBloomGroup->setExclusive( true );
 	{
 		const WwCellBloomSettings b = wwCellBloomSettings();
-		const QStringList names = { tr( "Vanilla" ), tr( "FO4CS" ) };
+		const QStringList names = { tr( "Vanilla" ), tr( "Fusion Shaders" ) };
 		const QStringList tips = {
 			tr( "The imagespace's own bloom: the blurred bright pass, added once before the exposure" ),
-			tr( "Community Shaders' bloom: a threshold, a mip pyramid and a tent upsample on the exposed light" ) };
+			tr( "Fusion Shaders' bloom: a threshold, a mip pyramid and a tent upsample on the exposed light" ) };
 		for ( int k = 0; k < names.size(); k++ ) {
 			QAction * a = cellBloom->addAction( names.at( k ) );
 			a->setObjectName( k ? QStringLiteral( "CellWorkspaceBloomFo4cs" ) : QStringLiteral( "CellWorkspaceBloomVanilla" ) );
