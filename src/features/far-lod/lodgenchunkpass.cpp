@@ -398,10 +398,22 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 							}
 							if ( r.formID != 0 )
 								seenLights.insert( r.formID );
+							// Wave 269: Suppress floating billboard orbs on non-fixture diffuse/ambient/fungus/caustic
+							// lights (they still bake into HLOD/terrain lightmaps and illuminate live fog/impostors).
+							const QString el = L.edid.toLower();
+							const bool noOrb = isHemi
+								|| ( ( L.flags & 0x100000U ) != 0 )
+								|| el.contains( QLatin1String( "fungus" ) )
+								|| el.contains( QLatin1String( "bounce" ) )
+								|| el.contains( QLatin1String( "caustic" ) )
+								|| el.contains( QLatin1String( "ambient" ) )
+								|| el.endsWith( QLatin1String( "amb" ) )
+								|| el.contains( QLatin1String( "lightfill" ) )
+								|| el.contains( QLatin1String( "lightwater" ) );
 							chunkLights.push_back( HlodBakeLight{
 								r.pos[0], r.pos[1], r.pos[2], effRadius,
 								float( L.color[0] ) / 255.0f, float( L.color[1] ) / 255.0f, float( L.color[2] ) / 255.0f,
-								effFade, dx, dy, dz, cone
+								effFade, dx, dy, dz, cone, noOrb
 							} );
 							return;
 						}

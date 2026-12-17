@@ -23824,14 +23824,19 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 		}
 	}
 	if ( primary ) {
-		skope->setGeometry( primary->geometry() );
+		if ( primary->isMaximized() )
+			skope->showMaximized();
+		else
+			skope->setGeometry( primary->geometry() );
 		if ( !background ) {
-			// Ordinary Open/New commands create an actual foreground window. The
-			// old hidden-tab session model used to conceal this window until the
-			// current one closed, which made a successful browser open look broken.
+			// Ordinary Open/New commands create an actual foreground tab window.
+			// Hide the previous tab window (matching onWwDocumentTabChanged) so two
+			// visible GLViews never fight over the singleton Pure-Vulkan swapchain.
 			skope->show();
 			skope->raise();
 			skope->activateWindow();
+			if ( !NifSkope::wwHeadlessRun() && primary != skope )
+				primary->hide();
 		}
 	}
 	refreshAllDocumentSessions();
