@@ -1809,7 +1809,7 @@ void wwCellHdrEnd( Scene * scene )
 		const float adapted = wwCellImageSpaceAdapted( scene );
 		float exposure = 1.0f;
 		if ( wwPhysSkyOn() ) {
-			wwPhysNoteOutdoor( !L || !L->interior || !L->hasLighting );
+			wwPhysNoteOutdoor( !L || !L->interior );
 			exposure = wwPhysExposure( hdr, adapted >= 0.0f ? adapted : 0.25f );
 		} else if ( hdr && adapted >= 0.0f )
 			exposure = wwCellExposure( hdr, adapted );
