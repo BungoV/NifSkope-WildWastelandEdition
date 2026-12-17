@@ -662,9 +662,9 @@ QToolButton#TabCloseButton:hover {
     color: ${textBright};
 }
 QToolButton#NewTabButton {
-    background: ${bgCombo};
+    background: #2b2d31;
     color: #c8cdd4;
-    border: 1px solid ${borderTab};
+    border: 1px solid #45484e;
     border-radius: 3px;
     min-width: 24px;
     max-width: 24px;
@@ -674,8 +674,9 @@ QToolButton#NewTabButton {
     font-weight: 600;
 }
 QToolButton#NewTabButton:hover {
-    background: ${bgBtnHover};
-    border-color: ${borderHover};
+    background: #434852;
+    border-color: #7e8694;
+    color: #ffffff;
 }
 QToolButton#NewTabButton:pressed {
     background: ${bgBtnDown};
