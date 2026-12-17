@@ -31204,7 +31204,7 @@ void NifSkope::restoreUi()
 			ui->tView->setFloatable( false );
 			ui->tView->setIconSize( QSize( 13, 13 ) );
 			ui->tView->setContentsMargins( 0, 0, 0, 0 );
-			ui->tView->setFixedHeight( 18 );
+			ui->tView->setFixedHeight( 20 );
 			ui->tView->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 			ui->tView->setStyleSheet( inlineToolbarQss );
 			wwZeroToolBarLayoutMargin( ui->tView );
