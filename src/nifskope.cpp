@@ -3437,6 +3437,9 @@ void NifSkope::refreshDocumentTabs()
 	}
 	if ( currentIdx >= 0 )
 		wwDocTabs->setCurrentIndex( currentIdx );
+	wwDocTabs->updateGeometry();
+	if ( wwDocTopBar && wwDocTopBar->layout() )
+		wwDocTopBar->layout()->activate();
 }
 
 /*! The row menu of a loaded ANIMATION in the Loaded-files list.

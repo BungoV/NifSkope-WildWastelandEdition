@@ -30813,6 +30813,28 @@ void NifSkope::restoreUi()
 						tb->updateGeometry();
 						tb->adjustSize();
 					}
+					// Wave 199: Compact icon-only collapse for Animation/Collision in 3D Viewport's title bar
+					// when the viewport is narrow (< 380px) so all 3 viewport controls stay visible alongside ×
+					if ( win->ui && win->ui->tView && win->ui->tView->isVisible() ) {
+						const bool titleCompact = ( view->width() < 380 );
+						bool changedTitle = false;
+						for ( QToolButton * btn : win->ui->tView->findChildren<QToolButton *>() ) {
+							if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
+								continue;
+							if ( !btn->icon().isNull() && !btn->text().isEmpty() ) {
+								const Qt::ToolButtonStyle want = titleCompact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon;
+								if ( btn->toolButtonStyle() != want ) {
+									btn->setToolButtonStyle( want );
+									btn->updateGeometry();
+									changedTitle = true;
+								}
+							}
+						}
+						if ( changedTitle ) {
+							win->ui->tView->updateGeometry();
+							win->ui->tView->adjustSize();
+						}
+					}
 					if ( QLayout * l = bar->layout() )
 						l->activate();
 					// Wave 169: Hide any orphaned separator immediately preceding the first hidden/overflowed action

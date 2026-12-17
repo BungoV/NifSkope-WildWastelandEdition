@@ -4743,13 +4743,21 @@ void GLView::paintGL()
 					f.setWeight( QFont::Medium );
 					painter.setFont( f );
 					const QFontMetricsF fm( f );
-					const qreal pw = fm.horizontalAdvance( fpsLine ) + 14.0;
+					const bool hasGizmo = scene->hasOption( Scene::ShowAxes ) && !navGizmoOff;
+					const qreal maxPillW = std::max( 48.0, qreal( width() ) - 16.0 - ( hasGizmo ? 88.0 : 0.0 ) );
+					QString fpsDraw = fpsLine;
+					QStringList parts = fpsLine.split( QStringLiteral( "  " ), Qt::SkipEmptyParts );
+					while ( parts.size() > 1 && fm.horizontalAdvance( fpsDraw ) + 14.0 > maxPillW ) {
+						parts.removeLast();
+						fpsDraw = parts.join( QStringLiteral( "  " ) );
+					}
+					const qreal pw = std::min( maxPillW, fm.horizontalAdvance( fpsDraw ) + 14.0 );
 					const QRectF pr( 8.0, 8.0, pw, 20.0 );
 					painter.setPen( Qt::NoPen );
 					painter.setBrush( QColor( 18, 20, 24, 155 ) );
 					painter.drawRoundedRect( pr, 4.0, 4.0 );
 					painter.setPen( QColor( 195, 210, 228, 215 ) );
-					painter.drawText( pr, Qt::AlignCenter, fpsLine );
+					painter.drawText( pr, Qt::AlignCenter, fm.elidedText( fpsDraw, Qt::ElideRight, std::max( 16.0, pw - 10.0 ) ) );
 				}
 				if ( model && showCursor )
 					drawCursorOverlay( painter );
