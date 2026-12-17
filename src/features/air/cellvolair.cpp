@@ -5051,9 +5051,17 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		pk.f3( "cellDirColor", sunDiff[0], sunDiff[1], sunDiff[2] );
 		pk.f3( "cellDirTo", sunDir[0], sunDir[1], sunDir[2] ); // Wave 253: world-space sun dir (not sunView!) so VolAir sun scattering aligns with the sun
 		pk.f1( "cellSunScale", wwLookdevSunlightScale() );
+		// Wave 260: Pack cellExtDalc + cellDalc (not just volFlat) so wantAmb / cellAmbient() scatters sky & moonlight
+		// into exterior froxel fog instead of attenuating the scene to pitch black at high fog density.
+		if ( ln.cellHasDalc || ln.cellExtDalc ) {
+			pk.i1( "cellHasDalc", ln.cellHasDalc ? 1 : 0 );
+			pk.i1( "cellExtDalc", ln.cellExtDalc ? 1 : 0 );
+			pk.f4v( "cellDalc", ln.cellDalc, 3 );
+		}
 		float dalc[6][3] = {};
 		if ( wwLookdevDalc( dalc ) ) {
-			pk.i1( "cellHasDalc", 1 );
+			if ( !( ln.cellHasDalc || ln.cellExtDalc ) )
+				pk.i1( "cellHasDalc", 1 );
 			float fl[18];
 			for ( int a = 0; a < 6; a++ )
 				for ( int c = 0; c < 3; c++ )
