@@ -1146,6 +1146,9 @@ const CellShapeMatEntry & resolveCellShapeMat( Scene * scene, Shape * sh, int tw
 
 	if ( sp && ( twin == 5 || twin == 6 ) ) {
 		e.matKind = 1u;
+		const auto * lspMsn = sh->wwLightingShader();
+		e.hasModelSpaceNormals = doNormal && lspMsn
+			&& const_cast<BSLightingShaderProperty *>( lspMsn )->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals );
 		const PbrmMaterial & m = sp->pbrm;
 		if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
 			addTex( ts.BaseMap, m.baseColor.lookupPath, defClamp, false, true );
@@ -1597,6 +1600,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
 			putFloat( psBuf, P.pbrOpacity, m.opacity );
 			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
+			putBool( psBuf, P.hasModelSpaceNormals, mat.hasModelSpaceNormals );
 			putInt( psBuf, P.pbrComposition, std::clamp( m.composition, 0, 7 ) );
 			putFloat( psBuf, P.pbrGlobalOpacity, m.globalOpacity );
 			putFloat( psBuf, P.pbrAlphaThreshold, m.alphaThreshold );
@@ -1670,6 +1674,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
 			putBool( psBuf, P.hasHlodBentNormalBA, m.hlodBentNormalInNormalBA );
 			putBool( psBuf, P.hasHlodSkyVisMap, m.hlodSkyVis.enabled && m.hlodSkyVis.pathValid && !m.hlodSkyVis.lookupPath.isEmpty() );
+			putBool( psBuf, P.hasModelSpaceNormals, mat.hasModelSpaceNormals );
 			putVec3( psBuf, P.pbrEmissiveColor, m.emissiveRGB[0], m.emissiveRGB[1], m.emissiveRGB[2] );
 			putFloat( psBuf, P.pbrEmissiveIntensity, m.emissiveIntensity );
 			putFloat( psBuf, P.pbrEmissiveMask, m.emissiveMask );

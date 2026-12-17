@@ -195,8 +195,9 @@ void frag_main()
 		float r1 = sqrt( r0 * r0 + s * s + 2.0 * r0 * mu * s ), mu1 = ( r0 * mu + s ) / r1;
 		float3 tair = clamp( atTrans( ldTrans, _ldTrans_sampler, r0, mu ) / max( atTrans( ldTrans, _ldTrans_sampler, r1, mu1 ), (float3)( 1e-6 ) ), 0.0, 1.0 );
 		float tm = max( tair.r, max( tair.g, tair.b ) );
-		c *= tair / max( tm, 1e-6 );
-		a *= tm;
+		float horizVis = smoothstep( -0.01, 0.03, mu );
+		c *= ( tair / max( tm, 1e-6 ) ) * horizVis;
+		a *= tm * horizVis;
 	}
 	if ( probe ) {
 		fragColor = ndc.x < 0.0 ? float4( studioOutput( c ), 1.0 ) : float4( (float3)( a ), 1.0 );

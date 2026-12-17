@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "lodhnative.h"
+#include "impostorchunk.h"
 #include "lodhfile.h"
 #include "lodgenlayout.h"
 #include "lodinative.h"
@@ -18,14 +19,20 @@ BSD License - see nifskope.h
 #include "gamemanager.h"
 #include "gl/celllights.h"
 #include "gl/fogterrain.h"
+#include "io/pbrmfile.h"
 #include "model/nifmodel.h"
 #include "spells/blocks.h"
+#include "wwswitch.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSet>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QVector>
 
 #include <algorithm>
@@ -251,7 +258,87 @@ struct LodlAttachResult
 	int fogWetTexels = 0;
 	qint64 treePlaced = 0;
 	qint64 treeShapes = 0;
+	int treeCards = 0;
+	int terrainPbrmCount = 0;
 };
+
+// Wave 239: Write a lightweight session .pbrm v6 sidecar for a .lodl/.lodt terrain tile so terrain
+// renders through the exact same OpenPBR shader (pbrm_default_ps.hlsl + hasModelSpaceNormals) as .lodh buildings.
+bool writeLodlTerrainPbrmV6( const QString & outPath, const QString & texBc, const QString & texN,
+	const QString & texRmaos, bool hasRmaos, const QString & texLe, bool hasLe )
+{
+	auto makeSlot = []( bool enabled, const QString & path, const QJsonObject & vals ) {
+		QJsonObject o;
+		o.insert( QStringLiteral( "enabled" ), enabled );
+		o.insert( QStringLiteral( "path" ), path );
+		o.insert( QStringLiteral( "values" ), vals );
+		return o;
+	};
+	QJsonObject vBase;
+	vBase.insert( QStringLiteral( "base_color_override" ), false );
+	vBase.insert( QStringLiteral( "geometry_opacity_override" ), true );
+	vBase.insert( QStringLiteral( "geometry_opacity" ), 1.0 );
+
+	QJsonObject vNorm;
+	vNorm.insert( QStringLiteral( "geometry_normal_override" ), false );
+	vNorm.insert( QStringLiteral( "geometry_normal_strength" ), 1.0 );
+
+	// v2 .lodt ROLE_MASK (_rmaos) has R=roughness, G=metallic, B=skyAO, A=groundCover (NOT specular weight),
+	// so override specular_weight = 0.5 to prevent groundCover from zeroing out terrain specular!
+	QJsonObject vRmaos;
+	vRmaos.insert( QStringLiteral( "specular_roughness_override" ), !hasRmaos );
+	vRmaos.insert( QStringLiteral( "specular_roughness" ), 0.78 );
+	vRmaos.insert( QStringLiteral( "base_metalness_override" ), !hasRmaos );
+	vRmaos.insert( QStringLiteral( "base_metalness" ), 0.0 );
+	vRmaos.insert( QStringLiteral( "ambient_occlusion_override" ), !hasRmaos );
+	vRmaos.insert( QStringLiteral( "ambient_occlusion" ), 1.0 );
+	vRmaos.insert( QStringLiteral( "rmaos_alpha_carries" ), QStringLiteral( "Specular Weight" ) );
+	vRmaos.insert( QStringLiteral( "specular_weight_override" ), true );
+	vRmaos.insert( QStringLiteral( "specular_weight" ), 0.5 );
+
+	QJsonObject vEmis;
+	vEmis.insert( QStringLiteral( "emission_color_override" ), !hasLe );
+	vEmis.insert( QStringLiteral( "emission_luminance" ), hasLe ? 100.0 : 0.0 );
+	vEmis.insert( QStringLiteral( "emission_mask_override" ), true );
+	vEmis.insert( QStringLiteral( "emission_mask" ), 1.0 );
+
+	QJsonObject uv;
+	uv.insert( QStringLiteral( "primaryBaseColor" ), makeSlot( true, texBc, vBase ) );
+	uv.insert( QStringLiteral( "primaryNormal" ), makeSlot( !texN.isEmpty(), texN, vNorm ) );
+	uv.insert( QStringLiteral( "primaryRmaos" ), makeSlot( hasRmaos, hasRmaos ? texRmaos : QString(), vRmaos ) );
+	uv.insert( QStringLiteral( "primaryEmissive" ), makeSlot( hasLe, hasLe ? texLe : QString(), vEmis ) );
+
+	QJsonObject root;
+	root.insert( QStringLiteral( "schema" ), QStringLiteral( "FO4.PBRM.Material" ) );
+	root.insert( QStringLiteral( "schemaVersion" ), 6 );
+	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
+	root.insert( QStringLiteral( "primaryUv" ), uv );
+
+	const QByteArray json = QJsonDocument( root ).toJson( QJsonDocument::Compact );
+	QByteArray bytes;
+	bytes.reserve( 12 + json.size() );
+	bytes.append( "PBRM", 4 );
+	const quint32 ver = 6U;
+	const quint32 len = quint32( json.size() );
+	char hdr[8];
+	hdr[0] = char( ver & 0xFF ); hdr[1] = char( ( ver >> 8 ) & 0xFF );
+	hdr[2] = char( ( ver >> 16 ) & 0xFF ); hdr[3] = char( ( ver >> 24 ) & 0xFF );
+	hdr[4] = char( len & 0xFF ); hdr[5] = char( ( len >> 8 ) & 0xFF );
+	hdr[6] = char( ( len >> 16 ) & 0xFF ); hdr[7] = char( ( len >> 24 ) & 0xFF );
+	bytes.append( hdr, 8 );
+	bytes.append( json );
+
+	const PbrmMaterial check = pbrmParse( bytes );
+	if ( !check.ok || check.unsupported )
+		return false;
+
+	const QFileInfo fi( outPath );
+	QDir().mkpath( fi.absolutePath() );
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly ) )
+		return false;
+	return f.write( bytes ) == bytes.size();
+}
 
 LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex & iRoot,
 	const LodhChunkData & chunk, const QString & dataRoot, const QString & lodhDir, const QString & wsLabel )
@@ -315,10 +402,36 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	res.sheetTiles = ring.sheetTiles;
 	res.sheetFile = ring.sheetFile;
 
-	// Normalize .lodl terrain BSLightingShaderProperty so its specular/roughness response matches
-	// Fallout 4's LOD land law (Smoothness 0.22 / rough 0.78, Specular Strength 0.25, white Specular Color)
-	// alongside OpenPBR .pbrm HLOD buildings while preserving SLSF1_Model_Space_Normals & vertex AO.
+	// Optional shared 2D terrain lightmap (<wsLabel>.<dim>.<cx>.<cy>_le.dds):
+	const QString leFile = QStringLiteral( "%1.%2.%3.%4_le.dds" )
+		.arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
+	const QFileInfo leInfo( QDir( lodhDir ).filePath( leFile ) );
+	const bool hasLe = leInfo.exists() && leInfo.isFile();
+	const QString leResolved = hasLe
+		? QDir::toNativeSeparators( QDir( dataRoot ).relativeFilePath( leInfo.absoluteFilePath() ) )
+		: QString();
+
+	// Wave 239: Bind a lightweight session .pbrm v6 sidecar on each .lodl terrain shape so terrain
+	// renders through OpenPBR (pbrm_default_ps.hlsl + hasModelSpaceNormals) with 100% lighting parity
+	// alongside .lodh buildings, sampling per-pixel _bc, _n (MSN), _rmaos (R=rough, G=metal, B=skyAO),
+	// and baked streetlamp/spotlight pools (_le.dds) with day/night switching.
+	QString sheetCache = wwEnvStr( "WW_LODL_SHEET_CACHE" );
+	if ( sheetCache.isEmpty() )
+		sheetCache = QDir( QStandardPaths::writableLocation( QStandardPaths::TempLocation ) )
+			.absoluteFilePath( QStringLiteral( "nifskope_ww_lodl_sheets" ) );
+	if ( !sheetCache.isEmpty() ) {
+		nif->addResourceRoot( sheetCache );
+		QStringList view = Game::GameManager::folders( Game::FALLOUT_4 );
+		if ( !view.contains( sheetCache, Qt::CaseInsensitive ) ) {
+			view.prepend( sheetCache );
+			Game::GameManager::update_folders( Game::FALLOUT_4, view );
+			Game::GameManager::close_resources();
+		}
+	}
+
 	const int blocksAfterTerrain = nif->getBlockCount();
+	int terrainPbrmBound = 0;
+	int terrainLeBound = 0;
 	for ( int b = blocksBeforeTerrain; b < blocksAfterTerrain; b++ ) {
 		const QModelIndex iS = nif->getBlockIndex( b );
 		if ( !nif->blockInherits( iS, "BSTriShape" ) )
@@ -329,7 +442,6 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 		quint32 sf1 = nif->get<quint32>( iSh, "Shader Flags 1" );
 		quint32 sf2 = nif->get<quint32>( iSh, "Shader Flags 2" );
 		// Keep SLSF1_Model_Space_Normals (0x1000) & ZBuffer_Test (0x80000000); enable SLSF1_Specular (0x1)
-		// so glproperty.cpp reads Smoothness / Specular Strength / Specular Color (slot 7 defaults to white).
 		sf1 |= 0x80000001U;
 		if ( ring.sheetTiles > 0 )
 			sf1 |= 0x1000U;
@@ -344,53 +456,63 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 			nif->set<float>( iSh, "Glossiness", 0.22f );
 		if ( nif->getIndex( iSh, "Fresnel Power" ).isValid() )
 			nif->set<float>( iSh, "Fresnel Power", 5.0f );
-	}
 
-	// Optional shared 2D terrain lightmap (<wsLabel>.<dim>.<cx>.<cy>_le.dds):
-	// Only bind if the appended .lodl terrain tile UVs span [0,1] over the chunk (un-sheeted single tile).
-	// When VT .lodt sheets are bound, tile UVs are VT-tile-local and inset by uvBias..uvBias+uvScale.
-	const QString leFile = QStringLiteral( "%1.%2.%3.%4_le.dds" )
-		.arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
-	const QFileInfo leInfo( QDir( lodhDir ).filePath( leFile ) );
-	if ( leInfo.exists() && leInfo.isFile() ) {
-		if ( ring.sheetTiles > 0 ) {
-			res.leStatus = QStringLiteral( "skipped(vt_uv_inset)" );
-		} else if ( ring.shapes == 1 ) {
-			const QString leResolved = QDir::toNativeSeparators(
-				QDir( dataRoot ).relativeFilePath( leInfo.absoluteFilePath() ) );
-			int bound = 0;
-			for ( int b = blocksBeforeTerrain; b < nif->getBlockCount(); b++ ) {
-				const QModelIndex iS = nif->getBlockIndex( b );
-				if ( !nif->blockInherits( iS, "BSTriShape" ) )
-					continue;
-				const QModelIndex iSh = nif->getBlockIndex( nif->getLink( iS, "Shader Property" ) );
-				if ( !iSh.isValid() || !nif->isNiBlock( iSh, "BSLightingShaderProperty" ) )
-					continue;
-				const QModelIndex iTexSet = nif->getBlockIndex( nif->getLink( iSh, "Texture Set" ) );
-				if ( !iTexSet.isValid() )
-					continue;
+		const QModelIndex iTexSet = nif->getBlockIndex( nif->getLink( iSh, "Texture Set" ) );
+		if ( !iTexSet.isValid() )
+			continue;
+		const QModelIndex iTexArr = nif->getIndex( iTexSet, "Textures" );
+		if ( !iTexArr.isValid() )
+			continue;
+		const QString texBc = nif->get<QString>( nif->getIndex( iTexArr, 0 ) ).trimmed();
+		const QString texN = nif->get<QString>( nif->getIndex( iTexArr, 1 ) ).trimmed();
+		if ( texBc.isEmpty() || sheetCache.isEmpty() )
+			continue;
+
+		QString texRmaos;
+		bool hasRmaos = false;
+		const int bcPos = texBc.lastIndexOf( QLatin1String( "_bc.dds" ), -1, Qt::CaseInsensitive );
+		if ( bcPos >= 0 ) {
+			texRmaos = texBc.left( bcPos ) + QStringLiteral( "_rmaos.DDS" );
+			const QString diskRmaos = sheetCache + QStringLiteral( "/Textures/" )
+				+ QString( texRmaos ).replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) );
+			hasRmaos = QFileInfo::exists( diskRmaos );
+		}
+
+		// Derive a deterministic tile stem from texBc (e.g. "Commonwealth.VT.8.4.5")
+		QString tileStem = QFileInfo( QString( texBc ).replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) ) ).fileName();
+		if ( tileStem.endsWith( QLatin1String( "._bc.dds" ), Qt::CaseInsensitive ) )
+			tileStem.chop( 8 );
+		else if ( tileStem.endsWith( QLatin1String( "_bc.dds" ), Qt::CaseInsensitive ) )
+			tileStem.chop( 7 );
+		else if ( tileStem.endsWith( QLatin1String( ".dds" ), Qt::CaseInsensitive ) )
+			tileStem.chop( 4 );
+		if ( tileStem.isEmpty() )
+			tileStem = QStringLiteral( "%1_%2_%3_%4_%5" ).arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy ).arg( b );
+		if ( hasLe )
+			tileStem += QStringLiteral( "_le_%1_%2_%3" ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
+
+		const QString pbrmRel = QStringLiteral( "Materials\\LODLSheets\\%1.pbrm" ).arg( tileStem );
+		const QString pbrmDisk = sheetCache + QStringLiteral( "/Materials/LODLSheets/%1.pbrm" ).arg( tileStem );
+		if ( writeLodlTerrainPbrmV6( pbrmDisk, texBc, texN, texRmaos, hasRmaos, leResolved, hasLe ) ) {
+			nif->set<QString>( iSh, "Name", pbrmRel );
+			terrainPbrmBound++;
+			if ( hasLe ) {
 				if ( nif->get<uint>( iTexSet, "Num Textures" ) < 3u ) {
 					nif->set<uint>( iTexSet, "Num Textures", 10u );
 					nif->updateArraySize( iTexSet, "Textures" );
 				}
-				const QModelIndex iTexArr = nif->getIndex( iTexSet, "Textures" );
-				if ( !iTexArr.isValid() )
-					continue;
-				if ( nif->get<QString>( nif->getIndex( iTexArr, 2 ) ).isEmpty() ) {
-					nif->set<QString>( nif->getIndex( iTexArr, 2 ), leResolved );
-					nif->set<quint32>( iSh, "Shader Type", 2U );
-					nif->set<quint32>( iSh, "Shader Flags 1", nif->get<quint32>( iSh, "Shader Flags 1" ) | 0x400000U );
-					nif->set<quint32>( iSh, "Shader Flags 2", nif->get<quint32>( iSh, "Shader Flags 2" ) | 0x40U );
-					nif->set<Color3>( iSh, "Emissive Color", Color3( 1.0f, 1.0f, 1.0f ) );
-					nif->set<float>( iSh, "Emissive Multiple", 1.0f );
-					bound++;
-				}
+				const QModelIndex iArr2 = nif->getIndex( iTexSet, "Textures" );
+				if ( iArr2.isValid() && nif->get<QString>( nif->getIndex( iArr2, 2 ) ).isEmpty() )
+					nif->set<QString>( nif->getIndex( iArr2, 2 ), leResolved );
+				terrainLeBound++;
 			}
-			res.leStatus = bound > 0 ? QStringLiteral( "bound(%1)" ).arg( bound ) : QStringLiteral( "already_set" );
-		} else {
-			res.leStatus = QStringLiteral( "skipped(multi_tile_%1)" ).arg( ring.shapes );
 		}
 	}
+	res.terrainPbrmCount = terrainPbrmBound;
+	if ( hasLe )
+		res.leStatus = terrainLeBound > 0
+			? QStringLiteral( "pbrm(%1)" ).arg( terrainLeBound )
+			: QStringLiteral( "unbound" );
 
 	// 2. Append .lodl water and register shapes with FusionSkope's Native Cell Water renderer
 	std::vector<LodlFarWater> waterRings( 1 );
@@ -488,9 +610,17 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 		}
 	}
 
-	// 4. Append ONLY trees from <wsLabel>.lodi beside <wsLabel>.lodl (never buildings/rocks)
+	// 4. Append ONLY trees from <wsLabel>.lodi beside <wsLabel>.lodl (never buildings/rocks).
+	// Wave 239: Arm ImpostorChunk octahedral tree impostor cards (Objects/<ws>.LodgenCards.*.lodm)
+	// and set instanced = false so fallback tree meshes render as normal BSTriShapes (not unrendered CellMeshInst).
 	const QFileInfo lodiInfo( QDir( QFileInfo( lodlPath ).absolutePath() ).filePath( wsLabel + QStringLiteral( ".lodi" ) ) );
 	if ( lodiInfo.exists() && lodiInfo.isFile() ) {
+		ImpostorChunk::armCellFar( nif, QStringList(), shift, 0.0f, 0.0f, 0.0f, 0, 0, -1, -1, nullptr, nullptr );
+		QHash<quint32, int> treeLayer;
+		QVector<LodiTreeCard> treeCardsOut;
+		const QString objectsDir = QDir( QFileInfo( lodlPath ).absolutePath() ).filePath( QStringLiteral( "Objects" ) );
+		ImpostorChunk::cellFarTreeForms( objectsDir, wsLabel, &treeLayer, nullptr );
+
 		LodiSceneSpec lodiSpec;
 		lodiSpec.x0 = x0;
 		lodiSpec.y0 = y0;
@@ -503,7 +633,11 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 		lodiSpec.sway = true;
 		lodiSpec.sideMesh = true;
 		lodiSpec.mergeBases = true;
-		lodiSpec.instanced = true;
+		lodiSpec.instanced = false;
+		if ( !treeLayer.isEmpty() ) {
+			lodiSpec.treeCardLayer = &treeLayer;
+			lodiSpec.treeCardsOut = &treeCardsOut;
+		}
 		lodiSpec.namePrefix = QStringLiteral( "TreesLOD " );
 		lodiSpec.shift[0] = shift[0];
 		lodiSpec.shift[1] = shift[1];
@@ -515,14 +649,18 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 			res.lodiPath = lodiInfo.absoluteFilePath();
 			res.treePlaced = lodiCounts.placed;
 			res.treeShapes = lodiCounts.shapes;
+			if ( !treeCardsOut.isEmpty() )
+				res.treeCards = ImpostorChunk::addCellFarTrees( treeCardsOut );
 		} else if ( !lodiErr.isEmpty() ) {
 			std::fprintf( stderr, "lodh: nifAppendLodiObjects failed for %s: %s\n",
 				lodiInfo.absoluteFilePath().toUtf8().constData(), lodiErr.toUtf8().constData() );
 		}
 	}
 
-	std::fprintf( stderr, "lodh: attached lodl=%s terrain_shapes=%d water_shapes=%d tree_shapes=%d\n",
-		res.lodlPath.toUtf8().constData(), int( res.terrainShapes ), res.waterShapes, int( res.treeShapes ) );
+	std::fprintf( stderr, "lodh: attached lodl=%s terrain_shapes=%d terrain_pbrm=%d le=%s water_shapes=%d tree_placed=%lld tree_shapes=%lld tree_cards=%d\n",
+		res.lodlPath.toUtf8().constData(), int( res.terrainShapes ), res.terrainPbrmCount,
+		res.leStatus.toUtf8().constData(), res.waterShapes,
+		static_cast<long long>( res.treePlaced ), static_cast<long long>( res.treeShapes ), res.treeCards );
 	return res;
 }
 
@@ -579,6 +717,7 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 	cellMeshClear( nif );
 	wwCellWaterBegin( nif );
 	wwCellFarDotsClearLodh( nif );
+	ImpostorChunk::forgetCellFar();
 	nif->holdUpdates( true );
 	QModelIndex iRoot = nif->insertNiBlock( QStringLiteral( "NiNode" ) );
 	nif->set<QString>( iRoot, "Name",
@@ -745,10 +884,11 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			.arg( shapeCount )
 			.arg( pbrmResolved.isEmpty() ? QStringLiteral( "none" ) : pbrmResolved ) );
 		if ( lodlRes.attached ) {
-			notesOut->append( QStringLiteral( "lodh lodl: %1 terrain=%2 verts=%3 sheets=%4(%5) le=%6 water=%7(quads=%8,bodies=%9) fogGrid=%10x%10 wet=%11 trees=%12(shapes=%13)" )
+			notesOut->append( QStringLiteral( "lodh lodl: %1 terrain=%2 verts=%3 pbrm=%4 sheets=%5(%6) le=%7 water=%8(quads=%9,bodies=%10) fogGrid=%11x%11 wet=%12 trees=%13(shapes=%14,cards=%15)" )
 				.arg( lodlRes.lodlPath )
 				.arg( lodlRes.terrainShapes )
 				.arg( lodlRes.terrainVerts )
+				.arg( lodlRes.terrainPbrmCount )
 				.arg( lodlRes.sheetTiles )
 				.arg( lodlRes.sheetFile.isEmpty() ? QStringLiteral( "none" ) : lodlRes.sheetFile )
 				.arg( lodlRes.leStatus.isEmpty() ? QStringLiteral( "none" ) : lodlRes.leStatus )
@@ -758,7 +898,8 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 				.arg( lodlRes.fogGridN )
 				.arg( lodlRes.fogWetTexels )
 				.arg( lodlRes.treePlaced )
-				.arg( lodlRes.treeShapes ) );
+				.arg( lodlRes.treeShapes )
+				.arg( lodlRes.treeCards ) );
 		} else {
 			notesOut->append( QStringLiteral( "lodh: no %1.lodl found; refusing .BTR fallback" ).arg( wsLabel ) );
 		}

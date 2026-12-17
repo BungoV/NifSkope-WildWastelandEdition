@@ -137,6 +137,8 @@ cbuffer LooseUniforms : register(b31, space0)
 	float pbrIorMax;        // the IOR map's ceiling
 	float pbrDiffuseRoughness;	// EON above 0
 	float pbrNormalStrength;
+	bool hasModelSpaceNormals;	// Wave 239: SLSF1_Model_Space_Normals (e.g. .lodl/.lodt terrain MSN sheet via OpenPBR)
+	row_major float3x3 normalMatrix;
 	bool hasHlodBentNormalBA;	// Wave 144A: unified .pbrm HLOD BC7 _n.ba carries ray-traced tangent-space bent normal
 	bool hasHlodSkyVisMap;	// Wave 229: dedicated quarter-res BC4 _v.dds (R=Long-Range Sky Visibility)
 	float3 pbrEmissiveColor;		// raw sRGB as authored; decoded pow 2.2 here (the editor's)
@@ -646,7 +648,15 @@ void frag_main()
 	// --- evalSurface ---
 	Surface s;
 	s.base = base;
-	s.N = normalize( mul(normal, tbn) );
+	if ( hasModelSpaceNormals && hasFeature( F_NORMAL ) ) {
+		float3 msn = nm.rgb * 2.0 - 1.0;
+		float3 msnN = float3( msn.r, msn.b, msn.g );
+		s.N = normalize( mul( normalMatrix, msnN ) );
+		if ( !gl_FrontFacing )
+			s.N *= -1.0;
+	} else {
+		s.N = normalize( mul(normal, tbn) );
+	}
 	float3 bentNormalView = s.N;
 	bool useBentNormal = false;
 	if ( hasHlodBentNormalBA && hasFeature( F_NORMAL ) ) {
@@ -1027,7 +1037,7 @@ void frag_main()
 			} else {
 				if ( pbrEmissiveMapColor ) ecol = emap;
 				if ( pbrEmissiveMapMask ) emask = em.a;
-				else if ( hasHlodSkyVisMap || hasHlodBentNormalBA ) nightSwitch = em.a;	// Wave 236B: HLOD _e.dds alpha Day/Night switch (0=always-on, 1=night-only)
+				else if ( hasHlodSkyVisMap || hasHlodBentNormalBA || hasModelSpaceNormals ) nightSwitch = em.a;	// Wave 236B/239: HLOD _e.dds & terrain _le.dds alpha Day/Night switch (0=always-on, 1=night-only)
 			}
 		}
 		float3 rawEmit = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );

@@ -1995,7 +1995,8 @@ bool wwCellFarLodWantsRepaint()
 int wwCellFarLodCards( Scene * scene, bool insideHdr, bool hdrFrame )
 {
 	const FarDoc * f = farFor( scene );
-	if ( !f || f->cards <= 0 || cellFarLodHidden() )	// lane LODLIVE1: far off set live
+	const bool hasLodhCards = !f && ImpostorChunk::cellFarCount() > 0;
+	if ( ( !hasLodhCards && ( !f || f->cards <= 0 ) ) || cellFarLodHidden() )	// lane LODLIVE1: far off set live
 		return 0;
 	// the red control: the Phase 1 path, after the resolve and lit by the viewer alone
 	const bool redAfter = wwEnv( "WW_CELL_FARLOD_RED" ) == "cardsafter";
