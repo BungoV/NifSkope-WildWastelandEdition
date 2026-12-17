@@ -239,6 +239,18 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		}
 		m.hlodBentNormalInNormalBA = bentVal.toBool();
 	}
+	const QJsonValue skyVisVal = root.value( QStringLiteral( "hlodSkyVisPath" ) );
+	if ( skyVisVal.isString() ) {
+		const QString p = skyVisVal.toString().trimmed();
+		if ( !p.isEmpty() ) {
+			m.hlodSkyVis.enabled = true;
+			m.hlodSkyVis.path = p;
+			m.hlodSkyVis.pathValid = pbrmNormalisePath( p, m.hlodSkyVis.lookupPath );
+			if ( !m.hlodSkyVis.pathValid ) {
+				m.diagnostics.append( QStringLiteral( "hlodSkyVisPath: unusable texture path \"%1\"" ).arg( p ) );
+			}
+		}
+	}
 
 	const QJsonObject uv = root.value( QStringLiteral( "primaryUv" ) ).toObject();
 	QJsonObject vBase, vNorm, vRmaos, vEmis;

@@ -67,8 +67,9 @@ struct HlodVkLight
 {
 	float x, y, z, radius;
 	float r, g, b, intensity;
+	float dx, dy, dz, cone; //!< Wave 229: world dir (+X rotated), cone: <-1.5 omni, -1 hemi, >=-0.5 spot cosHalfFov
 };
-static_assert( sizeof( HlodVkLight ) == 32, "HlodVkLight must match std430 2xvec4" );
+static_assert( sizeof( HlodVkLight ) == 48, "HlodVkLight must match std430 3xvec4" );
 
 //! Covered texel input for 24-ray bent normal + AO + chunkLights shadow rays (80 B = 5 x vec4, std430).
 struct HlodVkTexelIn
@@ -96,7 +97,7 @@ struct HlodVkTexelOut
 	float lightR;
 	float lightG;
 	float lightB;
-	float pad;
+	float skyVis;  //!< Wave 229: [0, 1] 32-ray long-range upper-hemisphere (+Z) sky visibility
 };
 static_assert( sizeof( HlodVkTexelOut ) == 32, "HlodVkTexelOut must match std430 2xvec4" );
 

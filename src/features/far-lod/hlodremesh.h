@@ -20,6 +20,8 @@ struct HlodBakeLight
 	float radius = 0.0f;
 	float r = 1.0f, g = 1.0f, b = 1.0f; // normalized [0, 1]
 	float intensity = 1.0f;
+	float dx = 1.0f, dy = 0.0f, dz = 0.0f; //!< Wave 229: world direction (local +X rotated by REFR)
+	float cone = -2.0f;                    //!< <-1.5 omni, -1.0 hemisphere, >=-0.5 spot cos(fov/2)
 };
 
 /*! Wave 147: Global worldspace OBND density context for world-normalized adaptive Po2 atlas sizing

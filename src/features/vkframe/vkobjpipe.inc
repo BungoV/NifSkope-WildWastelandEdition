@@ -1715,7 +1715,7 @@ static bool objCopyTwinName( const std::string & n, int twin )
 	// via copy twin when not already in objTexKey (e.g. 1x1 default textures, PNG/TGA) so zero Single-NIF draws refuse.
 	if ( twin == 4 || twin >= 11 ) {
 		static const char * const kSingleNif[] = {
-			"BaseMap", "NormalMap", "RmaosMap", "EmissiveMap", "SpecColorMap", "TintMaskMap",
+			"BaseMap", "NormalMap", "RmaosMap", "EmissiveMap", "SpecColorMap", "TintMaskMap", "HlodSkyVisMap",
 			"GlowMap", "SpecularMap", "GreyscaleMap", "BacklightMap", "EnvironmentMap", "BrdfLut",
 			"Texture", "LightMask", "CellSpecMap", "DetailMap", "HeightMap"
 		};

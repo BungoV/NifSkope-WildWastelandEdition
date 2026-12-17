@@ -305,6 +305,7 @@ struct CellPsOff
 	CellLooseSlot pbrAo;
 	CellLooseSlot pbrNormalStrength;
 	CellLooseSlot hasHlodBentNormalBA;
+	CellLooseSlot hasHlodSkyVisMap;
 	CellLooseSlot pbrEmissiveColor;
 	CellLooseSlot pbrEmissiveIntensity;
 	CellLooseSlot pbrEmissiveMask;
@@ -551,6 +552,7 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.ps.pbrAo = psS( "pbrAo" );
 		lay.ps.pbrNormalStrength = psS( "pbrNormalStrength" );
 		lay.ps.hasHlodBentNormalBA = psS( "hasHlodBentNormalBA" );
+		lay.ps.hasHlodSkyVisMap = psS( "hasHlodSkyVisMap" );
 		lay.ps.pbrEmissiveColor = psS( "pbrEmissiveColor" );
 		lay.ps.pbrEmissiveIntensity = psS( "pbrEmissiveIntensity" );
 		lay.ps.pbrEmissiveMask = psS( "pbrEmissiveMask" );
@@ -637,6 +639,7 @@ struct CellTexSlots
 	std::uint16_t EmissiveMap = 0u;
 	std::uint16_t SpecColorMap = 0u;
 	std::uint16_t TintMaskMap = 0u;
+	std::uint16_t HlodSkyVisMap = 0u;
 	std::uint16_t GlowMap = 0u;
 	std::uint16_t LightMask = 0u;
 	std::uint16_t GreyscaleMap = 0u;
@@ -661,6 +664,7 @@ const CellTexSlots & cellTexSlots()
 		t.EmissiveMap = WwVkPresent::directInternTexSlot( "EmissiveMap" );
 		t.SpecColorMap = WwVkPresent::directInternTexSlot( "SpecColorMap" );
 		t.TintMaskMap = WwVkPresent::directInternTexSlot( "TintMaskMap" );
+		t.HlodSkyVisMap = WwVkPresent::directInternTexSlot( "HlodSkyVisMap" );
 		t.GlowMap = WwVkPresent::directInternTexSlot( "GlowMap" );
 		t.LightMask = WwVkPresent::directInternTexSlot( "LightMask" );
 		t.GreyscaleMap = WwVkPresent::directInternTexSlot( "GreyscaleMap" );
@@ -1145,6 +1149,8 @@ const CellShapeMatEntry & resolveCellShapeMat( Scene * scene, Shape * sh, int tw
 			addTex( ts.SpecColorMap, m.specularColor.lookupPath, defClamp );
 		if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
 			addTex( ts.TintMaskMap, m.tintMask.lookupPath, defClamp );
+		if ( m.hlodSkyVis.enabled && m.hlodSkyVis.pathValid && !m.hlodSkyVis.lookupPath.isEmpty() )
+			addTex( ts.HlodSkyVisMap, m.hlodSkyVis.lookupPath, defClamp );
 	} else if ( const auto * lsp = sh->wwLightingShader() ) {
 		e.matKind = 2u;
 		auto * lspMut = const_cast<BSLightingShaderProperty *>( lsp );
@@ -1648,6 +1654,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 			putFloat( psBuf, P.pbrAo, m.ao );
 			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
 			putBool( psBuf, P.hasHlodBentNormalBA, m.hlodBentNormalInNormalBA );
+			putBool( psBuf, P.hasHlodSkyVisMap, m.hlodSkyVis.enabled && m.hlodSkyVis.pathValid && !m.hlodSkyVis.lookupPath.isEmpty() );
 			putVec3( psBuf, P.pbrEmissiveColor, m.emissiveRGB[0], m.emissiveRGB[1], m.emissiveRGB[2] );
 			putFloat( psBuf, P.pbrEmissiveIntensity, m.emissiveIntensity );
 			putFloat( psBuf, P.pbrEmissiveMask, m.emissiveMask );

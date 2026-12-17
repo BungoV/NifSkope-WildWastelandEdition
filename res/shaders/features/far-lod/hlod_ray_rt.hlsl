@@ -25,13 +25,14 @@ struct TexelIn {
 };
 
 struct LightIn {
-	float4 pos_rad; // .xyz = pos, .w = radius
-	float4 col_int; // .xyz = rgb, .w = intensity
+	float4 pos_rad;  // .xyz = pos, .w = radius
+	float4 col_int;  // .xyz = rgb, .w = intensity
+	float4 dir_cone; // .xyz = world dir (+X rotated), .w = <-1.5 omni, -1 hemi, >=-0.5 spot cosHalfFov
 };
 
 struct TexelOut {
 	float4 bent_ao_lit; // .x = bx, .y = by, .z = aoMacro, .w = litFlag
-	float4 light_pad;   // .xyz = lightRGB
+	float4 light_sky;   // .xyz = lightRGB, .w = skyVis (long-range upper-hemisphere)
 };
 
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure gTlas;
@@ -206,6 +207,21 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	const float bx = saturate( dot( bentWorld, Bren ) * 0.5 + 0.5 );
 	const float by = saturate( dot( bentWorld, Tren ) * 0.5 + 0.5 );
 
+	// Wave 229: 32-ray long-range (6144 u) cosine-weighted upper-hemisphere (+Z) Sky Visibility
+	float skySum = 0.0;
+	for ( int sk = 0; sk < 32; sk++ ) {
+		const float sr2 = ( float( sk ) + 0.5 ) * ( 1.0 / 32.0 );
+		const float sr = sqrt( sr2 );
+		const float sphi = float( sk ) * 2.39996323 + jitAng;
+		const float sz = sqrt( max( 0.0, 1.0 - sr2 ) );
+		const float3 sDir = float3( sr * cos( sphi ), sr * sin( sphi ), sz );
+		if ( dot( sDir, Nc ) <= 0.02 )
+			continue;
+		if ( !traceAnyHitRt( rayO, sDir, 2.0, 6144.0, onlyCl ) )
+			skySum += 1.0;
+	}
+	const float skyVis = skySum * ( 1.0 / 32.0 );
+
 	float3 lRgb = float3( 0.0, 0.0, 0.0 );
 	float litFlag = 0.0;
 	if ( pc.lightCount > 0u && isSharedP == 0 ) {
@@ -221,11 +237,24 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			const float ndotl = dot( Nc, toL );
 			if ( ndotl <= 0.05 )
 				continue;
+			float coneAtt = 1.0;
+			const float cone = L.dir_cone.w;
+			if ( cone >= -1.5 ) {
+				const float spotCos = dot( -toL, L.dir_cone.xyz );
+				if ( cone < -0.5 ) {
+					if ( spotCos <= 0.0 )
+						continue;
+				} else {
+					if ( spotCos <= cone )
+						continue;
+					coneAtt = pow( saturate( ( spotCos - cone ) / max( 1.0 - cone, 1e-4 ) ), 1.5 );
+				}
+			}
 			if ( d > 12.0 && traceAnyHitRt( rayO, toL, 0.0, d - 8.0, -1 ) )
 				continue;
 			const float u = d / rad;
 			const float f = 1.0 - u * u;
-			const float att = f * f * ndotl * min( L.col_int.w, 2.0 ) * 0.85;
+			const float att = f * f * ndotl * coneAtt * min( L.col_int.w, 4.0 ) * 0.85;
 			lRgb += alb * L.col_int.xyz * att;
 		}
 		if ( lRgb.x > 1e-3 || lRgb.y > 1e-3 || lRgb.z > 1e-3 )
@@ -234,6 +263,6 @@ void main( uint3 dtid : SV_DispatchThreadID )
 
 	TexelOut to;
 	to.bent_ao_lit = float4( bx, by, aoMacro, litFlag );
-	to.light_pad = float4( lRgb, 0.0 );
+	to.light_sky = float4( lRgb, skyVis );
 	gTexelOut[idx] = to;
 }

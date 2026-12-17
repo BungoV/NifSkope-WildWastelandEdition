@@ -1971,8 +1971,11 @@ static bool writeDdsBc7( const QString & path, int w, int h, const std::vector<q
 
 static bool writeDdsBc5( const QString & path, int w, int h,
 	const std::vector<quint8> & chR, const std::vector<quint8> & chG, bool snorm,
-	const std::vector<quint8> * covered = nullptr )
+	const std::vector<quint8> * covered = nullptr,
+	std::vector<std::vector<float>> * outToksvigSig2Mips = nullptr )
 {
+	if ( outToksvigSig2Mips )
+		outToksvigSig2Mips->clear();
 	std::vector<std::vector<quint8>> mips;
 	std::vector<quint8> curR = chR, curG = chG;
 	std::vector<quint8> curCov;
@@ -2025,29 +2028,76 @@ static bool writeDdsBc5( const QString & path, int w, int h,
 		std::vector<quint8> nG( static_cast<size_t>( nw ) * static_cast<size_t>( nh ) );
 		std::vector<quint8> nextCov( static_cast<size_t>( nw ) * static_cast<size_t>( nh ), 0 );
 		const bool useMask = !curCov.empty();
+		std::vector<float> sig2Mip;
+		if ( outToksvigSig2Mips )
+			sig2Mip.assign( static_cast<size_t>( nw ) * static_cast<size_t>( nh ), 0.0f );
 		for ( int y = 0; y < nh; y++ ) {
 			for ( int x = 0; x < nw; x++ ) {
-				int sr = 0, sg = 0, n = 0, srAll = 0, sgAll = 0;
-				for ( int dy = 0; dy < 2; dy++ ) {
-					const int sy = std::min( ch - 1, y * 2 + dy );
-					for ( int dx = 0; dx < 2; dx++ ) {
-						const int sx = std::min( cw - 1, x * 2 + dx );
-						const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
-						srAll += curR[idx]; sgAll += curG[idx];
-						if ( !useMask || curCov[idx] ) { sr += curR[idx]; sg += curG[idx]; n++; }
-					}
-				}
 				const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
-				if ( n > 0 ) {
-					nR[di] = quint8( ( sr + n / 2 ) / n );
-					nG[di] = quint8( ( sg + n / 2 ) / n );
-					nextCov[di] = 1;
+				if ( outToksvigSig2Mips ) {
+					float nxS = 0.0f, nyS = 0.0f, nzS = 0.0f;
+					float nxA = 0.0f, nyA = 0.0f, nzA = 0.0f;
+					int n = 0;
+					for ( int dy = 0; dy < 2; dy++ ) {
+						const int sy = std::min( ch - 1, y * 2 + dy );
+						for ( int dx = 0; dx < 2; dx++ ) {
+							const int sx = std::min( cw - 1, x * 2 + dx );
+							const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
+							float nx = float( curR[idx] ) * ( 2.0f / 255.0f ) - 1.0f;
+							float ny = float( curG[idx] ) * ( 2.0f / 255.0f ) - 1.0f;
+							const float l2 = nx * nx + ny * ny;
+							float nz;
+							if ( l2 > 0.99f ) {
+								const float inv = std::sqrt( 0.99f / l2 );
+								nx *= inv; ny *= inv;
+								nz = std::sqrt( 0.01f );
+							} else {
+								nz = std::sqrt( std::max( 0.0f, 1.0f - l2 ) );
+							}
+							nxA += nx; nyA += ny; nzA += nz;
+							if ( !useMask || curCov[idx] ) { nxS += nx; nyS += ny; nzS += nz; n++; }
+						}
+					}
+					const float inv = ( n > 0 ) ? ( 1.0f / float( n ) ) : 0.25f;
+					const float anx = ( n > 0 ? nxS : nxA ) * inv;
+					const float any = ( n > 0 ? nyS : nyA ) * inv;
+					const float anz = ( n > 0 ? nzS : nzA ) * inv;
+					const float lenN = std::sqrt( anx * anx + any * any + anz * anz );
+					const float invLenN = 1.0f / std::max( lenN, 1e-4f );
+					float unx = anx * invLenN, uny = any * invLenN;
+					const float ul2 = unx * unx + uny * uny;
+					if ( ul2 > 0.99f ) {
+						const float invU = std::sqrt( 0.99f / ul2 );
+						unx *= invU; uny *= invU;
+					}
+					sig2Mip[di] = std::max( 0.0f, ( 1.0f - std::min( 1.0f, lenN ) ) / std::max( lenN, 0.05f ) );
+					nR[di] = quint8( qBound( 0, int( ( unx * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+					nG[di] = quint8( qBound( 0, int( ( uny * 0.5f + 0.5f ) * 255.0f + 0.5f ), 255 ) );
+					if ( n > 0 ) nextCov[di] = 1;
 				} else {
-					nR[di] = quint8( ( srAll + 2 ) / 4 );
-					nG[di] = quint8( ( sgAll + 2 ) / 4 );
+					int sr = 0, sg = 0, n = 0, srAll = 0, sgAll = 0;
+					for ( int dy = 0; dy < 2; dy++ ) {
+						const int sy = std::min( ch - 1, y * 2 + dy );
+						for ( int dx = 0; dx < 2; dx++ ) {
+							const int sx = std::min( cw - 1, x * 2 + dx );
+							const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
+							srAll += curR[idx]; sgAll += curG[idx];
+							if ( !useMask || curCov[idx] ) { sr += curR[idx]; sg += curG[idx]; n++; }
+						}
+					}
+					if ( n > 0 ) {
+						nR[di] = quint8( ( sr + n / 2 ) / n );
+						nG[di] = quint8( ( sg + n / 2 ) / n );
+						nextCov[di] = 1;
+					} else {
+						nR[di] = quint8( ( srAll + 2 ) / 4 );
+						nG[di] = quint8( ( sgAll + 2 ) / 4 );
+					}
 				}
 			}
 		}
+		if ( outToksvigSig2Mips )
+			outToksvigSig2Mips->push_back( std::move( sig2Mip ) );
 		if ( useMask && nw > 1 && nh > 1 ) {
 			std::vector<quint8> filled = nextCov;
 			for ( int pass = 0; pass < 3; pass++ ) {
@@ -2082,6 +2132,68 @@ static bool writeDdsBc5( const QString & path, int w, int h,
 		cw = nw; ch = nh;
 	}
 	return writeDdsDx10( path, w, h, snorm ? 84U : 83U, 16, mips ); // BC5_SNORM (84) / BC5_UNORM (83)
+}
+
+static bool writeDdsBc4( const QString & path, int w, int h,
+	const std::vector<quint8> & chR, const std::vector<quint8> * covered = nullptr )
+{
+	std::vector<std::vector<quint8>> mips;
+	std::vector<quint8> curR = chR;
+	std::vector<quint8> curCov;
+	if ( covered && covered->size() == chR.size() ) curCov = *covered;
+	int cw = w, ch = h;
+	while ( true ) {
+		const int bw = std::max( 1, ( cw + 3 ) / 4 );
+		const int bh = std::max( 1, ( ch + 3 ) / 4 );
+		std::vector<quint8> blk( static_cast<size_t>( bw ) * static_cast<size_t>( bh ) * 8 );
+		for ( int by = 0; by < bh; by++ ) {
+			for ( int bx = 0; bx < bw; bx++ ) {
+				quint8 * dst = blk.data() + ( size_t( by ) * size_t( bw ) + size_t( bx ) ) * 8;
+				quint8 tr[16];
+				for ( int dy = 0; dy < 4; dy++ ) {
+					const int sy = std::min( ch - 1, by * 4 + dy );
+					for ( int dx = 0; dx < 4; dx++ ) {
+						const int sx = std::min( cw - 1, bx * 4 + dx );
+						tr[dy * 4 + dx] = curR[size_t( sy ) * size_t( cw ) + size_t( sx )];
+					}
+				}
+				encodeBc4BlockUnorm( tr, dst );
+			}
+		}
+		mips.push_back( std::move( blk ) );
+		if ( cw <= 1 && ch <= 1 )
+			break;
+		const int nw = std::max( 1, cw / 2 );
+		const int nh = std::max( 1, ch / 2 );
+		std::vector<quint8> nR( static_cast<size_t>( nw ) * static_cast<size_t>( nh ) );
+		std::vector<quint8> nextCov( static_cast<size_t>( nw ) * static_cast<size_t>( nh ), 0 );
+		const bool useMask = !curCov.empty();
+		for ( int y = 0; y < nh; y++ ) {
+			for ( int x = 0; x < nw; x++ ) {
+				int sr = 0, n = 0, srAll = 0;
+				for ( int dy = 0; dy < 2; dy++ ) {
+					const int sy = std::min( ch - 1, y * 2 + dy );
+					for ( int dx = 0; dx < 2; dx++ ) {
+						const int sx = std::min( cw - 1, x * 2 + dx );
+						const size_t idx = size_t( sy ) * size_t( cw ) + size_t( sx );
+						srAll += curR[idx];
+						if ( !useMask || curCov[idx] ) { sr += curR[idx]; n++; }
+					}
+				}
+				const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
+				if ( n > 0 ) {
+					nR[di] = quint8( ( sr + n / 2 ) / n );
+					nextCov[di] = 1;
+				} else {
+					nR[di] = quint8( ( srAll + 2 ) / 4 );
+				}
+			}
+		}
+		curR.swap( nR );
+		if ( useMask ) curCov.swap( nextCov );
+		cw = nw; ch = nh;
+	}
+	return writeDdsDx10( path, w, h, 80U, 8, mips ); // BC4_UNORM (DXGI_FORMAT_BC4_UNORM = 80)
 }
 
 // ============================================================================
@@ -7248,7 +7360,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	quint64 * outVkRtRays = nullptr,
 	quint64 * outVkRtHits = nullptr,
 	qint64 * outVkRtMs = nullptr,
-	quint64 * outMissFb = nullptr )
+	quint64 * outMissFb = nullptr,
+	std::vector<quint8> * outSkyVis = nullptr,
+	float * outAvgSkyVis = nullptr )
 {
 	const float outerOffset = voxelSize * 2.25f;
 	const float inwardMaxT = voxelSize * 4.25f;
@@ -7262,6 +7376,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	outNrmY.assign( nPix, 128 );
 	if ( outBentX ) outBentX->assign( nPix, 128 );
 	if ( outBentY ) outBentY->assign( nPix, 128 );
+	if ( outSkyVis ) outSkyVis->assign( nPix, 255 );
 	outSpec.assign( nPix, 0xFF1F2E00U ); // Matte FO4 default (spec=0.12, smooth=0.18, B=0)
 	outFo76L.assign( nPix, 0xFF00E070U );
 	outFo76R.assign( nPix, 0xFF3C3C3CU );
@@ -8207,11 +8322,23 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								const float ndotl = Vector3::dotproduct( Nc, toL );
 								if ( ndotl <= 0.05f )
 									continue;
+								float angular = 1.0f;
+								if ( L.cone > -1.5f ) {
+									const float spotCos = -( toL[0] * L.dx + toL[1] * L.dy + toL[2] * L.dz );
+									if ( L.cone < -0.5f ) {
+										if ( spotCos <= 0.0f ) continue;
+										angular = spotCos;
+									} else {
+										if ( spotCos <= L.cone ) continue;
+										const float t = qBound( 0.0f, ( spotCos - L.cone ) / std::max( 1.0f - L.cone, 1e-4f ), 1.0f );
+										angular = std::pow( t, 1.5f );
+									}
+								}
 								if ( d > 12.0f && bvh.intersectAnyHit( Pc + Nc * 4.0f, toL, 0.0f, d - 8.0f ) )
 									continue;
 								const float u = d / L.radius;
 								const float f = 1.0f - u * u;
-								const float att = f * f * ndotl * std::min( L.intensity, 2.0f ) * 0.85f;
+								const float att = f * f * ndotl * angular * std::min( L.intensity, 4.0f ) * 0.85f;
 								lR += albR * L.r * att;
 								lG += albG * L.g * att;
 								lB += albB * L.b * att;
@@ -8298,7 +8425,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 			if ( evalLights ) {
 				vkLights.reserve( chunkLights->size() );
 				for ( const HlodBakeLight & L : *chunkLights )
-					vkLights.push_back( HlodVkLight{ L.x, L.y, L.z, L.radius, L.r, L.g, L.b, L.intensity } );
+					vkLights.push_back( HlodVkLight{ L.x, L.y, L.z, L.radius, L.r, L.g, L.b, L.intensity, L.dx, L.dy, L.dz, L.cone } );
 			}
 			std::vector<HlodVkTexelOut> allOut( allIn.size() );
 			QElapsedTimer tVk;
@@ -8308,10 +8435,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 			{
 				usedVkBent = true;
 				vkBentMs = tVk.elapsed();
-				// Wave 222: 2-pass edge-stopping normal/position-aware A-Trous bilateral denoise
-				// on baked (aoMacro, bentX, bentY) over valid UV texels so 64-ray R2 jitter never
-				// leaves salt-and-pepper grain or BC3/BC7 block blotchiness, while preserving UV seams
-				// and 90-degree corners.
+				// Wave 222 + 229: 2-pass edge-stopping normal/position-aware A-Trous bilateral denoise
+				// on baked (aoMacro, bentX, bentY, skyVis) over valid UV texels so 64-ray/32-ray R2 jitter never
+				// leaves salt-and-pepper grain or BC7 block blotchiness, while preserving UV seams and 90-degree corners.
 				{
 					std::vector<int> pixToK( nPix, -1 );
 					for ( size_t k = 0; k < allPix.size(); k++ )
@@ -8319,10 +8445,12 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					std::vector<float> aoA( allIn.size() ), aoB( allIn.size() );
 					std::vector<float> bxA( allIn.size() ), bxB( allIn.size() );
 					std::vector<float> byA( allIn.size() ), byB( allIn.size() );
+					std::vector<float> svA( allIn.size() ), svB( allIn.size() );
 					for ( size_t k = 0; k < allIn.size(); k++ ) {
 						aoA[k] = allOut[k].aoMacro;
 						bxA[k] = allOut[k].bentX;
 						byA[k] = allOut[k].bentY;
+						svA[k] = allOut[k].skyVis;
 					}
 					static constexpr float kGauss3[3] = { 0.25f, 0.5f, 0.25f };
 					static constexpr float kInvTwoSigmaPos2 = 1.0f / ( 2.0f * 96.0f * 96.0f );
@@ -8331,14 +8459,16 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						const auto & srcAo = ( pass == 0 ) ? aoA : aoB;
 						const auto & srcBx = ( pass == 0 ) ? bxA : bxB;
 						const auto & srcBy = ( pass == 0 ) ? byA : byB;
+						const auto & srcSv = ( pass == 0 ) ? svA : svB;
 						auto & dstAo = ( pass == 0 ) ? aoB : aoA;
 						auto & dstBx = ( pass == 0 ) ? bxB : bxA;
 						auto & dstBy = ( pass == 0 ) ? byB : byA;
+						auto & dstSv = ( pass == 0 ) ? svB : svA;
 						for ( size_t k = 0; k < allIn.size(); k++ ) {
 							const HlodVkTexelIn & c = allIn[k];
 							const int cx = int( c.pxPy & 0xFFFFu );
 							const int cy = int( c.pxPy >> 16u );
-							float sumW = 0.0f, sumAo = 0.0f, sumBx = 0.0f, sumBy = 0.0f;
+							float sumW = 0.0f, sumAo = 0.0f, sumBx = 0.0f, sumBy = 0.0f, sumSv = 0.0f;
 							for ( int dy = -1; dy <= 1; dy++ ) {
 								const int ny = cy + dy * step;
 								if ( ny < 0 || ny >= atlasH ) continue;
@@ -8364,6 +8494,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 									sumAo += w * srcAo[size_t( nk )];
 									sumBx += w * srcBx[size_t( nk )];
 									sumBy += w * srcBy[size_t( nk )];
+									sumSv += w * srcSv[size_t( nk )];
 								}
 							}
 							if ( sumW > 1e-6f ) {
@@ -8371,10 +8502,12 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								dstAo[k] = sumAo * invW;
 								dstBx[k] = sumBx * invW;
 								dstBy[k] = sumBy * invW;
+								dstSv[k] = sumSv * invW;
 							} else {
 								dstAo[k] = srcAo[k];
 								dstBx[k] = srcBx[k];
 								dstBy[k] = srcBy[k];
+								dstSv[k] = srcSv[k];
 							}
 						}
 					}
@@ -8382,9 +8515,11 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						allOut[k].aoMacro = aoA[k];
 						allOut[k].bentX = bxA[k];
 						allOut[k].bentY = byA[k];
+						allOut[k].skyVis = svA[k];
 					}
 				}
 				double aoSum = 0.0;
+				double skySum = 0.0;
 				quint64 litAdded = 0;
 				for ( size_t k = 0; k < allIn.size(); k++ ) {
 					const size_t idx = size_t( allPix[k] );
@@ -8392,6 +8527,9 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					const HlodVkTexelOut & to = allOut[k];
 					(*outBentX)[idx] = quint8( qBound( 0, int( to.bentX * 255.0f + 0.5f ), 255 ) );
 					(*outBentY)[idx] = quint8( qBound( 0, int( to.bentY * 255.0f + 0.5f ), 255 ) );
+					if ( outSkyVis )
+						(*outSkyVis)[idx] = quint8( qBound( 0, int( to.skyVis * 255.0f + 0.5f ), 255 ) );
+					skySum += double( qBound( 0.0f, to.skyVis, 1.0f ) );
 					const float finalAo = qBound( 0.15f, tin.srcAo * ( 0.15f + 0.85f * to.aoMacro ), 1.0f );
 					const quint8 rB = quint8( qBound( 0, int( finalAo * 255.0f + 0.5f ), 255 ) );
 					(*outRmaos)[idx] = ( (*outRmaos)[idx] & 0xFFFFFF00U ) | quint32( rB );
@@ -8413,6 +8551,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 				bentPxCount.store( quint64( allIn.size() ), std::memory_order_relaxed );
 				bentAoFixedSum.store( quint64( aoSum * 1000.0 + 0.5 ), std::memory_order_relaxed );
 				litPxCount.fetch_add( litAdded, std::memory_order_relaxed );
+				if ( outAvgSkyVis && !allIn.empty() )
+					*outAvgSkyVis = float( skySum / double( allIn.size() ) );
 			} else {
 				// Graceful CPU fallback if Vulkan dispatch fails
 				QElapsedTimer tFb;
@@ -8481,10 +8621,22 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								const Vector3 toL( dx / d, dy / d, dz / d );
 								const float ndotl = Vector3::dotproduct( Nc, toL );
 								if ( ndotl <= 0.05f ) continue;
+								float angular = 1.0f;
+								if ( L.cone > -1.5f ) {
+									const float spotCos = -( toL[0] * L.dx + toL[1] * L.dy + toL[2] * L.dz );
+									if ( L.cone < -0.5f ) {
+										if ( spotCos <= 0.0f ) continue;
+										angular = spotCos;
+									} else {
+										if ( spotCos <= L.cone ) continue;
+										const float t = qBound( 0.0f, ( spotCos - L.cone ) / std::max( 1.0f - L.cone, 1e-4f ), 1.0f );
+										angular = std::pow( t, 1.5f );
+									}
+								}
 								if ( d > 12.0f && bvh.intersectAnyHit( rayO, toL, 0.0f, d - 8.0f ) ) continue;
 								const float u = d / L.radius;
 								const float f = 1.0f - u * u;
-								const float att = f * f * ndotl * std::min( L.intensity, 2.0f ) * 0.85f;
+								const float att = f * f * ndotl * angular * std::min( L.intensity, 4.0f ) * 0.85f;
 								lR += tin.alb[0] * L.r * att;
 								lG += tin.alb[1] * L.g * att;
 								lB += tin.alb[2] * L.b * att;
@@ -8550,6 +8702,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		tDen.start();
 		std::vector<quint8> dBx = *outBentX;
 		std::vector<quint8> dBy = *outBentY;
+		std::vector<quint8> dSv = outSkyVis ? *outSkyVis : std::vector<quint8>();
 		std::vector<quint32> dRmaos = *outRmaos;
 		static constexpr float kGauss[3][3] = { { 1.0f, 2.0f, 1.0f }, { 2.0f, 4.0f, 2.0f }, { 1.0f, 2.0f, 1.0f } };
 		auto denoiseBand = [&]( int y0, int y1 ) {
@@ -8561,7 +8714,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					const float nx0 = float( texGeomN[i * 3 + 0] ) * ( 1.0f / 127.0f );
 					const float ny0 = float( texGeomN[i * 3 + 1] ) * ( 1.0f / 127.0f );
 					const float nz0 = float( texGeomN[i * 3 + 2] ) * ( 1.0f / 127.0f );
-					float wSum = 0.0f, bxSum = 0.0f, bySum = 0.0f, aoSum = 0.0f;
+					float wSum = 0.0f, bxSum = 0.0f, bySum = 0.0f, aoSum = 0.0f, svSum = 0.0f;
 					for ( int dy = -1; dy <= 1; dy++ ) {
 						const int sy = y + dy;
 						if ( sy < 0 || sy >= atlasH ) continue;
@@ -8579,12 +8732,14 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							bxSum += w * float( (*outBentX)[j] );
 							bySum += w * float( (*outBentY)[j] );
 							aoSum += w * float( (*outRmaos)[j] & 0xFF );
+							if ( outSkyVis ) svSum += w * float( (*outSkyVis)[j] );
 						}
 					}
 					if ( wSum > 0.0f ) {
 						const float invW = 1.0f / wSum;
 						dBx[i] = quint8( qBound( 0, int( bxSum * invW + 0.5f ), 255 ) );
 						dBy[i] = quint8( qBound( 0, int( bySum * invW + 0.5f ), 255 ) );
+						if ( outSkyVis ) dSv[i] = quint8( qBound( 0, int( svSum * invW + 0.5f ), 255 ) );
 						const quint32 aoB = quint32( qBound( 0, int( aoSum * invW + 0.5f ), 255 ) );
 						dRmaos[i] = ( (*outRmaos)[i] & 0xFFFFFF00U ) | aoB;
 					}
@@ -8606,6 +8761,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 		}
 		outBentX->swap( dBx );
 		outBentY->swap( dBy );
+		if ( outSkyVis ) outSkyVis->swap( dSv );
 		outRmaos->swap( dRmaos );
 		denoiseMs = tDen.elapsed();
 	}
@@ -8665,7 +8821,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							if ( nbCids[b] == nbCids[a] ) cW++;
 						if ( cW > bestCidW ) { bestCidW = cW; domCid = nbCids[a]; }
 					}
-					quint32 da = 0, dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sr = 0, sg = 0;
+					quint32 da = 0, dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sv = 0, sr = 0, sg = 0;
 					quint32 lr = 0, lg = 0, lb = 0, rr = 0, rg = 0, rb = 0;
 					quint32 mr = 0, mg = 0, mb = 0, ma = 0, er = 0, eg = 0, eb = 0, n = 0;
 					int mcVotes[4] = { 0, 0, 0, 0 };
@@ -8682,6 +8838,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							da += ( outDiff[j] >> 24 ) & 0xFF; dr += ( outDiff[j] >> 16 ) & 0xFF; dg += ( outDiff[j] >> 8 ) & 0xFF; db += outDiff[j] & 0xFF;
 							nx += outNrmX[j]; ny += outNrmY[j];
 							if ( outBentX && outBentY ) { bnx += (*outBentX)[j]; bny += (*outBentY)[j]; }
+							if ( outSkyVis ) sv += (*outSkyVis)[j];
 							sr += ( outSpec[j] >> 16 ) & 0xFF; sg += ( outSpec[j] >> 8 ) & 0xFF;
 							lr += ( outFo76L[j] >> 16 ) & 0xFF; lg += ( outFo76L[j] >> 8 ) & 0xFF; lb += outFo76L[j] & 0xFF;
 							rr += ( outFo76R[j] >> 16 ) & 0xFF; rg += ( outFo76R[j] >> 8 ) & 0xFF; rb += outFo76R[j] & 0xFF;
@@ -8702,6 +8859,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						outDiff[i] = ( ( da / n ) << 24 ) | ( ( dr / n ) << 16 ) | ( ( dg / n ) << 8 ) | ( db / n );
 						outNrmX[i] = quint8( nx / n ); outNrmY[i] = quint8( ny / n );
 						if ( outBentX && outBentY ) { (*outBentX)[i] = quint8( bnx / n ); (*outBentY)[i] = quint8( bny / n ); }
+						if ( outSkyVis ) (*outSkyVis)[i] = quint8( sv / n );
 						outSpec[i] = 0xFF000000U | ( ( sr / n ) << 16 ) | ( ( sg / n ) << 8 ) | 0x80U;
 						outFo76L[i] = 0xFF000000U | ( ( lr / n ) << 16 ) | ( ( lg / n ) << 8 ) | ( lb / n );
 						outFo76R[i] = 0xFF000000U | ( ( rr / n ) << 16 ) | ( ( rg / n ) << 8 ) | ( rb / n );
@@ -8781,7 +8939,8 @@ static void applyChromaPreserve( std::vector<quint32> & diffPx, float satBoost )
 // Wave 123: Write an exact .pbrm v6 binary-envelope + JSON material file and round-trip validate it
 // via pbrmParse() (matching both NifSkope pbrmfile.cpp and Fusion Shaders PBRM.cpp!).
 static bool writePbrmV6( const QString & outPath, const QString & texBase, const QString & texNorm,
-	const QString & texRmaos, const QString & texEmis, bool hasEmis, bool & outValid )
+	const QString & texRmaos, const QString & texEmis, bool hasEmis, bool & outValid,
+	const QString & texSkyVis = QString() )
 {
 	outValid = false;
 	auto makeSlot = []( bool enabled, const QString & path, const QJsonObject & vals ) {
@@ -8824,6 +8983,8 @@ static bool writePbrmV6( const QString & outPath, const QString & texBase, const
 	root.insert( QStringLiteral( "schemaVersion" ), 6 );
 	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
 	root.insert( QStringLiteral( "hlodBentNormalInNormalBA" ), true );
+	if ( !texSkyVis.isEmpty() )
+		root.insert( QStringLiteral( "hlodSkyVisPath" ), texSkyVis );
 	root.insert( QStringLiteral( "primaryUv" ), uv );
 
 	const QByteArray json = QJsonDocument( root ).toJson( QJsonDocument::Compact );
@@ -10676,8 +10837,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		if ( m.spec || m.rmaos ) hydratedSpecCnt++;
 	}
 	std::vector<quint32> diffPx, specPx, fo76LPx, fo76RPx, rmaosPx, emisPx;
-	std::vector<quint8> nrmX, nrmY, bentX, bentY, covMask, macroClassPx;
-	float hitPct = 0.0f, avgBentAo = 1.0f;
+	std::vector<quint8> nrmX, nrmY, bentX, bentY, skyVisPx, covMask, macroClassPx;
+	float hitPct = 0.0f, avgBentAo = 1.0f, avgSkyVis = 1.0f;
 	bool hasEmis = false;
 	quint64 bakeDecalPrio = 0, bakeBidir = 0, bakeOnlyHits = 0, bakeLitPx = 0, bakeBentPx = 0, bakeMetalPx = 0, bakeIsoHits = 0, bakeBlendPx = 0, bakeSkewClamped = 0, bakeToksvigPx = 0, bakeFrontRej = 0, bakeMatSsaaPx = 0, bakeVkRtRays = 0, bakeVkRtHits = 0, bakeMissFb = 0;
 	qint64 bakeLightMs = 0, bakeBentMs = 0, bakeDenoiseMs = 0, bakeSsaaMs = 0, bakeVkRtMs = 0;
@@ -10692,7 +10853,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		&bakeBentPx, &avgBentAo, &bakeBentMs, &bakeDenoiseMs, &bakeMetalPx,
 		&triSrcClusterIds, &triXespKeys, &bakeIsoHits, &bakeBlendPx, &bakeSkewClamped,
 		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej, &bakeMatSsaaPx, &macroClassPx,
-		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs, &bakeMissFb );
+		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs, &bakeMissFb,
+		emitPbrm ? &skyVisPx : nullptr, &avgSkyVis );
 	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
@@ -10960,6 +11122,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 
 	const QString dPath = atlasBaseOut + QStringLiteral( "_d.dds" );
 	const QString nPath = atlasBaseOut + QStringLiteral( "_n.dds" );
+	const QString vPath = atlasBaseOut + QStringLiteral( "_v.dds" );
 	const QString sPath = atlasBaseOut + QStringLiteral( "_s.dds" );
 	const QString rmaosPath = atlasBaseOut + QStringLiteral( "_rmaos.dds" );
 	const bool useBc7BaseColor = ( tier <= 8 && emitPbrm );
@@ -10977,8 +11140,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 	}
 	std::vector<std::vector<float>> toksvigSig2Mips;
+	int skyVisW = 0, skyVisH = 0;
 	if ( emitPbrm ) {
-		// Wave 141A + 158B (#9): Unified .pbrm v6 BC7 _n.dds with paired 3D normal mip renormalization & Toksvig sig2 pyramid!
+		// Wave 141A + 158B (#9): Unified .pbrm v6 BC7 _n.dds (RG = Surface Normal, BA = Bent Normal) with paired 3D normal mip renormalization & Toksvig sig2 pyramid!
 		const size_t nPix = size_t( atlasW ) * size_t( atlasH );
 		std::vector<quint32> normRgba( nPix );
 		for ( size_t i = 0; i < nPix; i++ ) {
@@ -10989,6 +11153,46 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		}
 		if ( !writeDdsBc7( nPath, atlasW, atlasH, normRgba, &covMask, Bc7Kind::NormalBent, &bc7TotalMs, &usedVkBc7, &toksvigSig2Mips ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( nPath );
+			return false;
+		}
+		// Wave 229: Dedicated quarter-res BC4_UNORM _v.dds (R = Long-Range Sky Visibility, ~170 KB with mips)
+		std::vector<quint8> svCur = ( skyVisPx.size() == nPix ) ? skyVisPx : std::vector<quint8>( nPix, 255 );
+		std::vector<quint8> svCov = covMask;
+		skyVisW = atlasW;
+		skyVisH = atlasH;
+		for ( int ds = 0; ds < 2 && std::min( skyVisW, skyVisH ) >= 256; ds++ ) {
+			const int nw = std::max( 1, skyVisW / 2 );
+			const int nh = std::max( 1, skyVisH / 2 );
+			std::vector<quint8> svNext( size_t( nw ) * size_t( nh ), 255 );
+			std::vector<quint8> svCovNext( size_t( nw ) * size_t( nh ), 0 );
+			for ( int y = 0; y < nh; y++ ) {
+				for ( int x = 0; x < nw; x++ ) {
+					int svS = 0, svA = 0, n = 0;
+					for ( int dy = 0; dy < 2; dy++ ) {
+						const int sy = std::min( skyVisH - 1, y * 2 + dy );
+						for ( int dx = 0; dx < 2; dx++ ) {
+							const int sx = std::min( skyVisW - 1, x * 2 + dx );
+							const size_t si = size_t( sy ) * size_t( skyVisW ) + size_t( sx );
+							svA += svCur[si];
+							if ( svCov[si] ) { svS += svCur[si]; n++; }
+						}
+					}
+					const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
+					if ( n > 0 ) {
+						svNext[di] = quint8( ( svS + n / 2 ) / n );
+						svCovNext[di] = 1;
+					} else {
+						svNext[di] = quint8( ( svA + 2 ) / 4 );
+					}
+				}
+			}
+			svCur.swap( svNext );
+			svCov.swap( svCovNext );
+			skyVisW = nw;
+			skyVisH = nh;
+		}
+		if ( !writeDdsBc4( vPath, skyVisW, skyVisH, svCur, &svCov ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( vPath );
 			return false;
 		}
 	} else {
@@ -11060,7 +11264,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			emisW = nw;
 			emisH = nh;
 		}
-		if ( !writeDdsBc1( emisPath, emisW, emisH, eCur, false, &cCur, true ) ) {
+		// Wave 229: Upgrade _e.dds from BC1 to quarter-res BC7_UNORM (eliminates BC1 green/magenta haloing on emissives & spotlight cones!)
+		if ( !writeDdsBc7( emisPath, emisW, emisH, eCur, &cCur, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7 ) ) {
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( emisPath );
 			return false;
 		}
@@ -11084,7 +11289,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				? ( normA.left( tIdx ) + QStringLiteral( "/materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) )
 				: ( QFileInfo( normA ).absolutePath() + QStringLiteral( "/../materials/lod/" ) + stemName + QStringLiteral( ".pbrm" ) ) );
 		if ( !writePbrmV6( pbrmOutPath, nifTexRef( dPath ), nifTexRef( nPath ), nifTexRef( rmaosPath ),
-			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid ) )
+			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid, nifTexRef( vPath ) ) )
 		{
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( pbrmOutPath );
 			return false;
@@ -11101,7 +11306,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		lodhData.dim = std::int32_t( std::max( 1, dim ) );
 		lodhData.cx = std::int32_t( lodhCx );
 		lodhData.cy = std::int32_t( lodhCy );
-		lodhData.flags = ( hasEmis ? kLodhFlagHasEmissive : 0u ) | ( emitPbrm ? kLodhFlagHasPbrm : 0u );
+		lodhData.flags = ( hasEmis ? kLodhFlagHasEmissive : 0u )
+			| ( emitPbrm ? ( kLodhFlagHasPbrm | kLodhFlagHasSkyVis ) : 0u );
 		lodhData.chunkOrigin[0] = chunkOrigin[0];
 		lodhData.chunkOrigin[1] = chunkOrigin[1];
 		lodhData.chunkOrigin[2] = chunkOrigin[2];
@@ -11111,6 +11317,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		lodhData.rmaosPath = emitPbrm ? nifTexRef( rmaosPath ) : nifTexRef( sPath );
 		lodhData.emisPath = hasEmis ? nifTexRef( emisPath ) : QString();
 		lodhData.pbrmPath = emitPbrm ? pbrmMatRef : QString();
+		lodhData.skyVisPath = emitPbrm ? nifTexRef( vPath ) : QString();
 
 		const size_t nv = combined.pos.size();
 		// Wave 158: Track per-vertex cluster category so rock clusters always get macro class 3
@@ -11167,7 +11374,14 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					macroCls = 2U;
 			}
 			lv.pad[0] = macroCls;
-			lv.pad[1] = 0;
+			// Wave 229: Also cache per-vertex sky visibility in pad[1] (primary per-pixel source is _bn.dds A)
+			if ( skyVisPx.size() == size_t( atlasW ) * size_t( atlasH ) ) {
+				const int tx = qBound( 0, int( u * float( atlasW ) ), atlasW - 1 );
+				const int ty = qBound( 0, int( vc * float( atlasH ) ), atlasH - 1 );
+				lv.pad[1] = skyVisPx[size_t( ty ) * size_t( atlasW ) + size_t( tx )];
+			} else {
+				lv.pad[1] = 255;
+			}
 			lv.pad[2] = 0;
 		}
 		if ( nv > 0 ) {
@@ -11333,7 +11547,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )
-			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2)" ).arg( hasEmis ? 1 : 0 ).arg( pbrmValid ? 1 : 0 );
+			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2) w229_skyvis(avg_sky=%3 v=%4x%5)" )
+				.arg( hasEmis ? 1 : 0 ).arg( pbrmValid ? 1 : 0 )
+				.arg( double( avgSkyVis ), 0, 'f', 3 ).arg( skyVisW ).arg( skyVisH );
 		if ( w121Probe ) {
 			auto trip = [&]( const quint64 * v ) { return QString( "%1/%2/%3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
 			*reportOut += QString( " w121_probe(open=%1 tris(a/r/p)=%2 est25=%3 est50=%4 est100=%5 regions=%6/%7/%8 dev_only(est25=%9 est50=%10 est100=%11 regions=%12/%13/%14) %15ms)" )

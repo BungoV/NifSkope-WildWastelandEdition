@@ -367,17 +367,35 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 							return;
 						if ( ( L.flags & ( 0x10U | 0x20U | 0x2000U ) ) != 0 )
 							return;
-						const float effRadius = ( r.hasRadius && r.radius > 0.0f ) ? r.radius : float( L.radius );
-						const float effFade = ( r.xligCount >= 2 && r.xlig[1] > 0.0f ) ? r.xlig[1] : L.fade;
+						const float effRadius = float( L.radius ) + ( r.hasRadius ? r.radius : 0.0f );
+						const float effFade = L.fade + ( r.xligCount >= 2 ? r.xlig[1] : 0.0f );
 						if ( !std::isfinite( effRadius ) || effRadius < 64.0f
 							|| !std::isfinite( effFade ) || effFade <= 0.05f )
 							return;
+						float dx = 1.0f, dy = 0.0f, dz = 0.0f, cone = -2.0f;
+						const bool isHemi = ( L.flags & 0x800U ) != 0;
+						const bool isSpot = !isHemi && ( ( L.flags & ( 0x400U | 0x4000U ) ) != 0 );
+						if ( isHemi || isSpot ) {
+							Matrix rm;
+							rm.fromEuler( -r.rot[0], -r.rot[1], -r.rot[2] );
+							const Vector3 d = rm * Vector3( 1.0f, 0.0f, 0.0f );
+							const float dl = d.length();
+							if ( dl > 1e-5f ) {
+								dx = d[0] / dl; dy = d[1] / dl; dz = d[2] / dl;
+							}
+							if ( isHemi ) {
+								cone = -1.0f;
+							} else {
+								const float effFov = std::clamp( L.fov + ( r.xligCount >= 1 ? r.xlig[0] : 0.0f ), 5.0f, 175.0f );
+								cone = std::cos( effFov * ( 3.14159265358979f / 360.0f ) );
+							}
+						}
 						if ( r.formID != 0 )
 							seenLights.insert( r.formID );
 						chunkLights.push_back( HlodBakeLight{
 							r.pos[0], r.pos[1], r.pos[2], effRadius,
 							float( L.color[0] ) / 255.0f, float( L.color[1] ) / 255.0f, float( L.color[2] ) / 255.0f,
-							effFade
+							effFade, dx, dy, dz, cone
 						} );
 					};
 					for ( int lcy = job.cy - 1; lcy <= job.cy + job.dim; lcy++ ) {

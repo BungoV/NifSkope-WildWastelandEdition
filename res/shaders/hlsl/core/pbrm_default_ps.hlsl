@@ -138,6 +138,7 @@ cbuffer LooseUniforms : register(b31, space0)
 	float pbrDiffuseRoughness;	// EON above 0
 	float pbrNormalStrength;
 	bool hasHlodBentNormalBA;	// Wave 144A: unified .pbrm HLOD BC7 _n.ba carries ray-traced tangent-space bent normal
+	bool hasHlodSkyVisMap;	// Wave 229: dedicated quarter-res BC4 _v.dds (R=Long-Range Sky Visibility)
 	float3 pbrEmissiveColor;		// raw sRGB as authored; decoded pow 2.2 here (the editor's)
 	float pbrEmissiveIntensity;	// luminance / 100
 	float pbrEmissiveMask;		// the constant A mask
@@ -249,6 +250,7 @@ static float2 farLadder;	// lane LODLIVE1: the LOD coloration's band (fo4_defaul
 
 TextureCube<float4> StudioCube : register(t57, space0); SamplerState _StudioCube_sampler : register(s57, space0);		// SFCubeMapCache GGX-prefiltered specular cube (Studio)
 TextureCube<float4> IrradianceMap : register(t58, space0); SamplerState _IrradianceMap_sampler : register(s58, space0);	// its 32 px diffuse cube (Studio)
+Texture2D<float4> HlodSkyVisMap : register(t59, space0); SamplerState _HlodSkyVisMap_sampler : register(s59, space0);	// Wave 229: quarter-res BC4 _v.dds (R=Long-Range Sky Visibility)
 
 static float3 LightDir;
 static float3 ViewDir;
@@ -651,6 +653,9 @@ void frag_main()
 		float bentZ = sqrt( clamp( 1.0 - dot( bentXY, bentXY ), 0.0, 1.0 ) );
 		bentNormalView = normalize( mul( float3( bentXY, bentZ ), tbn ) );
 		useBentNormal = true;
+	}
+	if ( hasHlodSkyVisMap ) {
+		wwFarSkyVis = clamp( HlodSkyVisMap.Sample( _HlodSkyVisMap_sampler, offset ).r, 0.0, 1.0 );
 	}
 #ifdef WW_CELLLIGHTS
 	if ( cellOn && cellProbe == 20 && ( or( cellAoEarly == 1, cellAoEarly == 4 ) ) ) {	// lane PERF1: the obscurance pass reads the normal and depth only

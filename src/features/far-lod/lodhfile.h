@@ -10,7 +10,8 @@ constexpr std::uint32_t kLodhMagic = 0x48444F4Cu; // "LODH"
 constexpr std::uint32_t kLodhVersion = 1u;
 constexpr std::uint32_t kLodhFlagHasEmissive = 1u << 0;
 constexpr std::uint32_t kLodhFlagHasPbrm     = 1u << 1;
-constexpr std::uint32_t kLodhFlagsKnown      = kLodhFlagHasEmissive | kLodhFlagHasPbrm;
+constexpr std::uint32_t kLodhFlagHasSkyVis   = 1u << 2;
+constexpr std::uint32_t kLodhFlagsKnown      = kLodhFlagHasEmissive | kLodhFlagHasPbrm | kLodhFlagHasSkyVis;
 constexpr std::uint32_t kLodhPathAbsent      = 0xFFFFFFFFu;
 constexpr std::uint64_t kLodhPayloadAlign    = 4096u;
 
@@ -59,7 +60,8 @@ struct LodhHeader {
 	std::uint32_t rmaosPathOff;
 	std::uint32_t emisPathOff;
 	std::uint32_t pbrmPathOff;
-	std::uint8_t  reserved[88];   // must be 0
+	std::uint32_t skyVisPathOff;  // Wave 229: quarter-res BC4 _v.dds (R=Long-Range Sky Visibility); 0 or 0xFFFFFFFF = absent
+	std::uint8_t  reserved[84];   // must be 0
 };
 static_assert( sizeof( LodhHeader ) == 256, "LodhHeader must be 256 bytes" );
 #pragma pack(pop)
@@ -78,6 +80,7 @@ struct LodhChunkData {
 	QString rmaosPath;  // ..._rmaos.dds
 	QString emisPath;   // ..._e.dds (optional)
 	QString pbrmPath;   // ...pbrm (optional)
+	QString skyVisPath; // ..._v.dds (optional: BC4 R=Long-Range Sky Visibility)
 	std::vector<LodhVertex> vertices;
 	std::vector<std::uint32_t> indices;
 	std::vector<LodhGroup> groups;

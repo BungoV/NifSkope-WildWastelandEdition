@@ -222,6 +222,7 @@ bool lodhWrite( const QString & filePath, const LodhChunkData & data, QString * 
 	hdr.rmaosPathOff = appendStr( data.rmaosPath );
 	hdr.emisPathOff = appendStr( data.emisPath );
 	hdr.pbrmPathOff = appendStr( data.pbrmPath );
+	hdr.skyVisPathOff = appendStr( data.skyVisPath );
 
 	hdr.vertexCount = static_cast<std::uint32_t>( data.vertices.size() );
 	hdr.indexCount = static_cast<std::uint32_t>( data.indices.size() );
@@ -296,7 +297,7 @@ bool lodhRead( const QString & filePath, LodhChunkData & out, QString * errorOut
 	for ( std::size_t i = 0; i < sizeof( hdr.reserved ); i++ ) {
 		if ( hdr.reserved[i] != 0u )
 			return setErr( errorOut, QStringLiteral( "lodhRead: non-zero reserved byte at header+0x%1" )
-				.arg( static_cast<unsigned>( 0xA8u + i ), 0, 16 ) );
+				.arg( static_cast<unsigned>( 0xACu + i ), 0, 16 ) );
 	}
 
 	const auto * rawBytes = reinterpret_cast<const std::uint8_t *>( raw.constData() );
@@ -376,6 +377,11 @@ bool lodhRead( const QString & filePath, LodhChunkData & out, QString * errorOut
 		|| !readStr( hdr.emisPathOff, tmp.emisPath )
 		|| !readStr( hdr.pbrmPathOff, tmp.pbrmPath ) )
 		return false;
+	// Wave 229: Backward compatible with pre-Wave 229 .lodh files where skyVisPathOff bytes were zeroed reserved[0..3]
+	if ( hdr.skyVisPathOff != 0u && hdr.skyVisPathOff != kLodhPathAbsent ) {
+		if ( !readStr( hdr.skyVisPathOff, tmp.skyVisPath ) )
+			return false;
+	}
 
 	tmp.vertices.resize( hdr.vertexCount );
 	if ( vertBytes > 0 )

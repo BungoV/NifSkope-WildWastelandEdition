@@ -956,6 +956,8 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 			addTex( "SpecColorMap", m.specularColor.lookupPath, defClamp );
 		if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
 			addTex( "TintMaskMap", m.tintMask.lookupPath, defClamp );
+		const bool hasSkyVis = m.hlodSkyVis.enabled && m.hlodSkyVis.pathValid && !m.hlodSkyVis.lookupPath.isEmpty()
+			&& addTex( "HlodSkyVisMap", m.hlodSkyVis.lookupPath, defClamp );
 
 		QString cubePath = sp->fileName( 4 );
 		if ( cubePath.isEmpty() )
@@ -986,6 +988,7 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 		psPack.setFloat( "pbrAo", m.ao );
 		psPack.setFloat( "pbrNormalStrength", m.normalStrength );
 		psPack.setBool( "hasHlodBentNormalBA", m.hlodBentNormalInNormalBA );
+		psPack.setBool( "hasHlodSkyVisMap", hasSkyVis );
 		psPack.setVec3( "pbrEmissiveColor", m.emissiveRGB[0], m.emissiveRGB[1], m.emissiveRGB[2] );
 		psPack.setFloat( "pbrEmissiveIntensity", m.emissiveIntensity );
 		psPack.setFloat( "pbrEmissiveMask", m.emissiveMask );
