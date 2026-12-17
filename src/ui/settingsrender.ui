@@ -123,9 +123,15 @@
              </item>
              <item row="0" column="1">
               <widget class="QComboBox" name="msaaSamples">
+               <property name="minimumSize">
+                <size>
+                 <width>80</width>
+                 <height>0</height>
+                </size>
+               </property>
                <property name="maximumSize">
                 <size>
-                 <width>60</width>
+                 <width>80</width>
                  <height>16777215</height>
                 </size>
                </property>
@@ -184,9 +190,15 @@
              </item>
              <item row="2" column="1">
               <widget class="QComboBox" name="anisotropicFiltering">
+               <property name="minimumSize">
+                <size>
+                 <width>80</width>
+                 <height>0</height>
+                </size>
+               </property>
                <property name="maximumSize">
                 <size>
-                 <width>60</width>
+                 <width>80</width>
                  <height>16777215</height>
                 </size>
                </property>
@@ -662,7 +674,7 @@
              <item row="0" column="0">
               <widget class="QLabel" name="lblGizmoCursorSize">
                <property name="text">
-                <string>Gizmo &amp; Cursor Size</string>
+                <string>Gizmo &amp;&amp; Cursor Size</string>
                </property>
                <property name="buddy">
                 <cstring>gizmoCursorSize</cstring>

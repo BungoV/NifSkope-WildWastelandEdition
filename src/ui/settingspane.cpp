@@ -421,6 +421,8 @@ SettingsRender::SettingsRender( QWidget * parent ) :
 	// tone-map and cubemap-background are mode selectors, not magnitudes
 	wwNeverScrub( ui->hdrToneMap );
 	wwNeverScrub( ui->cubeMapBgnd );
+	// a block index (-1 = none): dragging it walks through unrelated blocks
+	wwNeverScrub( ui->defaultSkeletonRoot );
 
 	// Every numeric field on this form gets the one number-field gesture.
 	// A sweep rather than per-widget calls because these come out of setupUi;
@@ -696,6 +698,20 @@ void SettingsResources::manager_sync( bool make_connections )
 			});
 		}
 	}
+
+	// Each game row is its own QHBoxLayout, so every label took its own text
+	// width and the path fields started at nine different x positions. One
+	// shared label width (the widest name, set above) lines the column up.
+	QList<QLabel *> labels;
+	int widest = 0;
+	for ( int i = 0; i < Game::NUM_GAMES; i++ ) {
+		if ( auto lbl = findChild<QLabel *>( lblGame.arg( i ) ) ) {
+			labels << lbl;
+			widest = std::max( widest, lbl->sizeHint().width() );
+		}
+	}
+	for ( auto lbl : labels )
+		lbl->setFixedWidth( widest );
 }
 
 void SettingsResources::setDefault()
