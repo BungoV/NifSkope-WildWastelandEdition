@@ -34,6 +34,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "wwswitch.h"	// the WW_* switch store
 #include "features/overlays/debugview.h"	// lane DEBUGVIEW1: the live debug views
 #include "filebuf.hpp"	// MODULES1: FileBuffer::trimMappedViews
+#include "ui/widgets/wwnumberfield.h"	// Wave 178: the screenshot dialog's JPEG Quality field
 #include "wwhwuse.h"	// lane EMPTY240 round 3: the stream pool, the RAM cache and the archive census in `hardware use:`
 #include "features/vkframe/vkframe.h"	// lane VKFRAME1: the Vulkan frame's words in `hardware use:`, the `vk frame:` line
 #include "features/vkframe/vkpresent.h"	// lane VKFRAME1 PRESENT FIRST: the frame to the screen through a Vulkan swapchain
@@ -22976,7 +22977,8 @@ void GLView::saveImage()
 {
 	auto dlg = new QDialog( qApp->activeWindow() );
 	QGridLayout * lay = new QGridLayout( dlg );
-	dlg->setWindowTitle( tr( "Save View" ) );
+	// "Save Screenshot", not "Save View": View > Save View is another command (it stores the camera)
+	dlg->setWindowTitle( tr( "Save Screenshot" ) );
 	dlg->setLayout( lay );
 	dlg->setMinimumWidth( 400 );
 
@@ -23030,7 +23032,9 @@ void GLView::saveImage()
 	pixQuality->setSingleStep( 10 );
 	pixQuality->setValue( jpegQuality );
 	pixQuality->setSpecialValueText( tr( "Auto" ) );
-	pixQuality->setMaximumWidth( pixQuality->minimumSizeHint().width() );
+	// the house scrub field, 80 px (its gutters need 64 at install), not a bare box with native arrows
+	pixQuality->setFixedWidth( 80 );
+	wwMakeScrubField( pixQuality );
 	pixBox->addWidget( new QLabel( tr( "JPEG Quality" ), dlg ) );
 	pixBox->addWidget( pixQuality );
 	lay->addLayout( pixBox, 1, 2, Qt::AlignRight );
