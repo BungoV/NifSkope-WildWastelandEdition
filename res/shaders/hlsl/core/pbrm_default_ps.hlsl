@@ -1119,20 +1119,59 @@ void frag_main()
 		color.rgb *= color.a;
 
 	fragColor = color;
-	// Wave 163B: Flat channel inspection & draggable A|B split-view wipe
+	// Wave 163B + 247: Flat channel inspection & draggable A|B split-view wipe
 	if ( wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) {
 		float3 flatCol = s.base;
-		if ( wwFlatChannel == 0 )      flatCol = pow( max( s.base, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
-		else if ( wwFlatChannel == 1 ) flatCol = s.N * 0.5 + 0.5;
-		else if ( wwFlatChannel == 2 ) flatCol = (float3)( s.rough );
-		else if ( wwFlatChannel == 3 ) flatCol = (float3)( s.metal );
-		else if ( wwFlatChannel == 4 ) flatCol = (float3)( s.ao );
-		else if ( wwFlatChannel == 5 ) flatCol = (float3)( s.weight );
-		else if ( wwFlatChannel == 6 ) flatCol = pow( max( flatEmitLin, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
-		else if ( wwFlatChannel == 7 ) flatCol = bentNormalView * 0.5 + 0.5;
-		else if ( wwFlatChannel == 8 ) flatCol = C.rgb;
-		else if ( wwFlatChannel == 9 ) flatCol = (float3)( color.a );
+		if ( wwFlatChannel == 0 )       flatCol = pow( max( s.base, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+		else if ( wwFlatChannel == 1 )  flatCol = s.N * 0.5 + 0.5;
+		else if ( wwFlatChannel == 2 )  flatCol = (float3)( s.rough );
+		else if ( wwFlatChannel == 3 )  flatCol = (float3)( s.metal );
+		else if ( wwFlatChannel == 4 )  flatCol = (float3)( s.ao );
+		else if ( wwFlatChannel == 5 )  flatCol = (float3)( s.weight );
+		else if ( wwFlatChannel == 6 )  flatCol = pow( max( flatEmitLin, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+		else if ( wwFlatChannel == 7 )  flatCol = bentNormalView * 0.5 + 0.5;
+		else if ( wwFlatChannel == 8 )  flatCol = C.rgb;
+		else if ( wwFlatChannel == 9 )  flatCol = (float3)( color.a );
 		else if ( wwFlatChannel == 10 ) flatCol = (float3)( clamp( wwFarSkyVis, 0.0, 1.0 ) );
+		else if ( wwFlatChannel == 11 ) flatCol = pow( max( s.tint, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+		else if ( wwFlatChannel == 12 ) flatCol = pow( max( s.f0d, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+		else if ( wwFlatChannel == 13 ) flatCol = (float3)( s.diffRough );
+		else if ( wwFlatChannel == 14 ) {
+			float2 txy = hasFeature( F_NORMAL ) ? ( nm.rg * 2.0 - 1.0 ) : float2( 0.0, 0.0 );
+			flatCol = float3( txy * 0.5 + 0.5, sqrt( clamp( 1.0 - dot( txy, txy ), 0.0, 1.0 ) ) * 0.5 + 0.5 );
+		}
+		else if ( wwFlatChannel == 15 ) flatCol = (float3)( hasFeature( F_HEIGHTBLUE ) ? nm.b : 0.5 );
+		else if ( wwFlatChannel == 16 ) flatCol = (float3)( hasFeature( F_NORMAL ) ? nm.a : 0.5 );
+		else if ( wwFlatChannel == 17 ) {
+			float dn = ( hasFeature( F_EMISSIVE ) && ( hasHlodSkyVisMap || hasHlodBentNormalBA || hasModelSpaceNormals || isLodVtxAoSky ) )
+				? EmissiveMap.Sample( _EmissiveMap_sampler, offset ).a : 0.0;
+			flatCol = (float3)( dn );
+		}
+		else if ( wwFlatChannel == 18 ) {
+			flatCol = ( pbrTintEnabled && pbrTintUseTex != 0 ) ? TintMaskMap.Sample( _TintMaskMap_sampler, offset ).rgb : pbrTintMasks.rgb;
+		}
+		else if ( wwFlatChannel == 19 ) {
+			// PBRMaterialEditorQt PBR Albedo Range Validator
+			float3 bcSrgb = pow( max( s.base, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+			float maxC = max( bcSrgb.r, max( bcSrgb.g, bcSrgb.b ) );
+			float luma = dot( bcSrgb, float3( 0.2126, 0.7152, 0.0722 ) );
+			if ( s.metal < 0.5 ) {
+				if ( luma < 30.0 / 255.0 )       flatCol = lerp( bcSrgb, float3( 0.15, 0.45, 1.0 ), 0.78 );
+				else if ( maxC > 240.0 / 255.0 ) flatCol = lerp( bcSrgb, float3( 1.0, 0.18, 0.18 ), 0.78 );
+				else                             flatCol = lerp( bcSrgb, float3( 0.18, 0.80, 0.32 ), 0.42 );
+			} else {
+				if ( maxC < 170.0 / 255.0 )      flatCol = lerp( bcSrgb, float3( 1.0, 0.62, 0.12 ), 0.78 );
+				else                             flatCol = lerp( bcSrgb, float3( 0.20, 0.85, 0.75 ), 0.42 );
+			}
+		}
+		else if ( wwFlatChannel == 20 ) flatCol = (float3)( C.a );
+		else if ( wwFlatChannel == 21 ) flatCol = (float3)( C.a ); // Wind Sway (vertex alpha weight)
+		else if ( wwFlatChannel == 22 ) flatCol = (float3)( C.g ); // Leaf Flutter (vertex green weight)
+		else if ( wwFlatChannel == 23 ) {
+			float2 uvc = floor( offset * 16.0 );
+			float chk = fmod( abs( uvc.x + uvc.y ), 2.0 ) < 0.5 ? 0.85 : 0.35;
+			flatCol = float3( frac( offset ), chk );
+		}
 		fragColor = float4( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ), 1.0 );
 	}
 #ifdef WW_CELLLIGHTS

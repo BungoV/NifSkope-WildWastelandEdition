@@ -26474,13 +26474,143 @@ void NifSkope::initDockWidgets()
 		flatForm->setHorizontalSpacing( 6 );
 		flatForm->setVerticalSpacing( 6 );
 		flatForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
+		auto * edtChanSearch = new QLineEdit( pop );
+		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
+		edtChanSearch->setClearButtonEnabled( true );
+		flatForm->addRow( QString(), edtChanSearch );
 		auto * cmbChannel = new QComboBox( pop );
-		cmbChannel->addItems( {
-			tr( "Base Color / Diffuse" ), tr( "Normal" ), tr( "Roughness" ), tr( "Metallic" ),
-			tr( "Ambient Occlusion" ), tr( "Specular Weight" ), tr( "Emissive" ), tr( "Bent Normal" ),
-			tr( "Vertex Color" ), tr( "Alpha / Opacity" ), tr( "Sky Visibility" )
-		} );
-		cmbChannel->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );
+		struct FlatChanDef { int id; const char * label; };
+		static const FlatChanDef kFlatChans[] = {
+			{ 0,  "Base Color / Diffuse" },
+			{ 1,  "Normal (World / View)" },
+			{ 2,  "Roughness" },
+			{ 3,  "Metallic" },
+			{ 4,  "Ambient Occlusion" },
+			{ 5,  "Specular Weight" },
+			{ 6,  "Emissive" },
+			{ 7,  "Bent Normal" },
+			{ 8,  "Vertex Color (RGB)" },
+			{ 9,  "Alpha / Opacity" },
+			{ 10, "Sky Visibility" },
+			{ 11, "Specular Color / Tint" },
+			{ 12, "Specular IOR / F0" },
+			{ 13, "Diffuse Roughness" },
+			{ 14, "Tangent-Space Normal" },
+			{ 15, "Height / Parallax" },
+			{ 16, "Curvature" },
+			{ 17, "Day/Night Emissive Mask" },
+			{ 18, "Tint Masks" },
+			{ 19, "PBR Albedo Validator" },
+			{ 20, "Vertex Alpha" },
+			{ 21, "Wind Sway" },
+			{ 22, "Leaf Flutter" },
+			{ 23, "UVs / Texel Density" },
+			{ 24, "Subsurface Weight" },
+			{ 25, "Subsurface Color" },
+			{ 26, "Coat Weight" },
+			{ 27, "Coat Roughness" },
+			{ 28, "Coat Color" },
+			{ 29, "Fuzz / Sheen Weight" },
+			{ 30, "Fuzz / Sheen Color" },
+			{ 31, "Thin Film Weight" },
+			{ 32, "Thin Film Thickness" },
+			{ 33, "Transmission Weight" },
+			{ 34, "Transmission Color" },
+			{ 35, "Porosity" },
+			{ 36, "Anisotropy" },
+			{ 37, "Glints / Retroreflection" },
+		};
+		auto populateFlatChannels = [this, cmbChannel, edtChanSearch]() {
+			const QString filter = edtChanSearch ? edtChanSearch->text().trimmed() : QString();
+			quint64 avail = ( 1ull << 0 ) | ( 1ull << 1 ) | ( 1ull << 19 ) | ( 1ull << 23 ); // Base, Normal, Validator, UVs always available
+			if ( ogl && ogl->getScene() ) {
+				Scene * sc = ogl->getScene();
+				for ( Shape * sh : sc->shapes ) {
+					if ( !sh || !sh->isVisible() ) continue;
+					if ( !sh->colors.isEmpty() )
+						avail |= ( 1ull << 8 ) | ( 1ull << 20 );
+					if ( auto * lp = sh->findProperty<BSShaderLightingProperty>() ) {
+						if ( lp->hasSF2( ShaderFlags::SLSF2_Tree_Anim ) )
+							avail |= ( 1ull << 21 ) | ( 1ull << 22 );
+						if ( lp->hasSF1( ShaderFlags::SLSF1_Own_Emit ) )
+							avail |= ( 1ull << 6 );
+						if ( lp->pbrmValid ) {
+							const PbrmMaterial * pm = &lp->pbrm;
+							const quint32 f = pm->features;
+							if ( f & PbrmMaterial::RmaosRoughness )      avail |= ( 1ull << 2 );
+							if ( f & PbrmMaterial::RmaosMetallic )       avail |= ( 1ull << 3 );
+							if ( f & PbrmMaterial::RmaosAo )             avail |= ( 1ull << 4 );
+							if ( f & PbrmMaterial::RmaosSpecularWeight ) avail |= ( 1ull << 5 );
+							if ( ( f & PbrmMaterial::EmissiveTexture ) || pm->emissiveIntensity > 0.0f ) avail |= ( 1ull << 6 );
+							if ( pm->hlodBentNormalInNormalBA )          avail |= ( 1ull << 7 );
+							if ( ( f & PbrmMaterial::OpacityTexture ) || pm->opacity < 0.999f ) avail |= ( 1ull << 9 );
+							if ( pm->hlodSkyVis.enabled || lp->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals ) )
+								avail |= ( 1ull << 10 ) | ( 1ull << 17 );
+							if ( f & PbrmMaterial::SpecularColorTexture ) avail |= ( 1ull << 11 );
+							if ( f & PbrmMaterial::SpecularIorTexture )   avail |= ( 1ull << 12 );
+							if ( pm->diffuseRoughness > 0.001f )         avail |= ( 1ull << 13 );
+							if ( f & PbrmMaterial::NormalTexture )       avail |= ( 1ull << 14 );
+							if ( pm->heightInBlue )                      avail |= ( 1ull << 15 );
+							if ( pm->curvatureInAlpha )                  avail |= ( 1ull << 16 );
+							if ( pm->tintEnabled )                       avail |= ( 1ull << 18 );
+							if ( pm->subsurface.enabled || pm->thinWalled ) avail |= ( 1ull << 24 ) | ( 1ull << 25 );
+							if ( pm->alphaCarries.compare( QLatin1String( "Porosity" ), Qt::CaseInsensitive ) == 0 )
+								avail |= ( 1ull << 35 );
+							// Always expose Roughness/Metallic/AO/SpecW/Emissive/Opacity if any PBRM is present
+							avail |= ( 1ull << 2 ) | ( 1ull << 3 ) | ( 1ull << 4 ) | ( 1ull << 5 );
+						} else {
+							// Legacy BGSM/BGEM shapes have roughness/spec/alpha/normal
+							avail |= ( 1ull << 2 ) | ( 1ull << 5 ) | ( 1ull << 9 ) | ( 1ull << 14 );
+						}
+					}
+				}
+			}
+			const int savedId = QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt();
+			QSignalBlocker blk( cmbChannel );
+			cmbChannel->clear();
+			auto * m = qobject_cast<QStandardItemModel *>( cmbChannel->model() );
+			int selRow = 0;
+			// 1. Available channels first (enabled)
+			for ( const FlatChanDef & d : kFlatChans ) {
+				if ( ( avail & ( 1ull << d.id ) ) == 0 ) continue;
+				const QString lbl = QObject::tr( d.label );
+				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) ) continue;
+				const int row = cmbChannel->count();
+				cmbChannel->addItem( lbl, d.id );
+				if ( d.id == savedId ) selRow = row;
+			}
+			// 2. Unavailable channels at bottom (disabled, greyed out, non-activable)
+			bool addedSep = false;
+			for ( const FlatChanDef & d : kFlatChans ) {
+				if ( ( avail & ( 1ull << d.id ) ) != 0 ) continue;
+				const QString lbl = QObject::tr( d.label );
+				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) ) continue;
+				if ( !addedSep ) {
+					addedSep = true;
+					const int sepRow = cmbChannel->count();
+					cmbChannel->addItem( QObject::tr( "— Not in current scene —" ), -1 );
+					if ( m ) {
+						if ( auto * it = m->item( sepRow ) ) {
+							it->setFlags( it->flags() & ~( Qt::ItemIsEnabled | Qt::ItemIsSelectable ) );
+							it->setForeground( QBrush( QColor( 120, 126, 138 ) ) );
+						}
+					}
+				}
+				const int row = cmbChannel->count();
+				cmbChannel->addItem( lbl, d.id );
+				if ( m ) {
+					if ( auto * it = m->item( row ) ) {
+						it->setFlags( it->flags() & ~( Qt::ItemIsEnabled | Qt::ItemIsSelectable ) );
+						it->setForeground( QBrush( QColor( 115, 120, 130 ) ) );
+					}
+				}
+			}
+			if ( cmbChannel->count() > 0 )
+				cmbChannel->setCurrentIndex( selRow );
+		};
+		populateFlatChannels();
+		connect( shadeMenu, &QMenu::aboutToShow, cmbChannel, populateFlatChannels );
+		connect( edtChanSearch, &QLineEdit::textChanged, cmbChannel, populateFlatChannels );
 		flatForm->addRow( tr( "Channel" ), cmbChannel );
 		flatLay->addLayout( flatForm );
 
@@ -26768,8 +26898,10 @@ void NifSkope::initDockWidgets()
 		connect( modeGrp, &QButtonGroup::idClicked, this, [applyShadingMode]( int id ) {
 			applyShadingMode( id );
 		} );
-		connect( cmbChannel, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
-			pushProp( "wwFlatChannel", idx, QStringLiteral( "GLView/Shading/FlatChannel" ) );
+		connect( cmbChannel, qOverload<int>( &QComboBox::currentIndexChanged ), this, [cmbChannel, pushProp]( int idx ) {
+			const int chanId = cmbChannel->itemData( idx ).toInt();
+			if ( chanId >= 0 )
+				pushProp( "wwFlatChannel", chanId, QStringLiteral( "GLView/Shading/FlatChannel" ) );
 		} );
 		connect( chkSplit, &QCheckBox::toggled, this, [pushProp]( bool on ) {
 			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
@@ -26799,7 +26931,8 @@ void NifSkope::initDockWidgets()
 			QSettings s;
 			if ( ogl ) {
 				setProperty( "wwGlViewObj", QVariant::fromValue<QObject *>( ogl ) );
-				ogl->setProperty( "wwFlatChannel", cmbChannel->currentIndex() );
+				const int initChan = cmbChannel->currentData().toInt();
+				ogl->setProperty( "wwFlatChannel", initChan >= 0 ? initChan : 0 );
 				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );
 				ogl->setProperty( "wwPhysicalSky", s.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
