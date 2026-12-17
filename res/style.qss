@@ -399,7 +399,7 @@ QPlainTextEdit, QTextEdit {
     selection-background-color: ${toggle};
     selection-color: #ffffff;
 }
-QPlainTextEdit:focus, QTextEdit:focus { border-color: ${focus}; }
+QPlainTextEdit:focus, QTextEdit:focus { border-color: #707887; }
 QTreeView::item, QTableView::item { min-height: 22px; }
 QListWidget::item { min-height: 24px; padding-left: 7px; border-radius: 3px; }
 QTreeView::branch:has-children:!has-siblings:closed,
@@ -493,7 +493,7 @@ QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QAbstractSpinBox:hover {
     border-color: ${borderHover};
 }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QAbstractSpinBox:focus {
-    border-color: ${focus};
+    border-color: #707887;
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QAbstractSpinBox:disabled {
     background: ${bgCombo};
@@ -513,10 +513,9 @@ QComboBox {
     outline: none;
 }
 QComboBox:hover { background: ${bgComboHover}; border-color: ${borderHover}; }
-QComboBox:focus { border-color: ${focus}; }
 QComboBox:on {
     background: ${bgMenu};
-    border: 1px solid ${focus};
+    border: 1px solid ${borderPanel};
     border-bottom-color: ${bgMenu};
     border-bottom-left-radius: 0px;
     border-bottom-right-radius: 0px;
@@ -524,7 +523,7 @@ QComboBox:on {
 }
 QComboBox:on[popupAbove="true"] {
     border-top-color: ${bgMenu};
-    border-bottom-color: ${focus};
+    border-bottom-color: ${borderPanel};
     border-top-left-radius: 0px;
     border-top-right-radius: 0px;
     border-bottom-left-radius: 3px;
@@ -547,7 +546,7 @@ QComboBox:disabled { background: ${bgCombo}; border-color: ${borderDisabled}; co
 QComboBox QAbstractItemView {
     background: ${bgMenu};
     color: ${text};
-    border: 1px solid ${focus};
+    border: 1px solid ${borderPanel};
     border-top-color: ${bgMenu};
     border-top-left-radius: 0px;
     border-top-right-radius: 0px;
@@ -559,7 +558,7 @@ QComboBox QAbstractItemView {
     outline: 0;
 }
 QComboBox QAbstractItemView[popupAbove="true"] {
-    border-top-color: ${focus};
+    border-top-color: ${borderPanel};
     border-bottom-color: ${bgMenu};
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
