@@ -1150,6 +1150,8 @@ static void sunShadowPassImpl( Scene * scene )
 			if ( wantD > s.D ) {
 				s.D = wantD;
 				s.lightBack = std::max( s.lightBack, wantD * 0.75 );
+				s.split0 = std::max( s.split0, 0.28 );
+				s.split1 = std::max( s.split1, 0.58 );
 			}
 		}
 	}

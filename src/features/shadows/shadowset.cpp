@@ -2583,9 +2583,10 @@ void wwContactShadowPass( Scene * scene )
 			return;
 		}
 		float lineReach[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		const bool aerialChunk = ( scene->bounds().radius > 8000.0f );
 		{
 			WwCascadePreset cp;
-			const bool reach = wwShadowCascadePreset( cp ) && !wwShadowRed( "contactreach" );
+			const bool reach = !aerialChunk && wwShadowCascadePreset( cp ) && !wwShadowRed( "contactreach" );
 			c.reach = reach ? kContactReach : 0.0f;
 			lineReach[0] = c.reach;
 			lineReach[2] = reach ? float( cp.D ) : 0.0f;
@@ -2612,7 +2613,7 @@ void wwContactShadowPass( Scene * scene )
 		d.gy = ( B.waves + 32767 ) / 32768;
 		const float tanX = pm[0][0] != 0.0f ? 1.0f / pm[0][0] : 1.0f;
 		const float tanY = pm[1][1] != 0.0f ? 1.0f / pm[1][1] : 1.0f;
-		const float thick = par ? 0.005f : 0.02f;
+		const float thick = aerialChunk ? 0.025f : ( par ? 0.005f : 0.02f );
 		const float pc[6][4] = {
 			{ float( lx ), float( ly ), float( lz ), cw > 0 ? 1.0f : -1.0f },
 			{ thick, 0.02f, 4.0f, float( p.samples ) },

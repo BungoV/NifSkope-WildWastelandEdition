@@ -1514,6 +1514,7 @@ struct FarCardsOff
 	int psCellDirTo = -1, psCellDirColor = -1, psCellHasDalc = -1, psCellExtDalc = -1, psCellDalc = -1;
 	int psCellIsExposure = -1, psCellIsE = -1, psCellIsAdapted = -1, psCellIsCine = -1, psCellIsTint = -1;
 	int psCellIsWbD = -1, psFogOn = -1, psFogUnit = -1, psFogK = -1, psFogSun = -1, psFogSunColour = -1;
+	int psUssCloudOn = -1, psUssCloudFromView = -1, psUssCloudFar = -1;
 
 	static int findOff( const WwVkPresent::FxField * tab, int n, const char * name )
 	{
@@ -1581,6 +1582,9 @@ struct FarCardsOff
 			f.psFogK = findOff( WwVkPresent::kT_farcards, nPs, "fogK" );
 			f.psFogSun = findOff( WwVkPresent::kT_farcards, nPs, "fogSun" );
 			f.psFogSunColour = findOff( WwVkPresent::kT_farcards, nPs, "fogSunColour" );
+			f.psUssCloudOn = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudOn" );
+			f.psUssCloudFromView = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudFromView" );
+			f.psUssCloudFar = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudFar" );
 			return f;
 		}();
 		return o;
@@ -1847,6 +1851,23 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		FarCardsOff::putAt( tmplPs, off.psFogK, ln.fogK, 96 );
 		FarCardsOff::putAt( tmplPs, off.psFogSun, ln.fogSun, 16 );
 		FarCardsOff::putAt( tmplPs, off.psFogSunColour, ln.fogSunColour, 16 );
+	}
+	// Wave 246: Wire cloud shadows into Pure-Vulkan far tree impostors so trees match terrain & buildings
+	{
+		float cloudFromView[16] = {}, cloudFar[4] = {};
+		const std::uintptr_t cloudKey = wwCloudShadowNativeKey();
+		const bool cloudOn = ( cloudKey != 0 )
+			&& wwCloudShadowNativeParams( scene, cloudFromView, cloudFar, false, 0.0f );
+		const std::int32_t iCloudOn = cloudOn ? 1 : 0;
+		FarCardsOff::putAt( tmplPs, off.psUssCloudOn, &iCloudOn, 4 );
+		if ( cloudOn ) {
+			FarCardsOff::putAt( tmplPs, off.psUssCloudFromView, cloudFromView, 64 );
+			FarCardsOff::putAt( tmplPs, off.psUssCloudFar, cloudFar, 16 );
+			t.tex[17] = WwVkPresent::FarCardTex();
+			t.tex[17].type = 0;
+			t.tex[17].sharedKey = cloudKey;
+			t.tex[17].wrap[0] = t.tex[17].wrap[1] = 0x812F; // GL_CLAMP_TO_EDGE
+		}
 	}
 
 	t.sets.reserve( std::size_t( sets.size() ) );
