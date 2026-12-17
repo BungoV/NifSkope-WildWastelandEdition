@@ -52,6 +52,14 @@ SettingsDialog::SettingsDialog( QWidget * parent ) :
 	}
 
 	connect( ui->categoryList, &QListWidget::currentItemChanged, this, &SettingsDialog::changePage );
+	/* Wave 181: a category chosen through accessibility (a screen reader's or UI Automation's Select) changes
+	 * the SELECTION, not the current item, so currentItemChanged never fired and the page stayed where it was
+	 * while the list showed another one selected. The selected row drives the page as well. */
+	connect( ui->categoryList, &QListWidget::itemSelectionChanged, this, [this]() {
+		const auto sel = categories->selectedItems();
+		if ( !sel.isEmpty() && categories->row( sel.first() ) != content->currentIndex() )
+			content->setCurrentIndex( categories->row( sel.first() ) );
+	} );
 	connect( ui->submit, &QDialogButtonBox::accepted, this, &SettingsDialog::save );
 	connect( ui->submit, &QDialogButtonBox::clicked, [this]( QAbstractButton * btn ) {
 		if ( btn == btnApply )

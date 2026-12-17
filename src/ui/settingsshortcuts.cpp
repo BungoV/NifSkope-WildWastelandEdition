@@ -71,6 +71,9 @@ SettingsShortcuts::SettingsShortcuts( QWidget * parent ) :
 	tree->header()->setSectionResizeMode( 1, QHeaderView::Fixed );
 	tree->header()->resizeSection( 1, 190 );
 	tree->header()->setSectionResizeMode( 2, QHeaderView::ResizeToContents );
+	// Wave 181: a QTreeView header stretches its last section by default, which split the spare width with
+	// Action and left each row's reset button hundreds of pixels from the field it resets.
+	tree->header()->setStretchLastSection( false );
 	tree->setRootIsDecorated( true );
 	tree->setUniformRowHeights( true );
 	lay->addWidget( tree, 1 );
