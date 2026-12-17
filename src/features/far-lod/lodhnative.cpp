@@ -319,18 +319,47 @@ BtrAttachResult attachMatchingBtrAndFogGrid( NifModel * nif, const LodhChunkData
 		wwFogTerrainPublish( std::move( fg ) );
 	}
 
+	// Wave 235: Look for shared 2D terrain lightmap (<wsLabel>.<dim>.<cx>.<cy>_le.dds) beside the .lodh
+	const QString leFile = QStringLiteral( "%1.%2.%3.%4_le.dds" )
+		.arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
+	QString leResolved;
+	{
+		const QFileInfo leInfo( QDir( lodhDir ).filePath( leFile ) );
+		if ( leInfo.exists() && leInfo.isFile() )
+			leResolved = QDir::toNativeSeparators( QDir( dataRoot ).relativeFilePath( leInfo.absoluteFilePath() ) );
+	}
+
 	// Fix up shaders for NifSkope preview (matching cellfarvanilla.cpp):
-	// 1. Retype Land Shader Type 18 (LOD landscape) to 0 + Model_Space_Normals
+	// 1. Retype Land Shader Type 18 (LOD landscape) to 0 + Model_Space_Normals (or 2 = ST_GlowShader when _le.dds exists)
 	// 2. Replace BSEffectShaderProperty on Water with a clean BSLightingShaderProperty
 	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
 		const QModelIndex iS = src.getBlockIndex( shapeBlocks[si] );
 		const QModelIndex iSh = src.getBlockIndex( src.getLink( iS, "Shader Property" ) );
 		if ( !isWater[size_t( si )] ) {
-			if ( iSh.isValid() && src.isNiBlock( iSh, "BSLightingShaderProperty" )
-				&& src.get<quint32>( iSh, "Shader Type" ) == 18u ) {
-				src.set<quint32>( iSh, "Shader Type", 0u );
-				src.set<quint32>( iSh, "Shader Flags 1", ( src.get<quint32>( iSh, "Shader Flags 1" ) | 0x1000u ) & ~0x1u );
-				src.set<quint32>( iSh, "Shader Flags 2", src.get<quint32>( iSh, "Shader Flags 2" ) | 0x2u );
+			if ( iSh.isValid() && src.isNiBlock( iSh, "BSLightingShaderProperty" ) ) {
+				if ( src.get<quint32>( iSh, "Shader Type" ) == 18u ) {
+					src.set<quint32>( iSh, "Shader Type", 0u );
+					src.set<quint32>( iSh, "Shader Flags 1", ( src.get<quint32>( iSh, "Shader Flags 1" ) | 0x1000u ) & ~0x1u );
+					src.set<quint32>( iSh, "Shader Flags 2", src.get<quint32>( iSh, "Shader Flags 2" ) | 0x2u );
+				}
+				if ( !leResolved.isEmpty() ) {
+					const QModelIndex iTexSet = src.getBlockIndex( src.getLink( iSh, "Texture Set" ) );
+					if ( iTexSet.isValid() ) {
+						if ( src.get<uint>( iTexSet, "Num Textures" ) < 3u ) {
+							src.set<uint>( iTexSet, "Num Textures", 10u );
+							src.updateArraySize( iTexSet, "Textures" );
+						}
+						const QModelIndex iTexArr = src.getIndex( iTexSet, "Textures" );
+						if ( iTexArr.isValid() ) {
+							src.set<QString>( src.getIndex( iTexArr, 2 ), leResolved );
+							src.set<quint32>( iSh, "Shader Type", 2U ); // ST_GlowShader
+							src.set<quint32>( iSh, "Shader Flags 1", src.get<quint32>( iSh, "Shader Flags 1" ) | 0x400000U ); // SLSF1_Own_Emit
+							src.set<quint32>( iSh, "Shader Flags 2", src.get<quint32>( iSh, "Shader Flags 2" ) | 0x40U ); // SLSF2_Glow_Map
+							src.set<Color3>( iSh, "Emissive Color", Color3( 1.0f, 1.0f, 1.0f ) );
+							src.set<float>( iSh, "Emissive Multiple", 1.0f );
+						}
+					}
+				}
 			}
 		} else if ( !iSh.isValid() || src.isNiBlock( iSh, "BSEffectShaderProperty" ) ) {
 			const QModelIndex iShader = src.insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
@@ -526,8 +555,6 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			float tx = 0.0f, ty = 1.0f, tz = 0.0f, bx = 1.0f, by = 0.0f, bz = 0.0f;
 			lodhUnpackTangentRoll( nx, ny, nz, lv.tang, tx, ty, tz, bx, by, bz );
 			const float ao = float( lv.ao ) * ( 1.0f / 255.0f );
-			const float skyV = float( lv.pad[1] ) * ( 1.0f / 255.0f );
-			const float emV = float( lv.pad[2] ) * ( 1.0f / 255.0f );
 			const bool isProto = ( lv.pad[0] & 0x04u ) != 0u;
 
 			cm->verts[v] = pos;
@@ -536,8 +563,17 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			cm->bitangents[v] = Vector3( bx, by, bz );
 			cm->coords[v] = Vector2( float( lv.uv[0] ) * ( 1.0f / 65535.0f ),
 				float( lv.uv[1] ) * ( 1.0f / 65535.0f ) );
-			// Wave 234: Pack per-vertex (AO, SkyVis, BakedLight, isUniqueBuilding) into C.rgba for .lodh shader
-			cm->colors[v] = Color4( ao, skyV, emV, isProto ? 0.0f : 1.0f );
+			// Wave 235: Repeated props unpack full RGB565 baked light color in C.rgb + AO in C.a [0..0.95];
+			// unique buildings keep C.a = 1.0 so they use per-pixel _rmaos.b / _v.dds / _e.dds.
+			if ( isProto ) {
+				const quint16 rgb565 = quint16( lv.pad[1] ) | ( quint16( lv.pad[2] ) << 8 );
+				const float emR = float( ( rgb565 >> 11 ) & 31U ) * ( 1.0f / 31.0f );
+				const float emG = float( ( rgb565 >> 5 ) & 63U ) * ( 1.0f / 63.0f );
+				const float emB = float( rgb565 & 31U ) * ( 1.0f / 31.0f );
+				cm->colors[v] = Color4( emR, emG, emB, ao * 0.95f );
+			} else {
+				cm->colors[v] = Color4( 0.0f, 0.0f, 0.0f, 1.0f );
+			}
 		}
 
 		const QString shapeName = ( grp.xespKey != 0u )

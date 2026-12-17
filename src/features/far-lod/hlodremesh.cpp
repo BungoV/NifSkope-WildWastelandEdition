@@ -1706,7 +1706,8 @@ static void downsampleNormalBent3d( const std::vector<quint32> & src, const std:
 	}
 }
 
-// Wave 158B (#11): Downsample HDR perceptual-encoded emissive (enc = sqrt(lin / 4.0)) in true linear HDR space!
+// Wave 158B (#11) + Wave 235: Downsample HDR perceptual-encoded emissive (enc = sqrt(lin / 4.0)) in true linear HDR space
+// while preserving luminance-weighted night-only fraction in alpha (0 = always-on source emissive, 255 = night-only chunkLights)!
 static void downsampleHdrEmisMasked( const std::vector<quint32> & src, const std::vector<quint8> * srcCov,
 	int cw, int ch, std::vector<quint32> & dst, std::vector<quint8> & dstCov, int nw, int nh )
 {
@@ -1724,6 +1725,7 @@ static void downsampleHdrEmisMasked( const std::vector<quint32> & src, const std
 	for ( int y = 0; y < nh; y++ ) {
 		for ( int x = 0; x < nw; x++ ) {
 			float lr = 0, lg = 0, lb = 0, lrA = 0, lgA = 0, lbA = 0;
+			float la = 0, lw = 0, aSum = 0, laA = 0, lwA = 0, aSumA = 0;
 			int n = 0;
 			for ( int dy = 0; dy < 2; dy++ ) {
 				const int sy = std::min( ch - 1, y * 2 + dy );
@@ -1731,18 +1733,27 @@ static void downsampleHdrEmisMasked( const std::vector<quint32> & src, const std
 					const int sx = std::min( cw - 1, x * 2 + dx );
 					const size_t si = size_t( sy ) * size_t( cw ) + size_t( sx );
 					const quint32 p = src[si];
+					const float af = float( ( p >> 24 ) & 0xFF ) * ( 1.0f / 255.0f );
 					const float r = decLin( quint8( ( p >> 16 ) & 0xFF ) );
 					const float g = decLin( quint8( ( p >> 8 ) & 0xFF ) );
 					const float b = decLin( quint8( p & 0xFF ) );
+					const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
 					lrA += r; lgA += g; lbA += b;
+					laA += af * lum; lwA += lum; aSumA += af;
 					if ( !useMask || (*srcCov)[si] ) {
-						lr += r; lg += g; lb += b; n++;
+						lr += r; lg += g; lb += b;
+						la += af * lum; lw += lum; aSum += af;
+						n++;
 					}
 				}
 			}
 			const size_t di = size_t( y ) * size_t( nw ) + size_t( x );
 			const float inv = ( n > 0 ) ? ( 1.0f / float( n ) ) : 0.25f;
-			dst[di] = 0xFF000000U
+			const float outA = ( n > 0 )
+				? ( ( lw > 1e-6f ) ? ( la / lw ) : ( aSum * inv ) )
+				: ( ( lwA > 1e-6f ) ? ( laA / lwA ) : ( aSumA * 0.25f ) );
+			const quint32 aByte = quint32( qBound( 0, int( outA * 255.0f + 0.5f ), 255 ) );
+			dst[di] = ( aByte << 24 )
 				| ( encByte( ( n > 0 ? lr : lrA ) * inv ) << 16 )
 				| ( encByte( ( n > 0 ? lg : lgA ) * inv ) << 8 )
 				| encByte( ( n > 0 ? lb : lbA ) * inv );
@@ -7381,7 +7392,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	outFo76L.assign( nPix, 0xFF00E070U );
 	outFo76R.assign( nPix, 0xFF3C3C3CU );
 	if ( outRmaos ) outRmaos->assign( nPix, 0xFFD100FFU ); // A=specW(1.0), R=rough(0.82), G=metal(0.0), B=ao(1.0)
-	if ( outEmis ) outEmis->assign( nPix, 0xFF000000U );
+	if ( outEmis ) outEmis->assign( nPix, 0x00000000U );
 	if ( outMacroClass ) outMacroClass->assign( nPix, 0U );
 	if ( outHasEmis ) *outHasEmis = false;
 	std::atomic<bool> anyEmis{ false };
@@ -8303,14 +8314,14 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						(*outRmaos)[idx] = ( quint32( rA ) << 24 ) | ( quint32( rR ) << 16 ) | ( quint32( rG ) << 8 ) | quint32( rB );
 					}
 					if ( outEmis ) {
-						float eRf = accEr * invH;
-						float eGf = accEg * invH;
-						float eBf = accEb * invH;
+						const float srcEr = accEr * invH;
+						const float srcEg = accEg * invH;
+						const float srcEb = accEb * invH;
+						float lR = 0.0f, lG = 0.0f, lB = 0.0f;
 						// Wave 138 + 148: Per-covered-texel exterior LIGH evaluation (skipped on shared-UV prototypes
 						// so a streetlamp next to instance #0 never bakes onto instance #7 in an open lot!).
 						if ( evalLights && !isSharedP && !useVkBent ) {
 							const float albR = accR * invH, albG = accG * invH, albB = accBl * invH;
-							float lR = 0.0f, lG = 0.0f, lB = 0.0f;
 							for ( const HlodBakeLight & L : *chunkLights ) {
 								const float dx = L.x - Pc[0], dy = L.y - Pc[1], dz = L.z - Pc[2];
 								const float d2 = dx * dx + dy * dy + dz * dz;
@@ -8344,18 +8355,25 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								lB += albB * L.b * att;
 							}
 							if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
-								eRf = std::min( 4.0f, eRf + lR );
-								eGf = std::min( 4.0f, eGf + lG );
-								eBf = std::min( 4.0f, eBf + lB );
 								localLitPx++;
+							} else {
+								lR = lG = lB = 0.0f;
 							}
 						}
+						const float eRf = std::min( 4.0f, srcEr + lR );
+						const float eGf = std::min( 4.0f, srcEg + lG );
+						const float eBf = std::min( 4.0f, srcEb + lB );
+						// Wave 235: Alpha encodes night-only light fraction (0 = always-on source emissive, 255 = night-only chunkLights)
+						const float srcLum = 0.2126f * srcEr + 0.7152f * srcEg + 0.0722f * srcEb;
+						const float lightLum = 0.2126f * lR + 0.7152f * lG + 0.0722f * lB;
+						const float nightFrac = ( srcLum + lightLum > 1e-5f ) ? qBound( 0.0f, lightLum / ( srcLum + lightLum ), 1.0f ) : 0.0f;
+						const quint8 eA = quint8( qBound( 0, int( nightFrac * 255.0f + 0.5f ), 255 ) );
 						const quint8 eR = encodeHdrEmis( eRf );
 						const quint8 eG = encodeHdrEmis( eGf );
 						const quint8 eB = encodeHdrEmis( eBf );
 						if ( eR > 2 || eG > 2 || eB > 2 )
 							anyEmis.store( true, std::memory_order_relaxed );
-						(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+						(*outEmis)[idx] = ( quint32( eA ) << 24 ) | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
 					}
 					covered[idx] = 1;
 					texChartId[idx] = triChartId[t];
@@ -8536,15 +8554,22 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					aoSum += double( finalAo );
 					if ( outEmis && evalLights && tin.isSharedP == 0 && to.litFlag > 0.5f ) {
 						const quint32 ep = (*outEmis)[idx];
-						const float eRf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 16 ) & 0xFF ) ) + to.lightR );
-						const float eGf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 8 ) & 0xFF ) ) + to.lightG );
-						const float eBf = std::min( 4.0f, decodeHdrEmis( quint8( ep & 0xFF ) ) + to.lightB );
+						const float srcR = decodeHdrEmis( quint8( ( ep >> 16 ) & 0xFF ) );
+						const float srcG = decodeHdrEmis( quint8( ( ep >> 8 ) & 0xFF ) );
+						const float srcB = decodeHdrEmis( quint8( ep & 0xFF ) );
+						const float eRf = std::min( 4.0f, srcR + to.lightR );
+						const float eGf = std::min( 4.0f, srcG + to.lightG );
+						const float eBf = std::min( 4.0f, srcB + to.lightB );
+						const float srcLum = 0.2126f * srcR + 0.7152f * srcG + 0.0722f * srcB;
+						const float lightLum = 0.2126f * to.lightR + 0.7152f * to.lightG + 0.0722f * to.lightB;
+						const float nightFrac = ( srcLum + lightLum > 1e-5f ) ? qBound( 0.0f, lightLum / ( srcLum + lightLum ), 1.0f ) : 1.0f;
+						const quint8 eA = quint8( qBound( 0, int( nightFrac * 255.0f + 0.5f ), 255 ) );
 						const quint8 eR = encodeHdrEmis( eRf );
 						const quint8 eG = encodeHdrEmis( eGf );
 						const quint8 eB = encodeHdrEmis( eBf );
 						if ( eR > 2 || eG > 2 || eB > 2 )
 							anyEmis.store( true, std::memory_order_relaxed );
-						(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+						(*outEmis)[idx] = ( quint32( eA ) << 24 ) | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
 						litAdded++;
 					}
 				}
@@ -8643,14 +8668,21 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							}
 							if ( lR > 1e-3f || lG > 1e-3f || lB > 1e-3f ) {
 								const quint32 ep = (*outEmis)[idx];
-								const float eRf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 16 ) & 0xFF ) ) + lR );
-								const float eGf = std::min( 4.0f, decodeHdrEmis( quint8( ( ep >> 8 ) & 0xFF ) ) + lG );
-								const float eBf = std::min( 4.0f, decodeHdrEmis( quint8( ep & 0xFF ) ) + lB );
+								const float srcR = decodeHdrEmis( quint8( ( ep >> 16 ) & 0xFF ) );
+								const float srcG = decodeHdrEmis( quint8( ( ep >> 8 ) & 0xFF ) );
+								const float srcB = decodeHdrEmis( quint8( ep & 0xFF ) );
+								const float eRf = std::min( 4.0f, srcR + lR );
+								const float eGf = std::min( 4.0f, srcG + lG );
+								const float eBf = std::min( 4.0f, srcB + lB );
+								const float srcLum = 0.2126f * srcR + 0.7152f * srcG + 0.0722f * srcB;
+								const float lightLum = 0.2126f * lR + 0.7152f * lG + 0.0722f * lB;
+								const float nightFrac = ( srcLum + lightLum > 1e-5f ) ? qBound( 0.0f, lightLum / ( srcLum + lightLum ), 1.0f ) : 1.0f;
+								const quint8 eA = quint8( qBound( 0, int( nightFrac * 255.0f + 0.5f ), 255 ) );
 								const quint8 eR = encodeHdrEmis( eRf );
 								const quint8 eG = encodeHdrEmis( eGf );
 								const quint8 eB = encodeHdrEmis( eBf );
 								if ( eR > 2 || eG > 2 || eB > 2 ) anyEmis.store( true, std::memory_order_relaxed );
-								(*outEmis)[idx] = 0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+								(*outEmis)[idx] = ( quint32( eA ) << 24 ) | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
 								locLit++;
 							}
 						}
@@ -8823,7 +8855,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					}
 					quint32 da = 0, dr = 0, dg = 0, db = 0, nx = 0, ny = 0, bnx = 0, bny = 0, sv = 0, sr = 0, sg = 0;
 					quint32 lr = 0, lg = 0, lb = 0, rr = 0, rg = 0, rb = 0;
-					quint32 mr = 0, mg = 0, mb = 0, ma = 0, er = 0, eg = 0, eb = 0, n = 0;
+					quint32 mr = 0, mg = 0, mb = 0, ma = 0, ea = 0, er = 0, eg = 0, eb = 0, n = 0;
 					int mcVotes[4] = { 0, 0, 0, 0 };
 					for ( int dy = -1; dy <= 1; dy++ ) {
 						const int sy = y + dy;
@@ -8848,7 +8880,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							}
 							if ( outEmis ) {
 								const quint32 ep = (*outEmis)[j];
-								er += ( ep >> 16 ) & 0xFF; eg += ( ep >> 8 ) & 0xFF; eb += ep & 0xFF;
+								ea += ( ep >> 24 ) & 0xFF; er += ( ep >> 16 ) & 0xFF; eg += ( ep >> 8 ) & 0xFF; eb += ep & 0xFF;
 							}
 							if ( outMacroClass )
 								mcVotes[(*outMacroClass)[j] & 3U]++;
@@ -8866,7 +8898,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						if ( outRmaos )
 							(*outRmaos)[i] = ( ( ma / n ) << 24 ) | ( ( mr / n ) << 16 ) | ( ( mg / n ) << 8 ) | ( mb / n );
 						if ( outEmis )
-							(*outEmis)[i] = 0xFF000000U | ( ( er / n ) << 16 ) | ( ( eg / n ) << 8 ) | ( eb / n );
+							(*outEmis)[i] = ( ( ea / n ) << 24 ) | ( ( er / n ) << 16 ) | ( ( eg / n ) << 8 ) | ( eb / n );
 						if ( outMacroClass ) {
 							quint8 winMc = 0;
 							int bestMc = mcVotes[0];
@@ -10981,7 +11013,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// (both canonical instance #0 and stamped instances #1..N-1) at each instance's exact world position!
 	// Zero extra UV atlas space, zero extra draw calls, 24-byte LodhVertex unchanged!
 	std::vector<quint8> protoVertSkyVis( combined.pos.size(), 255 );
-	std::vector<quint8> protoVertEmis( combined.pos.size(), 0 );
+	std::vector<quint16> protoVertRgb565( combined.pos.size(), 0 );
 	quint64 protoLitVerts = 0;
 	qint64 protoVertBakeMs = 0;
 	if ( vkScene && !vertIsSharedProto.empty() ) {
@@ -11028,14 +11060,116 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					combined.ao[v] = qBound( 0.15f, 0.15f + 0.85f * to.aoMacro, 1.0f );
 					protoVertSkyVis[v] = quint8( qBound( 0, int( to.skyVis * 255.0f + 0.5f ), 255 ) );
 					if ( to.litFlag > 0.5f ) {
-						const float lum = qBound( 0.0f, std::max( { to.lightR, to.lightG, to.lightB } ), 4.0f );
-						const quint8 em = quint8( qBound( 0, int( std::sqrt( lum * 0.25f ) * 255.0f + 0.5f ), 255 ) );
-						protoVertEmis[v] = em;
-						if ( em > 2 ) protoLitVerts++;
+						const auto enc5 = []( float c ) -> quint16 {
+							return quint16( qBound( 0, int( std::sqrt( qBound( 0.0f, c, 4.0f ) * 0.25f ) * 31.0f + 0.5f ), 31 ) );
+						};
+						const auto enc6 = []( float c ) -> quint16 {
+							return quint16( qBound( 0, int( std::sqrt( qBound( 0.0f, c, 4.0f ) * 0.25f ) * 63.0f + 0.5f ), 63 ) );
+						};
+						const quint16 r5 = enc5( to.lightR );
+						const quint16 g6 = enc6( to.lightG );
+						const quint16 b5 = enc5( to.lightB );
+						const quint16 rgb565 = quint16( ( r5 << 11 ) | ( g6 << 5 ) | b5 );
+						protoVertRgb565[v] = rgb565;
+						if ( rgb565 != 0 ) protoLitVerts++;
 					}
 				}
 			}
 		}
+	}
+	// Wave 235: Shared 2D 512x512 Far Lightmap (_le.dds) for .BTR/.lodl terrain & .lodi tree impostors
+	// Baked on RT-core GPU right before vkScene.reset(), using exact .BTR UV orientation (u=W->E, v=N->S, row 0 = North)!
+	constexpr int kTerrLmapRes = 512;
+	std::vector<quint32> terrLmapPx;
+	quint64 terrLmapLitPx = 0;
+	qint64 terrLmapMs = 0;
+	if ( vkScene && terrainZFn && !chunkLights.empty() && emitPbrm ) {
+		QElapsedTimer tTerrLm;
+		tTerrLm.start();
+		const float terrSpan = float( std::max( 1, dim ) ) * 4096.0f;
+		std::vector<HlodVkTexelIn> terrIn;
+		std::vector<quint32> terrPix;
+		terrIn.reserve( size_t( kTerrLmapRes ) * size_t( kTerrLmapRes ) );
+		terrPix.reserve( size_t( kTerrLmapRes ) * size_t( kTerrLmapRes ) );
+		for ( int py = 0; py < kTerrLmapRes; py++ ) {
+			// Image row 0 = V 0 = NORTH edge (matches lodgenBuildTerrainChunk UV: v = 1 - y/4096)
+			const float wy = chunkOrigin[1] + ( 1.0f - ( float( py ) + 0.5f ) / float( kTerrLmapRes ) ) * terrSpan;
+			for ( int px = 0; px < kTerrLmapRes; px++ ) {
+				const float wx = chunkOrigin[0] + ( ( float( px ) + 0.5f ) / float( kTerrLmapRes ) ) * terrSpan;
+				float wz = 0.0f;
+				if ( !terrainZFn( wx, wy, wz ) )
+					continue;
+				HlodVkTexelIn tin{};
+				tin.pc[0] = wx; tin.pc[1] = wy; tin.pc[2] = wz + 6.0f;
+				tin.wantCl = -1;
+				tin.nc[0] = 0.0f; tin.nc[1] = 0.0f; tin.nc[2] = 1.0f;
+				tin.pxPy = quint32( px & 0xFFFFu ) | ( quint32( py & 0xFFFFu ) << 16 );
+				tin.bren[0] = 1.0f; tin.bren[1] = 0.0f; tin.bren[2] = 0.0f;
+				tin.isSharedP = 0;
+				tin.tren[0] = 0.0f; tin.tren[1] = 1.0f; tin.tren[2] = 0.0f;
+				tin.srcAo = 1.0f;
+				tin.alb[0] = 1.0f; tin.alb[1] = 1.0f; tin.alb[2] = 1.0f;
+				terrIn.push_back( tin );
+				terrPix.push_back( quint32( py * kTerrLmapRes + px ) );
+			}
+		}
+		if ( !terrIn.empty() ) {
+			std::vector<HlodVkLight> terrVkLights;
+			terrVkLights.reserve( chunkLights.size() );
+			for ( const HlodBakeLight & L : chunkLights )
+				terrVkLights.push_back( HlodVkLight{ L.x, L.y, L.z, L.radius, L.r, L.g, L.b, L.intensity, L.dx, L.dy, L.dz, L.cone } );
+			std::vector<HlodVkTexelOut> terrOut( terrIn.size() );
+			if ( hlodVkBakeBentAoAndLights( vkScene.get(), terrIn.data(), int( terrIn.size() ),
+				terrVkLights.data(), int( terrVkLights.size() ), terrOut.data() ) )
+			{
+				std::vector<float> terrLin( size_t( kTerrLmapRes ) * size_t( kTerrLmapRes ) * 3, 0.0f );
+				bool anyRawHit = false;
+				for ( size_t k = 0; k < terrIn.size(); k++ ) {
+					const HlodVkTexelOut & to = terrOut[k];
+					if ( to.litFlag > 0.5f ) {
+						const size_t base = size_t( terrPix[k] ) * 3;
+						terrLin[base + 0] = std::max( 0.0f, to.lightR );
+						terrLin[base + 1] = std::max( 0.0f, to.lightG );
+						terrLin[base + 2] = std::max( 0.0f, to.lightB );
+						anyRawHit = true;
+					}
+				}
+				if ( anyRawHit ) {
+					auto encodeHdrEmisTerr = []( float lin ) -> quint8 {
+						const float enc = std::sqrt( qBound( 0.0f, lin * 0.25f, 1.0f ) );
+						return quint8( qBound( 0, int( enc * 255.0f + 0.5f ), 255 ) );
+					};
+					static constexpr float kBlur3[3] = { 0.25f, 0.5f, 0.25f };
+					terrLmapPx.assign( size_t( kTerrLmapRes ) * size_t( kTerrLmapRes ), 0xFF000000U );
+					for ( int py = 0; py < kTerrLmapRes; py++ ) {
+						for ( int px = 0; px < kTerrLmapRes; px++ ) {
+							float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+							for ( int dy = -1; dy <= 1; dy++ ) {
+								const int sy = qBound( 0, py + dy, kTerrLmapRes - 1 );
+								const float wy = kBlur3[dy + 1];
+								const size_t rowBase = size_t( sy ) * size_t( kTerrLmapRes );
+								for ( int dx = -1; dx <= 1; dx++ ) {
+									const int sx = qBound( 0, px + dx, kTerrLmapRes - 1 );
+									const float w = wy * kBlur3[dx + 1];
+									const size_t bi = ( rowBase + size_t( sx ) ) * 3;
+									sr += w * terrLin[bi + 0];
+									sg += w * terrLin[bi + 1];
+									sb += w * terrLin[bi + 2];
+								}
+							}
+							const quint8 eR = encodeHdrEmisTerr( sr );
+							const quint8 eG = encodeHdrEmisTerr( sg );
+							const quint8 eB = encodeHdrEmisTerr( sb );
+							if ( eR > 2 || eG > 2 || eB > 2 )
+								terrLmapLitPx++;
+							terrLmapPx[size_t( py ) * size_t( kTerrLmapRes ) + size_t( px )] =
+								0xFF000000U | ( quint32( eR ) << 16 ) | ( quint32( eG ) << 8 ) | quint32( eB );
+						}
+					}
+				}
+			}
+		}
+		terrLmapMs = tTerrLm.elapsed();
 	}
 	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 
@@ -11336,6 +11470,17 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			return false;
 		}
 	}
+	// Wave 235: Write shared 512x512 terrain lightmap (_le.dds) only when any pixel has R|G|B > 2
+	if ( emitPbrm && terrLmapLitPx > 0 && !terrLmapPx.empty() ) {
+		QElapsedTimer tLeBc7;
+		tLeBc7.start();
+		const QString lePath = atlasBaseOut + QStringLiteral( "_le.dds" );
+		if ( !writeDdsBc7( lePath, kTerrLmapRes, kTerrLmapRes, terrLmapPx, nullptr, Bc7Kind::LinearRgba, &bc7TotalMs, &usedVkBc7 ) ) {
+			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( lePath );
+			return false;
+		}
+		terrLmapMs += tLeBc7.elapsed();
+	}
 
 	QString pbrmMatRef;
 	bool pbrmValid = false;
@@ -11440,19 +11585,25 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					macroCls = 2U;
 			}
 			const bool isProtoV = ( v < vertIsSharedProto.size() && vertIsSharedProto[v] != 0 );
-			lv.pad[0] = std::uint8_t( ( macroCls & 3U ) | ( isProtoV ? 0x04U : 0U ) );
-			// Wave 229 + 234: Per-vertex sky visibility in pad[1] (primary source for repeated props; _v.dds for unique buildings)
-			if ( isProtoV && v < protoVertSkyVis.size() ) {
-				lv.pad[1] = protoVertSkyVis[v];
-			} else if ( skyVisPx.size() == size_t( atlasW ) * size_t( atlasH ) ) {
-				const int tx = qBound( 0, int( u * float( atlasW ) ), atlasW - 1 );
-				const int ty = qBound( 0, int( vc * float( atlasH ) ), atlasH - 1 );
-				lv.pad[1] = skyVisPx[size_t( ty ) * size_t( atlasW ) + size_t( tx )];
+			if ( isProtoV ) {
+				// Wave 235: Repeated props pack 5-bit SkyVis in pad[0] bits 3..7 and full 16-bit RGB565 baked light in pad[1..2]!
+				const std::uint8_t sv5 = ( v < protoVertSkyVis.size() )
+					? std::uint8_t( ( protoVertSkyVis[v] * 31U + 127U ) / 255U ) : 31U;
+				lv.pad[0] = std::uint8_t( ( macroCls & 3U ) | 0x04U | ( ( sv5 & 31U ) << 3 ) );
+				const quint16 rgb565 = ( v < protoVertRgb565.size() ) ? protoVertRgb565[v] : 0U;
+				lv.pad[1] = std::uint8_t( rgb565 & 0xFFU );
+				lv.pad[2] = std::uint8_t( ( rgb565 >> 8 ) & 0xFFU );
 			} else {
-				lv.pad[1] = 255;
+				lv.pad[0] = std::uint8_t( macroCls & 3U );
+				if ( skyVisPx.size() == size_t( atlasW ) * size_t( atlasH ) ) {
+					const int tx = qBound( 0, int( u * float( atlasW ) ), atlasW - 1 );
+					const int ty = qBound( 0, int( vc * float( atlasH ) ), atlasH - 1 );
+					lv.pad[1] = skyVisPx[size_t( ty ) * size_t( atlasW ) + size_t( tx )];
+				} else {
+					lv.pad[1] = 255;
+				}
+				lv.pad[2] = 0U;
 			}
-			// Wave 234: Per-vertex baked light (encodeHdrEmis) in pad[2] for shared-UV repeated props
-			lv.pad[2] = ( isProtoV && v < protoVertEmis.size() ) ? protoVertEmis[v] : 0U;
 		}
 		if ( nv > 0 ) {
 			for ( int k = 0; k < 3; k++ ) {
@@ -11617,10 +11768,11 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )
-			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2) w229_skyvis(avg_sky=%3 v=%4x%5) w234_proto_vlight(lit_verts=%6 ms=%7)" )
+			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2) w229_skyvis(avg_sky=%3 v=%4x%5) w234_proto_vlight(lit_verts=%6 ms=%7) w235_terr_lmap(lit_px=%8 ms=%9)" )
 				.arg( hasEmis ? 1 : 0 ).arg( pbrmValid ? 1 : 0 )
 				.arg( double( avgSkyVis ), 0, 'f', 3 ).arg( skyVisW ).arg( skyVisH )
-				.arg( protoLitVerts ).arg( protoVertBakeMs );
+				.arg( protoLitVerts ).arg( protoVertBakeMs )
+				.arg( terrLmapLitPx ).arg( terrLmapMs );
 		if ( w121Probe ) {
 			auto trip = [&]( const quint64 * v ) { return QString( "%1/%2/%3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
 			*reportOut += QString( " w121_probe(open=%1 tris(a/r/p)=%2 est25=%3 est50=%4 est100=%5 regions=%6/%7/%8 dev_only(est25=%9 est50=%10 est100=%11 regions=%12/%13/%14) %15ms)" )

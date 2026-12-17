@@ -385,7 +385,7 @@ bool sbTexNative( std::uint64_t directH, std::uintptr_t shareK, const char * wha
 	smp = S.linear;
 	if ( directH ) {
 		view = directTexViewOf( directH );
-		smp = directTexSamplerOf( 0 );  // 0 = CLAMP_TO_EDGE
+		smp = directTexSamplerOf( 3 );  // Wave 235: 3 = REPEAT+REPEAT (fixes skystars.dds horizontal UV seam streaks!)
 		if ( !view ) {
 			why = std::string( what ) + ": native directTex handle has no view";
 			return false;

@@ -4685,6 +4685,17 @@ void GLView::paintGL()
 					wwLookdevSetSky( physSky );
 					wwLookdevSetSun( physSky );
 					wwLookdevSetMoon( physSky );
+					if ( physSky ) {
+						// Pick a cloudy weather with active cloud layers so Cloud Density 0..100% sweeps smoothly from clear to overcast
+						const QVector<WwWeatherEntry> ws = wwLookdevWeathers();
+						for ( const WwWeatherEntry & e : ws ) {
+							if ( e.edid.compare( QLatin1String( "CommonwealthCloudy" ), Qt::CaseInsensitive ) == 0
+								|| e.edid.contains( QLatin1String( "Cloudy" ), Qt::CaseInsensitive ) ) {
+								wwLookdevSetWeather( QStringLiteral( "%1 [%2]" ).arg( e.edid ).arg( e.formID, 8, 16, QLatin1Char( '0' ) ) );
+								break;
+							}
+						}
+					}
 				}
 				if ( std::abs( skyHour - sSkyHour ) > 1e-3 ) {
 					sSkyHour = skyHour;
@@ -4698,10 +4709,15 @@ void GLView::paintGL()
 				}
 				if ( std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
 					sFogDensity = fogDensity;
-					// Exact .recx physical froxel fog override: air extinction density per km + fog max
+					// Exact .recx physical froxel fog + atmospheric haze overrides:
+					// 0% = crystal clear (air=0, haze=300 km), 100% = dense fog (air=15/km, haze=300 m)
 					const double airPerKm = fogDensity * fogDensity * 15.0;
+					const double hazeVisM = ( fogDensity <= 1e-3 )
+						? 300000.0
+						: std::clamp( 300000.0 * std::pow( 0.001, fogDensity ), 300.0, 300000.0 );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_AIR_DENSITY" ), QByteArray::number( airPerKm, 'f', 3 ), false );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_FOG_MAX" ), QByteArray::number( fogDensity, 'f', 3 ), false );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_HAZE_VISIBILITY" ), QByteArray::number( hazeVisM, 'f', 1 ), false );
 				}
 				const int wantCsm = ( physSky && csmOn ) ? 1 : 0;
 				if ( wantCsm != sCsm ) {
@@ -4714,20 +4730,22 @@ void GLView::paintGL()
 					sSsShad = wantSsShad;
 					wwShadowSetContactTier( wantSsShad ? 3 : 0 );
 				}
-				if ( int( volClouds ) != sVolClouds ) {
-					sVolClouds = int( volClouds );
-					wwLookdevSetClouds( volClouds );
-					wwCloudMapSetTier( volClouds ? 3 : 0 );
-					wwCloudVolSetTier( volClouds ? 3 : 0 );
-					wwCloudVolSetVariety( volClouds ? 1 : 0 );
-					wwCloudShadowSetTier( volClouds ? 2 : 0 );
+				const bool wantClouds = volClouds || ( physSky && cloudDensity > 0.01 );
+				if ( int( wantClouds ) != sVolClouds ) {
+					sVolClouds = int( wantClouds );
+					wwLookdevSetClouds( wantClouds );
+					wwCloudMapSetTier( wantClouds ? 3 : 0 );
+					wwCloudVolSetTier( wantClouds ? 3 : 0 );
+					wwCloudVolSetVariety( wantClouds ? 1 : 0 );
+					wwCloudShadowSetTier( wantClouds ? 2 : 0 );
 				}
-				if ( int( volFog ) != sVolFog ) {
-					sVolFog = int( volFog );
-					wwLookdevSetFog( volFog );
-					wwVolAirSetOn( volFog );
-					wwVolAirSetFarTier( volFog ? 3 : 0 );
-					wwVolAirSetDriftOn( volFog );
+				const bool wantFog = volFog || ( physSky && fogDensity > 0.01 );
+				if ( int( wantFog ) != sVolFog ) {
+					sVolFog = int( wantFog );
+					wwLookdevSetFog( wantFog );
+					wwVolAirSetOn( wantFog );
+					wwVolAirSetFarTier( wantFog ? 3 : 0 );
+					wwVolAirSetDriftOn( wantFog );
 				}
 				if ( aoMethod != sAo ) {
 					sAo = aoMethod;
