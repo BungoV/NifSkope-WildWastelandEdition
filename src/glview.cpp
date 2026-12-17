@@ -4623,7 +4623,7 @@ void GLView::paintGL()
 
 		// Wave 163B + 225: read Viewport Shading Popover dynamic properties and drive full Fusion Shaders suite
 		const int wwShadeMode = property( "wwShadingMode" ).isValid() ? property( "wwShadingMode" ).toInt() : 1;
-		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 10 ) : 0;
+		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 37 ) : 0;
 		const bool wwSplitOn = property( "wwSplitView" ).toBool();
 		{
 			const bool physSky = property( "wwPhysicalSky" ).toBool();
@@ -4871,9 +4871,15 @@ void GLView::paintGL()
 			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
 				QPainter painter( painterDevice );
 				if ( wwSplitOn && wwShadeMode != 0 ) {
-					static const char * const kFlatNames[11] = {
+					static const char * const kFlatNames[38] = {
 						"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "Ambient Occlusion",
-						"SpecWeight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility"
+						"Specular Weight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility",
+						"Specular Color", "Specular IOR / F0", "Diffuse Roughness", "Tangent Normal", "Height / Parallax",
+						"Curvature", "Day/Night Emissive", "Tint Masks", "PBR Albedo Validator", "Vertex Alpha",
+						"Wind Sway", "Leaf Flutter", "UVs / Texel Density", "Subsurface Weight", "Subsurface Color",
+						"Coat Weight", "Coat Roughness", "Coat Color", "Fuzz Weight", "Fuzz Color",
+						"Thin Film Weight", "Thin Film Thickness", "Transmission Weight", "Transmission Color",
+						"Porosity", "Anisotropy", "Glints"
 					};
 					const qreal sx = qreal( wwSplitPos ) * qreal( width() );
 					painter.setRenderHint( QPainter::Antialiasing, false );

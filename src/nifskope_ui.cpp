@@ -26563,21 +26563,22 @@ void NifSkope::initDockWidgets()
 		btnChannel->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
 		btnChannel->setMinimumWidth( 0 );
 		btnChannel->setStyleSheet( kComboBtnQss );
-		auto * chanMenu = new QMenu( btnChannel );
+		// Wave 271: Use QFrame(Qt::Popup) instead of nested QMenu so opening Channel/Weather
+		// inside shadeMenu (QMenu) never triggers QMenu's parent-menu dismissal on the first click.
+		auto * chanMenu = new QFrame( btnChannel, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
 		chanMenu->setObjectName( QStringLiteral( "ChannelComboMenu" ) );
 		chanMenu->setProperty( "wwComboPopup", true );
-		chanMenu->setStyleSheet( kComboMenuQss );
-		auto * chanPop = new QWidget( chanMenu );
-		chanPop->setStyleSheet( QStringLiteral( "background: transparent; border: none;" ) );
-		auto * chanPopLay = new QVBoxLayout( chanPop );
-		chanPopLay->setContentsMargins( 0, 0, 0, 0 );
+		chanMenu->setStyleSheet( QStringLiteral(
+			"QFrame#ChannelComboMenu { background: #1e2128; border: 1px solid #3c424f; border-top: none; border-bottom-left-radius: 3px; border-bottom-right-radius: 3px; }" ) );
+		auto * chanPopLay = new QVBoxLayout( chanMenu );
+		chanPopLay->setContentsMargins( 4, 4, 4, 4 );
 		chanPopLay->setSpacing( 2 );
-		auto * edtChanSearch = new QLineEdit( chanPop );
+		auto * edtChanSearch = new QLineEdit( chanMenu );
 		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
 		edtChanSearch->setClearButtonEnabled( true );
 		edtChanSearch->setStyleSheet( kComboSearchQss );
 		chanPopLay->addWidget( edtChanSearch );
-		auto * lstChannel = new QListWidget( chanPop );
+		auto * lstChannel = new QListWidget( chanMenu );
 		lstChannel->setFrameShape( QFrame::NoFrame );
 		lstChannel->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		lstChannel->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
@@ -26585,10 +26586,6 @@ void NifSkope::initDockWidgets()
 		lstChannel->setFixedHeight( 260 );
 		lstChannel->setStyleSheet( kComboListQss );
 		chanPopLay->addWidget( lstChannel );
-		auto * chanWa = new QWidgetAction( chanMenu );
-		chanWa->setDefaultWidget( chanPop );
-		chanMenu->addAction( chanWa );
-		btnChannel->setMenu( chanMenu );
 
 		struct FlatChanDef { int id; const char * label; };
 		static const FlatChanDef kFlatChans[] = {
@@ -26715,15 +26712,21 @@ void NifSkope::initDockWidgets()
 		};
 		populateFlatChannels();
 		connect( shadeMenu, &QMenu::aboutToShow, btnChannel, populateFlatChannels );
-		connect( chanMenu, &QMenu::aboutToShow, btnChannel, [btnChannel, chanMenu, chanPop, edtChanSearch, populateFlatChannels]() {
+		connect( btnChannel, &QPushButton::clicked, btnChannel, [btnChannel, chanMenu, edtChanSearch, populateFlatChannels]() {
+			if ( chanMenu->isVisible() ) {
+				chanMenu->hide();
+				return;
+			}
 			const int popW = btnChannel->width() > 60 ? btnChannel->width() : 200;
 			chanMenu->setFixedWidth( popW );
-			chanPop->setFixedWidth( std::max( 60, popW - 8 ) );
 			if ( edtChanSearch ) {
 				edtChanSearch->clear();
-				edtChanSearch->setFocus();
 			}
 			populateFlatChannels();
+			chanMenu->move( btnChannel->mapToGlobal( QPoint( 0, btnChannel->height() - 1 ) ) );
+			chanMenu->show();
+			if ( edtChanSearch )
+				edtChanSearch->setFocus();
 		} );
 		connect( edtChanSearch, &QLineEdit::textChanged, lstChannel, populateFlatChannels );
 		chanRow->addWidget( makeFormLabel( tr( "Channel" ) ), 0 );
@@ -27092,21 +27095,20 @@ void NifSkope::initDockWidgets()
 		btnWeather->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
 		btnWeather->setMinimumWidth( 0 );
 		btnWeather->setStyleSheet( kComboBtnQss );
-		auto * weatherMenu = new QMenu( btnWeather );
+		auto * weatherMenu = new QFrame( btnWeather, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
 		weatherMenu->setObjectName( QStringLiteral( "WeatherComboMenu" ) );
 		weatherMenu->setProperty( "wwComboPopup", true );
-		weatherMenu->setStyleSheet( kComboMenuQss );
-		auto * weatherPop = new QWidget( weatherMenu );
-		weatherPop->setStyleSheet( QStringLiteral( "background: transparent; border: none;" ) );
-		auto * weatherPopLay = new QVBoxLayout( weatherPop );
-		weatherPopLay->setContentsMargins( 0, 0, 0, 0 );
+		weatherMenu->setStyleSheet( QStringLiteral(
+			"QFrame#WeatherComboMenu { background: #1e2128; border: 1px solid #3c424f; border-top: none; border-bottom-left-radius: 3px; border-bottom-right-radius: 3px; }" ) );
+		auto * weatherPopLay = new QVBoxLayout( weatherMenu );
+		weatherPopLay->setContentsMargins( 4, 4, 4, 4 );
 		weatherPopLay->setSpacing( 2 );
-		auto * edtWeatherSearch = new QLineEdit( weatherPop );
+		auto * edtWeatherSearch = new QLineEdit( weatherMenu );
 		edtWeatherSearch->setPlaceholderText( tr( "Search weathers..." ) );
 		edtWeatherSearch->setClearButtonEnabled( true );
 		edtWeatherSearch->setStyleSheet( kComboSearchQss );
 		weatherPopLay->addWidget( edtWeatherSearch );
-		auto * lstWeather = new QListWidget( weatherPop );
+		auto * lstWeather = new QListWidget( weatherMenu );
 		lstWeather->setFrameShape( QFrame::NoFrame );
 		lstWeather->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		lstWeather->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
@@ -27114,10 +27116,6 @@ void NifSkope::initDockWidgets()
 		lstWeather->setFixedHeight( 260 );
 		lstWeather->setStyleSheet( kComboListQss );
 		weatherPopLay->addWidget( lstWeather );
-		auto * weatherWa = new QWidgetAction( weatherMenu );
-		weatherWa->setDefaultWidget( weatherPop );
-		weatherMenu->addAction( weatherWa );
-		btnWeather->setMenu( weatherMenu );
 		weatherRowLay->addWidget( btnWeather, 1 );
 
 		auto populateWeathers = [btnWeather, lstWeather, edtWeatherSearch]() {
@@ -27177,15 +27175,21 @@ void NifSkope::initDockWidgets()
 			}
 		};
 		connect( shadeMenu, &QMenu::aboutToShow, btnWeather, populateWeathers );
-		connect( weatherMenu, &QMenu::aboutToShow, btnWeather, [btnWeather, weatherMenu, weatherPop, edtWeatherSearch, populateWeathers]() {
+		connect( btnWeather, &QPushButton::clicked, btnWeather, [btnWeather, weatherMenu, edtWeatherSearch, populateWeathers]() {
+			if ( weatherMenu->isVisible() ) {
+				weatherMenu->hide();
+				return;
+			}
 			const int popW = btnWeather->width() > 60 ? btnWeather->width() : 200;
 			weatherMenu->setFixedWidth( popW );
-			weatherPop->setFixedWidth( std::max( 60, popW - 8 ) );
 			if ( edtWeatherSearch ) {
 				edtWeatherSearch->clear();
-				edtWeatherSearch->setFocus();
 			}
 			populateWeathers();
+			weatherMenu->move( btnWeather->mapToGlobal( QPoint( 0, btnWeather->height() - 1 ) ) );
+			weatherMenu->show();
+			if ( edtWeatherSearch )
+				edtWeatherSearch->setFocus();
 		} );
 		connect( edtWeatherSearch, &QLineEdit::textChanged, lstWeather, populateWeathers );
 		connect( lstWeather, &QListWidget::itemClicked, this, [this, btnWeather, weatherMenu]( QListWidgetItem * it ) {

@@ -1320,6 +1320,30 @@ void frag_main()
 		else if ( wwFlatChannel == 8 ) flatCol = C.rgb;
 		else if ( wwFlatChannel == 9 ) flatCol = (float3)( color.a );
 		else if ( wwFlatChannel == 10 ) flatCol = (float3)( clamp( wwFarSkyVis, 0.0, 1.0 ) );
+		else if ( wwFlatChannel == 11 ) flatCol = specColor;
+		else if ( wwFlatChannel == 12 ) flatCol = (float3)( 0.04 );
+		else if ( wwFlatChannel == 13 ) flatCol = (float3)( 1.0 - smoothness );
+		else if ( wwFlatChannel == 14 ) flatCol = normalMap.rgb * 0.5 + 0.5;
+		else if ( wwFlatChannel == 15 ) flatCol = (float3)( 0.5 );
+		else if ( wwFlatChannel == 16 ) flatCol = (float3)( 0.5 );
+		else if ( wwFlatChannel == 17 ) flatCol = (float3)( 0.0 );
+		else if ( wwFlatChannel == 18 ) flatCol = (float3)( 0.0 );
+		else if ( wwFlatChannel == 19 ) {
+			float maxC = max( albedo.r, max( albedo.g, albedo.b ) );
+			float luma = dot( albedo, float3( 0.2126, 0.7152, 0.0722 ) );
+			if ( luma < 30.0 / 255.0 )       flatCol = lerp( albedo, float3( 0.15, 0.45, 1.0 ), 0.78 );
+			else if ( maxC > 240.0 / 255.0 ) flatCol = lerp( albedo, float3( 1.0, 0.18, 0.18 ), 0.78 );
+			else                             flatCol = lerp( albedo, float3( 0.18, 0.80, 0.32 ), 0.42 );
+		}
+		else if ( wwFlatChannel == 20 ) flatCol = (float3)( C.a );
+		else if ( wwFlatChannel == 21 ) flatCol = (float3)( C.a );
+		else if ( wwFlatChannel == 22 ) flatCol = (float3)( C.g );
+		else if ( wwFlatChannel == 23 ) {
+			float2 uvc = floor( offset * 16.0 );
+			float chk = fmod( abs( uvc.x + uvc.y ), 2.0 ) < 0.5 ? 0.85 : 0.35;
+			flatCol = float3( frac( offset ), chk );
+		}
+		else                            flatCol = (float3)( 0.0 );
 		fragColor = float4( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ), 1.0 );
 	}
 #ifdef WW_CELLLIGHTS
