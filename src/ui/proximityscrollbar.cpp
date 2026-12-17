@@ -1,4 +1,5 @@
 #include "proximityscrollbar.h"
+#include "wwskin.h"
 
 #include <QApplication>
 #include <QAbstractItemView>
@@ -180,11 +181,12 @@ void ProximityScrollBarController::paintScrollBar(QScrollBar* sb) const
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     const QRect r = sb->rect();
-    // Dedicated recessed track channel behind the scrollbar, matching the dark theme.
-    painter.fillRect(r, QColor(0x2d, 0x2f, 0x33));
+    // Dedicated recessed track channel behind the scrollbar.
+    // Colours come from the skin table (nifskope_ui.cpp skinVars), so Light follows too.
+    painter.fillRect(r, QColor(wwSkinColor("bg")));
     const QRectF channelRect = QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5);
-    painter.setPen(QPen(QColor(0x36, 0x39, 0x40), 1.0));
-    painter.setBrush(QColor(0x1f, 0x21, 0x25));
+    painter.setPen(QPen(QColor(wwSkinColor("scrollChannelBorder")), 1.0));
+    painter.setBrush(QColor(wwSkinColor("scrollChannel")));
     painter.drawRoundedRect(channelRect, 3.0, 3.0);
 
     const int minVal = sb->minimum();
@@ -256,13 +258,15 @@ void ProximityScrollBarController::paintScrollBar(QScrollBar* sb) const
 
     QColor thumbColor;
     if (pressed) {
-        thumbColor = QColor(0xa6, 0xac, 0xb6);
+        thumbColor = QColor(wwSkinColor("scrollThumbDown"));
     } else if (hovered) {
-        thumbColor = QColor(0x8e, 0x94, 0x9e);
+        thumbColor = QColor(wwSkinColor("scrollThumbHover"));
     } else {
-        thumbColor = lerpColor(QColor(0x58, 0x5c, 0x64, 185),
-                               QColor(0x76, 0x7b, 0x84, 240),
-                               expand);
+        QColor thumbIdle(wwSkinColor("scrollThumbIdle"));
+        QColor thumbNear(wwSkinColor("scrollThumbNear"));
+        thumbIdle.setAlpha(185);
+        thumbNear.setAlpha(240);
+        thumbColor = lerpColor(thumbIdle, thumbNear, expand);
     }
 
     painter.setPen(Qt::NoPen);

@@ -2,6 +2,7 @@
 
 #include "features/far-lod/lodhfile.h"
 #include "model/nifmodel.h"
+#include "wwskin.h"
 
 #include <QDir>
 #include <QFile>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -182,6 +184,15 @@ QFrame * makeCard( const QString & title, QVBoxLayout *& outBody )
 	return card;
 }
 
+//! `${name}` -> wwSkinColor(name), the same substitution res/style.qss gets.
+QString lodhSkinSheet( QString sheet )
+{
+	static const QRegularExpression var( QStringLiteral( "\\$\\{(\\w+)\\}" ) );
+	for ( QRegularExpressionMatch m = var.match( sheet ); m.hasMatch(); m = var.match( sheet ) )
+		sheet.replace( m.capturedStart(), m.capturedLength(), wwSkinColor( m.captured( 1 ).toLatin1().constData() ) );
+	return sheet;
+}
+
 } // namespace
 
 LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
@@ -192,28 +203,29 @@ LodhInspectorWidget::LodhInspectorWidget( QWidget * parent )
 	setMinimumWidth( 240 );
 	setSizePolicy( QSizePolicy::Preferred, QSizePolicy::Preferred );
 	resize( 360, 640 );
-	// Exact live PBRMaterialEditorQt design tokens (PBRMaterialEditorQt/resources/style.qss)
-	setStyleSheet( QStringLiteral(
-		"QWidget#LodhInspector { background: #2d2f33; border: 1px solid #444850; border-radius: 6px; color: #e6e8eb; font-family: \"Segoe UI\"; font-size: 9pt; }"
-		"QWidget#LodhInspector:hover { border-color: #636976; }"
+	// PBRMaterialEditorQt's design tokens, by their skin names (skinVars in nifskope_ui.cpp),
+	// so the inspector follows the Light theme like the main stylesheet
+	setStyleSheet( lodhSkinSheet( QStringLiteral(
+		"QWidget#LodhInspector { background: ${bgPanel}; border: 1px solid ${borderPanel}; border-radius: 6px; color: ${text}; font-family: \"Segoe UI\"; font-size: 9pt; }"
+		"QWidget#LodhInspector:hover { border-color: ${borderHover}; }"
 		"QWidget#LodhInspector QScrollArea { border: none; background: transparent; }"
 		"QWidget#LodhInspector QWidget#ScrollBody { background: transparent; }"
-		"QWidget#LodhInspector QFrame#Card { background: #282a2e; border: 1px solid #44474e; border-radius: 3px; }"
-		"QWidget#LodhInspector QLabel { background: transparent; color: #e6e8eb; }"
-		"QWidget#LodhInspector QLabel#SectionTitle { color: #f0a54a; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid #44474e; }"
-		"QWidget#LodhInspector QLabel#Muted { color: #aeb3ba; }"
-		"QWidget#LodhInspector QLabel#PathBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: #274b3a; color: #a9e4c5; }"
-		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"warn\"] { background: #5b4524; color: #ffc56a; }"
-		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"err\"] { background: #6a2d31; color: #ffd4d6; }"
-		"QWidget#LodhInspector QLabel#VersionBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: #3a3d42; color: #d6a355; }"
-		"QWidget#LodhInspector QPushButton { background: #3a3d42; border: 1px solid #50545a; border-radius: 2px; min-height: 23px; padding: 1px 8px; color: #e6e8eb; }"
-		"QWidget#LodhInspector QPushButton:hover { background: #484c52; }"
-		"QWidget#LodhInspector QPushButton:pressed { background: #355f86; }"
-		"QWidget#LodhInspector QTreeWidget { background: #232529; alternate-background-color: #282a2e; color: #e6e8eb; border: 1px solid #44474e; border-radius: 2px; outline: none; }"
+		"QWidget#LodhInspector QFrame#Card { background: ${bgCard}; border: 1px solid ${borderCard}; border-radius: 3px; }"
+		"QWidget#LodhInspector QLabel { background: transparent; color: ${text}; }"
+		"QWidget#LodhInspector QLabel#SectionTitle { color: ${accent}; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid ${borderCard}; }"
+		"QWidget#LodhInspector QLabel#Muted { color: ${textMuted}; }"
+		"QWidget#LodhInspector QLabel#PathBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: ${badgeOkBg}; color: ${badgeOkText}; }"
+		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"warn\"] { background: ${badgeWarnBg}; color: ${badgeWarnText}; }"
+		"QWidget#LodhInspector QLabel#PathBadge[badgeKind=\"err\"] { background: ${badgeErrBg}; color: ${badgeErrText}; }"
+		"QWidget#LodhInspector QLabel#VersionBadge { font-size: 8pt; font-weight: 600; padding: 2px 6px; border-radius: 2px; background: ${bgBtn}; color: ${badgeVersion}; }"
+		"QWidget#LodhInspector QPushButton { background: ${bgBtn}; border: 1px solid ${borderBtn}; border-radius: 2px; min-height: 23px; padding: 1px 8px; color: ${text}; }"
+		"QWidget#LodhInspector QPushButton:hover { background: ${bgBtnHover}; }"
+		"QWidget#LodhInspector QPushButton:pressed { background: ${bgBtnDown}; }"
+		"QWidget#LodhInspector QTreeWidget { background: ${bgCombo}; alternate-background-color: ${bgCard}; color: ${text}; border: 1px solid ${borderCard}; border-radius: 2px; outline: none; }"
 		"QWidget#LodhInspector QTreeWidget::item { min-height: 22px; }"
-		"QWidget#LodhInspector QTreeWidget::item:selected { background: #3d6f9f; color: #ffffff; }"
-		"QWidget#LodhInspector QHeaderView::section { background: #2c2f33; color: #aeb3ba; border: none; border-right: 1px solid #3a3d42; border-bottom: 1px solid #3a3d42; padding: 3px 6px; }"
-	) );
+		"QWidget#LodhInspector QTreeWidget::item:selected { background: ${bgActive}; color: #ffffff; }"
+		"QWidget#LodhInspector QHeaderView::section { background: ${bgHeader}; color: ${textMuted}; border: none; border-right: 1px solid ${borderDim}; border-bottom: 1px solid ${borderDim}; padding: 3px 6px; }"
+	) ) );
 
 	auto * outer = new QVBoxLayout( this );
 	outer->setContentsMargins( 0, 0, 0, 0 );

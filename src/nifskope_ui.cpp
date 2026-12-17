@@ -793,6 +793,14 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "focus",        "#5d92c5", "#3d78ae" },
 	{ "scroll",       "#62666c", "#b0b0b0" },  // scrollbar handle
 	{ "scrollHover",  "#777c83", "#909090" },
+	// ProximityScrollBarController (src/ui/proximityscrollbar.cpp) paints every QScrollBar itself;
+	// dark values are PBRMaterialEditorQt's literals, so the Light theme no longer gets a black channel.
+	{ "scrollChannel",       "#1f2125", "#e2e4e7" },  // recessed track channel
+	{ "scrollChannelBorder", "#363940", "#cdd1d6" },
+	{ "scrollThumbIdle",     "#585c64", "#b0b4ba" },  // thumb, cursor far away (drawn at alpha 185)
+	{ "scrollThumbNear",     "#767b84", "#969ba2" },  // thumb, cursor close (alpha 240)
+	{ "scrollThumbHover",    "#8e949e", "#80868e" },
+	{ "scrollThumbDown",     "#a6acb6", "#6a7078" },
 	{ "text",         "#e6e8eb", "#202020" },
 	{ "textMuted",    "#aeb3ba", "#5a5f66" },
 	{ "textBright",   "#f2f3f5", "#000000" },

@@ -31,6 +31,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ***** END LICENCE BLOCK *****/
 
 #include "colorwheel.h"
+#include "wwskin.h"
 #include "ui/widgets/wwnumberfield.h"
 
 #include "spellbook.h"
@@ -78,20 +79,45 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace
 {
+//! The picker's own sheet, from the skin table: it used Blender's #383838 greys,
+//! which sat a shade off every other WW panel and ignored the Light theme.
+QString colorPickerSheet( bool dialog )
+{
+	QString sheet;
+	if ( dialog )
+		sheet += QStringLiteral( "QDialog { background: %1; color: %2; }" )
+			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "text" ) );
+	sheet += QStringLiteral(
+		"QLabel { color: %1; }"
+		"QLineEdit { background: %2; border: 1px solid %3; border-radius: 3px;"
+		" color: %4; padding: 3px 6px; selection-background-color: %5; }"
+		"QPushButton, QToolButton { background: %6; border: 1px solid %7; border-radius: 3px;"
+		" color: %1; padding: 4px 9px; }"
+		"QPushButton:hover, QToolButton:hover { background: %8; border-color: %9; }" )
+		.arg( wwSkinColor( "text" ), wwSkinColor( "bgInput" ), wwSkinColor( "border" ),
+		      wwSkinColor( "textBright" ), wwSkinColor( "bgComboOn" ), wwSkinColor( "bgBtn" ),
+		      wwSkinColor( "borderBtn" ), wwSkinColor( "bgBtnHover" ), wwSkinColor( "borderHover" ) );
+	sheet += QStringLiteral( "QPushButton:pressed, QToolButton:pressed { background: %1; }" )
+		.arg( wwSkinColor( "bgToolDown" ) );
+	return sheet;
+}
+
 QString colorChipStyle( const QColor & color )
 {
-	return QStringLiteral( "QPushButton { background: %1; border: 1px solid #777; border-radius: 2px; }"
-		"QPushButton:hover { border: 2px solid white; }" ).arg( color.name( QColor::HexArgb ) );
+	return QStringLiteral( "QPushButton { background: %1; border: 1px solid %2; border-radius: 2px; }"
+		"QPushButton:hover { border: 2px solid %3; }" )
+		.arg( color.name( QColor::HexArgb ), wwSkinColor( "borderHover" ), wwSkinColor( "textBright" ) );
 }
 
 QString colorSliderStyle( const QString & stops )
 {
 	return QStringLiteral(
-		"QSlider::groove:horizontal { height: 8px; border: 1px solid #303030; border-radius: 4px;"
+		"QSlider::groove:horizontal { height: 8px; border: 1px solid %2; border-radius: 4px;"
 		" background: qlineargradient(x1:0, y1:0, x2:1, y2:0, %1); }"
 		"QSlider::handle:horizontal { width: 10px; margin: -4px 0; border: 1px solid #d8d8d8;"
 		" border-radius: 5px; background: #f0f0f0; }"
-		"QSlider::handle:horizontal:hover { border-color: white; background: white; }" ).arg( stops );
+		"QSlider::handle:horizontal:hover { border-color: white; background: white; }" )
+		.arg( stops, wwSkinColor( "borderStrong" ) );
 }
 
 QString twoColorStops( const QColor & first, const QColor & last )
@@ -650,14 +676,7 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 	currentColor( color ), alphaEnabled( alpha )
 {
 	setMinimumWidth( 650 );
-	setStyleSheet( QStringLiteral(
-		"QLabel { color: #dddddd; }"
-		"QLineEdit { background: #545454; border: 1px solid #303030; border-radius: 3px;"
-		" color: #eeeeee; padding: 3px 6px; selection-background-color: #4772b3; }"
-		"QPushButton, QToolButton { background: #454545; border: 1px solid #606060; border-radius: 3px;"
-		" color: #e2e2e2; padding: 4px 9px; }"
-		"QPushButton:hover, QToolButton:hover { background: #525252; border-color: #777777; }"
-		"QPushButton:pressed, QToolButton:pressed { background: #303030; }" ) );
+	setStyleSheet( colorPickerSheet( false ) );
 	QVBoxLayout * outer = new QVBoxLayout( this );
 	outer->setContentsMargins( 0, 0, 0, 0 );
 	outer->setSpacing( 8 );
@@ -679,7 +698,7 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 		column->addWidget( chip, 0, Qt::AlignHCenter );
 		QLabel * caption = new QLabel( label, this );
 		caption->setAlignment( Qt::AlignHCenter );
-		caption->setStyleSheet( QStringLiteral( "color: #bdbdbd;" ) );
+		caption->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 		column->addWidget( caption );
 		previews->addLayout( column );
 	};
@@ -781,12 +800,12 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 		heading->setStyleSheet( QStringLiteral( "font-weight: 600;" ) );
 		row->addWidget( heading );
 		QLabel * detail = new QLabel( note, this );
-		detail->setStyleSheet( QStringLiteral( "color: #ababab;" ) );
+		detail->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 		row->addWidget( detail, 0, Qt::AlignRight );
 		values->addLayout( row );
 		QFrame * line = new QFrame( this );
 		line->setFrameShape( QFrame::HLine );
-		line->setStyleSheet( QStringLiteral( "color: #555555;" ) );
+		line->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "borderDim" ) ) );
 		values->addWidget( line );
 	};
 	auto addValueRow = [this, values]( const QString & label,
@@ -836,7 +855,7 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 	customLabel->setStyleSheet( QStringLiteral( "font-weight: 600;" ) );
 	customTitle->addWidget( customLabel );
 	QLabel * customHint = new QLabel( tr( "Click Add to save" ), this );
-	customHint->setStyleSheet( QStringLiteral( "color: #ababab;" ) );
+	customHint->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 	customTitle->addWidget( customHint, 0, Qt::AlignRight );
 	values->addLayout( customTitle );
 	QGridLayout * customGrid = new QGridLayout;
@@ -1003,7 +1022,7 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 	applyColor( currentColor, true );
 	QLabel * interactionHint = new QLabel(
 		tr( "Drag a slider or numeric field; hold Shift for fine control" ), this );
-	interactionHint->setStyleSheet( QStringLiteral( "color: #ababab;" ) );
+	interactionHint->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 	outer->addWidget( interactionHint );
 }
 
@@ -1028,15 +1047,7 @@ QColor ColorWheel::choose( const QColor & c, bool alphaEnable, QWidget * parent 
 	QDialog dlg( parent );
 	dlg.setWindowTitle( tr( "Choose a Color" ) );
 	dlg.setMinimumSize( 680, 445 );
-	dlg.setStyleSheet( QStringLiteral(
-		"QDialog { background: #383838; color: #dddddd; }"
-		"QLabel { color: #dddddd; }"
-		"QLineEdit { background: #545454; border: 1px solid #303030; border-radius: 3px;"
-		" color: #eeeeee; padding: 3px 6px; selection-background-color: #4772b3; }"
-		"QPushButton, QToolButton { background: #454545; border: 1px solid #606060; border-radius: 3px;"
-		" color: #e2e2e2; padding: 4px 9px; }"
-		"QPushButton:hover, QToolButton:hover { background: #525252; border-color: #777777; }"
-		"QPushButton:pressed, QToolButton:pressed { background: #303030; }" ) );
+	dlg.setStyleSheet( colorPickerSheet( true ) );
 	QVBoxLayout * outer = new QVBoxLayout( &dlg );
 	outer->setContentsMargins( 12, 12, 12, 10 );
 	outer->setSpacing( 10 );
@@ -1058,7 +1069,7 @@ QColor ColorWheel::choose( const QColor & c, bool alphaEnable, QWidget * parent 
 		column->addWidget( chip, 0, Qt::AlignHCenter );
 		QLabel * caption = new QLabel( label, &dlg );
 		caption->setAlignment( Qt::AlignHCenter );
-		caption->setStyleSheet( QStringLiteral( "color: #bdbdbd;" ) );
+		caption->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 		column->addWidget( caption );
 		previews->addLayout( column );
 	};
@@ -1158,12 +1169,12 @@ QColor ColorWheel::choose( const QColor & c, bool alphaEnable, QWidget * parent 
 		heading->setStyleSheet( QStringLiteral( "font-weight: 600;" ) );
 		row->addWidget( heading );
 		QLabel * detail = new QLabel( note, &dlg );
-		detail->setStyleSheet( QStringLiteral( "color: #ababab;" ) );
+		detail->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 		row->addWidget( detail, 0, Qt::AlignRight );
 		values->addLayout( row );
 		QFrame * line = new QFrame( &dlg );
 		line->setFrameShape( QFrame::HLine );
-		line->setStyleSheet( QStringLiteral( "color: #555555;" ) );
+		line->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "borderDim" ) ) );
 		values->addWidget( line );
 	};
 	auto addValueRow = [&dlg, values]( const QString & label, QSlider * slider, QSpinBox * spin ) {
@@ -1212,7 +1223,7 @@ QColor ColorWheel::choose( const QColor & c, bool alphaEnable, QWidget * parent 
 	customLabel->setStyleSheet( QStringLiteral( "font-weight: 600;" ) );
 	customTitle->addWidget( customLabel );
 	QLabel * customHint = new QLabel( tr( "Click Add to save" ), &dlg );
-	customHint->setStyleSheet( QStringLiteral( "color: #ababab;" ) );
+	customHint->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 	customTitle->addWidget( customHint, 0, Qt::AlignRight );
 	values->addLayout( customTitle );
 	QGridLayout * customGrid = new QGridLayout;
@@ -1355,7 +1366,7 @@ QColor ColorWheel::choose( const QColor & c, bool alphaEnable, QWidget * parent 
 	setCurrent( current, true );
 	QHBoxLayout * footer = new QHBoxLayout;
 	QLabel * interactionHint = new QLabel( tr( "Drag a slider or numeric field; hold Shift for fine control" ), &dlg );
-	interactionHint->setStyleSheet( QStringLiteral( "color: #ababab;" ) );
+	interactionHint->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 	footer->addWidget( interactionHint, 1 );
 	QDialogButtonBox * buttons = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg );
 	footer->addWidget( buttons );

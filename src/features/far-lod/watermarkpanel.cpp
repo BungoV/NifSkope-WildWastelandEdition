@@ -14,7 +14,7 @@ BSD License - see nifskope.h
 
 #include <QApplication>
 #include <QCheckBox>
-#include <QColorDialog>
+#include "ui/widgets/colorwheel.h"
 #include <QComboBox>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
@@ -624,7 +624,7 @@ public:
 			refreshSummary();
 		} );
 		connect( dyeColourButton, &QPushButton::clicked, this, [this]() {
-			const QColor c = QColorDialog::getColor( dyePick, this, tr( "Dye colour" ) );
+			const QColor c = ColorWheel::choose( dyePick, false, this );
 			if ( c.isValid() )
 				dyePick = c;
 		} );
@@ -641,8 +641,10 @@ public:
 			refreshSummary();
 		} );
 		connect( colourButton, &QPushButton::clicked, this, [this]() {
-			const QColor c = QColorDialog::getColor( pick, this, tr( "Body colour" ) );
-			if ( !c.isValid() )
+			// the app's own picker (ColorWheel), like every other colour field; on Cancel it
+			// returns the colour it was given, so an unchanged pick is not an edit
+			const QColor c = ColorWheel::choose( pick, false, this );
+			if ( !c.isValid() || c == pick )
 				return;
 			pick = c;
 			colourCheck->setChecked( true );

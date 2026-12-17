@@ -16,7 +16,7 @@
 
 #include <QButtonGroup>
 #include <QCheckBox>
-#include <QColorDialog>
+#include "ui/widgets/colorwheel.h"
 #include <QComboBox>
 #include <QFileDialog>
 #include <QGridLayout>
@@ -686,9 +686,9 @@ class spTextureLayout final : public Spell
 		QString bc1 = "background-color: ";
 		wireColor->setStyleSheet( bc1 + colorARGB1 );
 
-		QColorDialog * colorDlg = new QColorDialog;
+		// ColorWheel, the app's own picker (with alpha); it was a QColorDialog leaked per run
 		QObject::connect( wireColor, &QPushButton::clicked, [&]() {
-			QColor c = colorDlg->getColor( wireColor->text(), nullptr, "Wire Color", QColorDialog::ShowAlphaChannel );
+			QColor c = ColorWheel::choose( QColor( wireColor->text() ), true, &dlg );
 
 			if ( c.isValid() ) {
 				colorARGB1 = c.name( QColor::NameFormat::HexArgb );
@@ -703,7 +703,7 @@ class spTextureLayout final : public Spell
 		fillColor->setStyleSheet( bc2 + colorARGB2 );
 
 		QObject::connect( fillColor, &QPushButton::clicked, [&]() {
-			QColor c = colorDlg->getColor( fillColor->text(), nullptr, "Fill Color", QColorDialog::ShowAlphaChannel );
+			QColor c = ColorWheel::choose( QColor( fillColor->text() ), true, &dlg );
 
 			if ( c.isValid() ) {
 				colorARGB2 = c.name( QColor::NameFormat::HexArgb );
