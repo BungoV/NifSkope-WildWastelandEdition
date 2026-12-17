@@ -10715,13 +10715,13 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					posF.data(), nv, sizeof( float ) * 3,
 					nrmF.data(), sizeof( float ) * 3, attrWeights, 3, nullptr,
 					targetIdx, targetErr, meshopt_SimplifyLockBorder, nullptr );
-				// If LockBorder froze open seams on multi-piece props well above the 1080p budget, relax border lock cleanly
+				// If LockBorder froze open seams on multi-piece props well above the 1080p budget, relax border lock gently
 				if ( outCnt > targetIdx * 2 && outCnt > 192 ) {
 					std::vector<unsigned int> simp2( origIdx );
 					const size_t outCnt2 = meshopt_simplifyWithAttributes( simp2.data(), rawIdx.data(), origIdx,
 						posF.data(), nv, sizeof( float ) * 3,
 						nrmF.data(), sizeof( float ) * 3, attrWeights, 3, nullptr,
-						targetIdx, std::min( 0.15f, targetErr * 1.25f ), 0U, nullptr );
+						targetIdx, std::min( 0.05f, targetErr * 1.15f ), 0U, nullptr );
 					if ( outCnt2 >= 36 && ( outCnt2 % 3 ) == 0 && outCnt2 < outCnt ) {
 						simpIdx.swap( simp2 );
 						outCnt = outCnt2;

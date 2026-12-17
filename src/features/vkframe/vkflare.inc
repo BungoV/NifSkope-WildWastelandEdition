@@ -154,7 +154,8 @@ bool flPipe( std::string & why )
 	VkPipelineDepthStencilStateCreateInfo ds { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 	VkPipelineColorBlendAttachmentState cb {};
 	cb.blendEnable = VK_TRUE;
-	cb.srcColorBlendFactor = cb.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+	cb.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;	// Wave 264: Screen blend prevents daytime sun glare from clipping the whole sky to white
+	cb.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
 	cb.srcAlphaBlendFactor = cb.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 	cb.colorBlendOp = cb.alphaBlendOp = VK_BLEND_OP_ADD;
 	cb.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;

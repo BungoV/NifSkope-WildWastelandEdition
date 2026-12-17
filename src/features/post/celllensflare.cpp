@@ -236,7 +236,12 @@ int wwCellLensFlareDraw( Scene * scene )
 		if ( !( clip[3] > 1e-6f ) )
 			continue;
 		Pick p { l.byteColor, &lt.value(), d, alpha, ang, { clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3] }, -pv[2] };
-		if ( std::abs( p.ndc[0] ) > 1.0f || std::abs( p.ndc[1] ) > 1.0f )
+		const float edge = std::max( std::abs( p.ndc[0] ), std::abs( p.ndc[1] ) );
+		if ( edge > 1.12f )
+			continue;
+		const float et = std::clamp( ( 1.12f - edge ) / 0.28f, 0.0f, 1.0f );
+		p.alpha *= et * et * ( 3.0f - 2.0f * et );
+		if ( !( p.alpha > 0.0f ) )
 			continue;
 		picks.push_back( p );
 	}
@@ -260,10 +265,15 @@ int wwCellLensFlareDraw( Scene * scene )
 		for ( int i = 0; i < 4; i++ )
 			clip[i] = pm[0][i] * pv[0] + pm[1][i] * pv[1] + pm[2][i] * pv[2];
 		if ( sunDir[2] > 0.0f && ang > 0.0f && clip[3] > 1e-6f ) {
-			Pick p { sunTint, sunLens, 0.0f, 1.0f, ang, { clip[0] / clip[3], clip[1] / clip[3], 1.0f }, 1e30f };
-			if ( std::abs( p.ndc[0] ) <= 1.0f && std::abs( p.ndc[1] ) <= 1.0f ) {
-				picks.push_back( p );
-				s.sunShown = true;
+			Pick p { sunTint, sunLens, 0.0f, 0.5f, ang, { clip[0] / clip[3], clip[1] / clip[3], 1.0f }, 1e30f };
+			const float edge = std::max( std::abs( p.ndc[0] ), std::abs( p.ndc[1] ) );
+			if ( edge <= 1.12f ) {
+				const float et = std::clamp( ( 1.12f - edge ) / 0.32f, 0.0f, 1.0f );
+				p.alpha *= et * et * ( 3.0f - 2.0f * et );
+				if ( p.alpha > 0.0f ) {
+					picks.push_back( p );
+					s.sunShown = true;
+				}
 			}
 		}
 	}
@@ -337,12 +347,12 @@ int wwCellLensFlareDraw( Scene * scene )
 			if ( !bytes.isEmpty() && WwPrecip::ddsParse( reinterpret_cast<const unsigned char *>( bytes.constData() ), size_t( bytes.size() ), info ) ) {
 				std::uint32_t vkFmt = 0;
 				switch ( info.dxgi ) {
-				case 71: vkFmt = 133u; break;
-				case 72: vkFmt = 134u; break;
-				case 77: vkFmt = 137u; break;
-				case 78: vkFmt = 138u; break;
-				case 98: vkFmt = 145u; break;
-				case 99: vkFmt = 146u; break;
+				case 71:
+				case 72: vkFmt = 134u; break; // BC1_RGBA_SRGB: decode sRGB halo falloff to linear
+				case 77:
+				case 78: vkFmt = 138u; break; // BC3_SRGB
+				case 98:
+				case 99: vkFmt = 146u; break; // BC7_SRGB
 				default: break;
 				}
 				if ( vkFmt ) {

@@ -4779,7 +4779,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	auto isNearExcludedName = []( const QString & s ) -> bool {
 		if ( s.isEmpty() )
 			return false;
-		const QString lo = s.toLower();
+		QString lo = s.toLower();
+		lo.replace( QChar( '/' ), QChar( '\\' ) );
 		return lo.contains( QLatin1String( "editormarker" ) )
 			|| lo.contains( QLatin1String( "occluder" ) )
 			|| lo.contains( QLatin1String( "previs" ) )
@@ -4794,7 +4795,16 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "fxcloud" ) )
 			|| lo.contains( QLatin1String( "lightbeam" ) )
 			|| lo.contains( QLatin1String( "godray" ) )
-			|| lo.contains( QLatin1String( "volume" ) );
+			|| lo.contains( QLatin1String( "volume" ) )
+			// Wave 264: exclude water-surface scum/debris/foam/oil-slick decals so they never bake as opaque jagged sheets on water
+			|| lo.contains( QLatin1String( "\\water\\" ) )
+			|| lo.startsWith( QLatin1String( "water\\" ) )
+			|| lo.contains( QLatin1String( "marshscum" ) )
+			|| lo.contains( QLatin1String( "waterscum" ) )
+			|| lo.contains( QLatin1String( "waterdebris" ) )
+			|| lo.contains( QLatin1String( "waterfoam" ) )
+			|| lo.contains( QLatin1String( "oilslick" ) )
+			|| lo.contains( QLatin1String( "rubble_flat_trash" ) );
 	};
 	// Wave 128: architectural openings (windows, doors, shutters, portico trim) have ~80-130u radius
 	// and must never be culled by the 192u scatter-clutter floor at LOD4/LOD8/LOD16!
@@ -4856,6 +4866,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| ( s.nearFacts.effectShader && !effectAllowed )
 			|| s.nearFacts.waterShader
 			|| ( s.nearFacts.decal && !shapeIsOpening )
+			|| ( s.matAlphaBlend && !shapeIsOpening )
 			|| isNearExcludedName( s.nearFacts.name );
 	};
 	// Wave 116: exclude flat ground-bridging meshes (sidewalks/curbs/plazas) at LOD8+ so they never
@@ -4938,6 +4949,19 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			|| lo.contains( QLatin1String( "\\cliffs\\" ) ) || lo.startsWith( QLatin1String( "landscape\\cliffs\\" ) )
 			|| lo.contains( QLatin1String( "\\rubble\\" ) ) )
 			return QStringLiteral( "rock" );
+		// Wave 264: Large watercraft (tugboats, fishing boats, barges, ships) under SetDressing\Boats\
+		// are solid architectural hulls that must go through watertight SurfaceNets ("arch"), not open-border
+		// hero-prop meshopt_simplify (which collapses single-sided hull plates into jagged shards).
+		if ( lo.contains( QLatin1String( "boattug" ) )
+			|| lo.contains( QLatin1String( "boatfishing" ) )
+			|| lo.contains( QLatin1String( "tugboat" ) )
+			|| lo.contains( QLatin1String( "barge_" ) )
+			|| lo.contains( QLatin1String( "submarine" ) )
+			|| lo.contains( QLatin1String( "freighter" ) )
+			|| lo.contains( QLatin1String( "tanker" ) )
+			|| lo.contains( QLatin1String( "prydwen" ) )
+			|| lo.contains( QLatin1String( "airship" ) ) )
+			return QStringLiteral( "arch" );
 		if ( lo.contains( QLatin1String( "\\setdressing\\" ) ) || lo.startsWith( QLatin1String( "setdressing\\" ) )
 			|| lo.contains( QLatin1String( "\\props\\" ) ) || lo.startsWith( QLatin1String( "props\\" ) )
 			|| lo.contains( QLatin1String( "\\furniture\\" ) ) || lo.startsWith( QLatin1String( "furniture\\" ) )
@@ -5411,9 +5435,29 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		bool isSlenderBakeOnly = false;
 		if ( usedNearFallback ) {
 			const bool isStructuralKit = !isLod32 && isArchStructuralKit( base.model );
+			// Wave 264: Geometric structural-panel test (no hardcoded asset/kit names): any non-prop/non-rock
+			// architectural piece whose largest 2D bounding-box face is >= a 1x1 modular slab/panel
+			// (e.g. 256x256 = 65536 u^2, rad=181u < 192u LOD8 floor) is a real wall/roof/floor panel, not clutter.
+			bool isArchPanel = false;
+			if ( !isLod32 && localMax[0] >= localMin[0] && std::isfinite( r.scale ) && r.scale > 0.0f
+				&& classifyHlodCategory( base.model ) == QLatin1String( "arch" ) )
+			{
+				float pe[3] = {
+					( localMax[0] - localMin[0] ) * r.scale,
+					( localMax[1] - localMin[1] ) * r.scale,
+					( localMax[2] - localMin[2] ) * r.scale
+				};
+				if ( pe[0] > pe[1] ) std::swap( pe[0], pe[1] );
+				if ( pe[1] > pe[2] ) std::swap( pe[1], pe[2] );
+				if ( pe[0] > pe[1] ) std::swap( pe[0], pe[1] );
+				const float maxFaceArea = pe[1] * pe[2];
+				const float minPanelArea = ( dim >= 16 ) ? 49152.0f : 24576.0f; // >= ~256x192 at LOD16, >= ~192x128 at LOD8
+				if ( maxFaceArea >= minPanelArea )
+					isArchPanel = true;
+			}
 			const float openingMinRad = ( dim >= 32 ) ? 192.0f : ( dim >= 16 ) ? 96.0f : ( dim >= 8 ) ? 48.0f : 24.0f;
 			const float effectiveMinRad = usedNearTreeLod4 ? ( nearMinRadForDim * 0.5f )
-				: ( isOpening || isStructuralKit ) ? std::min( nearMinRadForDim, openingMinRad ) : nearMinRadForDim;
+				: ( isOpening || isStructuralKit || isArchPanel ) ? std::min( nearMinRadForDim, openingMinRad ) : nearMinRadForDim;
 			const bool scaleOk = std::isfinite( r.scale ) && r.scale > 0.0f;
 			const bool radOk = std::isfinite( localMaxDist ) && std::isfinite( effectiveMinRad )
 				&& effectiveMinRad >= 0.0f;
@@ -5448,6 +5492,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					|| mlSl.contains( QLatin1String( "corner" ) )
 					|| mlSl.contains( QLatin1String( "brickcor" ) )
 					|| mlSl.contains( QLatin1String( "wall" ) )
+					|| mlSl.contains( QLatin1String( "roof" ) )
+					|| mlSl.contains( QLatin1String( "floor" ) )
 					|| mlSl.contains( QLatin1String( "trim" ) );
 				if ( !isStructuralShell ) {
 					float ex[3] = {
