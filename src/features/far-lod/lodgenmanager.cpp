@@ -46,6 +46,7 @@ BSD License - see nifskope.h
 #include <QProgressBar>
 #include <QStyle>
 #include <QPushButton>
+#include <QSlider>
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -481,8 +482,83 @@ public:
 						field->setSizePolicy( QSizePolicy::Ignored, field->sizePolicy().verticalPolicy() );
 					}
 				}
+				QWidget * placed = field;
+				if ( auto * sb = qobject_cast<QSpinBox *>( field ) ) {
+					sb->setButtonSymbols( QAbstractSpinBox::NoButtons );
+					sb->setAlignment( Qt::AlignRight );
+					sb->setFixedWidth( 60 );
+					auto * host = new QWidget( parent );
+					auto * hl = new QHBoxLayout( host );
+					hl->setContentsMargins( 0, 0, 0, 0 );
+					hl->setSpacing( 6 );
+					auto * sl = new QSlider( Qt::Horizontal, host );
+					sl->setRange( sb->minimum(), sb->maximum() );
+					sl->setSingleStep( qMax( 1, sb->singleStep() ) );
+					sl->setValue( sb->value() );
+					sl->setToolTip( sb->toolTip() );
+					sl->setEnabled( sb->isEnabled() );
+					QObject::connect( sl, &QSlider::valueChanged, sb, &QSpinBox::setValue );
+					QObject::connect( sb, qOverload<int>( &QSpinBox::valueChanged ), sl, &QSlider::setValue );
+					class SyncEnableFilter final : public QObject {
+					public:
+						QPointer<QWidget> dst;
+						SyncEnableFilter( QWidget * src, QWidget * d ) : QObject( src ), dst( d ) {}
+						bool eventFilter( QObject * o, QEvent * ev ) override {
+							if ( ev->type() == QEvent::EnabledChange && dst && o->isWidgetType() )
+								dst->setEnabled( static_cast<QWidget *>( o )->isEnabled() );
+							return false;
+						}
+					};
+					sb->installEventFilter( new SyncEnableFilter( sb, sl ) );
+					hl->addWidget( sl, 1 );
+					hl->addWidget( sb, 0 );
+					placed = host;
+				} else if ( auto * dsb = qobject_cast<QDoubleSpinBox *>( field ) ) {
+					dsb->setButtonSymbols( QAbstractSpinBox::NoButtons );
+					dsb->setAlignment( Qt::AlignRight );
+					dsb->setFixedWidth( 60 );
+					auto * host = new QWidget( parent );
+					auto * hl = new QHBoxLayout( host );
+					hl->setContentsMargins( 0, 0, 0, 0 );
+					hl->setSpacing( 6 );
+					auto * sl = new QSlider( Qt::Horizontal, host );
+					const double step = dsb->singleStep() > 0.0 ? dsb->singleStep() : 0.01;
+					const double span = dsb->maximum() - dsb->minimum();
+					const int steps = qBound( 1, int( qRound( span / step ) ), 10000 );
+					sl->setRange( 0, steps );
+					const auto toSl = [dsb, steps]( double v ) {
+						const double s = dsb->maximum() - dsb->minimum();
+						return s > 0.0 ? qBound( 0, int( qRound( ( v - dsb->minimum() ) * steps / s ) ), steps ) : 0;
+					};
+					sl->setValue( toSl( dsb->value() ) );
+					sl->setToolTip( dsb->toolTip() );
+					sl->setEnabled( dsb->isEnabled() );
+					QObject::connect( sl, &QSlider::valueChanged, dsb, [dsb, steps]( int iv ) {
+						const double v = dsb->minimum() + ( dsb->maximum() - dsb->minimum() ) * double( iv ) / double( steps );
+						if ( qAbs( dsb->value() - v ) > 1e-6 )
+							dsb->setValue( v );
+					} );
+					QObject::connect( dsb, qOverload<double>( &QDoubleSpinBox::valueChanged ), sl, [sl, toSl]( double v ) {
+						QSignalBlocker blk( sl );
+						sl->setValue( toSl( v ) );
+					} );
+					class SyncEnableFilterD final : public QObject {
+					public:
+						QPointer<QWidget> dst;
+						SyncEnableFilterD( QWidget * src, QWidget * d ) : QObject( src ), dst( d ) {}
+						bool eventFilter( QObject * o, QEvent * ev ) override {
+							if ( ev->type() == QEvent::EnabledChange && dst && o->isWidgetType() )
+								dst->setEnabled( static_cast<QWidget *>( o )->isEnabled() );
+							return false;
+						}
+					};
+					dsb->installEventFilter( new SyncEnableFilterD( dsb, sl ) );
+					hl->addWidget( sl, 1 );
+					hl->addWidget( dsb, 0 );
+					placed = host;
+				}
 				g->addWidget( l, row, 0, align );
-				g->addWidget( field, row++, 1 );
+				g->addWidget( placed, row++, 1 );
 				return l;
 			}
 			void span( QWidget * w ) { g->addWidget( w, row++, 0, 1, 2 ); }
