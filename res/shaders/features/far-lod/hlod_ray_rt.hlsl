@@ -178,7 +178,7 @@ void main( uint3 dtid : SV_DispatchThreadID )
 	const float3 Tj = Tc * cJ + Bc * sJ;
 	const float3 Bj = Bc * cJ - Tc * sJ;
 
-	const float3 rayO = Pc + Nc * 4.0;
+	const float3 rayO = Pc + Nc * 2.5;
 	const int onlyCl = ( isSharedP != 0 ) ? wantCl : -1;
 	float3 bentSum = float3( 0.0, 0.0, 0.0 );
 	float visSum = 0.0;
@@ -190,7 +190,7 @@ void main( uint3 dtid : SV_DispatchThreadID )
 		const float3 rayDir = Tj * ( r * cos( phi ) ) + Bj * ( r * sin( phi ) ) + Nc * lz;
 		float hitD = 512.0;
 		float occ = 0.0;
-		if ( traceClosestDistRt( rayO, rayDir, 2.0, 512.0, onlyCl, hitD ) ) {
+		if ( traceClosestDistRt( rayO, rayDir, 1.5, 512.0, onlyCl, hitD ) ) {
 			occ = pow( max( 0.0, 1.0 - hitD * ( 1.0 / 512.0 ) ), 1.5 );
 		}
 		const float vis = 1.0 - occ;

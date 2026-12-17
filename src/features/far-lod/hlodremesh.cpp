@@ -7604,6 +7604,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 			qint64 localLightMs = 0, localBentNs = 0;
 			struct SubSample {
 				float r, g, bl, a, nx, ny, nz, tokNx, tokNy, tokNz, spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma;
+				float hpPx, hpPy, hpPz, hpNx, hpNy, hpNz;
 				quint8 macroCls = 0;
 				bool ok = false;
 			};
@@ -7739,7 +7740,12 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 				}
 				const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
 				const quint8 subMacroCls = ( st.category == 1 ) ? 3U : ( ( metal >= 0.40f ) ? 2U : sm.macroClass );
-				outSub = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma, subMacroCls, true };
+				const Vector3 hpP = st.p[0] * hw0 + st.p[1] * hU + st.p[2] * hV;
+				Vector3 hpN = st.n[0] * hw0 + st.n[1] * hU + st.n[2] * hV;
+				if ( hpN.length() > 1e-6f ) hpN.normalize(); else hpN = shN;
+				if ( Vector3::dotproduct( hpN, shN ) < 0.0f ) hpN = -hpN;
+				outSub = { r, g, bl, alpha, outBx, outTy, outNz, srcN[0], srcN[1], srcN[2], spec, rough, ao, metal, specW, er, eg, eb, rr, rg, rb, luma,
+					hpP[0], hpP[1], hpP[2], hpN[0], hpN[1], hpN[2], subMacroCls, true };
 			};
 			for ( size_t k = k0; k < k1; k++ ) {
 				const size_t idx = size_t( covPixels[sStart + k] );
@@ -7879,6 +7885,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					float accSpec = 0, accRough = 0, accAo = 0, accMetal = 0, accSpecW = 0;
 					float accEr = 0, accEg = 0, accEb = 0;
 					float accRr = 0, accRg = 0, accRb = 0;
+					float accHpPx = 0, accHpPy = 0, accHpPz = 0;
+					float accHpNx = 0, accHpNy = 0, accHpNz = 0;
 					// Wave 157: Material-Aware 8x SSAA (separate glossy < 0.35 vs matte >= 0.35 material accumulators)
 					int gHits = 0, mHits = 0;
 					int macroVotes[4] = { 0, 0, 0, 0 };
@@ -7899,6 +7907,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 						accAo += subs[sIdx].ao; accMetal += subs[sIdx].metal; accSpecW += subs[sIdx].specW;
 						accEr += subs[sIdx].er; accEg += subs[sIdx].eg; accEb += subs[sIdx].eb;
 						accRr += subs[sIdx].rr; accRg += subs[sIdx].rg; accRb += subs[sIdx].rb;
+						accHpPx += subs[sIdx].hpPx; accHpPy += subs[sIdx].hpPy; accHpPz += subs[sIdx].hpPz;
+						accHpNx += subs[sIdx].hpNx; accHpNy += subs[sIdx].hpNy; accHpNz += subs[sIdx].hpNz;
 						if ( subs[sIdx].rough < 0.35f ) {
 							gRough += subs[sIdx].rough; gMetal += subs[sIdx].metal; gSpecW += subs[sIdx].specW; gSpec += subs[sIdx].spec;
 							gNx += subs[sIdx].nx; gNy += subs[sIdx].ny; gNz += subs[sIdx].nz;
@@ -7969,6 +7979,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							accAo = fbSub.ao; accMetal = fbSub.metal; accSpecW = fbSub.specW;
 							accEr = fbSub.er; accEg = fbSub.eg; accEb = fbSub.eb;
 							accRr = fbSub.rr; accRg = fbSub.rg; accRb = fbSub.rb;
+							accHpPx = fbSub.hpPx; accHpPy = fbSub.hpPy; accHpPz = fbSub.hpPz;
+							accHpNx = fbSub.hpNx; accHpNy = fbSub.hpNy; accHpNz = fbSub.hpNz;
 							subHits = 1;
 							localMissFb++;
 						}
@@ -8059,13 +8071,21 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							cw1 = qBound( 0.0f, cw1, 1.0f - cw0 );
 							cw2 = std::max( 0.0f, 1.0f - cw0 - cw1 );
 						}
-						Pc = shell.pos[i0] * cw0 + shell.pos[i1] * cw1 + shell.pos[i2] * cw2;
+						// Wave 223: Marmoset-style AO ray origin on the ORIGINAL source geometry hit point (P_hp, N_hp)
+						// instead of the coarse remeshed proxy shell.pos, so rays never start inside a building wall!
+						Pc = Vector3( accHpPx * invH, accHpPy * invH, accHpPz * invH );
 						Nren = shell.nrm[i0] * cw0 + shell.nrm[i1] * cw1 + shell.nrm[i2] * cw2;
 						if ( Nren.length() > 1e-6f ) Nren.normalize(); else Nren = Vector3( 0, 0, 1 );
-						Nc = hasCageNrm
-							? ( shell.cageNrm[i0] * cw0 + shell.cageNrm[i1] * cw1 + shell.cageNrm[i2] * cw2 )
-							: Nren;
-						if ( Nc.length() > 1e-6f ) Nc.normalize(); else Nc = Nren;
+						Vector3 hpNAvg( accHpNx, accHpNy, accHpNz );
+						if ( hpNAvg.length() > 1e-6f ) {
+							hpNAvg.normalize();
+							Nc = ( Vector3::dotproduct( hpNAvg, Nren ) >= 0.0f ) ? hpNAvg : Nren;
+						} else {
+							Nc = hasCageNrm
+								? ( shell.cageNrm[i0] * cw0 + shell.cageNrm[i1] * cw1 + shell.cageNrm[i2] * cw2 )
+								: Nren;
+							if ( Nc.length() > 1e-6f ) Nc.normalize(); else Nc = Nren;
+						}
 						if ( evalBent ) {
 							// Hemisphere sampling frame around cage normal Nc
 							Bc = shell.bitan[i0] * cw0 + shell.bitan[i1] * cw1 + shell.bitan[i2] * cw2;
