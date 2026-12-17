@@ -43,6 +43,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <functional>
 
+class QBoxLayout;
+
 
 //! \file colorwheel.h ColorWheel, ColorSpinBox
 
@@ -120,7 +122,14 @@ public:
 	void setColor( const QColor & color );
 	void setColorChangedCallback( std::function<void( const QColor & )> callback );
 
+	QSize sizeHint() const override;
+
+protected:
+	void resizeEvent( QResizeEvent * event ) override;
+
 private:
+	//! Wheel/palette and value columns: side by side when wide, stacked when narrow.
+	QBoxLayout * columns = nullptr;
 	QColor originalColor;
 	QColor currentColor;
 	bool alphaEnabled = true;

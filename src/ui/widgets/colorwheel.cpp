@@ -675,12 +675,17 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 	QWidget * parent ) : QWidget( parent ), originalColor( color ),
 	currentColor( color ), alphaEnabled( alpha )
 {
-	setMinimumWidth( 650 );
+	/* NO FIXED 650 FLOOR. It was the modal chooser's width carried into the
+	 * docked panel, so the Vertex Paint dock (~440px in its workspace) scrolled
+	 * sideways with Hex, the RGB/HSV sliders and the custom colours cut off.
+	 * The two columns now stack below kStackWidth (resizeEvent) and sizeHint
+	 * still asks for the side-by-side width where there is room. */
 	setStyleSheet( colorPickerSheet( false ) );
 	QVBoxLayout * outer = new QVBoxLayout( this );
 	outer->setContentsMargins( 0, 0, 0, 0 );
 	outer->setSpacing( 8 );
-	QHBoxLayout * content = new QHBoxLayout;
+	QBoxLayout * content = new QBoxLayout( QBoxLayout::LeftToRight );
+	columns = content;
 	content->setSpacing( 22 );
 	outer->addLayout( content, 1 );
 
@@ -1024,6 +1029,46 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 		tr( "Drag a slider or numeric field; hold Shift for fine control" ), this );
 	interactionHint->setStyleSheet( QStringLiteral( "color: %1;" ).arg( wwSkinColor( "textMuted" ) ) );
 	outer->addWidget( interactionHint );
+	setMinimumWidth( qMax( content->itemAt( 0 )->minimumSize().width(),
+		content->itemAt( 1 )->minimumSize().width() ) );	// see resizeEvent
+}
+
+/*! The width both columns need side by side: their own minimums plus the gap.
+ *  Measured, not a constant, so the switch point follows fonts and DPI. */
+static int wwPickerSideBySideWidth( QBoxLayout * columns )
+{
+	if ( !columns || columns->count() < 2 )
+		return 0;
+	return columns->itemAt( 0 )->minimumSize().width() + columns->spacing()
+		+ columns->itemAt( 1 )->minimumSize().width();
+}
+
+QSize ColorPickerPanel::sizeHint() const
+{
+	QSize s = QWidget::sizeHint();
+	// a dialog or an undocked panel still opens side by side
+	s.setWidth( qMax( s.width(), qMax( 650, wwPickerSideBySideWidth( columns ) ) ) );
+	return s;
+}
+
+void ColorPickerPanel::resizeEvent( QResizeEvent * event )
+{
+	QWidget::resizeEvent( event );
+	if ( !columns )
+		return;
+	// An explicit minimum of the STACKED width: left to its layout, the panel's
+	// minimum is the side-by-side sum, a scroll area keeps it at least that
+	// wide, and it would never get narrow enough to stack.
+	const int stacked = qMax( columns->itemAt( 0 )->minimumSize().width(),
+		columns->itemAt( 1 )->minimumSize().width() );
+	if ( minimumWidth() != stacked )
+		setMinimumWidth( stacked );
+	// Stable both ways: side by side needs exactly this width, so it is chosen
+	// only when it fits, and stacking never makes the panel wider.
+	const auto want = width() >= wwPickerSideBySideWidth( columns )
+		? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom;
+	if ( columns->direction() != want )
+		columns->setDirection( want );
 }
 
 QColor ColorPickerPanel::getColor() const
