@@ -30526,6 +30526,39 @@ void NifSkope::saveUi() const
 }
 
 
+/* Wave 185: a toolbar moved into custom chrome (title bar, viewport header) keeps NO inner margin.
+ * QToolBarLayout gives itself the floating-toolbar margin (7 px under this style) whenever restoreState()
+ * replays a saved layout that does not name the toolbar -- and every state saved since these toolbars left the
+ * main window's toolbar area does not name them. The result was the Workspaces button pushed 7 px right and down
+ * (clipped by the 32 px title bar) and LOD 0 / Animation / Collision drawn with their top half cut off in the
+ * viewport header, from the second launch after any close. Re-zeroed after a style change for the same reason. */
+static void wwZeroToolBarLayoutMargin( QToolBar * tb )
+{
+	if ( !tb || !tb->layout() )
+		return;
+	tb->layout()->setContentsMargins( 0, 0, 0, 0 );
+	if ( tb->property( "wwZeroMarginHooked" ).toBool() )
+		return;
+	tb->setProperty( "wwZeroMarginHooked", true );
+	class ZeroMarginFilter final : public QObject
+	{
+	public:
+		using QObject::QObject;
+		bool eventFilter( QObject * o, QEvent * e ) override
+		{
+			if ( e->type() == QEvent::StyleChange || e->type() == QEvent::ParentChange ) {
+				QPointer<QToolBar> tb = qobject_cast<QToolBar *>( o );
+				QTimer::singleShot( 0, this, [tb]() {
+					if ( tb && tb->layout() && tb->layout()->contentsMargins() != QMargins() )
+						tb->layout()->setContentsMargins( 0, 0, 0, 0 );
+				} );
+			}
+			return false;
+		}
+	};
+	tb->installEventFilter( new ZeroMarginFilter( tb ) );
+}
+
 void NifSkope::restoreUi()
 {
 	uiRestored = true;
@@ -30942,6 +30975,7 @@ void NifSkope::restoreUi()
 				tb->setFixedHeight( 24 );
 				tb->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 				tb->setStyleSheet( inlineToolbarQss );
+				wwZeroToolBarLayoutMargin( tb );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					btn->setFixedHeight( 22 );
 					btn->setStyleSheet( titleToolBtnQss );
@@ -31084,6 +31118,7 @@ void NifSkope::restoreUi()
 			ui->tView->setFixedHeight( 18 );
 			ui->tView->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 			ui->tView->setStyleSheet( inlineToolbarQss );
+			wwZeroToolBarLayoutMargin( ui->tView );
 			const QString vpTitleBtnQss = QString( titleToolBtnQss )
 				.replace( QStringLiteral( "min-height: 22px; max-height: 22px;" ),
 				          QStringLiteral( "min-height: 18px; max-height: 18px;" ) )

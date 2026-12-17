@@ -957,6 +957,8 @@ void wwWorkspaceRestoreHarness( NifSkope * skope )
 				skope->setWorkspace( skope->cellWorkspaceIndex() );
 			} else if ( st.startsWith( QLatin1String( "ws:" ) ) ) {
 				skope->setWorkspace( st.mid( 3 ).toInt() );
+			} else if ( st == QLatin1String( "hold" ) ) {
+				// handled after the loop
 			} else if ( st == QLatin1String( "poison" ) ) {
 				if ( auto * d = skope->findChild<QDockWidget *>( QStringLiteral( "LeftColumnDock" ) ) )
 					d->hide();
@@ -977,6 +979,11 @@ void wwWorkspaceRestoreHarness( NifSkope * skope )
 			wsRestoreProbe( skope, lines, QStringLiteral( "end" ) );
 			wsRestoreWrite( reportPath, lines );
 		}
+		// "hold" (anywhere in the steps) leaves the window up in the workspace the
+		// steps chose, so a capture rig can look at it; the Workspaces button is an
+		// InstantPopup whose menu exec() blocks UI Automation, so this is the way in.
+		if ( !closed && steps.contains( QStringLiteral( "hold" ) ) )
+			return;
 		QTimer::singleShot( 0, qApp, &QCoreApplication::quit );
 	} );
 }
