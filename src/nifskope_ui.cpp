@@ -32972,11 +32972,12 @@ void NifSkope::showEvent( QShowEvent * e )
 									const int menuH = menu->height();
 									const bool alignRight = menu->property( "wwAlignRight" ).toBool();
 									const bool opensUp = ( menu->y() + menuH <= btnTop + 6 );
+									const bool isComboPop = menu->property( "wwComboPopup" ).toBool();
 									QWidget * barParent = btn->parentWidget();
 									const int barTop = qobject_cast<QToolBar *>( barParent )
 										? barParent->mapToGlobal( QPoint( 0, 0 ) ).y()
-										: ( btnTop - 3 );
-									const int upAnchorY = std::min( btnTop, barTop );
+										: ( isComboPop ? ( btnTop + 1 ) : ( btnTop - 3 ) );
+									const int upAnchorY = isComboPop ? ( btnTop + 1 ) : std::min( btnTop, barTop );
 									int wantX = alignRight ? ( btnTL.x() + btn->width() - menuW ) : btnTL.x();
 									int wantY = opensUp ? ( upAnchorY - menuH ) : ( btnBot - 1 );
 									if ( alignRight ) {

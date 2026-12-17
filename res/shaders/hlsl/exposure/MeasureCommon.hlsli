@@ -18,7 +18,9 @@ float4 F4FX_MeasurePixel( Texture2DMS<float4> frame, Texture2DMS<uint> stencil, 
 {
 	if ( p.x >= size.x || p.y >= size.y )
 		return float4( 0.0, 0.0, 0.0, -1.0 );
-	if ( ( stencil.Load( p, 0 ) & 3u ) != 1u )
+	// Wave 263: Include sky (stencil 0) alongside lit geometry (stencil 1); exclude only sRGB UI/overlays (stencil 2).
+	// Previously, looking up at pure sky dropped cover to 0 and snapped auto-exposure to a binary whiteout.
+	if ( ( stencil.Load( p, 0 ) & 3u ) == 2u )
 		return float4( 0.0, 0.0, 0.0, -1.0 );
 	float3 px = float3( 0.0, 0.0, 0.0 );
 	for ( int i = 0; i < samples; i++ ) {
