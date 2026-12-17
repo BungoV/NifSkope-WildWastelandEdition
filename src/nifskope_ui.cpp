@@ -30706,8 +30706,21 @@ void NifSkope::restoreUi()
 								continue;
 							if ( !btn->icon().isNull() && !btn->text().isEmpty() ) {
 								const Qt::ToolButtonStyle want = compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon;
-								if ( btn->toolButtonStyle() != want )
+								if ( !btn->property( "wwFullFixedW" ).isValid() && btn->minimumWidth() == btn->maximumWidth() && btn->minimumWidth() > 0 )
+									btn->setProperty( "wwFullFixedW", btn->minimumWidth() );
+								if ( btn->toolButtonStyle() != want ) {
 									btn->setToolButtonStyle( want );
+									const int fullW = btn->property( "wwFullFixedW" ).toInt();
+									if ( fullW > 0 ) {
+										if ( compact ) {
+											btn->setMinimumWidth( 0 );
+											btn->setMaximumWidth( QWIDGETSIZE_MAX );
+										} else {
+											btn->setFixedWidth( fullW );
+										}
+									}
+									btn->updateGeometry();
+								}
 							}
 						}
 					}
