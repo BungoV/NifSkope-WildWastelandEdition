@@ -26711,9 +26711,9 @@ void NifSkope::initDockWidgets()
 		populateFlatChannels();
 		connect( shadeMenu, &QMenu::aboutToShow, btnChannel, populateFlatChannels );
 		connect( chanMenu, &QMenu::aboutToShow, btnChannel, [btnChannel, chanMenu, chanPop, edtChanSearch, populateFlatChannels]() {
-			const int popW = std::max( 220, btnChannel->width() );
+			const int popW = btnChannel->width() > 60 ? btnChannel->width() : 200;
 			chanMenu->setFixedWidth( popW );
-			chanPop->setFixedWidth( std::max( 200, popW - 8 ) );
+			chanPop->setFixedWidth( std::max( 60, popW - 8 ) );
 			if ( edtChanSearch ) {
 				edtChanSearch->clear();
 				edtChanSearch->setFocus();
@@ -27173,9 +27173,9 @@ void NifSkope::initDockWidgets()
 		};
 		connect( shadeMenu, &QMenu::aboutToShow, btnWeather, populateWeathers );
 		connect( weatherMenu, &QMenu::aboutToShow, btnWeather, [btnWeather, weatherMenu, weatherPop, edtWeatherSearch, populateWeathers]() {
-			const int popW = std::max( 220, btnWeather->width() );
+			const int popW = btnWeather->width() > 60 ? btnWeather->width() : 200;
 			weatherMenu->setFixedWidth( popW );
-			weatherPop->setFixedWidth( std::max( 200, popW - 8 ) );
+			weatherPop->setFixedWidth( std::max( 60, popW - 8 ) );
 			if ( edtWeatherSearch ) {
 				edtWeatherSearch->clear();
 				edtWeatherSearch->setFocus();

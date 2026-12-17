@@ -9,7 +9,7 @@
 #include "features/vkframe/vkrtbuf.h"  // lane VKFLIGHT17: the RT / DG twins' cellRestir / cellDdgiAtlas / gi-half inputs by name
 namespace
 {
-constexpr VkDeviceSize kFcSetStride = 8192, kFcSetAt = 512, kFcPsAt = 256;  // b0 at 0; set i: its VS b31, its PS b31 at +256 (RT 3952 B)
+constexpr VkDeviceSize kFcSetStride = 8192, kFcSetAt = 1024, kFcPsAt = 256, kFcShadowAt = 512;  // b0 at 0, b2 shadow at 512; set i at 1024+
 constexpr std::uintptr_t kFcSlotKey = std::uintptr_t( 0xFCA0ull << 32 );   // + t slot (sharedTarget twins, types 0 / 1 / 2)
 constexpr std::uintptr_t kFcSheetKey = std::uintptr_t( 0xFCB0ull << 32 );  // + GL name (farTwin, the sheets)
 constexpr std::uintptr_t kFcCubeKey = std::uintptr_t( 0xFCC0ull << 32 );   // + 0 the shadow cubes, + 1 the zero cube
@@ -732,7 +732,7 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 	 * while it is 0); the names the RT module never reads (cellGi, cellGiSlots, cellRooms, cellShadow, cellAoDecal) a zero view
 	 * (RT only: DG reads them).
 	 * Twin keys of RT / DG slots sit at + 128 (the base's stay as they were). */
-	const int nTex = vi ? 52 : 29, intSlot = vi ? 45 : 6, keyOff = vi ? 128 : 0;
+	const int nTex = vi ? 52 : 30, intSlot = vi ? 45 : 6, keyOff = vi ? 128 : 0;
 	static const int kSheetBase[5] = { 16, 19, 20, 21, 28 }, kSheetRt[5] = { 47, 48, 49, 50, 28 };
 	const int * kSheetSlot = vi ? kSheetRt : kSheetBase;
 	auto isSheet = [&]( int k ) { return k == kSheetSlot[0] || k == kSheetSlot[1] || k == kSheetSlot[2] || k == kSheetSlot[3] || k == kSheetSlot[4]; };
@@ -804,6 +804,10 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 		return refuse( "the far cards' card buffers: " + w );
 	// per set: its sheets, its samplers, both stages' b31
 	std::memcpy( D.uboPtr, t.global, size_t( kFxGlobalBytes ) );
+	if ( t.hasShadow )
+		std::memcpy( D.uboPtr + kFcShadowAt, t.shadow, sizeof( t.shadow ) );
+	else
+		std::memset( D.uboPtr + kFcShadowAt, 0, sizeof( t.shadow ) );
 	std::vector<VkWriteDescriptorSet> ws;
 	std::vector<VkDescriptorImageInfo> ii;
 	std::vector<VkDescriptorBufferInfo> bi;
@@ -811,7 +815,7 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 	const std::size_t perSet = counts.binds.size() + 3;
 	ws.reserve( perSet * t.sets.size() );
 	ii.reserve( perSet * t.sets.size() );
-	bi.reserve( 3 * t.sets.size() );
+	bi.reserve( 4 * t.sets.size() );
 	bv.reserve( perSet * t.sets.size() );
 	D.counts.assign( t.sets.size(), 0 );
 	for ( std::size_t i = 0; i < t.sets.size(); i++ ) {
@@ -863,6 +867,8 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 			if ( s.kind == 0 ) {
 				if ( s.binding == 31 )
 					ubo( 31, at + kFcPsAt, VkDeviceSize( psBytes ) );
+				else if ( s.binding == 2 )
+					ubo( 2, kFcShadowAt, VkDeviceSize( sizeof( t.shadow ) ) );
 				else if ( s.binding != 0 )
 					return breakOff( "the far cards' pixel stage has a uniform block at binding " + std::to_string( s.binding ) );
 				continue;

@@ -149,6 +149,23 @@ int wwFogTerrainWaterMerge( std::vector<float> & H, const std::vector<float> & W
 	return raised;
 }
 
+void wwFogTerrainWetness( const std::vector<float> & H, const std::vector<float> & W, int N, double T, double x0, double y0,
+	float noH, double sigma, WwFogTerrGrid & g )
+{
+	if ( N <= 0 || W.size() != size_t( N ) * size_t( N ) || H.size() != W.size() ) {
+		g.W.clear();
+		return;
+	}
+	std::vector<float> mask( W.size(), 0.0f );
+	for ( size_t k = 0; k < W.size(); k++ ) {
+		if ( W[k] > noH * 0.5f && !( H[k] > W[k] + 8.0f ) )
+			mask[k] = 1.0f;
+	}
+	WwFogTerrGrid tmp;
+	wwFogTerrainLowpass( mask, N, T, x0, y0, -1.0e9f, sigma * 1.5, tmp, kFogTerrCell );
+	g.W = std::move( tmp.H );
+}
+
 void wwFogTerrainFine( const std::vector<float> & H, int N, double T, double x0, double y0, float noH, WwFogTerrGrid & g )
 {
 	WwFogTerrGrid f;

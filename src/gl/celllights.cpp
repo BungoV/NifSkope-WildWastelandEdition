@@ -3203,19 +3203,27 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 		}
 	}
 
-	// Wave 151B: cache placed lights + far slots/recs uploads when inputs & device generation are unchanged
-	const int nL = int( L->lights.size() );
+	// Wave 151B / Wave 256: cache placed lights + .lodh point lights (for night stadium/street/rubble illumination)
+	const auto itLodhDots = lodhDotsMap().constFind( scene->nifModel );
+	const bool useLodhLights = L->lights.empty() && itLodhDots != lodhDotsMap().constEnd() && !itLodhDots->empty();
+	const float lodhNightK = useLodhLights ? lodhNightFactor() : 0.0f;
+	const float lodhPhysK = ( useLodhLights && wwPhysSkyOn() ) ? wwLookdevPhysLight() : 1.0f;
+	const int nL = useLodhLights ? int( itLodhDots->size() ) : int( L->lights.size() );
 	const quint64 docVer = s.version.value( scene->nifModel );
 	const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
 	bool hasFlicker = false;
-	for ( int i = 0; i < nL && !hasFlicker; i++ )
-		hasFlicker = L->lights[i].flicker;
+	if ( !useLodhLights ) {
+		for ( int i = 0; i < nL && !hasFlicker; i++ )
+			hasFlicker = L->lights[i].flicker;
+	}
 	static struct
 	{
 		const void * doc = nullptr;
 		quint64 ver = 0;
 		int shSlot[kShadowSlots] = { -2, -2, -2, -2, -2, -2, -2, -2 };
 		int nL = -1;
+		float nightK = -1.0f;
+		float physK = -1.0f;
 		std::uint64_t gen = 0;
 		bool valid = false;
 	} sLightCache;
@@ -3223,7 +3231,8 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 	for ( int si = 0; si < kShadowSlots && shSame; si++ )
 		shSame = ( sLightCache.shSlot[si] == g.shSlot[si] );
 	const bool lightsSame = sLightCache.valid && !hasFlicker && sLightCache.doc == scene->nifModel
-		&& sLightCache.ver == docVer && sLightCache.nL == nL && shSame && sLightCache.gen == cacheGen;
+		&& sLightCache.ver == docVer && sLightCache.nL == nL && shSame && sLightCache.gen == cacheGen
+		&& ( !useLodhLights || ( std::fabs( sLightCache.nightK - lodhNightK ) < 1e-3f && std::fabs( sLightCache.physK - lodhPhysK ) < 1e-3f ) );
 
 	std::string why;
 	const std::uintptr_t lk = reinterpret_cast<std::uintptr_t>( &sNativeLightsKey );
@@ -3236,36 +3245,65 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 		t.reserve( std::size_t( std::max( nL, 1 ) ) * std::size_t( kTexelsPerLight * 4 ) );
 		g.spheres.clear();
 		g.spheres.reserve( std::size_t( nL ) * 4u );
-		for ( int i = 0; i < nL; i++ ) {
-			const WwCellLight & l = L->lights[i];
-			float dim = 1.0f, off[3] = { 0.0f, 0.0f, 0.0f };
-			wwCellFlickerOf( scene->nifModel, i, &dim, off );
-			const float px = l.pos[0] + off[0];
-			const float py = l.pos[1] + off[1];
-			const float pz = l.pos[2] + off[2];
-			g.spheres.push_back( px );
-			g.spheres.push_back( py );
-			g.spheres.push_back( pz );
-			g.spheres.push_back( l.radius );
-			const float shape = l.spot ? l.cosOuter : l.shape == 1 ? -3.0f : l.shape == 2 ? -4.0f : -2.0f;
-			int slot = -1;
-			for ( int si = 0; si < kShadowSlots; si++ ) {
-				if ( g.shSlot[si] == i ) {
-					slot = si;
-					break;
-				}
+		if ( useLodhLights ) {
+			const auto & dots = *itLodhDots;
+			const float gameBright = wwPhysSkyOn() ? wwPhysGameLights() : 1.0f;
+			for ( int i = 0; i < nL; i++ ) {
+				const LodhLightDot & dot = dots[i];
+				const float nightMul = ( dot.flags & 1u ) ? lodhNightK : 1.0f;
+				const bool isHero = ( dot.flags & 4u ) != 0u;
+				const float rad = isHero ? std::max( dot.radius * 1.5f, 960.0f ) : std::max( dot.radius, 192.0f );
+				const float cr = std::pow( std::max( float( dot.rgb[0] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
+				const float cg = std::pow( std::max( float( dot.rgb[1] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
+				const float cb = std::pow( std::max( float( dot.rgb[2] ) * ( 1.0f / 255.0f ), 0.0f ), 2.2f );
+				const float inten = std::clamp( dot.intensity, 0.25f, 4.0f ) * ( isHero ? 2.5f : 1.25f ) * nightMul * gameBright * lodhPhysK;
+				g.spheres.push_back( dot.pos[0] );
+				g.spheres.push_back( dot.pos[1] );
+				g.spheres.push_back( dot.pos[2] );
+				g.spheres.push_back( rad );
+				const float tex[kTexelsPerLight * 4] = {
+					dot.pos[0], dot.pos[1], dot.pos[2], rad,
+					cr * inten, cg * inten, cb * inten, -2.0f,
+					0.0f, 0.0f, -1.0f, 1.0f,
+					0.0f, 1.0f, 2.0f, 0.0f,
+					-1.0f, 0.0f, 10.0f, 0.0f,
+					0.0f, 0.0f, 0.0f, 0.0f,
+					0.0f, 0.0f, 0.0f, 0.0f,
+					0.0f, 0.0f, 0.0f, 0.0f };
+				t.insert( t.end(), tex, tex + kTexelsPerLight * 4 );
 			}
-			const float tex[kTexelsPerLight * 4] = {
-				px, py, pz, l.radius,
-				l.color[0] * dim, l.color[1] * dim, l.color[2] * dim, shape,
-				l.dir[0], l.dir[1], l.dir[2], l.cone,
-				l.bias, l.scale, l.exponent,
-				float( ( l.noSpecular ? 1 : 0 ) | ( l.noRim ? 2 : 0 ) | ( l.ignoreRoughness ? 4 : 0 ) | ( l.flicker ? 8 : 0 ) ),
-				float( slot ), float( l.shadow ), l.nearClip, l.shadowBias,
-				l.box[0][0], l.box[0][1], l.box[0][2], l.box[0][3],
-				l.box[1][0], l.box[1][1], l.box[1][2], l.box[1][3],
-				l.box[2][0], l.box[2][1], l.box[2][2], l.box[2][3] };
-			t.insert( t.end(), tex, tex + kTexelsPerLight * 4 );
+		} else {
+			for ( int i = 0; i < nL; i++ ) {
+				const WwCellLight & l = L->lights[i];
+				float dim = 1.0f, off[3] = { 0.0f, 0.0f, 0.0f };
+				wwCellFlickerOf( scene->nifModel, i, &dim, off );
+				const float px = l.pos[0] + off[0];
+				const float py = l.pos[1] + off[1];
+				const float pz = l.pos[2] + off[2];
+				g.spheres.push_back( px );
+				g.spheres.push_back( py );
+				g.spheres.push_back( pz );
+				g.spheres.push_back( l.radius );
+				const float shape = l.spot ? l.cosOuter : l.shape == 1 ? -3.0f : l.shape == 2 ? -4.0f : -2.0f;
+				int slot = -1;
+				for ( int si = 0; si < kShadowSlots; si++ ) {
+					if ( g.shSlot[si] == i ) {
+						slot = si;
+						break;
+					}
+				}
+				const float tex[kTexelsPerLight * 4] = {
+					px, py, pz, l.radius,
+					l.color[0] * dim, l.color[1] * dim, l.color[2] * dim, shape,
+					l.dir[0], l.dir[1], l.dir[2], l.cone,
+					l.bias, l.scale, l.exponent,
+					float( ( l.noSpecular ? 1 : 0 ) | ( l.noRim ? 2 : 0 ) | ( l.ignoreRoughness ? 4 : 0 ) | ( l.flicker ? 8 : 0 ) ),
+					float( slot ), float( l.shadow ), l.nearClip, l.shadowBias,
+					l.box[0][0], l.box[0][1], l.box[0][2], l.box[0][3],
+					l.box[1][0], l.box[1][1], l.box[1][2], l.box[1][3],
+					l.box[2][0], l.box[2][1], l.box[2][2], l.box[2][3] };
+				t.insert( t.end(), tex, tex + kTexelsPerLight * 4 );
+			}
 		}
 		if ( t.empty() )
 			t.assign( std::size_t( kTexelsPerLight * 4 ), 0.0f );
@@ -3280,6 +3318,8 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 			sLightCache.doc = scene->nifModel;
 			sLightCache.ver = docVer;
 			sLightCache.nL = nL;
+			sLightCache.nightK = lodhNightK;
+			sLightCache.physK = lodhPhysK;
 			std::memcpy( sLightCache.shSlot, g.shSlot, sizeof( sLightCache.shSlot ) );
 			sLightCache.gen = cacheGen;
 			sLightCache.valid = true;

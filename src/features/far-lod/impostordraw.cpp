@@ -10,6 +10,7 @@ BSD License - see nifskope.h
 #include "gamemanager.h"
 #include "gl/celllights.h"
 #include "features/clouds/cloudshadow.h"	// lane DEBUGVIEW1 item 2: the cards' sun under the clouds
+#include "features/shadows/sunshadow.h"	// Wave 256: CSM shadow map occlusion on impostors
 #include "features/sky/atmosphere.h"	// Wave 251: aerial perspective (atApTex) parity on Pure-Vulkan impostors
 #include "features/air/cellvolair.h"	// Wave 251: volumetric air (volTex) parity on Pure-Vulkan impostors
 #include "features/exposure/cellhdr.h"
@@ -1915,6 +1916,21 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 			t.tex[17].type = 0;
 			t.tex[17].sharedKey = cloudKey;
 			t.tex[17].wrap[0] = t.tex[17].wrap[1] = 0x812F; // GL_CLAMP_TO_EDGE
+		}
+	}
+	// Wave 256: Wire CSM sun shadows (b2 + t29) into Pure-Vulkan impostors so buildings block sun & SSS
+	{
+		WwSunShadowNative sn {};
+		if ( wwSunShadowNativeState( scene, sn ) && sn.csmOn && sn.csmMapKey && sn.shadowFrameUbo && sn.shadowFrameBytes >= sizeof( t.shadow ) ) {
+			std::memcpy( t.shadow, sn.shadowFrameUbo, sizeof( t.shadow ) );
+			t.hasShadow = true;
+			t.tex[29] = WwVkPresent::FarCardTex();
+			t.tex[29].type = 2; // Texture2DArray
+			t.tex[29].sharedKey = sn.csmMapKey;
+			t.tex[29].minF = t.tex[29].magF = 0x2601; // GL_LINEAR
+			t.tex[29].wrap[0] = t.tex[29].wrap[1] = 0x812F; // GL_CLAMP_TO_EDGE
+			t.tex[29].cmpMode = 0x884E; // GL_COMPARE_REF_TO_TEXTURE
+			t.tex[29].cmpFunc = 0x0203; // GL_LEQUAL
 		}
 	}
 	// Wave 251: Wire Aerial Perspective (t0) & Volumetric Air (t1, t3, t4, t5) into Pure-Vulkan impostors

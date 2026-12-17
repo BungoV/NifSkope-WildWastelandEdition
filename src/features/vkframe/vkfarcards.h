@@ -178,6 +178,8 @@ struct FarCardsRun
 	FarCardTex cardData, cardFrames;   //!< the vertex stage's texel buffers
 	FarCardsStencil stencil;
 	std::uint8_t global[kFxGlobalBytes] = {};
+	std::uint8_t shadow[256] = {};      //!< Wave 256: wwShadowFrame UBO (b2) for CSM occlusion on impostors
+	bool hasShadow = false;
 	std::vector<FarCardsSet> sets;
 	int red = 0;  //!< gates only: 1 no depth write, 2 every set's cardBase 0, 4 the shadow compare inverted, lane VKFAR4:
 	              //!< 16 a sheet's copy keyed on its VkImage handle only (a twin remade at the old handle value keeps its empty image)

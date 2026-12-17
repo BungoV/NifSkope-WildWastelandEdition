@@ -1073,25 +1073,30 @@ void runFogJob( FogJob * j )
 	tm.start();
 	// lane FOGTERRAIN3: a level's raster = the terrain, raised by the water where the water is higher
 	int wet = 0;
-	auto level = [j, &wet]( Terrain & t ) {
+	auto level = [j, &wet]( Terrain & t, bool buildWetMask ) {
 		rasterTerrain( t, j->src, j->stop );
-		if ( j->srcWater.empty() || j->stop.load( std::memory_order_relaxed ) )
+		if ( j->srcWater.empty() || j->stop.load( std::memory_order_relaxed ) ) {
+			if ( buildWetMask )
+				j->grid.W.clear();
 			return;
+		}
 		Terrain w;
 		w.N = t.N;
 		w.T = t.T;
 		w.x0 = t.x0;
 		w.y0 = t.y0;
 		rasterTerrain( w, j->srcWater, j->stop );
+		if ( buildWetMask && !j->stop.load( std::memory_order_relaxed ) )
+			wwFogTerrainWetness( t.H, w.H, t.N, t.T, t.x0, t.y0, kNoHeight, kFogTerrSigma, j->grid );
 		wet += wwFogTerrainWaterMerge( t.H, w.H, kNoHeight );
 	};
-	level( j->t );
+	level( j->t, true );
 	if ( !j->stop.load( std::memory_order_relaxed ) )
 		wwFogTerrainLowpass( j->t.H, j->t.N, j->t.T, j->t.x0, j->t.y0, kNoHeight, kFogTerrSigma, j->grid );
 	j->grid.shapes = j->t.shapes;
 	j->t.H = std::vector<float>();	// 16 MB: the raster lives only while the job runs
 	if ( j->ft.N > 0 && !j->stop.load( std::memory_order_relaxed ) ) {
-		level( j->ft );
+		level( j->ft, false );
 		if ( !j->stop.load( std::memory_order_relaxed ) )
 			wwFogTerrainFine( j->ft.H, j->ft.N, j->ft.T, j->ft.x0, j->ft.y0, kNoHeight, j->grid );
 		j->ft.H = std::vector<float>();

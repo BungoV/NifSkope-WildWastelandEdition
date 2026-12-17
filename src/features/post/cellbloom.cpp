@@ -638,10 +638,10 @@ bool wwCellBloomRun( Scene * scene, unsigned hdrColor, unsigned ds, int W, int H
 		j.dispersion = dispersionPlan;
 		for ( int offset = mipCount - 1; offset > 0; offset-- )
 			bandWeights( set, offset - 1, offset, mipCount, j.srcW[offset - 1], j.accW[offset - 1] );
-		j.on = wwCellImageSpaceWanted( scene );
 		const WwCellLighting * L = wwCellLightsFor( scene->nifModel );
 		WwLookdevIs ldis;
 		const bool haveLd = !L || !L->interior ? wwLookdevImageSpace( ldis ) : false;
+		j.on = wwCellImageSpaceWanted( scene ) || haveLd || wwPhysSkyOn();
 		const float * hdr = haveLd ? ldis.hdr : ( L && L->hasImageSpace ? L->isHdr : nullptr );
 		const float adapted = wwCellImageSpaceAdapted( scene );
 		if ( wwPhysSkyOn() )

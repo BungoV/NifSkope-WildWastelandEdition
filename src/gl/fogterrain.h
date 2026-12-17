@@ -29,6 +29,7 @@ struct WwFogTerrGrid
 	int fnx = 0;
 	double fx0 = 0, fy0 = 0, fcell = 0;
 	std::vector<float> F;
+	std::vector<float> W;	// Wave 256: coarse blurred water/wetness mask (0..1) for froxel mist over water
 	int water = 0, wet = 0;	// water shapes rastered; raster texels the water raised (telemetry)
 };
 
@@ -61,6 +62,9 @@ void wwFogTerrainLowpass( const std::vector<float> & H, int N, double T, double 
 // lake: the layer stands on its surface, not on its floor; a texel with water and no terrain takes the water). Returns
 // the texels raised.
 int wwFogTerrainWaterMerge( std::vector<float> & H, const std::vector<float> & W, float noH );
+// Wave 256: build coarse blurred water/wetness mask (0..1) in g.W from terrain H and water W rasters before merge
+void wwFogTerrainWetness( const std::vector<float> & H, const std::vector<float> & W, int N, double T, double x0, double y0,
+	float noH, double sigma, WwFogTerrGrid & g );
 // the fine level from its raster (texels of size T): the same low pass at kFogTerrFineCell / kFogTerrFineSigma into
 // g.F, and g.hmin / g.hmax widened to cover it
 void wwFogTerrainFine( const std::vector<float> & H, int N, double T, double x0, double y0, float noH, WwFogTerrGrid & g );

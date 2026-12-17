@@ -1836,7 +1836,7 @@ void wwCellHdrEnd( Scene * scene )
 		const WwCellToneInputs & ti = wwCellToneInputs();
 		if ( ti.lut )
 			flags |= 1 << 5;
-		if ( L && ( L->hasImageSpace || haveLd ) )
+		if ( ( L && L->hasImageSpace ) || haveLd || wwPhysSkyOn() )
 			flags |= 1 << 10;
 		std::uintptr_t fogKey = 0;
 		unsigned fogTex = 0;

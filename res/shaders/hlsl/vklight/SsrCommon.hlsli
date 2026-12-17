@@ -32,11 +32,12 @@ struct F4FX_SsrParams
 
 #ifdef F4FX_SSR_WATER_LOOK
 #define F4FX_SSR_STEPS ( waterLook ? 64 : 32 )
-#define F4FX_SSR_HITMAX ( waterLook ? 64.0f : 1.0f )
+// Wave 256: Physical Sky HDR radiance reaches 1e4..1e5; clamping to 64.0 crushed water SSR to ~0.006 after EV 13 exposure!
+#define F4FX_SSR_HITMAX ( waterLook ? 1.0e6f : 1.0e6f )
 #define F4FX_SSR_THICK( d ) ( waterLook && ( P_.red & 8 ) == 0 ? max( 50.0f, 0.06f * ( d ) ) : 50.0f )
 #else
 #define F4FX_SSR_STEPS 32
-#define F4FX_SSR_HITMAX 1.0f
+#define F4FX_SSR_HITMAX 1.0e6f
 #define F4FX_SSR_THICK( d ) 50.0f
 #endif
 

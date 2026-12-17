@@ -33,6 +33,18 @@ cbuffer globalUniforms : register(b0, space0)
     float unusedUniform2 : packoffset(c20.w);
 };
 
+// Wave 256: Cascaded sun shadow frame block for building occlusion on impostor sun & SSS
+cbuffer wwShadowFrame : register(b2, space0)
+{
+    row_major float4x4 csmMat[3] : packoffset(c0);
+    float3 csmInvRange : packoffset(c12);
+    float csmForce : packoffset(c12.w);
+    float4 csmParams : packoffset(c13);
+    float4 csmSplitOffset : packoffset(c14);
+    int csmProbe : packoffset(c15);
+    int csmRed : packoffset(c15.y);
+};
+
 cbuffer LooseUniforms : register(b31, space0)
 {
     float fogNightHue;
@@ -245,6 +257,8 @@ Texture2D<float4> cellAoDecal : register(t25, space0);
 SamplerState _cellAoDecal_sampler : register(s25, space0);
 Texture2D<float4> SubsurfaceSheet : register(t28, space0);	// Wave 249: _sss.DDS (RGB sRGB subsurface colour, A weight)
 SamplerState _SubsurfaceSheet_sampler : register(s28, space0);
+Texture2DArray<float4> csmMap : register(t29, space0);	// Wave 256: CSM cascade depth array
+SamplerComparisonState _csmMap_sampler : register(s29, space0);
 
 static float4 gl_FragCoord;
 static float gl_FragDepth;
@@ -3295,6 +3309,33 @@ float3 cellImageSpace(float3 sqrtColor)
     return c;
 }
 
+// Wave 256: Evaluate 3-cascade CSM shadow at depth-displaced impostor view position so buildings behind trees block sun & SSS
+float cardCsmShadow(float3 posView)
+{
+    if (csmParams.z <= 1.0f)
+        return 1.0f;
+    float dv = (-posView.z) * csmParams.x;
+    float maxD = csmParams.y + max(csmParams.w, 1.0f);
+    if (dv <= 0.0f || dv > maxD)
+        return 1.0f;
+    float s0 = 800.0f + csmSplitOffset.x;
+    float s1 = 3000.0f + csmSplitOffset.y;
+    int ci = (dv < s0) ? 0 : ((dv < s1) ? 1 : 2);
+    float3 q = mul(float4(posView, 1.0f), csmMat[ci]).xyz;
+    if (q.x <= 0.0f || q.x >= 1.0f || q.y <= 0.0f || q.y >= 1.0f || q.z <= 0.0f || q.z >= 1.0f)
+        return 1.0f;
+    float zRef = q.z - (36.0f * csmInvRange[ci]);
+    float k = 1.5f / csmParams.z;
+    float sh = 0.0f;
+    sh += csmMap.SampleCmpLevelZero(_csmMap_sampler, float3(q.xy + float2(-k, -k), float(ci)), zRef);
+    sh += csmMap.SampleCmpLevelZero(_csmMap_sampler, float3(q.xy + float2( k, -k), float(ci)), zRef);
+    sh += csmMap.SampleCmpLevelZero(_csmMap_sampler, float3(q.xy + float2(-k,  k), float(ci)), zRef);
+    sh += csmMap.SampleCmpLevelZero(_csmMap_sampler, float3(q.xy + float2( k,  k), float(ci)), zRef);
+    sh *= 0.25f;
+    float fade = smoothstep(csmParams.y, maxD, dv);
+    return lerp(sh, 1.0f, fade);
+}
+
 void frag_main()
 {
     wwAirFree = false;
@@ -3878,6 +3919,7 @@ void frag_main()
             float2 airTD = wwVolAirSunTD(cardPosView);
             vis *= airTD.x;
             airDif = airTD.y;
+            vis *= cardCsmShadow(cardPosView);
         }
         float3 sunC = max(cellDirColor, 0.0f.xxx) * vis;
         float rS = OpenPBR_FilterPerceptualRoughnessForEmitter(rough, OPENPBR_SUN_ANGULAR_RADIUS);

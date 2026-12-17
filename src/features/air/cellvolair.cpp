@@ -2808,24 +2808,29 @@ static void vaPassInner( Scene * scene, bool run )
 		g.terrOn = on;
 		if ( on ) {
 			fn->glActiveTexture( GLenum( GL_TEXTURE0 + WwCellUnit::AirTerrain ) );
-			if ( s1Share ) {	// lane VKAIR11: the present device's; made again -> filled again
-				const VaShareSpec ts { 2, GL_R32F, GL_RED, GL_FLOAT, tg.nx, tg.ny, 2, true, false };
+			if ( s1Share ) {	// lane VKAIR11 / Wave 256: 3-layer array (coarse H, fine H, water/wetness mask)
+				const VaShareSpec ts { 2, GL_R32F, GL_RED, GL_FLOAT, tg.nx, tg.ny, 3, true, false };
 				if ( vaShareEnsure( fn, g.vkKeys.at( VaVkKeys::Terr ), ts, true, g.terr, g.terrSh ) )
 					g.terrGen = 0;
 			} else if ( vaShareRelease( g.vkKeys.at( VaVkKeys::Terr ), g.terr, g.terrSh ) )
 				g.terrGen = 0;
 			if ( !g.terr )
 				fn->glGenTextures( 1, &g.terr );
-			// lane FOGTERRAIN3: a 2-layer array, layer 0 the coarse level, layer 1 the fine one (a copy of layer 0 and
-			// rows to uv -1 when there is none); 8 MB
+			// lane FOGTERRAIN3 / Wave 256: 3-layer array: 0 coarse H, 1 fine H, 2 water/wetness mask (0..1)
 			const bool fine = tg.fnx == tg.nx && tg.F.size() == tg.H.size();
+			const bool hasWet = tg.W.size() == tg.H.size();
 			fn->glBindTexture( GL_TEXTURE_2D_ARRAY, g.terr );
 			if ( g.terrGen != tg.gen ) {
 				if ( !g.terrSh.shared )	// shared storage is immutable: filled below
-					fn->glTexImage3D( GL_TEXTURE_2D_ARRAY, 0, GL_R32F, tg.nx, tg.ny, 2, 0, GL_RED, GL_FLOAT, nullptr );
+					fn->glTexImage3D( GL_TEXTURE_2D_ARRAY, 0, GL_R32F, tg.nx, tg.ny, 3, 0, GL_RED, GL_FLOAT, nullptr );
 				fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, tg.nx, tg.ny, 1, GL_RED, GL_FLOAT, tg.H.data() );
 				fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, tg.nx, tg.ny, 1, GL_RED, GL_FLOAT,
 					fine ? tg.F.data() : tg.H.data() );
+				std::vector<float> zeroWet;
+				if ( !hasWet )
+					zeroWet.assign( tg.H.size(), 0.0f );
+				fn->glTexSubImage3D( GL_TEXTURE_2D_ARRAY, 0, 0, 0, 2, tg.nx, tg.ny, 1, GL_RED, GL_FLOAT,
+					hasWet ? tg.W.data() : zeroWet.data() );
 				fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 				fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
 				fn->glTexParameteri( GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
@@ -4954,14 +4959,19 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		bool terrOn = wantTerr && exterior && G.s > 0.0f && tg.gen != 0 && tg.nx > 1 && tg.ny > 1 && !flat;
 		if ( terrOn ) {
 			const bool fine = tg.fnx == tg.nx && tg.F.size() == tg.H.size();
+			const bool hasWet = tg.W.size() == tg.H.size();
 			const bool needUpload = ( g.terrGen != tg.gen ) || !WwVkPresent::sharedTargetIs( terrKey, 0 );
 			if ( needUpload ) {
 				std::string twhy;
 				const std::size_t layerBytes = tg.H.size() * sizeof( float );
-				const bool okAlloc = WwVkPresent::sharedTargetNative( terrKey, 2, tg.nx, tg.ny, 2, GL_R32F, twhy );
+				std::vector<float> zeroWet;
+				if ( !hasWet )
+					zeroWet.assign( tg.H.size(), 0.0f );
+				const bool okAlloc = WwVkPresent::sharedTargetNative( terrKey, 2, tg.nx, tg.ny, 3, GL_R32F, twhy );
 				const bool okL0 = okAlloc && WwVkPresent::sharedUploadNative( terrKey, tg.H.data(), layerBytes, 0, 0, false, twhy );
 				const bool okL1 = okL0 && WwVkPresent::sharedUploadNative( terrKey, fine ? tg.F.data() : tg.H.data(), layerBytes, 0, 1, false, twhy );
-				if ( okL1 )
+				const bool okL2 = okL1 && WwVkPresent::sharedUploadNative( terrKey, hasWet ? tg.W.data() : zeroWet.data(), layerBytes, 0, 2, false, twhy );
+				if ( okL2 )
 					g.terrGen = tg.gen;
 				else
 					terrOn = false;

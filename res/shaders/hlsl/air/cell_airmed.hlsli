@@ -49,22 +49,33 @@ int3 textureSize(Texture3D<float4> t, int lod) { uint w, h, d, l; t.GetDimension
  * GI grid and its rooms) included first. Moved out of cell_volair.frag unchanged (the landed VOLAIR1). */
 
 
-Texture2DArray<float4> airTerr : register(t17, space0); SamplerState _airTerr_sampler : register(s17, space0);	// the low-pass terrain height, world z (R32F, clamped at its edge); FOGTERRAIN3: layer 1 the fine level
+Texture2DArray<float4> airTerr : register(t17, space0); SamplerState _airTerr_sampler : register(s17, space0);	// layer 0 coarse H, layer 1 fine H, layer 2 water/wetness mask (0..1)
 static float airGz = 0.0;				// the local ground's rise over the frame's ground at the current sample (0: the absolute law)
+static float airGroundBoost = 1.0;		// Wave 256: water-surface mist & low-ground valley/swamp basin accumulation factor
 
-// FOGTERRAIN3: the ground at world xy, the fine level blended over the coarse one, faded out in its window's last 16th
+// FOGTERRAIN3 / Wave 256: ground height + water/basin density boost
 float airTerrH( float2 Pw )
 {
-	float hc = airTerr.Sample( _airTerr_sampler, float3( Pw.x * airTerrXf.x + airTerrXf.y, Pw.y * airTerrXf.z + airTerrXf.w, 0.0 ) ).r;
+	float2 uc = float2( Pw.x * airTerrXf.x + airTerrXf.y, Pw.y * airTerrXf.z + airTerrXf.w );
+	float hc = airTerr.Sample( _airTerr_sampler, float3( uc, 0.0 ) ).r;
 	float2 uf = float2( Pw.x * airTerrFineXf.x + airTerrFineXf.y, Pw.y * airTerrFineXf.z + airTerrFineXf.w );
 	float wf = clamp( min( min( uf.x, 1.0 - uf.x ), min( uf.y, 1.0 - uf.y ) ) * 16.0, 0.0, 1.0 );
-	return wf > 0.0 ? lerp( hc, airTerr.Sample( _airTerr_sampler, float3( uf, 1.0 ) ).r, wf ) : hc;
+	float hf = wf > 0.0 ? airTerr.Sample( _airTerr_sampler, float3( uf, 1.0 ) ).r : hc;
+	float wet = saturate( airTerr.Sample( _airTerr_sampler, float3( uc, 2.0 ) ).r );
+	float basin = wf > 0.0 ? saturate( ( hc - hf ) / 320.0 ) * wf : 0.0;
+	airGroundBoost = 1.0 + 1.5 * wet + 0.9 * basin;
+	return wf > 0.0 ? lerp( hc, hf, wf ) : hc;
 }
 
 // FOGTERRAIN1: set the ground layer's anchor for world point Pw (the froxel pass; FOGTERRAIN2: the particles too)
 void airGroundAt( float3 Pw )
 {
-	airGz = airTerrOn != 0 ? airTerrH( Pw.xy ) - airTerrRef : 0.0;
+	if ( airTerrOn != 0 ) {
+		airGz = airTerrH( Pw.xy ) - airTerrRef;
+	} else {
+		airGz = 0.0;
+		airGroundBoost = 1.0;
+	}
 }
 
 static const float PI = 3.14159265;
@@ -98,7 +109,7 @@ float airF( float z )
 // the density per unit sigma0 (lookdev_fog.glsl wwAirRhoLaw: the far band, the near band's share, the ground layer)
 float airRho( float z )
 {
-	return wwAirRhoLaw( z, airMed, airLayer, float4( airGround.x + airGz, airGround.yzw ) );
+	return wwAirRhoLaw( z, airMed, float4( airLayer.xyz, airLayer.w * airGroundBoost ), float4( airGround.x + airGz, airGround.yzw ) );
 }
 
 // (1 - exp(-u)) / u, precise for small u
@@ -112,7 +123,7 @@ float airE1( float u )
 // near the horizon (the gate's R found it at Sanctuary's foggy band)
 float airCol( float lo, float hi )
 {
-	return wwAirColLaw( lo, hi, airMed, airLayer, float4( airGround.x + airGz, airGround.yzw ) );
+	return wwAirColLaw( lo, hi, airMed, float4( airLayer.xyz, airLayer.w * airGroundBoost ), float4( airGround.x + airGz, airGround.yzw ) );
 }
 
 // the optical depth of a straight segment of length len (game units) from height za to height zb
