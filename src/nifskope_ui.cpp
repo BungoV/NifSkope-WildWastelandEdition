@@ -30648,7 +30648,7 @@ void NifSkope::restoreUi()
 		viewportHeader->setAutoFillBackground( false );
 		viewportHeader->setAttribute( Qt::WA_StyledBackground, false );
 		viewportHeader->setAttribute( Qt::WA_NoSystemBackground, true );
-		viewportHeader->setFixedHeight( 24 );
+		viewportHeader->setFixedHeight( 26 );
 		// Wave 165E: Match PBRMaterialEditorQt PreviewViewportPanel — 6px container margin around the 3D viewport
 		// so the #2d2f33 panel, 6px beveled corners, and #444850/#636976 hover outline are clearly visible,
 		// and float ViewportHeaderBar directly OVER the bottom of graphicsView with transparent background.
@@ -30679,8 +30679,8 @@ void NifSkope::restoreUi()
 				.arg( wwSkinColor( "text" ), wwSkinColor( "bgInput" ), wwSkinColor( "textBright" ),
 				      wwSkinColor( "bgToolDown" ), wwSkinColor( "bgActive" ), wwSkinColor( "textDisabled" ) );
 			const QString vpPillQss = QStringLiteral(
-				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 4px 1px 3px; margin: 0px; spacing: 2px; }"
-				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 3px; background: %3; }" )
+				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 3px; margin: 0px; spacing: 2px; }"
+				"QToolBar::separator { width: 1px; height: 14px; margin: 2px 3px; background: %3; }" )
 				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderDim" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
 				removeToolBar( tb );
@@ -30699,8 +30699,8 @@ void NifSkope::restoreUi()
 				tb->setMovable( false );
 				tb->setFloatable( false );
 				tb->setIconSize( QSize( 14, 14 ) );
-				tb->setContentsMargins( 0, 0, 3, 0 );
-				tb->setFixedHeight( 24 );
+				tb->setContentsMargins( 0, 0, 0, 0 );
+				tb->setFixedHeight( 26 );
 				tb->setStyleSheet( vpPillQss );
 				tb->setAttribute( Qt::WA_TranslucentBackground, false );
 				tb->setAttribute( Qt::WA_NoSystemBackground, false );
@@ -30737,7 +30737,7 @@ void NifSkope::restoreUi()
 			viewportHeader->setAttribute( Qt::WA_StyledBackground, false );
 			viewportHeader->setAttribute( Qt::WA_ShowWithoutActivating, true );
 			viewportHeader->setAutoFillBackground( false );
-			viewportHeader->setParent( this, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus );
+			viewportHeader->setParent( this, Qt::Tool | Qt::FramelessWindowHint );
 			viewportHeader->setMinimumWidth( 0 );
 			viewportHeader->setStyleSheet( QStringLiteral( "QWidget#ViewportHeaderBar { background: transparent; border: none; }" ) );
 
@@ -30880,7 +30880,7 @@ void NifSkope::restoreUi()
 #ifdef Q_OS_WIN
 					if ( HWND bh = reinterpret_cast<HWND>( bar->winId() ) ) {
 						const qreal dpr = bar->devicePixelRatioF();
-						const int diam = qMax( 6, int( qRound( 8.0 * dpr ) ) );
+						const int diam = qMax( 4, int( qRound( 6.0 * dpr ) ) );
 						HRGN combined = nullptr;
 						for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
 							if ( tb && tb->isVisible() && !tb->geometry().isEmpty() ) {
@@ -30888,8 +30888,8 @@ void NifSkope::restoreUi()
 								if ( r.isEmpty() ) continue;
 								const int x1 = int( qRound( r.left() * dpr ) );
 								const int y1 = int( qRound( r.top() * dpr ) );
-								const int x2 = int( qRound( ( r.right() + 1 ) * dpr ) ) + 1;
-								const int y2 = int( qRound( ( r.bottom() + 1 ) * dpr ) ) + 1;
+								const int x2 = int( qRound( ( r.right() + 1 ) * dpr ) );
+								const int y2 = int( qRound( ( r.bottom() + 1 ) * dpr ) );
 								HRGN pill = CreateRoundRectRgn( x1, y1, x2, y2, diam, diam );
 								if ( !combined ) {
 									combined = pill;
