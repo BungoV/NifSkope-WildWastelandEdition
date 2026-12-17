@@ -1,4 +1,4 @@
-﻿#define _USE_MATH_DEFINES
+#define _USE_MATH_DEFINES
 /***** BEGIN LICENSE BLOCK *****
 
 BSD License
@@ -27098,6 +27098,9 @@ void NifSkope::initDockWidgets()
 		auto * hkxNote = new QLabel( animPanel );
 		hkxNote->setWordWrap( true );
 		hkxNote->setStyleSheet( QStringLiteral( "color:%1;" ).arg( wwSkinColor( "textMuted" ) ) );
+		// Wave 194: hidden while it has nothing to say. An empty label in its own
+		// grid row still costs a row of spacing, which opened a gap above Root motion.
+		hkxNote->setVisible( false );
 		connect( hkxBtn, &QPushButton::clicked, this, [this, hkxNote]() {
 			Scene * sc = ogl->getScene();
 			if ( !sc || !sc->hkx )
@@ -27111,6 +27114,7 @@ void NifSkope::initDockWidgets()
 			// whether the clip actually bound, and returns the sentence.
 			hkxNote->setText(
 				WwHkxAnimHub::instance()->loadFiles( ogl, { f }, true ) );
+			hkxNote->setVisible( !hkxNote->text().isEmpty() );
 			// The panel re-reads the animations list from this signal, which is also what the rest of the
 			// program listens to.
 			emit ogl->sequencesUpdated();
@@ -27131,8 +27135,10 @@ void NifSkope::initDockWidgets()
 			// through the hub so the dock's own Root motion button follows
 			// this one
 			WwHkxAnimHub::instance()->setRootMotion( ogl, on );
-			if ( !sc->hkx->activeName().isEmpty() )
+			if ( !sc->hkx->activeName().isEmpty() ) {
 				hkxNote->setText( sc->hkx->summary() );
+				hkxNote->setVisible( !hkxNote->text().isEmpty() );
+			}
 			ogl->update();
 		} );
 		grid->addWidget( rootChk, 10, 0, 1, 2 );
