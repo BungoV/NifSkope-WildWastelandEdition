@@ -30614,7 +30614,7 @@ void NifSkope::restoreUi()
 				.arg( wwSkinColor( "text" ), wwSkinColor( "bgInput" ), wwSkinColor( "textBright" ),
 				      wwSkinColor( "bgToolDown" ), wwSkinColor( "bgActive" ), wwSkinColor( "textDisabled" ) );
 			const QString vpPillQss = QStringLiteral(
-				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 2px; margin: 0px; spacing: 0px; }"
+				"QToolBar { background: %1; border: 1px solid %2; border-radius: 4px; padding: 1px 4px 1px 2px; margin: 0px; spacing: 0px; }"
 				"QToolBar::separator { width: 1px; height: 14px; margin: 4px 1px; background: %3; }" )
 				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderPanel" ), wwSkinColor( "borderDim" ) );
 			for ( QToolBar * tb : { ui->tMode, ui->tRender } ) {
@@ -30634,7 +30634,7 @@ void NifSkope::restoreUi()
 				tb->setMovable( false );
 				tb->setFloatable( false );
 				tb->setIconSize( QSize( 14, 14 ) );
-				tb->setContentsMargins( 0, 0, 0, 0 );
+				tb->setContentsMargins( 0, 0, 3, 0 );
 				tb->setFixedHeight( 24 );
 				tb->setStyleSheet( vpPillQss );
 				tb->setAttribute( Qt::WA_TranslucentBackground, false );
@@ -30643,10 +30643,10 @@ void NifSkope::restoreUi()
 				tb->setAutoFillBackground( false );
 				for ( QToolButton * btn : tb->findChildren<QToolButton *>() ) {
 					if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) ) {
-						btn->setFixedSize( 14, 18 );
+						btn->setFixedSize( 16, 18 );
 						btn->setStyleSheet( QStringLiteral(
-							"QToolButton#qt_toolbar_ext_button { min-width: 14px; max-width: 14px; min-height: 18px; max-height: 18px;"
-							" padding: 0px; margin: 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
+							"QToolButton#qt_toolbar_ext_button { min-width: 16px; max-width: 16px; min-height: 18px; max-height: 18px;"
+							" padding: 0px 2px 0px 0px; margin: 0px; background: transparent; border: none; border-radius: 3px; color: %1; }"
 							"QToolButton#qt_toolbar_ext_button:hover { background: %2; }" )
 							.arg( wwSkinColor( "textBright" ), wwSkinColor( "bgInput" ) ) );
 						continue;
@@ -30723,13 +30723,80 @@ void NifSkope::restoreUi()
 								}
 							}
 						}
+						tb->updateGeometry();
+						tb->adjustSize();
 					}
 					if ( QLayout * l = bar->layout() )
 						l->activate();
-					// Wave 168B: Rounded 4px QRegion mask around opaque matte pill QToolBars (tMode, tRender)
-					// so zero uncovered HWND pixels or black corner triangles composite over Vulkan
-					QRegion maskRgn;
+					// Wave 169: Hide any orphaned separator immediately preceding the first hidden/overflowed action
+					// or trailing at the end of a compact toolbar, then shrink tightly to visible actions.
+					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
+						const QList<QAction *> acts = tb->actions();
+						bool changed = false;
+						bool sawVisibleBefore = false;
+						for ( int i = 0; i < acts.size(); ++i ) {
+							QAction * a = acts.at( i );
+							if ( !a->isSeparator() ) {
+								QWidget * aw = tb->widgetForAction( a );
+								if ( a->isVisible() && aw && aw->isVisible() )
+									sawVisibleBefore = true;
+								continue;
+							}
+							bool hasVisibleAfter = false;
+							for ( int j = i + 1; j < acts.size(); ++j ) {
+								QAction * na = acts.at( j );
+								if ( na->isSeparator() ) continue;
+								QWidget * nw = tb->widgetForAction( na );
+								if ( na->isVisible() && nw && nw->isVisible() ) {
+									hasVisibleAfter = true;
+									break;
+								}
+							}
+							const bool wantVis = sawVisibleBefore && hasVisibleAfter;
+							if ( a->isVisible() != wantVis ) {
+								a->setVisible( wantVis );
+								changed = true;
+							}
+						}
+						if ( changed ) {
+							tb->updateGeometry();
+							tb->adjustSize();
+						}
+					}
+					if ( QLayout * l = bar->layout() )
+						l->activate();
+					// Wave 169: Exact Win32 CreateRoundRectRgn mask on floating ViewportHeaderBar HWND only
+					// (never on ogl/graphicsView) so zero #000000 corner triangles or inter-pill gap pixels composite over Vulkan.
 					const QRect barBounds = bar->rect();
+#ifdef Q_OS_WIN
+					if ( HWND bh = reinterpret_cast<HWND>( bar->winId() ) ) {
+						const qreal dpr = bar->devicePixelRatioF();
+						const int diam = qMax( 6, int( qRound( 8.0 * dpr ) ) );
+						HRGN combined = nullptr;
+						for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
+							if ( tb && tb->isVisible() && !tb->geometry().isEmpty() ) {
+								const QRect r = tb->geometry().intersected( barBounds );
+								if ( r.isEmpty() ) continue;
+								const int x1 = int( qRound( r.left() * dpr ) );
+								const int y1 = int( qRound( r.top() * dpr ) );
+								const int x2 = int( qRound( ( r.right() + 1 ) * dpr ) ) + 1;
+								const int y2 = int( qRound( ( r.bottom() + 1 ) * dpr ) ) + 1;
+								HRGN pill = CreateRoundRectRgn( x1, y1, x2, y2, diam, diam );
+								if ( !combined ) {
+									combined = pill;
+								} else {
+									CombineRgn( combined, combined, pill, RGN_OR );
+									DeleteObject( pill );
+								}
+							}
+						}
+						if ( combined )
+							SetWindowRgn( bh, combined, TRUE );
+						else
+							SetWindowRgn( bh, nullptr, TRUE );
+					}
+#else
+					QRegion maskRgn;
 					for ( QToolBar * tb : bar->findChildren<QToolBar *>() ) {
 						if ( tb && tb->isVisible() && !tb->geometry().isEmpty() ) {
 							const QRect r = tb->geometry().intersected( barBounds );
@@ -30744,6 +30811,7 @@ void NifSkope::restoreUi()
 						bar->setMask( maskRgn );
 					else
 						bar->clearMask();
+#endif
 					if ( !bar->isVisible() )
 						bar->show();
 				}
@@ -30798,15 +30866,15 @@ void NifSkope::restoreUi()
 	// Wave 165E / 168C: Keep Workspaces in CustomTitleBar right after Help, and move
 	// LOD 0 / Animation / Collision (tView) into the 3D Viewport dock's PbrDockTitle header bar.
 	const QString titleToolBtnQss = QStringLiteral(
-		"QToolButton { min-height: 20px; max-height: 20px; padding: 0px 6px; margin: 0px;"
+		"QToolButton { min-height: 22px; max-height: 22px; padding: 0px 6px; margin: 0px;"
 		" background: transparent; border: 1px solid transparent; border-radius: 3px; color: %1; }"
-		"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 15px 0px 6px; }"
+		"QToolButton[popupMode=\"2\"], QToolButton[popupMode=\"1\"] { padding: 0px 13px 0px 6px; }"
 		"QToolButton:hover { background: %2; border-color: %3; color: %4; }"
 		"QToolButton:pressed, QToolButton::menu-button:pressed { background: %5; }"
 		"QToolButton:checked { background: %6; border-color: %7; color: %4; }"
 		"QToolButton:disabled { background: transparent; border-color: transparent; color: %8; }"
 		"QToolButton[animEmpty=\"true\"] { color: %9; }"
-		"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 10px; }" )
+		"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 3px; width: 8px; }" )
 		.arg( wwSkinColor( "text" ), wwSkinColor( "bgTitleHover" ), wwSkinColor( "borderPanel" ),
 		      wwSkinColor( "textBright" ), wwSkinColor( "bgTitleDown" ), wwSkinColor( "bgActive" ),
 		      wwSkinColor( "focus" ), wwSkinColor( "textDisabled" ), wwSkinColor( "textDisabled" ) );
@@ -30980,8 +31048,12 @@ void NifSkope::restoreUi()
 			ui->tView->setSizePolicy( QSizePolicy::Maximum, QSizePolicy::Fixed );
 			ui->tView->setStyleSheet( inlineToolbarQss );
 			const QString vpTitleBtnQss = QString( titleToolBtnQss )
-				.replace( QStringLiteral( "min-height: 20px; max-height: 20px;" ),
-				          QStringLiteral( "min-height: 16px; max-height: 16px;" ) );
+				.replace( QStringLiteral( "min-height: 22px; max-height: 22px;" ),
+				          QStringLiteral( "min-height: 18px; max-height: 18px;" ) )
+				.replace( QStringLiteral( "padding: 0px 13px 0px 6px;" ),
+				          QStringLiteral( "padding: 0px 15px 0px 6px;" ) )
+				.replace( QStringLiteral( "right: 3px; width: 8px;" ),
+				          QStringLiteral( "right: 4px; width: 8px;" ) );
 			for ( QToolButton * btn : ui->tView->findChildren<QToolButton *>() ) {
 				btn->setFixedHeight( 18 );
 				btn->setStyleSheet( vpTitleBtnQss );

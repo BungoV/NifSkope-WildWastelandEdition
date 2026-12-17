@@ -1712,43 +1712,52 @@ NifSkope::NifSkope( bool background )
 	list->header()->resizeSection( NifModel::ValueCol, 80 );
 	list->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	list->setMinimumWidth( 1 );
-	// Wave 167E: Keep Block List columns within viewport width on resize/show so no spurious horizontal scrollbar appears
+	// Wave 169: Lock Vis column compact (~stripWidth+6, Fixed), keep Block readable (>=65% below 240px, hide Name below 210px)
 	class WwFitListColumnsFilter final : public QObject {
 	public:
 		QPointer<QTreeView> view;
-		explicit WwFitListColumnsFilter( QTreeView * v ) : QObject( v ), view( v ) {
+		QPointer<NifModel> nifModel;
+		bool autoHidName = false;
+		WwFitListColumnsFilter( QTreeView * v, NifModel * m ) : QObject( v ), view( v ), nifModel( m ) {
 			if ( v && v->viewport() ) v->viewport()->installEventFilter( this );
 		}
 		void fit() {
 			if ( !view || !view->viewport() || !view->header() ) return;
 			QHeaderView * hdr = view->header();
 			const int vw = view->viewport()->width();
-			if ( vw <= 80 || hdr->length() <= vw ) return;
-			QList<int> visCols;
-			int totalW = 0;
-			const int count = hdr->count();
-			for ( int c = 0; c < count; ++c ) {
-				if ( hdr->isSectionHidden( c ) ) continue;
-				visCols.append( c );
-				totalW += hdr->sectionSize( c );
+			if ( vw <= 80 ) return;
+			hdr->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+			const bool isList = ( view->model() == nifModel );
+			const int blockCol = isList ? int( NifModel::NameCol ) : 0;
+			const int nameCol = isList ? int( NifModel::ValueCol ) : 1;
+			const int visCol = isList ? int( NifModel::WwVisCol ) : 2;
+			const int visW = WwGlyphs::stripWidth( WwGlyphs::VisSlotCount ) + 6;
+			hdr->setMinimumSectionSize( qMin( 36, visW ) );
+			if ( visCol < hdr->count() && !hdr->isSectionHidden( visCol ) ) {
+				hdr->setSectionResizeMode( visCol, QHeaderView::Fixed );
+				hdr->resizeSection( visCol, visW );
+				hdr->setStretchLastSection( false );
 			}
-			if ( visCols.isEmpty() || totalW <= vw ) return;
-			const int minS = hdr->minimumSectionSize();
-			int remaining = vw;
-			// Preserve compact trailing visibility column, shrink earlier visible columns proportionally
-			for ( int i = visCols.size() - 1; i >= 0; --i ) {
-				const int c = visCols[i];
-				if ( i == visCols.size() - 1 && visCols.size() > 1 ) {
-					const int w = qMin( hdr->sectionSize( c ), qMax( minS, vw / 4 ) );
-					hdr->resizeSection( c, w );
-					remaining -= w;
-				} else if ( i == 0 ) {
-					hdr->resizeSection( c, qMax( minS, remaining ) );
-				} else {
-					const int w = qMax( minS, ( hdr->sectionSize( c ) * remaining ) / qMax( 1, totalW ) );
-					hdr->resizeSection( c, w );
-					remaining -= w;
+			const int avail = qMax( 60, vw - ( ( visCol < hdr->count() && !hdr->isSectionHidden( visCol ) ) ? visW : 0 ) );
+			if ( nameCol < hdr->count() ) {
+				if ( vw < 210 ) {
+					if ( !view->isColumnHidden( nameCol ) ) {
+						view->setColumnHidden( nameCol, true );
+						autoHidName = true;
+					}
+				} else if ( autoHidName ) {
+					view->setColumnHidden( nameCol, false );
+					autoHidName = false;
 				}
+			}
+			const bool nameVis = ( nameCol < hdr->count() && !view->isColumnHidden( nameCol ) );
+			if ( !nameVis ) {
+				hdr->resizeSection( blockCol, avail );
+			} else if ( vw < 240 || hdr->length() > vw ) {
+				const int blockW = qMax( 72, ( avail * 65 ) / 100 );
+				const int nameW = qMax( 40, avail - blockW );
+				hdr->resizeSection( blockCol, blockW );
+				hdr->resizeSection( nameCol, nameW );
 			}
 		}
 		bool eventFilter( QObject * obj, QEvent * ev ) override {
@@ -1757,7 +1766,7 @@ NifSkope::NifSkope( bool background )
 			return false;
 		}
 	};
-	new WwFitListColumnsFilter( list );
+	new WwFitListColumnsFilter( list, nif );
 
 	// Block-list multi-selection (Blender-style): Shift/Ctrl-click several blocks.
 	// Row colours come from NifModel BackgroundRole (active #FFA040 / secondary
@@ -2258,19 +2267,45 @@ NifSkope::NifSkope( bool background )
 	header->setItemDelegate( nif->createDelegate( this, book ) );
 	header->installEventFilter( this );
 	header->header()->moveSection( 1, 2 );
-	header->header()->resizeSection( NifModel::NameCol, 135 );
-	header->header()->resizeSection( NifModel::ValueCol, 250 );
+	header->header()->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+	header->header()->setStretchLastSection( true );
+	header->header()->resizeSection( NifModel::NameCol, 120 );
+	header->header()->resizeSection( NifModel::ValueCol, 100 );
+	header->setHorizontalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 	header->setColumnHidden( NifModel::WwRefCol, true );
 	header->setColumnHidden( NifModel::WwVisCol, true );
 	header->header()->setMinimumSectionSize( 44 );
 	header->setMinimumWidth( 1 );
+	class WwFitHeaderColumnsFilter final : public QObject {
+	public:
+		QPointer<QTreeView> view;
+		explicit WwFitHeaderColumnsFilter( QTreeView * v ) : QObject( v ), view( v ) {
+			if ( v && v->viewport() ) v->viewport()->installEventFilter( this );
+		}
+		void fit() {
+			if ( !view || !view->viewport() || !view->header() ) return;
+			QHeaderView * hdr = view->header();
+			const int vw = view->viewport()->width();
+			if ( vw <= 80 || hdr->length() <= vw ) return;
+			const int nameW = qBound( 64, ( vw * 55 ) / 100, vw - 48 );
+			hdr->resizeSection( NifModel::NameCol, nameW );
+			if ( !hdr->isSectionHidden( NifModel::ValueCol ) )
+				hdr->resizeSection( NifModel::ValueCol, qMax( 44, vw - nameW ) );
+		}
+		bool eventFilter( QObject * obj, QEvent * ev ) override {
+			if ( view && obj == view->viewport() && ( ev->type() == QEvent::Resize || ev->type() == QEvent::Show ) )
+				fit();
+			return false;
+		}
+	};
+	new WwFitHeaderColumnsFilter( header );
 
 	// Standalone Header mode is a file inspector: identify the document first,
 	// then provide one narrow-safe search row before the technical tree.
 	auto * headerInspector = new QWidget( ui->dockWidgetContents_5 );
 	headerInspector->setObjectName( QStringLiteral( "HeaderIdentityStrip" ) );
 	auto * headerInspectorLayout = new QVBoxLayout( headerInspector );
-	headerInspectorLayout->setContentsMargins( 5, 3, 4, 2 );
+	headerInspectorLayout->setContentsMargins( 6, 3, 6, 3 );
 	headerInspectorLayout->setSpacing( 0 );
 	headerIdentity = new QLabel( headerInspector );
 	headerIdentity->setObjectName( QStringLiteral( "HeaderIdentity" ) );
@@ -2291,8 +2326,8 @@ NifSkope::NifSkope( bool background )
 	auto * headerToolbar = new QWidget( ui->dockWidgetContents_5 );
 	headerToolbar->setObjectName( QStringLiteral( "HeaderToolbar" ) );
 	auto * headerToolbarLayout = new QHBoxLayout( headerToolbar );
-	headerToolbarLayout->setContentsMargins( 4, 1, 2, 2 );
-	headerToolbarLayout->setSpacing( 2 );
+	headerToolbarLayout->setContentsMargins( 0, 0, 0, 0 );
+	headerToolbarLayout->setSpacing( 3 );
 	headerSearch = new QLineEdit( headerToolbar );
 	headerSearch->setObjectName( QStringLiteral( "HeaderSearch" ) );
 	headerSearch->setClearButtonEnabled( true );
@@ -6483,12 +6518,19 @@ void NifSkope::updateBlockListFooter()
 			.arg( blockListStatsBlocks )
 			.arg( blockListStatsBlocks == 1 ? tr( "block" ) : tr( "blocks" ) );
 	if ( blockListFooter ) {
-		const QString summary = QStringList{
-			blockText,
-			quantity( blockListStatsShapes, tr( "shape" ), tr( "shapes" ) ),
-			quantity( blockListStatsVertices, tr( "vert" ), tr( "verts" ) ),
-			quantity( blockListStatsTriangles, tr( "tri" ), tr( "tris" ) )
-		}.join( QStringLiteral( " · " ) );
+		const int availW = list && list->viewport() ? list->viewport()->width() : blockListFooter->width();
+		const QString summary = ( availW > 0 && availW < 215 )
+			? tr( "%1 blk · %2 shp · %3 v · %4 t" )
+				.arg( blockListVisibleBlockCount >= 0 ? QStringLiteral( "%1/%2" ).arg( blockListVisibleBlockCount ).arg( blockListStatsBlocks ) : QString::number( blockListStatsBlocks ) )
+				.arg( blockListStatsShapes )
+				.arg( blockListStatsVertices )
+				.arg( blockListStatsTriangles )
+			: QStringList{
+				blockText,
+				quantity( blockListStatsShapes, tr( "shape" ), tr( "shapes" ) ),
+				quantity( blockListStatsVertices, tr( "vert" ), tr( "verts" ) ),
+				quantity( blockListStatsTriangles, tr( "tri" ), tr( "tris" ) )
+			}.join( QStringLiteral( " · " ) );
 		blockListFooter->setText( summary );
 		blockListFooter->setToolTip( tr( "NIF %1 · Bethesda version %2" )
 			.arg( nif->getVersion() ).arg( nif->getBSVersion() ) );
@@ -8514,32 +8556,36 @@ void NifSkope::setListMode()
 	}
 	if ( QHeaderView * head = list->header() ) {
 		head->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
-		head->setStretchLastSection( true );
 	}
 	QTimer::singleShot( 0, list, [this]() {
 		if ( !list || !list->viewport() || !list->header() ) return;
 		QHeaderView * hdr = list->header();
 		const int vw = list->viewport()->width();
-		if ( vw <= 80 || hdr->length() <= vw ) return;
-		QList<int> visCols;
-		for ( int c = 0; c < hdr->count(); ++c )
-			if ( !hdr->isSectionHidden( c ) ) visCols.append( c );
-		if ( visCols.isEmpty() ) return;
-		const int minS = hdr->minimumSectionSize();
-		int remaining = vw;
-		for ( int i = visCols.size() - 1; i >= 0; --i ) {
-			const int c = visCols[i];
-			if ( i == visCols.size() - 1 && visCols.size() > 1 ) {
-				const int w = qMin( hdr->sectionSize( c ), qMax( minS, vw / 4 ) );
-				hdr->resizeSection( c, w );
-				remaining -= w;
-			} else if ( i == 0 ) {
-				hdr->resizeSection( c, qMax( minS, remaining ) );
-			} else {
-				const int w = qMax( minS, qMin( hdr->sectionSize( c ), remaining / 3 ) );
-				hdr->resizeSection( c, w );
-				remaining -= w;
-			}
+		if ( vw <= 80 ) return;
+		hdr->setDefaultAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+		const bool isList = ( list->model() == nif );
+		const int blockCol = isList ? int( NifModel::NameCol ) : 0;
+		const int nameCol = isList ? int( NifModel::ValueCol ) : 1;
+		const int visCol = isList ? int( NifModel::WwVisCol ) : 2;
+		const int visW = WwGlyphs::stripWidth( WwGlyphs::VisSlotCount ) + 6;
+		hdr->setMinimumSectionSize( qMin( 36, visW ) );
+		if ( visCol < hdr->count() && !hdr->isSectionHidden( visCol ) ) {
+			hdr->setSectionResizeMode( visCol, QHeaderView::Fixed );
+			hdr->resizeSection( visCol, visW );
+			hdr->setStretchLastSection( false );
+		}
+		const int avail = qMax( 60, vw - ( ( visCol < hdr->count() && !hdr->isSectionHidden( visCol ) ) ? visW : 0 ) );
+		if ( nameCol < hdr->count() && vw < 210 ) {
+			list->setColumnHidden( nameCol, true );
+		}
+		const bool nameVis = ( nameCol < hdr->count() && !list->isColumnHidden( nameCol ) );
+		if ( !nameVis ) {
+			hdr->resizeSection( blockCol, avail );
+		} else if ( vw < 240 || hdr->length() > vw ) {
+			const int blockW = qMax( 72, ( avail * 65 ) / 100 );
+			const int nameW = qMax( 40, avail - blockW );
+			hdr->resizeSection( blockCol, blockW );
+			hdr->resizeSection( nameCol, nameW );
 		}
 	} );
 	wireBlockListSelection();

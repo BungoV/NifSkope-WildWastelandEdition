@@ -224,22 +224,27 @@ protected:
 	void paintEvent( QPaintEvent * ) override
 	{
 		QPainter p( this );
-		p.fillRect( rect(), QColor( wwSkinColor( "bgTree" ) ) );
+		p.setRenderHint( QPainter::Antialiasing, true );
+		const QRectF outerRect = QRectF( rect() ).adjusted( 0.5, 0.5, -0.5, -0.5 );
+		p.setPen( Qt::NoPen );
+		p.setBrush( QColor( wwSkinColor( "bgTree" ) ) );
+		p.drawRoundedRect( outerRect, 3.0, 3.0 );
 		if ( cw <= 0 || ch <= 0 ) {
 			p.setPen( QColor( wwSkinColor( "textMuted" ) ) );
 			p.drawText( rect(), Qt::AlignCenter, tr( "pick a worldspace to see it here" ) );
 			p.setPen( QColor( wwSkinColor( "borderCard" ) ) );
 			p.setBrush( Qt::NoBrush );
-			p.drawRect( rect().adjusted( 0, 0, -1, -1 ) );
+			p.drawRoundedRect( outerRect, 3.0, 3.0 );
 			return;
 		}
 		// fit the cell grid into the widget, keep the aspect, centre it
 		const int pad = 4;
+		const int labelBand = label.isEmpty() ? 0 : 22;
 		const double sx = double( width() - 2 * pad ) / cw;
-		const double sy = double( height() - 2 * pad - ( label.isEmpty() ? 0 : 16 ) ) / ch;
+		const double sy = double( height() - 2 * pad - labelBand ) / ch;
 		const double s = qMax( 0.01, qMin( sx, sy ) );
 		const double ox = ( width() - s * cw ) * 0.5;
-		const double oy = pad + ( height() - 2 * pad - ( label.isEmpty() ? 0 : 16 ) - s * ch ) * 0.5;
+		const double oy = pad + ( height() - 2 * pad - labelBand - s * ch ) * 0.5;
 		static const QColor colours[8] = {
 			QColor( 62, 62, 66 ),      // Pending
 			QColor( 58, 78, 110 ),     // Scanned
@@ -263,10 +268,10 @@ protected:
 		p.setPen( QColor( wwSkinColor( "borderCard" ) ) );
 		p.setBrush( Qt::NoBrush );
 		p.drawRect( QRectF( ox, oy, s * cw, s * ch ) );
-		p.drawRect( rect().adjusted( 0, 0, -1, -1 ) );
+		p.drawRoundedRect( outerRect, 3.0, 3.0 );
 		if ( !label.isEmpty() ) {
 			p.setPen( QColor( wwSkinColor( "textMuted" ) ) );
-			p.drawText( QRect( 0, height() - 16, width(), 16 ), Qt::AlignCenter, label );
+			p.drawText( QRect( 0, height() - 20, width(), 16 ), Qt::AlignCenter, label );
 		}
 	}
 
@@ -705,7 +710,7 @@ public:
 		resourceList->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 		resourceList->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		resourceList->setTextElideMode( Qt::ElideMiddle );
-		resourceList->setMaximumHeight( 48 );
+		resourceList->setFixedHeight( 78 );
 		resourceList->addItems( settings.value( QStringLiteral( "LodGeneration/resources" ) ).toStringList() );
 		resourceList->setToolTip( tr(
 			"Mod folders and .ba2 / .bsa archives the meshes, textures and materials come\n"
@@ -925,7 +930,7 @@ public:
 			Form f = form( 24 );
 			heightmapSizeBox = new QComboBox( page );
 			heightmapSizeBox->setObjectName( QStringLiteral( "LodgenHeightmapSizeBox" ) );
-			heightmapSizeBox->addItem( tr( "Native - one texel per land sample, lossless" ), 0 );
+			heightmapSizeBox->addItem( tr( "Native (1 px / sample)" ), 0 );
 			heightmapSizeBox->addItem( QStringLiteral( "4096" ), 4096 );
 			heightmapSizeBox->addItem( QStringLiteral( "8192" ), 8192 );
 			heightmapSizeBox->setToolTip( tr( "Native is 32 texels a cell (6144 for the Commonwealth) and reproduces the\n"
@@ -2000,7 +2005,7 @@ public:
 		progressPage->setStyleSheet( QStringLiteral( "QWidget#LodgenProgressPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * pOuter = new QVBoxLayout( progressPage );
-		pOuter->setContentsMargins( 6, 6, 6, 6 );
+		pOuter->setContentsMargins( 0, 6, 0, 0 );
 		pOuter->setSpacing( 6 );
 		auto * progressCard = new QFrame( progressPage );
 		progressCard->setObjectName( QStringLiteral( "Card" ) );
@@ -2021,6 +2026,8 @@ public:
 		progress->setValue( 0 );
 		progress->setTextVisible( true );
 		progress->setFormat( tr( "Idle" ) );
+		progress->setStyleSheet( QStringLiteral( "QProgressBar { color: %1; }" )
+			.arg( wwSkinColor( "textMuted" ) ) );
 		pl->addWidget( progress );
 		previewCheck = new QCheckBox( tr( "Show chunks in the viewport as they finish" ), progressCard );
 		previewCheck->setChecked( true );
@@ -2076,7 +2083,7 @@ public:
 		actionBar->setObjectName( QStringLiteral( "LodgenActionBar" ) );
 		actionBar->setAttribute( Qt::WA_StyledBackground, true );
 		actionBar->setStyleSheet( QStringLiteral( "#LodgenActionBar { background: %1; border-top: 1px solid %2; }" )
-			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
+			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderDim" ) ) );
 		auto * ab = new QVBoxLayout( actionBar );
 		ab->setContentsMargins( 0, 6, 0, 0 );
 		ab->setSpacing( 6 );
@@ -2109,7 +2116,7 @@ public:
 				"QPushButton#LodgenGenerateButton:hover { background: #4a82b8; border-color: #77a7d3; }"
 				"QPushButton#LodgenGenerateButton:pressed { background: #325c84; }"
 				"QPushButton#LodgenGenerateButton:disabled { background: %1; border-color: %2; color: %3; }" )
-				.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
+				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
 			cancelButton = new QPushButton( tr( "Cancel" ), actionBar );
 			cancelButton->setObjectName( QStringLiteral( "LodgenCancelButton" ) );
 			cancelButton->setEnabled( false );
@@ -3131,7 +3138,9 @@ private:
 		if ( job.lodt || job.heightmap ) {
 			progress->setRange( 0, 1000 );
 			progress->setValue( 0 );
-			progress->setFormat( tr( "loading the worldspace\u2026" ) );
+			progress->setStyleSheet( QStringLiteral( "QProgressBar { color: %1; }" )
+			.arg( wwSkinColor( "textBright" ) ) );
+		progress->setFormat( tr( "loading the worldspace\u2026" ) );
 			if ( worker.joinable() )
 				worker.join();
 			worker = std::thread( [this, job]() { runWorldJob( job ); } );
@@ -3914,6 +3923,8 @@ private:
 		running = false;
 		cancelButton->setEnabled( false );
 		refreshSummary();		// Generate comes back only if the panel can still run
+		progress->setStyleSheet( QStringLiteral( "QProgressBar { color: %1; }" )
+			.arg( wwSkinColor( "textMuted" ) ) );
 		progress->setFormat( message.isEmpty() ? tr( "done" ) : message.section( QChar( '\n' ), 0, 0 ) );
 		if ( progress->maximum() > 0 && !cancelFlag )
 			progress->setValue( progress->maximum() );

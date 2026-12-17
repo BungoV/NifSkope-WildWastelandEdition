@@ -122,10 +122,8 @@ public:
 		arrow->setAutoRaise( true );
 		arrow->setFixedSize( 16, 16 );
 		arrow->setToolTip( tr( "Show or hide these settings" ) );
-		auto * hdr = wwHeading( title, this );
+		auto * hdr = new QLabel( title, this );
 		hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
-		hdr->setStyleSheet( QStringLiteral(
-			"color: %1; font-weight: 600;" ).arg( wwSkinColor( "accent" ) ) );
 		header->addWidget( arrow, 0 );
 		header->addWidget( hdr, 1 );
 		v->addLayout( header );
@@ -228,9 +226,11 @@ public:
 		outer->setContentsMargins( 0, 0, 0, 0 );
 		outer->setSpacing( 0 );
 		auto * sidePanel = new QFrame( this );
-		sidePanel->setObjectName( QStringLiteral( "SidePanel" ) );
+		sidePanel->setObjectName( QStringLiteral( "WaterMarkBody" ) );
+		sidePanel->setStyleSheet( QStringLiteral(
+			"QFrame#WaterMarkBody { background: transparent; border: none; }" ) );
 		auto * sideLay = new QVBoxLayout( sidePanel );
-		sideLay->setContentsMargins( 0, 0, 0, 0 );
+		sideLay->setContentsMargins( 6, 6, 6, 6 );
 		sideLay->setSpacing( 0 );
 		outer->addWidget( sidePanel, 1 );
 
@@ -253,7 +253,7 @@ public:
 		page->setStyleSheet( QStringLiteral( "QWidget#WaterMarkSettingsPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
-		layout->setContentsMargins( 6, 6, 6, 6 );
+		layout->setContentsMargins( 0, 0, 6, 0 );
 		layout->setSpacing( 6 );
 		scroll->setWidget( page );
 		splitter->addWidget( scroll );
@@ -264,15 +264,11 @@ public:
 			card->setMinimumWidth( 0 );
 			card->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 			auto * cl = new QVBoxLayout( card );
-			cl->setSizeConstraint( QLayout::SetMinimumSize );
 			cl->setContentsMargins( 6, 6, 6, 6 );
 			cl->setSpacing( 6 );
 			if ( !title.isEmpty() ) {
-				auto * hdr = wwHeading( title, card );
+				auto * hdr = new QLabel( title, card );
 				hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
-				hdr->setStyleSheet( QStringLiteral(
-					"color: %1; font-weight: 600; padding-bottom: 2px; border-bottom: 1px solid %2;" )
-					.arg( wwSkinColor( "accent" ), wwSkinColor( "borderTab" ) ) );
 				cl->addWidget( hdr );
 			}
 			layout->addWidget( card );
@@ -537,9 +533,9 @@ public:
 		footer->setObjectName( QStringLiteral( "WaterMarkFooter" ) );
 		footer->setAttribute( Qt::WA_StyledBackground, true );
 		footer->setStyleSheet( QStringLiteral( "#WaterMarkFooter { background: %1; border-top: 1px solid %2; }" )
-			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderStrong" ) ) );
+			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderDim" ) ) );
 		auto * fv = new QVBoxLayout( footer );
-		fv->setContentsMargins( 6, 6, 6, 6 );
+		fv->setContentsMargins( 0, 6, 0, 0 );
 		fv->setSpacing( 6 );
 
 		summary = new QLabel( footer );
@@ -555,7 +551,8 @@ public:
 		bh->addStretch( 1 );
 		auto * windowButton = new QPushButton( tr( "Water window" ), bar );
 		windowButton->setObjectName( QStringLiteral( "WaterMarkWindowButton" ) );
-		windowButton->setMinimumHeight( 26 );
+		windowButton->setMinimumHeight( 24 );
+		windowButton->setMaximumHeight( 24 );
 		windowButton->setToolTip( tr( "Open the water window: the whole flow map, the curves and every\n"
 			"marking tool, draggable, resizable and full-screen on F11" ) );
 		connect( windowButton, &QPushButton::clicked, this, [this]() {
@@ -568,23 +565,26 @@ public:
 		bh->addWidget( windowButton, 0 );
 		reloadButton = new QPushButton( tr( "Reload" ), bar );
 		reloadButton->setObjectName( QStringLiteral( "WaterMarkReloadButton" ) );
-		reloadButton->setMinimumHeight( 26 );
+		reloadButton->setMinimumHeight( 24 );
+		reloadButton->setMaximumHeight( 24 );
 		reloadButton->setToolTip( tr( "Read the file again and re-derive the planes from the\n"
 			"strokes it carries, throwing away anything unsaved." ) );
 		solveButton = new QPushButton( tr( "Solve" ), bar );
 		solveButton->setObjectName( QStringLiteral( "WaterMarkSolveButton" ) );
-		solveButton->setMinimumHeight( 26 );
+		solveButton->setMinimumHeight( 24 );
+		solveButton->setMaximumHeight( 24 );
 		solveButton->setToolTip( tr( "Spread the strokes through the bodies they were drawn on" ) );
 		saveButton = new QPushButton( tr( "Save" ), bar );
 		saveButton->setObjectName( QStringLiteral( "WaterMarkSaveButton" ) );
-		saveButton->setMinimumHeight( 26 );
+		saveButton->setMinimumHeight( 24 );
+		saveButton->setMaximumHeight( 24 );
 		saveButton->setStyleSheet( QStringLiteral(
 			"QPushButton#WaterMarkSaveButton { background: #3d6f9f; border: 1px solid #5d92c5; "
-			"border-radius: 2px; color: #ffffff; font-weight: 600; min-height: 26px; padding: 2px 12px; }"
+			"border-radius: 3px; color: #ffffff; font-weight: 600; min-height: 24px; max-height: 24px; padding: 0px 12px; }"
 			"QPushButton#WaterMarkSaveButton:hover { background: #4a82b8; border-color: #77a7d3; }"
 			"QPushButton#WaterMarkSaveButton:pressed { background: #325c84; }"
 			"QPushButton#WaterMarkSaveButton:disabled { background: %1; border-color: %2; color: %3; }" )
-			.arg( wwSkinColor( "bgBtn" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
+			.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
 		saveButton->setToolTip( tr( "Write the strokes and the planes they derive into the file" ) );
 		bh->addWidget( reloadButton, 0 );
 		bh->addWidget( solveButton, 0 );

@@ -147,11 +147,11 @@ QWidget#ViewportHeaderBar QToolButton#qt_toolbar_ext_button {
     margin: 0px;
 }
 QWidget#ViewportHeaderBar QToolButton#qt_toolbar_ext_button {
-    min-width: 14px;
-    max-width: 14px;
+    min-width: 16px;
+    max-width: 16px;
     min-height: 18px;
     max-height: 18px;
-    padding: 0px;
+    padding: 0px 2px 0px 0px;
     margin: 0px;
     background: transparent;
     border: none;
@@ -335,12 +335,20 @@ QToolTip {
 
 /* ------------------------------------------------------------------- views */
 
-QTreeView, QTreeWidget, QListView, QListWidget, QTableView, QTableWidget {
+QTreeView, QTreeWidget, QTableView, QTableWidget {
     background: ${bgTree};
     alternate-background-color: ${bgAlt};
-    border: 1px solid ${border};
+    border: 1px solid ${borderDim};
     border-radius: 3px;
-    padding: 6px;
+    padding: 0px;
+    outline: none;
+}
+QListView, QListWidget {
+    background: ${bgTree};
+    alternate-background-color: ${bgAlt};
+    border: 1px solid ${borderDim};
+    border-radius: 3px;
+    padding: 2px;
     outline: none;
 }
 QPlainTextEdit, QTextEdit {
@@ -384,7 +392,8 @@ QLabel#BlockListBreadcrumb {
 }
 QLabel#BlockListFooter {
     color: ${textMuted};
-    padding: 2px 6px 3px 6px;
+    font-size: 8.5pt;
+    padding: 2px 3px;
 }
 
 /* Fix display of Settings category list */
@@ -577,7 +586,7 @@ QStackedWidget#LeftColumnStack, QStackedWidget#LodPanelStack {
     padding: 0px;
 }
 QStackedWidget#LeftColumnStack {
-    padding: 2px;
+    padding: 6px;
 }
 QWidget#LeftColumnHost QToolButton[popupMode="2"],
 QWidget#LeftColumnHost QToolButton[popupMode="1"] {
@@ -608,10 +617,41 @@ QToolButton#BlockListTypeFilter:pressed, QToolButton#BlockListTypeFilter:checked
     border-color: ${focus};
     color: ${textBright};
 }
-QToolButton#BlockListOptions, QToolButton#BlockDetailsOptions {
+QToolButton#BlockDetailsPinnedOnly {
+    background: ${bgBtn};
+    border: 1px solid ${borderBtn};
+    border-radius: 3px;
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
+    padding: 0px;
+    color: ${textMuted};
+}
+QToolButton#BlockDetailsPinnedOnly:hover {
+    background: ${bgBtnHover};
+    border-color: ${borderHover};
+    color: ${textBright};
+}
+QToolButton#BlockDetailsPinnedOnly:checked {
+    background: ${bgBtnDown};
+    border-color: ${focus};
+    color: ${accentText};
+}
+QToolButton#BlockListPin {
+    max-width: 32px;
+}
+QToolButton#BlockListRelations {
+    padding: 0px 4px;
+}
+QToolButton#BlockListRelations::menu-indicator {
+    image: none;
+    width: 0px;
+}
+QToolButton#BlockListOptions, QToolButton#BlockDetailsOptions, QToolButton#HeaderOptions {
     padding: 0px;
 }
-QToolButton#BlockListOptions::menu-indicator, QToolButton#BlockDetailsOptions::menu-indicator {
+QToolButton#BlockListOptions::menu-indicator, QToolButton#BlockDetailsOptions::menu-indicator, QToolButton#HeaderOptions::menu-indicator {
     image: none;
     width: 0px;
 }
