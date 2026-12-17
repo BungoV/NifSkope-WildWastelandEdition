@@ -1113,7 +1113,7 @@ WaterWindow::WaterWindow( QMainWindow * mw )
 			return l;
 		}
 	};
-	const int labelW = 132;      // fits "Flow samples per cell" under its indent
+	const int labelW = 132;      // fits the longest label ("Flow samples") under its indent
 	auto form = [labelW]( int indent ) {
 		Form f;
 		f.g = new QGridLayout();
@@ -1356,7 +1356,7 @@ WaterWindow::WaterWindow( QMainWindow * mw )
 		flowRateBox->setToolTip( tr( "How many flow samples a cell the file stores. The curves are world\n"
 			"coordinates, so this can change without losing them." ) );
 		wwMatchFieldStyle( flowRateBox );
-		fl.add( bodyW, tr( "Flow samples per cell" ), flowRateBox );
+		fl.add( bodyW, tr( "Flow samples" ), flowRateBox );	// the Water panel's word for it (Wave 170)
 		bv->addLayout( fl.g );
 	}
 	layout->addWidget( filesSection );

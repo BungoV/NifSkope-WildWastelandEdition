@@ -791,6 +791,27 @@ QPushButton {
 QPushButton:hover { background: ${bgBtnHover}; border-color: ${borderHover}; }
 QPushButton:pressed, QPushButton:checked { background: ${bgBtnDown}; border-color: ${focus}; }
 QPushButton:disabled { background: ${bgCombo}; border-color: ${borderDisabled}; color: ${textDisabled}; }
+/* The panel's one commit action (LOD Generate, Water Save). Was two identical inline sheets of literal blues
+   that a theme switch never reached. Two ids because qss has no class selector; each is unique to its panel. */
+QPushButton#LodgenGenerateButton, QPushButton#WaterMarkSaveButton {
+    background: ${primary};
+    border-color: ${primaryBorder};
+    color: ${primaryText};
+    font-weight: 600;
+    padding: 0px 12px;
+}
+QPushButton#LodgenGenerateButton:hover, QPushButton#WaterMarkSaveButton:hover {
+    background: ${primaryHover};
+    border-color: ${primaryHoverBorder};
+}
+QPushButton#LodgenGenerateButton:pressed, QPushButton#WaterMarkSaveButton:pressed { background: ${primaryDown}; }
+QPushButton#LodgenGenerateButton:disabled, QPushButton#WaterMarkSaveButton:disabled {
+    background: ${bgCombo};
+    border-color: ${borderDisabled};
+    color: ${textDisabled};
+    font-weight: 400;
+}
+QPushButton#LodgenCancelButton { padding: 0px 12px; }
 QPushButton::menu-indicator {
     image: url(:/wnd/chevron_down.xpm);
     subcontrol-origin: padding;

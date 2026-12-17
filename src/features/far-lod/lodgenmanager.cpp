@@ -2110,20 +2110,12 @@ public:
 			startButton->setDefault( true );
 			startButton->setMinimumHeight( 24 );
 			startButton->setMaximumHeight( 24 );
-			startButton->setStyleSheet( QStringLiteral(
-				"QPushButton#LodgenGenerateButton { background: #3d6f9f; border: 1px solid #5d92c5; "
-				"border-radius: 3px; color: #ffffff; font-weight: 600; min-height: 24px; max-height: 24px; padding: 0px 12px; }"
-				"QPushButton#LodgenGenerateButton:hover { background: #4a82b8; border-color: #77a7d3; }"
-				"QPushButton#LodgenGenerateButton:pressed { background: #325c84; }"
-				"QPushButton#LodgenGenerateButton:disabled { background: %1; border-color: %2; color: %3; }" )
-				.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
+			// its primary look is res/style.qss's QPushButton#LodgenGenerateButton (skin names primary*)
 			cancelButton = new QPushButton( tr( "Cancel" ), actionBar );
 			cancelButton->setObjectName( QStringLiteral( "LodgenCancelButton" ) );
 			cancelButton->setEnabled( false );
 			cancelButton->setMinimumHeight( 24 );
 			cancelButton->setMaximumHeight( 24 );
-			cancelButton->setStyleSheet( QStringLiteral(
-				"QPushButton#LodgenCancelButton { border-radius: 3px; min-height: 24px; max-height: 24px; padding: 0px 12px; }" ) );
 			btnRow->addWidget( startButton, 0 );
 			btnRow->addWidget( cancelButton, 0 );
 			ab->addLayout( btnRow );

@@ -581,13 +581,7 @@ public:
 		saveButton->setObjectName( QStringLiteral( "WaterMarkSaveButton" ) );
 		saveButton->setMinimumHeight( 24 );
 		saveButton->setMaximumHeight( 24 );
-		saveButton->setStyleSheet( QStringLiteral(
-			"QPushButton#WaterMarkSaveButton { background: #3d6f9f; border: 1px solid #5d92c5; "
-			"border-radius: 3px; color: #ffffff; font-weight: 600; min-height: 24px; max-height: 24px; padding: 0px 12px; }"
-			"QPushButton#WaterMarkSaveButton:hover { background: #4a82b8; border-color: #77a7d3; }"
-			"QPushButton#WaterMarkSaveButton:pressed { background: #325c84; }"
-			"QPushButton#WaterMarkSaveButton:disabled { background: %1; border-color: %2; color: %3; }" )
-			.arg( wwSkinColor( "bgCombo" ), wwSkinColor( "borderDisabled" ), wwSkinColor( "textDisabled" ) ) );
+		// its primary look is res/style.qss's QPushButton#WaterMarkSaveButton (skin names primary*)
 		saveButton->setToolTip( tr( "Write the strokes and the planes they derive into the file" ) );
 		bh->addWidget( reloadButton, 0 );
 		bh->addWidget( solveButton, 0 );

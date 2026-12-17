@@ -774,6 +774,13 @@ static const struct WwSkinVar { const char * name; const char * dark; const char
 	{ "bgToolHover",  "#3a3d43", "#dcdfe3" },  // borderless toolbar button hover
 	{ "bgToolDown",   "#2f3237", "#cdd1d6" },  // borderless toolbar button pressed
 	{ "bgActive",     "#3d6f9f", "#2a82da" },  // subtle active/selected blue
+	// A panel's one commit button (Generate, Save). Dark values are the literals the two inline sheets carried.
+	{ "primary",            "#3d6f9f", "#2a82da" },
+	{ "primaryBorder",      "#5d92c5", "#1f6bb8" },
+	{ "primaryHover",       "#4a82b8", "#3d90e2" },
+	{ "primaryHoverBorder", "#77a7d3", "#2a6fb3" },
+	{ "primaryDown",        "#325c84", "#1f6bb8" },
+	{ "primaryText",        "#ffffff", "#ffffff" },
 	{ "bgHeader",     "#2c2f33", "#e0e0e0" },  // header view sections
 	{ "bgTabHover",   "#32353b", "#dcdedf" },  // tab hover
 	{ "border",       "#4d5056", "#b4b4b4" },
@@ -31677,12 +31684,56 @@ void NifSkope::changeEvent( QEvent * e )
 	}
 }
 
+#ifdef Q_OS_WIN
+namespace {
+/*! Wave 172: ONE TITLE BAR COLOUR FOR EVERY WINDOW. Only this main window asked DWM for the dark caption, so
+ *  in the dark theme every other framed window -- the colour picker, the Water window, message boxes, Qt's
+ *  own dialogs -- opened under Windows' white title bar. QEvent::Show reaches a widget after its native
+ *  window exists and before it is mapped, so the caption is right on the first frame. Popups, tool windows
+ *  and frameless windows have no caption and are left alone. */
+class WwDarkCaptionFilter final : public QObject
+{
+public:
+	using QObject::QObject;
+	bool eventFilter( QObject * o, QEvent * e ) override
+	{
+		if ( e->type() != QEvent::Show || !o->isWidgetType() )
+			return false;
+		auto * w = static_cast<QWidget *>( o );
+		if ( !w->isWindow() || w->property( "wwDarkCaption" ).isValid()
+			|| ( w->windowFlags() & Qt::FramelessWindowHint ) )
+			return false;
+		const Qt::WindowType t = w->windowType();
+		if ( t != Qt::Window && t != Qt::Dialog )
+			return false;
+		w->setProperty( "wwDarkCaption", true );
+		using DwmSetAttrFn = long( __stdcall * )( void *, unsigned long, const void *, unsigned long );
+		static auto dwmSetAttr = reinterpret_cast<DwmSetAttrFn>(
+			QLibrary::resolve( QStringLiteral( "dwmapi" ), "DwmSetWindowAttribute" ) );
+		if ( dwmSetAttr ) {
+			const unsigned long useDark = wwSkinLightTheme ? 0ul : 1ul;
+			void * hwnd = reinterpret_cast<void *>( w->winId() );
+			// 20 = DWMWA_USE_IMMERSIVE_DARK_MODE; Windows 10 before 20H1 knew it as 19
+			if ( dwmSetAttr( hwnd, 20ul, &useDark, sizeof( useDark ) ) != 0 )
+				dwmSetAttr( hwnd, 19ul, &useDark, sizeof( useDark ) );
+		}
+		return false;
+	}
+};
+} // namespace
+#endif
+
 void NifSkope::showEvent( QShowEvent * e )
 {
 	QMainWindow::showEvent( e );
 #ifdef Q_OS_WIN
 	if ( !wwWinFrameInitialized ) {
 		wwWinFrameInitialized = true;
+		static bool captionFilterInstalled = false;	// once per application, not per NifSkope window
+		if ( !captionFilterInstalled ) {
+			captionFilterInstalled = true;
+			qApp->installEventFilter( new WwDarkCaptionFilter( qApp ) );
+		}
 		HWND hwnd = reinterpret_cast<HWND>( winId() );
 		if ( hwnd ) {
 			using DwmSetAttrFn = long( __stdcall * )( void *, unsigned long, const void *, unsigned long );
