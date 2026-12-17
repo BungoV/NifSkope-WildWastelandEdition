@@ -652,6 +652,8 @@ QDockWidget * tlCreateUnfuckManagerDock( NifModel * nif, QMainWindow * mw, GLVie
 				? QString::fromUtf8( issueClasses[c].title )
 				: QObject::tr( "%1 (uncatalogued)" ).arg( findings.at( idx.first() ).spell );
 			group->setText( 0, QObject::tr( "%1 — %n", nullptr, idx.size() ).arg( title ) );
+			// The docked list elides at ~270px; the count and the rest live here.
+			group->setToolTip( 0, group->text( 0 ) );
 			QFont gf = group->font( 0 );
 			gf.setBold( true );
 			group->setFont( 0, gf );
@@ -661,6 +663,7 @@ QDockWidget * tlCreateUnfuckManagerDock( NifModel * nif, QMainWindow * mw, GLVie
 				const Finding & f = findings.at( i );
 				auto * item = new QTreeWidgetItem( group );
 				item->setText( 0, f.text );
+				item->setToolTip( 0, f.text );	// elided in the dock; the whole finding on hover
 				item->setData( 0, BlockRole, f.block );
 				item->setData( 0, SpellRole, f.spell );
 
@@ -709,12 +712,18 @@ QDockWidget * tlCreateUnfuckManagerDock( NifModel * nif, QMainWindow * mw, GLVie
 				// say what it will do to the rest of the file.
 				group->setText( 1, wholeFile );
 				group->setToolTip( 1, QString::fromUtf8( issueClasses[c].note ) );
+			} else {
+				group->setFirstColumnSpanned( true );	// no action cell: the title gets the row
 			}
 			if ( known && *issueClasses[c].note ) {
 				auto * note = new QTreeWidgetItem( group );
 				note->setText( 0, QString::fromUtf8( issueClasses[c].note ) );
 				note->setForeground( 0, muted );
 				note->setData( 0, BlockRole, -1 );
+				note->setToolTip( 0, note->text( 0 ) );
+				// No action cell, so the explanation takes the whole row, not
+				// the Issue column's share of it ("A copied mesh keeps the…").
+				note->setFirstColumnSpanned( true );
 			}
 			group->setExpanded( true );
 		}
