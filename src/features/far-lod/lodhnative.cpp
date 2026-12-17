@@ -23,11 +23,14 @@ BSD License - see nifskope.h
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSet>
+#include <QSettings>
 #include <QVector>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <vector>
 
@@ -108,96 +111,6 @@ qint32 createSharedLodhShader( NifModel * nif,
 	return nif->getBlockNumber( iShader );
 }
 
-QString findMatchingBtr( const QString & dataRoot, const QString & lodhDir,
-	const QString & wsLabel, int dim, int cx, int cy )
-{
-	const QString stem = QStringLiteral( "%1.%2.%3.%4" ).arg( wsLabel ).arg( dim ).arg( cx ).arg( cy );
-	const QString fileBtr = stem + QStringLiteral( ".BTR" );
-	const QString candidates[4] = {
-		QDir( dataRoot ).filePath( fileBtr ),
-		QDir( dataRoot ).filePath( QStringLiteral( "Meshes/Terrain/%1/%2" ).arg( wsLabel, fileBtr ) ),
-		QDir( lodhDir ).filePath( fileBtr ),
-		QDir( dataRoot ).filePath( QStringLiteral( "FO4CSLOD/%1/%2" ).arg( wsLabel, fileBtr ) ),
-	};
-	for ( const QString & cand : candidates ) {
-		const QFileInfo cfi( cand );
-		if ( cfi.exists() && cfi.isFile() )
-			return cfi.absoluteFilePath();
-	}
-	return QString();
-}
-
-Transform btrWorldTransform( const NifModel & src, const QModelIndex & iShape )
-{
-	Transform t( &src, iShape );
-	QModelIndex p = src.getBlockIndex( src.getParent( src.getBlockNumber( iShape ) ) );
-	for ( int hop = 0; hop < 64 && p.isValid() && src.blockInherits( p, "NiAVObject" ); hop++ ) {
-		t = Transform( &src, p ) * t;
-		p = src.getBlockIndex( src.getParent( src.getBlockNumber( p ) ) );
-	}
-	return t;
-}
-
-bool btrShapeIsWater( const NifModel & src, const QModelIndex & iShape )
-{
-	const qint32 sp = src.getLink( iShape, "Shader Property" );
-	const QModelIndex iSh = src.getBlockIndex( sp );
-	if ( iSh.isValid() && ( src.isNiBlock( iSh, "BSWaterShaderProperty" ) || src.isNiBlock( iSh, "BSEffectShaderProperty" ) ) )
-		return true;
-	if ( src.get<QString>( iShape, "Name" ).compare( QLatin1String( "WATER" ), Qt::CaseInsensitive ) == 0 )
-		return true;
-	QModelIndex p = src.getBlockIndex( src.getParent( src.getBlockNumber( iShape ) ) );
-	for ( int hop = 0; hop < 16 && p.isValid() && src.blockInherits( p, "NiAVObject" ); hop++ ) {
-		if ( src.get<QString>( p, "Name" ).compare( QLatin1String( "WATER" ), Qt::CaseInsensitive ) == 0 )
-			return true;
-		p = src.getBlockIndex( src.getParent( src.getBlockNumber( p ) ) );
-	}
-	return false;
-}
-
-void rasterTriToHeightGrid( const Vector3 & p0, const Vector3 & p1, const Vector3 & p2,
-	std::vector<float> & gridH, int gridN, double x0, double y0, double cellSize )
-{
-	const double x10 = double( p1[0] ) - double( p0[0] );
-	const double y10 = double( p1[1] ) - double( p0[1] );
-	const double x20 = double( p2[0] ) - double( p0[0] );
-	const double y20 = double( p2[1] ) - double( p0[1] );
-	const double area2 = x10 * y20 - y10 * x20;
-	if ( std::fabs( area2 ) < 1e-3 )
-		return;	// vertical skirt or degenerate triangle
-
-	const double invArea2 = 1.0 / area2;
-	const double minX = std::min( { double( p0[0] ), double( p1[0] ), double( p2[0] ) } );
-	const double maxX = std::max( { double( p0[0] ), double( p1[0] ), double( p2[0] ) } );
-	const double minY = std::min( { double( p0[1] ), double( p1[1] ), double( p2[1] ) } );
-	const double maxY = std::max( { double( p0[1] ), double( p1[1] ), double( p2[1] ) } );
-
-	const int ix0 = std::max( 0, int( std::floor( ( minX - x0 ) / cellSize - 0.5 ) ) );
-	const int ix1 = std::min( gridN - 1, int( std::ceil( ( maxX - x0 ) / cellSize - 0.5 ) ) );
-	const int iy0 = std::max( 0, int( std::floor( ( minY - y0 ) / cellSize - 0.5 ) ) );
-	const int iy1 = std::min( gridN - 1, int( std::ceil( ( maxY - y0 ) / cellSize - 0.5 ) ) );
-	if ( ix0 > ix1 || iy0 > iy1 )
-		return;
-
-	for ( int j = iy0; j <= iy1; j++ ) {
-		const double py = y0 + ( double( j ) + 0.5 ) * cellSize;
-		for ( int i = ix0; i <= ix1; i++ ) {
-			const double px = x0 + ( double( i ) + 0.5 ) * cellSize;
-			const double w1 = ( ( px - double( p0[0] ) ) * y20 - ( py - double( p0[1] ) ) * x20 ) * invArea2;
-			if ( w1 < -1e-4 )
-				continue;
-			const double w2 = ( x10 * ( py - double( p0[1] ) ) - y10 * ( px - double( p0[0] ) ) ) * invArea2;
-			if ( w2 < -1e-4 || w1 + w2 > 1.0 + 1e-4 )
-				continue;
-			const double w0 = 1.0 - w1 - w2;
-			const float z = float( w0 * double( p0[2] ) + w1 * double( p1[2] ) + w2 * double( p2[2] ) );
-			float & dst = gridH[size_t( j ) * size_t( gridN ) + size_t( i )];
-			if ( z > dst )
-				dst = z;
-		}
-	}
-}
-
 WwWaterRecord defaultLodhWaterRecord()
 {
 	WwWaterRecord rec;
@@ -232,22 +145,91 @@ QString findMatchingLodl( const QString & dataRoot, const QString & lodhDir, con
 		return QString();
 	const QString fileLodl = wsLabel + QStringLiteral( ".lodl" );
 	const QString relUnderFo4cs = QStringLiteral( "FO4CSLOD/%1/%2" ).arg( wsLabel, fileLodl );
+
+	auto tryFile = []( const QString & path ) -> QString {
+		if ( path.isEmpty() )
+			return QString();
+		const QFileInfo cfi( path );
+		if ( cfi.exists() && cfi.isFile() )
+			return cfi.absoluteFilePath();
+		return QString();
+	};
+	auto tryRoot = [&]( const QString & root ) -> QString {
+		if ( root.isEmpty() )
+			return QString();
+		return tryFile( QDir( root ).filePath( relUnderFo4cs ) );
+	};
+
+	// (a) dataRoot/FO4CSLOD/<wsLabel>/<wsLabel>.lodl
+	// (b) <lodhDir>/../<wsLabel>.lodl and <lodhDir>/<wsLabel>.lodl
 	const QString directCandidates[3] = {
 		QDir( dataRoot ).filePath( relUnderFo4cs ),
 		QDir( lodhDir ).filePath( QStringLiteral( "../%1" ).arg( fileLodl ) ),
 		QDir( lodhDir ).filePath( fileLodl ),
 	};
 	for ( const QString & cand : directCandidates ) {
-		const QFileInfo cfi( cand );
-		if ( cfi.exists() && cfi.isFile() )
-			return cfi.absoluteFilePath();
+		if ( const QString hit = tryFile( cand ); !hit.isEmpty() )
+			return hit;
 	}
+
+	// (c) Every folder in Game::GameManager::folders(Game::FALLOUT_4)
 	const QStringList fo4Folders = Game::GameManager::folders( Game::FALLOUT_4 );
 	for ( const QString & folder : fo4Folders ) {
-		const QFileInfo cfi( QDir( folder ).filePath( relUnderFo4cs ) );
-		if ( cfi.exists() && cfi.isFile() )
-			return cfi.absoluteFilePath();
+		if ( const QString hit = tryRoot( folder ); !hit.isEmpty() )
+			return hit;
 	}
+
+	QSet<QString> scannedModsRoots;
+	auto scanModsDir = [&]( const QString & modsDirPath ) -> QString {
+		if ( modsDirPath.isEmpty() )
+			return QString();
+		const QDir modsDir( modsDirPath );
+		if ( !modsDir.exists() )
+			return QString();
+		const QString key = QDir::cleanPath( modsDir.absolutePath() ).toLower();
+		if ( scannedModsRoots.contains( key ) )
+			return QString();
+		scannedModsRoots.insert( key );
+
+		// Prioritize Fo4CS_Bakes first before scanning remaining MO2 mods
+		if ( const QString hit = tryRoot( modsDir.filePath( QStringLiteral( "Fo4CS_Bakes" ) ) ); !hit.isEmpty() )
+			return hit;
+		const QStringList subDirs = modsDir.entryList( QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name );
+		for ( const QString & sub : subDirs ) {
+			if ( sub.compare( QLatin1String( "Fo4CS_Bakes" ), Qt::CaseInsensitive ) == 0 )
+				continue;
+			if ( const QString hit = tryRoot( modsDir.filePath( sub ) ); !hit.isEmpty() )
+				return hit;
+		}
+		return QString();
+	};
+
+	// (d) QSettings keys for LODGen output / MO2 mods
+	const QSettings settings;
+	const QString lodgenOut = settings.value( QStringLiteral( "LodGeneration/output" ) ).toString().trimmed();
+	if ( !lodgenOut.isEmpty() ) {
+		if ( const QString hit = tryRoot( lodgenOut ); !hit.isEmpty() )
+			return hit;
+		if ( const QString hit = tryFile( QDir( lodgenOut ).filePath( QStringLiteral( "%1/%2" ).arg( wsLabel, fileLodl ) ) ); !hit.isEmpty() )
+			return hit;
+	}
+	const QString mo2Mods = settings.value( QStringLiteral( "LodGeneration/mo2Mods" ) ).toString().trimmed();
+	if ( const QString hit = scanModsDir( mo2Mods ); !hit.isEmpty() )
+		return hit;
+
+	// (e) Sibling mod folders of any configured Fallout 4 folder inside an MO2 mods/ root
+	for ( const QString & folder : fo4Folders ) {
+		QDir parentDir( folder );
+		if ( parentDir.cdUp() && parentDir.dirName().compare( QLatin1String( "mods" ), Qt::CaseInsensitive ) == 0 ) {
+			if ( const QString hit = scanModsDir( parentDir.absolutePath() ); !hit.isEmpty() )
+				return hit;
+		}
+	}
+
+	// (f) Well-known MO2 mods root fallback (prioritizes Fo4CS_Bakes)
+	if ( const QString hit = scanModsDir( QStringLiteral( "E:/Projects/Fallout 4 Mods/mods" ) ); !hit.isEmpty() )
+		return hit;
+
 	return QString();
 }
 
@@ -278,6 +260,19 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	if ( lodlPath.isEmpty() )
 		return res;
 
+	// Session-only resource root prepend for the mod folder owning <wsLabel>.lodl (e.g. Fo4CS_Bakes),
+	// matching lodtsheets.cpp (NEVER call GameManager::save()), so .lodi tree textures and .lodt sheets resolve cleanly.
+	const QString lodlModRoot = findFo4csDataRoot( QFileInfo( lodlPath ).absolutePath() );
+	if ( !lodlModRoot.isEmpty() ) {
+		nif->addResourceRoot( lodlModRoot );
+		QStringList view = Game::GameManager::folders( Game::FALLOUT_4 );
+		if ( !view.contains( lodlModRoot, Qt::CaseInsensitive ) ) {
+			view.prepend( lodlModRoot );
+			Game::GameManager::update_folders( Game::FALLOUT_4, view );
+			Game::GameManager::close_resources();
+		}
+	}
+
 	const float shift[3] = { chunk.chunkOrigin[0], chunk.chunkOrigin[1], chunk.chunkOrigin[2] };
 	const int dim = std::max( 1, int( chunk.dim ) );
 	const int x0 = int( chunk.cx );
@@ -304,8 +299,11 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 
 	const int blocksBeforeTerrain = nif->getBlockCount();
 	QString terrErr;
-	if ( !nifAppendLodlFarRings( nif, iRoot, lodlPath, shift, rings, 0, &terrErr ) || !ring.built )
+	if ( !nifAppendLodlFarRings( nif, iRoot, lodlPath, shift, rings, 0, &terrErr ) || !ring.built ) {
+		std::fprintf( stderr, "lodh: nifAppendLodlFarRings failed for %s: %s\n",
+			lodlPath.toUtf8().constData(), terrErr.toUtf8().constData() );
 		return res;
+	}
 
 	res.attached = true;
 	res.lodlPath = lodlPath;
@@ -313,6 +311,37 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 	res.terrainVerts = ring.verts;
 	res.sheetTiles = ring.sheetTiles;
 	res.sheetFile = ring.sheetFile;
+
+	// Normalize .lodl terrain BSLightingShaderProperty so its specular/roughness response matches
+	// Fallout 4's LOD land law (Smoothness 0.22 / rough 0.78, Specular Strength 0.25, white Specular Color)
+	// alongside OpenPBR .pbrm HLOD buildings while preserving SLSF1_Model_Space_Normals & vertex AO.
+	const int blocksAfterTerrain = nif->getBlockCount();
+	for ( int b = blocksBeforeTerrain; b < blocksAfterTerrain; b++ ) {
+		const QModelIndex iS = nif->getBlockIndex( b );
+		if ( !nif->blockInherits( iS, "BSTriShape" ) )
+			continue;
+		const QModelIndex iSh = nif->getBlockIndex( nif->getLink( iS, "Shader Property" ) );
+		if ( !iSh.isValid() || !nif->isNiBlock( iSh, "BSLightingShaderProperty" ) )
+			continue;
+		quint32 sf1 = nif->get<quint32>( iSh, "Shader Flags 1" );
+		quint32 sf2 = nif->get<quint32>( iSh, "Shader Flags 2" );
+		// Keep SLSF1_Model_Space_Normals (0x1000) & ZBuffer_Test (0x80000000); enable SLSF1_Specular (0x1)
+		// so glproperty.cpp reads Smoothness / Specular Strength / Specular Color (slot 7 defaults to white).
+		sf1 |= 0x80000001U;
+		if ( ring.sheetTiles > 0 )
+			sf1 |= 0x1000U;
+		sf2 |= 0x3U; // ZBuffer_Write | LOD_Landscape (preserves SLSF2_Vertex_Colors 0x20 if set)
+		nif->set<quint32>( iSh, "Shader Flags 1", sf1 );
+		nif->set<quint32>( iSh, "Shader Flags 2", sf2 );
+		nif->set<Color3>( iSh, "Specular Color", Color3( 1.0f, 1.0f, 1.0f ) );
+		nif->set<float>( iSh, "Specular Strength", 0.25f );
+		if ( nif->getIndex( iSh, "Smoothness" ).isValid() )
+			nif->set<float>( iSh, "Smoothness", 0.22f );
+		if ( nif->getIndex( iSh, "Glossiness" ).isValid() )
+			nif->set<float>( iSh, "Glossiness", 0.22f );
+		if ( nif->getIndex( iSh, "Fresnel Power" ).isValid() )
+			nif->set<float>( iSh, "Fresnel Power", 5.0f );
+	}
 
 	// Optional shared 2D terrain lightmap (<wsLabel>.<dim>.<cx>.<cy>_le.dds):
 	// Only bind if the appended .lodl terrain tile UVs span [0,1] over the chunk (un-sheeted single tile).
@@ -479,214 +508,14 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 			res.lodiPath = lodiInfo.absoluteFilePath();
 			res.treePlaced = lodiCounts.placed;
 			res.treeShapes = lodiCounts.shapes;
+		} else if ( !lodiErr.isEmpty() ) {
+			std::fprintf( stderr, "lodh: nifAppendLodiObjects failed for %s: %s\n",
+				lodiInfo.absoluteFilePath().toUtf8().constData(), lodiErr.toUtf8().constData() );
 		}
 	}
 
-	return res;
-}
-
-struct BtrAttachResult
-{
-	bool attached = false;
-	qint32 btrRootBlock = -1;
-	int terrainShapes = 0;
-	int waterShapes = 0;
-	int fogGridN = 0;
-	int fogWetTexels = 0;
-	QString btrPath;
-};
-
-BtrAttachResult attachMatchingBtrAndFogGrid( NifModel * nif, const LodhChunkData & chunk,
-	const QString & dataRoot, const QString & lodhDir, const QString & wsLabel )
-{
-	BtrAttachResult res;
-	const QString btrPath = findMatchingBtr( dataRoot, lodhDir, wsLabel, chunk.dim, chunk.cx, chunk.cy );
-	if ( btrPath.isEmpty() )
-		return res;
-
-	QFile btrFile( btrPath );
-	if ( !btrFile.open( QIODevice::ReadOnly ) )
-		return res;
-
-	NifModel src;
-	const bool loaded = src.load( btrFile, btrPath.toLocal8Bit().constData() );
-	src.resetState();
-	if ( !loaded || src.getBlockCount() <= 0 )
-		return res;
-
-	const Vector3 btrOffset(
-		float( chunk.cx ) * 4096.0f - chunk.chunkOrigin[0],
-		float( chunk.cy ) * 4096.0f - chunk.chunkOrigin[1],
-		-chunk.chunkOrigin[2] );
-
-	// Collect all BSTriShape-derived blocks in the .BTR
-	QList<int> shapeBlocks;
-	std::vector<bool> isWater;
-	for ( int b = 0; b < src.getBlockCount(); b++ ) {
-		const QModelIndex iBlk = src.getBlockIndex( b );
-		if ( src.blockInherits( iBlk, "BSTriShape" ) ) {
-			shapeBlocks.append( b );
-			isWater.push_back( btrShapeIsWater( src, iBlk ) );
-		}
-	}
-	if ( shapeBlocks.isEmpty() )
-		return res;
-
-	// Rasterize terrain + water into a low-pass WwFogTerrGrid in .lodh chunk-local coordinates
-	constexpr int kGridN = 256;
-	constexpr float kNoHeight = -1.0e30f;
-	const double span = double( std::max( 1, int( chunk.dim ) ) ) * 4096.0;
-	const double cellSize = span / double( kGridN );
-	const double gridX0 = double( btrOffset[0] );
-	const double gridY0 = double( btrOffset[1] );
-	std::vector<float> terrH( size_t( kGridN ) * size_t( kGridN ), kNoHeight );
-	std::vector<float> waterH( size_t( kGridN ) * size_t( kGridN ), kNoHeight );
-	int terrCount = 0;
-	int waterCount = 0;
-
-	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
-		const QModelIndex iS = src.getBlockIndex( shapeBlocks[si] );
-		const quint32 nv = src.get<quint32>( iS, "Num Vertices" );
-		const QModelIndex iVD = src.getIndex( iS, "Vertex Data" );
-		const QModelIndex iTri = src.getIndex( iS, "Triangles" );
-		if ( !nv || !iVD.isValid() || !iTri.isValid() )
-			continue;
-		const QVector<Triangle> tris = src.getArray<Triangle>( iTri );
-		if ( tris.isEmpty() )
-			continue;
-		const Transform xf = btrWorldTransform( src, iS );
-		const BSVertexDesc vdesc = src.get<BSVertexDesc>( iS, "Vertex Desc" );
-		const quint16 vflags = quint16( ( vdesc.Value() >> 44 ) & 0xFFFF );
-		const bool fullPrec = ( vflags & VF_FULLPREC ) != 0;
-
-		std::vector<Vector3> pts( nv );
-		for ( quint32 vi = 0; vi < nv; vi++ ) {
-			const QModelIndex row = src.index( int( vi ), 0, iVD );
-			const Vector3 loc = fullPrec ? src.get<Vector3>( row, "Vertex" ) : Vector3( src.get<HalfVector3>( row, "Vertex" ) );
-			pts[vi] = ( xf * loc ) + btrOffset;
-		}
-		std::vector<float> & dstGrid = isWater[size_t( si )] ? waterH : terrH;
-		for ( const Triangle & t : tris ) {
-			if ( t.v1() >= nv || t.v2() >= nv || t.v3() >= nv )
-				continue;
-			rasterTriToHeightGrid( pts[t.v1()], pts[t.v2()], pts[t.v3()], dstGrid, kGridN, gridX0, gridY0, cellSize );
-		}
-		if ( isWater[size_t( si )] )
-			waterCount++;
-		else
-			terrCount++;
-	}
-
-	if ( terrCount > 0 || waterCount > 0 ) {
-		const int wet = ( waterCount > 0 ) ? wwFogTerrainWaterMerge( terrH, waterH, kNoHeight ) : 0;
-		WwFogTerrGrid fg;
-		const double sigma = std::max( cellSize, kFogTerrSigma );
-		wwFogTerrainLowpass( terrH, kGridN, cellSize, gridX0, gridY0, kNoHeight, sigma, fg, cellSize );
-		fg.shapes = terrCount;
-		fg.water = waterCount;
-		fg.wet = wet;
-		res.fogGridN = fg.nx;
-		res.fogWetTexels = wet;
-		wwFogTerrainPublish( std::move( fg ) );
-	}
-
-	// Wave 235: Look for shared 2D terrain lightmap (<wsLabel>.<dim>.<cx>.<cy>_le.dds) beside the .lodh
-	const QString leFile = QStringLiteral( "%1.%2.%3.%4_le.dds" )
-		.arg( wsLabel ).arg( chunk.dim ).arg( chunk.cx ).arg( chunk.cy );
-	QString leResolved;
-	{
-		const QFileInfo leInfo( QDir( lodhDir ).filePath( leFile ) );
-		if ( leInfo.exists() && leInfo.isFile() )
-			leResolved = QDir::toNativeSeparators( QDir( dataRoot ).relativeFilePath( leInfo.absoluteFilePath() ) );
-	}
-
-	// Fix up shaders for NifSkope preview (matching cellfarvanilla.cpp):
-	// 1. Retype Land Shader Type 18 (LOD landscape) to 0 + Model_Space_Normals (or 2 = ST_GlowShader when _le.dds exists)
-	// 2. Replace BSEffectShaderProperty on Water with a clean BSLightingShaderProperty
-	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
-		const QModelIndex iS = src.getBlockIndex( shapeBlocks[si] );
-		const QModelIndex iSh = src.getBlockIndex( src.getLink( iS, "Shader Property" ) );
-		if ( !isWater[size_t( si )] ) {
-			if ( iSh.isValid() && src.isNiBlock( iSh, "BSLightingShaderProperty" ) ) {
-				if ( src.get<quint32>( iSh, "Shader Type" ) == 18u ) {
-					src.set<quint32>( iSh, "Shader Type", 0u );
-					src.set<quint32>( iSh, "Shader Flags 1", ( src.get<quint32>( iSh, "Shader Flags 1" ) | 0x1000u ) & ~0x1u );
-					src.set<quint32>( iSh, "Shader Flags 2", src.get<quint32>( iSh, "Shader Flags 2" ) | 0x2u );
-				}
-				if ( !leResolved.isEmpty() ) {
-					const QModelIndex iTexSet = src.getBlockIndex( src.getLink( iSh, "Texture Set" ) );
-					if ( iTexSet.isValid() ) {
-						if ( src.get<uint>( iTexSet, "Num Textures" ) < 3u ) {
-							src.set<uint>( iTexSet, "Num Textures", 10u );
-							src.updateArraySize( iTexSet, "Textures" );
-						}
-						const QModelIndex iTexArr = src.getIndex( iTexSet, "Textures" );
-						if ( iTexArr.isValid() ) {
-							src.set<QString>( src.getIndex( iTexArr, 2 ), leResolved );
-							src.set<quint32>( iSh, "Shader Type", 2U ); // ST_GlowShader
-							src.set<quint32>( iSh, "Shader Flags 1", src.get<quint32>( iSh, "Shader Flags 1" ) | 0x400000U ); // SLSF1_Own_Emit
-							src.set<quint32>( iSh, "Shader Flags 2", src.get<quint32>( iSh, "Shader Flags 2" ) | 0x40U ); // SLSF2_Glow_Map
-							src.set<Color3>( iSh, "Emissive Color", Color3( 1.0f, 1.0f, 1.0f ) );
-							src.set<float>( iSh, "Emissive Multiple", 1.0f );
-						}
-					}
-				}
-			}
-		} else if ( !iSh.isValid() || src.isNiBlock( iSh, "BSEffectShaderProperty" ) ) {
-			const QModelIndex iShader = src.insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
-			src.set<quint32>( iShader, "Shader Type", 0u );
-			src.set<quint32>( iShader, "Shader Flags 1", 2151677953U );
-			src.set<quint32>( iShader, "Shader Flags 2", 0x21U );
-			const QModelIndex iTexSet = src.insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
-			src.setLink( iShader, "Texture Set", src.getBlockNumber( iTexSet ) );
-			src.set<uint>( iTexSet, "Num Textures", 10 );
-			src.updateArraySize( iTexSet, "Textures" );
-			const QModelIndex iTexArr = src.getIndex( iTexSet, "Textures" );
-			src.set<QString>( src.getIndex( iTexArr, 0 ), QStringLiteral( "#FF1B3B48" ) );
-			src.set<QString>( src.getIndex( iTexArr, 1 ), QStringLiteral( "#FFFF8080" ) );
-			src.setLink( iS, "Shader Property", src.getBlockNumber( iShader ) );
-		}
-	}
-
-	// Offset BTR root into .lodh chunk-local space before moving blocks
-	const QModelIndex iSrcRoot = src.getBlockIndex( 0 );
-	if ( iSrcRoot.isValid() && src.blockInherits( iSrcRoot, "NiAVObject" ) ) {
-		const Vector3 t0 = src.get<Vector3>( iSrcRoot, "Translation" );
-		src.set<Vector3>( iSrcRoot, "Translation", t0 + btrOffset );
-	}
-
-	const QMap<qint32, qint32> blockMap = src.moveAllNiBlocks( nif, false );
-	const qint32 mappedRoot = blockMap.value( 0, -1 );
-	if ( mappedRoot < 0 )
-		return res;
-
-	nif->set<QString>( nif->getBlockIndex( mappedRoot ), "Name", QStringLiteral( "TerrainLOD" ) );
-
-	const WwWaterRecord waterRec = defaultLodhWaterRecord();
-	int tIdx = 0;
-	int wIdx = 0;
-	for ( int si = 0; si < shapeBlocks.size(); si++ ) {
-		const qint32 mappedShape = blockMap.value( shapeBlocks[si], -1 );
-		if ( mappedShape < 0 )
-			continue;
-		const QModelIndex iMapped = nif->getBlockIndex( mappedShape );
-		if ( isWater[size_t( si )] ) {
-			const QString wName = ( wIdx == 0 ) ? QStringLiteral( "WaterLOD" ) : QStringLiteral( "WaterLOD_%1" ).arg( wIdx );
-			nif->set<QString>( iMapped, "Name", wName );
-			wwCellWaterShape( nif, mappedShape, waterRec );
-			wIdx++;
-		} else {
-			const QString tName = ( tIdx == 0 ) ? QStringLiteral( "TerrainLOD" ) : QStringLiteral( "TerrainLOD_%1" ).arg( tIdx );
-			nif->set<QString>( iMapped, "Name", tName );
-			tIdx++;
-		}
-	}
-
-	res.attached = true;
-	res.btrRootBlock = mappedRoot;
-	res.terrainShapes = tIdx;
-	res.waterShapes = wIdx;
-	res.btrPath = btrPath;
+	std::fprintf( stderr, "lodh: attached lodl=%s terrain_shapes=%d water_shapes=%d tree_shapes=%d\n",
+		res.lodlPath.toUtf8().constData(), int( res.terrainShapes ), res.waterShapes, int( res.treeShapes ) );
 	return res;
 }
 
@@ -883,11 +712,14 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 		addLink( nif, iRoot, QStringLiteral( "Children" ), childBlock );
 
 	const LodlAttachResult lodlRes = attachMatchingLodlAndFogGrid( nif, iRoot, chunk, dataRoot, lodhDir, wsLabel );
-	BtrAttachResult btrRes;
 	if ( !lodlRes.attached ) {
-		btrRes = attachMatchingBtrAndFogGrid( nif, chunk, dataRoot, lodhDir, wsLabel );
-		if ( btrRes.attached && btrRes.btrRootBlock >= 0 )
-			addLink( nif, iRoot, QStringLiteral( "Children" ), btrRes.btrRootBlock );
+		std::fprintf( stderr, "lodh: no %s.lodl found; refusing .BTR fallback\n", wsLabel.toUtf8().constData() );
+	}
+
+	// Wave 237: Attach batched camera-facing glow sprites for LodhLightDot entries
+	const int lightDotSprites = lodhAttachLightDotSprites( nif, iRoot, chunk );
+	if ( lightDotSprites > 0 ) {
+		std::fprintf( stderr, "lodh: attached %d LodhLightDot glow sprites\n", lightDotSprites );
 	}
 
 	nif->holdUpdates( false );
@@ -919,13 +751,8 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 				.arg( lodlRes.fogWetTexels )
 				.arg( lodlRes.treePlaced )
 				.arg( lodlRes.treeShapes ) );
-		} else if ( btrRes.attached ) {
-			notesOut->append( QStringLiteral( "lodh btr: %1 terrain=%2 water=%3 fogGrid=%4x%4 wet=%5" )
-				.arg( btrRes.btrPath )
-				.arg( btrRes.terrainShapes )
-				.arg( btrRes.waterShapes )
-				.arg( btrRes.fogGridN )
-				.arg( btrRes.fogWetTexels ) );
+		} else {
+			notesOut->append( QStringLiteral( "lodh: no %1.lodl found; refusing .BTR fallback" ).arg( wsLabel ) );
 		}
 	}
 	return true;

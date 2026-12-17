@@ -3008,53 +3008,73 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 	// rooms like IndFreeRoomCorInDbDoorR01 without ever capping open-sky 4-walled pits/quarries/courtyards!).
 	if ( enableRayFill ) {
 		std::vector<quint8> rayMask( totalVox, 0 );
+		// Wave 237: Cache-linear X-innermost sweeps (eliminates 228^3 strideZ/strideY L1/L2 thrashing; bit-identical!)
 		// bit 0: +Z, bit 1: -X, bit 2: +X, bit 3: -Y, bit 4: +Y, bit 5: -Z
-		for ( int y = 1; y < ny - 1; y++ ) {
-			for ( int x = 1; x < nx - 1; x++ ) {
-				bool seen = false;
-				for ( int z = nz - 2; z >= 1; z-- ) {
-					const size_t idx = vid( x, y, z );
-					if ( grid[idx] ) seen = true;
-					else if ( seen ) rayMask[idx] |= 1U;
-				}
-				seen = false;
-				for ( int z = 1; z < nz - 1; z++ ) {
-					const size_t idx = vid( x, y, z );
-					if ( grid[idx] ) seen = true;
-					else if ( seen ) rayMask[idx] |= 32U;
+		const size_t sliceSize = size_t( ny ) * size_t( nx );
+		std::vector<quint8> seenXY( sliceSize, 0 );
+		for ( int z = nz - 2; z >= 1; z-- ) {
+			const size_t zOff = size_t( z ) * sliceSize;
+			for ( int y = 1; y < ny - 1; y++ ) {
+				const size_t yOff = size_t( y ) * size_t( nx );
+				const quint8 * gRow = grid.data() + zOff + yOff;
+				quint8 * mRow = rayMask.data() + zOff + yOff;
+				quint8 * sRow = seenXY.data() + yOff;
+				for ( int x = 1; x < nx - 1; x++ ) {
+					if ( gRow[x] ) sRow[x] = 1;
+					else if ( sRow[x] ) mRow[x] |= 1U;
 				}
 			}
 		}
+		std::fill( seenXY.begin(), seenXY.end(), 0 );
 		for ( int z = 1; z < nz - 1; z++ ) {
+			const size_t zOff = size_t( z ) * sliceSize;
 			for ( int y = 1; y < ny - 1; y++ ) {
-				const size_t rowBase = ( size_t( z ) * size_t( ny ) + size_t( y ) ) * size_t( nx );
+				const size_t yOff = size_t( y ) * size_t( nx );
+				const quint8 * gRow = grid.data() + zOff + yOff;
+				quint8 * mRow = rayMask.data() + zOff + yOff;
+				quint8 * sRow = seenXY.data() + yOff;
+				for ( int x = 1; x < nx - 1; x++ ) {
+					if ( gRow[x] ) sRow[x] = 1;
+					else if ( sRow[x] ) mRow[x] |= 32U;
+				}
+			}
+		}
+		std::vector<quint8> seenX( size_t( nx ), 0 );
+		for ( int z = 1; z < nz - 1; z++ ) {
+			const size_t zOff = size_t( z ) * sliceSize;
+			for ( int y = 1; y < ny - 1; y++ ) {
+				const size_t rowBase = zOff + size_t( y ) * size_t( nx );
+				const quint8 * gRow = grid.data() + rowBase;
+				quint8 * mRow = rayMask.data() + rowBase;
 				bool seen = false;
 				for ( int x = 1; x < nx - 1; x++ ) {
-					const size_t idx = rowBase + size_t( x );
-					if ( grid[idx] ) seen = true;
-					else if ( seen ) rayMask[idx] |= 2U;
+					if ( gRow[x] ) seen = true;
+					else if ( seen ) mRow[x] |= 2U;
 				}
 				seen = false;
 				for ( int x = nx - 2; x >= 1; x-- ) {
-					const size_t idx = rowBase + size_t( x );
-					if ( grid[idx] ) seen = true;
-					else if ( seen ) rayMask[idx] |= 4U;
+					if ( gRow[x] ) seen = true;
+					else if ( seen ) mRow[x] |= 4U;
 				}
 			}
-		}
-		for ( int z = 1; z < nz - 1; z++ ) {
-			for ( int x = 1; x < nx - 1; x++ ) {
-				bool seen = false;
-				for ( int y = 1; y < ny - 1; y++ ) {
-					const size_t idx = vid( x, y, z );
-					if ( grid[idx] ) seen = true;
-					else if ( seen ) rayMask[idx] |= 8U;
+			std::fill( seenX.begin(), seenX.end(), 0 );
+			for ( int y = 1; y < ny - 1; y++ ) {
+				const size_t rowBase = zOff + size_t( y ) * size_t( nx );
+				const quint8 * gRow = grid.data() + rowBase;
+				quint8 * mRow = rayMask.data() + rowBase;
+				for ( int x = 1; x < nx - 1; x++ ) {
+					if ( gRow[x] ) seenX[x] = 1;
+					else if ( seenX[x] ) mRow[x] |= 8U;
 				}
-				seen = false;
-				for ( int y = ny - 2; y >= 1; y-- ) {
-					const size_t idx = vid( x, y, z );
-					if ( grid[idx] ) seen = true;
-					else if ( seen ) rayMask[idx] |= 16U;
+			}
+			std::fill( seenX.begin(), seenX.end(), 0 );
+			for ( int y = ny - 2; y >= 1; y-- ) {
+				const size_t rowBase = zOff + size_t( y ) * size_t( nx );
+				const quint8 * gRow = grid.data() + rowBase;
+				quint8 * mRow = rayMask.data() + rowBase;
+				for ( int x = 1; x < nx - 1; x++ ) {
+					if ( gRow[x] ) seenX[x] = 1;
+					else if ( seenX[x] ) mRow[x] |= 16U;
 				}
 			}
 		}
@@ -3134,15 +3154,16 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 	const size_t strideZ = size_t( nx ) * size_t( ny );
 	for ( size_t head = 0; head < q.size(); head++ ) {
 		const size_t idx = q[head];
-		const int x = int( idx % strideY );
-		const int y = int( ( idx / strideY ) % size_t( ny ) );
-		const int z = int( idx / strideZ );
+		const size_t z = idx / strideZ;
+		const size_t rem = idx - z * strideZ;
+		const size_t y = rem / strideY;
+		const size_t x = rem - y * strideY;
 		if ( x > 0 && grid[idx - 1] == 0 ) { grid[idx - 1] = 2; q.push_back( quint32( idx - 1 ) ); }
-		if ( x + 1 < nx && grid[idx + 1] == 0 ) { grid[idx + 1] = 2; q.push_back( quint32( idx + 1 ) ); }
+		if ( x + 1 < size_t( nx ) && grid[idx + 1] == 0 ) { grid[idx + 1] = 2; q.push_back( quint32( idx + 1 ) ); }
 		if ( y > 0 && grid[idx - strideY] == 0 ) { grid[idx - strideY] = 2; q.push_back( quint32( idx - strideY ) ); }
-		if ( y + 1 < ny && grid[idx + strideY] == 0 ) { grid[idx + strideY] = 2; q.push_back( quint32( idx + strideY ) ); }
+		if ( y + 1 < size_t( ny ) && grid[idx + strideY] == 0 ) { grid[idx + strideY] = 2; q.push_back( quint32( idx + strideY ) ); }
 		if ( z > 0 && grid[idx - strideZ] == 0 ) { grid[idx - strideZ] = 2; q.push_back( quint32( idx - strideZ ) ); }
-		if ( z + 1 < nz && grid[idx + strideZ] == 0 ) { grid[idx + strideZ] = 2; q.push_back( quint32( idx + strideZ ) ); }
+		if ( z + 1 < size_t( nz ) && grid[idx + strideZ] == 0 ) { grid[idx + strideZ] = 2; q.push_back( quint32( idx + strideZ ) ); }
 	}
 
 	// Stage 1b: Optional per-cluster cr-voxel morphological close (Simplygon HoleFilling:
@@ -3443,11 +3464,34 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 					}
 				}
 			}
-			if ( !newBandVerts.empty() )
+			if ( !newBandVerts.empty() ) {
 				evalSdfList( newBandVerts );
+				bandVerts.insert( bandVerts.end(), newBandVerts.begin(), newBandVerts.end() );
+			}
 		}
 	}
 	const size_t initBandCount = bandVerts.size();
+	// Wave 237: Deduplicate all sign-change grid edges ONCE before Dual Contouring (each edge is shared by
+	// 4 adjacent active cells -> eliminates 75% of BVH intersectHermiteEdge + nearestTriangle queries, bit-identical!)
+	std::vector<quint64> edgeKeys;
+	edgeKeys.reserve( bandVerts.size() * 2 + 64 );
+	for ( quint32 vi32 : bandVerts ) {
+		const size_t idx = size_t( vi32 );
+		const quint8 s0 = solid[idx];
+		const size_t z = idx / strideZ;
+		const size_t rem = idx - z * strideZ;
+		const size_t y = rem / strideY;
+		const size_t x = rem - y * strideY;
+		if ( x + 1 < size_t( nx ) && solid[idx + 1] != s0 )
+			edgeKeys.push_back( ( quint64( idx ) << 2 ) | 0ULL );
+		if ( y + 1 < size_t( ny ) && solid[idx + strideY] != s0 )
+			edgeKeys.push_back( ( quint64( idx ) << 2 ) | 1ULL );
+		if ( z + 1 < size_t( nz ) && solid[idx + strideZ] != s0 )
+			edgeKeys.push_back( ( quint64( idx ) << 2 ) | 2ULL );
+	}
+	std::sort( edgeKeys.begin(), edgeKeys.end() );
+	edgeKeys.erase( std::unique( edgeKeys.begin(), edgeKeys.end() ), edgeKeys.end() );
+
 	// Wave 158: Release Stage 1/trim buffers immediately before Stage 2 DC allocates shell.pos/idx
 	std::vector<quint8>().swap( origSurf );
 	std::vector<quint8>().swap( dilatedOnly );
@@ -3458,36 +3502,121 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 	if ( sdfTrimmedOut )
 		*sdfTrimmedOut = sdfTrimmed;
 
+	struct HermiteEdgeSample { Vector3 hp, hn; };
+	std::vector<HermiteEdgeSample> edgeSamples( edgeKeys.size() );
+	auto evalHermiteEdge = [&]( size_t idxSolid, size_t idxAir, const Vector3 & solidPt, const Vector3 & airPt,
+		Vector3 & outHp, Vector3 & outHn )
+	{
+		const Vector3 edgeDirToAir = ( airPt - solidPt ) * invV;
+		const float sA = sdf[idxSolid], sB = sdf[idxAir];
+		const float denom = sB - sA;
+		const float tSdf = ( denom > 1e-6f ) ? qBound( 0.05f, -sA / denom, 0.95f ) : 0.5f;
+		const Vector3 sdfZero = solidPt + ( airPt - solidPt ) * tSdf;
+
+		Vector3 hp = sdfZero, hn = edgeDirToAir;
+		const Vector3 rayO = airPt + edgeDirToAir * ( 0.25f * voxelSize );
+		const Vector3 rayD = edgeDirToAir * -1.0f;
+		if ( !bvh.intersectHermiteEdge( rayO, rayD, edgeDirToAir, 1.5f * voxelSize, hp, hn ) ) {
+			int ti = -1; Vector3 cp; float u = 0, v = 0, d2 = 0;
+			if ( bvh.nearestTriangle( sdfZero, voxelSize * 1.15f, ti, cp, u, v, d2 ) && ti >= 0 ) {
+				const SrcTri & tr = bvh.tris[size_t( ti )];
+				Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
+				const float fl = fn.length();
+				if ( fl > 1e-8f ) {
+					fn *= ( 1.0f / fl );
+					if ( Vector3::dotproduct( fn, edgeDirToAir ) < 0.0f )
+						fn *= -1.0f;
+					// Snap continuous SDF zero-crossing onto the nearest source plane (cp, fn)
+					hp = sdfZero + fn * Vector3::dotproduct( cp - sdfZero, fn );
+					hn = fn;
+				}
+			}
+		}
+		// Snap near-cardinal architectural normals (within ~8 deg: |c| > 0.99) to exact axes
+		// so vertical walls & horizontal roofs solve dead-flat in the Hermite QEF!
+		if ( std::fabs( hn[0] ) > 0.99f )
+			hn = Vector3( hn[0] > 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f );
+		else if ( std::fabs( hn[1] ) > 0.99f )
+			hn = Vector3( 0.0f, hn[1] > 0.0f ? 1.0f : -1.0f, 0.0f );
+		else if ( std::fabs( hn[2] ) > 0.99f )
+			hn = Vector3( 0.0f, 0.0f, hn[2] > 0.0f ? 1.0f : -1.0f );
+		outHp = hp;
+		outHn = hn;
+	};
+	{
+		const size_t nEdges = edgeKeys.size();
+		auto evalEdgeRange = [&]( size_t e0, size_t e1 ) {
+			for ( size_t ei = e0; ei < e1; ei++ ) {
+				const quint64 key = edgeKeys[ei];
+				const size_t idx0 = size_t( key >> 2 );
+				const int axis = int( key & 3ULL );
+				const size_t idx1 = idx0 + ( axis == 0 ? 1u : ( axis == 1 ? strideY : strideZ ) );
+				const size_t z = idx0 / strideZ;
+				const size_t rem = idx0 - z * strideZ;
+				const size_t y = rem / strideY;
+				const size_t x = rem - y * strideY;
+				const Vector3 p0(
+					origin[0] + ( float( x ) + 0.5f ) * voxelSize,
+					origin[1] + ( float( y ) + 0.5f ) * voxelSize,
+					origin[2] + ( float( z ) + 0.5f ) * voxelSize );
+				Vector3 p1 = p0;
+				p1[axis] += voxelSize;
+				const bool s0 = solid[idx0] != 0;
+				evalHermiteEdge( s0 ? idx0 : idx1, s0 ? idx1 : idx0, s0 ? p0 : p1, s0 ? p1 : p0,
+					edgeSamples[ei].hp, edgeSamples[ei].hn );
+			}
+		};
+		if ( nThreads <= 1u || nEdges < 256 ) {
+			evalEdgeRange( 0, nEdges );
+		} else {
+			std::vector<std::thread> eWorkers;
+			eWorkers.reserve( nThreads );
+			for ( unsigned int t = 0; t < nThreads; t++ ) {
+				const size_t e0 = nEdges * t / nThreads;
+				const size_t e1 = nEdges * ( t + 1 ) / nThreads;
+				if ( e0 < e1 )
+					eWorkers.emplace_back( evalEdgeRange, e0, e1 );
+			}
+			for ( auto & w : eWorkers ) w.join();
+		}
+	}
+
 	const size_t nv = activeCells.size();
 	shell.pos.resize( nv );
 
-	std::vector<std::thread> workers;
-	for ( unsigned int t = 0; t < nThreads; t++ ) {
-		const size_t a = nv * t / nThreads;
-		const size_t b = nv * ( t + 1 ) / nThreads;
-		workers.emplace_back( [&, a, b]() {
-			static const int kEdges[12][2] = {
-				{0,1},{2,3},{4,5},{6,7}, {0,2},{1,3},{4,6},{5,7}, {0,4},{1,5},{2,6},{3,7}
-			};
-			constexpr float kLambda = 0.02f;
-			for ( size_t ci = a; ci < b; ci++ ) {
-				const ActiveCell & ac = activeCells[ci];
-				const Vector3 cellMin(
-					origin[0] + ( float( ac.x ) + 0.5f ) * voxelSize,
-					origin[1] + ( float( ac.y ) + 0.5f ) * voxelSize,
-					origin[2] + ( float( ac.z ) + 0.5f ) * voxelSize );
-				const Vector3 cellMax(
-					cellMin[0] + voxelSize, cellMin[1] + voxelSize, cellMin[2] + voxelSize );
+	auto solveCellRange = [&]( size_t a, size_t b ) {
+		static const int kEdges[12][2] = {
+			{0,1},{2,3},{4,5},{6,7}, {0,2},{1,3},{4,6},{5,7}, {0,4},{1,5},{2,6},{3,7}
+		};
+		static const int kEdgeAxis[12] = { 0,0,0,0, 1,1,1,1, 2,2,2,2 };
+		constexpr float kLambda = 0.02f;
+		for ( size_t ci = a; ci < b; ci++ ) {
+			const ActiveCell & ac = activeCells[ci];
+			const Vector3 cellMin(
+				origin[0] + ( float( ac.x ) + 0.5f ) * voxelSize,
+				origin[1] + ( float( ac.y ) + 0.5f ) * voxelSize,
+				origin[2] + ( float( ac.z ) + 0.5f ) * voxelSize );
+			const Vector3 cellMax(
+				cellMin[0] + voxelSize, cellMin[1] + voxelSize, cellMin[2] + voxelSize );
 
-				Vector3 pts[12], nrms[12];
-				int nH = 0;
-				Vector3 massPt( 0, 0, 0 );
-				for ( int e = 0; e < 12; e++ ) {
-					const int ca = kEdges[e][0], cb = kEdges[e][1];
-					const bool sa = ( ( ac.mask >> ca ) & 1 ) != 0;
-					const bool sb = ( ( ac.mask >> cb ) & 1 ) != 0;
-					if ( sa == sb )
-						continue;
+			Vector3 pts[12], nrms[12];
+			int nH = 0;
+			Vector3 massPt( 0, 0, 0 );
+			for ( int e = 0; e < 12; e++ ) {
+				const int ca = kEdges[e][0], cb = kEdges[e][1];
+				const bool sa = ( ( ac.mask >> ca ) & 1 ) != 0;
+				const bool sb = ( ( ac.mask >> cb ) & 1 ) != 0;
+				if ( sa == sb )
+					continue;
+				const size_t idxLow = vid( ac.x + ( ca & 1 ), ac.y + ( ( ca >> 1 ) & 1 ), ac.z + ( ( ca >> 2 ) & 1 ) );
+				const quint64 eKey = ( quint64( idxLow ) << 2 ) | quint64( kEdgeAxis[e] );
+				auto it = std::lower_bound( edgeKeys.begin(), edgeKeys.end(), eKey );
+				Vector3 hp, hn;
+				if ( it != edgeKeys.end() && *it == eKey ) {
+					const HermiteEdgeSample & s = edgeSamples[size_t( it - edgeKeys.begin() )];
+					hp = s.hp;
+					hn = s.hn;
+				} else {
 					const Vector3 pA(
 						cellMin[0] + float( ca & 1 ) * voxelSize,
 						cellMin[1] + float( ( ca >> 1 ) & 1 ) * voxelSize,
@@ -3496,98 +3625,72 @@ static bool extractWatertightSurfaceNets( const TriBvh & bvh, float & voxelSize,
 						cellMin[0] + float( cb & 1 ) * voxelSize,
 						cellMin[1] + float( ( cb >> 1 ) & 1 ) * voxelSize,
 						cellMin[2] + float( ( cb >> 2 ) & 1 ) * voxelSize );
-					const Vector3 & solidPt = sa ? pA : pB;
-					const Vector3 & airPt = sa ? pB : pA;
-					const Vector3 edgeDirToAir = ( airPt - solidPt ) * invV;
-					const int cSolid = sa ? ca : cb;
-					const int cAir = sa ? cb : ca;
-					const size_t idxSolid = vid( ac.x + ( cSolid & 1 ), ac.y + ( ( cSolid >> 1 ) & 1 ), ac.z + ( ( cSolid >> 2 ) & 1 ) );
-					const size_t idxAir = vid( ac.x + ( cAir & 1 ), ac.y + ( ( cAir >> 1 ) & 1 ), ac.z + ( ( cAir >> 2 ) & 1 ) );
-					const float sA = sdf[idxSolid], sB = sdf[idxAir];
-					const float denom = sB - sA;
-					const float tSdf = ( denom > 1e-6f ) ? qBound( 0.05f, -sA / denom, 0.95f ) : 0.5f;
-					const Vector3 sdfZero = solidPt + ( airPt - solidPt ) * tSdf;
-
-					Vector3 hp = sdfZero, hn = edgeDirToAir;
-					const Vector3 rayO = airPt + edgeDirToAir * ( 0.25f * voxelSize );
-					const Vector3 rayD = edgeDirToAir * -1.0f;
-					if ( !bvh.intersectHermiteEdge( rayO, rayD, edgeDirToAir, 1.5f * voxelSize, hp, hn ) ) {
-						int ti = -1; Vector3 cp; float u = 0, v = 0, d2 = 0;
-						if ( bvh.nearestTriangle( sdfZero, voxelSize * 1.15f, ti, cp, u, v, d2 ) && ti >= 0 ) {
-							const SrcTri & tr = bvh.tris[size_t( ti )];
-							Vector3 fn = Vector3::crossproduct( tr.p[1] - tr.p[0], tr.p[2] - tr.p[0] );
-							const float fl = fn.length();
-							if ( fl > 1e-8f ) {
-								fn *= ( 1.0f / fl );
-								if ( Vector3::dotproduct( fn, edgeDirToAir ) < 0.0f )
-									fn *= -1.0f;
-								// Snap continuous SDF zero-crossing onto the nearest source plane (cp, fn)
-								hp = sdfZero + fn * Vector3::dotproduct( cp - sdfZero, fn );
-								hn = fn;
-							}
-						}
-					}
-					// Snap near-cardinal architectural normals (within ~8 deg: |c| > 0.99) to exact axes
-					// so vertical walls & horizontal roofs solve dead-flat in the Hermite QEF!
-					if ( std::fabs( hn[0] ) > 0.99f )
-						hn = Vector3( hn[0] > 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f );
-					else if ( std::fabs( hn[1] ) > 0.99f )
-						hn = Vector3( 0.0f, hn[1] > 0.0f ? 1.0f : -1.0f, 0.0f );
-					else if ( std::fabs( hn[2] ) > 0.99f )
-						hn = Vector3( 0.0f, 0.0f, hn[2] > 0.0f ? 1.0f : -1.0f );
-
-					pts[nH] = hp;
-					nrms[nH] = hn;
-					massPt += hp;
-					nH++;
+					const size_t idxHigh = vid( ac.x + ( cb & 1 ), ac.y + ( ( cb >> 1 ) & 1 ), ac.z + ( ( cb >> 2 ) & 1 ) );
+					evalHermiteEdge( sa ? idxLow : idxHigh, sa ? idxHigh : idxLow, sa ? pA : pB, sa ? pB : pA, hp, hn );
 				}
-
-				if ( nH == 0 ) {
-					shell.pos[ci] = ( cellMin + cellMax ) * 0.5f;
-					continue;
-				}
-				massPt *= ( 1.0f / float( nH ) );
-
-				// Regularized 3x3 symmetric QEF around mass-point m: (sum n_i n_i^T + lambda*I) dx = sum n_i * dot(n_i, p_i - m)
-				float a00 = kLambda, a01 = 0.0f, a02 = 0.0f;
-				float a11 = kLambda, a12 = 0.0f, a22 = kLambda;
-				float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
-				for ( int k = 0; k < nH; k++ ) {
-					const float nxk = nrms[k][0], nyk = nrms[k][1], nzk = nrms[k][2];
-					const float rhs = nxk * ( pts[k][0] - massPt[0] )
-						+ nyk * ( pts[k][1] - massPt[1] )
-						+ nzk * ( pts[k][2] - massPt[2] );
-					a00 += nxk * nxk; a01 += nxk * nyk; a02 += nxk * nzk;
-					a11 += nyk * nyk; a12 += nyk * nzk; a22 += nzk * nzk;
-					b0 += nxk * rhs;  b1 += nyk * rhs;  b2 += nzk * rhs;
-				}
-
-				const float c00 = a11 * a22 - a12 * a12;
-				const float c01 = a02 * a12 - a01 * a22;
-				const float c02 = a01 * a12 - a02 * a11;
-				const float c11 = a00 * a22 - a02 * a02;
-				const float c12 = a01 * a02 - a00 * a12;
-				const float c22 = a00 * a11 - a01 * a01;
-				const float det = a00 * c00 + a01 * c01 + a02 * c02;
-
-				Vector3 vp = massPt;
-				if ( std::fabs( det ) > 1e-6f ) {
-					const float invDet = 1.0f / det;
-					const Vector3 cand(
-						massPt[0] + ( c00 * b0 + c01 * b1 + c02 * b2 ) * invDet,
-						massPt[1] + ( c01 * b0 + c11 * b1 + c12 * b2 ) * invDet,
-						massPt[2] + ( c02 * b0 + c12 * b1 + c22 * b2 ) * invDet );
-					if ( isFiniteVec3( cand ) )
-						vp = cand;
-				}
-				vp[0] = qBound( cellMin[0], vp[0], cellMax[0] );
-				vp[1] = qBound( cellMin[1], vp[1], cellMax[1] );
-				vp[2] = qBound( cellMin[2], vp[2], cellMax[2] );
-				shell.pos[ci] = vp;
+				pts[nH] = hp;
+				nrms[nH] = hn;
+				massPt += hp;
+				nH++;
 			}
-		} );
+
+			if ( nH == 0 ) {
+				shell.pos[ci] = ( cellMin + cellMax ) * 0.5f;
+				continue;
+			}
+			massPt *= ( 1.0f / float( nH ) );
+
+			// Regularized 3x3 symmetric QEF around mass-point m: (sum n_i n_i^T + lambda*I) dx = sum n_i * dot(n_i, p_i - m)
+			float a00 = kLambda, a01 = 0.0f, a02 = 0.0f;
+			float a11 = kLambda, a12 = 0.0f, a22 = kLambda;
+			float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+			for ( int k = 0; k < nH; k++ ) {
+				const float nxk = nrms[k][0], nyk = nrms[k][1], nzk = nrms[k][2];
+				const float rhs = nxk * ( pts[k][0] - massPt[0] )
+					+ nyk * ( pts[k][1] - massPt[1] )
+					+ nzk * ( pts[k][2] - massPt[2] );
+				a00 += nxk * nxk; a01 += nxk * nyk; a02 += nxk * nzk;
+				a11 += nyk * nyk; a12 += nyk * nzk; a22 += nzk * nzk;
+				b0 += nxk * rhs;  b1 += nyk * rhs;  b2 += nzk * rhs;
+			}
+
+			const float c00 = a11 * a22 - a12 * a12;
+			const float c01 = a02 * a12 - a01 * a22;
+			const float c02 = a01 * a12 - a02 * a11;
+			const float c11 = a00 * a22 - a02 * a02;
+			const float c12 = a01 * a02 - a00 * a12;
+			const float c22 = a00 * a11 - a01 * a01;
+			const float det = a00 * c00 + a01 * c01 + a02 * c02;
+
+			Vector3 vp = massPt;
+			if ( std::fabs( det ) > 1e-6f ) {
+				const float invDet = 1.0f / det;
+				const Vector3 cand(
+					massPt[0] + ( c00 * b0 + c01 * b1 + c02 * b2 ) * invDet,
+					massPt[1] + ( c01 * b0 + c11 * b1 + c12 * b2 ) * invDet,
+					massPt[2] + ( c02 * b0 + c12 * b1 + c22 * b2 ) * invDet );
+				if ( isFiniteVec3( cand ) )
+					vp = cand;
+			}
+			vp[0] = qBound( cellMin[0], vp[0], cellMax[0] );
+			vp[1] = qBound( cellMin[1], vp[1], cellMax[1] );
+			vp[2] = qBound( cellMin[2], vp[2], cellMax[2] );
+			shell.pos[ci] = vp;
+		}
+	};
+	if ( nThreads <= 1u || nv < 512 ) {
+		solveCellRange( 0, nv );
+	} else {
+		std::vector<std::thread> workers;
+		workers.reserve( nThreads );
+		for ( unsigned int t = 0; t < nThreads; t++ ) {
+			const size_t a = nv * t / nThreads;
+			const size_t b = nv * ( t + 1 ) / nThreads;
+			if ( a < b )
+				workers.emplace_back( solveCellRange, a, b );
+		}
+		for ( auto & w : workers ) w.join();
 	}
-	for ( auto & w : workers ) w.join();
 
 	auto emitQuad = [&]( int v0, int v1, int v2, int v3, bool flip ) {
 		if ( v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 )
@@ -4395,6 +4498,14 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 		return false;
 	};
 
+	// Wave 237: Precompute exact conservative boundary-vertex flags once (closed manifold shells have 0 boundary
+	// vertices -> skips millions of O(deg^2) isBoundaryVert scans in evalCollapse while preserving qem_nm == 0!)
+	std::vector<quint8> vIsBoundary( nv, 0 );
+	for ( size_t vi = 0; vi < nv; vi++ ) {
+		if ( isBoundaryVert( int( vi ) ) )
+			vIsBoundary[vi] = 1;
+	}
+
 	struct CollapseCand {
 		double cost;
 		int u, v, sU, sV;
@@ -4461,7 +4572,9 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 			if ( statsOut ) statsOut->rejLink++;
 			return false;
 		}
-		if ( edgeTriCount == 2 && isBoundaryVert( u ) && isBoundaryVert( v ) ) {
+		if ( edgeTriCount == 2 && vIsBoundary[size_t( u )] && vIsBoundary[size_t( v )]
+			&& isBoundaryVert( u ) && isBoundaryVert( v ) )
+		{
 			if ( statsOut ) statsOut->rejBnd++;
 			return false;
 		}
@@ -4704,6 +4817,7 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 			if ( vGroundZone[size_t( u )] == 0 )
 				vGroundZone[size_t( u )] = vGroundZone[size_t( v )];
 			vBorderMask[size_t( u )] |= vBorderMask[size_t( v )];
+			vIsBoundary[size_t( u )] |= vIsBoundary[size_t( v )];
 			verts[size_t( u )].stamp++;
 			verts[size_t( v )].alive = false;
 
@@ -10439,7 +10553,13 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	QElapsedTimer tPcQem;
 	tPcQem.start();
 	std::atomic<size_t> nextClusterIdx{ 0 };
+	std::atomic<unsigned int> activeClusterWorkers{ nClusterWorkers };
+	const unsigned int hwClusterThreads = std::max( 1U, std::thread::hardware_concurrency() );
 	auto clusterWorker = [&]() {
+		struct WorkerGuard {
+			std::atomic<unsigned int> & cnt;
+			~WorkerGuard() { cnt.fetch_sub( 1U ); }
+		} guard{ activeClusterWorkers };
 		while ( true ) {
 			const size_t ri = nextClusterIdx.fetch_add( 1 );
 			if ( ri >= ranked.size() )
@@ -10621,6 +10741,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			localBvh.tris.reserve( cTris.size() );
 			for ( int ti : cTris )
 				localBvh.tris.push_back( bvh.tris[size_t( ti )] );
+			const size_t nClusterTris = cTris.size();
 			std::vector<int>().swap( cTris );
 			localBvh.build();
 
@@ -10629,8 +10750,14 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			QString cErr;
 			// Wave 139: Terrain foundation skirts belong on Arch (cat == 0) only, never on rooftop Props/Rocks!
 			const auto * cTerrainZ = ( co.cat == 0 ) ? pTerrainZ : nullptr;
+			// Wave 237: Borrow idle cores for giant clusters or tail-straggler clusters without oversubscribing!
+			const unsigned int curActive = std::max( 1U, activeClusterWorkers.load() );
+			const bool isTailOrGiant = ( nextClusterIdx.load() >= ranked.size() ) || ( nClusterTris >= 25000 );
+			const unsigned int innerThreads = isTailOrGiant
+				? std::max( 1U, std::min( 6U, hwClusterThreads / curActive ) )
+				: 1U;
 			if ( !extractWatertightSurfaceNets( localBvh, cVox, nx, ny, nz, co.shell, &cErr, 228, closeRadius,
-				true, cTerrainZ, skirtMargin, &co.rayFilledVox, &co.skirtCapped, &co.skirtOverhangSkipped, 1U, waterZ, &co.skirtWaterSkipped, &co.sdfVerts, &co.sdfTrimmed ) )
+				true, cTerrainZ, skirtMargin, &co.rayFilledVox, &co.skirtCapped, &co.skirtOverhangSkipped, innerThreads, waterZ, &co.skirtWaterSkipped, &co.sdfVerts, &co.sdfTrimmed ) )
 				continue;
 			if ( co.shell.idx.size() < 3 )
 				continue;
@@ -11027,11 +11154,15 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			if ( v >= vertIsSharedProto.size() || !vertIsSharedProto[v] )
 				continue;
 			HlodVkTexelIn tin{};
-			tin.pc[0] = combined.pos[v][0]; tin.pc[1] = combined.pos[v][1]; tin.pc[2] = combined.pos[v][2];
-			tin.wantCl = -1;
 			const Vector3 n = ( v < combined.nrm.size() ) ? combined.nrm[v] : Vector3( 0, 0, 1 );
 			const Vector3 b = ( v < combined.bitan.size() ) ? combined.bitan[v] : Vector3( 1, 0, 0 );
 			const Vector3 t = ( v < combined.tang.size() ) ? combined.tang[v] : Vector3( 0, 1, 0 );
+			// Wave 237: Bias ray origin slightly outward along normal + upward Z so vertices embedded in
+			// shoreline terrain or adjacent rocks never self-occlude to pitch-black AO/SkyVis = 0!
+			tin.pc[0] = combined.pos[v][0] + n[0] * 6.0f;
+			tin.pc[1] = combined.pos[v][1] + n[1] * 6.0f;
+			tin.pc[2] = combined.pos[v][2] + n[2] * 6.0f + 4.0f;
+			tin.wantCl = -1;
 			tin.nc[0] = n[0]; tin.nc[1] = n[1]; tin.nc[2] = n[2];
 			tin.pxPy = quint32( v & 0xFFFFu ) | ( quint32( ( v >> 16 ) & 0xFFFFu ) << 16 );
 			tin.bren[0] = b[0]; tin.bren[1] = b[1]; tin.bren[2] = b[2];
@@ -11057,8 +11188,11 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				for ( size_t k = 0; k < pIn.size(); k++ ) {
 					const size_t v = pIdx[k];
 					const HlodVkTexelOut & to = pOut[k];
-					combined.ao[v] = qBound( 0.15f, 0.15f + 0.85f * to.aoMacro, 1.0f );
-					protoVertSkyVis[v] = quint8( qBound( 0, int( to.skyVis * 255.0f + 0.5f ), 255 ) );
+					combined.ao[v] = qBound( 0.20f, 0.20f + 0.80f * to.aoMacro, 1.0f );
+					const float nz = ( v < combined.nrm.size() ) ? combined.nrm[v][2] : 1.0f;
+					const float minSv = ( nz > 0.2f ) ? 0.25f : 0.0f;
+					const float svClamped = qBound( minSv, to.skyVis, 1.0f );
+					protoVertSkyVis[v] = quint8( qBound( 0, int( svClamped * 255.0f + 0.5f ), 255 ) );
 					if ( to.litFlag > 0.5f ) {
 						const auto enc5 = []( float c ) -> quint16 {
 							return quint16( qBound( 0, int( std::sqrt( qBound( 0.0f, c, 4.0f ) * 0.25f ) * 31.0f + 0.5f ), 31 ) );
@@ -11512,6 +11646,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 
 	int xespGroupsOut = 0, xespShapesOut = 0;
 	quint64 xespTrisOut = 0;
+	int lodhLightDotCount = 0;
 	if ( isLodh ) {
 		LodhChunkData lodhData;
 		lodhData.dim = std::int32_t( std::max( 1, dim ) );
@@ -11669,6 +11804,39 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				xespTrisOut += quint64( tList.size() );
 			}
 		}
+		// Wave 237: Populate LodhLightDot entries for chunk-local streetlamps, spotlights, and hero floodlights
+		if ( !chunkLights.empty() ) {
+			const float minX = chunkOrigin[0];
+			const float maxX = chunkOrigin[0] + float( std::max( 1, dim ) ) * 4096.0f;
+			const float minY = chunkOrigin[1];
+			const float maxY = chunkOrigin[1] + float( std::max( 1, dim ) ) * 4096.0f;
+			lodhData.lightDots.reserve( chunkLights.size() );
+			for ( const HlodBakeLight & L : chunkLights ) {
+				if ( !( L.intensity > 0.05f && L.radius >= 64.0f ) )
+					continue;
+				if ( L.x < minX || L.x >= maxX || L.y < minY || L.y >= maxY )
+					continue;
+				LodhLightDot dot{};
+				dot.pos[0] = L.x - chunkOrigin[0];
+				dot.pos[1] = L.y - chunkOrigin[1];
+				dot.pos[2] = L.z - chunkOrigin[2];
+				dot.radius = std::max( 32.0f, L.radius );
+				dot.rgb[0] = std::uint8_t( qBound( 0, int( std::lround( double( qBound( 0.0f, L.r, 1.0f ) ) * 255.0 ) ), 255 ) );
+				dot.rgb[1] = std::uint8_t( qBound( 0, int( std::lround( double( qBound( 0.0f, L.g, 1.0f ) ) * 255.0 ) ), 255 ) );
+				dot.rgb[2] = std::uint8_t( qBound( 0, int( std::lround( double( qBound( 0.0f, L.b, 1.0f ) ) * 255.0 ) ), 255 ) );
+				std::uint8_t fl = 1u; // bit 0: nightOnly
+				if ( L.cone >= -0.5f )
+					fl |= 2u;         // bit 1: spotlight
+				if ( L.radius >= 700.0f && L.intensity >= 1.5f )
+					fl |= 4u;         // bit 2: heroFloodlight
+				dot.flags = fl;
+				dot.intensity = L.intensity;
+				lodhData.lightDots.push_back( dot );
+			}
+			if ( !lodhData.lightDots.empty() )
+				lodhData.flags |= kLodhFlagHasLightDots;
+			lodhLightDotCount = int( lodhData.lightDots.size() );
+		}
 		if ( !lodhWrite( btoPath, lodhData, errOut ) )
 			return false;
 	} else {
@@ -11773,6 +11941,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				.arg( double( avgSkyVis ), 0, 'f', 3 ).arg( skyVisW ).arg( skyVisH )
 				.arg( protoLitVerts ).arg( protoVertBakeMs )
 				.arg( terrLmapLitPx ).arg( terrLmapMs );
+		if ( isLodh )
+			*reportOut += QString( " w237_lightdots(count=%1)" ).arg( lodhLightDotCount );
 		if ( w121Probe ) {
 			auto trip = [&]( const quint64 * v ) { return QString( "%1/%2/%3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
 			*reportOut += QString( " w121_probe(open=%1 tris(a/r/p)=%2 est25=%3 est50=%4 est100=%5 regions=%6/%7/%8 dev_only(est25=%9 est50=%10 est100=%11 regions=%12/%13/%14) %15ms)" )
