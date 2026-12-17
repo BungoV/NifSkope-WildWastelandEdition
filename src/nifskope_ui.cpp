@@ -31825,11 +31825,16 @@ void NifSkope::positionRedoPanel()
 {
 	if ( !graphicsView )
 		return;
+	const int bottomClear = ( viewportHeader && viewportHeader->isVisible() )
+		? ( viewportHeader->height() + 12 ) : 6;
 	// only one of the panels is ever visible (they hide each other on show)
 	for ( QFrame * p : { gizmoRedoPanel, operatorRedoPanel, boxRedoPanel, operatorExRedoPanel } ) {
-		if ( p )
+		if ( p ) {
 			p->move( graphicsView->mapToGlobal(
-				QPoint( 10, graphicsView->height() - p->height() - 10 ) ) );
+				QPoint( 6, std::max( 6, graphicsView->height() - p->height() - bottomClear ) ) ) );
+			if ( p->isVisible() )
+				p->raise();
+		}
 	}
 	positionTransientLine();
 }
@@ -31854,7 +31859,7 @@ void NifSkope::ensureTransientLine()
 	f->setAttribute( Qt::WA_ShowWithoutActivating );
 	f->setFocusPolicy( Qt::NoFocus );
 	f->setStyleSheet( QStringLiteral(
-		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 2px; }"
+		"QFrame#TransientMessageLine { background: %1; border: 1px solid %2; border-radius: 3px; }"
 		"QLabel { color: %3; background: transparent; }"
 		"QProgressBar { background: transparent; border: none; text-align: center; color: %3; }"
 		"QProgressBar::chunk { background-color: %4; }" )
@@ -31891,9 +31896,12 @@ void NifSkope::positionTransientLine()
 		if ( p && p->isVisible() )
 			lift = std::max( lift, p->height() + 6 );
 	}
+	const int bottomClear = ( viewportHeader && viewportHeader->isVisible() )
+		? ( viewportHeader->height() + 12 ) : 6;
 	const int h = transientLine->height();
 	transientLine->move( graphicsView->mapToGlobal(
-		QPoint( 10, std::max( 0, graphicsView->height() - h - 10 - lift ) ) ) );
+		QPoint( 6, std::max( 6, graphicsView->height() - h - bottomClear - lift ) ) ) );
+	transientLine->raise();
 }
 
 void NifSkope::showTransientMessage( const QString & text, int ms )
