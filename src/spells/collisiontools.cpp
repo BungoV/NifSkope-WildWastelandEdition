@@ -4560,7 +4560,10 @@ private:
 	{
 		auto * line = new QFrame( this );
 		line->setFrameShape( QFrame::HLine );
-		line->setFrameShadow( QFrame::Sunken );
+		// Plain in borderDim: Sunken draws from the palette's light role, a white
+		// line in the dark skin (Wave 196, as the Collision popup's rule)
+		line->setFrameShadow( QFrame::Plain );
+		line->setStyleSheet( QStringLiteral( "color:%1;" ).arg( wwSkinColor( "borderDim" ) ) );
 		return line;
 	}
 
