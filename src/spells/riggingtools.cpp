@@ -6809,8 +6809,8 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 		contextBindButton->setVisible( showDonors );
 		contextBoneStatus->setVisible( showDonors );
 		contextGroup->setTitle( showDonors
-			? QObject::tr( "Selected-mesh bone & segment transfer" )
-			: QObject::tr( "Receiver bones & segments" ) );
+			? QObject::tr( "Selected-mesh bone && segment transfer" )	// && : a group box title is a mnemonic
+			: QObject::tr( "Receiver bones && segments" ) );
 		boneSearch->setPlaceholderText( showDonors
 			? QObject::tr( "Search receiver and donor bones..." )
 			: QObject::tr( "Search receiver bones and segments..." ) );

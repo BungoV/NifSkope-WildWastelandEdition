@@ -26473,7 +26473,7 @@ void NifSkope::initDockWidgets()
 		} );
 		rtLay->addWidget( btnHdri );
 
-		auto * chkPhysSky = new QCheckBox( tr( "Physical Sky (Sun & Moon)" ), pop );
+		auto * chkPhysSky = new QCheckBox( tr( "Physical Sky (Sun && Moon)" ), pop );	// && : a check box label is a mnemonic
 		chkPhysSky->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
 		rtLay->addWidget( chkPhysSky );
 
