@@ -11994,6 +11994,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	int xespGroupsOut = 0, xespShapesOut = 0;
 	quint64 xespTrisOut = 0;
 	int lodhLightDotCount = 0;
+	int orbCount = 0, orbForce = 0, orbFix = 0, orbNoFix = 0, orbBigPanel = 0, orbFlagOff = 0;
 	if ( isLodh ) {
 		LodhChunkData lodhData;
 		lodhData.dim = std::int32_t( std::max( 1, dim ) );
@@ -12160,8 +12161,70 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				xespTrisOut += quint64( tList.size() );
 			}
 		}
-		// Wave 237: Populate LodhLightDot entries for chunk-local streetlamps, spotlights, and hero floodlights
+		// Wave 237 + Wave 270: Populate LodhLightDot entries with dynamic emissive-fixture orb classification
 		if ( !chunkLights.empty() ) {
+			// Gather world-space emissive triangle centroids & areas from bvh.tris + materials (+ stamped prototypes)
+			struct EmisTri { float x, y, z, area; };
+			std::vector<EmisTri> emisTris;
+			const bool hasSceneEmis = !bvh.tris.empty() && !materials.empty();
+			if ( hasSceneEmis ) {
+				std::vector<bool> matIsEmis( materials.size(), false );
+				for ( std::size_t mi = 0; mi < materials.size(); mi++ ) {
+					const SrcMaterial & m = materials[mi];
+					const float emitLum = ( 0.2126f * m.emitColor[0] + 0.7152f * m.emitColor[1] + 0.0722f * m.emitColor[2] ) * m.emitMult;
+					matIsEmis[mi] = ( m.ownEmit && emitLum >= 0.25f )
+						|| ( !m.texGlowPath.isEmpty() && m.emitMult >= 0.25f );
+				}
+				// Accumulate per-prototype emissive centroid & area for Wave 148 stamped instances
+				struct ProtoEmisAcc { double sx = 0.0, sy = 0.0, sz = 0.0, area = 0.0; };
+				std::unordered_map<int, ProtoEmisAcc> protoAcc;
+				for ( const SrcTri & t : bvh.tris ) {
+					if ( t.matId < 0 || std::size_t( t.matId ) >= matIsEmis.size() || !matIsEmis[std::size_t( t.matId )] )
+						continue;
+					const Vector3 e1 = t.p[1] - t.p[0];
+					const Vector3 e2 = t.p[2] - t.p[0];
+					const float cx = e1[1] * e2[2] - e1[2] * e2[1];
+					const float cy = e1[2] * e2[0] - e1[0] * e2[2];
+					const float cz = e1[0] * e2[1] - e1[1] * e2[0];
+					const float area = 0.5f * std::sqrt( cx * cx + cy * cy + cz * cz );
+					if ( area <= 1e-4f )
+						continue;
+					if ( t.protoId >= 0 ) {
+						ProtoEmisAcc & pa = protoAcc[t.protoId];
+						pa.sx += double( t.centroid[0] ) * double( area );
+						pa.sy += double( t.centroid[1] ) * double( area );
+						pa.sz += double( t.centroid[2] ) * double( area );
+						pa.area += double( area );
+					} else {
+						emisTris.push_back( EmisTri{ t.centroid[0], t.centroid[1], t.centroid[2], area } );
+					}
+				}
+				if ( protoGroups && !protoAcc.empty() ) {
+					for ( const HlodProtoGroup & pg : *protoGroups ) {
+						auto it = protoAcc.find( pg.protoId );
+						if ( it == protoAcc.end() || it->second.area <= 1e-3 || pg.instances.empty() )
+							continue;
+						const ProtoEmisAcc & pa = it->second;
+						const HlodProtoInstance & c0 = pg.instances[0];
+						const float invSc0 = ( c0.scale > 1e-4f ) ? ( 1.0f / c0.scale ) : 1.0f;
+						const float wx0 = float( pa.sx / pa.area ) - c0.pos[0];
+						const float wy0 = float( pa.sy / pa.area ) - c0.pos[1];
+						const float wz0 = float( pa.sz / pa.area ) - c0.pos[2];
+						const float lx = ( c0.rot[0] * wx0 + c0.rot[3] * wy0 + c0.rot[6] * wz0 ) * invSc0;
+						const float ly = ( c0.rot[1] * wx0 + c0.rot[4] * wy0 + c0.rot[7] * wz0 ) * invSc0;
+						const float lz = ( c0.rot[2] * wx0 + c0.rot[5] * wy0 + c0.rot[8] * wz0 ) * invSc0;
+						const float baseArea = float( pa.area ) * invSc0 * invSc0;
+						for ( const HlodProtoInstance & inst : pg.instances ) {
+							const float sc = ( inst.scale > 1e-4f ) ? inst.scale : 1.0f;
+							const float wx = inst.pos[0] + ( inst.rot[0] * lx + inst.rot[1] * ly + inst.rot[2] * lz ) * sc;
+							const float wy = inst.pos[1] + ( inst.rot[3] * lx + inst.rot[4] * ly + inst.rot[5] * lz ) * sc;
+							const float wz = inst.pos[2] + ( inst.rot[6] * lx + inst.rot[7] * ly + inst.rot[8] * lz ) * sc;
+							emisTris.push_back( EmisTri{ wx, wy, wz, baseArea * sc * sc } );
+						}
+					}
+				}
+			}
+
 			const float minX = chunkOrigin[0];
 			const float maxX = chunkOrigin[0] + float( std::max( 1, dim ) ) * 4096.0f;
 			const float minY = chunkOrigin[1];
@@ -12186,8 +12249,40 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					fl |= 2u;         // bit 1: spotlight
 				if ( L.radius >= 700.0f && L.intensity >= 1.5f )
 					fl |= 4u;         // bit 2: heroFloodlight
-				if ( L.noOrb || ( L.cone >= -0.5f && L.radius >= 1500.0f ) )
-					fl |= 8u;         // bit 3: noOrb (skip floating billboard orb for recx orb=false & large spotlights)
+				bool suppressOrb = L.noOrb || ( L.cone >= -0.5f && L.radius >= 1500.0f );
+				if ( suppressOrb ) {
+					orbFlagOff++;
+				} else if ( L.forceOrb ) {
+					orbForce++;
+				} else if ( hasSceneEmis ) {
+					// Dynamic scene-geometry emissive check within 112u (~1.6 m):
+					// - No emissive fixture in LOD geometry (< 16 u^2) -> diffuse bounce/fill/caustic/plant glow -> noOrb
+					// - Huge emissive panel already visible in HLOD atlas (>= 4500 u^2) -> redundant orb -> noOrb
+					constexpr float kFixtureR2 = 112.0f * 112.0f;
+					float nearEmisArea = 0.0f;
+					for ( const EmisTri & et : emisTris ) {
+						const float dx = et.x - L.x;
+						const float dy = et.y - L.y;
+						const float dz = et.z - L.z;
+						if ( dx * dx + dy * dy + dz * dz <= kFixtureR2 )
+							nearEmisArea += et.area;
+					}
+					if ( nearEmisArea < 16.0f ) {
+						suppressOrb = true;
+						orbNoFix++;
+					} else if ( nearEmisArea >= 4500.0f ) {
+						suppressOrb = true;
+						orbBigPanel++;
+					} else {
+						orbFix++;
+					}
+				} else {
+					orbFix++;
+				}
+				if ( suppressOrb )
+					fl |= 8u;         // bit 3: noOrb (skip floating billboard orb)
+				else
+					orbCount++;
 				dot.flags = fl;
 				dot.intensity = L.intensity;
 				lodhData.lightDots.push_back( dot );
@@ -12301,7 +12396,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				.arg( protoLitVerts ).arg( protoVertBakeMs )
 				.arg( terrLmapLitPx ).arg( terrLmapMs );
 		if ( isLodh )
-			*reportOut += QString( " w237_lightdots(count=%1)" ).arg( lodhLightDotCount );
+			*reportOut += QString( " w237_lightdots(count=%1 orbs=%2 force=%3 fix=%4 no_fix=%5 big_panel=%6 flag_off=%7)" )
+				.arg( lodhLightDotCount ).arg( orbCount ).arg( orbForce ).arg( orbFix ).arg( orbNoFix ).arg( orbBigPanel ).arg( orbFlagOff );
 		if ( isLod16 )
 			*reportOut += QString( " w242_lod16(bc5_n=1 vtx_ao_sky=%1 dots=%2)" )
 				.arg( lodFarVtxAoSkyCount ).arg( lodhLightDotCount );

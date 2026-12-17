@@ -356,6 +356,7 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 						return true;
 					};
 				}
+				const float chunkWaterZ = w.world ? w.world->defaultWaterHeight() : -1e30f;
 				std::vector<HlodBakeLight> chunkLights;
 				if ( w.world ) {
 					const QStringList pluginList = opts.plugins.split( QLatin1Char( ',' ), Qt::SkipEmptyParts );
@@ -398,22 +399,24 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 							}
 							if ( r.formID != 0 )
 								seenLights.insert( r.formID );
-							// Wave 269: Suppress floating billboard orbs on non-fixture diffuse/ambient/fungus/caustic
-							// lights (they still bake into HLOD/terrain lightmaps and illuminate live fog/impostors).
-							const QString el = L.edid.toLower();
+							// Wave 270: Pure data-driven orb classification (zero hardcoded EDID names).
+							// Explicit non-bulb flags -> noOrb; explicit point emitters (LNAM lens flare or warm
+							// above-water flickering flame) -> forceOrb; everything else is resolved dynamically
+							// in hlodRemeshChunkFromBto against nearby source-mesh emissive surfaces.
+							const float lr = float( L.color[0] ) / 255.0f;
+							const float lg = float( L.color[1] ) / 255.0f;
+							const float lb = float( L.color[2] ) / 255.0f;
+							const bool isFlicker = ( L.flags & 0x0008U ) != 0;
+							const bool isWarmFire = isFlicker && ( lr > 0.65f ) && ( lr > lg * 0.98f ) && ( lr > lb * 1.25f )
+								&& ( r.pos[2] > chunkWaterZ + 16.0f );
 							const bool noOrb = isHemi
-								|| ( ( L.flags & 0x100000U ) != 0 )
-								|| el.contains( QLatin1String( "fungus" ) )
-								|| el.contains( QLatin1String( "bounce" ) )
-								|| el.contains( QLatin1String( "caustic" ) )
-								|| el.contains( QLatin1String( "ambient" ) )
-								|| el.endsWith( QLatin1String( "amb" ) )
-								|| el.contains( QLatin1String( "lightfill" ) )
-								|| el.contains( QLatin1String( "lightwater" ) );
+								|| ( ( L.flags & 0x100000U ) != 0 ) // Ambient Only
+								|| ( effFade < 0.20f );             // Very dim fill light
+							const bool forceOrb = !noOrb && ( L.lens != 0 || isWarmFire );
 							chunkLights.push_back( HlodBakeLight{
 								r.pos[0], r.pos[1], r.pos[2], effRadius,
-								float( L.color[0] ) / 255.0f, float( L.color[1] ) / 255.0f, float( L.color[2] ) / 255.0f,
-								effFade, dx, dy, dz, cone, noOrb
+								lr, lg, lb,
+								effFade, dx, dy, dz, cone, noOrb, forceOrb
 							} );
 							return;
 						}
@@ -469,7 +472,7 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 								chunkLights.push_back( HlodBakeLight{
 									wp[0], wp[1], wp[2], effRadius,
 									float( conv.color[0] ) / 255.0f, float( conv.color[1] ) / 255.0f, float( conv.color[2] ) / 255.0f,
-									effFade, dx, dy, dz, cone
+									effFade, dx, dy, dz, cone, ( nl.type == nifxl::Hemisphere ), ( nl.type != nifxl::Hemisphere )
 								} );
 							}
 						}
@@ -527,11 +530,10 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 									cone = std::cos( float( std::clamp( fov, 5.0, 175.0 ) ) * ( 3.14159265358979f / 360.0f ) );
 							}
 							const bool noOrb = !o.value( QStringLiteral( "orb" ) ).toBool( true );
-							chunkLights.push_back( HlodBakeLight{ px, py, pz, rad, cr, cg, cb, inten, dx, dy, dz, cone, noOrb } );
+							chunkLights.push_back( HlodBakeLight{ px, py, pz, rad, cr, cg, cb, inten, dx, dy, dz, cone, noOrb, !noOrb } );
 						}
 					}
 				}
-				const float chunkWaterZ = w.world ? w.world->defaultWaterHeight() : -1e30f;
 				HlodWorldDensityCtx wdCtx;
 				if ( w.world )
 					wdCtx = lodgenQueryWorldDensity( *w.world, opts.plugins, opts.worldspace,
