@@ -31,6 +31,7 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
+class QLineEdit;
 class QTimer;
 class QWidget;
 
@@ -40,7 +41,8 @@ public:
 	//! repaint: redraw the viewport; visibility: the window was shown (true) or hidden
 	SceneWindow( QWidget * mainWindow, std::function<void()> repaint, std::function<void( bool )> visibility );
 
-	QWidget * tree = nullptr;	// R6-11: the rows' body (ui/scenewxrows.h wwSceneRowsCreate), the parent of every field
+	QLineEdit * searchBox = nullptr;
+	QWidget * tree = nullptr;	// R6-11: the rows' body (SceneRowsBody inside SceneRows QScrollArea), the parent of every field
 	QComboBox * modeBox = nullptr;
 	QDoubleSpinBox * exposureBox = nullptr;
 	QDoubleSpinBox * gameLightsBox = nullptr;	// lane PHYSUNITS1: Game Light Brightness (vanilla lamps + emissives)
@@ -71,7 +73,10 @@ public:
 	QCheckBox * taaBox = nullptr;	// lane MOTION1
 	QComboBox * modernTaaBox = nullptr;	// lane TAA2
 	QCheckBox * ssgiBox = nullptr;	// lane SSGI1
+	QCheckBox * rtxgiBox = nullptr;	// Wave 230: moved from Shading popover
 	QCheckBox * aoBox = nullptr;	// lane GAPTOOL1: the cell AO (the Show menu's AO row's state)
+	QComboBox * aoMethodBox = nullptr;	// Wave 230: moved from Shading popover (Off..HBAO+)
+	QCheckBox * bloomEnableBox = nullptr;	// Wave 230: moved from Shading popover (Physical Glare Bloom)
 	QComboBox * bloomBox = nullptr;	// lane GAPTOOL1: Vanilla | FO4CS (the Show menu's Bloom mode)
 	QCheckBox * frameTimersBox = nullptr;	// lane PERF1
 	// lane TERRSHADOW1: the unified shadow set (gl/shadowset.h)

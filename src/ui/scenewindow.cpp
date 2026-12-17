@@ -34,17 +34,323 @@ BSD License - see nifskope.h
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
 #include <QHash>
 #include <QLabel>
+#include <QLineEdit>
 #include <QScreen>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QVariant>
+#include <QVector>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+
+namespace {
+
+constexpr int kCardLabelColWidth = 152;
+
+//! Keeps a row label's enabled state synced with its buddy widget.
+struct SceneRowEnabledWatch : QObject
+{
+	QLabel * label = nullptr;
+	explicit SceneRowEnabledWatch( QObject * parent, QLabel * lbl )
+		: QObject( parent ), label( lbl )
+	{}
+	bool eventFilter( QObject * obj, QEvent * ev ) override
+	{
+		if ( label && ev->type() == QEvent::EnabledChange )
+			label->setEnabled( static_cast<QWidget *>( obj )->isEnabled() );
+		return false;
+	}
+};
+
+//! Updates a Reset button whenever its spinbox enabled state changes.
+struct SceneResetEnabledWatch : QObject
+{
+	std::function<void()> fn;
+	explicit SceneResetEnabledWatch( QObject * parent, std::function<void()> callback )
+		: QObject( parent ), fn( std::move( callback ) )
+	{}
+	bool eventFilter( QObject *, QEvent * ev ) override
+	{
+		if ( ev->type() == QEvent::EnabledChange && fn )
+			fn();
+		return false;
+	}
+};
+
+//! Makes clicking the card title/subtitle area toggle the card open/closed.
+struct SceneHeaderClickWatch : QObject
+{
+	std::function<void()> onClick;
+	explicit SceneHeaderClickWatch( QObject * parent, std::function<void()> cb )
+		: QObject( parent ), onClick( std::move( cb ) )
+	{}
+	bool eventFilter( QObject *, QEvent * ev ) override
+	{
+		if ( ev->type() == QEvent::MouseButtonRelease && onClick ) {
+			onClick();
+			return true;
+		}
+		return false;
+	}
+};
+
+struct SceneRowEntry
+{
+	QLabel * label = nullptr;
+	QWidget * field = nullptr;
+	QToolButton * resetBtn = nullptr;
+	QString labelText;
+	int subHeadingIdx = -1;
+	bool inAdvanced = false;
+	int gridRow = -1;
+};
+
+struct SceneCard
+{
+	QString title;
+	QString subtitle;
+	QFrame * frame = nullptr;
+	QCheckBox * masterBox = nullptr;
+	QToolButton * chevronBtn = nullptr;
+	QWidget * bodyWidget = nullptr;
+	QGridLayout * primaryGrid = nullptr;
+	QToolButton * advToggleBtn = nullptr;
+	QWidget * advWidget = nullptr;
+	QGridLayout * advGrid = nullptr;
+	QVector<SceneRowEntry> rows;
+	QVector<QLabel *> subHeadings;
+	int primaryRowCount = 0;
+	int advRowCount = 0;
+	bool expanded = true;
+	bool savedExpanded = true;
+	bool advExpanded = false;
+	bool savedAdvExpanded = false;
+	bool hasAdvanced = false;
+
+	void setExpanded( bool on )
+	{
+		expanded = on;
+		if ( bodyWidget )
+			bodyWidget->setVisible( on );
+		if ( chevronBtn )
+			chevronBtn->setText( on ? QStringLiteral( "\u25BC" ) : QStringLiteral( "\u25B6" ) );
+	}
+
+	void setAdvExpanded( bool on )
+	{
+		advExpanded = on;
+		if ( advWidget )
+			advWidget->setVisible( on );
+		if ( advToggleBtn )
+			advToggleBtn->setText( on ? QObject::tr( "\u25BC Advanced" ) : QObject::tr( "\u25B6 Advanced" ) );
+	}
+
+	int addSubHeading( const QString & text )
+	{
+		auto * lbl = new QLabel( text, bodyWidget );
+		lbl->setObjectName( QStringLiteral( "sceneSubHeading" ) );
+		const int r = primaryRowCount++;
+		primaryGrid->addWidget( lbl, r, 0, 1, 3 );
+		const int idx = subHeadings.size();
+		subHeadings.append( lbl );
+		return idx;
+	}
+
+	QLabel * addRow( const QString & name, QWidget * field, bool inAdvanced, int subHeadingIdx = -1 )
+	{
+		if ( !field )
+			return nullptr;
+		QWidget * host = inAdvanced ? advWidget : bodyWidget;
+		QGridLayout * grid = inAdvanced ? advGrid : primaryGrid;
+		if ( auto * cb = qobject_cast<QComboBox *>( field ) )
+			cb->setSizeAdjustPolicy( QComboBox::AdjustToContents );
+
+		auto * lbl = new QLabel( name, host );
+		lbl->setObjectName( QStringLiteral( "sceneRowName" ) );
+		lbl->setBuddy( field );
+		lbl->setEnabled( field->isEnabled() );
+		if ( !field->toolTip().isEmpty() )
+			lbl->setToolTip( field->toolTip() );
+		field->installEventFilter( new SceneRowEnabledWatch( field, lbl ) );
+
+		const int r = inAdvanced ? advRowCount++ : primaryRowCount++;
+		grid->addWidget( lbl, r, 0 );
+		grid->addWidget( field, r, 1 );
+
+		if ( inAdvanced && !hasAdvanced ) {
+			hasAdvanced = true;
+			advToggleBtn->setVisible( true );
+		}
+
+		SceneRowEntry entry;
+		entry.label = lbl;
+		entry.field = field;
+		entry.labelText = name;
+		entry.subHeadingIdx = subHeadingIdx;
+		entry.inAdvanced = inAdvanced;
+		entry.gridRow = r;
+		rows.append( entry );
+		return lbl;
+	}
+
+	void addReset( QDoubleSpinBox * field, double def )
+	{
+		if ( !field )
+			return;
+		for ( SceneRowEntry & entry : rows ) {
+			if ( entry.field != field )
+				continue;
+			QWidget * host = entry.inAdvanced ? advWidget : bodyWidget;
+			QGridLayout * grid = entry.inAdvanced ? advGrid : primaryGrid;
+			auto * btn = new QToolButton( host );
+			btn->setObjectName( QStringLiteral( "sceneRowReset" ) );
+			btn->setText( QObject::tr( "Reset" ) );
+			btn->setToolTip( QObject::tr( "Back to the default (%1)" ).arg( field->textFromValue( def ) + field->suffix() ) );
+			grid->addWidget( btn, entry.gridRow, 2 );
+			auto follow = [btn, field, def]() {
+				btn->setEnabled( field->isEnabled()
+					&& std::fabs( field->value() - def ) > 0.5 * std::pow( 10.0, -field->decimals() ) );
+			};
+			QObject::connect( field, qOverload<double>( &QDoubleSpinBox::valueChanged ), btn,
+				[follow]( double ) { follow(); } );
+			QObject::connect( btn, &QToolButton::clicked, field, [field, def]() {
+				std::fprintf( stderr, "scene window: reset '%s': %s -> its default %s\n", qPrintable( field->objectName() ),
+					qPrintable( field->text() ), qPrintable( field->textFromValue( def ) + field->suffix() ) );
+				field->setValue( def );
+			} );
+			field->installEventFilter( new SceneResetEnabledWatch( btn, follow ) );
+			follow();
+			entry.resetBtn = btn;
+			break;
+		}
+	}
+};
+
+std::shared_ptr<SceneCard> makeSceneCard( QWidget * parentBody, QVBoxLayout * bodyLayout,
+	const QString & title, const QString & subtitle, QCheckBox * masterCheck, bool startExpanded )
+{
+	auto card = std::make_shared<SceneCard>();
+	card->title = title;
+	card->subtitle = subtitle;
+	card->masterBox = masterCheck;
+
+	card->frame = new QFrame( parentBody );
+	card->frame->setObjectName( QStringLiteral( "sceneCard" ) );
+	card->frame->setFrameShape( QFrame::NoFrame );
+
+	auto * outer = new QVBoxLayout( card->frame );
+	outer->setContentsMargins( 0, 0, 0, 0 );
+	outer->setSpacing( 0 );
+
+	// Header bar
+	auto * hdr = new QWidget( card->frame );
+	auto * hdrLay = new QHBoxLayout( hdr );
+	hdrLay->setContentsMargins( 8, 6, 8, 6 );
+	hdrLay->setSpacing( 6 );
+
+	if ( masterCheck ) {
+		masterCheck->setParent( hdr );
+		masterCheck->setText( QString() );
+		hdrLay->addWidget( masterCheck, 0, Qt::AlignVCenter );
+	}
+
+	card->chevronBtn = new QToolButton( hdr );
+	card->chevronBtn->setObjectName( QStringLiteral( "sceneCardChevron" ) );
+	card->chevronBtn->setAutoRaise( true );
+	card->chevronBtn->setFixedSize( 18, 18 );
+	hdrLay->addWidget( card->chevronBtn, 0, Qt::AlignVCenter );
+
+	auto * titleBox = new QWidget( hdr );
+	titleBox->setCursor( Qt::PointingHandCursor );
+	auto * titleLay = new QVBoxLayout( titleBox );
+	titleLay->setContentsMargins( 0, 0, 0, 0 );
+	titleLay->setSpacing( 1 );
+
+	auto * lblTitle = new QLabel( title, titleBox );
+	lblTitle->setObjectName( QStringLiteral( "sceneCardTitle" ) );
+	titleLay->addWidget( lblTitle );
+
+	if ( !subtitle.isEmpty() ) {
+		auto * lblSub = new QLabel( subtitle, titleBox );
+		lblSub->setObjectName( QStringLiteral( "sceneCardSub" ) );
+		lblSub->setWordWrap( true );
+		titleLay->addWidget( lblSub );
+	}
+	hdrLay->addWidget( titleBox, 1 );
+	outer->addWidget( hdr );
+
+	// Collapsible body
+	card->bodyWidget = new QWidget( card->frame );
+	auto * bodyLay = new QVBoxLayout( card->bodyWidget );
+	bodyLay->setContentsMargins( 8, 0, 8, 8 );
+	bodyLay->setSpacing( 6 );
+
+	auto * sep = new QFrame( card->bodyWidget );
+	sep->setObjectName( QStringLiteral( "sceneCardSep" ) );
+	sep->setFrameShape( QFrame::HLine );
+	bodyLay->addWidget( sep );
+
+	card->primaryGrid = new QGridLayout();
+	card->primaryGrid->setContentsMargins( 0, 2, 0, 0 );
+	card->primaryGrid->setHorizontalSpacing( 8 );
+	card->primaryGrid->setVerticalSpacing( 5 );
+	card->primaryGrid->setColumnMinimumWidth( 0, kCardLabelColWidth );
+	card->primaryGrid->setColumnStretch( 1, 1 );
+	bodyLay->addLayout( card->primaryGrid );
+
+	card->advToggleBtn = new QToolButton( card->bodyWidget );
+	card->advToggleBtn->setObjectName( QStringLiteral( "sceneAdvToggle" ) );
+	card->advToggleBtn->setAutoRaise( true );
+	card->advToggleBtn->setCursor( Qt::PointingHandCursor );
+	card->advToggleBtn->setVisible( false );
+	bodyLay->addWidget( card->advToggleBtn, 0, Qt::AlignLeft );
+
+	card->advWidget = new QWidget( card->bodyWidget );
+	card->advGrid = new QGridLayout( card->advWidget );
+	card->advGrid->setContentsMargins( 0, 0, 0, 0 );
+	card->advGrid->setHorizontalSpacing( 8 );
+	card->advGrid->setVerticalSpacing( 5 );
+	card->advGrid->setColumnMinimumWidth( 0, kCardLabelColWidth );
+	card->advGrid->setColumnStretch( 1, 1 );
+	bodyLay->addWidget( card->advWidget );
+
+	outer->addWidget( card->bodyWidget );
+	bodyLayout->addWidget( card->frame );
+
+	card->setExpanded( startExpanded );
+	card->savedExpanded = startExpanded;
+	card->setAdvExpanded( false );
+	card->savedAdvExpanded = false;
+
+	auto toggleCard = [card]() {
+		card->setExpanded( !card->expanded );
+	};
+	QObject::connect( card->chevronBtn, &QToolButton::clicked, card->frame, toggleCard );
+	titleBox->installEventFilter( new SceneHeaderClickWatch( titleBox, toggleCard ) );
+
+	QObject::connect( card->advToggleBtn, &QToolButton::clicked, card->frame, [card]() {
+		card->setAdvExpanded( !card->advExpanded );
+	} );
+
+	return card;
+}
+
+}	// namespace
 
 const char * SceneWindow::geometryKey()
 {
@@ -60,33 +366,91 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	// the headless backstop keeps a remembered geometry off the primary screen
 	// (NifSkope::wwPlaceHeadlessWindow)
 	setProperty( "wwOwnGeometry", true );
-	// the stored lookdev plugin/weather/hour/ground are read at start by the main window (lane STARTSPEED1),
-	// before this window is built, so a late build reads them and never reloads them
+
+	setStyleSheet( QStringLiteral(
+		"QFrame#sceneCard { background-color: #25272b; border: 1px solid #3a3d45; border-radius: 5px; }"
+		"QFrame#sceneCardSep { background-color: #33363e; border: none; max-height: 1px; min-height: 1px; }"
+		"QLabel#sceneCardTitle { font-weight: 600; color: #e6e8ec; background: transparent; border: none; }"
+		"QLabel#sceneCardSub { font-size: 11px; color: #9aa0aa; background: transparent; border: none; }"
+		"QLabel#sceneSubHeading { font-weight: 600; font-size: 11px; color: #9aa0aa; padding-top: 6px; background: transparent; }"
+		"QToolButton#sceneCardChevron { background: transparent; border: none; color: #b8bec8; font-size: 10px; padding: 0px; }"
+		"QToolButton#sceneCardChevron:hover { color: #ffffff; background-color: rgba(255, 255, 255, 18); border-radius: 3px; }"
+		"QToolButton#sceneAdvToggle { background: transparent; border: none; color: #9aa0aa; font-size: 11px; font-weight: 600; padding: 2px 4px; }"
+		"QToolButton#sceneAdvToggle:hover { color: #e6e8ec; }"
+		"QLineEdit#sceneSearch { background-color: #1e2024; border: 1px solid #3a3d45; border-radius: 4px; padding: 4px 8px; color: #e6e8ec; }"
+		"QLineEdit#sceneSearch:focus { border-color: #5b8def; }"
+	) );
 
 	auto * page = new QVBoxLayout( this );
 	page->setContentsMargins( 6, 6, 6, 6 );
-	page->setSpacing( 4 );
+	page->setSpacing( 6 );
 
-	// MODULES1 R6-11: the panel standard's rows (a scroll area, one label | field grid, wwHeading groups)
-	tree = wwSceneRowsCreate( this );
-	page->addWidget( wwSceneRowsArea( tree ), 1 );
+	// Top Search Bar pinned above the scroll area
+	searchBox = new QLineEdit( this );
+	searchBox->setObjectName( QStringLiteral( "sceneSearch" ) );
+	searchBox->setPlaceholderText( tr( "Search scene settings..." ) );
+	searchBox->setClearButtonEnabled( true );
+	page->addWidget( searchBox, 0 );
 
-	auto heading = [this]( const QString & text ) {
-		wwSceneRowsHeading( tree, text );
+	// Scroll area ("SceneRows") holding tree ("SceneRowsBody") with PBRM-Editor-style feature cards
+	auto * area = new QScrollArea( this );
+	area->setObjectName( QStringLiteral( "SceneRows" ) );
+	area->setWidgetResizable( true );
+	area->setFrameShape( QFrame::NoFrame );
+	tree = new QWidget( area );
+	tree->setObjectName( QStringLiteral( "SceneRowsBody" ) );
+	auto * cardsLay = new QVBoxLayout( tree );
+	cardsLay->setContentsMargins( 0, 0, 6, 4 );
+	cardsLay->setSpacing( 6 );
+	area->setWidget( tree );
+	page->addWidget( area, 1 );
+
+	auto cards = std::make_shared<QVector<std::shared_ptr<SceneCard>>>();
+	auto addCard = [&]( const QString & title, const QString & subtitle, QCheckBox * master, bool startExpanded ) {
+		auto c = makeSceneCard( tree, cardsLay, title, subtitle, master, startExpanded );
+		cards->append( c );
+		return c;
 	};
-	auto row = [this]( const QString & name, QWidget * w, bool enabled ) {
-		wwSceneRowsAdd( tree, name, w, enabled );
+
+	auto pushGlProp = [mainWindow]( const char * prop, const QVariant & val, const QString & settingsKey = QString() ) {
+		if ( !settingsKey.isEmpty() )
+			QSettings().setValue( settingsKey, val );
+		QObject * glObj = nullptr;
+		if ( mainWindow ) {
+			glObj = mainWindow->property( "wwGlViewObj" ).value<QObject *>();
+			if ( !glObj )
+				glObj = mainWindow->findChild<QObject *>( QStringLiteral( "OGL1" ) );
+		}
+		if ( glObj )
+			glObj->setProperty( prop, val );
 	};
 
-	/* ---- Mode (R2a: real) ---- */
-	heading( tr( "Mode" ) );
+	auto makeCheck = [&]( QCheckBox *& box, const char * name, bool checked ) {
+		box = new QCheckBox( tree );
+		box->setObjectName( QLatin1StringView( name ) );
+		box->setChecked( checked );
+	};
+
+	auto makeTierCombo = [&]( QComboBox *& box, const char * name, int tier ) {
+		box = new QComboBox( tree );
+		box->setObjectName( QLatin1StringView( name ) );
+		box->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
+		box->setCurrentIndex( std::clamp( tier, 0, 4 ) );
+		wwMatchFieldStyle( box );
+	};
+
+	const QSettings settings;
+
+	/* ---- 1. Scene & Exposure (expanded) ---- */
+	auto cardScene = addCard( tr( "Scene & Exposure" ),
+		tr( "Lighting mode, exposure, tone mapping, and diagnostics" ), nullptr, true );
 
 	modeBox = new QComboBox( tree );
 	modeBox->setObjectName( QStringLiteral( "sceneMode" ) );
 	modeBox->addItems( { tr( "Legacy" ), tr( "Studio" ), tr( "Lookdev" ) } );
 	modeBox->setCurrentIndex( std::clamp( wwSceneMode(), 0, 2 ) );
 	wwMatchFieldStyle( modeBox );
-	row( tr( "Lighting" ), modeBox, true );
+	cardScene->addRow( tr( "Lighting" ), modeBox, false );
 
 	exposureBox = new QDoubleSpinBox( tree );
 	exposureBox->setObjectName( QStringLiteral( "sceneExposure" ) );
@@ -96,19 +460,25 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	exposureBox->setSuffix( QStringLiteral( " EV" ) );
 	exposureBox->setValue( double( wwSceneExposureEV() ) );
 	wwMakeScrubField( exposureBox );
-	row( tr( "Exposure" ), exposureBox, true );
-	wwSceneRowsReset( tree, exposureBox, 0.0 );	// R7 item 10: scenelighting.cpp ev = 0
+	cardScene->addRow( tr( "Exposure" ), exposureBox, false );
+	cardScene->addReset( exposureBox, 0.0 );
 
-	// MODULES1 R6-13: the master of the real light units; Off = vanilla Fallout 4 lighting (ships), live
+	viewBox = new QComboBox( tree );
+	viewBox->setObjectName( QStringLiteral( "sceneViewTransform" ) );
+	viewBox->addItems( { tr( "Standard" ), tr( "AgX" ), tr( "Khronos PBR Neutral" ) } );
+	viewBox->setCurrentIndex( wwSceneViewTransform() );
+	wwMatchFieldStyle( viewBox );
+	cardScene->addRow( tr( "View Transform" ), viewBox, false );
+
 	physUnitsBox = new QComboBox( tree );
 	physUnitsBox->setObjectName( QStringLiteral( "physicalLightUnits" ) );
 	physUnitsBox->addItems( { tr( "Off" ), tr( "On" ) } );
 	physUnitsBox->setCurrentIndex( std::clamp( wwPhysMaster(), 0, 1 ) );
 	physUnitsBox->setToolTip( tr( "Off is the game's own lighting. On lights the scene in real units: lamps, sun, sky, glowing surfaces and the camera's exposure." ) );
 	wwMatchFieldStyle( physUnitsBox );
-	row( tr( "Physical Light Units" ), physUnitsBox, true );
+	cardScene->addRow( tr( "Physical Light Units" ), physUnitsBox, true );
 
-	gameLightsBox = new QDoubleSpinBox( tree );	// lane PHYSUNITS1: one scale for the game's lamps and emissives
+	gameLightsBox = new QDoubleSpinBox( tree );
 	gameLightsBox->setObjectName( QStringLiteral( "gameLightBrightness" ) );
 	gameLightsBox->setRange( 0.25, 4.0 );
 	gameLightsBox->setSingleStep( 0.05 );
@@ -116,31 +486,27 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	gameLightsBox->setSuffix( QStringLiteral( " x" ) );
 	gameLightsBox->setValue( double( wwPhysGameLights() ) );
 	wwMakeScrubField( gameLightsBox );
-	row( tr( "Game Light Brightness" ), gameLightsBox, true );
-	wwSceneRowsReset( tree, gameLightsBox, 1.0 );
+	cardScene->addRow( tr( "Game Light Brightness" ), gameLightsBox, true );
+	cardScene->addReset( gameLightsBox, 1.0 );
 
-	viewBox = new QComboBox( tree );
-	viewBox->setObjectName( QStringLiteral( "sceneViewTransform" ) );
-	viewBox->addItems( { tr( "Standard" ), tr( "AgX" ), tr( "Khronos PBR Neutral" ) } );
-	viewBox->setCurrentIndex( wwSceneViewTransform() );
-	wwMatchFieldStyle( viewBox );
-	row( tr( "View Transform" ), viewBox, true );
+	makeCheck( groundBox, "lookdevGround", wwLookdevGround() );
+	cardScene->addRow( tr( "Ground Plane" ), groundBox, true );
 
-	routeViewBox = new QCheckBox( tree );
-	routeViewBox->setObjectName( QStringLiteral( "sceneRouteView" ) );
-	routeViewBox->setChecked( pbrmRouteView() );
-	row( tr( "PBR Route View" ), routeViewBox, true );
+	makeCheck( routeViewBox, "sceneRouteView", pbrmRouteView() );
+	cardScene->addRow( tr( "PBR Route View" ), routeViewBox, true );
 
-	/* ---- Weather (R2b: W1 real -- plugin, weather, hour) ---- */
-	heading( tr( "Weather" ) );
-	pluginBox = new QComboBox( tree );
-	pluginBox->setObjectName( QStringLiteral( "lookdevPlugin" ) );
-	wwMatchFieldStyle( pluginBox );
-	row( tr( "Plugin" ), pluginBox, true );
+	makeCheck( frameTimersBox, "frameTimers", PassTime::on() );
+	cardScene->addRow( tr( "Frame Timers" ), frameTimersBox, true );
+
+	/* ---- 2. Weather & Time (expanded) ---- */
+	auto cardWeather = addCard( tr( "Weather & Time" ),
+		tr( "Active weather record, time of day, and plugin source" ), nullptr, true );
+
 	weatherBox = new QComboBox( tree );
 	weatherBox->setObjectName( QStringLiteral( "lookdevWeather" ) );
 	wwMatchFieldStyle( weatherBox );
-	row( tr( "Weather" ), weatherBox, true );
+	cardWeather->addRow( tr( "Weather" ), weatherBox, false );
+
 	hourBox = new QDoubleSpinBox( tree );
 	hourBox->setObjectName( QStringLiteral( "lookdevHour" ) );
 	hourBox->setRange( 0.0, 23.99 );
@@ -148,122 +514,13 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	hourBox->setDecimals( 2 );
 	hourBox->setValue( wwLookdevHour() );
 	wwMakeScrubField( hourBox );
-	row( tr( "Hour" ), hourBox, true );
-	statusLabel = wwSceneElideLabel( tree );	// R6-11: one line, elided; the whole text is the tooltip
-	statusLabel->setObjectName( QStringLiteral( "lookdevStatus" ) );
-	row( tr( "Status" ), statusLabel, true );
+	cardWeather->addRow( tr( "Hour" ), hourBox, false );
 
-	/* ---- the weather preview (lane PBRWX1): every part its own live row, all OFF as shipped ---- */
-	heading( tr( "Sky" ) );
-	auto liveCheck = [&]( QCheckBox *& box, const char * name, const QString & label, bool on ) {
-		box = new QCheckBox( tree );
-		box->setObjectName( QLatin1StringView( name ) );
-		box->setChecked( on );
-		row( label, box, true );
-	};
-	liveCheck( skyBox, "lookdevSky", tr( "Sky" ), wwLookdevSky() );
-	// lane ATMO1: the physical sky in place of the dome, Off / Low / Medium / High / Ultra, ships Off
-	physicalSkyBox = new QComboBox( tree );
-	physicalSkyBox->setObjectName( QStringLiteral( "physicalSky" ) );
-	physicalSkyBox->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-	physicalSkyBox->setCurrentIndex( std::clamp( wwAtmoTier(), 0, 4 ) );
-	wwMatchFieldStyle( physicalSkyBox );
-	row( tr( "Physical Sky" ), physicalSkyBox, true );
-	// lane SKYA (ATMO2): the physical sky's air on the surfaces (needs Physical Sky), Off / On, ships Off
-	aerialPerspectiveBox = new QComboBox( tree );
-	aerialPerspectiveBox->setObjectName( QStringLiteral( "aerialPerspective" ) );
-	aerialPerspectiveBox->addItems( { tr( "Off" ), tr( "On" ) } );
-	aerialPerspectiveBox->setCurrentIndex( std::clamp( wwAtmoAp(), 0, 1 ) );
-	wwMatchFieldStyle( aerialPerspectiveBox );
-	row( tr( "Aerial Perspective" ), aerialPerspectiveBox, true );
-	// lane SKYA (ATMOSUN1): the key light and the ambient coloured by the air (needs Physical Sky), ships Off
-	sunlightFromSkyBox = new QComboBox( tree );
-	sunlightFromSkyBox->setObjectName( QStringLiteral( "sunlightFromSky" ) );
-	sunlightFromSkyBox->addItems( { tr( "Off" ), tr( "Tint" ), tr( "Full" ) } );
-	sunlightFromSkyBox->setCurrentIndex( std::clamp( wwAtmoSun(), 0, 2 ) );
-	wwMatchFieldStyle( sunlightFromSkyBox );
-	row( tr( "Sunlight From Sky" ), sunlightFromSkyBox, true );
-	// lane SKYA (NIGHT1): the moon's phase in its light, stars and moon dimmed by the air (needs Physical Sky), ships Off
-	moonPhaseStarsBox = new QComboBox( tree );
-	moonPhaseStarsBox->setObjectName( QStringLiteral( "moonPhaseStars" ) );
-	moonPhaseStarsBox->addItems( { tr( "Off" ), tr( "On" ) } );
-	moonPhaseStarsBox->setCurrentIndex( std::clamp( wwAtmoNight(), 0, 1 ) );
-	wwMatchFieldStyle( moonPhaseStarsBox );
-	row( tr( "Moon Phase and Stars" ), moonPhaseStarsBox, true );
-	// lane SKYA (EXPO1): the eye adaptation counts the sky (needs Physical Sky), ships Off
-	exposureFromSkyBox = new QComboBox( tree );
-	exposureFromSkyBox->setObjectName( QStringLiteral( "exposureFromSky" ) );
-	exposureFromSkyBox->addItems( { tr( "Off" ), tr( "On" ) } );
-	exposureFromSkyBox->setCurrentIndex( std::clamp( wwAtmoExpo(), 0, 1 ) );
-	wwMatchFieldStyle( exposureFromSkyBox );
-	row( tr( "Exposure From Sky" ), exposureFromSkyBox, true );
-	// lane SKYA (ATMOCHECK1): the physical sky's luminance in the weather's colors (needs Physical Sky), ships Physical
-	skyColorBox = new QComboBox( tree );
-	skyColorBox->setObjectName( QStringLiteral( "skyColor" ) );
-	skyColorBox->addItems( { tr( "Physical" ), tr( "Weather Tint" ) } );
-	skyColorBox->setCurrentIndex( std::clamp( wwAtmoTint(), 0, 1 ) );
-	wwMatchFieldStyle( skyColorBox );
-	row( tr( "Sky Color" ), skyColorBox, true );
-	// lane SKYA (SKYGI1): the probes' sky light from the physical sky (needs Physical Sky), ships Off
-	giSkyFromPhysicalBox = new QComboBox( tree );
-	giSkyFromPhysicalBox->setObjectName( QStringLiteral( "giSkyFromPhysicalSky" ) );
-	giSkyFromPhysicalBox->addItems( { tr( "Off" ), tr( "On" ) } );
-	giSkyFromPhysicalBox->setCurrentIndex( std::clamp( wwAtmoGi(), 0, 1 ) );
-	wwMatchFieldStyle( giSkyFromPhysicalBox );
-	row( tr( "GI Sky From Physical Sky" ), giSkyFromPhysicalBox, true );
-	// MODULES1 R6-12 b: the drawn sun and moon, true size / the game's / larger (needs Physical Sky), ships Game
-	bodySizeBox = new QComboBox( tree );
-	bodySizeBox->setObjectName( QStringLiteral( "sunMoonSize" ) );
-	bodySizeBox->addItems( { tr( "Physical" ), tr( "Medium" ), tr( "Game" ), tr( "Large" ) } );
-	bodySizeBox->setCurrentIndex( std::clamp( wwAtmoBodySize(), 0, 3 ) );
-	bodySizeBox->setToolTip( tr( "The drawn size of the sun and the moon. Physical is the real size in the sky, Medium draws the moon 4 degrees across, Game is the game's own, Large is half again bigger. The light does not change." ) );
-	wwMatchFieldStyle( bodySizeBox );
-	row( tr( "Sun and Moon Size" ), bodySizeBox, true );
-	liveCheck( cloudsBox, "lookdevClouds", tr( "Clouds" ), wwLookdevClouds() );
-	// lane CLOUD1: the per-weather cloud map (cloud volumes read it); ships Off
-	cloudMapBox = new QComboBox( tree );
-	cloudMapBox->setObjectName( QStringLiteral( "cloudMap" ) );
-	cloudMapBox->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-	cloudMapBox->setCurrentIndex( std::clamp( wwCloudMapTier(), 0, 4 ) );
-	wwMatchFieldStyle( cloudMapBox );
-	row( tr( "Cloud Map" ), cloudMapBox, true );
-	// lane CLOUD2: the volume clouds over the physical sky, from the cloud map; ships Off
-	volumeCloudsBox = new QComboBox( tree );
-	volumeCloudsBox->setObjectName( QStringLiteral( "volumeClouds" ) );
-	volumeCloudsBox->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-	volumeCloudsBox->setCurrentIndex( std::clamp( wwCloudVolTier(), 0, 4 ) );
-	wwMatchFieldStyle( volumeCloudsBox );
-	row( tr( "Volume Clouds" ), volumeCloudsBox, true );
-	// lane CLOUD5: cloud types (stratus .. storm towers), sizes and wispy edges in the volume (needs Volume Clouds Medium+)
-	cloudVarietyBox = new QComboBox( tree );
-	cloudVarietyBox->setObjectName( QStringLiteral( "cloudVariety" ) );
-	cloudVarietyBox->addItems( { tr( "Off" ), tr( "On" ) } );
-	cloudVarietyBox->setCurrentIndex( std::clamp( wwCloudVolVariety(), 0, 1 ) );
-	wwMatchFieldStyle( cloudVarietyBox );
-	row( tr( "Cloud Variety" ), cloudVarietyBox, true );
-	// lane CLOUD3: the clouds' shadows on the ground, in the fog and in the GI's sun; ships Off
-	cloudShadowsBox = new QComboBox( tree );
-	cloudShadowsBox->setObjectName( QStringLiteral( "cloudShadows" ) );
-	cloudShadowsBox->addItems( { tr( "Follows Clouds" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-	cloudShadowsBox->setCurrentIndex( std::clamp( wwCloudShadowChoice(), 0, 4 ) );
-	wwMatchFieldStyle( cloudShadowsBox );
-	row( tr( "Cloud Shadows" ), cloudShadowsBox, true );
-	// lane CLOUD4: a camera at cloud height flies through the volume clouds; ships Off
-	flyThroughCloudsBox = new QComboBox( tree );
-	flyThroughCloudsBox->setObjectName( QStringLiteral( "flyThroughClouds" ) );
-	flyThroughCloudsBox->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-	flyThroughCloudsBox->setCurrentIndex( std::clamp( wwCloudFlyTier(), 0, 4 ) );
-	wwMatchFieldStyle( flyThroughCloudsBox );
-	row( tr( "Fly-through Clouds" ), flyThroughCloudsBox, true );
-	liveCheck( sunBox, "lookdevSun", tr( "Sun" ), wwLookdevSun() );
-	// lane TERRSHADOW1: Engine (the sky clock's arc) or Real (Boston's solar path); ships Engine
-	sunPathBox = new QComboBox( tree );
-	sunPathBox->setObjectName( QStringLiteral( "sunPath" ) );
-	sunPathBox->addItems( { tr( "Engine" ), tr( "Real" ) } );
-	sunPathBox->setCurrentIndex( std::clamp( wwSunPathMode(), 0, 1 ) );
-	wwMatchFieldStyle( sunPathBox );
-	row( tr( "Sun Path" ), sunPathBox, true );
-	liveCheck( moonBox, "lookdevMoon", tr( "Moon" ), wwLookdevMoon() );
+	pluginBox = new QComboBox( tree );
+	pluginBox->setObjectName( QStringLiteral( "lookdevPlugin" ) );
+	wwMatchFieldStyle( pluginBox );
+	cardWeather->addRow( tr( "Plugin" ), pluginBox, true );
+
 	gameDayBox = new QDoubleSpinBox( tree );
 	gameDayBox->setObjectName( QStringLiteral( "lookdevGameDay" ) );
 	gameDayBox->setRange( 0.0, 100000.0 );
@@ -271,45 +528,129 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	gameDayBox->setDecimals( 0 );
 	gameDayBox->setValue( wwLookdevGameDay() );
 	wwMakeScrubField( gameDayBox );
-	row( tr( "Game Day" ), gameDayBox, true );
-	wwSceneRowsReset( tree, gameDayBox, 0.0 );	// lookdevstage.cpp gameDay = 0
-	heading( tr( "Ground" ) );
-	groundBox = new QCheckBox( tree );
-	groundBox->setObjectName( QStringLiteral( "lookdevGround" ) );
-	groundBox->setChecked( wwLookdevGround() );
-	row( tr( "Ground Plane" ), groundBox, true );
-	heading( tr( "Fog" ) );
-	liveCheck( fogBox, "lookdevFog", tr( "Fog" ), wwLookdevFog() );	// lane FOG1
-	heading( tr( "Volumetric Air" ) );
-	liveCheck( volAirBox, "volAir", tr( "Volumetric Air" ), wwVolAirOn() );	// lane VOLAIR1: every mode; replaces the fog while on
-	// lane FARGRID1: the far grid, Off / Low / Medium / High / Ultra, ships Off
-	farAirBox = new QComboBox( tree );
-	farAirBox->setObjectName( QStringLiteral( "farAir" ) );
-	farAirBox->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-	farAirBox->setCurrentIndex( std::clamp( wwVolAirFarTier(), 0, 4 ) );
-	wwMatchFieldStyle( farAirBox );
-	row( tr( "Far Air" ), farAirBox, true );
-	liveCheck( volPartBox, "volPart", tr( "Volumetric Particles" ), wwVolPartOn() );	// lane VOLPART1: lit steam, seen through the air
-	liveCheck( fxParityBox, "fxParity", tr( "Particle Game Rules" ), wwFxParityOn() );	// lane FXPARITY1: every mode, ships off
-	liveCheck( fogDriftBox, "fogDrift", tr( "Fog Drift" ), wwVolAirDriftOn() );	// lane FOGDRIFT1: ships off
-	heading( tr( "Effects" ) );
-	liveCheck( shadowsBox, "lookdevShadows", tr( "Cascaded Shadows" ), wwLookdevShadows() );	// lane CSM1
-	liveCheck( taaBox, "gameTaa", tr( "Temporal Anti-Aliasing" ), wwGameTaaRowOn() );	// lane MOTION1: every mode, ships off
-	// lane TERRSHADOW1: the unified shadow set, each Off / Low / Medium / High / Ultra, ships Off
-	auto tierBox = [&]( QComboBox *& box, const char * name, const QString & label, int tier ) {
-		box = new QComboBox( tree );
-		box->setObjectName( QLatin1StringView( name ) );
-		box->addItems( { tr( "Off" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
-		box->setCurrentIndex( std::clamp( tier, 0, 4 ) );
-		wwMatchFieldStyle( box );
-		row( label, box, true );
-	};
-	tierBox( modernTaaBox, "modernTaa", tr( "Improved Temporal Anti-Aliasing" ), wwTaa2Tier() );	// lane TAA2: ships Off
-	tierBox( cascadeQualityBox, "cascadeQuality", tr( "Cascade Quality" ), wwShadowCascadeTier() );
-	tierBox( contactShadowsBox, "contactShadows", tr( "Screen-Space Shadows" ), wwShadowContactTier() );
-	tierBox( terrainShadowsBox, "terrainShadows", tr( "Terrain Shadows" ), wwShadowTerrainTier() );
-	// lane SHADOWPAR1: every FO4CS-parity item at once (WW_SHADOW_PAR picks single ones), and the cascade reach
-	liveCheck( shadowParBox, "shadowPar", tr( "Fusion Shaders Shadow Rules" ), wwShadowParMask() != 0 );
+	cardWeather->addRow( tr( "Game Day" ), gameDayBox, true );
+	cardWeather->addReset( gameDayBox, 0.0 );
+
+	statusLabel = wwSceneElideLabel( tree );
+	statusLabel->setObjectName( QStringLiteral( "lookdevStatus" ) );
+	cardWeather->addRow( tr( "Status" ), statusLabel, true );
+
+	/* ---- 3. Physical Sky (Sun & Moon) (master = skyBox, expanded) ---- */
+	const bool initPhysSky = wwLookdevSky() || settings.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool();
+	makeCheck( skyBox, "lookdevSky", initPhysSky );
+	auto cardSky = addCard( tr( "Physical Sky (Sun & Moon)" ),
+		tr( "Physically based atmosphere, sun, moon, and stars" ), skyBox, true );
+
+	makeTierCombo( physicalSkyBox, "physicalSky", wwAtmoTier() );
+	cardSky->addRow( tr( "Quality" ), physicalSkyBox, false );
+
+	aerialPerspectiveBox = new QComboBox( tree );
+	aerialPerspectiveBox->setObjectName( QStringLiteral( "aerialPerspective" ) );
+	aerialPerspectiveBox->addItems( { tr( "Off" ), tr( "On" ) } );
+	aerialPerspectiveBox->setCurrentIndex( std::clamp( wwAtmoAp(), 0, 1 ) );
+	wwMatchFieldStyle( aerialPerspectiveBox );
+	cardSky->addRow( tr( "Aerial Perspective" ), aerialPerspectiveBox, true );
+
+	sunlightFromSkyBox = new QComboBox( tree );
+	sunlightFromSkyBox->setObjectName( QStringLiteral( "sunlightFromSky" ) );
+	sunlightFromSkyBox->addItems( { tr( "Off" ), tr( "Tint" ), tr( "Full" ) } );
+	sunlightFromSkyBox->setCurrentIndex( std::clamp( wwAtmoSun(), 0, 2 ) );
+	wwMatchFieldStyle( sunlightFromSkyBox );
+	cardSky->addRow( tr( "Sunlight From Sky" ), sunlightFromSkyBox, true );
+
+	skyColorBox = new QComboBox( tree );
+	skyColorBox->setObjectName( QStringLiteral( "skyColor" ) );
+	skyColorBox->addItems( { tr( "Physical" ), tr( "Weather Tint" ) } );
+	skyColorBox->setCurrentIndex( std::clamp( wwAtmoTint(), 0, 1 ) );
+	wwMatchFieldStyle( skyColorBox );
+	cardSky->addRow( tr( "Sky Color" ), skyColorBox, true );
+
+	giSkyFromPhysicalBox = new QComboBox( tree );
+	giSkyFromPhysicalBox->setObjectName( QStringLiteral( "giSkyFromPhysicalSky" ) );
+	giSkyFromPhysicalBox->addItems( { tr( "Off" ), tr( "On" ) } );
+	giSkyFromPhysicalBox->setCurrentIndex( std::clamp( wwAtmoGi(), 0, 1 ) );
+	wwMatchFieldStyle( giSkyFromPhysicalBox );
+	cardSky->addRow( tr( "GI Sky From Physical Sky" ), giSkyFromPhysicalBox, true );
+
+	makeCheck( sunBox, "lookdevSun", wwLookdevSun() );
+	cardSky->addRow( tr( "Sun" ), sunBox, true );
+
+	sunPathBox = new QComboBox( tree );
+	sunPathBox->setObjectName( QStringLiteral( "sunPath" ) );
+	sunPathBox->addItems( { tr( "Engine" ), tr( "Real" ) } );
+	sunPathBox->setCurrentIndex( std::clamp( wwSunPathMode(), 0, 1 ) );
+	wwMatchFieldStyle( sunPathBox );
+	cardSky->addRow( tr( "Sun Path" ), sunPathBox, true );
+
+	makeCheck( moonBox, "lookdevMoon", wwLookdevMoon() );
+	cardSky->addRow( tr( "Moon" ), moonBox, true );
+
+	moonPhaseStarsBox = new QComboBox( tree );
+	moonPhaseStarsBox->setObjectName( QStringLiteral( "moonPhaseStars" ) );
+	moonPhaseStarsBox->addItems( { tr( "Off" ), tr( "On" ) } );
+	moonPhaseStarsBox->setCurrentIndex( std::clamp( wwAtmoNight(), 0, 1 ) );
+	wwMatchFieldStyle( moonPhaseStarsBox );
+	cardSky->addRow( tr( "Moon Phase and Stars" ), moonPhaseStarsBox, true );
+
+	bodySizeBox = new QComboBox( tree );
+	bodySizeBox->setObjectName( QStringLiteral( "sunMoonSize" ) );
+	bodySizeBox->addItems( { tr( "Physical" ), tr( "Medium" ), tr( "Game" ), tr( "Large" ) } );
+	bodySizeBox->setCurrentIndex( std::clamp( wwAtmoBodySize(), 0, 3 ) );
+	bodySizeBox->setToolTip( tr( "The drawn size of the sun and the moon. Physical is the real size in the sky, Medium draws the moon 4 degrees across, Game is the game's own, Large is half again bigger. The light does not change." ) );
+	wwMatchFieldStyle( bodySizeBox );
+	cardSky->addRow( tr( "Sun and Moon Size" ), bodySizeBox, true );
+
+	exposureFromSkyBox = new QComboBox( tree );
+	exposureFromSkyBox->setObjectName( QStringLiteral( "exposureFromSky" ) );
+	exposureFromSkyBox->addItems( { tr( "Off" ), tr( "On" ) } );
+	exposureFromSkyBox->setCurrentIndex( std::clamp( wwAtmoExpo(), 0, 1 ) );
+	wwMatchFieldStyle( exposureFromSkyBox );
+	cardSky->addRow( tr( "Exposure From Sky" ), exposureFromSkyBox, true );
+
+	/* ---- 4. Volumetric Clouds (master = cloudsBox, collapsed) ---- */
+	const bool initClouds = wwLookdevClouds() || settings.value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool();
+	makeCheck( cloudsBox, "lookdevClouds", initClouds );
+	auto cardClouds = addCard( tr( "Volumetric Clouds" ),
+		tr( "Raymarched volumetric cloud layers and cloud shadows" ), cloudsBox, false );
+
+	makeTierCombo( volumeCloudsBox, "volumeClouds", wwCloudVolTier() );
+	cardClouds->addRow( tr( "Quality" ), volumeCloudsBox, false );
+
+	makeTierCombo( cloudMapBox, "cloudMap", wwCloudMapTier() );
+	cardClouds->addRow( tr( "Cloud Map" ), cloudMapBox, true );
+
+	cloudVarietyBox = new QComboBox( tree );
+	cloudVarietyBox->setObjectName( QStringLiteral( "cloudVariety" ) );
+	cloudVarietyBox->addItems( { tr( "Off" ), tr( "On" ) } );
+	cloudVarietyBox->setCurrentIndex( std::clamp( wwCloudVolVariety(), 0, 1 ) );
+	wwMatchFieldStyle( cloudVarietyBox );
+	cardClouds->addRow( tr( "Cloud Variety" ), cloudVarietyBox, true );
+
+	cloudShadowsBox = new QComboBox( tree );
+	cloudShadowsBox->setObjectName( QStringLiteral( "cloudShadows" ) );
+	cloudShadowsBox->addItems( { tr( "Follows Clouds" ), tr( "Low" ), tr( "Medium" ), tr( "High" ), tr( "Ultra" ) } );
+	cloudShadowsBox->setCurrentIndex( std::clamp( wwCloudShadowChoice(), 0, 4 ) );
+	wwMatchFieldStyle( cloudShadowsBox );
+	cardClouds->addRow( tr( "Cloud Shadows" ), cloudShadowsBox, true );
+
+	makeTierCombo( flyThroughCloudsBox, "flyThroughClouds", wwCloudFlyTier() );
+	cardClouds->addRow( tr( "Fly-through Clouds" ), flyThroughCloudsBox, true );
+
+	/* ---- 5. Shadows (master = shadowsBox, collapsed) ---- */
+	const bool initShadows = wwLookdevShadows() || settings.value( QStringLiteral( "GLView/Shading/CascadedShadows" ), true ).toBool();
+	makeCheck( shadowsBox, "lookdevShadows", initShadows );
+	auto cardShadows = addCard( tr( "Shadows" ),
+		tr( "Cascaded sun shadows, screen-space contact, and terrain" ), shadowsBox, false );
+
+	makeTierCombo( cascadeQualityBox, "cascadeQuality", wwShadowCascadeTier() );
+	cardShadows->addRow( tr( "Cascade Quality" ), cascadeQualityBox, false );
+
+	makeTierCombo( contactShadowsBox, "contactShadows", wwShadowContactTier() );
+	cardShadows->addRow( tr( "Screen-Space Shadows" ), contactShadowsBox, false );
+
+	makeTierCombo( terrainShadowsBox, "terrainShadows", wwShadowTerrainTier() );
+	cardShadows->addRow( tr( "Terrain Shadows" ), terrainShadowsBox, true );
+
 	shadowDistanceBox = new QDoubleSpinBox( tree );
 	shadowDistanceBox->setObjectName( QStringLiteral( "shadowDistance" ) );
 	shadowDistanceBox->setRange( 2000.0, 24000.0 );
@@ -317,21 +658,197 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	shadowDistanceBox->setDecimals( 0 );
 	shadowDistanceBox->setValue( wwShadowDistance() );
 	wwMakeScrubField( shadowDistanceBox );
-	row( tr( "Shadow Distance" ), shadowDistanceBox, true );
-	wwSceneRowsReset( tree, shadowDistanceBox, 14000.0 );	// shadowset.cpp dist = 14000
-	// lane GAPTOOL1: SSAO and Bloom were greyed placeholders; now the cell view's own AO and bloom mode (a pin greys them)
-	liveCheck( aoBox, "cellAo", tr( "Screen-Space Ambient Occlusion" ), wwCellAoOn() );
+	cardShadows->addRow( tr( "Shadow Distance" ), shadowDistanceBox, true );
+	cardShadows->addReset( shadowDistanceBox, 14000.0 );
+
+	makeCheck( shadowParBox, "shadowPar", wwShadowParMask() != 0 );
+	cardShadows->addRow( tr( "Fusion Shaders Shadow Rules" ), shadowParBox, true );
+
+	/* ---- 6. Ambient Occlusion (master = aoBox, collapsed) ---- */
+	const int initAoMethod = std::clamp( settings.value( QStringLiteral( "GLView/Shading/AoMethod" ), 0 ).toInt(), 0, 5 );
+	makeCheck( aoBox, "cellAo", wwCellAoOn() || initAoMethod > 0 );
 	aoBox->setEnabled( !wwCellAoPinned() );
-	liveCheck( ssgiBox, "cellSsgi", tr( "Screen-Space Global Illumination" ), wwCellSsgiOn() );	// lane SSGI1: ships off
+	auto cardAo = addCard( tr( "Ambient Occlusion" ),
+		tr( "Screen-space contact darkening and crevice occlusion" ), aoBox, false );
+
+	aoMethodBox = new QComboBox( tree );
+	aoMethodBox->setObjectName( QStringLiteral( "aoMethod" ) );
+	aoMethodBox->addItems( { tr( "Off" ), tr( "GTAO" ), tr( "GTAO-VB" ), tr( "XeGTAO" ), tr( "XeGTAO-VB" ), tr( "HBAO+" ) } );
+	aoMethodBox->setCurrentIndex( initAoMethod );
+	wwMatchFieldStyle( aoMethodBox );
+	cardAo->addRow( tr( "AO Method" ), aoMethodBox, false );
+
+	/* ---- 7. Global Illumination (master = giMasterBox, collapsed) ---- */
+	const bool initSsgi = wwCellSsgiOn() || settings.value( QStringLiteral( "GLView/Shading/Ssgi" ), false ).toBool();
+	const bool initRtxgi = settings.value( QStringLiteral( "GLView/Shading/Rtxgi" ), false ).toBool();
+	auto * giMasterBox = new QCheckBox( tree );
+	giMasterBox->setObjectName( QStringLiteral( "giMaster" ) );
+	giMasterBox->setChecked( initSsgi || initRtxgi );
+	auto cardGi = addCard( tr( "Global Illumination" ),
+		tr( "Indirect bounce lighting via SSGI and ray-traced RTXGI" ), giMasterBox, false );
+
+	makeCheck( ssgiBox, "cellSsgi", initSsgi );
+	cardGi->addRow( tr( "SSGI" ), ssgiBox, false );
+
+	makeCheck( rtxgiBox, "cellRtxgi", initRtxgi );
+	cardGi->addRow( tr( "RTXGI" ), rtxgiBox, false );
+
+	/* ---- 8. Volumetric Fog & Air (master = volAirBox, collapsed) ---- */
+	const bool initVolFog = wwVolAirOn() || settings.value( QStringLiteral( "GLView/Shading/VolFog" ), false ).toBool();
+	makeCheck( volAirBox, "volAir", initVolFog );
+	auto cardFog = addCard( tr( "Volumetric Fog & Air" ),
+		tr( "Froxel volumetric fog, far air, and lit particles" ), volAirBox, false );
+
+	makeTierCombo( farAirBox, "farAir", wwVolAirFarTier() );
+	cardFog->addRow( tr( "Far Air Quality" ), farAirBox, false );
+
+	makeCheck( fogBox, "lookdevFog", wwLookdevFog() );
+	cardFog->addRow( tr( "Vanilla Weather Fog" ), fogBox, true );
+
+	makeCheck( volPartBox, "volPart", wwVolPartOn() );
+	cardFog->addRow( tr( "Volumetric Particles" ), volPartBox, true );
+
+	makeCheck( fogDriftBox, "fogDrift", wwVolAirDriftOn() );
+	cardFog->addRow( tr( "Fog Drift" ), fogDriftBox, true );
+
+	makeCheck( fxParityBox, "fxParity", wwFxParityOn() );
+	cardFog->addRow( tr( "Particle Game Rules" ), fxParityBox, true );
+
+	/* ---- 9. Bloom & Glare (master = bloomEnableBox, collapsed) ---- */
+	const bool initBloomGlare = settings.value( QStringLiteral( "GLView/Shading/BloomGlare" ), false ).toBool();
+	makeCheck( bloomEnableBox, "bloomGlare", initBloomGlare );
+	auto cardBloom = addCard( tr( "Bloom & Glare" ),
+		tr( "Physical glare bloom and post-process glow" ), bloomEnableBox, false );
+
 	bloomBox = new QComboBox( tree );
 	bloomBox->setObjectName( QStringLiteral( "cellBloom" ) );
 	bloomBox->addItems( { tr( "Vanilla" ), tr( "Fusion Shaders" ) } );
 	bloomBox->setCurrentIndex( wwCellBloomSettings().fo4cs ? 1 : 0 );
 	wwMatchFieldStyle( bloomBox );
-	row( tr( "Bloom" ), bloomBox, true );
+	cardBloom->addRow( tr( "Bloom Mode" ), bloomBox, false );
 	bloomBox->setEnabled( !wwCellBloomPinned( "mode" ) );
-	heading( tr( "Diagnostics" ) );
-	liveCheck( frameTimersBox, "frameTimers", tr( "Frame Timers" ), PassTime::on() );	// lane PERF1: ships off
+
+	/* ---- 10. Temporal Anti-Aliasing (TAA) (master = taaBox, collapsed) ---- */
+	const bool initTaa = wwGameTaaRowOn() || settings.value( QStringLiteral( "GLView/Shading/Taa" ), false ).toBool();
+	makeCheck( taaBox, "gameTaa", initTaa );
+	auto cardTaa = addCard( tr( "Temporal Anti-Aliasing (TAA)" ),
+		tr( "Temporal edge smoothing and jitter stabilization" ), taaBox, false );
+
+	makeTierCombo( modernTaaBox, "modernTaa", wwTaa2Tier() );
+	cardTaa->addRow( tr( "Improved TAA Quality" ), modernTaaBox, false );
+
+	/* ---- 11. Weather Overrides (collapsed) ---- */
+	auto cardWx = addCard( tr( "Weather Overrides" ),
+		tr( "Live per-parameter weather and fog overrides (WW_WX_*)" ), nullptr, false );
+	int curWxSubHeading = -1;
+	wwSceneAddWeatherOverrides(
+		[&]( const QString & headingText ) {
+			curWxSubHeading = cardWx->addSubHeading( headingText );
+		},
+		[&]( const QString & rowName, QWidget * field ) {
+			cardWx->addRow( rowName, field, false, curWxSubHeading );
+		},
+		tree );
+
+	cardsLay->addStretch( 1 );
+
+	/* ---- Live search filter ---- */
+	auto searchActive = std::make_shared<bool>( false );
+	connect( searchBox, &QLineEdit::textChanged, this, [cards, searchActive]( const QString & raw ) {
+		const QString q = raw.trimmed();
+		if ( q.isEmpty() ) {
+			if ( *searchActive ) {
+				for ( const auto & card : *cards ) {
+					card->frame->setVisible( true );
+					for ( QLabel * sh : card->subHeadings )
+						sh->setVisible( true );
+					for ( const SceneRowEntry & row : card->rows ) {
+						if ( row.label ) row.label->setVisible( true );
+						if ( row.field ) row.field->setVisible( true );
+						if ( row.resetBtn ) row.resetBtn->setVisible( true );
+					}
+					card->setExpanded( card->savedExpanded );
+					if ( card->hasAdvanced )
+						card->setAdvExpanded( card->savedAdvExpanded );
+				}
+				*searchActive = false;
+			}
+			return;
+		}
+
+		if ( !*searchActive ) {
+			for ( const auto & card : *cards ) {
+				card->savedExpanded = card->expanded;
+				card->savedAdvExpanded = card->advExpanded;
+			}
+			*searchActive = true;
+		}
+
+		for ( const auto & card : *cards ) {
+			const bool cardMatches = card->title.contains( q, Qt::CaseInsensitive )
+				|| card->subtitle.contains( q, Qt::CaseInsensitive );
+
+			if ( cardMatches ) {
+				card->frame->setVisible( true );
+				card->setExpanded( true );
+				bool anyAdvRowHit = false;
+				for ( QLabel * sh : card->subHeadings )
+					sh->setVisible( true );
+				for ( const SceneRowEntry & row : card->rows ) {
+					if ( row.label ) row.label->setVisible( true );
+					if ( row.field ) row.field->setVisible( true );
+					if ( row.resetBtn ) row.resetBtn->setVisible( true );
+					if ( row.inAdvanced && ( row.labelText.contains( q, Qt::CaseInsensitive )
+						|| ( row.field && row.field->toolTip().contains( q, Qt::CaseInsensitive ) ) ) )
+						anyAdvRowHit = true;
+				}
+				if ( card->hasAdvanced )
+					card->setAdvExpanded( anyAdvRowHit || card->savedAdvExpanded );
+				continue;
+			}
+
+			QVector<bool> subHit( card->subHeadings.size(), false );
+			QVector<bool> subTextMatch( card->subHeadings.size(), false );
+			for ( int s = 0; s < card->subHeadings.size(); ++s ) {
+				if ( card->subHeadings[s]->text().contains( q, Qt::CaseInsensitive ) ) {
+					subTextMatch[s] = true;
+					subHit[s] = true;
+				}
+			}
+
+			bool anyPrimaryHit = false;
+			bool anyAdvHit = false;
+			for ( const SceneRowEntry & row : card->rows ) {
+				const bool subMatched = row.subHeadingIdx >= 0 && row.subHeadingIdx < subTextMatch.size()
+					&& subTextMatch[row.subHeadingIdx];
+				const bool hit = subMatched
+					|| row.labelText.contains( q, Qt::CaseInsensitive )
+					|| ( row.field && row.field->toolTip().contains( q, Qt::CaseInsensitive ) )
+					|| ( row.label && row.label->toolTip().contains( q, Qt::CaseInsensitive ) );
+				if ( row.label ) row.label->setVisible( hit );
+				if ( row.field ) row.field->setVisible( hit );
+				if ( row.resetBtn ) row.resetBtn->setVisible( hit );
+				if ( hit ) {
+					if ( row.inAdvanced )
+						anyAdvHit = true;
+					else
+						anyPrimaryHit = true;
+					if ( row.subHeadingIdx >= 0 && row.subHeadingIdx < subHit.size() )
+						subHit[row.subHeadingIdx] = true;
+				}
+			}
+			for ( int s = 0; s < card->subHeadings.size(); ++s )
+				card->subHeadings[s]->setVisible( subHit[s] );
+
+			const bool showCard = anyPrimaryHit || anyAdvHit;
+			card->frame->setVisible( showCard );
+			if ( showCard ) {
+				card->setExpanded( true );
+				if ( card->hasAdvanced )
+					card->setAdvExpanded( anyAdvHit );
+			}
+		}
+	} );
 
 	/* ---- live: every enabled row applies on change ----
 	 * red "nolive": the rows change but never reach the state, which the
@@ -348,14 +865,14 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	} );
 	connect( physUnitsBox, qOverload<int>( &QComboBox::currentIndexChanged ), this, [this, live]( int i ) {
 		if ( live )
-			wwPhysSetMaster( i );	// MODULES1 R6-13: live, the lamps and the frame follow on the next paint
-		syncEnabled();	// Game Light Brightness greys while off
+			wwPhysSetMaster( i );
+		syncEnabled();
 		if ( m_repaint )
 			m_repaint();
 	} );
 	connect( gameLightsBox, qOverload<double>( &QDoubleSpinBox::valueChanged ), this, [this, live]( double v ) {
 		if ( live )
-			wwPhysSetGameLights( v );	// lane PHYSUNITS1: live, the lamps rescale on the next frame
+			wwPhysSetGameLights( v );
 		if ( m_repaint )
 			m_repaint();
 	} );
@@ -383,11 +900,10 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	} );
 	connect( pluginBox, qOverload<int>( &QComboBox::activated ), this, [this, live]( int i ) {
 		QString path = pluginBox->itemData( i ).toString();
-		const bool order = path == QLatin1StringView( "<load order>" );	// lane SKYTOP1
+		const bool order = path == QLatin1StringView( "<load order>" );
 		if ( order )
 			path.clear();
 		else if ( path.isEmpty() ) {
-			// "Browse..."
 			path = QFileDialog::getOpenFileName( this, tr( "Plugin" ), EsmWeather::gameDataDir(),
 				QStringLiteral( "Plugins (*.esm *.esp *.esl)" ) );
 			if ( path.isEmpty() ) {
@@ -433,19 +949,152 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 				m_repaint();
 		} );
 	};
-	liveToggle( skyBox, &wwLookdevSetSky );
-	liveToggle( cloudsBox, &wwLookdevSetClouds );
+
+	// Physical Sky master checkbox
+	connect( skyBox, &QCheckBox::toggled, this, [this, live, pushGlProp]( bool on ) {
+		if ( live ) {
+			wwLookdevSetSky( on );
+			pushGlProp( "wwPhysicalSky", on, QStringLiteral( "GLView/Shading/PhysicalSky" ) );
+			if ( on && physicalSkyBox && physicalSkyBox->currentIndex() == 0 )
+				physicalSkyBox->setCurrentIndex( 3 );
+		}
+		syncCloudTimer();
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+
+	// Volumetric Clouds master checkbox
+	connect( cloudsBox, &QCheckBox::toggled, this, [this, live, pushGlProp]( bool on ) {
+		if ( live ) {
+			wwLookdevSetClouds( on );
+			pushGlProp( "wwVolClouds", on, QStringLiteral( "GLView/Shading/VolClouds" ) );
+		}
+		syncCloudTimer();
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+
 	liveToggle( sunBox, &wwLookdevSetSun );
 	liveToggle( moonBox, &wwLookdevSetMoon );
 	liveToggle( fogBox, &wwLookdevSetFog );
-	liveToggle( volAirBox, &wwVolAirSetOn );
+
+	// Volumetric Fog & Air master checkbox
+	connect( volAirBox, &QCheckBox::toggled, this, [this, live, pushGlProp]( bool on ) {
+		if ( live ) {
+			wwVolAirSetOn( on );
+			pushGlProp( "wwVolFog", on, QStringLiteral( "GLView/Shading/VolFog" ) );
+		}
+		syncCloudTimer();
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
 	liveToggle( volPartBox, &wwVolPartSetOn );
-	liveToggle( fxParityBox, &wwFxParitySetOn );	// lane FXPARITY1
-	liveToggle( fogDriftBox, &wwVolAirSetDriftOn );	// lane FOGDRIFT1
-	liveToggle( shadowsBox, &wwLookdevSetShadows );
-	liveToggle( taaBox, &wwGameTaaSetOn );
-	liveToggle( ssgiBox, &wwCellSsgiSetOn );
-	liveToggle( aoBox, &wwCellAoSetOn );
+	liveToggle( fxParityBox, &wwFxParitySetOn );
+	liveToggle( fogDriftBox, &wwVolAirSetDriftOn );
+
+	// Shadows master checkbox
+	connect( shadowsBox, &QCheckBox::toggled, this, [this, live, pushGlProp]( bool on ) {
+		if ( live ) {
+			wwLookdevSetShadows( on );
+			pushGlProp( "wwCascadedShadows", on, QStringLiteral( "GLView/Shading/CascadedShadows" ) );
+		}
+		syncCloudTimer();
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+
+	// TAA master checkbox
+	connect( taaBox, &QCheckBox::toggled, this, [this, live, pushGlProp]( bool on ) {
+		if ( live ) {
+			wwGameTaaSetOn( on );
+			pushGlProp( "wwTaa", on, QStringLiteral( "GLView/Shading/Taa" ) );
+		}
+		syncCloudTimer();
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+
+	// Global Illumination (SSGI + RTXGI + master)
+	connect( ssgiBox, &QCheckBox::toggled, this, [this, live, pushGlProp, giMasterBox]( bool on ) {
+		if ( live ) {
+			wwCellSsgiSetOn( on );
+			pushGlProp( "wwSsgi", on, QStringLiteral( "GLView/Shading/Ssgi" ) );
+		}
+		{
+			const QSignalBlocker b( giMasterBox );
+			giMasterBox->setChecked( on || ( rtxgiBox && rtxgiBox->isChecked() ) );
+		}
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+	connect( rtxgiBox, &QCheckBox::toggled, this, [this, live, pushGlProp, giMasterBox]( bool on ) {
+		if ( live )
+			pushGlProp( "wwRtxgi", on, QStringLiteral( "GLView/Shading/Rtxgi" ) );
+		{
+			const QSignalBlocker b( giMasterBox );
+			giMasterBox->setChecked( on || ( ssgiBox && ssgiBox->isChecked() ) );
+		}
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+	connect( giMasterBox, &QCheckBox::toggled, this, [this]( bool on ) {
+		if ( !on ) {
+			if ( ssgiBox && ssgiBox->isChecked() )
+				ssgiBox->setChecked( false );
+			if ( rtxgiBox && rtxgiBox->isChecked() )
+				rtxgiBox->setChecked( false );
+		} else if ( ssgiBox && rtxgiBox && !ssgiBox->isChecked() && !rtxgiBox->isChecked() ) {
+			ssgiBox->setChecked( true );
+		}
+	} );
+
+	// Ambient Occlusion (master + method combo)
+	auto lastAoMethod = std::make_shared<int>( initAoMethod > 0 ? initAoMethod : 1 );
+	connect( aoBox, &QCheckBox::toggled, this, [this, live, pushGlProp, lastAoMethod]( bool on ) {
+		const int idx = on ? ( aoMethodBox && aoMethodBox->currentIndex() > 0 ? aoMethodBox->currentIndex() : *lastAoMethod ) : 0;
+		if ( aoMethodBox ) {
+			const QSignalBlocker b( aoMethodBox );
+			aoMethodBox->setCurrentIndex( idx );
+		}
+		if ( live ) {
+			wwCellAoSetOn( on );
+			pushGlProp( "wwAoMethod", idx, QStringLiteral( "GLView/Shading/AoMethod" ) );
+		}
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+	connect( aoMethodBox, qOverload<int>( &QComboBox::currentIndexChanged ), this, [this, live, pushGlProp, lastAoMethod]( int idx ) {
+		if ( idx > 0 )
+			*lastAoMethod = idx;
+		if ( aoBox ) {
+			const QSignalBlocker b( aoBox );
+			aoBox->setChecked( idx > 0 );
+		}
+		if ( live ) {
+			wwCellAoSetOn( idx > 0 );
+			pushGlProp( "wwAoMethod", idx, QStringLiteral( "GLView/Shading/AoMethod" ) );
+		}
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
+
+	// Bloom & Glare (master + mode combo)
+	connect( bloomEnableBox, &QCheckBox::toggled, this, [this, live, pushGlProp]( bool on ) {
+		if ( live )
+			pushGlProp( "wwBloomGlare", on, QStringLiteral( "GLView/Shading/BloomGlare" ) );
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
 	connect( bloomBox, qOverload<int>( &QComboBox::currentIndexChanged ), this, [this, live]( int i ) {
 		if ( live ) {
 			WwCellBloomSettings s = wwCellBloomSettings();
@@ -456,7 +1105,8 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 		if ( m_repaint )
 			m_repaint();
 	} );
-	liveToggle( frameTimersBox, &PassTime::setOn );	// lane PERF1
+
+	liveToggle( frameTimersBox, &PassTime::setOn );
 	auto liveTier = [this, live]( QComboBox * box, void ( *set )( int ) ) {
 		connect( box, qOverload<int>( &QComboBox::currentIndexChanged ), this, [this, live, set]( int i ) {
 			if ( live )
@@ -467,24 +1117,32 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 		} );
 	};
 	liveTier( sunPathBox, &wwSunPathSetMode );
-	liveTier( physicalSkyBox, &wwAtmoSetTier );	// lane ATMO1
-	liveTier( aerialPerspectiveBox, &wwAtmoSetAp );	// lane SKYA
+	liveTier( physicalSkyBox, &wwAtmoSetTier );
+	liveTier( aerialPerspectiveBox, &wwAtmoSetAp );
 	liveTier( sunlightFromSkyBox, &wwAtmoSetSun );
 	liveTier( moonPhaseStarsBox, &wwAtmoSetNight );
 	liveTier( exposureFromSkyBox, &wwAtmoSetExpo );
 	liveTier( skyColorBox, &wwAtmoSetTint );
 	liveTier( giSkyFromPhysicalBox, &wwAtmoSetGi );
-	liveTier( bodySizeBox, &wwAtmoSetBodySize );	// MODULES1 R6-12 b
-	liveTier( cloudMapBox, &wwCloudMapSetTier );	// lane CLOUD1
-	liveTier( volumeCloudsBox, &wwCloudVolSetTier );	// lane CLOUD2
-	liveTier( cloudVarietyBox, &wwCloudVolSetVariety );	// lane CLOUD5
-	liveTier( cloudShadowsBox, &wwCloudShadowSetTier );	// lane CLOUD3
-	liveTier( flyThroughCloudsBox, &wwCloudFlySetTier );	// lane CLOUD4
-	liveTier( modernTaaBox, &wwTaa2SetTier );	// lane TAA2
+	liveTier( bodySizeBox, &wwAtmoSetBodySize );
+	liveTier( cloudMapBox, &wwCloudMapSetTier );
+	liveTier( volumeCloudsBox, &wwCloudVolSetTier );
+	liveTier( cloudVarietyBox, &wwCloudVolSetVariety );
+	liveTier( cloudShadowsBox, &wwCloudShadowSetTier );
+	liveTier( flyThroughCloudsBox, &wwCloudFlySetTier );
+	liveTier( modernTaaBox, &wwTaa2SetTier );
 	liveTier( cascadeQualityBox, &wwShadowSetCascadeTier );
-	liveTier( contactShadowsBox, &wwShadowSetContactTier );
+	connect( contactShadowsBox, qOverload<int>( &QComboBox::currentIndexChanged ), this, [this, live, pushGlProp]( int i ) {
+		if ( live ) {
+			wwShadowSetContactTier( i );
+			pushGlProp( "wwScreenSpaceShadows", i > 0, QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ) );
+		}
+		refreshStatus();
+		if ( m_repaint )
+			m_repaint();
+	} );
 	liveTier( terrainShadowsBox, &wwShadowSetTerrainTier );
-	liveTier( farAirBox, &wwVolAirSetFarTier );	// lane FARGRID1
+	liveTier( farAirBox, &wwVolAirSetFarTier );
 	connect( shadowParBox, &QCheckBox::toggled, this, [this, live]( bool on ) {
 		if ( live )
 			wwShadowSetParMask( on ? WwParAll : 0 );
@@ -539,10 +1197,6 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 		if ( m_repaint )
 			m_repaint();
 	} );
-	// lane MODULES1 item 12: live weather and fog overrides (WW_WX_*), each starting at the weather's own value
-	wwSceneAddWeatherOverrides( [&]( const QString & t ) { heading( t ); },
-		[&]( const QString & n, QWidget * w ) { row( n, w, true ); }, tree );
-	wwSceneTidyRows( tree );	// lane MODULES1 item 4: rows line up, whole values
 	m_cloudTimer = new QTimer( this );
 	m_cloudTimer->setInterval( 100 );
 	connect( m_cloudTimer, &QTimer::timeout, this, [this]() {
@@ -591,38 +1245,23 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	if ( !g.isEmpty() && restoreGeometry( g ) )
 		m_placed = true;
 	else
-		resize( 380, 560 );
+		resize( 440, 680 );
 }
 
 void SceneWindow::syncEnabled()
 {
-	// exposure and the view transform act in Studio and Lookdev; greyed in Legacy.
-	// The weather and ground rows act in Lookdev only.
+	// Exposure and View Transform act in Studio and Lookdev; greyed only in Legacy.
+	// Feature cards remain interactive in Studio and Lookdev so standalone Real-Time
+	// graphics (Physical Sky, Clouds, Shadows, AO, GI, Fog, Bloom, TAA) can be toggled freely.
 	const int m = modeBox ? modeBox->currentIndex() : 0;
-	exposureBox->setEnabled( m >= 1 );
-	gameLightsBox->setEnabled( wwPhysOn() && !wwPhysGameLightsPinned() );	// lane PHYSUNITS1: greyed on the red or a pin
+	if ( exposureBox )
+		exposureBox->setEnabled( m >= 1 );
+	if ( gameLightsBox )
+		gameLightsBox->setEnabled( wwPhysOn() && !wwPhysGameLightsPinned() );	// lane PHYSUNITS1: greyed on the red or a pin
 	if ( physUnitsBox )	// MODULES1 R6-13: greyed while WW_PHYSUNITS_RED pins it
 		physUnitsBox->setEnabled( !wwPhysMasterPinned() );
-	viewBox->setEnabled( m >= 1 );
-	const bool ld = m == 2;
-	for ( QWidget * w : { static_cast<QWidget *>( pluginBox ), static_cast<QWidget *>( weatherBox ),
-			static_cast<QWidget *>( hourBox ), static_cast<QWidget *>( groundBox ),
-			static_cast<QWidget *>( skyBox ), static_cast<QWidget *>( cloudsBox ), static_cast<QWidget *>( sunBox ),
-			static_cast<QWidget *>( moonBox ), static_cast<QWidget *>( gameDayBox ),
-			static_cast<QWidget *>( fogBox ), static_cast<QWidget *>( shadowsBox ),
-			static_cast<QWidget *>( sunPathBox ), static_cast<QWidget *>( physicalSkyBox ),
-			static_cast<QWidget *>( aerialPerspectiveBox ), static_cast<QWidget *>( sunlightFromSkyBox ),
-			static_cast<QWidget *>( moonPhaseStarsBox ), static_cast<QWidget *>( exposureFromSkyBox ),
-			static_cast<QWidget *>( skyColorBox ), static_cast<QWidget *>( giSkyFromPhysicalBox ),
-			static_cast<QWidget *>( bodySizeBox ),
-			static_cast<QWidget *>( cloudMapBox ), static_cast<QWidget *>( volumeCloudsBox ),
-			static_cast<QWidget *>( cloudVarietyBox ),
-			static_cast<QWidget *>( cloudShadowsBox ), static_cast<QWidget *>( flyThroughCloudsBox ),
-			static_cast<QWidget *>( cascadeQualityBox ),
-			static_cast<QWidget *>( contactShadowsBox ), static_cast<QWidget *>( terrainShadowsBox ),
-			static_cast<QWidget *>( shadowParBox ), static_cast<QWidget *>( shadowDistanceBox ) } )
-		if ( w )
-			w->setEnabled( ld );
+	if ( viewBox )
+		viewBox->setEnabled( m >= 1 );
 	syncCloudTimer();
 	refreshStatus();
 }

@@ -26529,10 +26529,6 @@ void NifSkope::initDockWidgets()
 		envRow->addWidget( envSettingsBtn, 0 );
 		rtLay->addLayout( envRow );
 
-		auto * chkPhysSky = new QCheckBox( tr( "Physical Sky (Sun && Moon)" ), pop );	// && : a check box label is a mnemonic
-		chkPhysSky->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
-		rtLay->addWidget( chkPhysSky );
-
 		auto * rtForm = new QFormLayout();
 		rtForm->setContentsMargins( 0, 0, 0, 0 );
 		rtForm->setHorizontalSpacing( 6 );
@@ -26558,42 +26554,24 @@ void NifSkope::initDockWidgets()
 		cmbWeather->addItems( { tr( "Clear" ), tr( "Cloudy" ), tr( "Overcast" ), tr( "Foggy" ), tr( "Radstorm" ), tr( "Sunset" ) } );
 		cmbWeather->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/SkyWeather" ), 0 ).toInt() );
 		rtForm->addRow( tr( "Weather" ), cmbWeather );
-
-		auto * cmbAo = new QComboBox( pop );
-		cmbAo->addItems( { tr( "Off" ), tr( "GTAO" ), tr( "GTAO-VB" ), tr( "XeGTAO" ), tr( "XeGTAO-VB" ), tr( "HBAO+" ) } );
-		cmbAo->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/AoMethod" ), 0 ).toInt() );
-		rtForm->addRow( tr( "AO Method" ), cmbAo );
 		rtLay->addLayout( rtForm );
 
-		auto * rtGrid = new QGridLayout();
-		rtGrid->setContentsMargins( 0, 0, 0, 0 );
-		rtGrid->setHorizontalSpacing( 6 );
-		rtGrid->setVerticalSpacing( 3 );
-		auto * chkCsm = new QCheckBox( tr( "Cascaded Shadows" ), pop );
-		auto * chkSsShad = new QCheckBox( tr( "Screen-Space Shadows" ), pop );
-		auto * chkVolClouds = new QCheckBox( tr( "Volumetric Clouds" ), pop );
-		auto * chkVolFog = new QCheckBox( tr( "Volumetric Fog" ), pop );
-		auto * chkSsgi = new QCheckBox( tr( "SSGI" ), pop );
-		auto * chkRtxgi = new QCheckBox( tr( "RTXGI" ), pop );
-		auto * chkBloom = new QCheckBox( tr( "Physical Glare Bloom" ), pop );
-		auto * chkTaa = new QCheckBox( tr( "TAA" ), pop );
-		chkCsm->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/CascadedShadows" ), true ).toBool() );
-		chkSsShad->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ), true ).toBool() );
-		chkVolClouds->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool() );
-		chkVolFog->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/VolFog" ), false ).toBool() );
-		chkSsgi->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Ssgi" ), false ).toBool() );
-		chkRtxgi->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Rtxgi" ), false ).toBool() );
-		chkBloom->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/BloomGlare" ), false ).toBool() );
-		chkTaa->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Taa" ), false ).toBool() );
-		rtGrid->addWidget( chkCsm, 0, 0 );
-		rtGrid->addWidget( chkSsShad, 0, 1 );
-		rtGrid->addWidget( chkVolClouds, 1, 0 );
-		rtGrid->addWidget( chkVolFog, 1, 1 );
-		rtGrid->addWidget( chkSsgi, 2, 0 );
-		rtGrid->addWidget( chkRtxgi, 2, 1 );
-		rtGrid->addWidget( chkBloom, 3, 0 );
-		rtGrid->addWidget( chkTaa, 3, 1 );
-		rtLay->addLayout( rtGrid );
+		auto * btnSceneSettings = new QPushButton( tr( "Scene Graphics Settings..." ), pop );
+		btnSceneSettings->setObjectName( QStringLiteral( "ShadingSceneSettingsBtn" ) );
+		btnSceneSettings->setToolTip( tr( "Open the Scene window to configure Physical Sky, Clouds, Shadows, AO, GI, Fog, Bloom, and TAA." ) );
+		connect( btnSceneSettings, &QPushButton::clicked, this, [this, shadeMenu]() {
+			if ( shadeMenu ) shadeMenu->close();
+			if ( auto * act = findChild<QAction *>( QStringLiteral( "aSceneWindow" ) ) ) {
+				if ( !act->isChecked() )
+					act->setChecked( true );
+			}
+			if ( QWidget * w = wwSceneWindowEnsure( this ) ) {
+				w->show();
+				w->raise();
+				w->activateWindow();
+			}
+		} );
+		rtLay->addWidget( btnSceneSettings );
 
 		// --- Card 4: Path Traced ---
 		auto * ptLay = makeCard( tr( "Path Traced" ) );
@@ -26673,9 +26651,6 @@ void NifSkope::initDockWidgets()
 		connect( chkSplit, &QCheckBox::toggled, this, [pushProp]( bool on ) {
 			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
 		} );
-		connect( chkPhysSky, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwPhysicalSky", on, QStringLiteral( "GLView/Shading/PhysicalSky" ) );
-		} );
 		connect( sldHour, &QSlider::valueChanged, this, [lblHour, pushProp]( int v ) {
 			const double h = double( v ) * 0.1;
 			lblHour->setText( QString::asprintf( "%04.1fh", h ) );
@@ -26683,33 +26658,6 @@ void NifSkope::initDockWidgets()
 		} );
 		connect( cmbWeather, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
 			pushProp( "wwSkyWeather", idx, QStringLiteral( "GLView/Shading/SkyWeather" ) );
-		} );
-		connect( chkCsm, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwCascadedShadows", on, QStringLiteral( "GLView/Shading/CascadedShadows" ) );
-		} );
-		connect( chkSsShad, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwScreenSpaceShadows", on, QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ) );
-		} );
-		connect( chkVolClouds, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwVolClouds", on, QStringLiteral( "GLView/Shading/VolClouds" ) );
-		} );
-		connect( chkVolFog, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwVolFog", on, QStringLiteral( "GLView/Shading/VolFog" ) );
-		} );
-		connect( cmbAo, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
-			pushProp( "wwAoMethod", idx, QStringLiteral( "GLView/Shading/AoMethod" ) );
-		} );
-		connect( chkSsgi, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwSsgi", on, QStringLiteral( "GLView/Shading/Ssgi" ) );
-		} );
-		connect( chkRtxgi, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwRtxgi", on, QStringLiteral( "GLView/Shading/Rtxgi" ) );
-		} );
-		connect( chkBloom, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwBloomGlare", on, QStringLiteral( "GLView/Shading/BloomGlare" ) );
-		} );
-		connect( chkTaa, &QCheckBox::toggled, this, [pushProp]( bool on ) {
-			pushProp( "wwTaa", on, QStringLiteral( "GLView/Shading/Taa" ) );
 		} );
 		connect( spnBounces, qOverload<int>( &QSpinBox::valueChanged ), this, [pushProp]( int v ) {
 			pushProp( "wwPtBounces", v, QStringLiteral( "GLView/Shading/PtBounces" ) );
@@ -26722,21 +26670,22 @@ void NifSkope::initDockWidgets()
 		{
 			QSettings s;
 			if ( ogl ) {
+				setProperty( "wwGlViewObj", QVariant::fromValue<QObject *>( ogl ) );
 				ogl->setProperty( "wwFlatChannel", cmbChannel->currentIndex() );
 				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );
-				ogl->setProperty( "wwPhysicalSky", chkPhysSky->isChecked() );
+				ogl->setProperty( "wwPhysicalSky", s.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
 				ogl->setProperty( "wwSkyHour", initHour );
 				ogl->setProperty( "wwSkyWeather", cmbWeather->currentIndex() );
-				ogl->setProperty( "wwCascadedShadows", chkCsm->isChecked() );
-				ogl->setProperty( "wwScreenSpaceShadows", chkSsShad->isChecked() );
-				ogl->setProperty( "wwVolClouds", chkVolClouds->isChecked() );
-				ogl->setProperty( "wwVolFog", chkVolFog->isChecked() );
-				ogl->setProperty( "wwAoMethod", cmbAo->currentIndex() );
-				ogl->setProperty( "wwSsgi", chkSsgi->isChecked() );
-				ogl->setProperty( "wwRtxgi", chkRtxgi->isChecked() );
-				ogl->setProperty( "wwBloomGlare", chkBloom->isChecked() );
-				ogl->setProperty( "wwTaa", chkTaa->isChecked() );
+				ogl->setProperty( "wwCascadedShadows", s.value( QStringLiteral( "GLView/Shading/CascadedShadows" ), true ).toBool() );
+				ogl->setProperty( "wwScreenSpaceShadows", s.value( QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ), true ).toBool() );
+				ogl->setProperty( "wwVolClouds", s.value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool() );
+				ogl->setProperty( "wwVolFog", s.value( QStringLiteral( "GLView/Shading/VolFog" ), false ).toBool() );
+				ogl->setProperty( "wwAoMethod", s.value( QStringLiteral( "GLView/Shading/AoMethod" ), 0 ).toInt() );
+				ogl->setProperty( "wwSsgi", s.value( QStringLiteral( "GLView/Shading/Ssgi" ), false ).toBool() );
+				ogl->setProperty( "wwRtxgi", s.value( QStringLiteral( "GLView/Shading/Rtxgi" ), false ).toBool() );
+				ogl->setProperty( "wwBloomGlare", s.value( QStringLiteral( "GLView/Shading/BloomGlare" ), false ).toBool() );
+				ogl->setProperty( "wwTaa", s.value( QStringLiteral( "GLView/Shading/Taa" ), false ).toBool() );
 				ogl->setProperty( "wwPtBounces", spnBounces->value() );
 				ogl->setProperty( "wwPtSpp", spnSpp->value() );
 			}
