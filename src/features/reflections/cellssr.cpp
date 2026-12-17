@@ -513,7 +513,12 @@ void wwCellSsrPass( Scene * scene, bool run )
 		if ( const FloatVector4 * pm = scene->activeProjection() ) {
 			p00 = pm[0][0];
 			p11 = pm[1][1];
-			if ( std::fabs( pm[2][2] + 1.0f ) > 1e-6f )
+			// Wave 249: Pure-Vulkan uses Reverse-Z [0, 1] (pm[2][2] = nr/(fr-nr) >= 0, pm[3][2] = nr*fr/(fr-nr) > 0).
+			// The old OpenGL formula pm[3][2] / (pm[2][2] + 1) returned nearZ (~16 u!) instead of farZ (~122880 u),
+			// terminating every water & opaque SSR ray at 16 units from the camera!
+			if ( pm[3][2] > 0.0f && pm[2][2] >= 0.0f )
+				farZ = ( pm[2][2] > 1e-6f ) ? ( pm[3][2] / pm[2][2] ) : 1000000.0f;
+			else if ( std::fabs( pm[2][2] + 1.0f ) > 1e-6f )
 				farZ = pm[3][2] / ( pm[2][2] + 1.0f );
 		}
 		const Transform & vt = scene->view;

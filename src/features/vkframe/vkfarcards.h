@@ -160,7 +160,7 @@ struct FarCardTex
 struct FarCardsSet
 {
 	int count = 0;                                     //!< instances (the VS's cardBase in vsLoose places them)
-	FarCardTex sheet[4];                               //!< t16 ColourSheet, t19 NormalSheet, t20 MaskSheet, t21 EmissiveSheet (RT / DG: t47..t50)
+	FarCardTex sheet[5];                               //!< t16 ColourSheet, t19 NormalSheet, t20 MaskSheet, t21 EmissiveSheet, t28 SubsurfaceSheet (RT / DG: t47..t50, t28)
 	std::uint8_t vsLoose[kT_farcardsVsBytes] = {};     //!< the vertex stage's b31
 	std::uint8_t loose[kFcLooseMax] = {};              //!< the pixel stage's b31 as GL holds it for this set (the run's twin's table)
 };

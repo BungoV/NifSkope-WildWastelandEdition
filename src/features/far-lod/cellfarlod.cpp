@@ -2004,7 +2004,7 @@ int wwCellFarLodCards( Scene * scene, bool insideHdr, bool hdrFrame )
 		return 0;
 	ImpostorDraw::Options o;
 	o.cellLit = !redAfter;
-	o.slider = 1.0f;	// Wave 240: smooth 3-frame depth-blended octahedral transition (avoid sharp flat-snap popping)
+	o.slider = 0.65f;	// Wave 249: sharpened 3-frame depth-blended octahedral transition (less outer fringe)
 	/* WW_CELL_FARLOD_CARDSWAY=0: the cards stand still (they sway on their own path). */
 	const float amp = wwEnv( "WW_CELL_FARLOD_CARDSWAY" ) == "0" ? 0.0f : swayAmp();
 	if ( amp > 0.0f ) {

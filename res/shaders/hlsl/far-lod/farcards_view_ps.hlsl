@@ -243,6 +243,8 @@ Texture3D<float4> cellRooms : register(t24, space0);
 SamplerState _cellRooms_sampler : register(s24, space0);
 Texture2D<float4> cellAoDecal : register(t25, space0);
 SamplerState _cellAoDecal_sampler : register(s25, space0);
+Texture2D<float4> SubsurfaceSheet : register(t28, space0);	// Wave 249: _sss.DDS (RGB sRGB subsurface colour, A weight)
+SamplerState _SubsurfaceSheet_sampler : register(s28, space0);
 
 static float4 gl_FragCoord;
 static float gl_FragDepth;
@@ -3310,6 +3312,7 @@ void frag_main()
     float3 normal = 0.0f.xxx;
     float4 mask = 0.0f.xxxx;
     float3 emissive = 0.0f.xxx;
+    float4 sssTex = 0.0f.xxxx;
     float height = 0.0f;
     float sway = 0.0f;
     float wsum = 0.0f;
@@ -3601,16 +3604,11 @@ void frag_main()
         // stipple where only a weak frame covers.
         if (cutRule == 0)
         {
+            // Wave 249: Screen-space IGN dither + weak-frame silhouette gate (w >= 0.22) so the weakest 3rd frame
+            // never sprinkles stray dithered ghost leaves in empty sky during wind sway or orbit transitions.
+            float ignNoise = frac(52.9829189f * frac(dot(gl_FragCoord.xy, float2(0.06711056f, 0.00583715f))));
             bool cond58 = cov >= alphaThreshold;
-            bool cond57;
-            if (cond58)
-            {
-                cond57 = stipNoise < min(1.0f, 2.0f * w);
-            }
-            else
-            {
-                cond57 = cond58;
-            }
+            bool cond57 = cond58 && (w >= 0.22f) && (ignNoise < min(1.0f, (w - 0.22f) * 3.5f));
             if (cond57)
             {
                 cutCov = max(cutCov, cov);
@@ -3648,6 +3646,7 @@ void frag_main()
         {
             emissive += (EmissiveSheet.SampleLevel(_EmissiveSheet_sampler, uv, 0.0f).xyz * wc);
         }
+        sssTex += (SubsurfaceSheet.SampleLevel(_SubsurfaceSheet_sampler, uv, 0.0f) * wc);
         wsum += wc;
     }
     if (wsum > 9.9999997473787516355514526367188e-06f)
@@ -3662,6 +3661,7 @@ void frag_main()
         sway /= wsum;
         mask /= wsum.xxxx;
         emissive /= wsum.xxx;
+        sssTex /= wsum.xxxx;
     }
     float3 normalPick;
     if (dot(normal, normal) > 9.9999999392252902907785028219223e-09f)
@@ -3848,8 +3848,10 @@ void frag_main()
     float ao = (useBakedAo && hasMaskSheet) ? clamp(mask.b, 0.0f, 1.0f) : 1.0f;
     float skyVis = (hasMaskSheet && mask.g > 0.002f) ? clamp(mask.g, 0.0f, 1.0f) : 1.0f;
     float combinedAo = clamp(ao * skyVis, 0.0f, 1.0f);
-    float sssW = hasMaskSheet ? clamp(mask.a, 0.0f, 1.0f) : 0.0f;
-    const float sssG = 0.25f; // OpenPBR v1.1.1 thin-walled foliage scatter anisotropy (forward-biased)
+    float sssW = clamp(sssTex.a, 0.0f, 1.0f);
+    float3 sssClamped = clamp(sssTex.rgb, 0.0f.xxx, 1.0f.xxx);
+    float3 sssCol = lerp(sssClamped / 12.92f, pow((sssClamped + 0.055f) / 1.055f, 2.4f.xxx), step(0.04045f.xxx, sssClamped));
+    const float sssG = 0.35f; // OpenPBR v1.1.2 thin-walled foliage scatter anisotropy (openpbr-thin-back-1)
     const float3 F0 = float3(0.04f, 0.04f, 0.04f);
 
     float3 outDiff = 0.0f.xxx;
@@ -3889,17 +3891,14 @@ void frag_main()
         float3 dDiff = base * NoL * OpenPBR_DirectDiffuseWeight(F0, NdotV, NoL, LoH, 0.0f);
         if (sssW > 0.001f)
         {
-            // Wave 248: Energy-conserving OpenPBR v1.1.2 thin-walled foliage subsurface.
-            // Note: baked _rvaos.DDS sheets currently have A=255 everywhere, so never wrap NoLBack above 0
-            // or boost albedo when front/top-lit — only transmit on genuine backlit rays (dot(-Nw, Ld) > 0)
-            // and a tight view-aligned forward-scatter cone when looking directly toward the sun behind leaves.
+            // Wave 249: Real baked _sss.DDS (RGB sRGB subsurface colour, A weight) thin-walled foliage SSS (openpbr-thin-back-1).
+            // Only leaves (sssTex.a > 0) transmit; opaque trunks (sssTex.a == 0) stay solid silhouettes.
             float3 frontSss = saturate(1.0f - OpenPBR_F_Schlick(F0, LoH)) * base * (0.5f * (1.0f - sssG)) * NoL;
             float NoLBack = saturate(dot(-Nw, Ld));
             float viewBack = saturate(dot(Vw, -Ld));
-            float fwdLobe = pow(viewBack, 8.0f) * 1.15f * saturate(NoLBack + 0.25f);
-            float3 backSss = keepInd * base * (0.5f * (1.0f + sssG) * NoLBack + fwdLobe) * combinedAo;
-            float sssEff = (sssW > 0.99f) ? 0.55f : sssW;
-            dDiff = lerp(dDiff, frontSss, sssEff) + sssEff * backSss;
+            float fwdLobe = pow(viewBack, 5.0f) * 2.2f * saturate(NoLBack + 0.35f);
+            float3 backSss = keepInd * sssCol * (0.5f * (1.0f + sssG) * NoLBack + fwdLobe) * lerp(0.45f, 1.0f, combinedAo);
+            dDiff = lerp(dDiff, frontSss, sssW) + sssW * backSss;
         }
         outDiff += dDiff * sunC;
         outSpec += dSpec * sunC;

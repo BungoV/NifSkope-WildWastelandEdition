@@ -18,6 +18,8 @@ BSD License - see nifskope.h
 #include <QRegularExpression>
 #include <QTextStream>
 #include <QSet>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 /* ---------------------------------------------------------------------------
@@ -414,10 +416,13 @@ ImpostorCardSet impostorCardLoad( const QString & lodmPath, int layer )
 		const QJsonArray spec = arr.value( "specular" ).toArray();
 		if ( want < spec.size() && spec.at( want ).isDouble() )
 			set.specular = float( spec.at( want ).toDouble() );
-		fillSheet( set.colour,   dir, colourPath );
-		fillSheet( set.normal,   dir, mat.normal );
-		fillSheet( set.mask,     dir, maskPath );
-		fillSheet( set.emissive, dir, emissivePath );
+		fillSheet( set.colour,     dir, colourPath );
+		fillSheet( set.normal,     dir, mat.normal );
+		fillSheet( set.mask,       dir, maskPath );
+		fillSheet( set.emissive,   dir, emissivePath );
+		const QString sssPath = arr.value( "subsurface" ).toString();
+		if ( !sssPath.isEmpty() )
+			fillSheet( set.subsurface, dir, sssPath );
 
 	} else {
 		set.error = QString( "%1: kind is \"%2\" -- this preview draws \"card\" and \"cardArray\" only"
@@ -545,4 +550,48 @@ QVector<ImpostorPlacement> impostorReadManifest( const QString & manifestPath, Q
 	if ( error )
 		error->clear();
 	return out;
+}
+
+float impostorMeasureAlphaCoverage( const std::uint8_t * rgba, int w, int h, float cutoff )
+{
+	if ( !rgba || w <= 0 || h <= 0 )
+		return 0.0f;
+	const std::size_t n = static_cast<std::size_t>( w ) * static_cast<std::size_t>( h );
+	const float thresh = std::clamp( cutoff, 0.0f, 1.0f ) * 255.0f;
+	std::size_t covered = 0;
+	for ( std::size_t i = 0; i < n; ++i ) {
+		if ( static_cast<float>( rgba[i * 4 + 3] ) >= thresh )
+			++covered;
+	}
+	return static_cast<float>( covered ) / static_cast<float>( n );
+}
+
+float impostorNormalizeMipAlphaCoverage( std::uint8_t * rgba, int w, int h, float targetCoverage, float cutoff )
+{
+	if ( !rgba || w <= 0 || h <= 0 || targetCoverage <= 0.0f )
+		return 1.0f;
+	const std::size_t n = static_cast<std::size_t>( w ) * static_cast<std::size_t>( h );
+	const float thresh = std::clamp( cutoff, 0.0f, 1.0f ) * 255.0f;
+	float lo = 0.5f;
+	float hi = 4.0f;
+	float bestS = 1.0f;
+	for ( int iter = 0; iter < 12; ++iter ) {
+		const float mid = 0.5f * ( lo + hi );
+		std::size_t covered = 0;
+		for ( std::size_t i = 0; i < n; ++i ) {
+			if ( static_cast<float>( rgba[i * 4 + 3] ) * mid >= thresh )
+				++covered;
+		}
+		const float cov = static_cast<float>( covered ) / static_cast<float>( n );
+		bestS = mid;
+		if ( cov < targetCoverage )
+			lo = mid;
+		else
+			hi = mid;
+	}
+	for ( std::size_t i = 0; i < n; ++i ) {
+		const int scaled = static_cast<int>( std::lround( static_cast<float>( rgba[i * 4 + 3] ) * bestS ) );
+		rgba[i * 4 + 3] = static_cast<std::uint8_t>( std::clamp( scaled, 0, 255 ) );
+	}
+	return bestS;
 }

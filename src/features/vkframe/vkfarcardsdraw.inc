@@ -732,10 +732,10 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 	 * while it is 0); the names the RT module never reads (cellGi, cellGiSlots, cellRooms, cellShadow, cellAoDecal) a zero view
 	 * (RT only: DG reads them).
 	 * Twin keys of RT / DG slots sit at + 128 (the base's stay as they were). */
-	const int nTex = vi ? 52 : 26, intSlot = vi ? 45 : 6, keyOff = vi ? 128 : 0;
-	static const int kSheetBase[4] = { 16, 19, 20, 21 }, kSheetRt[4] = { 47, 48, 49, 50 };
+	const int nTex = vi ? 52 : 29, intSlot = vi ? 45 : 6, keyOff = vi ? 128 : 0;
+	static const int kSheetBase[5] = { 16, 19, 20, 21, 28 }, kSheetRt[5] = { 47, 48, 49, 50, 28 };
 	const int * kSheetSlot = vi ? kSheetRt : kSheetBase;
-	auto isSheet = [&]( int k ) { return k == kSheetSlot[0] || k == kSheetSlot[1] || k == kSheetSlot[2] || k == kSheetSlot[3]; };
+	auto isSheet = [&]( int k ) { return k == kSheetSlot[0] || k == kSheetSlot[1] || k == kSheetSlot[2] || k == kSheetSlot[3] || k == kSheetSlot[4]; };
 	auto isDead = [&]( int k ) { return vi == 1 && ( k == 1 || k == 2 || k == 3 || k == 6 || k == 15 ); };
 	const int psBytes = vi == 1 ? kT_farcardsRtBytes : vi == 2 ? kT_farcardsDgBytes : kT_farcardsBytes;
 	std::int32_t giHalfOn = 0;
@@ -818,7 +818,7 @@ bool farCardsRun( const FarCardsRun & t, std::string & why )
 		const FarCardsSet & cs = t.sets[i];
 		VkImageView sv[52] = {};
 		VkSampler ss[52] = {};
-		for ( int j = 0; j < 4; j++ ) {
+		for ( int j = 0; j < 5; j++ ) {
 			const int k = kSheetSlot[j];
 			if ( !bind.count( std::uint32_t( 64 + k ) ) )
 				continue;

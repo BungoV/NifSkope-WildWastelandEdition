@@ -11,6 +11,8 @@ BSD License - see nifskope.h
 #include <QStringList>
 #include <QVector>
 
+#include <cstdint>
+
 // A baked impostor set, as a DRAWER needs it:
 // `src/features/far-lod/lodmfile.h` reads the `.lodm` envelope and hands back the payload as JSON.
 
@@ -89,7 +91,7 @@ struct ImpostorCardSet
 	int normalLayer = -1;
 	int nLayer() const { return normalLayer >= 0 ? normalLayer : layer; }
 
-	ImpostorSheet colour, normal, mask, emissive;
+	ImpostorSheet colour, normal, mask, emissive, subsurface;
 
 	//! Everything the loader wants to be able to say afterwards, one line each:
 	//! the family, the grid, the frame, which sheets resolved and from where.
@@ -122,5 +124,13 @@ ImpostorPlacement impostorParseCLine( const QString & line );
 //! do not parse are RETURNED with `ok` false and their reason, not dropped: a
 //! manifest that half-parses is a thing the viewer has to be able to say.
 QVector<ImpostorPlacement> impostorReadManifest( const QString & manifestPath, QString * error );
+
+//! Fraction of RGBA8 texels whose normalized alpha >= cutoff (0..1). Used to measure mip 0 coverage before
+//! normalizing coarser tree-card mips so pine needles and fine branches do not thin out with distance.
+float impostorMeasureAlphaCoverage( const std::uint8_t * rgba, int w, int h, float cutoff = 0.5f );
+
+//! Binary-searches an alpha multiplier s in [0.5, 4.0] for an RGBA8 mip level (m >= 1) so the fraction of texels
+//! with (alpha * s) >= cutoff matches `targetCoverage`, then scales the alpha channel in place. Returns s.
+float impostorNormalizeMipAlphaCoverage( std::uint8_t * rgba, int w, int h, float targetCoverage, float cutoff = 0.5f );
 
 #endif // IMPOSTORCARD_H
