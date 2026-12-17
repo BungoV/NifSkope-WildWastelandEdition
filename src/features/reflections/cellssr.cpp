@@ -19,6 +19,7 @@ BSD License - see nifskope.h
 #include "features/vkframe/vkpresent.h"	// lane VKLIGHT2: the full-screen stages on the present device
 #include "features/vkframe/vkwater.h"	// lane VKWATER4: the water ray pass's depth twin
 extern bool wwVkCellRenderSsrScene( Scene * scene, std::uintptr_t sceneKey, std::uintptr_t depthKey, int w, int h, std::string & why );
+extern bool wwVkCellRenderSsrWaterRays( Scene * scene, std::uintptr_t wrayKey, std::uintptr_t depthKey, int w, int h, std::string & why );
 #include "features/water/cellwater.h"
 #include "gl/celllooks.h"	// lane WATERREFL1: the Water reflections row picks the water march's twin
 #include "gl/glnode.h"
@@ -505,6 +506,9 @@ void wwCellSsrPass( Scene * scene, bool run )
 		// Always build linear kScene (rgb = linear lit scene, a = per-material cellSsrMat flag) via z-reused probe 60 pass
 		if ( !ao.depthKey || !wwVkCellRenderSsrScene( scene, kScene, ao.depthKey, W, H, why ) )
 			return;
+		// Wave 248: Render Pure-Vulkan water reflection rays into kWray so Crest Water 4 gets live SSR!
+		if ( g.waterPart )
+			g.haveWater = wwVkCellRenderSsrWaterRays( scene, kWray, ao.depthKey, W, H, why );
 		float p00 = 1.0f, p11 = 1.0f, farZ = 100000.0f;
 		if ( const FloatVector4 * pm = scene->activeProjection() ) {
 			p00 = pm[0][0];

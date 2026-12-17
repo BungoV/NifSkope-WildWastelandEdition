@@ -26474,11 +26474,48 @@ void NifSkope::initDockWidgets()
 		flatForm->setHorizontalSpacing( 6 );
 		flatForm->setVerticalSpacing( 6 );
 		flatForm->setFieldGrowthPolicy( QFormLayout::AllNonFixedFieldsGrow );
-		auto * edtChanSearch = new QLineEdit( pop );
+		// Wave 248: Single-border searchable dropdown menu (Search bar integrated inside popup, no double QComboBox border)
+		auto * btnChannel = new QToolButton( pop );
+		btnChannel->setPopupMode( QToolButton::InstantPopup );
+		btnChannel->setToolButtonStyle( Qt::ToolButtonTextOnly );
+		btnChannel->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
+		btnChannel->setStyleSheet( QStringLiteral(
+			"QToolButton { background: #262930; color: #e2e6ee; border: 1px solid #3c424f; border-radius: 4px; "
+			"padding: 4px 22px 4px 8px; text-align: left; } "
+			"QToolButton:hover { border-color: #556075; background: #2c3038; } "
+			"QToolButton::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 7px; width: 10px; }" ) );
+		auto * chanMenu = new QMenu( btnChannel );
+		chanMenu->setStyleSheet( QStringLiteral(
+			"QMenu { background: #1e2127; border: 1px solid #3c424f; border-radius: 5px; padding: 0px; }" ) );
+		auto * chanPop = new QWidget( chanMenu );
+		auto * chanPopLay = new QVBoxLayout( chanPop );
+		chanPopLay->setContentsMargins( 6, 6, 6, 6 );
+		chanPopLay->setSpacing( 5 );
+		auto * edtChanSearch = new QLineEdit( chanPop );
 		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
 		edtChanSearch->setClearButtonEnabled( true );
-		flatForm->addRow( QString(), edtChanSearch );
-		auto * cmbChannel = new QComboBox( pop );
+		edtChanSearch->setStyleSheet( QStringLiteral(
+			"QLineEdit { background: #16181d; color: #e2e6ee; border: 1px solid #353b47; border-radius: 3px; padding: 3px 6px; } "
+			"QLineEdit:focus { border-color: #4f80c8; }" ) );
+		chanPopLay->addWidget( edtChanSearch );
+		auto * lstChannel = new QListWidget( chanPop );
+		lstChannel->setFrameShape( QFrame::NoFrame );
+		lstChannel->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		lstChannel->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
+		lstChannel->setMinimumWidth( 235 );
+		lstChannel->setFixedHeight( 260 );
+		lstChannel->setStyleSheet( QStringLiteral(
+			"QListWidget { background: transparent; border: none; outline: none; } "
+			"QListWidget::item { padding: 4px 8px; border-radius: 3px; color: #e2e6ee; } "
+			"QListWidget::item:hover:enabled { background: #2d333f; } "
+			"QListWidget::item:selected:enabled { background: #365c96; color: #ffffff; } "
+			"QListWidget::item:disabled { color: #6e7482; background: transparent; }" ) );
+		chanPopLay->addWidget( lstChannel );
+		auto * chanWa = new QWidgetAction( chanMenu );
+		chanWa->setDefaultWidget( chanPop );
+		chanMenu->addAction( chanWa );
+		btnChannel->setMenu( chanMenu );
+
 		struct FlatChanDef { int id; const char * label; };
 		static const FlatChanDef kFlatChans[] = {
 			{ 0,  "Base Color / Diffuse" },
@@ -26520,9 +26557,14 @@ void NifSkope::initDockWidgets()
 			{ 36, "Anisotropy" },
 			{ 37, "Glints / Retroreflection" },
 		};
-		auto populateFlatChannels = [this, cmbChannel, edtChanSearch]() {
+		auto flatChanLabel = []( int id ) -> QString {
+			for ( const FlatChanDef & d : kFlatChans )
+				if ( d.id == id ) return QObject::tr( d.label );
+			return QObject::tr( "Base Color / Diffuse" );
+		};
+		auto populateFlatChannels = [this, btnChannel, lstChannel, edtChanSearch, flatChanLabel]() {
 			const QString filter = edtChanSearch ? edtChanSearch->text().trimmed() : QString();
-			quint64 avail = ( 1ull << 0 ) | ( 1ull << 1 ) | ( 1ull << 19 ) | ( 1ull << 23 ); // Base, Normal, Validator, UVs always available
+			quint64 avail = ( 1ull << 0 ) | ( 1ull << 1 ) | ( 1ull << 19 ) | ( 1ull << 23 );
 			if ( ogl && ogl->getScene() ) {
 				Scene * sc = ogl->getScene();
 				for ( Shape * sh : sc->shapes ) {
@@ -26556,28 +26598,27 @@ void NifSkope::initDockWidgets()
 							if ( pm->subsurface.enabled || pm->thinWalled ) avail |= ( 1ull << 24 ) | ( 1ull << 25 );
 							if ( pm->alphaCarries.compare( QLatin1String( "Porosity" ), Qt::CaseInsensitive ) == 0 )
 								avail |= ( 1ull << 35 );
-							// Always expose Roughness/Metallic/AO/SpecW/Emissive/Opacity if any PBRM is present
 							avail |= ( 1ull << 2 ) | ( 1ull << 3 ) | ( 1ull << 4 ) | ( 1ull << 5 );
 						} else {
-							// Legacy BGSM/BGEM shapes have roughness/spec/alpha/normal
 							avail |= ( 1ull << 2 ) | ( 1ull << 5 ) | ( 1ull << 9 ) | ( 1ull << 14 );
 						}
 					}
 				}
 			}
 			const int savedId = QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt();
-			QSignalBlocker blk( cmbChannel );
-			cmbChannel->clear();
-			auto * m = qobject_cast<QStandardItemModel *>( cmbChannel->model() );
-			int selRow = 0;
+			btnChannel->setText( flatChanLabel( savedId ) );
+			btnChannel->setProperty( "wwChanId", savedId );
+			QSignalBlocker blk( lstChannel );
+			lstChannel->clear();
+			QListWidgetItem * selItem = nullptr;
 			// 1. Available channels first (enabled)
 			for ( const FlatChanDef & d : kFlatChans ) {
 				if ( ( avail & ( 1ull << d.id ) ) == 0 ) continue;
 				const QString lbl = QObject::tr( d.label );
 				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) ) continue;
-				const int row = cmbChannel->count();
-				cmbChannel->addItem( lbl, d.id );
-				if ( d.id == savedId ) selRow = row;
+				auto * it = new QListWidgetItem( lbl, lstChannel );
+				it->setData( Qt::UserRole, d.id );
+				if ( d.id == savedId ) selItem = it;
 			}
 			// 2. Unavailable channels at bottom (disabled, greyed out, non-activable)
 			bool addedSep = false;
@@ -26587,31 +26628,28 @@ void NifSkope::initDockWidgets()
 				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) ) continue;
 				if ( !addedSep ) {
 					addedSep = true;
-					const int sepRow = cmbChannel->count();
-					cmbChannel->addItem( QObject::tr( "— Not in current scene —" ), -1 );
-					if ( m ) {
-						if ( auto * it = m->item( sepRow ) ) {
-							it->setFlags( it->flags() & ~( Qt::ItemIsEnabled | Qt::ItemIsSelectable ) );
-							it->setForeground( QBrush( QColor( 120, 126, 138 ) ) );
-						}
-					}
+					auto * sep = new QListWidgetItem( QObject::tr( "— Not in current scene —" ), lstChannel );
+					sep->setData( Qt::UserRole, -1 );
+					sep->setFlags( Qt::NoItemFlags );
 				}
-				const int row = cmbChannel->count();
-				cmbChannel->addItem( lbl, d.id );
-				if ( m ) {
-					if ( auto * it = m->item( row ) ) {
-						it->setFlags( it->flags() & ~( Qt::ItemIsEnabled | Qt::ItemIsSelectable ) );
-						it->setForeground( QBrush( QColor( 115, 120, 130 ) ) );
-					}
-				}
+				auto * it = new QListWidgetItem( lbl, lstChannel );
+				it->setData( Qt::UserRole, d.id );
+				it->setFlags( Qt::NoItemFlags );
 			}
-			if ( cmbChannel->count() > 0 )
-				cmbChannel->setCurrentIndex( selRow );
+			if ( selItem )
+				lstChannel->setCurrentItem( selItem );
 		};
 		populateFlatChannels();
-		connect( shadeMenu, &QMenu::aboutToShow, cmbChannel, populateFlatChannels );
-		connect( edtChanSearch, &QLineEdit::textChanged, cmbChannel, populateFlatChannels );
-		flatForm->addRow( tr( "Channel" ), cmbChannel );
+		connect( shadeMenu, &QMenu::aboutToShow, btnChannel, populateFlatChannels );
+		connect( chanMenu, &QMenu::aboutToShow, btnChannel, [edtChanSearch, populateFlatChannels]() {
+			if ( edtChanSearch ) {
+				edtChanSearch->clear();
+				edtChanSearch->setFocus();
+			}
+			populateFlatChannels();
+		} );
+		connect( edtChanSearch, &QLineEdit::textChanged, lstChannel, populateFlatChannels );
+		flatForm->addRow( tr( "Channel" ), btnChannel );
 		flatLay->addLayout( flatForm );
 
 		auto * chkSplit = new QCheckBox( tr( "A|B Split View" ), pop );
@@ -26898,10 +26936,15 @@ void NifSkope::initDockWidgets()
 		connect( modeGrp, &QButtonGroup::idClicked, this, [applyShadingMode]( int id ) {
 			applyShadingMode( id );
 		} );
-		connect( cmbChannel, qOverload<int>( &QComboBox::currentIndexChanged ), this, [cmbChannel, pushProp]( int idx ) {
-			const int chanId = cmbChannel->itemData( idx ).toInt();
-			if ( chanId >= 0 )
+		connect( lstChannel, &QListWidget::itemClicked, this, [btnChannel, chanMenu, pushProp]( QListWidgetItem * it ) {
+			if ( !it || !( it->flags() & Qt::ItemIsEnabled ) ) return;
+			const int chanId = it->data( Qt::UserRole ).toInt();
+			if ( chanId >= 0 ) {
+				btnChannel->setText( it->text() );
+				btnChannel->setProperty( "wwChanId", chanId );
 				pushProp( "wwFlatChannel", chanId, QStringLiteral( "GLView/Shading/FlatChannel" ) );
+				if ( chanMenu ) chanMenu->close();
+			}
 		} );
 		connect( chkSplit, &QCheckBox::toggled, this, [pushProp]( bool on ) {
 			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
@@ -26931,7 +26974,7 @@ void NifSkope::initDockWidgets()
 			QSettings s;
 			if ( ogl ) {
 				setProperty( "wwGlViewObj", QVariant::fromValue<QObject *>( ogl ) );
-				const int initChan = cmbChannel->currentData().toInt();
+				const int initChan = btnChannel->property( "wwChanId" ).toInt();
 				ogl->setProperty( "wwFlatChannel", initChan >= 0 ? initChan : 0 );
 				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );

@@ -1838,11 +1838,12 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 	}
 }
 
-void drawCellWaterShapesNative( Scene * scene, const std::vector<Shape *> & waterShapes,
-	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, const WwVkCellFrameGlobals & fg )
+bool drawCellWaterShapesNative( Scene * scene, const std::vector<Shape *> & waterShapes,
+	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, const WwVkCellFrameGlobals & fg,
+	std::uintptr_t rayColorKey = 0, std::uintptr_t rayDepthKey = 0 )
 {
 	if ( waterShapes.empty() )
-		return;
+		return false;
 	bool drewFirst = false;
 	for ( Shape * sh : waterShapes ) {
 		if ( !sh || sh->verts.isEmpty() || sh->triangles.isEmpty() )
@@ -1852,6 +1853,8 @@ void drawCellWaterShapesNative( Scene * scene, const std::vector<Shape *> & wate
 		if ( !attrs[0] )
 			continue;
 		WwWaterNativeDraw wd;
+		wd.colorKey = rayColorKey;
+		wd.rayDepthKey = rayDepthKey;
 		wd.reuseSceneSnapshot = drewFirst;
 		wd.posPtr = attrs[0];
 		wd.posBytes = static_cast<long long>( sh->verts.size() ) * 12LL;
@@ -1891,6 +1894,7 @@ void drawCellWaterShapesNative( Scene * scene, const std::vector<Shape *> & wate
 		if ( wwCellWaterNativeDraw( scene, sh->id(), wd ) )
 			drewFirst = true;
 	}
+	return drewFirst;
 }
 
 void syncCellCaches( const Scene * scene )
@@ -1995,6 +1999,27 @@ bool wwVkCellRenderSsrScene( Scene * scene, std::uintptr_t sceneKey, std::uintpt
 	const bool ok = WwVkPresent::directEnd( why );
 	WwVkPresent::directClearFrameGlobals();
 	return ok;
+}
+
+bool wwVkCellRenderSsrWaterRays( Scene * scene, std::uintptr_t wrayKey, std::uintptr_t depthKey, int w, int h, std::string & why )
+{
+	if ( !scene || !scene->nifModel || !wrayKey || !depthKey || w < 1 || h < 1 )
+		return false;
+	const CellSceneCtx & C = cellSceneCtx();
+	if ( !C.valid )
+		return false;
+	CellFrameCache localCache;
+	CellFrameCache & fc = ( cellFrameCache().active && cellFrameCache().scene == scene ) ? cellFrameCache() : localCache;
+	if ( &fc == &localCache )
+		buildCellFrameCache( scene, C.globals.csmOn, false, false, true, true, nullptr, localCache );
+	if ( fc.water.empty() )
+		return false;
+	// Clear wrayKey to (0,0,0,0) while preserving opaque depthKey so non-water pixels stay 0
+	if ( !WwVkPresent::directBeginGbuf( wrayKey, depthKey, w, h, true, why, false ) )
+		return false;
+	if ( !WwVkPresent::directEnd( why ) )
+		return false;
+	return drawCellWaterShapesNative( scene, fc.water, C.globalUbo, C.globals, wrayKey, depthKey );
 }
 
 bool wwVkCellPaintNearGeometry( Scene * scene, bool opaquePass, bool blendedPass, bool hdrTarget, const float clearRgba[4], std::string & why )

@@ -3889,14 +3889,17 @@ void frag_main()
         float3 dDiff = base * NoL * OpenPBR_DirectDiffuseWeight(F0, NdotV, NoL, LoH, 0.0f);
         if (sssW > 0.001f)
         {
-            // OpenPBR v1.1.2 thin-walled foliage subsurface (eq. 84-85 + PBRMaterialEditorQt backlit forward-scatter)
-            float3 sssTint = saturate(pow(max(base, 1e-4f.xxx), 0.75f.xxx) * 1.35f);
+            // Wave 248: Energy-conserving OpenPBR v1.1.2 thin-walled foliage subsurface.
+            // Note: baked _rvaos.DDS sheets currently have A=255 everywhere, so never wrap NoLBack above 0
+            // or boost albedo when front/top-lit — only transmit on genuine backlit rays (dot(-Nw, Ld) > 0)
+            // and a tight view-aligned forward-scatter cone when looking directly toward the sun behind leaves.
             float3 frontSss = saturate(1.0f - OpenPBR_F_Schlick(F0, LoH)) * base * (0.5f * (1.0f - sssG)) * NoL;
-            float NoLBack = saturate((dot(-Nw, Ld) + 0.35f) / 1.35f);
-            float viewBack = saturate(dot(Vw, normalize(-Ld + Nw * 0.25f)));
-            float fwdLobe = pow(viewBack, 4.0f) * 2.2f + pow(viewBack, 12.0f) * 3.0f;
-            float3 backSss = keepInd * sssTint * (0.5f * (1.0f + sssG) * NoLBack + fwdLobe) * lerp(0.55f, 1.0f, combinedAo);
-            dDiff = lerp(dDiff, frontSss, sssW) + sssW * backSss;
+            float NoLBack = saturate(dot(-Nw, Ld));
+            float viewBack = saturate(dot(Vw, -Ld));
+            float fwdLobe = pow(viewBack, 8.0f) * 1.15f * saturate(NoLBack + 0.25f);
+            float3 backSss = keepInd * base * (0.5f * (1.0f + sssG) * NoLBack + fwdLobe) * combinedAo;
+            float sssEff = (sssW > 0.99f) ? 0.55f : sssW;
+            dDiff = lerp(dDiff, frontSss, sssEff) + sssEff * backSss;
         }
         outDiff += dDiff * sunC;
         outSpec += dSpec * sunC;

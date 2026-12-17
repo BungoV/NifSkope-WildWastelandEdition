@@ -1052,6 +1052,10 @@ void frag_main()
 		}
 #endif
 	}
+	// Wave 248: In Physical Light Units (wwApOn()), HLOD/terrain baked emissives need physical cd/m^2 scaling
+	// (~24-96 cd/m^2 at night, matching vkfardots glow sprites & physical EV100 night camera) instead of raw 0..1 units.
+	const bool isLodBakedEmit = ( hasHlodSkyVisMap || hasHlodBentNormalBA || hasModelSpaceNormals || isLodVtxAoSky );
+	const float hlodPhysEmitBoost = ( isLodBakedEmit && wwApOn() ) ? 24.0 : 1.0;
 	if ( pbrEmissiveIntensity > 0.0 && r3Term == 0 ) {
 		float3 ecol = pow( max( pbrEmissiveColor, (float3)( 0.0 ) ), (float3)( 2.2 ) );
 		float emask = pbrEmissiveMask;
@@ -1065,12 +1069,12 @@ void frag_main()
 			} else {
 				if ( pbrEmissiveMapColor ) ecol = emap;
 				if ( pbrEmissiveMapMask ) emask = em.a;
-				else if ( hasHlodSkyVisMap || hasHlodBentNormalBA || hasModelSpaceNormals || isLodVtxAoSky ) nightSwitch = em.a;	// Wave 236B/239/242A: HLOD _e.dds & terrain _le.dds alpha Day/Night switch (0=always-on, 1=night-only)
+				else if ( isLodBakedEmit ) nightSwitch = em.a;	// Wave 236B/239/242A: HLOD _e.dds & terrain _le.dds alpha Day/Night switch (0=always-on, 1=night-only)
 			}
 		}
 		float3 rawEmit = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );
 		flatEmitLin = rawEmit;
-		pbrEmitLin = rawEmit * lerp( 1.0, hlodNightFactor, nightSwitch );
+		pbrEmitLin = rawEmit * lerp( 1.0, hlodNightFactor, nightSwitch ) * hlodPhysEmitBoost;
 		color.rgb += pbrEmitLin;
 	}
 	if ( hasHlodSkyVisMap ) {
@@ -1078,7 +1082,7 @@ void frag_main()
 		float3 vEmLin = 4.0 * C.rgb * C.rgb;
 		float3 vEmit = hlodIsProto * vEmLin * max( s.base, float3( 0.18, 0.18, 0.18 ) );
 		flatEmitLin += vEmit;
-		float3 vEmitLit = vEmit * hlodNightFactor;
+		float3 vEmitLit = vEmit * hlodNightFactor * hlodPhysEmitBoost;
 		pbrEmitLin += vEmitLit;
 		color.rgb += vEmitLit;
 	}
