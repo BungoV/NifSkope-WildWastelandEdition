@@ -4676,6 +4676,7 @@ void GLView::paintGL()
 					wwCellImageSpaceSetOn( true );
 					wwPhysSetMaster( 1 );
 					wwAtmoSetTier( physSky ? 3 : 0 );
+					wwLookdevSetGround( false );
 					wwLookdevSetSky( physSky );
 					wwLookdevSetSun( physSky );
 					wwLookdevSetMoon( physSky );

@@ -11212,7 +11212,7 @@ bool csmRun( const CsmRun & t, std::string & why )
 		return refuse( "no meshes or mesh draws" );
 	for ( std::size_t k = 0; meshes && k < t.nMDraws; k++ ) {
 		const std::uint32_t * m = &t.mdraws[4 * k];
-		if ( m[0] >= t.nMeshes || m[1] >= t.nMats || !t.meshes[m[0]].pos || !t.meshes[m[0]].idx
+		if ( m[0] >= t.nMeshes || m[1] >= t.nMats || !t.meshes[m[0]].pos || ( !t.meshes[m[0]].idx && !t.meshes[m[0]].idx32 )
 			|| std::uint64_t( m[2] ) + m[3] > t.meshes[m[0]].indices )
 			return refuse( "a mesh draw's mesh, matrix or indices are out of range" );
 	}
