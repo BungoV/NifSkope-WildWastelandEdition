@@ -362,10 +362,10 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 	bar->setObjectName( QStringLiteral( "PbrDockTitle" ) );
 	bar->setFrameShape( QFrame::NoFrame );
 	bar->setAttribute( Qt::WA_StyledBackground, false );
-	bar->setFixedHeight( 28 );
+	bar->setFixedHeight( 33 );
 
 	auto * lay = new QHBoxLayout( bar );
-	lay->setContentsMargins( 7, 6, 7, 2 );
+	lay->setContentsMargins( 7, 7, 7, 6 );
 	lay->setSpacing( 4 );
 
 	auto * lbl = new QLabel( dock->windowTitle(), bar );
@@ -376,7 +376,7 @@ static void setPbrDockTitle( QMainWindow * mw, QDockWidget * dock )
 		auto * closeBtn = new QToolButton( bar );
 		closeBtn->setObjectName( QStringLiteral( "PbrDockCloseBtn" ) );
 		closeBtn->setAutoRaise( true );
-		closeBtn->setFixedSize( 18, 18 );
+		closeBtn->setFixedSize( 20, 20 );
 		closeBtn->setFocusPolicy( Qt::NoFocus );
 		closeBtn->setToolTip( QObject::tr( "Close %1" ).arg( dock->windowTitle() ) );
 		{
