@@ -4704,9 +4704,12 @@ void GLView::paintGL()
 				}
 				if ( std::abs( cloudDensity - sCloudDensity ) > 1e-3 ) {
 					sCloudDensity = cloudDensity;
-					// Exact .recx physical cloud overrides: coverage [0..1] + extinction density [0..2]
-					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray::number( cloudDensity, 'f', 3 ), false );
-					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray::number( cloudDensity * 2.0, 'f', 3 ), false );
+					// Wave 245: Map Cloud Density [0..1] to realistic clear -> heavy broken cumulus
+					// (coverage 0..0.65, density 0..0.90) instead of coverage=1.0 / density=2.0,
+					// which created a solid tau=19.28 blackout deck (cloudshadow far_t=0.000) that
+					// killed 100% of direct sunlight and hid CSM shadows on terrain & buildings.
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray::number( cloudDensity * 0.65, 'f', 3 ), false );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray::number( cloudDensity * 0.90, 'f', 3 ), false );
 				}
 				if ( std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
 					sFogDensity = fogDensity;
