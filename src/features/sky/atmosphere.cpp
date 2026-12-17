@@ -757,7 +757,8 @@ static std::uint16_t f32ToF16( float x )
 	}
 	if ( exp >= 31 )
 		return std::uint16_t( sign | 0x7BFFu );
-	return std::uint16_t( sign | ( std::uint32_t( exp ) << 10 ) | ( ( mant + 0x1000u ) >> 13 ) );
+	const std::uint32_t rounded = ( std::uint32_t( exp ) << 10 ) + ( ( mant + 0x1000u ) >> 13 );
+	return std::uint16_t( sign | ( rounded >= 0x7C00u ? 0x7BFFu : rounded ) );
 }
 
 struct AtNative
