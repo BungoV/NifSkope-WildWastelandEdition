@@ -12186,6 +12186,8 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					fl |= 2u;         // bit 1: spotlight
 				if ( L.radius >= 700.0f && L.intensity >= 1.5f )
 					fl |= 4u;         // bit 2: heroFloodlight
+				if ( L.noOrb || ( L.cone >= -0.5f && L.radius >= 1500.0f ) )
+					fl |= 8u;         // bit 3: noOrb (skip floating billboard orb for recx orb=false & large spotlights)
 				dot.flags = fl;
 				dot.intensity = L.intensity;
 				lodhData.lightDots.push_back( dot );

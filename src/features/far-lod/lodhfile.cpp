@@ -485,8 +485,19 @@ int lodhAttachLightDotSprites( NifModel * nif, const QModelIndex & iRoot, const 
 				const bool showOrb = o.value( QStringLiteral( "orb" ) ).toBool( true );
 				d.flags = ( nightOnly ? 1u : 0u ) | ( isHero ? 4u : 0u ) | ( showOrb ? 0u : 8u );
 				d.intensity = float( o.value( QStringLiteral( "intensity" ) ).toDouble( 1.5 ) );
-				dots.push_back( d );
-				added++;
+				bool dup = false;
+				for ( LodhLightDot & ex : dots ) {
+					const float ddx = ex.pos[0] - d.pos[0], ddy = ex.pos[1] - d.pos[1], ddz = ex.pos[2] - d.pos[2];
+					if ( ddx * ddx + ddy * ddy + ddz * ddz <= 64.0f * 64.0f ) {
+						ex.flags = d.flags;
+						dup = true;
+						break;
+					}
+				}
+				if ( !dup ) {
+					dots.push_back( d );
+					added++;
+				}
 			}
 			if ( added > 0 )
 				std::fprintf( stderr, "lodh recx lodLights: +%d from %s (%s)\n", added,

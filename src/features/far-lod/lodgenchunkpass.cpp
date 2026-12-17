@@ -514,7 +514,8 @@ void runJob( const LodgenChunkJob & job, int index, const LodgenChunkPassOptions
 								if ( fov > 0.0 )
 									cone = std::cos( float( std::clamp( fov, 5.0, 175.0 ) ) * ( 3.14159265358979f / 360.0f ) );
 							}
-							chunkLights.push_back( HlodBakeLight{ px, py, pz, rad, cr, cg, cb, inten, dx, dy, dz, cone } );
+							const bool noOrb = !o.value( QStringLiteral( "orb" ) ).toBool( true );
+							chunkLights.push_back( HlodBakeLight{ px, py, pz, rad, cr, cg, cb, inten, dx, dy, dz, cone, noOrb } );
 						}
 					}
 				}
