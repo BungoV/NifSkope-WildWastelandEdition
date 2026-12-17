@@ -450,6 +450,16 @@ void wwCellLightsPublish( const void * nif, const WwCellLighting & lighting )
 	}
 }
 
+void wwCellLightsRemove( const void * nif )
+{
+	ClState & s = st();
+	if ( s.docs.remove( nif ) > 0 ) {
+		s.version.remove( nif );
+		s.nifxStamp.remove( nif );
+		s.nifx.remove( nif );
+	}
+}
+
 int wwCellLightsNifxStamp( const void * nif )
 {
 	return st().nifxStamp.value( nif, 0 );

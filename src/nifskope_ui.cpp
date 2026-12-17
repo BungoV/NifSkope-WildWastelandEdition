@@ -26569,24 +26569,30 @@ void NifSkope::initDockWidgets()
 		rtGrid->setContentsMargins( 0, 0, 0, 0 );
 		rtGrid->setHorizontalSpacing( 6 );
 		rtGrid->setVerticalSpacing( 3 );
+		auto * chkCsm = new QCheckBox( tr( "Cascaded Shadows" ), pop );
+		auto * chkSsShad = new QCheckBox( tr( "Screen-Space Shadows" ), pop );
 		auto * chkVolClouds = new QCheckBox( tr( "Volumetric Clouds" ), pop );
 		auto * chkVolFog = new QCheckBox( tr( "Volumetric Fog" ), pop );
 		auto * chkSsgi = new QCheckBox( tr( "SSGI" ), pop );
 		auto * chkRtxgi = new QCheckBox( tr( "RTXGI" ), pop );
 		auto * chkBloom = new QCheckBox( tr( "Physical Glare Bloom" ), pop );
 		auto * chkTaa = new QCheckBox( tr( "TAA" ), pop );
+		chkCsm->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/CascadedShadows" ), true ).toBool() );
+		chkSsShad->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ), true ).toBool() );
 		chkVolClouds->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool() );
 		chkVolFog->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/VolFog" ), false ).toBool() );
 		chkSsgi->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Ssgi" ), false ).toBool() );
 		chkRtxgi->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Rtxgi" ), false ).toBool() );
 		chkBloom->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/BloomGlare" ), false ).toBool() );
 		chkTaa->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/Taa" ), false ).toBool() );
-		rtGrid->addWidget( chkVolClouds, 0, 0 );
-		rtGrid->addWidget( chkVolFog, 0, 1 );
-		rtGrid->addWidget( chkSsgi, 1, 0 );
-		rtGrid->addWidget( chkRtxgi, 1, 1 );
-		rtGrid->addWidget( chkBloom, 2, 0 );
-		rtGrid->addWidget( chkTaa, 2, 1 );
+		rtGrid->addWidget( chkCsm, 0, 0 );
+		rtGrid->addWidget( chkSsShad, 0, 1 );
+		rtGrid->addWidget( chkVolClouds, 1, 0 );
+		rtGrid->addWidget( chkVolFog, 1, 1 );
+		rtGrid->addWidget( chkSsgi, 2, 0 );
+		rtGrid->addWidget( chkRtxgi, 2, 1 );
+		rtGrid->addWidget( chkBloom, 3, 0 );
+		rtGrid->addWidget( chkTaa, 3, 1 );
 		rtLay->addLayout( rtGrid );
 
 		// --- Card 4: Path Traced ---
@@ -26678,6 +26684,12 @@ void NifSkope::initDockWidgets()
 		connect( cmbWeather, qOverload<int>( &QComboBox::currentIndexChanged ), this, [pushProp]( int idx ) {
 			pushProp( "wwSkyWeather", idx, QStringLiteral( "GLView/Shading/SkyWeather" ) );
 		} );
+		connect( chkCsm, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwCascadedShadows", on, QStringLiteral( "GLView/Shading/CascadedShadows" ) );
+		} );
+		connect( chkSsShad, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+			pushProp( "wwScreenSpaceShadows", on, QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ) );
+		} );
 		connect( chkVolClouds, &QCheckBox::toggled, this, [pushProp]( bool on ) {
 			pushProp( "wwVolClouds", on, QStringLiteral( "GLView/Shading/VolClouds" ) );
 		} );
@@ -26716,6 +26728,8 @@ void NifSkope::initDockWidgets()
 				ogl->setProperty( "wwPhysicalSky", chkPhysSky->isChecked() );
 				ogl->setProperty( "wwSkyHour", initHour );
 				ogl->setProperty( "wwSkyWeather", cmbWeather->currentIndex() );
+				ogl->setProperty( "wwCascadedShadows", chkCsm->isChecked() );
+				ogl->setProperty( "wwScreenSpaceShadows", chkSsShad->isChecked() );
 				ogl->setProperty( "wwVolClouds", chkVolClouds->isChecked() );
 				ogl->setProperty( "wwVolFog", chkVolFog->isChecked() );
 				ogl->setProperty( "wwAoMethod", cmbAo->currentIndex() );

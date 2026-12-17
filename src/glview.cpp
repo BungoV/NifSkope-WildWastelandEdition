@@ -45,6 +45,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "features/vkframe/vkcell_scene.h"	// Wave 150D.2: pure-Vulkan Cell View scene, G-buffer & near geometry bridge
 #include "features/near/cellbindless.h"	// lane EMPTY240 R3-4: the `near draws:` line's bindless and multi-draw verdict
 #include "features/ao/ao.h"	// lane EMPTY240 R3-4: and the depth prepass's note
+#include "features/ao/cellaomethod.h"
+#include "features/air/cellvolair.h"
+#include "features/clouds/cloudvol.h"
+#include "features/clouds/cloudshadow.h"
+#include "features/exposure/physunits.h"
+#include "features/gi/cellssgi.h"
+#include "features/post/cellbloom.h"
+#include "features/weather/esmweather.h"
+#include "gl/scenelighting.h"
 #include "wwflyfix.h"	// FLYFIX1's free-camera rules (their old way is a test twin now)
 #include "cellspeed.h"
 #include "cellcambounds.h"	// the camera never shows an out-of-bounds or under-terrain view
@@ -4610,36 +4619,132 @@ void GLView::paintGL()
 		scene->ghostAll = primaryGhosted;
 		wwCellFarLodFrame( scene );
 
-		// Wave 163B: read Viewport Shading Popover dynamic properties (Flat channel, A|B split, RT toggles)
+		// Wave 163B + 225: read Viewport Shading Popover dynamic properties and drive full Fusion Shaders suite
 		const int wwShadeMode = property( "wwShadingMode" ).isValid() ? property( "wwShadingMode" ).toInt() : 1;
 		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 10 ) : 0;
 		const bool wwSplitOn = property( "wwSplitView" ).toBool();
 		{
-			auto syncBoolEnv = [&]( const char * propName, const char * envName, int & lastVal ) {
-				const QVariant v = property( propName );
-				if ( !v.isValid() )
-					return;
-				const int cur = v.toBool() ? 1 : 0;
-				if ( cur != lastVal ) {
-					lastVal = cur;
-					qputenv( envName, cur ? "1" : "0" );
-					wwEnvChanged();
+			const bool physSky = property( "wwPhysicalSky" ).toBool();
+			const double skyHour = property( "wwSkyHour" ).isValid() ? property( "wwSkyHour" ).toDouble() : 12.0;
+			const int skyWeather = property( "wwSkyWeather" ).isValid() ? property( "wwSkyWeather" ).toInt() : 0;
+			const bool csmOn = property( "wwCascadedShadows" ).isValid() ? property( "wwCascadedShadows" ).toBool() : true;
+			const bool ssShadOn = property( "wwScreenSpaceShadows" ).isValid() ? property( "wwScreenSpaceShadows" ).toBool() : true;
+			const bool volClouds = property( "wwVolClouds" ).toBool();
+			const bool volFog = property( "wwVolFog" ).toBool();
+			const int aoMethod = property( "wwAoMethod" ).isValid() ? std::clamp( property( "wwAoMethod" ).toInt(), 0, 5 ) : 0;
+			const bool ssgiOn = property( "wwSsgi" ).toBool();
+			const bool rtxgiOn = property( "wwRtxgi" ).toBool();
+			const bool bloomOn = property( "wwBloomGlare" ).toBool();
+			const bool taaOn = property( "wwTaa" ).toBool();
+
+			const bool wantRtSuite = ( wwShadeMode == 1 )
+				&& ( physSky || volClouds || volFog || aoMethod > 0 || ssgiOn || rtxgiOn || bloomOn || taaOn );
+
+			if ( scene && scene->nifModel ) {
+				const WwCellLighting * curCl = wwCellLightsFor( scene->nifModel );
+				if ( wantRtSuite ) {
+					if ( !curCl ) {
+						WwCellLighting L {};
+						L.interior = false;
+						L.showSky = true;
+						L.skyLighting = true;
+						L.useSkyLighting = true;
+						L.summary = QStringLiteral( "standalone-realtime-suite" );
+						wwCellLightsPublish( scene->nifModel, L );
+						wwSetSceneMode( WwSceneLookdev );
+						wwCellLightsSetOn( true );
+						wwPhysSetMaster( 1 );
+					}
+				} else if ( curCl && curCl->summary == QLatin1String( "standalone-realtime-suite" ) ) {
+					wwCellLightsRemove( scene->nifModel );
+					wwSetSceneMode( WwSceneStudio );
 				}
-			};
-			static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
-			syncBoolEnv( "wwVolClouds", "WW_CELL_CLOUDS", sVolClouds );
-			syncBoolEnv( "wwVolFog", "WW_CELL_VOLAIR", sVolFog );
-			syncBoolEnv( "wwSsgi", "WW_CELL_SSGI", sSsgi );
-			syncBoolEnv( "wwRtxgi", "WW_CELL_RTDDGI", sRtxgi );
-			syncBoolEnv( "wwBloomGlare", "WW_CELL_BLOOM", sBloom );
-			syncBoolEnv( "wwTaa", "WW_CELL_TAA", sTaa );
-			const QVariant aoV = property( "wwAoMethod" );
-			if ( aoV.isValid() ) {
-				const int cur = std::clamp( aoV.toInt(), 0, 5 );
-				if ( cur != sAo ) {
-					sAo = cur;
-					qputenv( "WW_CELL_AO", cur > 0 ? "1" : "0" );
-					wwEnvChanged();
+			}
+
+			if ( wantRtSuite ) {
+				static int sPhysSky = -1, sSkyWeather = -1, sCsm = -1, sSsShad = -1;
+				static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
+				static double sSkyHour = -1.0;
+
+				if ( int( physSky ) != sPhysSky ) {
+					sPhysSky = int( physSky );
+					wwSetSceneMode( WwSceneLookdev );
+					wwPhysSetMaster( 1 );
+					wwLookdevSetSky( physSky );
+					wwLookdevSetSun( physSky );
+					wwLookdevSetMoon( physSky );
+				}
+				if ( std::abs( skyHour - sSkyHour ) > 1e-3 ) {
+					sSkyHour = skyHour;
+					wwLookdevSetHour( skyHour );
+				}
+				if ( skyWeather != sSkyWeather ) {
+					sSkyWeather = skyWeather;
+					static const char * const kWeatherNeedles[6] = {
+						"CommonwealthClear", "CommonwealthCloudy", "CommonwealthOvercast",
+						"CommonwealthFoggy", "Radstorm", "CommonwealthClear"
+					};
+					const QString needle = QLatin1String( kWeatherNeedles[std::clamp( skyWeather, 0, 5 )] );
+					const QVector<WwWeatherEntry> ws = wwLookdevWeathers();
+					QString bestKey;
+					for ( const WwWeatherEntry & e : ws ) {
+						if ( e.edid.compare( needle, Qt::CaseInsensitive ) == 0 ) {
+							bestKey = QStringLiteral( "%1 [%2]" ).arg( e.edid ).arg( e.formID, 8, 16, QLatin1Char( '0' ) );
+							break;
+						}
+						if ( bestKey.isEmpty() && e.edid.contains( needle, Qt::CaseInsensitive ) )
+							bestKey = QStringLiteral( "%1 [%2]" ).arg( e.edid ).arg( e.formID, 8, 16, QLatin1Char( '0' ) );
+					}
+					if ( !bestKey.isEmpty() )
+						wwLookdevSetWeather( bestKey );
+				}
+				const int wantCsm = ( physSky && csmOn ) ? 1 : 0;
+				if ( wantCsm != sCsm ) {
+					sCsm = wantCsm;
+					wwLookdevSetShadows( wantCsm != 0 );
+					wwShadowSetCascadeTier( wantCsm ? 3 : 0 );
+				}
+				const int wantSsShad = ( physSky && ssShadOn ) ? 1 : 0;
+				if ( wantSsShad != sSsShad ) {
+					sSsShad = wantSsShad;
+					wwShadowSetContactTier( wantSsShad ? 3 : 0 );
+				}
+				if ( int( volClouds ) != sVolClouds ) {
+					sVolClouds = int( volClouds );
+					wwLookdevSetClouds( volClouds );
+					wwCloudVolSetTier( volClouds ? 3 : 0 );
+					wwCloudShadowSetTier( volClouds ? 2 : 0 );
+				}
+				if ( int( volFog ) != sVolFog ) {
+					sVolFog = int( volFog );
+					wwLookdevSetFog( volFog );
+					wwVolAirSetOn( volFog );
+				}
+				if ( aoMethod != sAo ) {
+					sAo = aoMethod;
+					wwCellAoSetOn( aoMethod > 0 );
+					if ( aoMethod == 1 || aoMethod == 2 ) wwCellAoSetMethod( WwAoGtao );
+					else if ( aoMethod == 3 || aoMethod == 4 ) wwCellAoSetMethod( WwAoXeGtao );
+					else if ( aoMethod == 5 ) wwCellAoSetMethod( WwAoHbao );
+				}
+				if ( int( ssgiOn ) != sSsgi ) {
+					sSsgi = int( ssgiOn );
+					wwCellSsgiSetOn( ssgiOn );
+				}
+				if ( int( rtxgiOn ) != sRtxgi ) {
+					sRtxgi = int( rtxgiOn );
+					rtddgiCellSetOn( rtxgiOn );
+				}
+				if ( int( bloomOn ) != sBloom ) {
+					sBloom = int( bloomOn );
+					WwCellBloomSettings bs = wwCellBloomSettings();
+					bs.fo4cs = bloomOn;
+					bs.glare = bloomOn;
+					wwCellBloomSet( bs );
+				}
+				if ( int( taaOn ) != sTaa ) {
+					sTaa = int( taaOn );
+					wwGameTaaSetOn( taaOn );
 				}
 			}
 		}

@@ -234,6 +234,7 @@ struct WwCellLighting
 
 //! the cell view publishes the lighting of the document it just built (replacing that document's last)
 void wwCellLightsPublish( const void * nif, const WwCellLighting & lighting );
+void wwCellLightsRemove( const void * nif );
 const WwCellLighting * wwCellLightsFor( const void * nif );
 //! lane NIFXLIGHT2: moves on each Mesh lights (.nifx) publish for the document (0: the lights as built)
 int wwCellLightsNifxStamp( const void * nif );
