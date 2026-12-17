@@ -502,6 +502,7 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QAbstractSpinBox
 }
 
 QComboBox {
+    combobox-popup: 0;
     background: ${bgCombo};
     border: 1px solid ${borderCombo};
     border-radius: 3px;

@@ -26453,7 +26453,7 @@ void NifSkope::initDockWidgets()
 		auto * cmbChannel = new QComboBox( pop );
 		cmbChannel->addItems( {
 			tr( "Base Color / Diffuse" ), tr( "Normal" ), tr( "Roughness" ), tr( "Metallic" ),
-			tr( "AO" ), tr( "Specular Weight" ), tr( "Emissive" ), tr( "Bent Normal" ),
+			tr( "Ambient Occlusion" ), tr( "Specular Weight" ), tr( "Emissive" ), tr( "Bent Normal" ),
 			tr( "Vertex Color" ), tr( "Alpha / Opacity" ), tr( "Sky Visibility" )
 		} );
 		cmbChannel->setCurrentIndex( QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );

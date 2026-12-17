@@ -50,6 +50,8 @@ public:
             return int(Qt::LeftButton | Qt::MiddleButton);
         if (hint == QStyle::SH_ScrollBar_LeftClickAbsolutePosition)
             return 1;
+        if (hint == QStyle::SH_ComboBox_Popup)
+            return 0;
         return QProxyStyle::styleHint(hint, option, widget, returnData);
     }
 };

@@ -4707,7 +4707,7 @@ void GLView::paintGL()
 				QPainter painter( painterDevice );
 				if ( wwSplitOn && wwShadeMode != 0 ) {
 					static const char * const kFlatNames[11] = {
-						"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "AO",
+						"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "Ambient Occlusion",
 						"SpecWeight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility"
 					};
 					const qreal sx = qreal( wwSplitPos ) * qreal( width() );
