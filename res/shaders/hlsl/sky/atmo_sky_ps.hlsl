@@ -225,16 +225,23 @@ void frag_main()
 		mad( vr.z, viewMatrix[1].z, mad( vr.y, viewMatrix[1].y, vr.x * viewMatrix[1].x ) ),
 		mad( vr.z, viewMatrix[2].z, mad( vr.y, viewMatrix[2].y, vr.x * viewMatrix[2].x ) ) );
 	float3 d = d0 * rsqrt( mad( d0.z, d0.z, mad( d0.y, d0.y, d0.x * d0.x ) ) );	// view to world: the transpose of the rotation
+	// Wave 272d: For rays below the planet horizon (e.g. orbiting above a floating LOD chunk),
+	// extend the physical horizon sky smoothly downward with gentle nadir darkening instead of
+	// sampling the black planet lower hemisphere of atSunView.
+	float muH = -sqrt( max( 0.0, 1.0 - 40449600.0 / max( atCamR * atCamR, 40449600.0 ) ) );
+	float3 dSky = ( d.z < muH + 0.002 ) ? normalize( float3( d.xy, muH + 0.002 ) ) : d;
+	float nadirK = ( d.z < muH ) ? lerp( 1.0, 0.72, clamp( ( muH - d.z ) * 1.5, 0.0, 1.0 ) ) : 1.0;
 	float3 c;
 	if ( atPerPixel > 0.5 ) {
-		c = atSunK * atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, d, atSunW );
+		c = atSunK * atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, dSky, atSunW );
 		if ( atMoonK > 0.0 )
-			c += atMoonK * atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, d, atMoonW );
+			c += atMoonK * atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, dSky, atMoonW );
 	} else {
-		c = atSunK * atLookup( atSunView, _atSunView_sampler, d, atSunW );
+		c = atSunK * atLookup( atSunView, _atSunView_sampler, dSky, atSunW );
 		if ( atMoonK > 0.0 )
-			c += atMoonK * atLookup( atMoonView, _atMoonView_sampler, d, atMoonW );
+			c += atMoonK * atLookup( atMoonView, _atMoonView_sampler, dSky, atMoonW );
 	}
+	c *= nadirK;
 	if ( atFloor.g > 0.0 ) {
 		// the emitting shell at ~90 km seen slant (van Rhijn 1921): brighter toward the horizon, then dimmed by the air
 		// below it (the view ray's transmittance: 0 where the ray meets the ground, so no edge at the horizon)
