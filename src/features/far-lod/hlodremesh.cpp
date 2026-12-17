@@ -10855,7 +10855,6 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		&clusterIsSharedProto, vkScene.get(), &usedVkBent, &bakeSsaaMs, &clusterIsDirect, &bakeToksvigPx, &bakeFrontRej, &bakeMatSsaaPx, &macroClassPx,
 		&bakeVkRtRays, &bakeVkRtHits, &bakeVkRtMs, &bakeMissFb,
 		emitPbrm ? &skyVisPx : nullptr, &avgSkyVis );
-	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 	releaseMaterialTextures( materials, assets );
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
 
@@ -10865,6 +10864,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	int protoActiveGroups = 0, protoTotalInsts = 0, protoStampedInsts = 0;
 	quint64 protoStampedTris = 0;
 	double protoCanonWorldArea = 0.0, protoTotalWorldArea = 0.0;
+	std::vector<quint8> vertIsSharedProto( combined.pos.size(), 0 );
 	if ( protoGroups && !protoGroups->empty() && triSrcClusterIds.size() == combined.idx.size() / 3 ) {
 		const size_t baseNt = combined.idx.size() / 3;
 		std::vector<std::vector<size_t>> clTris( rankedProtoIds.size() );
@@ -10909,8 +10909,11 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					canonLocalIdx.push_back( unsigned( vMap[gv] ) );
 				}
 			}
-			for ( unsigned int gv : canonVerts )
+			for ( unsigned int gv : canonVerts ) {
 				vMap[gv] = -1;
+				if ( gv < vertIsSharedProto.size() )
+					vertIsSharedProto[gv] = 1;
+			}
 
 			const HlodProtoInstance & inst0 = grp.instances[0];
 			const Vector3 p0( inst0.pos[0], inst0.pos[1], inst0.pos[2] );
@@ -10956,6 +10959,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 					combined.tang.push_back( ntV );
 					combined.bitan.push_back( nbV );
 					combined.uv.push_back( combined.uv[gv] ); // Exact shared atlas UV!
+					vertIsSharedProto.push_back( 1 );
 				}
 				for ( unsigned int lIdx : canonLocalIdx )
 					combined.idx.push_back( dstBaseV + lIdx );
@@ -10972,6 +10976,68 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	}
 	const double protoSavedUvPct = ( protoTotalWorldArea > 1.0 )
 		? ( 100.0 * ( 1.0 - protoCanonWorldArea / protoTotalWorldArea ) ) : 0.0;
+
+	// Wave 234: Per-vertex RT-core AO, Sky Visibility, and Baked Spotlight/Light for all shared-UV repeated props
+	// (both canonical instance #0 and stamped instances #1..N-1) at each instance's exact world position!
+	// Zero extra UV atlas space, zero extra draw calls, 24-byte LodhVertex unchanged!
+	std::vector<quint8> protoVertSkyVis( combined.pos.size(), 255 );
+	std::vector<quint8> protoVertEmis( combined.pos.size(), 0 );
+	quint64 protoLitVerts = 0;
+	qint64 protoVertBakeMs = 0;
+	if ( vkScene && !vertIsSharedProto.empty() ) {
+		if ( combined.ao.size() < combined.pos.size() )
+			combined.ao.resize( combined.pos.size(), 1.0f );
+		std::vector<HlodVkTexelIn> pIn;
+		std::vector<size_t> pIdx;
+		pIn.reserve( combined.pos.size() / 2 );
+		pIdx.reserve( combined.pos.size() / 2 );
+		for ( size_t v = 0; v < combined.pos.size(); v++ ) {
+			if ( v >= vertIsSharedProto.size() || !vertIsSharedProto[v] )
+				continue;
+			HlodVkTexelIn tin{};
+			tin.pc[0] = combined.pos[v][0]; tin.pc[1] = combined.pos[v][1]; tin.pc[2] = combined.pos[v][2];
+			tin.wantCl = -1;
+			const Vector3 n = ( v < combined.nrm.size() ) ? combined.nrm[v] : Vector3( 0, 0, 1 );
+			const Vector3 b = ( v < combined.bitan.size() ) ? combined.bitan[v] : Vector3( 1, 0, 0 );
+			const Vector3 t = ( v < combined.tang.size() ) ? combined.tang[v] : Vector3( 0, 1, 0 );
+			tin.nc[0] = n[0]; tin.nc[1] = n[1]; tin.nc[2] = n[2];
+			tin.pxPy = quint32( v & 0xFFFFu ) | ( quint32( ( v >> 16 ) & 0xFFFFu ) << 16 );
+			tin.bren[0] = b[0]; tin.bren[1] = b[1]; tin.bren[2] = b[2];
+			tin.isSharedP = 0; // Evaluate full world AO, Sky Visibility, and all spotlights/lights!
+			tin.tren[0] = t[0]; tin.tren[1] = t[1]; tin.tren[2] = t[2];
+			tin.srcAo = 1.0f;
+			tin.alb[0] = 1.0f; tin.alb[1] = 1.0f; tin.alb[2] = 1.0f; // Pixel shader multiplies by s.base
+			pIn.push_back( tin );
+			pIdx.push_back( v );
+		}
+		if ( !pIn.empty() ) {
+			std::vector<HlodVkLight> vkLights;
+			vkLights.reserve( chunkLights.size() );
+			for ( const HlodBakeLight & L : chunkLights )
+				vkLights.push_back( HlodVkLight{ L.x, L.y, L.z, L.radius, L.r, L.g, L.b, L.intensity, L.dx, L.dy, L.dz, L.cone } );
+			std::vector<HlodVkTexelOut> pOut( pIn.size() );
+			QElapsedTimer tPv;
+			tPv.start();
+			if ( hlodVkBakeBentAoAndLights( vkScene.get(), pIn.data(), int( pIn.size() ),
+				vkLights.empty() ? nullptr : vkLights.data(), int( vkLights.size() ), pOut.data() ) )
+			{
+				protoVertBakeMs = tPv.elapsed();
+				for ( size_t k = 0; k < pIn.size(); k++ ) {
+					const size_t v = pIdx[k];
+					const HlodVkTexelOut & to = pOut[k];
+					combined.ao[v] = qBound( 0.15f, 0.15f + 0.85f * to.aoMacro, 1.0f );
+					protoVertSkyVis[v] = quint8( qBound( 0, int( to.skyVis * 255.0f + 0.5f ), 255 ) );
+					if ( to.litFlag > 0.5f ) {
+						const float lum = qBound( 0.0f, std::max( { to.lightR, to.lightG, to.lightB } ), 4.0f );
+						const quint8 em = quint8( qBound( 0, int( std::sqrt( lum * 0.25f ) * 255.0f + 0.5f ), 255 ) );
+						protoVertEmis[v] = em;
+						if ( em > 2 ) protoLitVerts++;
+					}
+				}
+			}
+		}
+	}
+	vkScene.reset(); // Release GPU BLAS/TLAS/SSBO VRAM immediately before BC7 compression
 
 	// Wave 158: 4-view 1080p screen-space triangle density & overdraw census at actual tier switch distance
 	// (rasterized at 1/4-res 480x270 with exact x16 1080p pixel-area scaling, <15 ms on 4 threads!)
@@ -11373,16 +11439,20 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				if ( macroCls != 3U && hasRmaosTex && ( ( rmaosPx[tidx] >> 8 ) & 0xFFU ) >= 96U )
 					macroCls = 2U;
 			}
-			lv.pad[0] = macroCls;
-			// Wave 229: Also cache per-vertex sky visibility in pad[1] (primary per-pixel source is _bn.dds A)
-			if ( skyVisPx.size() == size_t( atlasW ) * size_t( atlasH ) ) {
+			const bool isProtoV = ( v < vertIsSharedProto.size() && vertIsSharedProto[v] != 0 );
+			lv.pad[0] = std::uint8_t( ( macroCls & 3U ) | ( isProtoV ? 0x04U : 0U ) );
+			// Wave 229 + 234: Per-vertex sky visibility in pad[1] (primary source for repeated props; _v.dds for unique buildings)
+			if ( isProtoV && v < protoVertSkyVis.size() ) {
+				lv.pad[1] = protoVertSkyVis[v];
+			} else if ( skyVisPx.size() == size_t( atlasW ) * size_t( atlasH ) ) {
 				const int tx = qBound( 0, int( u * float( atlasW ) ), atlasW - 1 );
 				const int ty = qBound( 0, int( vc * float( atlasH ) ), atlasH - 1 );
 				lv.pad[1] = skyVisPx[size_t( ty ) * size_t( atlasW ) + size_t( tx )];
 			} else {
 				lv.pad[1] = 255;
 			}
-			lv.pad[2] = 0;
+			// Wave 234: Per-vertex baked light (encodeHdrEmis) in pad[2] for shared-UV repeated props
+			lv.pad[2] = ( isProtoV && v < protoVertEmis.size() ) ? protoVertEmis[v] : 0U;
 		}
 		if ( nv > 0 ) {
 			for ( int k = 0; k < 3; k++ ) {
@@ -11547,9 +11617,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		*reportOut += QString( " dropped_cap(arch=%1 rock=%2 prop=%3)" )
 			.arg( droppedCap[0] ).arg( droppedCap[1] ).arg( droppedCap[2] );
 		if ( emitPbrm )
-			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2) w229_skyvis(avg_sky=%3 v=%4x%5)" )
+			*reportOut += QString( " pbrm(rmaos=1 emis=%1 valid=%2) w229_skyvis(avg_sky=%3 v=%4x%5) w234_proto_vlight(lit_verts=%6 ms=%7)" )
 				.arg( hasEmis ? 1 : 0 ).arg( pbrmValid ? 1 : 0 )
-				.arg( double( avgSkyVis ), 0, 'f', 3 ).arg( skyVisW ).arg( skyVisH );
+				.arg( double( avgSkyVis ), 0, 'f', 3 ).arg( skyVisW ).arg( skyVisH )
+				.arg( protoLitVerts ).arg( protoVertBakeMs );
 		if ( w121Probe ) {
 			auto trip = [&]( const quint64 * v ) { return QString( "%1/%2/%3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
 			*reportOut += QString( " w121_probe(open=%1 tris(a/r/p)=%2 est25=%3 est50=%4 est100=%5 regions=%6/%7/%8 dev_only(est25=%9 est50=%10 est100=%11 regions=%12/%13/%14) %15ms)" )

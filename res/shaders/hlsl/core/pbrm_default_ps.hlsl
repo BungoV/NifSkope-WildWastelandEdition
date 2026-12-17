@@ -595,7 +595,8 @@ void frag_main()
 			+ pbrTintColors[1] * masks.g + pbrTintColors[2] * masks.b + pbrTintColors[3] * masks.a );
 		base *= tintMix;
 	}
-	base *= C.rgb;
+	if ( !hasHlodSkyVisMap )
+		base *= C.rgb;
 
 	float4 color = float4( base, 1.0 );
 	if ( pbrComposition >= 0 && ( r4Red & 16 ) == 0 ) {
@@ -655,7 +656,9 @@ void frag_main()
 		useBentNormal = true;
 	}
 	if ( hasHlodSkyVisMap ) {
-		wwFarSkyVis = clamp( HlodSkyVisMap.Sample( _HlodSkyVisMap_sampler, offset ).r, 0.0, 1.0 );
+		float hlodIsUnique = clamp( C.a, 0.0, 1.0 );
+		float texSkyVis = clamp( HlodSkyVisMap.Sample( _HlodSkyVisMap_sampler, offset ).r, 0.0, 1.0 );
+		wwFarSkyVis = lerp( clamp( C.g, 0.0, 1.0 ), texSkyVis, hlodIsUnique );
 	}
 #ifdef WW_CELLLIGHTS
 	if ( cellOn && cellProbe == 20 && ( or( cellAoEarly == 1, cellAoEarly == 4 ) ) ) {	// lane PERF1: the obscurance pass reads the normal and depth only
@@ -675,6 +678,7 @@ void frag_main()
 		if ( hasFeature( F_ROUGHNESS ) ) s.rough = rm.r;
 		if ( hasFeature( F_METALLIC ) )  s.metal = rm.g;
 		if ( hasFeature( F_AO ) )        s.ao    = rm.b;
+		if ( hasHlodSkyVisMap )          s.ao    = lerp( s.ao * clamp( C.r, 0.0, 1.0 ), s.ao, clamp( C.a, 0.0, 1.0 ) );
 		// bit 7: v6 the specular weight map, v4/v5 the dielectric F0 (clamped 0.16);
 		// the reader clears it when alpha carries porosity
 		if ( hasFeature( F_F0 ) ) {
@@ -983,6 +987,13 @@ void frag_main()
 		}
 		pbrEmitLin = ecol * emask * pbrEmissiveIntensity * ( ( r4Red & 8 ) != 0 ? 100.0 : 1.0 );
 		color.rgb += pbrEmitLin;
+	}
+	if ( hasHlodSkyVisMap ) {
+		float hlodIsProto = 1.0 - clamp( C.a, 0.0, 1.0 );
+		float vEmLin = 4.0 * C.b * C.b;
+		float3 vEmit = hlodIsProto * vEmLin * max( s.base, float3( 0.18, 0.18, 0.18 ) );
+		pbrEmitLin += vEmit;
+		color.rgb += vEmit;
 	}
 
 #ifdef WW_CELLLIGHTS

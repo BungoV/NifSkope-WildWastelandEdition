@@ -526,6 +526,9 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			float tx = 0.0f, ty = 1.0f, tz = 0.0f, bx = 1.0f, by = 0.0f, bz = 0.0f;
 			lodhUnpackTangentRoll( nx, ny, nz, lv.tang, tx, ty, tz, bx, by, bz );
 			const float ao = float( lv.ao ) * ( 1.0f / 255.0f );
+			const float skyV = float( lv.pad[1] ) * ( 1.0f / 255.0f );
+			const float emV = float( lv.pad[2] ) * ( 1.0f / 255.0f );
+			const bool isProto = ( lv.pad[0] & 0x04u ) != 0u;
 
 			cm->verts[v] = pos;
 			cm->norms[v] = Vector3( nx, ny, nz );
@@ -533,7 +536,8 @@ bool nifCreateLodhScene( NifModel * nif, const QString & filePath, QString * err
 			cm->bitangents[v] = Vector3( bx, by, bz );
 			cm->coords[v] = Vector2( float( lv.uv[0] ) * ( 1.0f / 65535.0f ),
 				float( lv.uv[1] ) * ( 1.0f / 65535.0f ) );
-			cm->colors[v] = Color4( ao, ao, ao, 1.0f );
+			// Wave 234: Pack per-vertex (AO, SkyVis, BakedLight, isUniqueBuilding) into C.rgba for .lodh shader
+			cm->colors[v] = Color4( ao, skyV, emV, isProto ? 0.0f : 1.0f );
 		}
 
 		const QString shapeName = ( grp.xespKey != 0u )
