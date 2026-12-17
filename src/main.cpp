@@ -612,6 +612,14 @@ int main( int argc, char * argv[] )
 		qInstallMessageHandler( NifSkope::MessageOutput );
 
 		ProximityScrollBarController::install( a );
+		// Wave 215: Disable Windows menu/combo/tooltip fade & slide effects (QAlphaWidget)
+		// which conflict with WA_TranslucentBackground rounded popups and can leave a QMenu
+		// invisible on first click while QMenuBar stays in :pressed state.
+		QApplication::setEffectEnabled( Qt::UI_AnimateMenu, false );
+		QApplication::setEffectEnabled( Qt::UI_FadeMenu, false );
+		QApplication::setEffectEnabled( Qt::UI_AnimateCombo, false );
+		QApplication::setEffectEnabled( Qt::UI_AnimateTooltip, false );
+		QApplication::setEffectEnabled( Qt::UI_FadeTooltip, false );
 
 		// Register types
 		qRegisterMetaType<NifValue>( "NifValue" );

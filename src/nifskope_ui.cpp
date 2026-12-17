@@ -31715,6 +31715,7 @@ void NifSkope::buildCustomTitleBar()
 										bridge->show();
 										bridge->raise();
 									}
+									menu->update();
 								}
 							}
 							return false;
@@ -32191,10 +32192,12 @@ void NifSkope::showEvent( QShowEvent * e )
 									const int btnBot = btnTop + btn->height();
 									const bool opensUp = ( menu->y() + menu->height() <= btnTop + 6 );
 									if ( opensUp ) {
-										menu->setProperty( "barMenu", false );
-										menu->setProperty( "barMenuUp", true );
-										menu->style()->unpolish( menu );
-										menu->style()->polish( menu );
+										if ( menu->property( "barMenu" ).toBool() || !menu->property( "barMenuUp" ).toBool() ) {
+											menu->setProperty( "barMenu", false );
+											menu->setProperty( "barMenuUp", true );
+											menu->style()->unpolish( menu );
+											menu->style()->polish( menu );
+										}
 										const QPoint want( btnTL.x(), btnTop - menu->height() + 1 );
 										if ( menu->pos() != want ) menu->move( want );
 										btn->setProperty( "menuOpen", false );
@@ -32205,11 +32208,14 @@ void NifSkope::showEvent( QShowEvent * e )
 										bridge->setGeometry( 1, menu->height() - 1, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
 										bridge->show();
 										bridge->raise();
+										menu->update();
 									} else {
-										menu->setProperty( "barMenuUp", false );
-										menu->setProperty( "barMenu", true );
-										menu->style()->unpolish( menu );
-										menu->style()->polish( menu );
+										if ( menu->property( "barMenuUp" ).toBool() || !menu->property( "barMenu" ).toBool() ) {
+											menu->setProperty( "barMenuUp", false );
+											menu->setProperty( "barMenu", true );
+											menu->style()->unpolish( menu );
+											menu->style()->polish( menu );
+										}
 										const QPoint want( btnTL.x(), btnBot - 1 );
 										if ( menu->pos() != want ) menu->move( want );
 										btn->setProperty( "menuOpenUp", false );
@@ -32220,6 +32226,7 @@ void NifSkope::showEvent( QShowEvent * e )
 										bridge->setGeometry( 1, 0, qMax( 1, qMin( btn->width(), menu->width() ) - 2 ), 1 );
 										bridge->show();
 										bridge->raise();
+										menu->update();
 									}
 								}
 							}
