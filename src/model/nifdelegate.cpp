@@ -607,6 +607,8 @@ public:
 		}
 		painter->setFont( opt.font );
 
+		painter->save();
+		painter->setClipRect( opt.rect, Qt::IntersectClip );
 		if ( !icon.isNull() )
 			icon.paint( painter, dRect );
 		else if ( !deco.isEmpty() )
@@ -616,6 +618,7 @@ public:
 			drawDisplay( painter, opt, tRect, text );
 			drawFocus( painter, opt, tRect );
 		}
+		painter->restore();
 
 		// grey decoded suffix for flag fields ("14 — Hidden, Shadow")
 		if ( index.column() == NifModel::ValueCol && !text.isEmpty() ) {

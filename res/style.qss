@@ -367,11 +367,19 @@ QTreeView, QTreeWidget, QTableView, QTableWidget {
 QTreeView:hover, QTreeWidget:hover, QTableView:hover, QTableWidget:hover {
     border-color: ${borderHover};
 }
-QTreeView::item:hover:!selected, QTreeWidget::item:hover:!selected, QTableView::item:hover:!selected {
+QTreeView::item:hover:!selected, QTreeView::branch:hover:!selected,
+QTreeWidget::item:hover:!selected, QTreeWidget::branch:hover:!selected,
+QTableView::item:hover:!selected {
     background: ${bgTabHover};
 }
-QTreeView::item:selected, QTreeView::branch:selected, QTreeWidget::item:selected, QTreeWidget::branch:selected {
-    background: ${bgActive};
+QTreeView::item:selected, QTreeView::branch:selected,
+QTreeWidget::item:selected, QTreeWidget::branch:selected {
+    background: ${selBgActive};
+    color: #ffffff;
+}
+QTreeView::item:selected:!active, QTreeView::branch:selected:!active,
+QTreeWidget::item:selected:!active, QTreeWidget::branch:selected:!active {
+    background: ${selBgInactive};
     color: #ffffff;
 }
 QListView, QListWidget {

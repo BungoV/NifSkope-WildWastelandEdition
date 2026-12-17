@@ -875,9 +875,11 @@ QString wwSkinColor( const char * name )
 QString wwSelectionTreeQss()
 {
 	return QStringLiteral(
-		"QTreeWidget::item:selected, QTreeView::item:selected, QListWidget::item:selected"
-		" { background: %1; color: %2; }"
-		"QTreeWidget::item:selected:!active, QTreeView::item:selected:!active,"
+		"QTreeWidget::item:selected, QTreeWidget::branch:selected,"
+		" QTreeView::item:selected, QTreeView::branch:selected,"
+		" QListWidget::item:selected { background: %1; color: %2; }"
+		"QTreeWidget::item:selected:!active, QTreeWidget::branch:selected:!active,"
+		" QTreeView::item:selected:!active, QTreeView::branch:selected:!active,"
 		" QListWidget::item:selected:!active { background: %3; color: %4; }" )
 		.arg( wwSkinColor( "selBgActive" ), wwSkinColor( "selTextActive" ),
 			  wwSkinColor( "selBgInactive" ), wwSkinColor( "selTextInactive" ) );
