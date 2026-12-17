@@ -444,6 +444,16 @@ SettingsRender::SettingsRender( QWidget * parent ) :
 	color( "Highlight", ui->colorHighlight, ui->highlight, QColor( 255, 255, 0 ) );
 	color( "Grid", ui->colorGrid, ui->gridColor, QColor( 100, 100, 100 ) );
 
+	// Each ColorLineEdit lays out its own title, so the four swatch bars started
+	// wherever their own title ended. One shared title width per column lines
+	// them up (Background/Highlight on the left, Wireframe/Grid on the right).
+	for ( auto pair : { std::pair{ ui->background, ui->highlight }, std::pair{ ui->wireframe, ui->gridColor } } ) {
+		const int w = std::max( pair.first->titleLabel()->sizeHint().width(),
+		                        pair.second->titleLabel()->sizeHint().width() );
+		pair.first->titleLabel()->setFixedWidth( w );
+		pair.second->titleLabel()->setFixedWidth( w );
+	}
+
 
 	auto alphaSlider = [this]( ColorWheel * c, ColorLineEdit * e, QHBoxLayout * l, float a = 1.0f ) {
 		auto alpha = new AlphaSlider( Qt::Vertical );

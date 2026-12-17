@@ -146,6 +146,8 @@ public:
 
 	void setWheel( ColorWheel *, const QString & = "" );
 	void setTitle( const QString & );
+	//! Title label, so a form can give sibling rows one label width (each row is its own layout).
+	QLabel * titleLabel() const { return title; }
 	void setColor( const QColor & );
 
 signals:
