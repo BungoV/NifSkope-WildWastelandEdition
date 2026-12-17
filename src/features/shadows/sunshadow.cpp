@@ -1141,6 +1141,18 @@ static void sunShadowPassImpl( Scene * scene )
 		s.slopeBias = kSlopeBias;
 		s.unitBias = kUnitBias;
 	}
+	// Wave 244: For aerial HLOD/world chunks (bounds radius > 8000 u), expand CSM reach so cascades
+	// cover the chunk from an aerial camera distance instead of terminating in mid-air before the ground.
+	if ( scene && !red( "noextreach" ) ) {
+		const float sr = scene->bounds().radius;
+		if ( sr > 8000.0f ) {
+			const double wantD = std::clamp( double( sr ) * 2.5, s.D, 160000.0 );
+			if ( wantD > s.D ) {
+				s.D = wantD;
+				s.lightBack = std::max( s.lightBack, wantD * 0.75 );
+			}
+		}
+	}
 	s.offStable = !presetOn && offStableNow();
 	if ( s.offStable ) {
 		s.slopeBias = WwCsmFit::kOffSlope;	// lane SHADOWSHIMMER2 (CSMOFFBIAS)

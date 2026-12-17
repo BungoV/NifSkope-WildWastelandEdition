@@ -4657,6 +4657,7 @@ void GLView::paintGL()
 						wwCellLightsPublish( scene->nifModel, L );
 						wwSetSceneMode( WwSceneLookdev );
 						wwCellLightsSetOn( true );
+						wwCellSsrSetOn( true );
 						wwCellImageSpaceSetOn( true );
 						wwPhysSetMaster( 1 );
 					}

@@ -302,13 +302,13 @@ protected:
 		if ( !m_forwardingWheel ) {
 			if ( auto * area = findChild<QScrollArea *>() ) {
 				if ( area->isVisible() ) {
-					const QPointF localPos = area->mapFromGlobal( event->globalPosition() );
-					QWheelEvent forwarded( localPos, event->globalPosition(), event->pixelDelta(),
-						event->angleDelta(), event->buttons(), event->modifiers(),
-						event->phase(), event->inverted(), event->source() );
-					m_forwardingWheel = true;
-					QApplication::sendEvent( area, &forwarded );
-					m_forwardingWheel = false;
+					if ( auto * vbar = area->verticalScrollBar() ) {
+						const int py = event->pixelDelta().y();
+						const int ay = event->angleDelta().y();
+						const int step = ( py != 0 ) ? py : ( ( ay * vbar->singleStep() * 3 ) / 120 );
+						if ( step != 0 )
+							vbar->setValue( vbar->value() - step );
+					}
 					event->accept();
 					return;
 				}

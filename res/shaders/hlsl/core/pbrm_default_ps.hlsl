@@ -781,14 +781,20 @@ void frag_main()
 	// Linear throughout. The sun's irradiance is the uploaded diffuse color x PI, so a white Lambert surface
 	// facing a sun of 1 reads 1; D.rgb is sqrt(diffuse), so read the uniform rather than square a sqrt.
 	float3 sunE = lightSourceDiffuse[0].rgb * M_PI * ( sceneMode >= 1 ? studioSun : 1.0 );
-#ifdef WW_CELLLIGHTS
-	// Wave 243A: In exterior Cell View (Pure-Vulkan / .lodh), match farcards_view_ps.hlsl by reading
-	// cellDirColor (which carries physical-sky irradiance * cellSunScale) directly.
-	if ( cellOn && !cellInterior && cellHasDir )
-		sunE = max( cellDirColor, (float3)( 0.0 ) ) * M_PI;
-#endif
 	float3 dDiff, dSpec;
-	directLight( s, normalize( LightDir ), V, ms, dDiff, dSpec );
+#ifdef WW_CELLLIGHTS
+	if ( cellOn && !cellInterior && cellHasDir ) {
+		sunE = max( cellDirColor, (float3)( 0.0 ) ) * M_PI;
+		Surface swSun = s;
+		swSun.N = cellWorldDir( s.N );
+		float3 VwSun = cellWorldDir( V );
+		float3 LwSun = normalize( cellDirTo );
+		directLight( swSun, LwSun, VwSun, ms, dDiff, dSpec );
+	} else
+#endif
+	{
+		directLight( s, normalize( LightDir ), V, ms, dDiff, dSpec );
+	}
 	float3 outDiff = dDiff * sunE;
 	float3 outSpec = dSpec * sunE;
 #ifdef WW_SUNSHADOW
