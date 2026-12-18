@@ -325,7 +325,12 @@ float wwPhysExposure( const float * h, float adapted )
 	 * the weight rises from 1 to 10 klux (dusk, night and interiors: the reflected meter alone). Red
 	 * WW_PHYSUNITS_INCIDENT_RED=1 (live): the reflected meter alone. */
 	wwphys::CameraIn in;
-	in.la = adapted;
+	// On unmetered cold-start frames (!s.frameMeter.isValid()), seed La from physical incident lux
+	// (18% grey reflectance) instead of cellimagespace's placeholder 0.25 cd/m2, so dawn/noon/golden-hour
+	// never flash blown-out white on startup or time-of-day jumps.
+	const bool haveMeter = s.frameMeter.isValid() && adapted >= 0.0f;
+	in.la = haveMeter ? adapted
+		: ( ( s.outdoor && s.luxLevel > 10.0f ) ? ( s.luxLevel * 0.18f / wwphys::kPi ) : 0.25f );
 	in.hasKey = h != nullptr;
 	in.key = h ? h[8] : 0.18f;
 	in.day = s.outdoor && s.dayW > 0.0f;

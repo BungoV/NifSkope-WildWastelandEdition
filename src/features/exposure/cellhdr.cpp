@@ -1810,7 +1810,7 @@ void wwCellHdrEnd( Scene * scene )
 		float exposure = 1.0f;
 		if ( wwPhysSkyOn() ) {
 			wwPhysNoteOutdoor( !L || !L->interior );
-			exposure = wwPhysExposure( hdr, adapted >= 0.0f ? adapted : 0.25f );
+			exposure = wwPhysExposure( hdr, adapted );
 		} else if ( hdr && adapted >= 0.0f )
 			exposure = wwCellExposure( hdr, adapted );
 		t.job.wbExposure[3] = exposure * wwSceneExposureScale();

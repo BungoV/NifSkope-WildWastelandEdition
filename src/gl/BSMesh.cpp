@@ -238,8 +238,8 @@ void BSMesh::drawSelection() const
 			}
 			Shape::drawWireframe( FloatVector4( 0.125f ).blendValues( scene->wireframeColor, 0x07 ) );
 			glDepthFunc( GL_LEQUAL );
-		} else {
-			// General wireframe
+		} else if ( !scene->objSelActive ) {
+			// General wireframe (suppressed in Object Mode where drawObjectOutlines renders the silhouette outline)
 			Shape::drawWireframe( scene->wireframeColor );
 		}
 

@@ -1215,7 +1215,7 @@ void BSShape::drawSelection() const
 		}
 
 		// General wireframe
-		if ( blk == iBlock && idx != iData && p != "Vertex Data" && p != "Vertices" && n != "Triangles" )
+		if ( !scene->objSelActive && blk == iBlock && idx != iData && p != "Vertex Data" && p != "Vertices" && n != "Triangles" )
 			Shape::drawWireframe( scene->wireframeColor );
 	}
 
