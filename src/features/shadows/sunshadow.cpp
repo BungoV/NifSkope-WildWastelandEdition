@@ -1248,18 +1248,23 @@ static void sunShadowPassImpl( Scene * scene )
 			double D = -1.0;
 			float clip[kCascades][16] = {};
 			bool bothFaces = false, decalsPass = false, noBias = false;
+			bool hasSkinned = false;
+			float animTime = -1.0f;
 			std::uint64_t gen = 0;
 			quint64 impGen = 0;
 			bool valid = false;
 		} sCsmNativeCache;
+		static std::uint64_t sSkinnedCsmGen = 0x51100000ull;
 		const std::uintptr_t csmKey = reinterpret_cast<std::uintptr_t>( &s.tex );
 		const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
 		const int nNodes = int( scene->nodes.list().size() );
 		const int nShapes = int( scene->shapes.size() );
+		const bool skinAnimDirty = sCsmNativeCache.hasSkinned
+			&& ( scene->animate || sCsmNativeCache.animTime != scene->time );
 		bool clipsSame = ( sCsmNativeCache.nC == nC );
 		for ( int i = 0; i < nC && clipsSame; i++ )
 			clipsSame = ( std::memcmp( sCsmNativeCache.clip[i], s.c[i].clipFromView, sizeof( float ) * 16 ) == 0 );
-		if ( sCsmNativeCache.valid && s.valid && sCsmNativeCache.doc == scene->nifModel
+		if ( !skinAnimDirty && sCsmNativeCache.valid && s.valid && sCsmNativeCache.doc == scene->nifModel
 			&& sCsmNativeCache.nNodes == nNodes && sCsmNativeCache.nShapes == nShapes
 			&& sCsmNativeCache.map == s.map && sCsmNativeCache.D == s.D
 			&& sCsmNativeCache.bothFaces == bothFaces && sCsmNativeCache.decalsPass == decalsPass
@@ -1269,6 +1274,10 @@ static void sunShadowPassImpl( Scene * scene )
 			s.last = QStringLiteral( "native-vk-cached" );
 			return;
 		}
+
+		const bool nativeSkinOn = scene->hasOption( Scene::DoSkinning );
+		bool anySkinned = false;
+		std::vector<std::unique_ptr<std::vector<Vector3>>> skinnedBufs;
 
 		for ( Node * node : scene->nodes.list() ) {
 			const Shape * sh = dynamic_cast<const Shape *>( node );
@@ -1320,8 +1329,18 @@ static void sunShadowPassImpl( Scene * scene )
 				continue;
 			WwVkPresent::CsmMesh m;
 			m.key = reinterpret_cast<std::uintptr_t>( sh );
-			m.gen = sh->wwDataGen + 1u;
-			m.pos = &( sh->verts.constData()[0][0] );
+			if ( nativeSkinOn && sh->wwGpuSkinned() ) {
+				anySkinned = true;
+				auto buf = std::make_unique<std::vector<Vector3>>( size_t( sh->verts.size() ) );
+				for ( qsizetype v = 0; v < sh->verts.size(); v++ )
+					( *buf )[size_t( v )] = sh->skinVertex( int( v ), sh->verts.at( v ) );
+				m.pos = &( buf->front()[0] );
+				m.gen = ++sSkinnedCsmGen;
+				skinnedBufs.push_back( std::move( buf ) );
+			} else {
+				m.gen = sh->wwDataGen + 1u;
+				m.pos = &( sh->verts.constData()[0][0] );
+			}
 			m.verts = std::uint32_t( sh->verts.size() );
 			if ( hasIdx32 ) {
 				m.idx32 = reinterpret_cast<const std::uint32_t *>( sh->indices32.constData() );
@@ -1434,6 +1453,8 @@ static void sunShadowPassImpl( Scene * scene )
 			sCsmNativeCache.bothFaces = bothFaces;
 			sCsmNativeCache.decalsPass = decalsPass;
 			sCsmNativeCache.noBias = noBias;
+			sCsmNativeCache.hasSkinned = anySkinned;
+			sCsmNativeCache.animTime = scene->time;
 			sCsmNativeCache.gen = cacheGen;
 			sCsmNativeCache.impGen = impGen;
 			sCsmNativeCache.valid = true;
