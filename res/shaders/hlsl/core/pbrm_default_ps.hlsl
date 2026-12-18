@@ -190,6 +190,7 @@ cbuffer LooseUniforms : register(b31, space0)
 	float2 uvOffset;
 	float wwSplitX;			// Wave 163B: > 0 -> pixels with gl_FragCoord.x < wwSplitX show unlit flat channel (1e9 = full Flat)
 	int wwFlatChannel;		// Wave 163B: 0=Albedo, 1=Normal, 2=Rough, 3=Metal, 4=AO, 5=SpecW, 6=Emissive, 7=BentN, 8=VCol, 9=Alpha
+	int pbrV7Swizzle;		// Wave 277r: bit 16 = v7 packed-input swizzle active; 4-bit nibbles (slot<<2|chan) for rough/metal/ao/specW
 };
 #include "../air/lookdev_fog.hlsli"
 #ifdef WW_SUNSHADOW
@@ -567,8 +568,10 @@ void frag_main()
 	// --- base color / opacity ---
 	float3 base = pbrBaseColor;
 	float op = pbrOpacity;
+	float4 bcRaw = float4( 1.0, 1.0, 1.0, 1.0 );
 	if ( hasFeature( F_BASECOLOR ) ) {
 		float4 bc = BaseMap.Sample( _BaseMap_sampler, offset );
+		bcRaw = bc;
 		// decoded as sRGB whatever the DXGI tag says: an sRGB-tagged
 		// texture arrives decoded by GL, an UNORM one is decoded here
 		base = ( baseIsSrgbTex ? bc.rgb : srgbToLinear( bc.rgb ) ) * pbrBaseColor;
@@ -686,7 +689,21 @@ void frag_main()
 	s.ao = pbrAo;
 	s.weight = pbrSpecWeight;
 	float f0ior = pbrF0;
-	if ( hasFeature( F_RMAOS ) ) {
+	if ( ( pbrV7Swizzle & 0x10000 ) != 0 ) {
+		float4 rmV7 = hasFeature( F_RMAOS ) ? RmaosMap.Sample( _RmaosMap_sampler, offset ) : float4( 0.5, 0.0, 1.0, 1.0 );
+		int cR = ( pbrV7Swizzle >> 0 ) & 15;
+		int cM = ( pbrV7Swizzle >> 4 ) & 15;
+		int cA = ( pbrV7Swizzle >> 8 ) & 15;
+		int cW = ( pbrV7Swizzle >> 12 ) & 15;
+		float4 tR = ( ( cR >> 2 ) == 1 ) ? bcRaw : ( ( ( cR >> 2 ) == 2 ) ? nm : rmV7 );
+		float4 tM = ( ( cM >> 2 ) == 1 ) ? bcRaw : ( ( ( cM >> 2 ) == 2 ) ? nm : rmV7 );
+		float4 tA = ( ( cA >> 2 ) == 1 ) ? bcRaw : ( ( ( cA >> 2 ) == 2 ) ? nm : rmV7 );
+		float4 tW = ( ( cW >> 2 ) == 1 ) ? bcRaw : ( ( ( cW >> 2 ) == 2 ) ? nm : rmV7 );
+		if ( hasFeature( F_ROUGHNESS ) ) s.rough  = ( ( cR & 3 ) == 0 ) ? tR.r : ( ( ( cR & 3 ) == 1 ) ? tR.g : ( ( ( cR & 3 ) == 2 ) ? tR.b : tR.a ) );
+		if ( hasFeature( F_METALLIC ) )  s.metal  = ( ( cM & 3 ) == 0 ) ? tM.r : ( ( ( cM & 3 ) == 1 ) ? tM.g : ( ( ( cM & 3 ) == 2 ) ? tM.b : tM.a ) );
+		if ( hasFeature( F_AO ) )        s.ao     = ( ( cA & 3 ) == 0 ) ? tA.r : ( ( ( cA & 3 ) == 1 ) ? tA.g : ( ( ( cA & 3 ) == 2 ) ? tA.b : tA.a ) );
+		if ( hasFeature( F_F0 ) )        s.weight = ( ( cW & 3 ) == 0 ) ? tW.r : ( ( ( cW & 3 ) == 1 ) ? tW.g : ( ( ( cW & 3 ) == 2 ) ? tW.b : tW.a ) );
+	} else if ( hasFeature( F_RMAOS ) ) {
 		float4 rm = RmaosMap.Sample( _RmaosMap_sampler, offset );
 		if ( hasFeature( F_ROUGHNESS ) ) s.rough = rm.r;
 		if ( hasFeature( F_METALLIC ) )  s.metal = rm.g;

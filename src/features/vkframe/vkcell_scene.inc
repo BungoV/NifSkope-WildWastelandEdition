@@ -312,6 +312,7 @@ struct CellPsOff
 
 	// PBRM uniforms (twins 5, 6)
 	CellLooseSlot pbrFeatures;
+	CellLooseSlot pbrV7Swizzle;
 	CellLooseSlot pbrSpecV6;
 	CellLooseSlot pbrSpecWeight;
 	CellLooseSlot pbrF0;
@@ -567,6 +568,7 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.ps.alpha = psS( "alpha" );
 
 		lay.ps.pbrFeatures = psS( "pbrFeatures" );
+		lay.ps.pbrV7Swizzle = psS( "pbrV7Swizzle" );
 		lay.ps.pbrSpecV6 = psS( "pbrSpecV6" );
 		lay.ps.pbrSpecWeight = psS( "pbrSpecWeight" );
 		lay.ps.pbrF0 = psS( "pbrF0" );
@@ -1626,6 +1628,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 		if ( mat.matKind == 1u && sp ) {
 			const PbrmMaterial & m = sp->pbrm;
 			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
+			putInt( psBuf, P.pbrV7Swizzle, std::int32_t( m.v7Swizzle ) );
 			putFloat( psBuf, P.pbrOpacity, m.opacity );
 			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
 			putBool( psBuf, P.hasModelSpaceNormals, mat.hasModelSpaceNormals );
@@ -1687,6 +1690,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 		if ( mat.matKind == 1u && sp ) {
 			const PbrmMaterial & m = sp->pbrm;
 			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
+			putInt( psBuf, P.pbrV7Swizzle, std::int32_t( m.v7Swizzle ) );
 			putBool( psBuf, P.pbrSpecV6, true );
 			putFloat( psBuf, P.pbrSpecWeight, m.specularWeight );
 			putFloat( psBuf, P.pbrF0, std::min( pbrmIorF0( m.specularIor ), 1.0f ) );
@@ -1955,6 +1959,7 @@ void emitCellGroundPlane( Scene * scene, const WwVkCellFrameGlobals & fg, CellPa
 	putVec4( scratch.vsBuf, GV.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
 	putVec4( scratch.psBuf, GP.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
 	putInt( scratch.psBuf, GP.pbrFeatures, 0 );
+	putInt( scratch.psBuf, GP.pbrV7Swizzle, 0 );
 	putFloat( scratch.psBuf, GP.pbrOpacity, 1.0f );
 	putFloat( scratch.psBuf, GP.pbrNormalStrength, 1.0f );
 	putInt( scratch.psBuf, GP.pbrComposition, 0 );

@@ -21,6 +21,8 @@ static bool pbrmProvides( const QString & name, int version )
 		return version <= 1;
 	if ( name == QLatin1String( "standard.openPbrNames" ) )	// PBRM v7: every key below is read under its OpenPBR name (keymap7/map.tsv)
 		return version <= 1;
+	if ( name == QLatin1String( "standard.openPbrInputs" ) )	// PBRM v7: packed inputs/textures array
+		return version <= 1;
 	return false;
 }
 
@@ -160,8 +162,8 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 	};
 
 	m.envelopeVersion = int( le32( 4 ) );
-	// PBRM v7 names ride the v6 envelope; v4/v5 files are migrated by pbrm.exe before they reach us.
-	if ( m.envelopeVersion != 6 ) {
+	// PBRM v6 and v7 envelopes are both supported; v4/v5 files are migrated by pbrm.exe before they reach us.
+	if ( m.envelopeVersion != 6 && m.envelopeVersion != 7 ) {
 		m.error = QStringLiteral( "unsupported envelope version %1" ).arg( m.envelopeVersion );
 		return m;
 	}
@@ -250,6 +252,146 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 				m.diagnostics.append( QStringLiteral( "hlodSkyVisPath: unusable texture path \"%1\"" ).arg( p ) );
 			}
 		}
+	}
+
+	// Wave 277r: PBRM v7 packed-inputs schema ("inputs" object + "textures" array)
+	if ( m.envelopeVersion == 7 && root.value( QStringLiteral( "inputs" ) ).isObject() ) {
+		const QJsonObject inputs = root.value( QStringLiteral( "inputs" ) ).toObject();
+		const QJsonArray textures = root.value( QStringLiteral( "textures" ) ).toArray();
+		auto texPathAt = [&textures]( int idx ) -> QString {
+			if ( idx < 0 || idx >= textures.size() ) return QString();
+			return textures.at( idx ).toString().trimmed();
+		};
+		auto makeV7Slot = [&]( const QString & rawPath ) -> PbrmMaterial::Slot {
+			PbrmMaterial::Slot s;
+			if ( rawPath.isEmpty() ) return s;
+			s.enabled = true;
+			s.path = rawPath;
+			s.pathValid = pbrmNormalisePath( rawPath, s.lookupPath );
+			if ( !s.pathValid )
+				m.diagnostics.append( QStringLiteral( "v7 texture: unusable path \"%1\"" ).arg( rawPath ) );
+			return s;
+		};
+		auto swizzleChan = []( const QString & sw ) -> int {
+			const QString s = sw.trimmed().toLower();
+			if ( s.startsWith( QLatin1Char( 'g' ) ) ) return 1;
+			if ( s.startsWith( QLatin1Char( 'b' ) ) ) return 2;
+			if ( s.startsWith( QLatin1Char( 'a' ) ) ) return 3;
+			return 0;
+		};
+		auto inputTexIdx = [&inputs]( const char * key, QString * outSwizzle = nullptr ) -> int {
+			const QJsonValue v = inputs.value( QLatin1StringView( key ) );
+			if ( !v.isObject() ) return -1;
+			const QJsonObject o = v.toObject();
+			if ( outSwizzle )
+				*outSwizzle = o.value( QStringLiteral( "swizzle" ) ).toString();
+			const QJsonValue tv = o.value( QStringLiteral( "tex" ) );
+			return tv.isDouble() ? tv.toInt( -1 ) : -1;
+		};
+
+		int baseIdx = inputTexIdx( "base_color" );
+		int normIdx = inputTexIdx( "geometry_normal" );
+		int emisIdx = inputTexIdx( "emission_color" );
+		if ( baseIdx >= 0 ) m.baseColor = makeV7Slot( texPathAt( baseIdx ) );
+		if ( normIdx >= 0 ) m.normal = makeV7Slot( texPathAt( normIdx ) );
+		if ( emisIdx >= 0 ) m.emissive = makeV7Slot( texPathAt( emisIdx ) );
+
+		// Find optional 3rd texture index for RMAOS if any scalar input uses a texture other than baseIdx/normIdx
+		int rmaosIdx = -1;
+		const char * scalarKeys[4] = { "specular_roughness", "base_metalness", "ambient_occlusion", "specular_weight" };
+		for ( const char * k : scalarKeys ) {
+			const int ti = inputTexIdx( k );
+			if ( ti >= 0 && ti != baseIdx && ti != normIdx ) {
+				rmaosIdx = ti;
+				break;
+			}
+		}
+		if ( rmaosIdx >= 0 ) m.rmaos = makeV7Slot( texPathAt( rmaosIdx ) );
+
+		auto slotForTex = [baseIdx, normIdx, rmaosIdx]( int ti ) -> int {
+			if ( ti == baseIdx && baseIdx >= 0 ) return 1;
+			if ( ti == normIdx && normIdx >= 0 ) return 2;
+			if ( ti == rmaosIdx && rmaosIdx >= 0 ) return 0;
+			return -1;
+		};
+
+		quint32 f = 0;
+		if ( m.baseColor.enabled && m.baseColor.pathValid ) {
+			f |= PbrmMaterial::BaseColorTexture;
+			m.overrideColor = false;
+		} else {
+			m.overrideColor = true;
+		}
+		if ( m.normal.enabled && m.normal.pathValid ) {
+			f |= PbrmMaterial::NormalTexture;
+			m.overrideNormal = false;
+		} else {
+			m.overrideNormal = true;
+		}
+		if ( m.rmaos.enabled && m.rmaos.pathValid )
+			f |= PbrmMaterial::RmaosTexture;
+		if ( m.emissive.enabled && m.emissive.pathValid ) {
+			f |= PbrmMaterial::EmissiveTexture;
+			m.overrideEmissiveColor = false;
+		}
+
+		QString sw;
+		int ti = -1;
+		quint32 swPack = 0x10000u;
+
+		ti = inputTexIdx( "specular_roughness", &sw );
+		if ( slotForTex( ti ) >= 0 ) {
+			f |= PbrmMaterial::RmaosRoughness;
+			m.overrideRoughness = false;
+			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 0;
+		} else {
+			m.overrideRoughness = true;
+			m.roughness = pbrmNumber( inputs, "specular_roughness", 0.5f );
+		}
+
+		ti = inputTexIdx( "base_metalness", &sw );
+		if ( slotForTex( ti ) >= 0 ) {
+			f |= PbrmMaterial::RmaosMetallic;
+			m.overrideMetallic = false;
+			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 4;
+		} else {
+			m.overrideMetallic = true;
+			m.metallic = pbrmNumber( inputs, "base_metalness", 0.0f );
+		}
+
+		ti = inputTexIdx( "ambient_occlusion", &sw );
+		if ( slotForTex( ti ) >= 0 ) {
+			f |= PbrmMaterial::RmaosAo;
+			m.overrideAo = false;
+			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 8;
+		} else {
+			m.overrideAo = true;
+			m.ao = pbrmNumber( inputs, "ambient_occlusion", 1.0f );
+		}
+
+		ti = inputTexIdx( "specular_weight", &sw );
+		if ( slotForTex( ti ) >= 0 ) {
+			f |= PbrmMaterial::RmaosSpecularWeight;
+			m.overrideSpecularWeight = false;
+			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 12;
+		} else {
+			m.overrideSpecularWeight = true;
+			m.specularWeight = pbrmNumber( inputs, "specular_weight", 1.0f );
+		}
+
+		ti = inputTexIdx( "geometry_opacity", &sw );
+		if ( ti >= 0 && ti == baseIdx && swizzleChan( sw ) == 3 ) {
+			f |= PbrmMaterial::OpacityTexture;
+			m.overrideOpacity = false;
+		} else {
+			m.overrideOpacity = true;
+			m.opacity = pbrmNumber( inputs, "geometry_opacity", 1.0f );
+		}
+
+		m.v7Swizzle = swPack;
+		m.features = f;
+		m.ok = !m.unsupported;
+		return m;
 	}
 
 	const QJsonObject uv = root.value( QStringLiteral( "primaryUv" ) ).toObject();

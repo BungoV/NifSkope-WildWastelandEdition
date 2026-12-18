@@ -974,6 +974,7 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 		}
 
 		psPack.setInt( "pbrFeatures", std::int32_t( m.features ) );
+		psPack.setInt( "pbrV7Swizzle", std::int32_t( m.v7Swizzle ) );
 		psPack.setBool( "pbrSpecV6", true );
 		psPack.setFloat( "pbrSpecWeight", m.specularWeight );
 		psPack.setFloat( "pbrF0", std::min( pbrmIorF0( m.specularIor ), 1.0f ) );
@@ -1652,6 +1653,7 @@ void emitDirectGroundPlane( const Scene * scene, const NifSkopeOpenGLContext::Gl
 	float grgb[3] = { 0.34f, 0.35f, 0.37f };
 	wwLookdevGroundColor( grgb );
 	psPack.setInt( "pbrFeatures", 0 );
+	psPack.setInt( "pbrV7Swizzle", 0 );
 	psPack.setBool( "pbrSpecV6", true );
 	psPack.setFloat( "pbrSpecWeight", 0.35f );
 	psPack.setFloat( "pbrF0", 0.04f );

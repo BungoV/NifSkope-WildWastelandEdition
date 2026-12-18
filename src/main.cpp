@@ -551,6 +551,24 @@ int main( int argc, char * argv[] )
 		a->setApplicationName( "NifSkope " + NifSkopeVersion::rawToMajMin( NIFSKOPE_VERSION )
 			+ wwHarnessSettingsSuffix() );
 		a->setApplicationVersion( NIFSKOPE_VERSION );
+		// Wave 277s: 100% portable settings stored beside the executable (config/NifTools/NifSkope 2.0.ini),
+		// with one-time migration from Windows Registry so existing Resource Paths & preferences carry over.
+		{
+			const QString cfgDir = QCoreApplication::applicationDirPath() + QStringLiteral( "/config" );
+			QDir().mkpath( cfgDir );
+			QSettings::setDefaultFormat( QSettings::IniFormat );
+			QSettings::setPath( QSettings::IniFormat, QSettings::UserScope, cfgDir );
+			if ( wwHarnessSettingsSuffix().isEmpty() ) {
+				QSettings iniSettings;
+				if ( iniSettings.allKeys().isEmpty() ) {
+					QSettings regSettings( QSettings::NativeFormat, QSettings::UserScope,
+						a->organizationName(), a->applicationName() );
+					for ( const QString & k : regSettings.allKeys() )
+						iniSettings.setValue( k, regSettings.value( k ) );
+					iniSettings.sync();
+				}
+			}
+		}
 		/* The display name carries the edition; applicationName deliberately
 		 * does not. applicationName is the QSettings key ("NifSkope 2.0"), so
 		 * renaming it would strand every existing user's settings under a path

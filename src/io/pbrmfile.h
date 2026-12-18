@@ -138,6 +138,7 @@ struct PbrmMaterial
 	bool overrideSpecularColor = true;	//!< false + a map = the map's RGB is the tint (not sampled here yet)
 	float specularTint[3] = { 1.0f, 1.0f, 1.0f };	//!< the constant tint; white when the slot is disabled
 	Slot specularColor;					//!< primarySpecularColor
+	quint32 v7Swizzle = 0;				//!< PBRM v7 channel-packed swizzle (bit 16 = active, 4-bit nibbles for rough/metal/ao/specW)
 
 	//! Derived, not serialised — the spec's bit assignments.
 	enum Feature : quint32
