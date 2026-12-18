@@ -1666,8 +1666,14 @@ static float vaShapesTop( Scene * scene, const BoundSphere & bs )
 	}
 	const float u = bs.center[2] + bs.radius;
 	top = used ? std::min( t, u ) : u;	// never above the union's: it bounds every shape
-	qInfo().noquote() << QStringLiteral( "cell air top: %1 (the highest of %2 shapes' spheres; the scene sphere's %3)" )
-		.arg( double( top ), 0, 'f', 1 ).arg( used ).arg( double( u ), 0, 'f', 1 );
+	// Wave 278: Quantize top to 32-unit steps so animated skeletal meshes don't jitter zTop & spam stderr every frame
+	top = std::ceil( top / 32.0f ) * 32.0f;
+	static float sLastLoggedTop = -1.0e30f;
+	if ( std::fabs( top - sLastLoggedTop ) > 1.0f ) {
+		sLastLoggedTop = top;
+		qInfo().noquote() << QStringLiteral( "cell air top: %1 (the highest of %2 shapes' spheres; the scene sphere's %3)" )
+			.arg( double( top ), 0, 'f', 1 ).arg( used ).arg( double( u ), 0, 'f', 1 );
+	}
 	return top;
 }
 

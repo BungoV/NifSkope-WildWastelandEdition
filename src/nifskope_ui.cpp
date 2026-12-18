@@ -26777,6 +26777,13 @@ void NifSkope::initDockWidgets()
 		btnSplit->setText( tr( "A|B" ) );
 		btnSplit->setFixedSize( 38, 26 );
 		btnSplit->setCursor( Qt::ArrowCursor );
+		btnSplit->setStyleSheet( QStringLiteral(
+			"QToolButton#ViewportSplitButton { background: #232529; color: #e6e8eb; "
+			"border: 1px solid #3c3f45; border-radius: 3px; padding: 0px; outline: none; } "
+			"QToolButton#ViewportSplitButton:hover { background: #2e3239; border-color: #707887; color: #ffffff; } "
+			"QToolButton#ViewportSplitButton:pressed { background: #3b4049; border-color: #707887; color: #ffffff; } "
+			"QToolButton#ViewportSplitButton:checked { background: #334d80; border-color: #5d8cd4; color: #ffffff; } "
+			"QToolButton#ViewportSplitButton:checked:hover { background: #3d5b96; border-color: #7aa6eb; color: #ffffff; }" ) );
 		btnSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
 		btnSplit->setContextMenuPolicy( Qt::CustomContextMenu );
 		btnSplit->setToolTip( tr( "Toggle A | B split-screen comparison (drag the vertical divider in the viewport; right-click to swap A and B)." ) );

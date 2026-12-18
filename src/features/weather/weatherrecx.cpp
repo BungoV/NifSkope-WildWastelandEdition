@@ -337,23 +337,39 @@ void readStored( const QString & block, const QJsonObject & o, const QString & w
  * each hours/<h> object get the word replaced by its number before the keys are read; an unknown word is dropped */
 QJsonObject typeWords( QJsonObject o, const QString & where )
 {
-	static const struct { const char * word; double v; } kWords[] = { { "stratus", 0.0 }, { "stratocumulus", 1.0 / 3.0 },
-		{ "cumulus", 2.0 / 3.0 }, { "cumulonimbus", 1.0 } };
-	for ( auto it = o.begin(); it != o.end(); ++it ) {
-		if ( it.key().compare( QLatin1String( "type" ), Qt::CaseInsensitive ) != 0 || !it.value().isString() )
+	// Wave 278: Fusion Shaders RECX 1.10 cloud genera + per-band lowType/midType/highType
+	static const struct { const char * word; double v; } kWords[] = {
+		{ "stratus", 0.0 }, { "nimbostratus", 0.0 }, { "stratocumulus", 1.0 / 3.0 },
+		{ "cumulus", 2.0 / 3.0 }, { "cumulonimbus", 1.0 },
+		{ "altostratus", 0.0 }, { "altocumulus", 2.0 / 3.0 },
+		{ "cirrus", 0.5 }, { "cirrostratus", 0.0 }, { "cirrocumulus", 2.0 / 3.0 } };
+	for ( auto it = o.begin(); it != o.end(); ) {
+		const bool isType = it.key().compare( QLatin1String( "type" ), Qt::CaseInsensitive ) == 0;
+		const bool isLow = it.key().compare( QLatin1String( "lowType" ), Qt::CaseInsensitive ) == 0;
+		const bool isBand = isLow
+			|| it.key().compare( QLatin1String( "midType" ), Qt::CaseInsensitive ) == 0
+			|| it.key().compare( QLatin1String( "highType" ), Qt::CaseInsensitive ) == 0;
+		if ( ( !isType && !isBand ) || !it.value().isString() ) {
+			++it;
 			continue;
+		}
 		const QString w = it.value().toString().trimmed();
 		bool found = false;
+		double val = 0.0;
 		for ( const auto & k : kWords )
 			if ( w.compare( QLatin1String( k.word ), Qt::CaseInsensitive ) == 0 ) {
-				it.value() = k.v;
+				val = k.v;
 				found = true;
+				break;
 			}
-		if ( !found ) {
-			sayOnce( QStringLiteral( "weather recx: %1: type \"%2\" dropped (not-type: stratus, stratocumulus, cumulus, "
-									 "cumulonimbus or 0..1)" ).arg( where, w ) );
-			o.erase( it );
-			break;
+		if ( found ) {
+			it.value() = val;
+			if ( isLow && !o.contains( QStringLiteral( "type" ) ) )
+				o.insert( QStringLiteral( "type" ), val );
+			++it;
+		} else {
+			sayOnce( QStringLiteral( "weather recx: %1: %2 \"%3\" dropped (not a known cloud genus or 0..1)" ).arg( where, it.key(), w ) );
+			it = o.erase( it );
 		}
 	}
 	const QString hk = QStringLiteral( "hours" );
@@ -1099,7 +1115,8 @@ WwWeatherRecx resolveOne( const Who & w, const QStringList & roots, const QStrin
 				src[QStringLiteral( "directionalInscatter" )] = QStringLiteral( "file:" ) + rel;
 		} else if ( bn == QLatin1String( "clouds" ) ) {
 			QStringList known = { QStringLiteral( "coverage" ), QStringLiteral( "density" ), QStringLiteral( "layers" ),
-				QStringLiteral( "type" ), QStringLiteral( "hours" ), QStringLiteral( "albedo" ) };	// NIGHTHAZE1: albedo
+				QStringLiteral( "type" ), QStringLiteral( "lowType" ), QStringLiteral( "midType" ), QStringLiteral( "highType" ),
+				QStringLiteral( "hours" ), QStringLiteral( "albedo" ) };	// NIGHTHAZE1: albedo; Wave 278: RECX 1.10 band types
 			const bool v14 = !wwCloudRecx14Red();	// lane CLOUDRECX1: the 1.4 keys (the red: the 1.3 block, they are unknown)
 			if ( v14 )
 				known << QStringLiteral( "liquidWater" ) << QStringLiteral( "dropletRadius" ) << QStringLiteral( "iceFraction" )

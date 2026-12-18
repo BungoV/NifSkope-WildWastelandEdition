@@ -621,6 +621,10 @@ Cam cameraOf( Scene * scene )
 			eye[i] -= vt.rotation( j, i ) * vt.translation[j] / sc;
 	for ( int i = 0; i < 3; i++ )
 		c.km[i] = eye[i] * kUnitKm;
+	// Wave 278C: Clamp eye altitude >= 2 m above sea level (matching atmosphere.cpp:2177) so orbiting
+	// below Z=0 never causes cvSphereGnd(o.z < 0) to miss the planet and march through the Earth's core.
+	if ( c.km[2] < 0.002f )
+		c.km[2] = 0.002f;
 	// Wave 277: Rotate cloud dome around world +Z by envRotDeg (equivalent to rotating view rays & eye by -envRotDeg)
 	const float envDeg = wwLookdevEnvRotation();
 	if ( std::fabs( envDeg ) > 1e-4f ) {
@@ -2761,6 +2765,18 @@ void wwCloudVolSceneDepthNative( Scene * scene, std::uintptr_t sceneDepthKey, in
 	if ( cs().tier < 2 || !g.drewNow || red( "nodepth" ) || !sceneDepthKey || w <= 0 || h <= 0 ) {
 		g.redo = false;
 		return;
+	}
+	// Wave 278: For small standalone NIFs far below the cloud deck (e.g. < 500 m vs 1.8 km cloud base),
+	// no cloud can ever appear in front of scene geometry — skip the 4x MSAA depth resolve + second frontNative pass.
+	if ( !g.redo ) {
+		const WwCloudMap & cm = wwCloudMap();
+		const BoundSphere bs = scene->bounds();
+		const float sceneTopZ = bs.center[2] + bs.radius;
+		const float cloudBaseZ = cm.valid ? std::min( cm.band[0].baseZ, cm.band[1].baseZ ) : 126000.0f;
+		if ( bs.radius < 20000.0f && sceneTopZ + 5000.0f < cloudBaseZ ) {
+			g.drewNow = false;
+			return;
+		}
 	}
 	// Wave 150D / 151B: resolve MSAA HDR depth into a 1x shared D24S8 target only when samples > 1 (VUID-02699)
 	int dw = 0, dh = 0, dSamples = 1;

@@ -12695,12 +12695,12 @@ bool frame( QWindow * w, const std::function<void()> & paint, QOpenGLContext * g
 	}
 	const qreal dpr = w->devicePixelRatio();
 	const QSize ds( int( w->width() * dpr + 0.5 ), int( w->height() * dpr + 0.5 ) );
-	if ( !w->isExposed() || ds.width() < 1 || ds.height() < 1 ) {
+	const bool nativeMode = ( glCtx == nullptr );
+	const bool renderShot = wwEnvIsSet( "WW_RENDER_SHOT" ) || wwEnvIsSet( "WW_FRAME_SHOTS" );
+	if ( ( !w->isExposed() && !( nativeMode && renderShot ) ) || ds.width() < 1 || ds.height() < 1 ) {
 		viewLast = false;
 		return false;
 	}
-	const bool nativeMode = ( glCtx == nullptr );
-	const bool renderShot = wwEnvIsSet( "WW_RENDER_SHOT" ) || wwEnvIsSet( "WW_FRAME_SHOTS" );
 	if ( !baseSize.isValid() ) {
 		// Wave 150B: first valid expose goes straight to Vulkan without skipping frame 1 or waiting 500 ms
 		baseSize = ds;

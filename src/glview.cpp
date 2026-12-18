@@ -4719,12 +4719,12 @@ void GLView::paintGL()
 				}
 				if ( wxOverride && std::abs( cloudDensity - sCloudDensity ) > 1e-3 ) {
 					sCloudDensity = cloudDensity;
-					// Wave 245: Map Cloud Density [0..1] to realistic clear -> heavy broken cumulus
-					// (coverage 0..0.65, density 0..0.90) instead of coverage=1.0 / density=2.0,
-					// which created a solid tau=19.28 blackout deck (cloudshadow far_t=0.000) that
-					// killed 100% of direct sunlight and hid CSM shadows on terrain & buildings.
-					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray::number( cloudDensity * 0.65, 'f', 3 ), false );
-					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray::number( cloudDensity * 0.90, 'f', 3 ), false );
+					// Wave 278C: Smooth physical sweep from clear sky (0%) -> fair-weather cumulus (25%) ->
+					// broken stratocumulus (50%) -> heavy broken clouds (75%) -> full overcast (100%).
+					const double cov = ( cloudDensity <= 1e-3 ) ? 0.0 : std::clamp( cloudDensity * 0.92, 0.0, 0.95 );
+					const double dens = ( cloudDensity <= 1e-3 ) ? 0.0 : std::clamp( 0.35 + cloudDensity * 0.95, 0.0, 1.35 );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_COVERAGE" ), QByteArray::number( cov, 'f', 3 ), false );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_CLOUD_DENSITY" ), QByteArray::number( dens, 'f', 3 ), false );
 				}
 				if ( wxOverride && std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
 					sFogDensity = fogDensity;
@@ -23159,8 +23159,9 @@ QImage GLView::grabFramebuffer()
 	if ( vkWanted ) {
 		if ( !vkPureMode )
 			ensureGlInitialized();
-		// Wave 150B.2: render synchronously into the Vulkan view first so fresh camera/scene state is captured
-		if ( isValid() && width() > 0 && height() > 0 )
+		// Wave 150B.2 / 278: render synchronously into the Vulkan view first so fresh camera/scene/size state is captured
+		// (in vkPureMode, QOpenGLWidget::isValid() is false because no GL context exists).
+		if ( ( vkPureMode || isValid() ) && width() > 0 && height() > 0 )
 			WwVkPresent::frame( this, [this]() { paintGL(); }, vkPureMode ? nullptr : glCtx );
 		std::vector<std::uint8_t> rgba;
 		int w = 0, h = 0;

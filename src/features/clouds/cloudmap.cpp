@@ -967,16 +967,86 @@ const WwCloudMap & wwCloudMapUpdate( Scene * scene )
 			bool remade = false;
 			ok = WwCloudInShare::ensureMapNative( s.tgt, s.texSize, mapKey(), n, 0x8058u /* GL_RGBA8 */, remade );
 			if ( ok ) {
-				const std::uint8_t r8 = std::uint8_t( std::clamp( shown[0].coverage, 0.0f, 1.0f ) * 255.0f + 0.5f );
-				const std::uint8_t g8 = std::uint8_t( std::clamp( shown[1].coverage, 0.0f, 1.0f ) * 255.0f + 0.5f );
-				const std::uint8_t b8 = std::uint8_t( std::clamp( shown[0].sheet, 0.0f, 1.0f ) * 255.0f + 0.5f );
-				const std::uint8_t a8 = std::uint8_t( std::clamp( shown[2].coverage, 0.0f, 1.0f ) * 255.0f + 0.5f );
+				const float covLow = std::clamp( shown[0].coverage, 0.0f, 1.0f );
+				const float covMid = std::clamp( shown[1].coverage, 0.0f, 1.0f );
+				const float sheetLow = std::clamp( shown[0].sheet, 0.0f, 1.0f );
+				const float covHigh = std::clamp( shown[2].coverage, 0.0f, 1.0f );
+				const std::uint8_t r8 = std::uint8_t( covLow * 255.0f + 0.5f );
+				const std::uint8_t g8 = std::uint8_t( covMid * 255.0f + 0.5f );
+				const std::uint8_t b8 = std::uint8_t( sheetLow * 255.0f + 0.5f );
+				const std::uint8_t a8 = std::uint8_t( covHigh * 255.0f + 0.5f );
 				const std::uint32_t px = std::uint32_t( r8 ) | ( std::uint32_t( g8 ) << 8 ) | ( std::uint32_t( b8 ) << 16 ) | ( std::uint32_t( a8 ) << 24 );
-				std::vector<std::uint32_t> fill( std::size_t( n ) * std::size_t( n ), px );
-				std::string upWhy;
-				ok = WwVkPresent::sharedUploadNative( mapKey(), fill.data(), fill.size() * 4u, 0, -1, false, upWhy );
-				if ( !ok )
-					why = QString::fromStdString( upWhy );
+				// Wave 278C: Synthesize a tileable multi-octave 2D weather coverage field (matching Fusion Shaders'
+				// CloudCoverage macro variation) instead of a flat constant pixel, cached by (px, n) for 0 ms steady state.
+				static std::uint32_t sLastNativePx = 0xFFFFFFFFu;
+				static int sLastNativeN = -1;
+				if ( remade || px != sLastNativePx || n != sLastNativeN ) {
+					std::vector<std::uint32_t> fill( std::size_t( n ) * std::size_t( n ), 0u );
+					if ( r8 > 0 || g8 > 0 || a8 > 0 ) {
+						auto hash2 = []( int ix, int iy, int seed ) -> float {
+							std::uint32_t h = std::uint32_t( ix ) * 374761393u + std::uint32_t( iy ) * 668265263u + std::uint32_t( seed ) * 1442695041u;
+							h = ( h ^ ( h >> 13u ) ) * 1274126177u;
+							return float( ( h ^ ( h >> 16u ) ) & 0xFFFFu ) * ( 1.0f / 65535.0f );
+						};
+						auto vnoise = [&]( float x, float y, int period, int seed ) -> float {
+							const float fx = std::floor( x ), fy = std::floor( y );
+							const float tx = x - fx, ty = y - fy;
+							const float ux = tx * tx * ( 3.0f - 2.0f * tx );
+							const float uy = ty * ty * ( 3.0f - 2.0f * ty );
+							const int x0 = ( int( fx ) % period + period ) % period;
+							const int y0 = ( int( fy ) % period + period ) % period;
+							const int x1 = ( x0 + 1 ) % period;
+							const int y1 = ( y0 + 1 ) % period;
+							const float a00 = hash2( x0, y0, seed ), a10 = hash2( x1, y0, seed );
+							const float a01 = hash2( x0, y1, seed ), a11 = hash2( x1, y1, seed );
+							return ( a00 + ( a10 - a00 ) * ux ) + ( ( a01 + ( a11 - a01 ) * ux ) - ( a00 + ( a10 - a00 ) * ux ) ) * uy;
+						};
+						auto fbm = [&]( float u, float v, int baseP, int seed ) -> float {
+							float sum = 0.0f, amp = 0.55f, norm = 0.0f;
+							int p = baseP;
+							for ( int o = 0; o < 4; o++ ) {
+								sum += amp * vnoise( u * float( p ), v * float( p ), p, seed + o * 17 );
+								norm += amp;
+								amp *= 0.5f;
+								p *= 2;
+							}
+							return sum / norm; // [0..1], mean ~0.5
+						};
+						// Shape macro coverage around target mean: clear sky gaps at low/mid coverage, full overcast at 1.0
+						auto shapeCov = []( float target, float nVal ) -> std::uint8_t {
+							if ( target <= 1e-4f )
+								return 0u;
+							if ( target >= 0.995f )
+								return 255u;
+							// Swing amplitude peaks at 50% coverage (distinct broken cumulus cells) and tapers at 0% / 100%
+							const float swing = 4.0f * target * ( 1.0f - target );
+							const float v = std::clamp( target + ( nVal - 0.5f ) * ( 1.35f * swing + 0.15f ), 0.0f, 1.0f );
+							return std::uint8_t( v * 255.0f + 0.5f );
+						};
+						const float invN = 1.0f / float( std::max( n, 1 ) );
+						for ( int y = 0; y < n; y++ ) {
+							const float fv = ( float( y ) + 0.5f ) * invN;
+							for ( int x = 0; x < n; x++ ) {
+								const float fu = ( float( x ) + 0.5f ) * invN;
+								const float nLow = fbm( fu, fv, 6, 11 );
+								const std::uint8_t cr = shapeCov( covLow, nLow );
+								const std::uint8_t cg = ( g8 > 0 ) ? shapeCov( covMid, fbm( fu + 0.37f, fv + 0.19f, 5, 73 ) ) : 0u;
+								const std::uint8_t cb = std::uint8_t( float( cr ) * sheetLow + 0.5f );
+								const std::uint8_t ca = ( a8 > 0 ) ? shapeCov( covHigh, fbm( fu * 1.5f, fv * 0.5f, 4, 137 ) ) : 0u;
+								fill[std::size_t( y ) * std::size_t( n ) + std::size_t( x )] =
+									std::uint32_t( cr ) | ( std::uint32_t( cg ) << 8 ) | ( std::uint32_t( cb ) << 16 ) | ( std::uint32_t( ca ) << 24 );
+							}
+						}
+					}
+					std::string upWhy;
+					ok = WwVkPresent::sharedUploadNative( mapKey(), fill.data(), fill.size() * 4u, 0, -1, false, upWhy );
+					if ( ok ) {
+						sLastNativePx = px;
+						sLastNativeN = n;
+					} else {
+						why = QString::fromStdString( upWhy );
+					}
+				}
 			} else {
 				why = QStringLiteral( "native cloud map target refused" );
 			}
