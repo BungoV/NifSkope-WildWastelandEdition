@@ -1970,11 +1970,15 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 		std::vector<std::vector<float>> ptColorBufs;
 		std::vector<std::vector<float>> ptVertBufs;
 		std::vector<std::vector<float>> ptNormBufs;
+		std::vector<std::vector<float>> ptTanBufs;
+		std::vector<std::vector<float>> ptBitanBufs;
 		ptMeshes.reserve( totalShapes );
 		ptMeshShapes.reserve( totalShapes );
 		ptColorBufs.reserve( totalShapes );
 		ptVertBufs.reserve( totalShapes );
 		ptNormBufs.reserve( totalShapes );
+		ptTanBufs.reserve( totalShapes );
+		ptBitanBufs.reserve( totalShapes );
 
 		auto appendPtShape = [&]( const ShapeItem & it ) {
 			Shape * sh = it.sh;
@@ -1990,6 +1994,10 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 			pm.vertCount = std::size_t( sh->verts.size() );
 			if ( sh->norms.size() == sh->verts.size() )
 				pm.norms = &( sh->norms[0][0] );
+			if ( sh->tangents.size() == sh->verts.size() && sh->bitangents.size() == sh->verts.size() ) {
+				pm.tangents = &( sh->tangents[0][0] );
+				pm.bitangents = &( sh->bitangents[0][0] );
+			}
 			if ( !sh->coords.isEmpty() && sh->coords[0].size() == sh->verts.size() )
 				pm.uv0 = &( sh->coords[0][0][0] );
 			const auto * sp = sh->wwShaderLighting();
@@ -2263,12 +2271,21 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 				if ( sh && sh->wwGpuSkinned() ) {
 					const int vc = sh->verts.size();
 					const bool hasN = ( sh->norms.size() == vc );
+					const bool hasTB = ( sh->tangents.size() == vc && sh->bitangents.size() == vc );
 					ptVertBufs.emplace_back( std::size_t( vc ) * 3u );
 					float * dstV = ptVertBufs.back().data();
 					float * dstN = nullptr;
+					float * dstT = nullptr;
+					float * dstB = nullptr;
 					if ( hasN ) {
 						ptNormBufs.emplace_back( std::size_t( vc ) * 3u );
 						dstN = ptNormBufs.back().data();
+					}
+					if ( hasTB ) {
+						ptTanBufs.emplace_back( std::size_t( vc ) * 3u );
+						ptBitanBufs.emplace_back( std::size_t( vc ) * 3u );
+						dstT = ptTanBufs.back().data();
+						dstB = ptBitanBufs.back().data();
 					}
 					for ( int vi = 0; vi < vc; vi++ ) {
 						const Vector3 sv = sh->skinVertex( vi, sh->verts[vi] );
@@ -2284,10 +2301,26 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 							dstN[vi * 3 + 1] = sn[1];
 							dstN[vi * 3 + 2] = sn[2];
 						}
+						if ( dstT && dstB ) {
+							Vector3 st = sh->skinVertex( vi, sh->verts[vi] + sh->tangents[vi] ) - sv;
+							const float tl = st.length();
+							if ( tl > 1e-6f ) st /= tl;
+							else st = sh->tangents[vi];
+							dstT[vi * 3 + 0] = st[0]; dstT[vi * 3 + 1] = st[1]; dstT[vi * 3 + 2] = st[2];
+							Vector3 sb = sh->skinVertex( vi, sh->verts[vi] + sh->bitangents[vi] ) - sv;
+							const float bl = sb.length();
+							if ( bl > 1e-6f ) sb /= bl;
+							else sb = sh->bitangents[vi];
+							dstB[vi * 3 + 0] = sb[0]; dstB[vi * 3 + 1] = sb[1]; dstB[vi * 3 + 2] = sb[2];
+						}
 					}
 					ptMeshes[mi].verts = dstV;
 					if ( dstN )
 						ptMeshes[mi].norms = dstN;
+					if ( dstT && dstB ) {
+						ptMeshes[mi].tangents = dstT;
+						ptMeshes[mi].bitangents = dstB;
+					}
 				}
 			}
 			sLastPtSkinHash = ptHash;

@@ -13436,6 +13436,8 @@ bool ptHostSetSceneWorker( void * raw, std::string & why )
 		WwVkPathTrace::SceneMesh dst {};
 		dst.mesh.verts = src.verts;
 		dst.mesh.norms = src.norms;
+		dst.mesh.tangents = src.tangents;
+		dst.mesh.bitangents = src.bitangents;
 		dst.mesh.colors = src.colors;
 		dst.mesh.uv0 = src.uv0;
 		dst.mesh.vertCount = src.vertCount;

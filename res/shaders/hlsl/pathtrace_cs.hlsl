@@ -6,6 +6,7 @@ struct PtVertex
 	float4 posU;   // xyz = world position, w = uv.x
 	float4 nrmV;   // xyz = world normal,   w = uv.y
 	float4 color;  // rgba vertex color / AO
+	float4 tanH;   // xyz = world bitangent (btnMatrix[0], +U), w = handedness (+1/-1) or 0
 };
 
 struct PtMaterial
@@ -517,28 +518,50 @@ void main( uint3 dtid : SV_DispatchThreadID )
 					nxyLen2 = dot( nxy, nxy );
 				}
 				float  nz  = sqrt( max( 1.0f - nxyLen2, 0.0f ) );
-				float3 dp1 = v1.posU.xyz - v0.posU.xyz;
-				float3 dp2 = v2.posU.xyz - v0.posU.xyz;
-				float2 duv1 = ( float2( v1.posU.w, v1.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w ) ) * mat.uvXform.xy;
-				float2 duv2 = ( float2( v2.posU.w, v2.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w ) ) * mat.uvXform.xy;
-				float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
-				if ( abs( det ) > 1e-8f ) {
-					float  invDet = 1.0f / det;
-					float3 tRaw   = ( dp1 * duv2.y - dp2 * duv1.y ) * invDet;
-					float3 bRaw   = ( dp2 * duv1.x - dp1 * duv2.x ) * invDet;
-					float3 tOrtho = tRaw - shadeN * dot( tRaw, shadeN );
+				// Wave 279B: Use smooth per-vertex NIF MikkTSpace btnMatrix (1:1 with fo4_default_vs.hlsl) when available;
+				// falls back to triangle-edge UV derivatives only when mesh lacks vertex tangents.
+				float3 Tn = float3( 0.0f, 0.0f, 0.0f );
+				float3 Bn = float3( 0.0f, 0.0f, 0.0f );
+				bool haveTbn = false;
+				float4 thInterp = v0.tanH * w0 + v1.tanH * bc.x + v2.tanH * bc.y;
+				if ( abs( thInterp.w ) > 0.1f ) {
+					float3 tOrtho = thInterp.xyz - shadeN * dot( thInterp.xyz, shadeN );
 					float  tLen   = length( tOrtho );
 					if ( tLen > 1e-5f ) {
-						float3 Tn = tOrtho / tLen;
-						float  handed = ( dot( cross( shadeN, Tn ), bRaw ) < 0.0f ) ? -1.0f : 1.0f;
-						float3 Bn = cross( shadeN, Tn ) * handed;
-						float3 mapped = normalize( Tn * nxy.x + Bn * nxy.y + shadeN * nz );
-						if ( dot( mapped, geomN ) > 0.0f ) {
-							shadeN = mapped;
-							if ( dot( shadeN, -rayD ) < 0.02f )
-								shadeN = normalize( lerp( shadeN, geomN, 0.35f ) );
+						Tn = tOrtho / tLen;
+						float handed = ( thInterp.w < 0.0f ) ? -1.0f : 1.0f;
+						Bn = cross( shadeN, Tn ) * handed;
+						haveTbn = true;
+					}
+				}
+				if ( !haveTbn ) {
+					float3 dp1 = v1.posU.xyz - v0.posU.xyz;
+					float3 dp2 = v2.posU.xyz - v0.posU.xyz;
+					float2 duv1 = ( float2( v1.posU.w, v1.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w ) ) * mat.uvXform.xy;
+					float2 duv2 = ( float2( v2.posU.w, v2.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w ) ) * mat.uvXform.xy;
+					float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
+					if ( abs( det ) > 1e-8f ) {
+						float  invDet = 1.0f / det;
+						float3 tRaw   = ( dp1 * duv2.y - dp2 * duv1.y ) * invDet;
+						float3 bRaw   = ( dp2 * duv1.x - dp1 * duv2.x ) * invDet;
+						float3 tOrtho = tRaw - shadeN * dot( tRaw, shadeN );
+						float  tLen   = length( tOrtho );
+						if ( tLen > 1e-5f ) {
+							Tn = tOrtho / tLen;
+							float handed = ( dot( cross( shadeN, Tn ), bRaw ) < 0.0f ) ? -1.0f : 1.0f;
+							Bn = cross( shadeN, Tn ) * handed;
+							haveTbn = true;
 						}
 					}
+				}
+				if ( haveTbn ) {
+					float3 mapped = normalize( Tn * nxy.x + Bn * nxy.y + shadeN * nz );
+					float mg = dot( mapped, geomN );
+					if ( mg < 0.05f )
+						mapped = normalize( mapped + geomN * ( 0.05f - mg ) );
+					shadeN = mapped;
+					if ( dot( shadeN, -rayD ) < 0.02f )
+						shadeN = normalize( lerp( shadeN, geomN, 0.35f ) );
 				}
 			}
 
@@ -573,13 +596,23 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			float diffLuma = dot( diffAlbedo, float3( 0.2126f, 0.7152f, 0.0722f ) );
 			float pSpec = clamp( specLuma / max( specLuma + diffLuma, 1e-4f ), 0.10f, 0.95f );
 
-			float3 rayOriginBias = hitPos + geomN * max( 0.02f, length( hitPos - rayO ) * 1e-4f );
+			// Wave 279B: Chiang et al. (2019) / Cycles smooth shadow-terminator offset eliminates hard faceted triangle shadows on curved meshes
+			float3 n0 = ( length( v0.nrmV.xyz ) > 1e-5f ) ? normalize( v0.nrmV.xyz ) : geomN;
+			float3 n1 = ( length( v1.nrmV.xyz ) > 1e-5f ) ? normalize( v1.nrmV.xyz ) : geomN;
+			float3 n2 = ( length( v2.nrmV.xyz ) > 1e-5f ) ? normalize( v2.nrmV.xyz ) : geomN;
+			if ( dot( n0, geomN ) < 0.0f ) n0 = -n0;
+			if ( dot( n1, geomN ) < 0.0f ) n1 = -n1;
+			if ( dot( n2, geomN ) < 0.0f ) n2 = -n2;
+			float3 termShift = -w0   * min( 0.0f, dot( hitPos - v0.posU.xyz, n0 ) ) * n0
+			                   -bc.x * min( 0.0f, dot( hitPos - v1.posU.xyz, n1 ) ) * n1
+			                   -bc.y * min( 0.0f, dot( hitPos - v2.posU.xyz, n2 ) ) * n2;
+			float3 rayOriginBias = hitPos + termShift + geomN * max( 0.02f, length( hitPos - rayO ) * 1e-4f );
 
-			// Next-Event Estimation: direct physical sun light with MIS
+			// Next-Event Estimation: direct physical sun light with MIS (smooth terminator, no hard geomN triangle cutoff)
 			if ( !useHdri && sunInt > 0.0f ) {
 				float3 Lsun = sampleCone( sunDir, sunCosR, rand01( rng ), rand01( rng ) );
 				float  NdotLs = dot( shadeN, Lsun );
-				if ( NdotLs > 1e-4f && dot( geomN, Lsun ) > 0.0f ) {
+				if ( NdotLs > 1e-4f ) {
 					if ( !traceShadow( rayOriginBias, Lsun, 1e7f ) ) {
 						float pS, pD;
 						float3 fVal = evalBrdf( shadeN, V, Lsun, diffAlbedo, f0, alpha, pS, pD );
@@ -605,8 +638,11 @@ void main( uint3 dtid : SV_DispatchThreadID )
 				float3 H = normalize( T * Hloc.x + B * Hloc.y + shadeN * Hloc.z );
 				L = reflect( -V, H );
 				float NdotL = dot( shadeN, L );
-				if ( NdotL <= 1e-4f || dot( geomN, L ) <= 0.0f )
+				if ( NdotL <= 1e-4f )
 					break;
+				float gDotL = dot( geomN, L );
+				if ( gDotL < 0.005f )
+					L = normalize( L + geomN * ( 0.005f - gDotL ) );
 				float VdotH = max( dot( V, H ), 1e-5f );
 				float NdotH = max( dot( shadeN, H ), 1e-5f );
 				float a2 = alpha * alpha;
@@ -622,8 +658,11 @@ void main( uint3 dtid : SV_DispatchThreadID )
 				float3 Lloc = sampleCosineHemisphere( u1, u2 );
 				L = normalize( T * Lloc.x + B * Lloc.y + shadeN * Lloc.z );
 				float NdotL = dot( shadeN, L );
-				if ( NdotL <= 1e-4f || dot( geomN, L ) <= 0.0f )
+				if ( NdotL <= 1e-4f )
 					break;
+				float gDotL = dot( geomN, L );
+				if ( gDotL < 0.005f )
+					L = normalize( L + geomN * ( 0.005f - gDotL ) );
 				float3 H = normalize( V + L );
 				float VdotH = max( dot( V, H ), 1e-5f );
 				float NdotH = max( dot( shadeN, H ), 1e-5f );

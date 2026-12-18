@@ -120,6 +120,8 @@ struct PathTraceMesh
 {
 	const float * verts = nullptr;
 	const float * norms = nullptr;
+	const float * tangents = nullptr;
+	const float * bitangents = nullptr;
 	const float * colors = nullptr;
 	const float * uv0 = nullptr;
 	std::size_t vertCount = 0;

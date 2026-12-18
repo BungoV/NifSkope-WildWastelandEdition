@@ -19,8 +19,9 @@ struct PtVertexGpu
 	float posU[4];
 	float nrmV[4];
 	float color[4];
+	float tanH[4]; // xyz = world bitangent (btnMatrix[0], +U), w = handedness of tangent (btnMatrix[1], +V) or 0 if absent
 };
-static_assert( sizeof( PtVertexGpu ) == 48, "PtVertexGpu must match pathtrace_cs.hlsl PtVertex" );
+static_assert( sizeof( PtVertexGpu ) == 64, "PtVertexGpu must match pathtrace_cs.hlsl PtVertex" );
 
 struct PtMaterialGpu
 {
@@ -917,6 +918,23 @@ bool setScene( const SceneMesh * meshes, std::size_t meshCount, std::string & wh
 				dst.color[0] = sc[0]; dst.color[1] = sc[1]; dst.color[2] = sc[2]; dst.color[3] = sc[3];
 			} else {
 				dst.color[0] = 1.0f; dst.color[1] = 1.0f; dst.color[2] = 1.0f; dst.color[3] = 1.0f;
+			}
+			if ( d.bitangents && d.tangents ) {
+				float bw[3], tw[3];
+				if ( sm.hasTransform ) {
+					ptTransformNormal( sm.transform, d.bitangents + vi * 3, bw );
+					ptTransformNormal( sm.transform, d.tangents + vi * 3, tw );
+				} else {
+					bw[0] = d.bitangents[vi * 3 + 0]; bw[1] = d.bitangents[vi * 3 + 1]; bw[2] = d.bitangents[vi * 3 + 2];
+					tw[0] = d.tangents[vi * 3 + 0];   tw[1] = d.tangents[vi * 3 + 1];   tw[2] = d.tangents[vi * 3 + 2];
+				}
+				const float cx = dst.nrmV[1] * bw[2] - dst.nrmV[2] * bw[1];
+				const float cy = dst.nrmV[2] * bw[0] - dst.nrmV[0] * bw[2];
+				const float cz = dst.nrmV[0] * bw[1] - dst.nrmV[1] * bw[0];
+				const float h = ( cx * tw[0] + cy * tw[1] + cz * tw[2] ) < 0.0f ? -1.0f : 1.0f;
+				dst.tanH[0] = bw[0]; dst.tanH[1] = bw[1]; dst.tanH[2] = bw[2]; dst.tanH[3] = h;
+			} else {
+				dst.tanH[0] = 0.0f; dst.tanH[1] = 0.0f; dst.tanH[2] = 0.0f; dst.tanH[3] = 0.0f;
 			}
 		}
 
