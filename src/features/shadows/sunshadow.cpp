@@ -1154,6 +1154,14 @@ static void sunShadowPassImpl( Scene * scene )
 				s.split0 = std::max( s.split0, 0.28 );
 				s.split1 = std::max( s.split1, 0.58 );
 			}
+		} else if ( sr > 1.0f && sr < 1500.0f && !wwCellLightsFor( scene->nifModel ) ) {
+			// Tight studio CSM fit for standalone NIF props/characters so Cascade 0 delivers crisp shadows
+			const double tightD = std::clamp( double( sr ) * 10.0, 600.0, s.D );
+			s.D = tightD;
+			s.split0 = std::clamp( double( sr ) * 2.0, 120.0, 360.0 );
+			s.split1 = std::clamp( double( sr ) * 5.0, 360.0, 1000.0 );
+			s.blend = std::min( s.blend, s.split0 * 0.15 );
+			s.lightBack = std::min( s.lightBack, tightD * 0.8 );
 		}
 	}
 	s.offStable = !presetOn && offStableNow();

@@ -2564,6 +2564,9 @@ void wwContactShadowPass( Scene * scene )
 			p.samples = full ? 384 : 192;
 			p.scale = full ? p.scale : 2;
 		}
+		const bool standaloneNif = ( scene->bounds().radius > 1.0f && scene->bounds().radius < 1500.0f );
+		if ( standaloneNif )
+			p.scale = 1;
 		const int W = aoKeys.w, H = aoKeys.h;
 		const int mw = ( W + p.scale - 1 ) / p.scale, mh = ( H + p.scale - 1 ) / p.scale;
 		static char sContactMaskKey;
@@ -2626,10 +2629,13 @@ void wwContactShadowPass( Scene * scene )
 		d.gy = ( B.waves + 32767 ) / 32768;
 		const float tanX = pm[0][0] != 0.0f ? 1.0f / pm[0][0] : 1.0f;
 		const float tanY = pm[1][1] != 0.0f ? 1.0f / pm[1][1] : 1.0f;
-		const float thick = aerialChunk ? 0.025f : ( par ? 0.005f : 0.02f );
+		const float thick = aerialChunk ? 0.025f : ( standaloneNif ? 0.008f : ( par ? 0.005f : 0.02f ) );
+		const float contrast = standaloneNif ? 2.0f : 4.0f;
+		if ( standaloneNif && lineReach[0] > 0.0f )
+			lineReach[0] = std::min( lineReach[0], 18.0f );
 		const float pc[6][4] = {
 			{ float( lx ), float( ly ), float( lz ), cw > 0 ? 1.0f : -1.0f },
-			{ thick, 0.02f, 4.0f, float( p.samples ) },
+			{ thick, 0.02f, contrast, float( p.samples ) },
 			{ lineReach[0], lineReach[1], lineReach[2], lineReach[3] },
 			{ float( p.scale ), 1.5f, tanX, tanY },
 			{ float( W ), float( H ), float( mw ), float( mh ) },

@@ -147,7 +147,7 @@ void F4FX_TaaResolve( int2 ip, int2 size, F4FX_TaaParams P, Texture2D<float4> cu
 		{
 			float3 mu = m1 / 9.0f;
 			float3 sigma = sqrt( max( m2 / 9.0f - mu * mu, float3( 0.0f, 0.0f, 0.0f ) ) );
-			float gamma = P.tier >= 4 ? lerp( 1.0f, 0.75f, clamp( motionPx / 8.0f, 0.0f, 1.0f ) ) : ( P.tier == 1 ? 1.25f : 1.0f );
+			float gamma = P.tier >= 3 ? lerp( 1.0f, 0.60f, clamp( motionPx / 4.0f, 0.0f, 1.0f ) ) : ( P.tier == 1 ? 1.25f : 1.0f );
 			bmn = max( mn, mu - gamma * sigma );
 			bmx = min( mx, mu + gamma * sigma );
 		}
@@ -172,7 +172,7 @@ void F4FX_TaaResolve( int2 ip, int2 size, F4FX_TaaParams P, Texture2D<float4> cu
 		float rej = clamp( length( h0 - hc ) / max( length( bmx - bmn ), 1e-3f ), 0.0f, 1.0f ) * ( 1.0f - keep );
 		float rest = P.tier >= 2 ? 0.93f : 0.9f;
 		bool oldMotion = ( P.red & 32 ) != 0;
-		float alpha = lerp( rest, oldMotion ? 0.8f : 0.4f, clamp( motionPx / ( oldMotion ? 32.0f : 2.0f ), 0.0f, 1.0f ) ) * ( 1.0f - rej );
+		float alpha = lerp( rest, oldMotion ? 0.8f : 0.12f, clamp( motionPx / ( oldMotion ? 32.0f : 1.5f ), 0.0f, 1.0f ) ) * ( 1.0f - rej );
 		const float kLockRest = 0.96f;
 		alpha = lerp( alpha, max( alpha, kLockRest ), keepR );
 		alpha *= 1.0f - msk.r;

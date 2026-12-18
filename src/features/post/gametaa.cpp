@@ -766,7 +766,7 @@ bool taaResolveImpl( Scene * scene, const LinearIn * lin )
 		if ( !reset && invert( curVP, invCur ) )
 			reproj = prevVP * invCur;
 		const Matrix4 reproj4 = toMatrix4( reproj );
-		const bool noHist2 = reset || s.taa2Fresh;
+		const bool noHist2 = reset || s.taa2Fresh || ( scene && scene->animate );
 		if ( noHist2 ) {
 			const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			WwVkPresent::sharedClearNative( g.vkKey + 6, zero, why );
