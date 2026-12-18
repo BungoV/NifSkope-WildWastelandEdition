@@ -171,6 +171,15 @@ void frag_main()
 	}
 	float4 h = cvHist.Sample( _cvHist_sampler, uv );
 	float a = clamp( 1.0 - h.a, 0.0, 1.0 );
+	// Wave 279E: Smoothly fade volumetric clouds into the horizon near d.z = 0 so they never
+	// leave a razor-sharp horizontal cut against the lower hemisphere in open/lookdev scenes.
+	{
+		float2 ndcH = uv * 2.0 - 1.0;
+		float3 dRay = normalize( mul( float3( ( ndcH.x + cvProj.z ) / cvProj.x, ( ndcH.y + cvProj.w ) / cvProj.y, -1.0 ), cvCam ) );
+		float hFade = smoothstep( 0.0, 0.045, dRay.z );
+		h.rgb *= hFade;
+		a *= hFade;
+	}
 	if ( a <= 1e-4 )
 		discard;
 	if ( cvLtOn != 0 )

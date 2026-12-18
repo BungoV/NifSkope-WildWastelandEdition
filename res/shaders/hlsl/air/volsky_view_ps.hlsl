@@ -2114,14 +2114,17 @@ void frag_main()
             a = float4(aPick, tr);
         }
     }
-    // Wave 278N: Mirror atmo_sky_ps's below-horizon continuation (horizon ray + gentle nadirK darkening)
-    // instead of fading volsky to transparent (which exposed unshadowed bright atmo_sky_ps as a glaring
-    // white/yellow band below the horizon in CommonwealthFoggy and CommonwealthGSRadstorm).
+    // Wave 279E: Mirror atmo_sky_ps's smooth below-horizon ground-bounce gradient so fogged and
+    // clear horizons blend seamlessly into the lower hemisphere with zero flat wall or seam.
     if (volSkyMode == 0 && volSkyOn && _muOrig < _muH)
     {
-        float nadirK = lerp(1.0f, 0.72f, clamp((_muH - _muOrig) * 1.5f, 0.0f, 1.0f));
-        a.xyz *= nadirK;
-        air.xyz *= nadirK;
+        float belowT = smoothstep(0.0f, 0.45f, _muH - _muOrig);
+        float lumA = dot(a.xyz, float3(0.2126f, 0.7152f, 0.0722f));
+        float3 gndA = float3(lumA * 0.42f, lumA * 0.43f, lumA * 0.45f);
+        a.xyz = lerp(a.xyz, gndA, belowT * 0.85f);
+        float lumAir = dot(air.xyz, float3(0.2126f, 0.7152f, 0.0722f));
+        float3 gndAir = float3(lumAir * 0.42f, lumAir * 0.43f, lumAir * 0.45f);
+        air.xyz = lerp(air.xyz, gndAir, belowT * 0.85f);
     }
     bool cond37 = (volSkyMode == 0) && volSkyOn;
     bool cond36;

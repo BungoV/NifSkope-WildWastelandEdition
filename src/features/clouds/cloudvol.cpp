@@ -1865,12 +1865,12 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 	fp.f4( ff.sceneZ, g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
 	fp.f4( ff.proj, g.frontProj[0], g.frontProj[1], g.frontProj[2], g.frontProj[3] );
 	fp.i1( ff.ltOn, lt.on ? 1 : 0 );
+	fp.m3( ff.cam, cam );
+	fp.f3( ff.camKm, km[0], km[1], km[2] );
 	if ( lt.on ) {
 		fp.f4( ff.ltSrc, lt.f.src[0], lt.f.src[1], lt.f.src[2], lt.f.invDelta );
 		fp.f4( ff.ltPrm, lt.f.r0sq, lt.f.mirLo, lt.f.mirHi, lt.f.flux );
 		fp.f3( ff.ltCol, lt.col[0], lt.col[1], lt.col[2] );
-		fp.m3( ff.cam, cam );
-		fp.f3( ff.camKm, km[0], km[1], km[2] );
 	}
 	std::string why;
 	const bool ok = WwVkPresent::cloudFrontRun( t, why );

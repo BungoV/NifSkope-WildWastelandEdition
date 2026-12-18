@@ -230,7 +230,6 @@ void frag_main()
 	// sampling the black planet lower hemisphere of atSunView.
 	float muH = -sqrt( max( 0.0, 1.0 - 40449600.0 / max( atCamR * atCamR, 40449600.0 ) ) );
 	float3 dSky = ( d.z < muH + 0.002 ) ? normalize( float3( d.xy, muH + 0.002 ) ) : d;
-	float nadirK = ( d.z < muH ) ? lerp( 1.0, 0.72, clamp( ( muH - d.z ) * 1.5, 0.0, 1.0 ) ) : 1.0;
 	float3 c;
 	if ( atPerPixel > 0.5 ) {
 		c = atSunK * atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, dSky, atSunW );
@@ -241,7 +240,14 @@ void frag_main()
 		if ( atMoonK > 0.0 )
 			c += atMoonK * atLookup( atMoonView, _atMoonView_sampler, dSky, atMoonW );
 	}
-	c *= nadirK;
+	// Wave 279E: Smoothly blend the below-horizon hemisphere from the true horizon sky color into
+	// a soft desaturated ground-bounce gradient instead of a flat clamped blue sheet.
+	if ( d.z < muH ) {
+		float belowT = smoothstep( 0.0, 0.45, muH - d.z );
+		float lumH = dot( c, float3( 0.2126, 0.7152, 0.0722 ) );
+		float3 gndBounce = float3( lumH * 0.42, lumH * 0.43, lumH * 0.45 );
+		c = lerp( c, gndBounce, belowT * 0.85 );
+	}
 	if ( atFloor.g > 0.0 ) {
 		// the emitting shell at ~90 km seen slant (van Rhijn 1921): brighter toward the horizon, then dimmed by the air
 		// below it (the view ray's transmittance: 0 where the ray meets the ground, so no edge at the horizon)
