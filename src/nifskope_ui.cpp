@@ -28276,6 +28276,9 @@ void NifSkope::initDockWidgets()
 			QToolButton * fullButton = new QToolButton( this );
 			fullButton->setObjectName( QStringLiteral( "ViewportFullScreenButton" ) );
 			fullButton->setIcon( aFullHdr->icon() );
+			fullButton->setIconSize( QSize( 12, 12 ) );
+			fullButton->setFixedSize( 18, 18 );
+			fullButton->setFocusPolicy( Qt::NoFocus );
 			fullButton->setToolButtonStyle( Qt::ToolButtonIconOnly );
 			fullButton->setToolTip( tr( "Full Screen (F11)" ) );
 			fullButton->setAutoRaise( true );

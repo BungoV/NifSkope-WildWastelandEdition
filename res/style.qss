@@ -255,7 +255,8 @@ QLabel#PbrDockTitleLabel {
     font-weight: 600;
     background: transparent;
 }
-QToolButton#PbrDockCloseBtn {
+QToolButton#PbrDockCloseBtn,
+QToolButton#ViewportFullScreenButton {
     background: transparent;
     border: 1px solid transparent;
     border-radius: 3px;
@@ -265,11 +266,13 @@ QToolButton#PbrDockCloseBtn {
     min-height: 18px;
     max-height: 18px;
 }
-QToolButton#PbrDockCloseBtn:hover {
+QToolButton#PbrDockCloseBtn:hover,
+QToolButton#ViewportFullScreenButton:hover {
     background: #3a3d43;
     border-color: #555a64;
 }
-QToolButton#PbrDockCloseBtn:pressed {
+QToolButton#PbrDockCloseBtn:pressed,
+QToolButton#ViewportFullScreenButton:pressed {
     background: #484c54;
 }
 QMainWindow::separator { background: ${splitter}; width: 3px; height: 3px; }
