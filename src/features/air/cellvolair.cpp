@@ -4878,7 +4878,22 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	VaMedium M = vaFit( fog.K, ( s.red & 32 ) != 0, ( s.red & 128 ) != 0,
 		s.apStackRed ? 0.0f : apHazeKm / kUnitsPerKm );
 	{
+		// Wave 278N: Port physBase (RECX physicalWeather + visibility) from wwVolAirPass so Pure Vulkan
+		// derives M.sigma0 from the .recx visibility (Koschmieder) instead of falling back to vanilla ESM
+		// fog distances (which were 10x too dense on CommonwealthOvercast and buried overcast clouds!).
 		const WwWeatherRecx & wr = wwWeatherRecx();
+		const bool physAtmoKey = wr.on && wwRecxSourceIsFile( wr.sources, "physicalWeather" );
+		const float physVisM = wr.on && wwRecxSourceIsFile( wr.sources, "visibility" ) ? wr.visibilityM : -1.0f;
+		const bool physBase = physAtmoKey && physVisM > 0.0f && !vaFitWthrRed() && !( L && L->interior ) && !( s.red & ( 32 | 128 ) );
+		if ( physBase ) {
+			M.sigma0 = airrecx::baseSigmaPerUnit( physVisM, WwAtmoMath::kRay[1] + WwAtmoMath::kMieE, kUnitsPerKm );
+			M.apCut = false;
+			M.band = false;
+			M.invH = 0.0f;
+			M.farD = airrecx::reach( M.sigma0 );
+			if ( vaDensPinEarly() && vaDensPin() > 0.0f )
+				M.sigma0 *= vaDensPin();
+		}
 		M.sigma0 = WwRecxWire::volExtinction( M.sigma0, wr.volExtinctionScale );
 		M.farD = WwRecxWire::volViewDistance( M.farD, wr.volViewDistanceM, kUnitsPerKm / 1000.0f );
 		const float unitsPerM = kUnitsPerKm / 1000.0f;

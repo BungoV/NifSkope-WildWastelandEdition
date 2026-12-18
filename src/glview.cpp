@@ -4734,15 +4734,15 @@ void GLView::paintGL()
 				}
 				if ( wxOverride && std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
 					sFogDensity = fogDensity;
-					// Wave 278M: Match Fusion Shaders .recx fog/haze balance (CommonwealthClear 30km/1200m ->
-					// CommonwealthMisty 3km/200m -> CommonwealthFoggy 300m/120m): scale hazeHeight down as fog
-					// thickens so heavy fog hugs the ground/horizon instead of yellowing the entire sky.
-					const double airPerKm = fogDensity * fogDensity * 3.0;
+					// Wave 278N: Drive hazeVisibility + hazeHeight directly (matching Fusion Shaders .recx
+					// CommonwealthClear 30km/1200m -> CommonwealthMisty 3km/200m -> CommonwealthFoggy 300m/120m)
+					// and let cellvolair's physBase derive sigma0 from Koschmieder visibility so volAir and
+					// atmo_ap stay in exact physical lockstep with zero blue-veil overshoot.
 					const double hazeVisM = ( fogDensity <= 1e-3 )
 						? 100000.0
 						: std::clamp( 60000.0 * std::pow( 0.025, fogDensity ), 1500.0, 100000.0 );
 					const double hazeHeightM = std::clamp( 1200.0 * std::pow( 0.10, fogDensity ), 120.0, 1200.0 );
-					wwSwitchSet( QByteArrayLiteral( "WW_WX_AIR_DENSITY" ), QByteArray::number( airPerKm, 'f', 3 ), false );
+					wwSwitchSet( QByteArrayLiteral( "WW_WX_AIR_DENSITY" ), QByteArray(), true );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_FOG_MAX" ), QByteArray::number( fogDensity, 'f', 3 ), false );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_HAZE_VISIBILITY" ), QByteArray::number( hazeVisM, 'f', 1 ), false );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_HAZE_HEIGHT" ), QByteArray::number( hazeHeightM, 'f', 1 ), false );

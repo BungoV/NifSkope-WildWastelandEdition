@@ -1068,6 +1068,12 @@ float3 wwAirRecordColour(float d, float z, float3 dirView, inout bool ok)
 float4 wwVolAirSky(float3 dirView)
 {
     float2 uv = (gl_FragCoord.xy - volRect.xy) * volRect.zw;
+    if (dirView.z < -1e-4f)
+    {
+        float2 ndcH = float2((dirView.x / (-dirView.z)) * projectionMatrix[0].x - projectionMatrix[2].x,
+                             (dirView.y / (-dirView.z)) * projectionMatrix[1].y - projectionMatrix[2].y);
+        uv = clamp(ndcH * 0.5f + 0.5f, 0.001f.xx, 0.999f.xx);
+    }
     float n = volSlices.z;
     float4 v;
     float far;
@@ -1936,9 +1942,17 @@ void frag_main()
         return;
     }
     float4 aPick3;
+    float _muOrig = 1.0f;
+    float _muH = 0.0f;
     if (volSkyOn)
     {
         float3 dirViewArg5 = wwSkyRay();
+        _muOrig = dot(dirViewArg5, viewMatrix[2]);
+        _muH = (atSkyCamR > 6360.0f) ? -sqrt(max(0.0f, 1.0f - (40449600.0f / (atSkyCamR * atSkyCamR)))) : 0.0f;
+        if (volSkyMode == 0 && _muOrig < _muH + 0.002f)
+        {
+            dirViewArg5 = normalize(dirViewArg5 + viewMatrix[2] * ((_muH + 0.002f) - _muOrig));
+        }
         aPick3 = wwVolAirSky(dirViewArg5);
     }
     else
@@ -1961,6 +1975,10 @@ void frag_main()
     if (cond38 && (atSkyCamR > 0.0f))
     {
         float3 vr = wwSkyRay();
+        if (volSkyMode == 0 && _muOrig < _muH + 0.002f)
+        {
+            vr = normalize(vr + viewMatrix[2] * ((_muH + 0.002f) - _muOrig));
+        }
         // world up: viewMatrix's columns are the world axes in view space
         float mu = dot(vr, viewMatrix[2]);
         float muH = -sqrt(max(0.0f, 1.0f - (40449600.0f / (atSkyCamR * atSkyCamR))));
@@ -2096,20 +2114,14 @@ void frag_main()
             a = float4(aPick, tr);
         }
     }
-    // Wave 273b: Unconditionally fade volsky smoothly to transparent at the planet horizon
-    // (must run even when ap=0 / wwApOn()==false!) so looking down past a floating LOD chunk
-    // never shows subterranean sunlit fog walls, blue chunk-shadow cutouts, or circular cutoffs.
-    if (volSkyMode == 0 && volSkyOn)
+    // Wave 278N: Mirror atmo_sky_ps's below-horizon continuation (horizon ray + gentle nadirK darkening)
+    // instead of fading volsky to transparent (which exposed unshadowed bright atmo_sky_ps as a glaring
+    // white/yellow band below the horizon in CommonwealthFoggy and CommonwealthGSRadstorm).
+    if (volSkyMode == 0 && volSkyOn && _muOrig < _muH)
     {
-        float3 vrSky = wwSkyRay();
-        float muSky = dot(vrSky, viewMatrix[2]);
-        float muHSky = (atSkyCamR > 6360.0f) ? -sqrt(max(0.0f, 1.0f - (40449600.0f / (atSkyCamR * atSkyCamR)))) : 0.0f;
-        if (muSky < muHSky + 0.045f)
-        {
-            float belowFade = smoothstep(muHSky, muHSky + 0.045f, muSky);
-            a = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), a, belowFade);
-            air = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), air, belowFade);
-        }
+        float nadirK = lerp(1.0f, 0.72f, clamp((_muH - _muOrig) * 1.5f, 0.0f, 1.0f));
+        a.xyz *= nadirK;
+        air.xyz *= nadirK;
     }
     bool cond37 = (volSkyMode == 0) && volSkyOn;
     bool cond36;
