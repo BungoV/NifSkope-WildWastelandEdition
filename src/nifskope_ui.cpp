@@ -26774,7 +26774,7 @@ void NifSkope::initDockWidgets()
 		btnSplit->setObjectName( QStringLiteral( "ViewportSplitButton" ) );
 		btnSplit->setCheckable( true );
 		btnSplit->setText( tr( "A|B" ) );
-		btnSplit->setFixedWidth( 38 );
+		btnSplit->setFixedSize( 38, 26 );
 		btnSplit->setCursor( Qt::ArrowCursor );
 		btnSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
 		btnSplit->setToolTip( tr( "Toggle A | B split-screen comparison (drag the vertical divider in the viewport)." ) );
@@ -26808,12 +26808,12 @@ void NifSkope::initDockWidgets()
 		auto * btnViewMode = new ViewModeButton( vmOverlay );
 		btnViewMode->setObjectName( QStringLiteral( "ViewportViewModeButton" ) );
 		btnViewMode->setCursor( Qt::ArrowCursor );
-		btnViewMode->setFixedWidth( 240 );
+		btnViewMode->setFixedSize( 240, 26 );
 		btnViewMode->setToolTip( tr( "Select Primary (A) view or mark Secondary (B) view for A|B split comparison" ) );
 		btnViewMode->setStyleSheet( QStringLiteral(
 			"QPushButton#ViewportViewModeButton { background: #232529; color: #e6e8eb; "
 			"border: 1px solid #3c3f45; border-radius: 3px; min-height: 24px; max-height: 24px; "
-			"padding: 0px 24px 0px 10px; text-align: left; outline: none; } "
+			"padding: 0px 24px 0px 6px; text-align: left; outline: none; } "
 			"QPushButton#ViewportViewModeButton:hover { background: #2e3239; border-color: #707887; } "
 			"QPushButton#ViewportViewModeButton[menuOpen=\"true\"] { background: #26282d; border: 1px solid #444850; "
 			"border-bottom-color: #26282d; border-top-left-radius: 3px; border-top-right-radius: 3px; "
