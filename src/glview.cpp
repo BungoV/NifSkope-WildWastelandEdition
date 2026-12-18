@@ -4688,7 +4688,6 @@ void GLView::paintGL()
 					wwAtmoSetSun( physSky ? 2 : 0 );
 					wwAtmoSetNight( physSky ? 1 : 0 );
 					wwAtmoSetGi( physSky ? 1 : 0 );
-					wwLookdevSetGround( false );
 					wwLookdevSetSky( physSky );
 					wwLookdevSetSun( physSky );
 					wwLookdevSetMoon( physSky );
@@ -4784,9 +4783,15 @@ void GLView::paintGL()
 					sSsgi = int( ssgiOn );
 					wwCellSsgiSetOn( ssgiOn );
 				}
-				if ( int( rtxgiOn ) != sRtxgi ) {
-					sRtxgi = int( rtxgiOn );
-					rtddgiCellSetOn( rtxgiOn );
+				// Wave 278G: RTXGI (DDGI probe volume) requires a loaded worldspace cell; skip on standalone NIFs
+				// to eliminate 50k+ wasted `cellGiHalf / cellDdgiAtlas [no owner]` lookups per few seconds.
+				const bool isStandaloneSuite = ( scene && scene->nifModel
+					&& wwCellLightsFor( scene->nifModel )
+					&& wwCellLightsFor( scene->nifModel )->summary == QLatin1String( "standalone-realtime-suite" ) );
+				const int wantRtxgi = ( rtxgiOn && !isStandaloneSuite ) ? 1 : 0;
+				if ( wantRtxgi != sRtxgi ) {
+					sRtxgi = wantRtxgi;
+					rtddgiCellSetOn( wantRtxgi != 0 );
 				}
 				if ( int( bloomOn ) != sBloom ) {
 					sBloom = int( bloomOn );
