@@ -24503,7 +24503,8 @@ void wwUpdateSplitPill( GLView * v, bool show, qreal splitX, qreal mouseY, bool 
 	const int pw = int( std::ceil( fm.horizontalAdvance( pill->text ) + 18.0 ) );
 	const int ph = 22;
 	const int lx = int( std::lround( std::clamp( splitX - pw * 0.5, 6.0, std::max( 6.0, qreal( v->width() ) - pw - 6.0 ) ) ) );
-	const int ly = int( std::lround( std::clamp( mouseY - ph * 0.5, 6.0, std::max( 6.0, qreal( v->height() ) - ph - 6.0 ) ) ) );
+	const qreal wantY = ( mouseY - ph - 12.0 >= 6.0 ) ? ( mouseY - ph - 12.0 ) : ( mouseY + 14.0 );
+	const int ly = int( std::lround( std::clamp( wantY, 6.0, std::max( 6.0, qreal( v->height() ) - ph - 6.0 ) ) ) );
 	const QPoint gpos = v->mapToGlobal( QPoint( lx, ly ) );
 	pill->setGeometry( gpos.x(), gpos.y(), pw, ph );
 	if ( !pill->isVisible() )
