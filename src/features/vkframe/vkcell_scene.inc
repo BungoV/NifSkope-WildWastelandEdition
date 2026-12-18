@@ -131,6 +131,15 @@ inline void putVec4( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, f
 	}
 }
 
+inline void putUVec4( std::vector<std::uint8_t> & buf, const CellLooseSlot & s,
+	std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w )
+{
+	if ( s.off != UINT32_MAX && s.off + 16u <= buf.size() ) {
+		const std::uint32_t v[4] = { x, y, z, w };
+		std::memcpy( buf.data() + s.off, v, 16u );
+	}
+}
+
 inline void putVec4Arr( std::vector<std::uint8_t> & buf, const CellLooseSlot & s, int idx,
 	float x, float y, float z, float w )
 {
@@ -313,6 +322,13 @@ struct CellPsOff
 	// PBRM uniforms (twins 5, 6)
 	CellLooseSlot pbrFeatures;
 	CellLooseSlot pbrV7Swizzle;
+	CellLooseSlot pbrV7Routing0;
+	CellLooseSlot pbrV7Routing1;
+	CellLooseSlot pbrCoatParams;
+	CellLooseSlot pbrCoatColor;
+	CellLooseSlot pbrBaseWeight;
+	CellLooseSlot pbrFuzzParams;
+	CellLooseSlot pbrFuzzRoughness;
 	CellLooseSlot pbrSpecV6;
 	CellLooseSlot pbrSpecWeight;
 	CellLooseSlot pbrF0;
@@ -569,6 +585,13 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 
 		lay.ps.pbrFeatures = psS( "pbrFeatures" );
 		lay.ps.pbrV7Swizzle = psS( "pbrV7Swizzle" );
+		lay.ps.pbrV7Routing0 = psS( "pbrV7Routing0" );
+		lay.ps.pbrV7Routing1 = psS( "pbrV7Routing1" );
+		lay.ps.pbrCoatParams = psS( "pbrCoatParams" );
+		lay.ps.pbrCoatColor = psS( "pbrCoatColor" );
+		lay.ps.pbrBaseWeight = psS( "pbrBaseWeight" );
+		lay.ps.pbrFuzzParams = psS( "pbrFuzzParams" );
+		lay.ps.pbrFuzzRoughness = psS( "pbrFuzzRoughness" );
 		lay.ps.pbrSpecV6 = psS( "pbrSpecV6" );
 		lay.ps.pbrSpecWeight = psS( "pbrSpecWeight" );
 		lay.ps.pbrF0 = psS( "pbrF0" );
@@ -1170,18 +1193,28 @@ const CellShapeMatEntry & resolveCellShapeMat( Scene * scene, Shape * sh, int tw
 		e.hasModelSpaceNormals = doNormal && lspMsn
 			&& const_cast<BSLightingShaderProperty *>( lspMsn )->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals );
 		const PbrmMaterial & m = sp->pbrm;
-		if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
-			addTex( ts.BaseMap, m.baseColor.lookupPath, defClamp, false, true );
-		if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
-			addTex( ts.NormalMap, m.normal.lookupPath, defClamp, false, true );
-		if ( m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() )
-			addTex( ts.RmaosMap, m.rmaos.lookupPath, defClamp );
-		if ( m.emissive.enabled && !m.emissive.lookupPath.isEmpty() )
-			addTex( ts.EmissiveMap, m.emissive.lookupPath, defClamp );
-		if ( m.specularColor.enabled && !m.specularColor.lookupPath.isEmpty() )
-			addTex( ts.SpecColorMap, m.specularColor.lookupPath, defClamp );
-		if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
-			addTex( ts.TintMaskMap, m.tintMask.lookupPath, defClamp );
+		if ( ( m.v7Routing0[0] & 1u ) != 0u ) {
+			const std::uint32_t v7Slots[PbrmMaterial::kV7MaxTextures] = {
+				ts.BaseMap, ts.NormalMap, ts.RmaosMap, ts.EmissiveMap, ts.SpecColorMap, ts.TintMaskMap
+			};
+			for ( int ti = 0; ti < PbrmMaterial::kV7MaxTextures; ti++ ) {
+				if ( ti < m.v7TextureCount && m.v7Textures[ti].enabled && !m.v7Textures[ti].lookupPath.isEmpty() )
+					addTex( v7Slots[ti], m.v7Textures[ti].lookupPath, defClamp, false, true );
+			}
+		} else {
+			if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
+				addTex( ts.BaseMap, m.baseColor.lookupPath, defClamp, false, true );
+			if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
+				addTex( ts.NormalMap, m.normal.lookupPath, defClamp, false, true );
+			if ( m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() )
+				addTex( ts.RmaosMap, m.rmaos.lookupPath, defClamp );
+			if ( m.emissive.enabled && !m.emissive.lookupPath.isEmpty() )
+				addTex( ts.EmissiveMap, m.emissive.lookupPath, defClamp );
+			if ( m.specularColor.enabled && !m.specularColor.lookupPath.isEmpty() )
+				addTex( ts.SpecColorMap, m.specularColor.lookupPath, defClamp );
+			if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
+				addTex( ts.TintMaskMap, m.tintMask.lookupPath, defClamp );
+		}
 		if ( m.hlodSkyVis.enabled && m.hlodSkyVis.pathValid && !m.hlodSkyVis.lookupPath.isEmpty() )
 			addTex( ts.HlodSkyVisMap, m.hlodSkyVis.lookupPath, defClamp );
 	} else if ( const auto * lsp = sh->wwLightingShader() ) {
@@ -1629,6 +1662,8 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 			const PbrmMaterial & m = sp->pbrm;
 			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
 			putInt( psBuf, P.pbrV7Swizzle, std::int32_t( m.v7Swizzle ) );
+			putUVec4( psBuf, P.pbrV7Routing0, m.v7Routing0[0], m.v7Routing0[1], m.v7Routing0[2], m.v7Routing0[3] );
+			putUVec4( psBuf, P.pbrV7Routing1, m.v7Routing1[0], m.v7Routing1[1], m.v7Routing1[2], m.v7Routing1[3] );
 			putFloat( psBuf, P.pbrOpacity, m.opacity );
 			putFloat( psBuf, P.pbrNormalStrength, m.normalStrength );
 			putBool( psBuf, P.hasModelSpaceNormals, mat.hasModelSpaceNormals );
@@ -1691,6 +1726,15 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 			const PbrmMaterial & m = sp->pbrm;
 			putInt( psBuf, P.pbrFeatures, std::int32_t( m.features ) );
 			putInt( psBuf, P.pbrV7Swizzle, std::int32_t( m.v7Swizzle ) );
+			putUVec4( psBuf, P.pbrV7Routing0, m.v7Routing0[0], m.v7Routing0[1], m.v7Routing0[2], m.v7Routing0[3] );
+			putUVec4( psBuf, P.pbrV7Routing1, m.v7Routing1[0], m.v7Routing1[1], m.v7Routing1[2], m.v7Routing1[3] );
+			putVec4( psBuf, P.pbrCoatParams, m.coatWeight, m.coatRoughness, m.coatIor, m.coatDarkening );
+			putVec3( psBuf, P.pbrCoatColor, srgbToLinearScalar( m.coatColor[0] ),
+				srgbToLinearScalar( m.coatColor[1] ), srgbToLinearScalar( m.coatColor[2] ) );
+			putFloat( psBuf, P.pbrBaseWeight, m.baseWeight );
+			putVec4( psBuf, P.pbrFuzzParams, srgbToLinearScalar( m.fuzzColor[0] ),
+				srgbToLinearScalar( m.fuzzColor[1] ), srgbToLinearScalar( m.fuzzColor[2] ), m.fuzzWeight );
+			putFloat( psBuf, P.pbrFuzzRoughness, m.fuzzRoughness );
 			putBool( psBuf, P.pbrSpecV6, true );
 			putFloat( psBuf, P.pbrSpecWeight, m.specularWeight );
 			putFloat( psBuf, P.pbrF0, std::min( pbrmIorF0( m.specularIor ), 1.0f ) );
@@ -1960,6 +2004,13 @@ void emitCellGroundPlane( Scene * scene, const WwVkCellFrameGlobals & fg, CellPa
 	putVec4( scratch.psBuf, GP.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
 	putInt( scratch.psBuf, GP.pbrFeatures, 0 );
 	putInt( scratch.psBuf, GP.pbrV7Swizzle, 0 );
+	putUVec4( scratch.psBuf, GP.pbrV7Routing0, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu );
+	putUVec4( scratch.psBuf, GP.pbrV7Routing1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u );
+	putVec4( scratch.psBuf, GP.pbrCoatParams, 0.0f, 0.0f, 1.5f, 0.0f );
+	putVec3( scratch.psBuf, GP.pbrCoatColor, 1.0f, 1.0f, 1.0f );
+	putFloat( scratch.psBuf, GP.pbrBaseWeight, 1.0f );
+	putVec4( scratch.psBuf, GP.pbrFuzzParams, 0.0f, 0.0f, 0.0f, 0.0f );
+	putFloat( scratch.psBuf, GP.pbrFuzzRoughness, 0.5f );
 	putFloat( scratch.psBuf, GP.pbrOpacity, 1.0f );
 	putFloat( scratch.psBuf, GP.pbrNormalStrength, 1.0f );
 	putInt( scratch.psBuf, GP.pbrComposition, 0 );
