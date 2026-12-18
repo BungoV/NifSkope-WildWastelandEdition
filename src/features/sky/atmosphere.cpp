@@ -774,7 +774,7 @@ struct AtNative
 	float sunKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
 	float moonKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
 	float apKey[23] = {};
-	bool transReady = false, sunReady = false, moonReady = false, apValid = false;
+	bool transReady = false, sunReady = false, moonReady = false, apValid = false, apUploaded = false;
 	int vw = 0, vh = 0, msN = 0;
 	std::vector<float> tab[2];
 	std::vector<std::uint16_t> sunF16, moonF16, apData;
@@ -2204,7 +2204,7 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 	const std::uint64_t cacheGen = WwVkPresent::directCacheGen();
 	if ( N.cacheGen != cacheGen ) {
 		N.cacheGen = cacheGen;
-		N.transReady = N.sunReady = N.moonReady = N.apValid = N.meanValid = false;
+		N.transReady = N.sunReady = N.moonReady = N.apValid = N.apUploaded = N.meanValid = false;
 		N.keys = WwAtmoNativeKeys();
 	}
 	const std::uintptr_t kTrans = reinterpret_cast<std::uintptr_t>( &N.transTag );
@@ -2312,11 +2312,13 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 		if ( std::fabs( P00 ) > 1e-6f && std::fabs( P11 ) > 1e-6f ) {
 			const float oz = noOzone ? 0.0f : g_ozone;
 			const float gPhase = hazeOptics().g;
+			// Wave 278P: Exclude TAA subpixel jitter (P20/P21) from AP cache key and check persistent N.apUploaded
+			// (N.apValid is cleared every frame by wwAtmoApFrame(), which previously busted the AP cache every frame!).
 			const float apCur[23] = {
 				viewMat[0], viewMat[1], viewMat[2], viewMat[3], viewMat[4], viewMat[5], viewMat[6], viewMat[7], viewMat[8],
-				P00, P11, P20, P21, sunW[0], sunW[1], sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], oz, sunK, gPhase
+				P00, P11, 0.0f, 0.0f, sunW[0], sunW[1], sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], oz, sunK, gPhase
 			};
-			const bool apHit = N.apValid && WwVkPresent::sharedTargetIs( kAp, 0 ) && std::equal( apCur, apCur + 23, N.apKey );
+			const bool apHit = N.apUploaded && WwVkPresent::sharedTargetIs( kAp, 0 ) && std::equal( apCur, apCur + 23, N.apKey );
 			bool apOk = apHit;
 			if ( !apHit ) {
 				auto ray = [&]( float x, float y, float o[3] ) {
@@ -2377,8 +2379,10 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 				}
 				apOk = WwVkPresent::sharedTargetNative( kAp, 1, apW, apW, apN, kRgba16f, vkWhy )
 					&& WwVkPresent::sharedUploadNative( kAp, N.apData.data(), N.apData.size() * 2u, 0, -1, false, vkWhy );
-				if ( apOk )
+				if ( apOk ) {
 					std::copy( apCur, apCur + 23, N.apKey );
+					N.apUploaded = true;
+				}
 			}
 			N.apValid = apOk;
 			if ( apOk ) {

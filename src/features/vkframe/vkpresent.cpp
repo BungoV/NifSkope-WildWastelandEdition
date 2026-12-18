@@ -7461,26 +7461,36 @@ struct Sky
 	bool made = false, broken = false;
 	std::string brokenWhy;
 	VkSampler linear = VK_NULL_HANDLE;
+	static constexpr int kSkyRing = 3;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
 	VkDescriptorSet set = VK_NULL_HANDLE;
+	VkDescriptorSet setRing[kSkyRing] = {};
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkShaderModule vs = VK_NULL_HANDLE, ps = VK_NULL_HANDLE;
-	VkBuffer ubo = VK_NULL_HANDLE;  // b0 at 0, b31 at kSkyLooseAt
+	VkBuffer ubo = VK_NULL_HANDLE;  // b0 at 0, b31 at kSkyLooseAt (3-slot ring)
 	VkDeviceMemory uboMem = VK_NULL_HANDLE;
 	std::uint8_t * uboPtr = nullptr;
+	VkDeviceSize uboStride = 0;
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkCommandBuffer cmdRing[kSkyRing] = {};
 	VkFence fence = VK_NULL_HANDLE;
+	VkFence fenceRing[kSkyRing] = {};
 	bool pending = false;
+	bool pendingRing[kSkyRing] = {};
+	int ringIdx = 0;
 	int pipeSamples = 0;
 	VkRenderPass pass = VK_NULL_HANDLE;
 	VkPipeline pipe = VK_NULL_HANDLE;
 	int pipelines = 0;
 	double buildMs = 0.0;
-	VkFramebuffer fb = VK_NULL_HANDLE;  // over the tone frame's colour, made each run (the frame may be remade between)
+	VkFramebuffer fb = VK_NULL_HANDLE;  // cached over (T.colorView, S.pass, T.w, T.h)
+	VkImageView fbView = VK_NULL_HANDLE;
+	VkRenderPass fbPass = VK_NULL_HANDLE;
+	int fbW = 0, fbH = 0;
 	int w = 0, h = 0, vp[4] = {};
 	WwVkPresent::SkyStat st;
 	// lane VKFAR2 G2: this frame's LUTs (GL's names, their twins, the views) for the bodies; held: the crossing waits for them
@@ -7532,10 +7542,11 @@ bool skyStatic( std::string & why )
 	VkDescriptorSetLayoutCreateInfo lci { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	lci.bindingCount = 10;
 	lci.pBindings = b;
-	VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 },
-		{ VK_DESCRIPTOR_TYPE_SAMPLER, 4 } };
+	VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * Sky::kSkyRing },
+		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4u * Sky::kSkyRing },
+		{ VK_DESCRIPTOR_TYPE_SAMPLER, 4u * Sky::kSkyRing } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = 1;
+	pci.maxSets = Sky::kSkyRing;
 	pci.poolSizeCount = 3;
 	pci.pPoolSizes = ps;
 	if ( v.vkCreateDescriptorSetLayout( v.dev, &lci, nullptr, &S.dsl ) != VK_SUCCESS
@@ -7543,18 +7554,22 @@ bool skyStatic( std::string & why )
 		why = "the sky's descriptor set layout / pool failed";
 		return false;
 	}
+	VkDescriptorSetLayout dsls[Sky::kSkyRing];
+	for ( int r = 0; r < Sky::kSkyRing; r++ )
+		dsls[r] = S.dsl;
 	VkDescriptorSetAllocateInfo dai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	dai.descriptorPool = S.dpool;
-	dai.descriptorSetCount = 1;
-	dai.pSetLayouts = &S.dsl;
+	dai.descriptorSetCount = Sky::kSkyRing;
+	dai.pSetLayouts = dsls;
 	VkPipelineLayoutCreateInfo plci { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	plci.setLayoutCount = 1;
 	plci.pSetLayouts = &S.dsl;
-	if ( v.vkAllocateDescriptorSets( v.dev, &dai, &S.set ) != VK_SUCCESS
+	if ( v.vkAllocateDescriptorSets( v.dev, &dai, S.setRing ) != VK_SUCCESS
 		|| v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &S.layout ) != VK_SUCCESS ) {
 		why = "the sky's descriptor set / pipeline layout failed";
 		return false;
 	}
+	S.set = S.setRing[0];
 	auto module = [&]( const std::uint32_t * code, size_t bytes, VkShaderModule & out ) {
 		VkShaderModuleCreateInfo mci { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 		mci.codeSize = bytes;
@@ -7566,8 +7581,9 @@ bool skyStatic( std::string & why )
 		why = "the sky's shader modules failed";
 		return false;
 	}
+	S.uboStride = ( ( kSkyLooseAt + VkDeviceSize( WwVkPresent::kSkyLooseBytes ) ) + 255ull ) & ~255ull;
 	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bci.size = kSkyLooseAt + VkDeviceSize( WwVkPresent::kSkyLooseBytes );
+	bci.size = S.uboStride * VkDeviceSize( Sky::kSkyRing );
 	bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 	bool mapped = v.vkCreateBuffer( v.dev, &bci, nullptr, &S.ubo ) == VK_SUCCESS;
 	if ( mapped ) {
@@ -7590,11 +7606,21 @@ bool skyStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fence ) != VK_SUCCESS || v.vkAllocateCommandBuffers( v.dev, &cai, &S.cmd ) != VK_SUCCESS ) {
-		why = "the sky's fence / command buffer failed";
+	cai.commandBufferCount = Sky::kSkyRing;
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, S.cmdRing ) != VK_SUCCESS ) {
+		why = "the sky's command buffer ring failed";
 		return false;
 	}
+	for ( int r = 0; r < Sky::kSkyRing; r++ ) {
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fenceRing[r] ) != VK_SUCCESS ) {
+			why = "the sky's fence ring failed";
+			return false;
+		}
+		S.pendingRing[r] = false;
+	}
+	S.ringIdx = 0;
+	S.cmd = S.cmdRing[0];
+	S.fence = S.fenceRing[0];
 	S.buildMs = nowMs() - t0;
 	S.made = true;
 	return true;
@@ -7780,16 +7806,24 @@ bool skyWork( std::string & why )
 void skyDrop()
 {
 	Sky & S = sky();
-	if ( !S.glDone && !S.pending && !S.fb )
+	bool anyPending = S.pending;
+	for ( int r = 0; r < Sky::kSkyRing; r++ )
+		anyPending = anyPending || S.pendingRing[r];
+	if ( !S.glDone && !anyPending && !S.fb )
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
 	S.pending = false;
+	for ( int r = 0; r < Sky::kSkyRing; r++ )
+		S.pendingRing[r] = false;
 	S.held = false;
 	skyBodiesDone();
 	if ( S.fb )
 		vk().vkDestroyFramebuffer( vk().dev, S.fb, nullptr );
 	S.fb = VK_NULL_HANDLE;
+	S.fbView = VK_NULL_HANDLE;
+	S.fbPass = VK_NULL_HANDLE;
+	S.fbW = S.fbH = 0;
 	skySemsDrop( gl().ok && S.semCtx == gl().ctx );
 }
 
@@ -7833,6 +7867,7 @@ bool skyCross( std::string & why )
 	if ( !native )
 		g.waitSemaphore( S.vkDoneGl, 0, nullptr, GLuint( tex.size() ), tex.data(), lay.data() );
 	S.pending = true;
+	S.pendingRing[S.ringIdx] = true;
 	return true;
 }
 }  // namespace
@@ -7877,13 +7912,17 @@ bool skyRun( const SkyRun & t, std::string & why )
 		return refuse( "an empty viewport" );
 	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the LUTs' copies into their shared twins)" );
-	// the last run is done before its command buffer, set, framebuffer and uniforms are written again
-	if ( std::string fw; !fenceDone( S.fence, S.pending, "sky", fw ) )
-		return refuse( fw );
-	S.pending = false;
 	std::string w;
 	if ( !skyStatic( w ) || ( !native && !skySems( w ) ) || !skyPipes( T.samples, w ) )
 		return breakOff( w );
+	// Wave 278P: 3-slot ring eliminates per-frame synchronous GPU fence stall in skyRun
+	S.ringIdx = ( S.ringIdx + 1 ) % Sky::kSkyRing;
+	S.cmd = S.cmdRing[S.ringIdx];
+	S.fence = S.fenceRing[S.ringIdx];
+	S.set = S.setRing[S.ringIdx];
+	if ( std::string fw; !fenceDone( S.fenceRing[S.ringIdx], S.pendingRing[S.ringIdx], "sky", fw ) )
+		return refuse( fw );
+	S.pendingRing[S.ringIdx] = false;
 	// the four LUTs: native reads shared targets in place; GL copies into shared twins
 	GLuint lutTex[4] = {};
 	const Shared * sLut[4] = {};
@@ -7904,22 +7943,37 @@ bool skyRun( const SkyRun & t, std::string & why )
 		for ( int k = 0; k < 4; k++ )
 			g.copyImageSubData( t.lut[k], kTexture2D, 0, 0, 0, 0, lutTex[k], kTexture2D, 0, 0, 0, 0, t.lutW[k], t.lutH[k], 1 );
 	// the framebuffer over the frame (made again each run: the tone frame may be remade between runs)
-	if ( S.fb )
-		v.vkDestroyFramebuffer( v.dev, S.fb, nullptr );
-	S.fb = VK_NULL_HANDLE;
-	VkFramebufferCreateInfo fci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
-	fci.renderPass = S.pass;
-	fci.attachmentCount = 1;
-	fci.pAttachments = &T.colorView;
-	fci.width = std::uint32_t( T.w );
-	fci.height = std::uint32_t( T.h );
-	fci.layers = 1;
-	if ( v.vkCreateFramebuffer( v.dev, &fci, nullptr, &S.fb ) != VK_SUCCESS )
-		return breakOff( "the sky's framebuffer over the tone frame failed" );
+	// Wave 278P: Cache framebuffer over (T.colorView, S.pass, T.w, T.h)
+	if ( !S.fb || S.fbView != T.colorView || S.fbPass != S.pass || S.fbW != T.w || S.fbH != T.h ) {
+		for ( int r = 0; r < Sky::kSkyRing; r++ ) {
+			if ( S.pendingRing[r] ) {
+				std::string fw;
+				fenceDone( S.fenceRing[r], true, "sky fb", fw );
+				S.pendingRing[r] = false;
+			}
+		}
+		if ( S.fb )
+			v.vkDestroyFramebuffer( v.dev, S.fb, nullptr );
+		S.fb = VK_NULL_HANDLE;
+		VkFramebufferCreateInfo fci { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+		fci.renderPass = S.pass;
+		fci.attachmentCount = 1;
+		fci.pAttachments = &T.colorView;
+		fci.width = std::uint32_t( T.w );
+		fci.height = std::uint32_t( T.h );
+		fci.layers = 1;
+		if ( v.vkCreateFramebuffer( v.dev, &fci, nullptr, &S.fb ) != VK_SUCCESS )
+			return breakOff( "the sky's framebuffer over the tone frame failed" );
+		S.fbView = T.colorView;
+		S.fbPass = S.pass;
+		S.fbW = T.w;
+		S.fbH = T.h;
+	}
 	// the uniforms and the set (the fence above: the GPU no longer reads either)
-	std::memcpy( S.uboPtr, t.global, size_t( kSkyGlobalBytes ) );
-	std::memcpy( S.uboPtr + kSkyLooseAt, t.loose, size_t( kSkyLooseBytes ) );
-	VkDescriptorBufferInfo bi[2] = { { S.ubo, 0, VkDeviceSize( kSkyGlobalBytes ) }, { S.ubo, kSkyLooseAt, VkDeviceSize( kSkyLooseBytes ) } };
+	const VkDeviceSize uboBase = VkDeviceSize( S.ringIdx ) * S.uboStride;
+	std::memcpy( S.uboPtr + uboBase, t.global, size_t( kSkyGlobalBytes ) );
+	std::memcpy( S.uboPtr + uboBase + kSkyLooseAt, t.loose, size_t( kSkyLooseBytes ) );
+	VkDescriptorBufferInfo bi[2] = { { S.ubo, uboBase, VkDeviceSize( kSkyGlobalBytes ) }, { S.ubo, uboBase + kSkyLooseAt, VkDeviceSize( kSkyLooseBytes ) } };
 	VkDescriptorImageInfo ii[8] = {};
 	VkWriteDescriptorSet ws[10] = {};
 	// HLSL t0 atTransTex, t1 atMsTex, t2 atSunView, t3 atMoonView = SkyRun's lut 0, 1, 2, 3
@@ -7997,17 +8051,21 @@ constexpr VkDeviceSize kFxLooseAt = 512;  // b31 past b0 (336), on any minUnifor
 
 struct FxProg
 {
+	static constexpr int kProgRing = 4;
 	const std::uint32_t * code = nullptr;
 	size_t bytes = 0;
 	int ntex = 0, looseBytes = 0;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
 	VkDescriptorSet set = VK_NULL_HANDLE;
+	VkDescriptorSet setRing[kProgRing] = {};
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkShaderModule ps = VK_NULL_HANDLE;
-	VkBuffer ubo = VK_NULL_HANDLE;  // b0 at 0, b31 at kFxLooseAt
+	VkBuffer ubo = VK_NULL_HANDLE;  // b0 at 0, b31 at kFxLooseAt (4-slot ring)
 	VkDeviceMemory uboMem = VK_NULL_HANDLE;
 	std::uint8_t * uboPtr = nullptr;
+	VkDeviceSize uboStride = 0;
+	int ringIdx = 0;
 	VkPipeline pipe[2] = {};  // the air: [0] no blend, [1] premultiplied over the sky; the clouds: [0]
 	int pipeSamples = 0;
 };
@@ -8029,7 +8087,7 @@ struct Fx
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
-	static constexpr int kFxRing = 4;
+	static constexpr int kFxRing = 12;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
 	bool pending = false;
@@ -8042,6 +8100,7 @@ struct Fx
 	// this run's job, written by the drawing thread before the hand
 	int kind = 0;  // 0 the air, 1 the clouds, 2 the far dots (lane VKFAR1), 3 the far cards (lane VKFAR2), 4 the water draw (lane VKWATER3), 6 the fog bloom (lane VKFAR2), 8 rain / snow (lane VKFAR2), 9 the far ground (lane VKFAR3), 10 the underwater fog (lane VKWATER4), 11 the TAA mask's reactive pass (lane VKFAR7), 12 the cloud shadow map (lane VKCLOUD3), 13 the cloud map (lane VKCLOUD4), 14 the farthest depth (lane VKSMALL2), 15 the shading rate images (lane VKSMALL3), 16 the soft-effect layer (lane VKSMALL5), 17 the lightning strips' preview (lane VKOBJ15), 18 far ground mode 2 (lane VKGROUND3), 19 the fly box's bake (lane VKCLOUD5), 21 / 22 the far LOD rings' RT / DG twins (lane VKFAR26), 23 / 24 the far ground's RT / DG twins (lane VKGROUND11)
 	VkFramebuffer fbAir = VK_NULL_HANDLE, fbM = VK_NULL_HANDLE, fbR = VK_NULL_HANDLE;
+	VkFramebuffer fbAirRing[kFxRing] = {}, fbMRing[kFxRing] = {}, fbRRing[kFxRing] = {};
 	int w = 0, h = 0, vp[4] = {}, stencilRef = 1, march = kFxMarch, resolve = kFxResolve, mw = 0, mh = 0, hw = 0, hh = 0;
 	bool blend = false, skipMarch = false;
 	int pipelines = 0;
@@ -8144,10 +8203,11 @@ bool fxStatic( std::string & why )
 		VkDescriptorSetLayoutCreateInfo lci { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 		lci.bindingCount = std::uint32_t( nb );
 		lci.pBindings = b;
-		VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, std::uint32_t( P.ntex ) },
-			{ VK_DESCRIPTOR_TYPE_SAMPLER, std::uint32_t( P.ntex ) } };
+		VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * FxProg::kProgRing },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, std::uint32_t( P.ntex ) * FxProg::kProgRing },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, std::uint32_t( P.ntex ) * FxProg::kProgRing } };
 		VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-		pci.maxSets = 1;
+		pci.maxSets = FxProg::kProgRing;
 		pci.poolSizeCount = 3;
 		pci.pPoolSizes = ps;
 		if ( v.vkCreateDescriptorSetLayout( v.dev, &lci, nullptr, &P.dsl ) != VK_SUCCESS
@@ -8155,24 +8215,29 @@ bool fxStatic( std::string & why )
 			why = "the air / clouds' descriptor set layout / pool failed";
 			return false;
 		}
+		VkDescriptorSetLayout dsls[FxProg::kProgRing];
+		for ( int r = 0; r < FxProg::kProgRing; r++ )
+			dsls[r] = P.dsl;
 		VkDescriptorSetAllocateInfo dai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 		dai.descriptorPool = P.dpool;
-		dai.descriptorSetCount = 1;
-		dai.pSetLayouts = &P.dsl;
+		dai.descriptorSetCount = FxProg::kProgRing;
+		dai.pSetLayouts = dsls;
 		VkPipelineLayoutCreateInfo plci { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 		plci.setLayoutCount = 1;
 		plci.pSetLayouts = &P.dsl;
-		if ( v.vkAllocateDescriptorSets( v.dev, &dai, &P.set ) != VK_SUCCESS
+		if ( v.vkAllocateDescriptorSets( v.dev, &dai, P.setRing ) != VK_SUCCESS
 			|| v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &P.layout ) != VK_SUCCESS ) {
 			why = "the air / clouds' descriptor set / pipeline layout failed";
 			return false;
 		}
+		P.set = P.setRing[0];
 		if ( !fxModule( P.code, P.bytes, P.ps ) ) {
 			why = "the air / clouds' fragment module failed";
 			return false;
 		}
+		P.uboStride = ( ( kFxLooseAt + VkDeviceSize( P.looseBytes ) ) + 255ull ) & ~255ull;
 		VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-		bci.size = kFxLooseAt + VkDeviceSize( P.looseBytes );
+		bci.size = P.uboStride * VkDeviceSize( FxProg::kProgRing );
 		bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 		bool mapped = v.vkCreateBuffer( v.dev, &bci, nullptr, &P.ubo ) == VK_SUCCESS;
 		if ( mapped ) {
@@ -8675,11 +8740,14 @@ void fxDrop()
 		F.pendingRing[r] = false;
 	for ( int & ks : F.kindSlot )
 		ks = -1;
-	for ( VkFramebuffer * fb : { &F.fbAir, &F.fbM, &F.fbR } ) {
-		if ( *fb )
-			vk().vkDestroyFramebuffer( vk().dev, *fb, nullptr );
-		*fb = VK_NULL_HANDLE;
+	for ( int r = 0; r < Fx::kFxRing; r++ ) {
+		for ( VkFramebuffer * fb : { &F.fbAirRing[r], &F.fbMRing[r], &F.fbRRing[r] } ) {
+			if ( *fb )
+				vk().vkDestroyFramebuffer( vk().dev, *fb, nullptr );
+			*fb = VK_NULL_HANDLE;
+		}
 	}
+	F.fbAir = F.fbM = F.fbR = VK_NULL_HANDLE;
 	F.still.clear();
 	fcDrawDrop();
 	fxSemsDrop( gl().ok && F.semCtx == gl().ctx );
@@ -8815,11 +8883,14 @@ void fxWrite( FxProg & P, const VkImageView * views, const int * smp, const std:
 {
 	Vk & v = vk();
 	Fx & F = fx();
+	P.ringIdx = ( P.ringIdx + 1 ) % FxProg::kProgRing;
+	P.set = P.setRing[P.ringIdx];
+	const VkDeviceSize uboBase = VkDeviceSize( P.ringIdx ) * P.uboStride;
 	if ( global )
-		std::memcpy( P.uboPtr, global, size_t( WwVkPresent::kFxGlobalBytes ) );
-	std::memcpy( P.uboPtr + kFxLooseAt, loose, size_t( P.looseBytes ) );
-	VkDescriptorBufferInfo bi[2] = { { P.ubo, 0, VkDeviceSize( WwVkPresent::kFxGlobalBytes ) },
-		{ P.ubo, kFxLooseAt, VkDeviceSize( P.looseBytes ) } };
+		std::memcpy( P.uboPtr + uboBase, global, size_t( WwVkPresent::kFxGlobalBytes ) );
+	std::memcpy( P.uboPtr + uboBase + kFxLooseAt, loose, size_t( P.looseBytes ) );
+	VkDescriptorBufferInfo bi[2] = { { P.ubo, uboBase, VkDeviceSize( WwVkPresent::kFxGlobalBytes ) },
+		{ P.ubo, uboBase + kFxLooseAt, VkDeviceSize( P.looseBytes ) } };
 	VkDescriptorImageInfo ii[2 * kFxMaxTex] = {};
 	VkWriteDescriptorSet ws[2 + 2 * kFxMaxTex] = {};
 	const int n = 2 + 2 * P.ntex;
@@ -8910,7 +8981,9 @@ bool fxWaitSlot( int kind, const char * site, std::string & why )
 			return false;
 		F.pendingRing[next] = false;
 	}
-	if ( kind >= 0 && kind < 32 ) {
+	// Wave 278P: kind 0 (volSky) and kind 1 (clouds) now use 4-slot FxProg UBO/set rings and per-slot
+	// framebuffers, so they never need to wait on the previous frame's same-kind GPU fence!
+	if ( kind >= 2 && kind < 32 ) {
 		const int ks = F.kindSlot[kind];
 		if ( ks >= 0 && ks < Fx::kFxRing && F.pendingRing[ks] ) {
 			if ( !fenceDone( F.fenceRing[ks], true, site, why ) )
@@ -9001,8 +9074,9 @@ bool volSkyRun( const VolSkyRun & t, std::string & why )
 		smp[k] = t.tex[k].sampler;
 	}
 	const VkImageView att[2] = { T.colorView, T.dsView };
-	if ( !fxFb( F.fbAir, F.airPass, att, 2, T.w, T.h ) )
+	if ( !fxFb( F.fbAirRing[F.ringSlot], F.airPass, att, 2, T.w, T.h ) )
 		return breakOff( "the air's framebuffer over the tone frame failed" );
+	F.fbAir = F.fbAirRing[F.ringSlot];
 	fxWrite( F.prog[kFxVolsky], views, smp, t.global, t.loose );
 	F.kind = 0;
 	F.w = t.w;
@@ -9107,8 +9181,9 @@ bool cloudRun( const CloudRun & t, std::string & why )
 			std::swap( smp[0], smp[WwVkPresent::kFlyTex - 1] );
 		}
 		const VkImageView att[2] = { mc->view, md->view };
-		if ( !fxFb( F.fbM, F.cloudPass, att, 2, mc->w, mc->h ) )
+		if ( !fxFb( F.fbMRing[F.ringSlot], F.cloudPass, att, 2, mc->w, mc->h ) )
 			return breakOff( "the march's framebuffer failed" );
+		F.fbM = F.fbMRing[F.ringSlot];
 		fxWrite( M, views, smp, nullptr, t.march );
 	}
 	{
@@ -9122,8 +9197,9 @@ bool cloudRun( const CloudRun & t, std::string & why )
 		const VkImageView views[4] = { march, t.accum ? prevD : marchD, t.accum ? marchD : prevD, prev };
 		const int smp[4] = { kFxLinearClamp, kFxLinearClamp, kFxLinearClamp, kFxLinearClamp };
 		const VkImageView att[2] = { hc->view, hd->view };
-		if ( !fxFb( F.fbR, F.cloudPass, att, 2, t.hw, t.hh ) )
+		if ( !fxFb( F.fbRRing[F.ringSlot], F.cloudPass, att, 2, t.hw, t.hh ) )
 			return breakOff( "the resolve's framebuffer failed" );
+		F.fbR = F.fbRRing[F.ringSlot];
 		fxWrite( R, views, smp, nullptr, t.resolve );
 	}
 	F.kind = 1;

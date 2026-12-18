@@ -2184,10 +2184,10 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 
 				if ( WwVkPresent::directPathTraceDraw( ptFrame, ptWhy ) ) {
 					ptRenderedFull = true;
-					// Schedule smooth progressive convergence while under 128 accumulated frames
+					// Schedule fast progressive convergence while under 128 accumulated frames (2 ms timer: ~250-500 FPS -> <0.5 s to 128 SPP)
 					if ( ptView && WwVkPresent::directPathTraceFrames() < 128u ) {
 						QPointer<GLView> safeView( ptView );
-						QTimer::singleShot( 16, ptView, [safeView]() {
+						QTimer::singleShot( 2, ptView, [safeView]() {
 							if ( safeView && safeView->property( "wwShadingMode" ).toInt() == 2 )
 								safeView->update();
 						} );
