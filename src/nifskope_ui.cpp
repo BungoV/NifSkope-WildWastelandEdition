@@ -26780,12 +26780,72 @@ void NifSkope::initDockWidgets()
 		btnSplit->setToolTip( tr( "Toggle A | B split-screen comparison (drag the vertical divider in the viewport)." ) );
 		vmRow->addWidget( btnSplit, 0 );
 
-		auto * cmbViewMode = new QComboBox( vmOverlay );
-		cmbViewMode->setObjectName( QStringLiteral( "ViewportViewModeCombo" ) );
-		cmbViewMode->setCursor( Qt::ArrowCursor );
-		cmbViewMode->setMinimumWidth( 165 );
-		cmbViewMode->setMaxVisibleItems( 20 );
-		cmbViewMode->setToolTip( tr( "Viewport shading mode or flat inspection channel" ) );
+		struct ViewModeButton final : public QPushButton
+		{
+			using QPushButton::QPushButton;
+		protected:
+			void paintEvent( QPaintEvent * ) override
+			{
+				QPainter p( this );
+				QStyleOptionButton opt;
+				initStyleOption( &opt );
+				const QString savedText = opt.text;
+				opt.text.clear();
+				style()->drawControl( QStyle::CE_PushButton, &opt, &p, this );
+				const QRect textRect = rect().adjusted( 11, 0, -25, 0 );
+				p.setPen( isEnabled() ? QColor( 0xe6, 0xe8, 0xeb ) : QColor( 0x77, 0x7c, 0x84 ) );
+				const QString elided = fontMetrics().elidedText( savedText, Qt::ElideRight, std::max( 0, textRect.width() ) );
+				p.drawText( textRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided );
+				static const QPixmap kChev( QStringLiteral( ":/wnd/chevron_down.xpm" ) );
+				if ( !kChev.isNull() ) {
+					const int cx = width() - 17;
+					const int cy = ( height() - kChev.height() ) / 2;
+					p.drawPixmap( cx, cy, kChev );
+				}
+			}
+		};
+
+		auto * btnViewMode = new ViewModeButton( vmOverlay );
+		btnViewMode->setObjectName( QStringLiteral( "ViewportViewModeButton" ) );
+		btnViewMode->setCursor( Qt::ArrowCursor );
+		btnViewMode->setFixedWidth( 205 );
+		btnViewMode->setToolTip( tr( "Select Primary (A) view or mark Secondary (B) channel for A|B split comparison" ) );
+		btnViewMode->setStyleSheet( QStringLiteral(
+			"QPushButton#ViewportViewModeButton { background: #232529; color: #e6e8eb; "
+			"border: 1px solid #3c3f45; border-radius: 3px; min-height: 24px; max-height: 24px; "
+			"padding: 0px 24px 0px 10px; text-align: left; outline: none; } "
+			"QPushButton#ViewportViewModeButton:hover { background: #2e3239; border-color: #707887; } "
+			"QPushButton#ViewportViewModeButton[menuOpen=\"true\"] { background: #26282d; border: 1px solid #444850; "
+			"border-bottom-color: #26282d; border-top-left-radius: 3px; border-top-right-radius: 3px; "
+			"border-bottom-left-radius: 0px; border-bottom-right-radius: 0px; color: #f2f3f5; }" ) );
+
+		auto * vmPopup = new QFrame( btnViewMode, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
+		vmPopup->setObjectName( QStringLiteral( "ViewportViewModePopup" ) );
+		vmPopup->setStyleSheet( QStringLiteral(
+			"QFrame#ViewportViewModePopup { background: #26282d; border: 1px solid #444850; border-top: none; "
+			"border-top-left-radius: 0px; border-top-right-radius: 0px; "
+			"border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; }" ) );
+		auto * vmPopLay = new QVBoxLayout( vmPopup );
+		vmPopLay->setContentsMargins( 4, 4, 4, 4 );
+		vmPopLay->setSpacing( 4 );
+
+		auto * edtVmSearch = new QLineEdit( vmPopup );
+		edtVmSearch->setPlaceholderText( tr( "Search views & channels..." ) );
+		edtVmSearch->setClearButtonEnabled( true );
+		edtVmSearch->setStyleSheet( kComboSearchQss );
+		vmPopLay->addWidget( edtVmSearch );
+
+		auto * lstVm = new QListWidget( vmPopup );
+		lstVm->setFrameShape( QFrame::NoFrame );
+		lstVm->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+		lstVm->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
+		lstVm->setSelectionMode( QAbstractItemView::NoSelection );
+		lstVm->setFocusPolicy( Qt::NoFocus );
+		lstVm->setFixedHeight( 340 );
+		lstVm->setStyleSheet( QStringLiteral(
+			"QListWidget { background: transparent; border: none; outline: 0; padding: 0px; }"
+			"QListWidget::item { background: transparent; border: none; padding: 0px; margin: 0px; }" ) );
+		vmPopLay->addWidget( lstVm );
 
 		struct FlatChanDef { int id; const char * label; };
 		static const FlatChanDef kFlatChans[] = {
@@ -26828,27 +26888,35 @@ void NifSkope::initDockWidgets()
 			{ 36, "Anisotropy" },
 			{ 37, "Glints / Retroreflection" },
 		};
-		{
-			auto addHdr = [cmbViewMode]( const QString & title ) {
-				cmbViewMode->addItem( title, QVariant() );
-				if ( auto * model = qobject_cast<QStandardItemModel *>( cmbViewMode->model() ) ) {
-					if ( QStandardItem * item = model->item( cmbViewMode->count() - 1 ) ) {
-						item->setEnabled( false );
-						QFont f = item->font();
-						f.setBold( true );
-						f.setPointSizeF( std::max( 7.5, f.pointSizeF() - 1.0 ) );
-						item->setFont( f );
-					}
-				}
-			};
-			addHdr( tr( "SHADING" ) );
-			cmbViewMode->addItem( tr( "Real-Time" ), QStringLiteral( "mode:1" ) );
-			cmbViewMode->addItem( tr( "Path Traced" ), QStringLiteral( "mode:2" ) );
-			addHdr( tr( "CHANNELS" ) );
+		auto vmFlatChanLabel = []( int id ) -> QString {
 			for ( const FlatChanDef & d : kFlatChans )
-				cmbViewMode->addItem( QObject::tr( d.label ), d.id );
-		}
-		vmRow->addWidget( cmbViewMode, 0 );
+				if ( d.id == id ) return QObject::tr( d.label );
+			return QObject::tr( "Base Color / Diffuse" );
+		};
+
+		struct VmPopupHideWatch final : public QObject
+		{
+			QPointer<QPushButton> btn;
+			explicit VmPopupHideWatch( QPushButton * b, QObject * parent ) : QObject( parent ), btn( b ) {}
+			bool eventFilter( QObject * o, QEvent * e ) override
+			{
+				if ( e->type() == QEvent::Hide && btn ) {
+					btn->setProperty( "menuOpen", false );
+					btn->style()->unpolish( btn );
+					btn->style()->polish( btn );
+					btn->update();
+				}
+				return QObject::eventFilter( o, e );
+			}
+		};
+		vmPopup->installEventFilter( new VmPopupHideWatch( btnViewMode, vmPopup ) );
+
+		auto vmLastLitMode = std::make_shared<int>( 1 );
+		auto vmCurMode = std::make_shared<int>( 1 );
+		auto vmCurChan = std::make_shared<int>( std::clamp( QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt(), 0, 37 ) );
+		auto vmRebuildList = std::make_shared<std::function<void()>>();
+
+		vmRow->addWidget( btnViewMode, 0 );
 		vmOverlay->adjustSize();
 		this->setProperty( "wwViewModeOverlay", QVariant::fromValue<QObject *>( vmOverlay ) );
 
@@ -27579,21 +27647,25 @@ void NifSkope::initDockWidgets()
 			}
 		};
 
-		auto syncViewModeCombo = [cmbViewMode]( int m, int chanId ) {
-			if ( !cmbViewMode ) return;
-			QSignalBlocker blk( cmbViewMode );
-			int target = -1;
-			if ( m == 1 )
-				target = cmbViewMode->findData( QStringLiteral( "mode:1" ) );
-			else if ( m == 2 )
-				target = cmbViewMode->findData( QStringLiteral( "mode:2" ) );
-			else
-				target = cmbViewMode->findData( chanId );
-			if ( target >= 0 )
-				cmbViewMode->setCurrentIndex( target );
+		auto syncViewModeBtn = [btnViewMode, vmCurMode, vmCurChan, vmLastLitMode, vmFlatChanLabel, vmPopup, vmRebuildList]( int m, int chanId ) {
+			*vmCurMode = m;
+			if ( m == 1 || m == 2 )
+				*vmLastLitMode = m;
+			if ( chanId >= 0 )
+				*vmCurChan = chanId;
+			if ( btnViewMode ) {
+				if ( m == 1 )
+					btnViewMode->setText( tr( "Real-Time" ) );
+				else if ( m == 2 )
+					btnViewMode->setText( tr( "Path Traced" ) );
+				else
+					btnViewMode->setText( vmFlatChanLabel( *vmCurChan ) );
+			}
+			if ( vmPopup && vmPopup->isVisible() && *vmRebuildList )
+				( *vmRebuildList )();
 		};
 
-		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp, syncViewModeCombo]( int m ) {
+		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp, syncViewModeBtn]( int m ) {
 			m = std::clamp( m, 0, 2 );
 			if ( m < modeBtns.size() ) {
 				QSignalBlocker b( modeBtns.at( m ) );
@@ -27608,33 +27680,163 @@ void NifSkope::initDockWidgets()
 			shadeButton->setIcon( tlMakeIcon( modeIcons.at( m ), icoColHdr ) );
 			shadeButton->setToolTip( tr( "Viewport shading: %1\n%2" ).arg( modeLabels.at( m ), modeTips.at( m ) ) );
 			pushProp( "wwShadingMode", m, QStringLiteral( "GLView/Shading/Mode" ) );
-			syncViewModeCombo( m, QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );
+			syncViewModeBtn( m, QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );
 		};
+
+		*vmRebuildList = [lstVm, edtVmSearch, vmPopup, vmCurMode, vmCurChan, applyShadingMode, pushProp, syncViewModeBtn]() {
+			if ( !lstVm ) return;
+			const QString filter = edtVmSearch ? edtVmSearch->text().trimmed() : QString();
+			const int curMode = *vmCurMode;
+			const int curChan = *vmCurChan;
+			lstVm->clear();
+
+			const QString kPillBase = QStringLiteral(
+				"QToolButton { border-radius: 3px; font-size: 7.5pt; font-weight: 700; padding: 0px; min-width: 18px; max-width: 18px; min-height: 16px; max-height: 16px; } " );
+			const QString kPillAOff = kPillBase + QStringLiteral(
+				"QToolButton { background: #2d3036; border: 1px solid #444850; color: #8c929c; } "
+				"QToolButton:hover { background: #3b4f73; border-color: #5b8def; color: #ffffff; }" );
+			const QString kPillAOn = kPillBase + QStringLiteral(
+				"QToolButton { background: #4772b3; border: 1px solid #5d8cd4; color: #ffffff; }" );
+			const QString kPillBOff = kPillBase + QStringLiteral(
+				"QToolButton { background: #2d3036; border: 1px solid #444850; color: #8c929c; } "
+				"QToolButton:hover { background: #6b4b22; border-color: #d9943b; color: #ffffff; }" );
+			const QString kPillBOn = kPillBase + QStringLiteral(
+				"QToolButton { background: #c27824; border: 1px solid #e0963e; color: #ffffff; }" );
+
+			auto addSectionHeader = [lstVm]( const QString & title ) {
+				auto * it = new QListWidgetItem( lstVm );
+				it->setFlags( Qt::NoItemFlags );
+				auto * lbl = new QLabel( title, lstVm );
+				lbl->setStyleSheet( QStringLiteral(
+					"color: #8c929c; font-size: 7.5pt; font-weight: 700; padding: 5px 6px 2px 6px; background: transparent;" ) );
+				it->setSizeHint( QSize( 0, 22 ) );
+				lstVm->setItemWidget( it, lbl );
+			};
+
+			auto addRow = [&]( const QString & label, bool isPrimary, bool hasSecondary, bool isSecondary,
+				std::function<void( bool closePopup )> onPrimary, std::function<void()> onSecondary ) {
+				auto * it = new QListWidgetItem( lstVm );
+				it->setFlags( Qt::ItemIsEnabled );
+				it->setSizeHint( QSize( 0, 26 ) );
+
+				auto * row = new QWidget( lstVm );
+				row->setObjectName( QStringLiteral( "VmRow" ) );
+				row->setStyleSheet( isPrimary
+					? QStringLiteral( "QWidget#VmRow { background: #334d80; border-radius: 3px; }" )
+					: QStringLiteral( "QWidget#VmRow { background: transparent; border-radius: 3px; } QWidget#VmRow:hover { background: #32353b; }" ) );
+				auto * hl = new QHBoxLayout( row );
+				hl->setContentsMargins( 6, 2, 4, 2 );
+				hl->setSpacing( 3 );
+
+				auto * nameBtn = new QPushButton( label, row );
+				nameBtn->setFlat( true );
+				nameBtn->setCursor( Qt::PointingHandCursor );
+				nameBtn->setStyleSheet( isPrimary
+					? QStringLiteral( "QPushButton { background: transparent; border: none; color: #ffffff; text-align: left; padding: 0px; min-height: 0px; max-height: 22px; }" )
+					: QStringLiteral( "QPushButton { background: transparent; border: none; color: #e6e8eb; text-align: left; padding: 0px; min-height: 0px; max-height: 22px; }" ) );
+				QObject::connect( nameBtn, &QPushButton::clicked, row, [onPrimary]() { onPrimary( true ); } );
+				hl->addWidget( nameBtn, 1 );
+
+				auto * pillA = new QToolButton( row );
+				pillA->setText( QStringLiteral( "A" ) );
+				pillA->setCursor( Qt::PointingHandCursor );
+				pillA->setToolTip( QObject::tr( "Set as Primary (A) view" ) );
+				pillA->setStyleSheet( isPrimary ? kPillAOn : kPillAOff );
+				QObject::connect( pillA, &QToolButton::clicked, row, [onPrimary]() { onPrimary( false ); } );
+				hl->addWidget( pillA, 0 );
+
+				if ( hasSecondary ) {
+					auto * pillB = new QToolButton( row );
+					pillB->setText( QStringLiteral( "B" ) );
+					pillB->setCursor( Qt::PointingHandCursor );
+					pillB->setToolTip( QObject::tr( "Set as Secondary (B) view for A|B split comparison" ) );
+					pillB->setStyleSheet( isSecondary ? kPillBOn : kPillBOff );
+					QObject::connect( pillB, &QToolButton::clicked, row, [onSecondary]() { onSecondary(); } );
+					hl->addWidget( pillB, 0 );
+				} else {
+					hl->addSpacing( 21 );
+				}
+
+				lstVm->setItemWidget( it, row );
+			};
+
+			const bool matchRt = filter.isEmpty() || tr( "Real-Time" ).contains( filter, Qt::CaseInsensitive );
+			const bool matchPt = filter.isEmpty() || tr( "Path Traced" ).contains( filter, Qt::CaseInsensitive );
+			if ( matchRt || matchPt ) {
+				addSectionHeader( tr( "SHADING" ) );
+				if ( matchRt ) {
+					addRow( tr( "Real-Time" ), curMode == 1, false, false,
+						[applyShadingMode, vmPopup]( bool closePop ) {
+							applyShadingMode( 1 );
+							if ( closePop && vmPopup ) vmPopup->hide();
+						}, {} );
+				}
+				if ( matchPt ) {
+					addRow( tr( "Path Traced" ), curMode == 2, false, false,
+						[applyShadingMode, vmPopup]( bool closePop ) {
+							applyShadingMode( 2 );
+							if ( closePop && vmPopup ) vmPopup->hide();
+						}, {} );
+				}
+			}
+
+			bool addedChanHdr = false;
+			for ( const FlatChanDef & d : kFlatChans ) {
+				const QString lbl = QObject::tr( d.label );
+				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) )
+					continue;
+				if ( !addedChanHdr ) {
+					addedChanHdr = true;
+					addSectionHeader( tr( "CHANNELS" ) );
+				}
+				const int cid = d.id;
+				addRow( lbl, curMode == 0 && curChan == cid, true, curChan == cid,
+					[cid, pushProp, applyShadingMode, vmPopup]( bool closePop ) {
+						pushProp( "wwFlatChannel", cid, QStringLiteral( "GLView/Shading/FlatChannel" ) );
+						applyShadingMode( 0 );
+						if ( closePop && vmPopup ) vmPopup->hide();
+					},
+					[cid, pushProp, syncViewModeBtn, vmCurMode]() {
+						pushProp( "wwFlatChannel", cid, QStringLiteral( "GLView/Shading/FlatChannel" ) );
+						syncViewModeBtn( *vmCurMode, cid );
+					} );
+			}
+		};
+
+		connect( btnViewMode, &QPushButton::clicked, btnViewMode, [btnViewMode, vmPopup, edtVmSearch, vmRebuildList]() {
+			if ( vmPopup->isVisible() ) {
+				vmPopup->hide();
+				return;
+			}
+			const int popW = std::max( btnViewMode->width(), 240 );
+			vmPopup->setFixedWidth( popW );
+			if ( edtVmSearch ) {
+				QSignalBlocker b( edtVmSearch );
+				edtVmSearch->clear();
+			}
+			if ( *vmRebuildList )
+				( *vmRebuildList )();
+			btnViewMode->setProperty( "menuOpen", true );
+			btnViewMode->style()->unpolish( btnViewMode );
+			btnViewMode->style()->polish( btnViewMode );
+			btnViewMode->update();
+			const QPoint br = btnViewMode->mapToGlobal( QPoint( btnViewMode->width() - popW, btnViewMode->height() - 1 ) );
+			vmPopup->move( br );
+			vmPopup->show();
+			if ( edtVmSearch )
+				edtVmSearch->setFocus();
+		} );
+		connect( edtVmSearch, &QLineEdit::textChanged, lstVm, [vmRebuildList]( const QString & ) {
+			if ( *vmRebuildList )
+				( *vmRebuildList )();
+		} );
 
 		connect( modeGrp, &QButtonGroup::idClicked, this, [applyShadingMode]( int id ) {
 			applyShadingMode( id );
 		} );
-		connect( cmbViewMode, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [cmbViewMode, pushProp, applyShadingMode]( int idx ) {
-			const QVariant v = cmbViewMode->itemData( idx );
-			if ( !v.isValid() ) return;
-			if ( v.typeId() == QMetaType::QString ) {
-				const QString s = v.toString();
-				if ( s == QLatin1String( "mode:1" ) ) {
-					applyShadingMode( 1 );
-					return;
-				}
-				if ( s == QLatin1String( "mode:2" ) ) {
-					applyShadingMode( 2 );
-					return;
-				}
-			}
-			const int chanId = v.toInt();
-			if ( chanId >= 0 ) {
-				pushProp( "wwFlatChannel", chanId, QStringLiteral( "GLView/Shading/FlatChannel" ) );
-				applyShadingMode( 0 );
-			}
-		} );
-		connect( btnSplit, &QToolButton::toggled, this, [pushProp]( bool on ) {
+		connect( btnSplit, &QToolButton::toggled, this, [pushProp, vmCurMode, vmLastLitMode, applyShadingMode]( bool on ) {
+			if ( on && *vmCurMode == 0 )
+				applyShadingMode( *vmLastLitMode );
 			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
 		} );
 		connect( sldHour, &QSlider::valueChanged, this, [lblHour, pushProp]( int v ) {
