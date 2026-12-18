@@ -1836,6 +1836,7 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 	t.w = w;
 	t.h = h;
 	t.samples = std::max( 1, samples );
+	t.red = ( sceneDepthKey == 0 ) ? 1 : 0; // Wave 277v: sky backdrop pass (no geometry yet) skips stencil==1 test
 	t.vp[0] = 0;
 	t.vp[1] = 0;
 	t.vp[2] = w;

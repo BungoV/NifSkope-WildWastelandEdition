@@ -157,7 +157,7 @@ float3 cvLtLight( float2 uv, float a )
 void frag_main()
 {
 	float2 uv = ( gl_FragCoord.xy - cvRect.xy ) * cvRect.zw;
-	if ( cvFront >= 1 ) {
+	if ( cvFront >= 1 && cvSceneZ.w > 0.5 ) {
 		float z = cvScene.Sample( _cvScene_sampler, uv ).r;
 		if ( z <= 1e-6 )
 			discard;
