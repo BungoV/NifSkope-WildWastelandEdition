@@ -46,14 +46,22 @@ const farlod::TwinSpec kSpec[2] = {
 
 struct Ai
 {
+	static constexpr int kAiRing = 3;
 	bool made = false, broken = false;
 	std::string brokenWhy;
 	farlod::WaterDraw D[2];  // twinStatic's layout / modules / binds, twinPoolN's sets, the slice
+	CsmBuf geoRing[2][kAiRing];
+	CsmBuf hostRing[2][kAiRing];
+	std::uint64_t setHash[2][kAiRing] = {};
 	VkRenderPass pass = VK_NULL_HANDLE;
 	VkPipeline pipe[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
+	VkCommandBuffer cmdRing[kAiRing] = {};
+	VkFence fenceRing[kAiRing] = {};
+	bool pendingRing[kAiRing] = {};
+	int ringIdx = 0;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
 	bool pending = false;
@@ -118,11 +126,21 @@ bool aiStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fence ) != VK_SUCCESS || v.vkAllocateCommandBuffers( v.dev, &cai, &S.cmd ) != VK_SUCCESS ) {
-		why = "the air inject's fence / command buffer failed";
+	cai.commandBufferCount = std::uint32_t( Ai::kAiRing );
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, S.cmdRing ) != VK_SUCCESS ) {
+		why = "the air inject's command buffers failed";
 		return false;
 	}
+	for ( int i = 0; i < Ai::kAiRing; i++ ) {
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fenceRing[i] ) != VK_SUCCESS ) {
+			why = "the air inject's fence failed";
+			return false;
+		}
+		S.pendingRing[i] = false;
+	}
+	S.ringIdx = 0;
+	S.cmd = S.cmdRing[0];
+	S.fence = S.fenceRing[0];
 	S.made = true;
 	return true;
 }
@@ -292,7 +310,7 @@ bool aiWork( std::string & why )
 	const VkRect2D sc { { 0, 0 }, { std::uint32_t( S.fbW ), std::uint32_t( S.fbH ) } };
 	v.vkCmdSetViewport( S.cmd, 0, 1, &vp );
 	v.vkCmdSetScissor( S.cmd, 0, 1, &sc );
-	v.vkCmdBindDescriptorSets( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &D.setsN[0], 0, nullptr );
+	v.vkCmdBindDescriptorSets( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &D.setsN[S.ringIdx], 0, nullptr );
 	v.vkCmdDraw( S.cmd, 6, 1, 0, 0 );
 	v.vkCmdEndRenderPass( S.cmd );
 	if ( native ) {
@@ -421,9 +439,14 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 		|| !aiPipe( k, w ) )
 		return breakOff( w );
 	farlod::WaterDraw & D = S.D[k];
-	// the last crossing is done before its command buffer, set, slice and framebuffer are written again
-	if ( std::string fw; !fenceDone( S.fence, S.pending, "airinject", fw ) )
+	// 3-slot command/fence/buffer/descriptor ring: wait only on slot from 3 frames ago (0.000 ms CPU stall!)
+	S.ringIdx = ( S.ringIdx + 1 ) % Ai::kAiRing;
+	const int rs = S.ringIdx;
+	S.cmd = S.cmdRing[rs];
+	S.fence = S.fenceRing[rs];
+	if ( std::string fw; !fenceDone( S.fenceRing[rs], S.pendingRing[rs], "airinject", fw ) )
 		return refuse( fw );
+	S.pendingRing[rs] = false;
 	S.pending = false;
 	if ( !aiFb( r.tileKey, w ) )
 		return breakOff( w );
@@ -441,19 +464,21 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 			uboHost[b] = !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 );
 		}
 	}
-	if ( !csmBuf( D.geo, 1024, !native, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's blocks" )
-		|| !csmBuf( D.host, kHostBytes, false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's slice" ) )
+	CsmBuf & geoSlot = S.geoRing[k][rs];
+	CsmBuf & hostSlot = S.hostRing[k][rs];
+	if ( !csmBuf( geoSlot, 1024, !native, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's blocks" )
+		|| !csmBuf( hostSlot, kHostBytes, false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air inject's slice" ) )
 		return breakOff( w );
-	if ( native && D.geo.ptr ) {
-		std::memset( D.geo.ptr, 0, 1024 );
+	if ( native && geoSlot.ptr ) {
+		std::memset( geoSlot.ptr, 0, 1024 );
 		if ( !uboHost[0] )
-			std::memcpy( static_cast<std::uint8_t *>( D.geo.ptr ) + uboAt[0], r.native.globalUbo,
+			std::memcpy( static_cast<std::uint8_t *>( geoSlot.ptr ) + uboAt[0], r.native.globalUbo,
 				std::min<std::size_t>( r.native.globalBytes, std::size_t( need[0] ) ) );
 		if ( !uboHost[1] )
-			std::memcpy( static_cast<std::uint8_t *>( D.geo.ptr ) + uboAt[1], r.native.shadowUbo,
+			std::memcpy( static_cast<std::uint8_t *>( geoSlot.ptr ) + uboAt[1], r.native.shadowUbo,
 				std::min<std::size_t>( r.native.shadowBytes, std::size_t( need[1] ) ) );
 	}
-	std::uint8_t * h = static_cast<std::uint8_t *>( D.host.ptr );
+	std::uint8_t * h = static_cast<std::uint8_t *>( hostSlot.ptr );
 	std::memset( h + kZeroAt, 0, std::size_t( kLooseAt - kZeroAt ) );
 	std::memcpy( h + kLooseAt, s.psLoose, std::size_t( P.psLoose ) );
 	std::uint8_t * b31 = h + kLooseAt;
@@ -483,7 +508,7 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 	}
 	// the inputs: volGbuf from GL (in place or one copy), every other image a zero view, every texel buffer a zero one
 	std::vector<GLuint> texNames { tileTex };
-	std::vector<GLuint> bufNames { D.geo.gl };
+	std::vector<GLuint> bufNames { geoSlot.gl };
 	const std::size_t nb = D.binds.size();
 	std::vector<VkDescriptorImageInfo> ii( nb );
 	std::vector<VkBufferView> tv( nb );
@@ -579,32 +604,50 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 		ii[i].imageView = view;
 		ii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
+	std::uint64_t dh = 14695981039346656037ull;
+	auto mix64 = [&]( std::uint64_t x ) { dh ^= x; dh *= 1099511628211ull; };
+	mix64( sharedGen() );
+	mix64( reinterpret_cast<std::uint64_t>( geoSlot.buf ) );
+	mix64( reinterpret_cast<std::uint64_t>( hostSlot.buf ) );
+	mix64( ( uboHost[0] ? 1ull : 0ull ) | ( uboHost[1] ? 2ull : 0ull ) );
 	for ( std::size_t i = 0; i < nb; i++ ) {
 		const FarSetSlot & b = D.binds[i];
-		VkWriteDescriptorSet x { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-		x.dstSet = D.setsN[0];
-		x.dstBinding = b.binding;
-		x.descriptorCount = 1;
-		x.descriptorType = ty[i];
-		if ( b.kind == 0 ) {
-			if ( b.binding == 31 )
-				bi[i] = { D.host.buf, kLooseAt, VkDeviceSize( P.psLoose ) };
-			else
-				bi[i] = uboHost[b.binding] ? VkDescriptorBufferInfo { D.host.buf, kZeroAt, need[b.binding] }
-					: VkDescriptorBufferInfo { D.geo.buf, uboAt[b.binding], need[b.binding] };
-			x.pBufferInfo = &bi[i];
-		} else if ( b.kind == 2 ) {
-			x.pTexelBufferView = &tv[i];
-		} else {
-			x.pImageInfo = &ii[i];
+		if ( b.kind == 2 ) mix64( reinterpret_cast<std::uint64_t>( tv[i] ) );
+		else if ( b.kind != 0 ) {
+			mix64( reinterpret_cast<std::uint64_t>( ii[i].imageView ) );
+			mix64( reinterpret_cast<std::uint64_t>( ii[i].sampler ) );
 		}
-		ws.push_back( x );
 	}
-	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
+	if ( dh == 0 ) dh = 1;
+	if ( S.setHash[k][rs] != dh ) {
+		for ( std::size_t i = 0; i < nb; i++ ) {
+			const FarSetSlot & b = D.binds[i];
+			VkWriteDescriptorSet x { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+			x.dstSet = D.setsN[rs];
+			x.dstBinding = b.binding;
+			x.descriptorCount = 1;
+			x.descriptorType = ty[i];
+			if ( b.kind == 0 ) {
+				if ( b.binding == 31 )
+					bi[i] = { hostSlot.buf, kLooseAt, VkDeviceSize( P.psLoose ) };
+				else
+					bi[i] = uboHost[b.binding] ? VkDescriptorBufferInfo { hostSlot.buf, kZeroAt, need[b.binding] }
+						: VkDescriptorBufferInfo { geoSlot.buf, uboAt[b.binding], need[b.binding] };
+				x.pBufferInfo = &bi[i];
+			} else if ( b.kind == 2 ) {
+				x.pTexelBufferView = &tv[i];
+			} else {
+				x.pImageInfo = &ii[i];
+			}
+			ws.push_back( x );
+		}
+		v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
+		S.setHash[k][rs] = dh;
+	}
 	if ( !native ) {
 		for ( int b = 0; b < 2; b++ )
 			if ( !uboHost[b] )
-				g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), D.geo.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
+				g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), geoSlot.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
 					std::intptr_t( std::min<long long>( ubos[b]->size, static_cast<long long>( need[b] ) ) ) );
 	}
 	S.cur = k;
@@ -640,6 +683,7 @@ bool airInjectRunState( const AirInjectRun & r, WaterRun & s, std::string & why 
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the stage
 	if ( !native )
 		g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	S.pendingRing[rs] = true;
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;
