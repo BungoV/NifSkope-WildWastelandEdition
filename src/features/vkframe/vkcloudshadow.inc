@@ -249,14 +249,11 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 	const Shared * tgt = sharedFind( t.key );
 	if ( !tgt || !tgt->view || tgt->w != t.n || tgt->h != t.n )
 		return refuse( "the map is not a shared RGBA16F n x n target" );
-	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again
-	if ( F.pending ) {
-		v.vkWaitForFences( v.dev, 1, &F.fence, VK_TRUE, 1000000000ull );
-		F.pending = false;
-	}
 	std::string w;
 	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !csStatic( w ) )
 		return breakOff( w );
+	if ( !fxWaitSlot( 12, "cloudshadow", w ) )
+		return refuse( w );
 	FxNames names;
 	if ( !native )
 		names.add( tgt->tex );

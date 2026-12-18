@@ -31,6 +31,11 @@ struct At
 	VkPipeline pipe[2][2] = {};                                 // [twin][strata]
 	VkDescriptorPool pool[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	std::vector<VkDescriptorSet> sets[2];
+	// Wave 278D: 2-bank descriptor set cache (for alternating ping-pong volHist views -> 0 vkUpdateDescriptorSets/frame steady state)
+	std::uint64_t setHash[2][2] = {};
+	std::size_t setBankSlices[2] = {};
+	int nextBank[2] = {};
+	int curBank = 0;
 	CsmBuf host;  // slices x kHostBytes: a slice's zeros + b31
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
@@ -216,17 +221,21 @@ bool atSems( std::string & why )
 	return true;
 }
 
-// `n` sets of twin k's layout from the pass's own pool (twinPoolN holds 32, a grid has 64 slices)
+// `2 * n` sets (2 ping-pong banks) of twin k's layout from the pass's own pool (twinPoolN holds 32, a grid has 64 slices)
 bool atPool( int k, std::size_t n, std::string & why )
 {
 	Vk & v = vk();
 	At & S = atS();
-	if ( S.sets[k].size() >= n )
+	if ( S.setBankSlices[k] >= n && S.sets[k].size() >= 2u * S.setBankSlices[k] )
 		return true;
 	if ( S.pool[k] )
 		v.vkDestroyDescriptorPool( v.dev, S.pool[k], nullptr );
 	S.pool[k] = VK_NULL_HANDLE;
 	S.sets[k].clear();
+	S.setHash[k][0] = S.setHash[k][1] = 0;
+	S.setBankSlices[k] = 0;
+	S.nextBank[k] = 0;
+	const std::size_t totalSets = 2u * n;
 	std::uint32_t cnt[4] = {};
 	for ( const FarSetSlot & b : S.D[k].binds )
 		cnt[b.kind]++;
@@ -235,26 +244,27 @@ bool atPool( int k, std::size_t n, std::string & why )
 	std::vector<VkDescriptorPoolSize> ps;
 	for ( int t = 0; t < 4; t++ )
 		if ( cnt[t] )
-			ps.push_back( { kType[t], cnt[t] * std::uint32_t( n ) } );
+			ps.push_back( { kType[t], cnt[t] * std::uint32_t( totalSets ) } );
 	VkDescriptorPoolCreateInfo pi { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pi.maxSets = std::uint32_t( n );
+	pi.maxSets = std::uint32_t( totalSets );
 	pi.poolSizeCount = std::uint32_t( ps.size() );
 	pi.pPoolSizes = ps.data();
 	if ( v.vkCreateDescriptorPool( v.dev, &pi, nullptr, &S.pool[k] ) != VK_SUCCESS ) {
 		why = "the air temporal reader's descriptor pool failed";
 		return false;
 	}
-	std::vector<VkDescriptorSetLayout> l( n, S.D[k].dsl );
+	std::vector<VkDescriptorSetLayout> l( totalSets, S.D[k].dsl );
 	VkDescriptorSetAllocateInfo ai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	ai.descriptorPool = S.pool[k];
-	ai.descriptorSetCount = std::uint32_t( n );
+	ai.descriptorSetCount = std::uint32_t( totalSets );
 	ai.pSetLayouts = l.data();
-	S.sets[k].resize( n );
+	S.sets[k].resize( totalSets );
 	if ( v.vkAllocateDescriptorSets( v.dev, &ai, S.sets[k].data() ) != VK_SUCCESS ) {
 		S.sets[k].clear();
 		why = "the air temporal reader's descriptor sets failed";
 		return false;
 	}
+	S.setBankSlices[k] = n;
 	return true;
 }
 
@@ -353,7 +363,8 @@ bool atWorkOn( At & S, std::string & why )
 		rbi.framebuffer = S.fbs[std::size_t( k )];
 		rbi.renderArea = sc;
 		v.vkCmdBeginRenderPass( S.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE );
-		v.vkCmdBindDescriptorSets( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1, &S.sets[S.cur][std::size_t( k )], 0, nullptr );
+		v.vkCmdBindDescriptorSets( S.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, D.layout, 0, 1,
+			&S.sets[S.cur][std::size_t( S.curBank ) * S.setBankSlices[S.cur] + std::size_t( k )], 0, nullptr );
 		v.vkCmdDraw( S.cmd, 6, 1, 0, 0 );
 		v.vkCmdEndRenderPass( S.cmd );
 	}
@@ -765,36 +776,66 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 		ii[i].imageView = view;
 		ii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
-	// every slice's set: the same inputs, its own b31
-	std::vector<VkDescriptorBufferInfo> b31( std::size_t( r.slices ) );
-	std::vector<VkWriteDescriptorSet> ws;
-	ws.reserve( nb * std::size_t( r.slices ) );
-	for ( int z = 0; z < r.slices; z++ ) {
-		b31[std::size_t( z )] = { S.host.buf, VkDeviceSize( z ) * kHostBytes + kLooseAt, VkDeviceSize( P.psLoose ) };
-		for ( std::size_t i = 0; i < nb; i++ ) {
-			const FarSetSlot & b = D.binds[i];
-			VkWriteDescriptorSet x { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-			x.dstSet = S.sets[k][std::size_t( z )];
-			x.dstBinding = b.binding;
-			x.descriptorCount = 1;
-			x.descriptorType = ty[i];
-			if ( b.kind == 0 ) {
-				if ( b.binding == 31 ) {
-					x.pBufferInfo = &b31[std::size_t( z )];
-				} else {
-					bi[i] = uboHost[b.binding] ? VkDescriptorBufferInfo { S.host.buf, kZeroAt, need[b.binding] }
-						: VkDescriptorBufferInfo { D.geo.buf, uboAt[b.binding], need[b.binding] };
-					x.pBufferInfo = &bi[i];
-				}
-			} else if ( b.kind == 2 ) {
-				x.pTexelBufferView = &tv[i];
-			} else {
-				x.pImageInfo = &ii[i];
-			}
-			ws.push_back( x );
+	// Wave 278D: 2-bank descriptor cache — skip 1,280 vkUpdateDescriptorSets/frame when ping-pong views are unchanged
+	std::uint64_t dh = 14695981039346656037ull;
+	auto mix64 = [&]( std::uint64_t x ) { dh ^= x; dh *= 1099511628211ull; };
+	mix64( sharedGen() );
+	mix64( std::uint64_t( r.slices ) );
+	mix64( reinterpret_cast<std::uint64_t>( D.geo.buf ) );
+	mix64( reinterpret_cast<std::uint64_t>( S.host.buf ) );
+	mix64( ( uboHost[0] ? 1ull : 0ull ) | ( uboHost[1] ? 2ull : 0ull ) );
+	for ( std::size_t i = 0; i < nb; i++ ) {
+		const FarSetSlot & b = D.binds[i];
+		if ( b.kind == 2 )
+			mix64( reinterpret_cast<std::uint64_t>( tv[i] ) );
+		else if ( b.kind != 0 ) {
+			mix64( reinterpret_cast<std::uint64_t>( ii[i].imageView ) );
+			mix64( reinterpret_cast<std::uint64_t>( ii[i].sampler ) );
 		}
 	}
-	v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
+	if ( dh == 0 )
+		dh = 1;
+	int bank = -1;
+	if ( S.setHash[k][0] == dh )
+		bank = 0;
+	else if ( S.setHash[k][1] == dh )
+		bank = 1;
+	if ( bank < 0 ) {
+		bank = S.nextBank[k];
+		S.nextBank[k] ^= 1;
+		const std::size_t baseIdx = std::size_t( bank ) * S.setBankSlices[k];
+		std::vector<VkDescriptorBufferInfo> b31( std::size_t( r.slices ) );
+		std::vector<VkWriteDescriptorSet> ws;
+		ws.reserve( nb * std::size_t( r.slices ) );
+		for ( int z = 0; z < r.slices; z++ ) {
+			b31[std::size_t( z )] = { S.host.buf, VkDeviceSize( z ) * kHostBytes + kLooseAt, VkDeviceSize( P.psLoose ) };
+			for ( std::size_t i = 0; i < nb; i++ ) {
+				const FarSetSlot & b = D.binds[i];
+				VkWriteDescriptorSet x { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+				x.dstSet = S.sets[k][baseIdx + std::size_t( z )];
+				x.dstBinding = b.binding;
+				x.descriptorCount = 1;
+				x.descriptorType = ty[i];
+				if ( b.kind == 0 ) {
+					if ( b.binding == 31 ) {
+						x.pBufferInfo = &b31[std::size_t( z )];
+					} else {
+						bi[i] = uboHost[b.binding] ? VkDescriptorBufferInfo { S.host.buf, kZeroAt, need[b.binding] }
+							: VkDescriptorBufferInfo { D.geo.buf, uboAt[b.binding], need[b.binding] };
+						x.pBufferInfo = &bi[i];
+					}
+				} else if ( b.kind == 2 ) {
+					x.pTexelBufferView = &tv[i];
+				} else {
+					x.pImageInfo = &ii[i];
+				}
+				ws.push_back( x );
+			}
+		}
+		v.vkUpdateDescriptorSets( v.dev, std::uint32_t( ws.size() ), ws.data(), 0, nullptr );
+		S.setHash[k][bank] = dh;
+	}
+	S.curBank = bank;
 	if ( !native ) {
 		for ( int b = 0; b < 2; b++ )
 			if ( !uboHost[b] )

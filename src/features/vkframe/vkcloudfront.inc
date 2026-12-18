@@ -296,15 +296,12 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 		return refuse( "the present device or GL's entry points are not ready in this context" );
 	if ( !native && !g.copyImageSubData )
 		return refuse( "no glCopyImageSubData (the scene depth's copy into its shared twin)" );
-	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again
-	if ( F.pending ) {
-		v.vkWaitForFences( v.dev, 1, &F.fence, VK_TRUE, 1000000000ull );
-		F.pending = false;
-	}
 	const int variant = t.red & 3;
 	std::string w;
 	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !cfStatic( w ) || !cfPipe( useSamples, variant, w ) )
 		return breakOff( w );
+	if ( !fxWaitSlot( 7, "cloudfront", w ) )
+		return refuse( w );
 	FxNames names;
 	if ( !native ) {
 		names.add( T.colorTex );

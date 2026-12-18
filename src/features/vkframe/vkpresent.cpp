@@ -2162,6 +2162,149 @@ bool nativeOneShot( Fn && record, std::string & why )
 	return ok;
 }
 
+// Wave 278D: ring-buffered async submit for per-frame native clears/copies/resolves/mipgen.
+// Eliminates synchronous vkWaitForFences GPU pipeline drains and per-call cmd/fence alloc/free.
+struct NativeRing
+{
+	static constexpr int kSlots = 16;
+	struct Deferred
+	{
+		VkFramebuffer fb = VK_NULL_HANDLE;
+		VkRenderPass rp = VK_NULL_HANDLE;
+		VkImageView iv = VK_NULL_HANDLE;
+		VkImage img = VK_NULL_HANDLE;
+		VkDeviceMemory mem = VK_NULL_HANDLE;
+		VkBuffer buf = VK_NULL_HANDLE;
+	};
+	VkCommandBuffer cmd[kSlots] = {};
+	VkFence fence[kSlots] = {};
+	bool pending[kSlots] = {};
+	Deferred defer[kSlots] = {};
+	int slot = 0;
+	bool made = false;
+};
+
+NativeRing & nativeRing()
+{
+	static NativeRing r;
+	return r;
+}
+
+void nativeRingFreeDeferred( NativeRing::Deferred & d )
+{
+	Vk & v = vk();
+	if ( !v.dev ) {
+		d = {};
+		return;
+	}
+	if ( d.fb ) v.vkDestroyFramebuffer( v.dev, d.fb, nullptr );
+	if ( d.rp ) v.vkDestroyRenderPass( v.dev, d.rp, nullptr );
+	if ( d.iv ) v.vkDestroyImageView( v.dev, d.iv, nullptr );
+	if ( d.img ) v.vkDestroyImage( v.dev, d.img, nullptr );
+	if ( d.buf ) v.vkDestroyBuffer( v.dev, d.buf, nullptr );
+	if ( d.mem ) v.vkFreeMemory( v.dev, d.mem, nullptr );
+	d = {};
+}
+
+void nativeRingDrop()
+{
+	Vk & v = vk();
+	NativeRing & R = nativeRing();
+	if ( !R.made )
+		return;
+	drain();
+	if ( v.dev )
+		v.vkDeviceWaitIdle( v.dev );
+	for ( int i = 0; i < NativeRing::kSlots; i++ ) {
+		nativeRingFreeDeferred( R.defer[i] );
+		if ( R.fence[i] && v.dev )
+			v.vkDestroyFence( v.dev, R.fence[i], nullptr );
+		R.fence[i] = VK_NULL_HANDLE;
+		R.pending[i] = false;
+	}
+	if ( R.cmd[0] && v.dev && v.pool )
+		v.vkFreeCommandBuffers( v.dev, v.pool, NativeRing::kSlots, R.cmd );
+	for ( int i = 0; i < NativeRing::kSlots; i++ )
+		R.cmd[i] = VK_NULL_HANDLE;
+	R.slot = 0;
+	R.made = false;
+}
+
+template <class Fn>
+bool nativeAsync( Fn && record, std::string & why, NativeRing::Deferred defer = {} )
+{
+	Vk & v = vk();
+	if ( !v.ok ) {
+		nativeRingFreeDeferred( defer );
+		why = "the present device is not ready";
+		return false;
+	}
+	drain();
+	NativeRing & R = nativeRing();
+	if ( !R.made ) {
+		VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+		cai.commandPool = v.pool;
+		cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cai.commandBufferCount = NativeRing::kSlots;
+		if ( v.vkAllocateCommandBuffers( v.dev, &cai, R.cmd ) != VK_SUCCESS ) {
+			nativeRingFreeDeferred( defer );
+			why = "command buffer ring (native async) failed";
+			return false;
+		}
+		VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+		for ( int i = 0; i < NativeRing::kSlots; i++ ) {
+			if ( v.vkCreateFence( v.dev, &fi, nullptr, &R.fence[i] ) != VK_SUCCESS ) {
+				R.made = true;
+				nativeRingDrop();
+				nativeRingFreeDeferred( defer );
+				why = "fence ring (native async) failed";
+				return false;
+			}
+			R.pending[i] = false;
+			R.defer[i] = {};
+		}
+		R.slot = 0;
+		R.made = true;
+	}
+	const int s = R.slot;
+	R.slot = ( R.slot + 1 ) % NativeRing::kSlots;
+	if ( R.pending[s] ) {
+		VkResult wr = v.vkWaitForFences( v.dev, 1, &R.fence[s], VK_TRUE, 1000000000ull );
+		if ( wr != VK_SUCCESS )
+			v.vkDeviceWaitIdle( v.dev );
+		v.vkResetFences( v.dev, 1, &R.fence[s] );
+		R.pending[s] = false;
+		nativeRingFreeDeferred( R.defer[s] );
+	}
+	VkCommandBuffer cmd = R.cmd[s];
+	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if ( v.vkBeginCommandBuffer( cmd, &bi ) != VK_SUCCESS ) {
+		nativeRingFreeDeferred( defer );
+		why = "vkBeginCommandBuffer (native async) failed";
+		return false;
+	}
+	const bool recOk = record( cmd );
+	const bool endOk = recOk && ( v.vkEndCommandBuffer( cmd ) == VK_SUCCESS );
+	if ( !endOk ) {
+		nativeRingFreeDeferred( defer );
+		if ( why.empty() )
+			why = "native async record failed";
+		return false;
+	}
+	VkSubmitInfo si { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cmd;
+	if ( v.vkQueueSubmit( v.queue, 1, &si, R.fence[s] ) != VK_SUCCESS ) {
+		nativeRingFreeDeferred( defer );
+		why = "vkQueueSubmit (native async) failed";
+		return false;
+	}
+	R.pending[s] = true;
+	R.defer[s] = defer;
+	return true;
+}
+
 // Wave 150D.1: generalized pure-Vulkan device-local image (2D, 3D+2D_ARRAY_COMPATIBLE, 2D_ARRAY, CUBE, CUBE_ARRAY; GENERAL layout)
 bool makeImageNativeEx( VkImage & img, VkDeviceMemory & mem, VkFormat fmt, int samples, int w, int h, int d, int layers, int levels,
 	VkImageType imgType, bool depth, bool cube, bool * slicesOut, double & mb, std::string & why )
@@ -4635,6 +4778,7 @@ void shutdown()
 	skyDrop();  // lane VKSKY1: the sky's crossing semaphores and framebuffer
 	ssrDrop();  // lane VKLIGHT2: the reflections' crossing semaphores
 	fxDrop();   // lane VKAIR1: the air's and the clouds' crossing semaphores and framebuffers
+	nativeRingDrop();
 	waterDrop();  // lane VKWATER3: the water draw's buffers (GL's names); pipelines and samplers stay with the device
 	underDrop();  // lane VKWATER4 (L7): the underwater draw's framebuffer, depth view and host buffer
 	objVelDrop();  // lane VKOBJ12: the TAA inputs' step 3 framebuffer and host buffers
@@ -5261,7 +5405,7 @@ bool toneFrameClearNative( const float rgba[4], float depth, std::uint32_t stenc
 		why = "missing vkCmdClear* entry points";
 		return false;
 	}
-	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+	return nativeAsync( [&]( VkCommandBuffer cmd ) {
 		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -5297,7 +5441,7 @@ bool toneFrameCopyDepthToViewNative( std::string & why )
 		return false;
 	}
 	VkImage dstDs = V.slot[V.cur].ds;
-	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+	return nativeAsync( [&]( VkCommandBuffer cmd ) {
 		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -5707,7 +5851,7 @@ bool sharedUploadNative( std::uintptr_t key, const void * data, std::size_t byte
 			== ( VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT ) ) {
 			const std::uint32_t baseLayer = std::uint32_t( s->type >= 2 ? zOff : 0 );
 			const std::uint32_t layerCnt = std::uint32_t( s->type >= 2 ? ld : 1 );
-			return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+			return nativeAsync( [&]( VkCommandBuffer cmd ) {
 				int sw = lw, sh = lh;
 				for ( int l = 1; l < s->levels; l++ ) {
 					const int dw = std::max( sw >> 1, 1 ), dh = std::max( sh >> 1, 1 );
@@ -5745,7 +5889,7 @@ bool sharedClearNative( std::uintptr_t key, const float rgba[4], std::string & w
 	bool isDepth = false;
 	vkFormatOf( s->glFmt, isDepth );
 	const std::uint32_t layers = std::uint32_t( s->type >= 2 ? std::max( s->d, 1 ) : 1 );
-	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+	return nativeAsync( [&]( VkCommandBuffer cmd ) {
 		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -5919,15 +6063,26 @@ bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int ds
 			ok = v.vkCreateFramebuffer( v.dev, &fci, nullptr, &fb ) == VK_SUCCESS;
 		}
 		if ( ok ) {
-			ok = nativeOneShot( [&]( VkCommandBuffer cmd ) {
+			NativeRing::Deferred def {};
+			def.fb = fb;
+			def.rp = rp;
+			def.iv = tmpAttView;
+			def.img = tmpImg;
+			def.mem = tmpMem;
+			fb = VK_NULL_HANDLE;
+			rp = VK_NULL_HANDLE;
+			tmpAttView = VK_NULL_HANDLE;
+			tmpImg = VK_NULL_HANDLE;
+			tmpMem = VK_NULL_HANDLE;
+			ok = nativeAsync( [&]( VkCommandBuffer cmd ) {
 				VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 				pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 				pre.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 				v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 					VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
 				VkRenderPassBeginInfo rbi { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-				rbi.renderPass = rp;
-				rbi.framebuffer = fb;
+				rbi.renderPass = def.rp;
+				rbi.framebuffer = def.fb;
 				rbi.renderArea = { { 0, 0 }, { std::uint32_t( src.w ), std::uint32_t( src.h ) } };
 				VkSubpassBeginInfo sbi { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE };
 				VkSubpassEndInfo sei { VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
@@ -5946,7 +6101,7 @@ bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int ds
 						cp.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
 						cp.dstOffset = { dstX, dstY, 0 };
 						cp.extent = { std::uint32_t( w ), std::uint32_t( h ), 1 };
-						v.vkCmdCopyImage( cmd, tmpImg, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
+						v.vkCmdCopyImage( cmd, def.img, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp );
 					} else {
 						VkImageBlit bl {};
 						bl.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
@@ -5955,7 +6110,7 @@ bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int ds
 						bl.dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, std::uint32_t( dstLevel ), std::uint32_t( dstLayer ), 1 };
 						bl.dstOffsets[0] = { dstX, dstY, 0 };
 						bl.dstOffsets[1] = { dstX + w, dstY + h, 1 };
-						v.vkCmdBlitImage( cmd, tmpImg, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST );
+						v.vkCmdBlitImage( cmd, def.img, VK_IMAGE_LAYOUT_GENERAL, dst.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST );
 					}
 				}
 				VkMemoryBarrier post { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -5964,7 +6119,7 @@ bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int ds
 				v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0, nullptr, 0, nullptr );
 				return true;
-			}, why );
+			}, why, def );
 		}
 		if ( fb )
 			v.vkDestroyFramebuffer( v.dev, fb, nullptr );
@@ -6000,7 +6155,7 @@ bool sharedCopyNative( std::uintptr_t dstKey, int dstLevel, int dstLayer, int ds
 		? ( ( src.fmt == dst.fmt && vkFormatHasStencil( src.fmt ) )
 			? VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT ) : VkImageAspectFlags( VK_IMAGE_ASPECT_DEPTH_BIT ) )
 		: VkImageAspectFlags( VK_IMAGE_ASPECT_COLOR_BIT );
-	return nativeOneShot( [&]( VkCommandBuffer cmd ) {
+	return nativeAsync( [&]( VkCommandBuffer cmd ) {
 		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
 		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -7813,9 +7968,16 @@ struct Fx
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
+	static constexpr int kFxRing = 4;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
 	bool pending = false;
+	VkCommandBuffer cmdRing[kFxRing] = {};
+	VkFence fenceRing[kFxRing] = {};
+	bool pendingRing[kFxRing] = {};
+	int ringSlot = 0;
+	int kindSlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 	// this run's job, written by the drawing thread before the hand
 	int kind = 0;  // 0 the air, 1 the clouds, 2 the far dots (lane VKFAR1), 3 the far cards (lane VKFAR2), 4 the water draw (lane VKWATER3), 6 the fog bloom (lane VKFAR2), 8 rain / snow (lane VKFAR2), 9 the far ground (lane VKFAR3), 10 the underwater fog (lane VKWATER4), 11 the TAA mask's reactive pass (lane VKFAR7), 12 the cloud shadow map (lane VKCLOUD3), 13 the cloud map (lane VKCLOUD4), 14 the farthest depth (lane VKSMALL2), 15 the shading rate images (lane VKSMALL3), 16 the soft-effect layer (lane VKSMALL5), 17 the lightning strips' preview (lane VKOBJ15), 18 far ground mode 2 (lane VKGROUND3), 19 the fly box's bake (lane VKCLOUD5), 21 / 22 the far LOD rings' RT / DG twins (lane VKFAR26), 23 / 24 the far ground's RT / DG twins (lane VKGROUND11)
 	VkFramebuffer fbAir = VK_NULL_HANDLE, fbM = VK_NULL_HANDLE, fbR = VK_NULL_HANDLE;
@@ -7974,11 +8136,23 @@ bool fxStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fi, nullptr, &F.fence ) != VK_SUCCESS || v.vkAllocateCommandBuffers( v.dev, &cai, &F.cmd ) != VK_SUCCESS ) {
-		why = "the air / clouds' fence / command buffer failed";
+	cai.commandBufferCount = std::uint32_t( Fx::kFxRing );
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, F.cmdRing ) != VK_SUCCESS ) {
+		why = "the air / clouds' command buffers failed";
 		return false;
 	}
+	for ( int r = 0; r < Fx::kFxRing; r++ ) {
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &F.fenceRing[r] ) != VK_SUCCESS ) {
+			why = "the air / clouds' fences failed";
+			return false;
+		}
+		F.pendingRing[r] = false;
+	}
+	F.ringSlot = 0;
+	F.cmd = F.cmdRing[0];
+	F.fence = F.fenceRing[0];
+	for ( int & ks : F.kindSlot )
+		ks = -1;
 	// the zero textures, cleared once to (0, 0, 0, 1) and left GENERAL (the queue is the worker's: drained first)
 	if ( !makeLocal( F.dummy2, F.dummy2Mem, VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, 1, F.dummyMb )
 		|| !makeLocal( F.dummy3, F.dummy3Mem, VK_IMAGE_TYPE_3D, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, 1, F.dummyMb ) ) {
@@ -8286,7 +8460,17 @@ bool fxWork( std::string & why )
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	v.vkBeginCommandBuffer( F.cmd, &bi );
-	fxStampBegin();
+	const bool nativeBarrier = view().native;
+	if ( nativeBarrier ) {
+		// Wave 278D: GPU-only barrier between back-to-back Fx ring submissions (zero CPU fence stall between passes)
+		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		pre.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+		v.vkCmdPipelineBarrier( F.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+	}
+	if ( !nativeBarrier )
+		fxStampBegin();
 	if ( F.kind == 0 ) {
 		if ( !F.fbAir ) {
 			v.vkEndCommandBuffer( F.cmd );
@@ -8388,7 +8572,7 @@ bool fxWork( std::string & why )
 		const int vr[4] = { 0, 0, F.hw, F.hh };
 		fxDraw( F.prog[F.resolve], F.prog[F.resolve].pipe[0], F.fbR, F.cloudPass, F.hw, F.hh, vr, -1 );
 	}
-	if ( F.ts )
+	if ( F.ts && !nativeBarrier )
 		v.vkCmdWriteTimestamp( F.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, F.ts, 1 );
 	if ( v.vkEndCommandBuffer( F.cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (the air / clouds) failed";
@@ -8409,7 +8593,7 @@ bool fxWork( std::string & why )
 		why = "vkQueueSubmit (the air / clouds) returned " + std::to_string( int( r ) );
 		return false;
 	}
-	if ( F.ts )
+	if ( F.ts && !nativeBarrier )
 		F.tsKind = F.kind;
 	return true;
 }
@@ -8418,11 +8602,18 @@ bool fxWork( std::string & why )
 void fxDrop()
 {
 	Fx & F = fx();
-	if ( !F.glDone && !F.pending && !F.fbAir && !F.fbM && !F.fbR )
+	bool anyPending = F.pending;
+	for ( int r = 0; r < Fx::kFxRing; r++ )
+		anyPending = anyPending || F.pendingRing[r];
+	if ( !F.glDone && !anyPending && !F.fbAir && !F.fbM && !F.fbR )
 		return;
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
 	F.pending = false;
+	for ( int r = 0; r < Fx::kFxRing; r++ )
+		F.pendingRing[r] = false;
+	for ( int & ks : F.kindSlot )
+		ks = -1;
 	for ( VkFramebuffer * fb : { &F.fbAir, &F.fbM, &F.fbR } ) {
 		if ( *fb )
 			vk().vkDestroyFramebuffer( vk().dev, *fb, nullptr );
@@ -8632,6 +8823,44 @@ bool fxCross( FxNames & names, std::string & why )
 	if ( !native )
 		g.waitSemaphore( F.vkDoneGl, names.nb, names.buf, names.n, names.tex, names.lay );
 	F.pending = true;
+	F.pendingRing[F.ringSlot] = true;
+	if ( F.kind >= 0 && F.kind < 32 )
+		F.kindSlot[F.kind] = F.ringSlot;
+	return true;
+}
+
+// Wave 278D: Advance Fx command-buffer ring and wait ONLY on (a) the ring slot we are about to reuse (4 passes old)
+// and (b) the last slot of the SAME pass `kind` (so its UBO/descriptor set/framebuffer is idle). Zero intra-frame CPU stalls!
+bool fxWaitSlot( int kind, const char * site, std::string & why )
+{
+	Fx & F = fx();
+	if ( !F.made )
+		return true;
+	if ( !view().native ) {
+		if ( !fenceDone( F.fence, F.pending, site, why ) )
+			return false;
+		F.pending = false;
+		F.pendingRing[F.ringSlot] = false;
+		return true;
+	}
+	const int next = ( F.ringSlot + 1 ) % Fx::kFxRing;
+	if ( F.pendingRing[next] ) {
+		if ( !fenceDone( F.fenceRing[next], true, site, why ) )
+			return false;
+		F.pendingRing[next] = false;
+	}
+	if ( kind >= 0 && kind < 32 ) {
+		const int ks = F.kindSlot[kind];
+		if ( ks >= 0 && ks < Fx::kFxRing && F.pendingRing[ks] ) {
+			if ( !fenceDone( F.fenceRing[ks], true, site, why ) )
+				return false;
+			F.pendingRing[ks] = false;
+		}
+	}
+	F.ringSlot = next;
+	F.cmd = F.cmdRing[next];
+	F.fence = F.fenceRing[next];
+	F.pending = false;
 	return true;
 }
 
@@ -8655,15 +8884,14 @@ bool fxBegin( int which, bool & broken, std::string & why )
 		why = "no glCopyImageSubData (the inputs' copies into their shared twins)";
 		return false;
 	}
-	// the last run is done before its command buffer, sets, framebuffers and uniforms are written again
-	if ( !fenceDone( F.fence, F.pending, "fx", why ) )
-		return false;  // not broken: GL draws this frame
-	F.pending = false;
 	const int samples = tone().samples > 0 ? tone().samples : std::max( F.airSamples, 1 );
 	if ( !fxStatic( why ) || ( !native && !fxSems( why ) ) || !fxPasses( samples, why ) ) {
 		broken = true;
 		return false;
 	}
+	// Wave 278D: ring-buffered fence wait per kind (which 0 = volSky, 1 = cloudRun)
+	if ( !fxWaitSlot( which, "fx", why ) )
+		return false;
 	return true;
 }
 
