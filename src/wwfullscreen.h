@@ -15,6 +15,8 @@ public:
 
 	//! Widgets hidden while full screen besides a main window's own bars and docks (e.g. the viewport header).
 	void setExtraChrome( const QList<QWidget *> & widgets ) { extra = widgets; }
+	//! Widget that must remain visible (its ancestor QDockWidget is kept visible with its titlebar hidden).
+	void setKeepVisible( QWidget * widget ) { keep = widget; }
 	bool active() const { return on; }
 	void enter();
 	void leave();
@@ -22,6 +24,10 @@ public:
 
 private:
 	QWidget * win;
+	QPointer<QWidget> keep;
+	QPointer<QWidget> keptDock;
+	QPointer<QWidget> savedDockTitleBar;
+	QPointer<QWidget> emptyDockTitleBar;
 	QList<QWidget *> extra;
 	QList<QPointer<QWidget>> hidden;
 	QByteArray geometry;

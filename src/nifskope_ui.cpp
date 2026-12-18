@@ -28275,10 +28275,11 @@ void NifSkope::initDockWidgets()
 			ui->tView->addWidget( gap );
 			QToolButton * fullButton = new QToolButton( this );
 			fullButton->setObjectName( QStringLiteral( "ViewportFullScreenButton" ) );
-			fullButton->setDefaultAction( aFullHdr );
+			fullButton->setIcon( aFullHdr->icon() );
 			fullButton->setToolButtonStyle( Qt::ToolButtonIconOnly );
 			fullButton->setToolTip( tr( "Full Screen (F11)" ) );
 			fullButton->setAutoRaise( true );
+			connect( fullButton, &QToolButton::clicked, aFullHdr, &QAction::trigger );
 			ui->tView->addWidget( fullButton );
 		}
 	}
@@ -33550,6 +33551,7 @@ void NifSkope::applyShortcutOverrides()
 
 void NifSkope::toggleViewportFullScreen()
 {
+	viewFull.setKeepVisible( graphicsView );
 	viewFull.setExtraChrome( { viewportHeader } );
 	viewFull.toggle();
 	if ( ogl ) {

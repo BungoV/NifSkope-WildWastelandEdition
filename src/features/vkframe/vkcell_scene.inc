@@ -1930,6 +1930,81 @@ WwVkCellFrameGlobals & wwVkCellFrameGlobals()
 	return cellSceneCtx().globals;
 }
 
+void emitCellGroundPlane( Scene * scene, const WwVkCellFrameGlobals & fg, CellPassScratch & scratch,
+	int probeMode, bool rtVariant, std::uint32_t stencilRef, std::uint32_t stMask, std::string & why )
+{
+	if ( !scene || !wwLookdevGround() || scene->selecting || scene->hasVisMode( Scene::VisSilhouette ) )
+		return;
+	const CellTwinLayout & glay = cellLayoutForTwin( 2, rtVariant );
+	const std::uint64_t gmh = ensureDirectGroundQuadMesh( why );
+	if ( !glay.valid || gmh == 0u )
+		return;
+	const CellPassTemplate & gtpl = scratch.getTemplate( glay, 2, rtVariant, probeMode, false, false, scene, fg );
+	scratch.vsBuf = gtpl.vsTpl;
+	scratch.psBuf = gtpl.psTpl;
+	const CellVsOff & GV = glay.vs;
+	const CellPsOff & GP = glay.ps;
+	Transform gt;
+	gt.scale = directGroundPlaneHalf( scene );
+	gt.translation = Vector3( 0.0f, 0.0f, -0.05f );
+	const Transform mvTrans = scene->view * gt;
+	putMat4( scratch.vsBuf, GV.modelViewMatrix, mvTrans.toMatrix4() );
+	putMat3( scratch.vsBuf, GV.normalMatrix, scene->view.rotation );
+	putMat3( scratch.psBuf, GP.normalMatrix, scene->view.rotation );
+	putVec4( scratch.vsBuf, GV.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
+	putVec4( scratch.psBuf, GP.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
+	putInt( scratch.psBuf, GP.pbrFeatures, 0 );
+	putFloat( scratch.psBuf, GP.pbrOpacity, 1.0f );
+	putFloat( scratch.psBuf, GP.pbrNormalStrength, 1.0f );
+	putInt( scratch.psBuf, GP.pbrComposition, 0 );
+	putFloat( scratch.psBuf, GP.pbrGlobalOpacity, 1.0f );
+	putFloat( scratch.psBuf, GP.pbrAlphaThreshold, 0.0f );
+	putBool( scratch.psBuf, GP.pbrAlphaConst, true );
+	putBool( scratch.psBuf, GP.doubleSided, true );
+	putBool( scratch.psBuf, GP.landSplat, false );
+	putFloat( scratch.psBuf, GP.alpha, 1.0f );
+	putVec2( scratch.psBuf, GP.uvScale, 1.0f, 1.0f );
+	putVec2( scratch.psBuf, GP.uvOffset, 0.0f, 0.0f );
+	if ( probeMode != 20 ) {
+		float grgb[3] = { 0.34f, 0.35f, 0.37f };
+		wwLookdevGroundColor( grgb );
+		putBool( scratch.psBuf, GP.pbrSpecV6, true );
+		putFloat( scratch.psBuf, GP.pbrSpecWeight, 0.35f );
+		putFloat( scratch.psBuf, GP.pbrF0, 0.04f );
+		putVec3( scratch.psBuf, GP.pbrSpecTint, 1.0f, 1.0f, 1.0f );
+		putFloat( scratch.psBuf, GP.pbrIorMax, 1.5f );
+		putFloat( scratch.psBuf, GP.pbrDiffuseRoughness, 0.0f );
+		putVec3( scratch.psBuf, GP.pbrBaseColor, srgbToLinearScalar( grgb[0] ),
+			srgbToLinearScalar( grgb[1] ), srgbToLinearScalar( grgb[2] ) );
+		putFloat( scratch.psBuf, GP.pbrRoughness, 0.85f );
+		putFloat( scratch.psBuf, GP.pbrMetallic, 0.0f );
+		putFloat( scratch.psBuf, GP.pbrAo, 1.0f );
+	}
+	WwVkPresent::DirectDraw gd;
+	gd.twin = 2;
+	gd.rtVariant = rtVariant;
+	gd.meshHandle = gmh;
+	gd.indexCount = 6u;
+	gd.twoSided = true;
+	gd.depthTest = true;
+	gd.depthWrite = true;
+	gd.depthFunc = 6u; // GEQUAL (Reverse-Z)
+	gd.blendOn = false;
+	if ( stMask != 0u ) {
+		gd.stencilTest = true;
+		gd.stencilRef = stencilRef;
+		gd.stencilWriteMask = stMask;
+		gd.stencilCompareMask = 0xFFu;
+		gd.stencilCompareOp = 7u;
+		gd.stencilPassOp = 2u;
+	}
+	gd.vsLooseUbo = scratch.vsBuf.empty() ? nullptr : scratch.vsBuf.data();
+	gd.vsLooseBytes = scratch.vsBuf.size();
+	gd.looseUbo = scratch.psBuf.empty() ? nullptr : scratch.psBuf.data();
+	gd.looseBytes = scratch.psBuf.size();
+	WwVkPresent::directDraw( gd );
+}
+
 bool wwVkCellRenderGbuf( Scene * scene, std::uintptr_t gbufKey, std::uintptr_t gbufDepthKey, int w, int h, std::string & why )
 {
 	if ( !scene || !scene->nifModel ) {
@@ -1954,6 +2029,7 @@ bool wwVkCellRenderGbuf( Scene * scene, std::uintptr_t gbufKey, std::uintptr_t g
 
 	CellPassScratch & scratch = cellPassScratch();
 	scratch.beginPass( scene );
+	emitCellGroundPlane( scene, C.globals, scratch, 20, false, 0u, 0u, why );
 	for ( const CellFrameCache::ShapeItem & it : fc.opaque ) {
 		if ( it.twin == 7 || it.twin == 8 || it.twin == 10 )
 			continue;  // skip effects/decals in opaque G-buffer pass
@@ -1991,6 +2067,7 @@ bool wwVkCellRenderSsrScene( Scene * scene, std::uintptr_t sceneKey, std::uintpt
 
 	CellPassScratch & scratch = cellPassScratch();
 	scratch.beginPass( scene );
+	emitCellGroundPlane( scene, C.globals, scratch, 60, false, 0u, 0u, why );
 	for ( const CellFrameCache::ShapeItem & it : fc.opaque ) {
 		if ( it.twin == 7 || it.twin == 8 || it.twin == 10 )
 			continue;
@@ -2069,74 +2146,8 @@ bool wwVkCellPaintNearGeometry( Scene * scene, bool opaquePass, bool blendedPass
 	scratch.beginPass( scene );
 
 	if ( opaquePass ) {
-		if ( wwLookdevGround() && !scene->selecting && !scene->hasVisMode( Scene::VisSilhouette ) ) {
-			const CellTwinLayout & glay = cellLayoutForTwin( 2, C.globals.rtGiOn );
-			const std::uint64_t gmh = ensureDirectGroundQuadMesh( why );
-			if ( glay.valid && gmh != 0u ) {
-				const CellPassTemplate & gtpl = scratch.getTemplate( glay, 2, C.globals.rtGiOn, 0, false, false, scene, C.globals );
-				scratch.vsBuf = gtpl.vsTpl;
-				scratch.psBuf = gtpl.psTpl;
-				const CellVsOff & GV = glay.vs;
-				const CellPsOff & GP = glay.ps;
-				Transform gt;
-				gt.scale = directGroundPlaneHalf( scene );
-				gt.translation = Vector3( 0.0f, 0.0f, -0.05f );
-				const Transform mvTrans = scene->view * gt;
-				putMat4( scratch.vsBuf, GV.modelViewMatrix, mvTrans.toMatrix4() );
-				putMat3( scratch.vsBuf, GV.normalMatrix, scene->view.rotation );
-				putMat3( scratch.psBuf, GP.normalMatrix, scene->view.rotation );
-				putVec4( scratch.vsBuf, GV.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
-				putVec4( scratch.psBuf, GP.vertexColorOverride, 1.0f, 1.0f, 1.0f, 1.0f );
-				float grgb[3] = { 0.34f, 0.35f, 0.37f };
-				wwLookdevGroundColor( grgb );
-				putInt( scratch.psBuf, GP.pbrFeatures, 0 );
-				putBool( scratch.psBuf, GP.pbrSpecV6, true );
-				putFloat( scratch.psBuf, GP.pbrSpecWeight, 0.35f );
-				putFloat( scratch.psBuf, GP.pbrF0, 0.04f );
-				putVec3( scratch.psBuf, GP.pbrSpecTint, 1.0f, 1.0f, 1.0f );
-				putFloat( scratch.psBuf, GP.pbrIorMax, 1.5f );
-				putFloat( scratch.psBuf, GP.pbrDiffuseRoughness, 0.0f );
-				putVec3( scratch.psBuf, GP.pbrBaseColor, srgbToLinearScalar( grgb[0] ),
-					srgbToLinearScalar( grgb[1] ), srgbToLinearScalar( grgb[2] ) );
-				putFloat( scratch.psBuf, GP.pbrOpacity, 1.0f );
-				putFloat( scratch.psBuf, GP.pbrRoughness, 0.85f );
-				putFloat( scratch.psBuf, GP.pbrMetallic, 0.0f );
-				putFloat( scratch.psBuf, GP.pbrAo, 1.0f );
-				putFloat( scratch.psBuf, GP.pbrNormalStrength, 1.0f );
-				putInt( scratch.psBuf, GP.pbrComposition, 0 );
-				putFloat( scratch.psBuf, GP.pbrGlobalOpacity, 1.0f );
-				putFloat( scratch.psBuf, GP.pbrAlphaThreshold, 0.0f );
-				putBool( scratch.psBuf, GP.pbrAlphaConst, true );
-				putBool( scratch.psBuf, GP.doubleSided, true );
-				putBool( scratch.psBuf, GP.landSplat, false );
-				putFloat( scratch.psBuf, GP.alpha, 1.0f );
-				putVec2( scratch.psBuf, GP.uvScale, 1.0f, 1.0f );
-				putVec2( scratch.psBuf, GP.uvOffset, 0.0f, 0.0f );
-				WwVkPresent::DirectDraw gd;
-				gd.twin = 2;
-				gd.rtVariant = C.globals.rtGiOn;
-				gd.meshHandle = gmh;
-				gd.indexCount = 6u;
-				gd.twoSided = true;
-				gd.depthTest = true;
-				gd.depthWrite = true;
-				gd.depthFunc = 6u; // GEQUAL (Reverse-Z)
-				gd.blendOn = false;
-				if ( stMask != 0u ) {
-					gd.stencilTest = true;
-					gd.stencilRef = cellStencilRef( 2 );
-					gd.stencilWriteMask = stMask;
-					gd.stencilCompareMask = 0xFFu;
-					gd.stencilCompareOp = 7u;
-					gd.stencilPassOp = 2u;
-				}
-				gd.vsLooseUbo = scratch.vsBuf.empty() ? nullptr : scratch.vsBuf.data();
-				gd.vsLooseBytes = scratch.vsBuf.size();
-				gd.looseUbo = scratch.psBuf.empty() ? nullptr : scratch.psBuf.data();
-				gd.looseBytes = scratch.psBuf.size();
-				WwVkPresent::directDraw( gd );
-			}
-		}
+		emitCellGroundPlane( scene, C.globals, scratch, 0, C.globals.rtGiOn,
+			hdrTarget ? cellStencilRef( 2 ) : 0u, stMask, why );
 		for ( const CellFrameCache::ShapeItem & it : fc.opaque )
 			emitCellShapeFast( scene, it, fc.cullRangesPool, C.globals, it.twin, C.globals.rtGiOn, 0,
 				hdrTarget ? cellStencilRef( it.twin ) : 0u, stMask, scratch, why );
