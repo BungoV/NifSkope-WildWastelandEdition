@@ -392,7 +392,7 @@ QListView, QListWidget {
     alternate-background-color: ${bgAlt};
     border: 1px solid ${borderDim};
     border-radius: 3px;
-    padding: 2px;
+    padding: 3px;
     outline: none;
 }
 QPlainTextEdit, QTextEdit {
@@ -406,7 +406,7 @@ QPlainTextEdit, QTextEdit {
 }
 QPlainTextEdit:focus, QTextEdit:focus { border-color: #707887; }
 QTreeView::item, QTableView::item { min-height: 22px; }
-QListWidget::item { min-height: 24px; padding-left: 7px; border-radius: 3px; }
+QListWidget::item { min-height: 22px; padding: 0px 3px; border-radius: 3px; }
 QTreeView::branch:has-children:!has-siblings:closed,
 QTreeView::branch:closed:has-children:has-siblings {
     border-image: none;
@@ -490,7 +490,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QAbstractSpinBox {
     border-radius: 3px;
     min-height: 24px;
     max-height: 24px;
-    padding: 0px 6px;
+    padding: 0px 4px;
     selection-background-color: ${toggle};
 }
 QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QAbstractSpinBox:hover {
@@ -512,7 +512,7 @@ QComboBox {
     border-radius: 3px;
     min-height: 24px;
     max-height: 24px;
-    padding: 0px 24px 0px 10px;
+    padding: 0px 24px 0px 6px;
     color: ${text};
     selection-background-color: ${toggle};
     combobox-popup: 0;

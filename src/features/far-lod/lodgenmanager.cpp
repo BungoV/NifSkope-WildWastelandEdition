@@ -382,6 +382,9 @@ public:
 		splitter = new QSplitter( Qt::Vertical, sidePanel );
 		splitter->setObjectName( QStringLiteral( "LodgenSplitter" ) );
 		splitter->setChildrenCollapsible( false );
+		splitter->setHandleWidth( 6 );
+		splitter->setStyleSheet( QStringLiteral(
+			"QSplitter#LodgenSplitter::handle:vertical { background: transparent; height: 6px; }" ) );
 		sideLay->addWidget( splitter, 1 );
 
 		scroll = new QScrollArea( splitter );
@@ -398,7 +401,7 @@ public:
 		page->setStyleSheet( QStringLiteral( "QWidget#LodgenSettingsPage { background: %1; }" )
 			.arg( wwSkinColor( "bgPanel" ) ) );
 		auto * layout = new QVBoxLayout( page );
-		layout->setContentsMargins( 0, 0, 6, 0 );
+		layout->setContentsMargins( 0, 0, 6, 6 );
 		layout->setSpacing( 6 );
 		scroll->setWidget( page );
 		splitter->addWidget( scroll );
@@ -2078,10 +2081,11 @@ public:
 		// ---- Progress: the map and the bar, on the splitter's lower pane ----
 		auto * progressPage = new QWidget( splitter );
 		progressPage->setObjectName( QStringLiteral( "LodgenProgressPage" ) );
-		progressPage->setStyleSheet( QStringLiteral( "QWidget#LodgenProgressPage { background: %1; }" )
-			.arg( wwSkinColor( "bgPanel" ) ) );
+		progressPage->setStyleSheet( QStringLiteral(
+			"QWidget#LodgenProgressPage { background: %1; border-top: 1px solid %2; }" )
+			.arg( wwSkinColor( "bgPanel" ), wwSkinColor( "borderPanel" ) ) );
 		auto * pOuter = new QVBoxLayout( progressPage );
-		pOuter->setContentsMargins( 0, 6, 0, 0 );
+		pOuter->setContentsMargins( 0, 9, 0, 0 );
 		pOuter->setSpacing( 6 );
 		auto * progressCard = new QFrame( progressPage );
 		progressCard->setObjectName( QStringLiteral( "Card" ) );
