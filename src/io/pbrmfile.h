@@ -138,7 +138,37 @@ struct PbrmMaterial
 	bool overrideSpecularColor = true;	//!< false + a map = the map's RGB is the tint (not sampled here yet)
 	float specularTint[3] = { 1.0f, 1.0f, 1.0f };	//!< the constant tint; white when the slot is disabled
 	Slot specularColor;					//!< primarySpecularColor
-	quint32 v7Swizzle = 0;				//!< PBRM v7 channel-packed swizzle (bit 16 = active, 4-bit nibbles for rough/metal/ao/specW)
+	quint32 v7Swizzle = 0;				//!< Legacy 3-slot v7 swizzle (kept for backwards compatibility)
+
+	// --- Canonical PBRM v7 routing table (1:1 with Fusion Shaders PBRM.h / PBRM.cpp) ---
+	static constexpr int kV7MaxTextures = 6;
+	static constexpr quint8 kV7RouteNone = 0xFFu;
+	static constexpr quint32 kV7FlagActive = 1u << 0;
+	static constexpr quint32 kV7FlagBaseColorGraySrgb = 1u << 1;
+	static constexpr quint32 kV7FlagHlodBentNormalInNormalBA = 1u << 2;
+	bool isV7 = false;
+	Slot v7Textures[kV7MaxTextures];
+	int v7TextureCount = 0;
+	quint32 v7Routing0[4] = { 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+	quint32 v7Routing1[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u };
+
+	// --- OpenPBR extended surface inputs (base weight/tint, coat, fuzz, thin-film, transmission) ---
+	float baseWeight = 1.0f;
+	float baseColorTint[3] = { 1.0f, 1.0f, 1.0f };	//!< raw sRGB [0,1]
+	float coatWeight = 0.0f;
+	float coatColor[3] = { 1.0f, 1.0f, 1.0f };		//!< raw sRGB [0,1]
+	float coatRoughness = 0.0f;
+	float coatIor = 1.6f;
+	float coatDarkening = 1.0f;
+	float fuzzWeight = 0.0f;
+	float fuzzColor[3] = { 1.0f, 1.0f, 1.0f };		//!< raw sRGB [0,1]
+	float fuzzRoughness = 0.5f;
+	float filmWeight = 0.0f;
+	float filmThickness = 0.5f;
+	float filmIor = 1.4f;
+	float transmissionWeight = 0.0f;
+	float transmissionColor[3] = { 1.0f, 1.0f, 1.0f };	//!< raw sRGB [0,1]
+	float subsurfaceThickness = 1.0f;
 
 	//! Derived, not serialised — the spec's bit assignments.
 	enum Feature : quint32

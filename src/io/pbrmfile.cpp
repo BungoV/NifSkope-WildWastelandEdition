@@ -254,14 +254,12 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 		}
 	}
 
-	// Wave 277r: PBRM v7 packed-inputs schema ("inputs" object + "textures" array)
+	// Wave 279: Canonical PBRM v7 packed-inputs routing table (1:1 with Fusion Shaders PBRM.cpp CompileV7PbrInputs)
 	if ( m.envelopeVersion == 7 && root.value( QStringLiteral( "inputs" ) ).isObject() ) {
+		m.isV7 = true;
 		const QJsonObject inputs = root.value( QStringLiteral( "inputs" ) ).toObject();
 		const QJsonArray textures = root.value( QStringLiteral( "textures" ) ).toArray();
-		auto texPathAt = [&textures]( int idx ) -> QString {
-			if ( idx < 0 || idx >= textures.size() ) return QString();
-			return textures.at( idx ).toString().trimmed();
-		};
+
 		auto makeV7Slot = [&]( const QString & rawPath ) -> PbrmMaterial::Slot {
 			PbrmMaterial::Slot s;
 			if ( rawPath.isEmpty() ) return s;
@@ -272,123 +270,328 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 				m.diagnostics.append( QStringLiteral( "v7 texture: unusable path \"%1\"" ).arg( rawPath ) );
 			return s;
 		};
-		auto swizzleChan = []( const QString & sw ) -> int {
-			const QString s = sw.trimmed().toLower();
-			if ( s.startsWith( QLatin1Char( 'g' ) ) ) return 1;
-			if ( s.startsWith( QLatin1Char( 'b' ) ) ) return 2;
-			if ( s.startsWith( QLatin1Char( 'a' ) ) ) return 3;
-			return 0;
-		};
-		auto inputTexIdx = [&inputs]( const char * key, QString * outSwizzle = nullptr ) -> int {
-			const QJsonValue v = inputs.value( QLatin1StringView( key ) );
-			if ( !v.isObject() ) return -1;
-			const QJsonObject o = v.toObject();
-			if ( outSwizzle )
-				*outSwizzle = o.value( QStringLiteral( "swizzle" ) ).toString();
-			const QJsonValue tv = o.value( QStringLiteral( "tex" ) );
-			return tv.isDouble() ? tv.toInt( -1 ) : -1;
-		};
 
-		int baseIdx = inputTexIdx( "base_color" );
-		int normIdx = inputTexIdx( "geometry_normal" );
-		int emisIdx = inputTexIdx( "emission_color" );
-		if ( baseIdx >= 0 ) m.baseColor = makeV7Slot( texPathAt( baseIdx ) );
-		if ( normIdx >= 0 ) m.normal = makeV7Slot( texPathAt( normIdx ) );
-		if ( emisIdx >= 0 ) m.emissive = makeV7Slot( texPathAt( emisIdx ) );
-
-		// Find optional 3rd texture index for RMAOS if any scalar input uses a texture other than baseIdx/normIdx
-		int rmaosIdx = -1;
-		const char * scalarKeys[4] = { "specular_roughness", "base_metalness", "ambient_occlusion", "specular_weight" };
-		for ( const char * k : scalarKeys ) {
-			const int ti = inputTexIdx( k );
-			if ( ti >= 0 && ti != baseIdx && ti != normIdx ) {
-				rmaosIdx = ti;
-				break;
-			}
+		// 1. Deduplicated textures[0..5]
+		const int texCount = std::min( int( textures.size() ), PbrmMaterial::kV7MaxTextures );
+		m.v7TextureCount = texCount;
+		for ( int i = 0; i < texCount; i++ ) {
+			const QString p = textures.at( i ).toString().trimmed();
+			if ( !p.isEmpty() )
+				m.v7Textures[i] = makeV7Slot( p );
 		}
-		if ( rmaosIdx >= 0 ) m.rmaos = makeV7Slot( texPathAt( rmaosIdx ) );
 
-		auto slotForTex = [baseIdx, normIdx, rmaosIdx]( int ti ) -> int {
-			if ( ti == baseIdx && baseIdx >= 0 ) return 1;
-			if ( ti == normIdx && normIdx >= 0 ) return 2;
-			if ( ti == rmaosIdx && rmaosIdx >= 0 ) return 0;
-			return -1;
+		struct V7Bind {
+			int tex = -1;
+			quint8 ch = 0;        // 0=r, 1=g, 2=b, 3=a
+			quint8 colorMode = 0; // 0=rgb, 1=rrr, 2=ggg, 3=bbb, 4=aaa
+			bool srgb = false;
+			bool valid() const { return tex >= 0; }
+		};
+		auto readBind = [&]( const char * key ) -> V7Bind {
+			V7Bind b;
+			const QJsonValue v = inputs.value( QLatin1StringView( key ) );
+			if ( !v.isObject() ) return b;
+			const QJsonObject o = v.toObject();
+			const QJsonValue tv = o.value( QStringLiteral( "tex" ) );
+			if ( !tv.isDouble() ) return b;
+			const int idx = tv.toInt( -1 );
+			if ( idx < 0 || idx >= texCount || !m.v7Textures[idx].pathValid ) return b;
+			b.tex = idx;
+			b.srgb = o.value( QStringLiteral( "srgb" ) ).toBool( false );
+			const QString swz = o.value( QStringLiteral( "swizzle" ) ).toString( QStringLiteral( "r" ) ).trimmed().toLower();
+			if ( !swz.isEmpty() ) {
+				const QChar c0 = swz.at( 0 );
+				b.ch = ( c0 == QLatin1Char( 'g' ) ) ? 1u : ( c0 == QLatin1Char( 'b' ) ) ? 2u : ( c0 == QLatin1Char( 'a' ) ) ? 3u : 0u;
+				if ( swz == QLatin1String( "rgb" ) || swz == QLatin1String( "rgba" ) ) b.colorMode = 0u;
+				else if ( swz == QLatin1String( "r" ) || swz == QLatin1String( "rrr" ) ) b.colorMode = 1u;
+				else if ( swz == QLatin1String( "g" ) || swz == QLatin1String( "ggg" ) ) b.colorMode = 2u;
+				else if ( swz == QLatin1String( "b" ) || swz == QLatin1String( "bbb" ) ) b.colorMode = 3u;
+				else if ( swz == QLatin1String( "a" ) || swz == QLatin1String( "aaa" ) ) b.colorMode = 4u;
+				else b.colorMode = 0u;
+			}
+			return b;
+		};
+		auto packRoute = []( int texIdx, quint8 chOrMode ) -> quint8 {
+			if ( texIdx < 0 || texIdx >= PbrmMaterial::kV7MaxTextures )
+				return PbrmMaterial::kV7RouteNone;
+			return quint8( ( quint8( texIdx ) & 0x0Fu ) | ( ( chOrMode & 0x0Fu ) << 4 ) );
+		};
+		auto packWord = []( quint8 b0, quint8 b1, quint8 b2, quint8 b3 ) -> quint32 {
+			return quint32( b0 ) | ( quint32( b1 ) << 8 ) | ( quint32( b2 ) << 16 ) | ( quint32( b3 ) << 24 );
 		};
 
-		quint32 f = 0;
-		if ( m.baseColor.enabled && m.baseColor.pathValid ) {
-			f |= PbrmMaterial::BaseColorTexture;
+		quint32 f = 0u;
+		quint32 v7Flags = PbrmMaterial::kV7FlagActive;
+		if ( m.hlodBentNormalInNormalBA )
+			v7Flags |= PbrmMaterial::kV7FlagHlodBentNormalInNormalBA;
+
+		// 2. Base layer
+		const V7Bind baseBind = readBind( "base_color" );
+		const V7Bind opacityBind = readBind( "geometry_opacity" );
+		if ( baseBind.valid() ) {
+			m.baseColor = m.v7Textures[baseBind.tex];
 			m.overrideColor = false;
+			f |= PbrmMaterial::BaseColorTexture;
+			if ( baseBind.colorMode != 0 && baseBind.srgb )
+				v7Flags |= PbrmMaterial::kV7FlagBaseColorGraySrgb;
 		} else {
 			m.overrideColor = true;
+			pbrmColor( inputs, "base_color", m.baseColorRGB );
 		}
-		if ( m.normal.enabled && m.normal.pathValid ) {
-			f |= PbrmMaterial::NormalTexture;
+		if ( opacityBind.valid() ) {
+			m.overrideOpacity = false;
+			f |= PbrmMaterial::OpacityTexture;
+		} else {
+			m.overrideOpacity = true;
+			m.opacity = qBound( 0.0f, pbrmNumber( inputs, "geometry_opacity", 1.0f ), 1.0f );
+		}
+		pbrmColor( inputs, "base_color_tint", m.baseColorTint );
+		m.baseWeight = qBound( 0.0f, pbrmNumber( inputs, "base_weight", 1.0f ), 1.0f );
+		m.diffuseRoughness = qBound( 0.0f, pbrmNumber( inputs, "base_diffuse_roughness", 0.0f ), 1.0f );
+
+		// 3. Normal & height
+		const V7Bind normalBind = readBind( "geometry_normal" );
+		const V7Bind heightBind = readBind( "geometry_height" );
+		m.normalStrength = qBound( 0.0f, pbrmNumber( inputs, "geometry_normal_strength", 1.0f ), 8.0f );
+		if ( normalBind.valid() ) {
+			m.normal = m.v7Textures[normalBind.tex];
 			m.overrideNormal = false;
+			f |= PbrmMaterial::NormalTexture;
 		} else {
 			m.overrideNormal = true;
 		}
-		if ( m.rmaos.enabled && m.rmaos.pathValid )
-			f |= PbrmMaterial::RmaosTexture;
-		if ( m.emissive.enabled && m.emissive.pathValid ) {
-			f |= PbrmMaterial::EmissiveTexture;
-			m.overrideEmissiveColor = false;
+		if ( heightBind.valid() ) {
+			m.heightInBlue = true;
+			f |= PbrmMaterial::NormalHeightBlue;
 		}
 
-		QString sw;
-		int ti = -1;
-		quint32 swPack = 0x10000u;
-
-		ti = inputTexIdx( "specular_roughness", &sw );
-		if ( slotForTex( ti ) >= 0 ) {
-			f |= PbrmMaterial::RmaosRoughness;
+		// 4. Surface (roughness, metalness, AO, specular_weight)
+		const V7Bind roughBind = readBind( "specular_roughness" );
+		const V7Bind metalBind = readBind( "base_metalness" );
+		const V7Bind aoBind = readBind( "ambient_occlusion" );
+		const V7Bind specWeightBind = readBind( "specular_weight" );
+		if ( roughBind.valid() ) {
 			m.overrideRoughness = false;
-			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 0;
+			f |= PbrmMaterial::RmaosTexture | PbrmMaterial::RmaosRoughness;
 		} else {
 			m.overrideRoughness = true;
-			m.roughness = pbrmNumber( inputs, "specular_roughness", 0.5f );
+			m.roughness = qBound( 0.04f, pbrmNumber( inputs, "specular_roughness", 0.5f ), 1.0f );
 		}
-
-		ti = inputTexIdx( "base_metalness", &sw );
-		if ( slotForTex( ti ) >= 0 ) {
-			f |= PbrmMaterial::RmaosMetallic;
+		if ( metalBind.valid() ) {
 			m.overrideMetallic = false;
-			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 4;
+			f |= PbrmMaterial::RmaosTexture | PbrmMaterial::RmaosMetallic;
 		} else {
 			m.overrideMetallic = true;
-			m.metallic = pbrmNumber( inputs, "base_metalness", 0.0f );
+			m.metallic = qBound( 0.0f, pbrmNumber( inputs, "base_metalness", 0.0f ), 1.0f );
 		}
-
-		ti = inputTexIdx( "ambient_occlusion", &sw );
-		if ( slotForTex( ti ) >= 0 ) {
-			f |= PbrmMaterial::RmaosAo;
+		if ( aoBind.valid() ) {
 			m.overrideAo = false;
-			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 8;
+			f |= PbrmMaterial::RmaosTexture | PbrmMaterial::RmaosAo;
 		} else {
 			m.overrideAo = true;
-			m.ao = pbrmNumber( inputs, "ambient_occlusion", 1.0f );
+			m.ao = qBound( 0.0f, pbrmNumber( inputs, "ambient_occlusion", 1.0f ), 1.0f );
 		}
-
-		ti = inputTexIdx( "specular_weight", &sw );
-		if ( slotForTex( ti ) >= 0 ) {
-			f |= PbrmMaterial::RmaosSpecularWeight;
+		if ( specWeightBind.valid() ) {
 			m.overrideSpecularWeight = false;
-			swPack |= quint32( ( ( slotForTex( ti ) << 2 ) | swizzleChan( sw ) ) & 15 ) << 12;
+			f |= PbrmMaterial::RmaosTexture | PbrmMaterial::RmaosSpecularWeight;
 		} else {
 			m.overrideSpecularWeight = true;
-			m.specularWeight = pbrmNumber( inputs, "specular_weight", 1.0f );
+			m.specularWeight = qBound( 0.0f, pbrmNumber( inputs, "specular_weight", 1.0f ), 1.0f );
 		}
 
-		ti = inputTexIdx( "geometry_opacity", &sw );
-		if ( ti >= 0 && ti == baseIdx && swizzleChan( sw ) == 3 ) {
-			f |= PbrmMaterial::OpacityTexture;
-			m.overrideOpacity = false;
-		} else {
-			m.overrideOpacity = true;
-			m.opacity = pbrmNumber( inputs, "geometry_opacity", 1.0f );
+		// Legacy 3-slot rmaos + v7Swizzle fallback for any older consumer still inspecting m.rmaos / m.v7Swizzle
+		int rmaosIdx = -1;
+		for ( const V7Bind & b : { roughBind, metalBind, aoBind, specWeightBind } ) {
+			if ( b.valid() && b.tex != baseBind.tex && b.tex != normalBind.tex ) {
+				rmaosIdx = b.tex;
+				break;
+			}
 		}
-
+		if ( rmaosIdx >= 0 )
+			m.rmaos = m.v7Textures[rmaosIdx];
+		auto legacySlot = [&]( int ti ) -> int {
+			if ( ti == baseBind.tex && baseBind.valid() ) return 1;
+			if ( ti == normalBind.tex && normalBind.valid() ) return 2;
+			if ( ti == rmaosIdx && rmaosIdx >= 0 ) return 0;
+			return -1;
+		};
+		quint32 swPack = 0x10000u;
+		if ( legacySlot( roughBind.tex ) >= 0 )      swPack |= quint32( ( ( legacySlot( roughBind.tex ) << 2 ) | roughBind.ch ) & 15 ) << 0;
+		if ( legacySlot( metalBind.tex ) >= 0 )      swPack |= quint32( ( ( legacySlot( metalBind.tex ) << 2 ) | metalBind.ch ) & 15 ) << 4;
+		if ( legacySlot( aoBind.tex ) >= 0 )         swPack |= quint32( ( ( legacySlot( aoBind.tex ) << 2 ) | aoBind.ch ) & 15 ) << 8;
+		if ( legacySlot( specWeightBind.tex ) >= 0 ) swPack |= quint32( ( ( legacySlot( specWeightBind.tex ) << 2 ) | specWeightBind.ch ) & 15 ) << 12;
 		m.v7Swizzle = swPack;
+
+		// 5. Specular color & IOR
+		const V7Bind specColorBind = readBind( "specular_color" );
+		const V7Bind specIorBind = readBind( "specular_ior" );
+		m.specularIorMax = qBound( 1.0f, pbrmNumber( inputs, "specular_ior_max", 4.25f ), 10.0f );
+		if ( specColorBind.valid() ) {
+			m.specularColor = m.v7Textures[specColorBind.tex];
+			m.overrideSpecularColor = false;
+			f |= PbrmMaterial::SpecularColorTexture;
+		} else {
+			m.overrideSpecularColor = true;
+			pbrmColor( inputs, "specular_color", m.specularTint );
+		}
+		if ( specIorBind.valid() ) {
+			m.overrideSpecularIor = false;
+			f |= PbrmMaterial::SpecularIorTexture;
+		} else {
+			m.overrideSpecularIor = true;
+			m.specularIor = qBound( 1.0f, pbrmNumber( inputs, "specular_ior", 1.5f ), 4.25f );
+		}
+
+		// 6. Emission
+		const V7Bind emisColorBind = readBind( "emission_color" );
+		const V7Bind emisMaskBind = readBind( "emission_mask" );
+		if ( emisColorBind.valid() ) {
+			m.emissive = m.v7Textures[emisColorBind.tex];
+			m.overrideEmissiveColor = false;
+			f |= PbrmMaterial::EmissiveTexture;
+		} else {
+			m.overrideEmissiveColor = true;
+			pbrmColor( inputs, "emission_color", m.emissiveRGB );
+		}
+		if ( emisMaskBind.valid() ) {
+			if ( !m.emissive.enabled ) m.emissive = m.v7Textures[emisMaskBind.tex];
+			m.overrideEmissiveMask = false;
+			f |= PbrmMaterial::EmissiveTexture;
+		} else {
+			m.overrideEmissiveMask = true;
+			m.emissiveMask = qBound( 0.0f, pbrmNumber( inputs, "emission_mask", 1.0f ), 1.0f );
+		}
+		m.emissiveIntensity = qBound( 0.0f, pbrmNumber( inputs, "emission_luminance", 0.0f ), 100000.0f ) / 100.0f;
+
+		// 7. Subsurface & thin-walled
+		bool thinWalled = false;
+		bool hasThin = false;
+		if ( root.value( QStringLiteral( "geometry_thin_walled" ) ).isBool() ) {
+			thinWalled = root.value( QStringLiteral( "geometry_thin_walled" ) ).toBool();
+			hasThin = true;
+		} else if ( root.value( QStringLiteral( "thinWalled" ) ).isBool() ) {
+			thinWalled = root.value( QStringLiteral( "thinWalled" ) ).toBool();
+			hasThin = true;
+		} else if ( inputs.value( QStringLiteral( "geometry_thin_walled" ) ).isBool() ) {
+			thinWalled = inputs.value( QStringLiteral( "geometry_thin_walled" ) ).toBool();
+			hasThin = true;
+		}
+		if ( hasThin ) {
+			m.thinWalled = thinWalled;
+			m.thinWalledSource = thinWalled ? 1 : 0;
+		}
+		const V7Bind sssColorBind = readBind( "subsurface_color" );
+		const V7Bind sssWeightBind = readBind( "subsurface_weight" );
+		const V7Bind sssThickBind = readBind( "subsurface_thickness" );
+		const V7Bind sssAnisoBind = readBind( "subsurface_scatter_anisotropy" );
+		m.subsurfaceUseBaseColor = pbrmBool( inputs, "subsurface_use_base_color", false );
+		m.subsurfaceBaseColorSaturation = qBound( 0.0f, pbrmNumber( inputs, "subsurface_base_color_saturation", 2.0f ), 4.0f );
+		m.subsurfaceBaseColorBrightness = qBound( 0.0f, pbrmNumber( inputs, "subsurface_base_color_brightness", 1.0f ), 4.0f );
+		if ( !sssColorBind.valid() )
+			pbrmColor( inputs, "subsurface_color", m.subsurfaceScatterTint );
+		if ( sssWeightBind.valid() ) {
+			m.subsurface = m.v7Textures[sssWeightBind.tex];
+			m.overrideSubsurfaceWeight = false;
+			m.subsurfaceWeight = 1.0f;
+			f |= PbrmMaterial::SubsurfaceTexture;
+		} else {
+			m.overrideSubsurfaceWeight = true;
+			m.subsurfaceWeight = qBound( 0.0f, pbrmNumber( inputs, "subsurface_weight", 0.0f ), 1.0f );
+		}
+		m.subsurfaceThickness = sssThickBind.valid() ? 1.0f : qBound( 0.0f, pbrmNumber( inputs, "subsurface_thickness", 1.0f ), 1.0f );
+		m.subsurfaceAnisotropy = sssAnisoBind.valid() ? 0.0f : qBound( -1.0f, pbrmNumber( inputs, "subsurface_scatter_anisotropy", 0.0f ), 1.0f );
+		m.transmissionWeight = qBound( 0.0f, pbrmNumber( inputs, "transmission_weight", 0.0f ), 1.0f );
+		pbrmColor( inputs, "transmission_color", m.transmissionColor );
+
+		// 8. Tint masks (tint_mask_1..4 + tint_color_r/g/b/a)
+		static const char * const kTintMaskKeys[4] = { "tint_mask_1", "tint_mask_2", "tint_mask_3", "tint_mask_4" };
+		static const char * const kTintColorKeys[4] = { "tint_color_r", "tint_color_g", "tint_color_b", "tint_color_a" };
+		V7Bind tintBinds[4];
+		bool anyTint = false;
+		for ( int c = 0; c < 4; c++ ) {
+			tintBinds[c] = readBind( kTintMaskKeys[c] );
+			pbrmColor( inputs, kTintColorKeys[c], m.tintColor[c] );
+			if ( tintBinds[c].valid() ) {
+				if ( !m.tintMask.enabled ) m.tintMask = m.v7Textures[tintBinds[c].tex];
+				m.tintUseTexture[c] = true;
+				m.tintMaskConst[c] = 0.0f;
+				anyTint = true;
+			} else {
+				m.tintUseTexture[c] = false;
+				m.tintMaskConst[c] = qBound( 0.0f, pbrmNumber( inputs, kTintMaskKeys[c], 0.0f ), 1.0f );
+				if ( m.tintMaskConst[c] > 0.0f ) anyTint = true;
+			}
+		}
+		m.tintEnabled = anyTint;
+		if ( anyTint ) {
+			const QString ov = inputs.value( QStringLiteral( "tint_overlap" ) ).toString( QStringLiteral( "Normalize" ) );
+			m.tintOverlap = ( ov.compare( QLatin1String( "Add" ), Qt::CaseInsensitive ) == 0 ) ? 1
+				: ( ov.startsWith( QLatin1String( "Priority" ), Qt::CaseInsensitive ) ? 2 : 0 );
+		}
+
+		// 9. OpenPBR coat / fuzz / thin-film constants
+		m.coatWeight = qBound( 0.0f, pbrmNumber( inputs, "coat_weight", 0.0f ), 1.0f );
+		pbrmColor( inputs, "coat_color", m.coatColor );
+		m.coatRoughness = qBound( 0.0f, pbrmNumber( inputs, "coat_roughness", 0.0f ), 1.0f );
+		m.coatIor = qBound( 1.0f, pbrmNumber( inputs, "coat_ior", 1.6f ), 3.0f );
+		m.coatDarkening = qBound( 0.0f, pbrmNumber( inputs, "coat_darkening", 1.0f ), 1.0f );
+		m.fuzzWeight = qBound( 0.0f, pbrmNumber( inputs, "fuzz_weight", 0.0f ), 1.0f );
+		pbrmColor( inputs, "fuzz_color", m.fuzzColor );
+		m.fuzzRoughness = qBound( 0.0f, pbrmNumber( inputs, "fuzz_roughness", 0.5f ), 1.0f );
+		m.filmWeight = qBound( 0.0f, pbrmNumber( inputs, "thin_film_weight", 0.0f ), 1.0f );
+		m.filmThickness = qBound( 0.0f, pbrmNumber( inputs, "thin_film_thickness", 0.5f ), 10.0f );
+		m.filmIor = qBound( 1.0f, pbrmNumber( inputs, "thin_film_ior", 1.4f ), 3.0f );
+
+		// 10. Settings (Transparency/Composition, Transparency/Depth, Shading/Core)
+		{
+			const QJsonObject settings = root.value( QStringLiteral( "settings" ) ).toObject();
+			const QJsonObject comp = settings.value( QStringLiteral( "Transparency/Composition" ) ).toObject();
+			const QString mode = comp.value( QStringLiteral( "mode" ) ).toString().trimmed();
+			static const char * const modes[8] = { "Opaque", "Alpha Test", "Alpha Blend", "Premultiplied",
+				"Additive", "Multiply", "Physical Transmission", "Dedicated Water Pass" };
+			m.composition = 0;
+			for ( int k = 0; k < 8; k++ )
+				if ( mode.compare( QLatin1StringView( modes[k] ), Qt::CaseInsensitive ) == 0 )
+					m.composition = k;
+			m.globalOpacity = qBound( 0.0f, pbrmNumber( comp, "alpha", 1.0f ), 1.0f );
+			m.alphaThreshold = qBound( 0.0f, pbrmNumber( comp, "threshold", 0.5f ), 1.0f );
+			m.alphaSourceConstant = comp.value( QStringLiteral( "alphaSource" ) ).toString()
+				.compare( QLatin1StringView( "Constant" ), Qt::CaseInsensitive ) == 0;
+			const QJsonObject depth = settings.value( QStringLiteral( "Transparency/Depth" ) ).toObject();
+			m.depthWrite = pbrmBool( depth, "depthWrite", pbrmBool( comp, "depthWrite", m.composition <= 1 ) );
+			m.twoSided = pbrmBool( settings.value( QStringLiteral( "Shading/Core" ) ).toObject(), "twoSided", false );
+		}
+
+		// 11. Pack canonical per-input (tex, ch/mode) routing words (1:1 with Fusion Shaders PBRM.cpp:1775-1802)
+		m.v7Routing0[0] = v7Flags;
+		m.v7Routing0[1] = packWord(
+			packRoute( baseBind.tex, baseBind.colorMode ),
+			packRoute( opacityBind.tex, opacityBind.ch ),
+			packRoute( normalBind.tex, 0u ),
+			packRoute( heightBind.tex, heightBind.ch ) );
+		m.v7Routing0[2] = packWord(
+			packRoute( roughBind.tex, roughBind.ch ),
+			packRoute( metalBind.tex, metalBind.ch ),
+			packRoute( aoBind.tex, aoBind.ch ),
+			packRoute( specWeightBind.tex, specWeightBind.ch ) );
+		m.v7Routing0[3] = packWord(
+			packRoute( emisColorBind.tex, emisColorBind.colorMode ),
+			packRoute( emisMaskBind.tex, emisMaskBind.ch ),
+			packRoute( sssColorBind.tex, sssColorBind.colorMode ),
+			packRoute( sssWeightBind.tex, sssWeightBind.ch ) );
+		m.v7Routing1[0] = packWord(
+			packRoute( specColorBind.tex, specColorBind.colorMode ),
+			packRoute( specIorBind.tex, specIorBind.ch ),
+			packRoute( sssThickBind.tex, sssThickBind.ch ),
+			packRoute( sssAnisoBind.tex, sssAnisoBind.ch ) );
+		m.v7Routing1[1] = packWord(
+			packRoute( tintBinds[0].tex, tintBinds[0].ch ),
+			packRoute( tintBinds[1].tex, tintBinds[1].ch ),
+			packRoute( tintBinds[2].tex, tintBinds[2].ch ),
+			packRoute( tintBinds[3].tex, tintBinds[3].ch ) );
+		m.v7Routing1[2] = 0u;
+		m.v7Routing1[3] = 0u;
+
 		m.features = f;
 		m.ok = !m.unsupported;
 		return m;

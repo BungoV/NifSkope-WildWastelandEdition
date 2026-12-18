@@ -538,6 +538,14 @@ struct LoosePacker
 		}
 	}
 
+	void setUVec4( const char * name, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t w )
+	{
+		if ( const auto * m = find( name ); m && m->offset + 16u <= buf.size() ) {
+			const std::uint32_t v[4] = { x, y, z, w };
+			std::memcpy( buf.data() + m->offset, v, 16u );
+		}
+	}
+
 	void setVec3Arr( const char * name, int idx, float x, float y, float z )
 	{
 		const auto * m = find( name );
@@ -942,20 +950,35 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 
 	if ( sp && twin == 4 ) {
 		const PbrmMaterial & m = sp->pbrm;
-		if ( forceWhiteDiff )
-			addTex( "BaseMap", QStringLiteral( "#FFFFFFFF" ), defClamp );
-		else if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
-			addTex( "BaseMap", m.baseColor.lookupPath, defClamp );
-		if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
-			addTex( "NormalMap", m.normal.lookupPath, defClamp );
-		if ( m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() )
-			addTex( "RmaosMap", m.rmaos.lookupPath, defClamp );
-		if ( m.emissive.enabled && !m.emissive.lookupPath.isEmpty() )
-			addTex( "EmissiveMap", m.emissive.lookupPath, defClamp );
-		if ( m.specularColor.enabled && !m.specularColor.lookupPath.isEmpty() )
-			addTex( "SpecColorMap", m.specularColor.lookupPath, defClamp );
-		if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
-			addTex( "TintMaskMap", m.tintMask.lookupPath, defClamp );
+		if ( m.isV7 ) {
+			// Wave 279: Bind canonical v7 textures[0..5] directly onto the 6 PBRM texture slots
+			static const char * const kV7SlotNames[6] = {
+				"BaseMap", "NormalMap", "RmaosMap", "EmissiveMap", "SpecColorMap", "TintMaskMap"
+			};
+			for ( int ti = 0; ti < PbrmMaterial::kV7MaxTextures; ti++ ) {
+				if ( ti < m.v7TextureCount && m.v7Textures[ti].enabled && !m.v7Textures[ti].lookupPath.isEmpty() ) {
+					if ( forceWhiteDiff && ( ( m.v7Routing0[1] & 0xFFu ) != 0xFFu ) && int( m.v7Routing0[1] & 15u ) == ti )
+						addTex( kV7SlotNames[ti], QStringLiteral( "#FFFFFFFF" ), defClamp );
+					else
+						addTex( kV7SlotNames[ti], m.v7Textures[ti].lookupPath, defClamp );
+				}
+			}
+		} else {
+			if ( forceWhiteDiff )
+				addTex( "BaseMap", QStringLiteral( "#FFFFFFFF" ), defClamp );
+			else if ( m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() )
+				addTex( "BaseMap", m.baseColor.lookupPath, defClamp );
+			if ( m.normal.enabled && !m.normal.lookupPath.isEmpty() )
+				addTex( "NormalMap", m.normal.lookupPath, defClamp );
+			if ( m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() )
+				addTex( "RmaosMap", m.rmaos.lookupPath, defClamp );
+			if ( m.emissive.enabled && !m.emissive.lookupPath.isEmpty() )
+				addTex( "EmissiveMap", m.emissive.lookupPath, defClamp );
+			if ( m.specularColor.enabled && !m.specularColor.lookupPath.isEmpty() )
+				addTex( "SpecColorMap", m.specularColor.lookupPath, defClamp );
+			if ( m.tintMask.enabled && !m.tintMask.lookupPath.isEmpty() )
+				addTex( "TintMaskMap", m.tintMask.lookupPath, defClamp );
+		}
 		const bool hasSkyVis = m.hlodSkyVis.enabled && m.hlodSkyVis.pathValid && !m.hlodSkyVis.lookupPath.isEmpty()
 			&& addTex( "HlodSkyVisMap", m.hlodSkyVis.lookupPath, defClamp );
 
@@ -975,6 +998,15 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 
 		psPack.setInt( "pbrFeatures", std::int32_t( m.features ) );
 		psPack.setInt( "pbrV7Swizzle", std::int32_t( m.v7Swizzle ) );
+		psPack.setUVec4( "pbrV7Routing0", m.v7Routing0[0], m.v7Routing0[1], m.v7Routing0[2], m.v7Routing0[3] );
+		psPack.setUVec4( "pbrV7Routing1", m.v7Routing1[0], m.v7Routing1[1], m.v7Routing1[2], m.v7Routing1[3] );
+		psPack.setVec4( "pbrCoatParams", m.coatWeight, m.coatRoughness, m.coatIor, m.coatDarkening );
+		psPack.setVec3( "pbrCoatColor", srgbToLinearScalar( m.coatColor[0] ),
+			srgbToLinearScalar( m.coatColor[1] ), srgbToLinearScalar( m.coatColor[2] ) );
+		psPack.setFloat( "pbrBaseWeight", m.baseWeight );
+		psPack.setVec4( "pbrFuzzParams", srgbToLinearScalar( m.fuzzColor[0] ),
+			srgbToLinearScalar( m.fuzzColor[1] ), srgbToLinearScalar( m.fuzzColor[2] ), m.fuzzWeight );
+		psPack.setFloat( "pbrFuzzRoughness", m.fuzzRoughness );
 		psPack.setBool( "pbrSpecV6", true );
 		psPack.setFloat( "pbrSpecWeight", m.specularWeight );
 		psPack.setFloat( "pbrF0", std::min( pbrmIorF0( m.specularIor ), 1.0f ) );
@@ -982,7 +1014,10 @@ void emitDirectShape( const Scene * scene, const Shape * sh,
 			srgbToLinearScalar( m.specularTint[1] ), srgbToLinearScalar( m.specularTint[2] ) );
 		psPack.setFloat( "pbrIorMax", m.specularIorMax );
 		psPack.setFloat( "pbrDiffuseRoughness", m.diffuseRoughness );
-		psPack.setVec3( "pbrBaseColor", m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] );
+		const float bcR = ( m.isV7 ? srgbToLinearScalar( m.baseColorTint[0] ) : 1.0f ) * ( ( m.isV7 && !m.overrideColor ) ? 1.0f : srgbToLinearScalar( m.baseColorRGB[0] ) );
+		const float bcG = ( m.isV7 ? srgbToLinearScalar( m.baseColorTint[1] ) : 1.0f ) * ( ( m.isV7 && !m.overrideColor ) ? 1.0f : srgbToLinearScalar( m.baseColorRGB[1] ) );
+		const float bcB = ( m.isV7 ? srgbToLinearScalar( m.baseColorTint[2] ) : 1.0f ) * ( ( m.isV7 && !m.overrideColor ) ? 1.0f : srgbToLinearScalar( m.baseColorRGB[2] ) );
+		psPack.setVec3( "pbrBaseColor", m.isV7 ? bcR : m.baseColorRGB[0], m.isV7 ? bcG : m.baseColorRGB[1], m.isV7 ? bcB : m.baseColorRGB[2] );
 		psPack.setFloat( "pbrOpacity", m.opacity );
 		psPack.setFloat( "pbrRoughness", m.roughness );
 		psPack.setFloat( "pbrMetallic", m.metallic );
@@ -1994,82 +2029,138 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 				const auto & m = sp->pbrm;
 				if ( m.twoSided )
 					mFlags |= 1u;
-				if ( ptNif && m.baseColor.enabled && !m.overrideColor && !m.baseColor.lookupPath.isEmpty() ) {
-					pm.mat.baseTexHandle = directTexForPath( ptNif, m.baseColor.lookupPath, false );
-					if ( pm.mat.baseTexHandle != 0u )
-						mFlags |= 2u;
-				}
-				if ( ptNif && m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() ) {
-					pm.mat.rmaosTexHandle = directTexForPath( ptNif, m.rmaos.lookupPath, false );
-					if ( pm.mat.rmaosTexHandle != 0u )
-						mFlags |= 4u;
-				}
-				// Wave 278S: PBRM v7 channel-packs Roughness/Metallic/AO/SpecWeight across BaseMap (slot 1),
-				// NormalMap (slot 2), and optional RmaosMap (slot 0) even when m.rmaos.enabled is false!
-				const bool v7Active = ( m.v7Swizzle & ( 1u << 16 ) ) != 0u;
-				if ( v7Active ) {
-					mFlags |= 8u;
-					pm.mat.v7Swizzle = m.v7Swizzle;
-				}
-				if ( ( ( mFlags & 4u ) != 0u ) || v7Active ) {
-					if ( !m.overrideRoughness )
-						mFlags |= 256u;
-					if ( !m.overrideMetallic )
-						mFlags |= 512u;
-					if ( !m.overrideAo )
-						mFlags |= 1024u;
-					if ( !m.overrideSpecularWeight && ( v7Active || m.alphaCarries == QLatin1String( "Specular Weight" ) ) )
-						mFlags |= 128u;
-				}
-				if ( ptNif && m.normal.enabled && !m.overrideNormal && !m.normal.lookupPath.isEmpty() ) {
-					pm.mat.normalTexHandle = directTexForPath( ptNif, m.normal.lookupPath, false );
-					if ( pm.mat.normalTexHandle != 0u )
-						mFlags |= 32u;
-				}
-				if ( ptNif && m.emissive.enabled && m.emissiveIntensity > 0.0f && !m.emissive.lookupPath.isEmpty()
-					&& ( !m.overrideEmissiveColor || !m.overrideEmissiveMask ) )
-				{
-					pm.mat.emissiveTexHandle = directTexForPath( ptNif, m.emissive.lookupPath, false );
-					if ( pm.mat.emissiveTexHandle != 0u ) {
-						if ( !m.overrideEmissiveColor )
-							mFlags |= 64u;
-						if ( !m.overrideEmissiveMask )
-							mFlags |= 2048u;
+				pm.mat.baseWeight = m.baseWeight;
+				pm.mat.coatParams[0] = m.coatWeight;
+				pm.mat.coatParams[1] = m.coatRoughness;
+				pm.mat.coatParams[2] = m.coatIor;
+				pm.mat.coatParams[3] = m.coatDarkening;
+				pm.mat.coatColor[0] = srgbToLinearScalar( m.coatColor[0] );
+				pm.mat.coatColor[1] = srgbToLinearScalar( m.coatColor[1] );
+				pm.mat.coatColor[2] = srgbToLinearScalar( m.coatColor[2] );
+				pm.mat.fuzzColor[0] = srgbToLinearScalar( m.fuzzColor[0] );
+				pm.mat.fuzzColor[1] = srgbToLinearScalar( m.fuzzColor[1] );
+				pm.mat.fuzzColor[2] = srgbToLinearScalar( m.fuzzColor[2] );
+				pm.mat.fuzzWeight = m.fuzzWeight;
+				pm.mat.specularIorMax = m.specularIorMax;
+				if ( m.isV7 ) {
+					// Wave 279: Canonical 6-slot v7 routing table in Path Tracer (slots 0..5 -> base/normal/rmaos/emissive/tex4/tex5)
+					std::uint64_t * slotHandles[6] = {
+						&pm.mat.baseTexHandle, &pm.mat.normalTexHandle, &pm.mat.rmaosTexHandle,
+						&pm.mat.emissiveTexHandle, &pm.mat.extraTex4Handle, &pm.mat.extraTex5Handle
+					};
+					for ( int ti = 0; ti < PbrmMaterial::kV7MaxTextures; ti++ ) {
+						if ( ptNif && ti < m.v7TextureCount && m.v7Textures[ti].enabled && !m.v7Textures[ti].lookupPath.isEmpty() )
+							*slotHandles[ti] = directTexForPath( ptNif, m.v7Textures[ti].lookupPath, false );
 					}
-				}
-				if ( ( mFlags & 2u ) != 0u ) {
-					pm.mat.baseColor[0] = pm.mat.baseColor[1] = pm.mat.baseColor[2] = 1.0f;
+					std::memcpy( pm.mat.v7Routing0, m.v7Routing0, sizeof( pm.mat.v7Routing0 ) );
+					std::memcpy( pm.mat.v7Routing1, m.v7Routing1, sizeof( pm.mat.v7Routing1 ) );
+					const bool hasBaseRoute = ( ( m.v7Routing0[1] & 0xFFu ) != 0xFFu );
+					const bool hasOpRoute   = ( ( ( m.v7Routing0[1] >> 8u ) & 0xFFu ) != 0xFFu );
+					const bool hasEmColRoute = ( ( m.v7Routing0[3] & 0xFFu ) != 0xFFu );
+					const float tintR = srgbToLinearScalar( m.baseColorTint[0] );
+					const float tintG = srgbToLinearScalar( m.baseColorTint[1] );
+					const float tintB = srgbToLinearScalar( m.baseColorTint[2] );
+					if ( hasBaseRoute ) {
+						pm.mat.baseColor[0] = tintR;
+						pm.mat.baseColor[1] = tintG;
+						pm.mat.baseColor[2] = tintB;
+					} else {
+						pm.mat.baseColor[0] = srgbToLinearScalar( m.baseColorRGB[0] ) * tintR;
+						pm.mat.baseColor[1] = srgbToLinearScalar( m.baseColorRGB[1] ) * tintG;
+						pm.mat.baseColor[2] = srgbToLinearScalar( m.baseColorRGB[2] ) * tintB;
+					}
+					pm.mat.opacity = m.opacity * m.globalOpacity;
+					if ( m.composition == 1 && hasOpRoute && !m.alphaSourceConstant ) {
+						mFlags |= 4096u;
+						pm.mat.alphaThreshold = std::clamp( m.alphaThreshold, 0.0f, 1.0f );
+					}
+					const float emisMask = ( ( ( m.v7Routing0[3] >> 8u ) & 0xFFu ) != 0xFFu ) ? 1.0f : m.emissiveMask;
+					if ( hasEmColRoute ) {
+						pm.mat.emissive[0] = m.emissiveIntensity * emisMask;
+						pm.mat.emissive[1] = m.emissiveIntensity * emisMask;
+						pm.mat.emissive[2] = m.emissiveIntensity * emisMask;
+					} else {
+						pm.mat.emissive[0] = srgbToLinearScalar( m.emissiveRGB[0] ) * m.emissiveIntensity * emisMask;
+						pm.mat.emissive[1] = srgbToLinearScalar( m.emissiveRGB[1] ) * m.emissiveIntensity * emisMask;
+						pm.mat.emissive[2] = srgbToLinearScalar( m.emissiveRGB[2] ) * m.emissiveIntensity * emisMask;
+					}
+					pm.mat.roughness = std::clamp( m.roughness, 0.045f, 1.0f );
+					pm.mat.metallic = std::clamp( m.metallic, 0.0f, 1.0f );
+					pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 2.0f );
+					pm.mat.ior = m.specularIor > 1.0f ? m.specularIor : 1.5f;
+					pm.mat.specTint[0] = srgbToLinearScalar( m.specularTint[0] );
+					pm.mat.specTint[1] = srgbToLinearScalar( m.specularTint[1] );
+					pm.mat.specTint[2] = srgbToLinearScalar( m.specularTint[2] );
+					pm.mat.normalStrength = std::clamp( m.normalStrength, 0.0f, 4.0f );
+					pm.mat.ao = std::clamp( m.ao, 0.0f, 1.0f );
 				} else {
-					pm.mat.baseColor[0] = srgbToLinearScalar( m.baseColorRGB[0] );
-					pm.mat.baseColor[1] = srgbToLinearScalar( m.baseColorRGB[1] );
-					pm.mat.baseColor[2] = srgbToLinearScalar( m.baseColorRGB[2] );
+					if ( ptNif && m.baseColor.enabled && !m.overrideColor && !m.baseColor.lookupPath.isEmpty() ) {
+						pm.mat.baseTexHandle = directTexForPath( ptNif, m.baseColor.lookupPath, false );
+						if ( pm.mat.baseTexHandle != 0u )
+							mFlags |= 2u;
+					}
+					if ( ptNif && m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() ) {
+						pm.mat.rmaosTexHandle = directTexForPath( ptNif, m.rmaos.lookupPath, false );
+						if ( pm.mat.rmaosTexHandle != 0u ) {
+							mFlags |= 4u;
+							if ( !m.overrideRoughness )
+								mFlags |= 256u;
+							if ( !m.overrideMetallic )
+								mFlags |= 512u;
+							if ( !m.overrideAo )
+								mFlags |= 1024u;
+							if ( !m.overrideSpecularWeight && m.alphaCarries == QLatin1String( "Specular Weight" ) )
+								mFlags |= 128u;
+						}
+					}
+					if ( ptNif && m.normal.enabled && !m.overrideNormal && !m.normal.lookupPath.isEmpty() ) {
+						pm.mat.normalTexHandle = directTexForPath( ptNif, m.normal.lookupPath, false );
+						if ( pm.mat.normalTexHandle != 0u )
+							mFlags |= 32u;
+					}
+					if ( ptNif && m.emissive.enabled && m.emissiveIntensity > 0.0f && !m.emissive.lookupPath.isEmpty()
+						&& ( !m.overrideEmissiveColor || !m.overrideEmissiveMask ) )
+					{
+						pm.mat.emissiveTexHandle = directTexForPath( ptNif, m.emissive.lookupPath, false );
+						if ( pm.mat.emissiveTexHandle != 0u ) {
+							if ( !m.overrideEmissiveColor )
+								mFlags |= 64u;
+							if ( !m.overrideEmissiveMask )
+								mFlags |= 2048u;
+						}
+					}
+					if ( ( mFlags & 2u ) != 0u ) {
+						pm.mat.baseColor[0] = pm.mat.baseColor[1] = pm.mat.baseColor[2] = 1.0f;
+					} else {
+						pm.mat.baseColor[0] = srgbToLinearScalar( m.baseColorRGB[0] );
+						pm.mat.baseColor[1] = srgbToLinearScalar( m.baseColorRGB[1] );
+						pm.mat.baseColor[2] = srgbToLinearScalar( m.baseColorRGB[2] );
+					}
+					pm.mat.opacity = m.opacity * m.globalOpacity;
+					if ( m.composition == 1 && ( mFlags & 2u ) != 0u && !m.overrideOpacity && !m.alphaSourceConstant ) {
+						mFlags |= 4096u;
+						pm.mat.alphaThreshold = std::clamp( m.alphaThreshold, 0.0f, 1.0f );
+					}
+					const float emisMask = ( ( mFlags & 2048u ) != 0u ) ? 1.0f : m.emissiveMask;
+					if ( ( mFlags & 64u ) != 0u ) {
+						pm.mat.emissive[0] = m.emissiveIntensity * emisMask;
+						pm.mat.emissive[1] = m.emissiveIntensity * emisMask;
+						pm.mat.emissive[2] = m.emissiveIntensity * emisMask;
+					} else {
+						pm.mat.emissive[0] = srgbToLinearScalar( m.emissiveRGB[0] ) * m.emissiveIntensity * emisMask;
+						pm.mat.emissive[1] = srgbToLinearScalar( m.emissiveRGB[1] ) * m.emissiveIntensity * emisMask;
+						pm.mat.emissive[2] = srgbToLinearScalar( m.emissiveRGB[2] ) * m.emissiveIntensity * emisMask;
+					}
+					pm.mat.roughness = std::clamp( m.roughness, 0.045f, 1.0f );
+					pm.mat.metallic = std::clamp( m.metallic, 0.0f, 1.0f );
+					pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 2.0f );
+					pm.mat.ior = m.specularIor > 1.0f ? m.specularIor : 1.5f;
+					pm.mat.specTint[0] = srgbToLinearScalar( m.specularTint[0] );
+					pm.mat.specTint[1] = srgbToLinearScalar( m.specularTint[1] );
+					pm.mat.specTint[2] = srgbToLinearScalar( m.specularTint[2] );
+					pm.mat.normalStrength = std::clamp( m.normalStrength, 0.0f, 4.0f );
+					pm.mat.ao = std::clamp( m.ao, 0.0f, 1.0f );
 				}
-				pm.mat.opacity = m.opacity * m.globalOpacity;
-				if ( m.composition == 1 && ( mFlags & 2u ) != 0u && !m.overrideOpacity && !m.alphaSourceConstant ) {
-					mFlags |= 4096u;
-					pm.mat.alphaThreshold = std::clamp( m.alphaThreshold, 0.0f, 1.0f );
-				}
-				const float emisMask = ( ( mFlags & 2048u ) != 0u ) ? 1.0f : m.emissiveMask;
-				if ( ( mFlags & 64u ) != 0u ) {
-					// PBRM replace semantics: emissive texture RGB replaces constant color, scaled by intensity * mask
-					pm.mat.emissive[0] = m.emissiveIntensity * emisMask;
-					pm.mat.emissive[1] = m.emissiveIntensity * emisMask;
-					pm.mat.emissive[2] = m.emissiveIntensity * emisMask;
-				} else {
-					pm.mat.emissive[0] = srgbToLinearScalar( m.emissiveRGB[0] ) * m.emissiveIntensity * emisMask;
-					pm.mat.emissive[1] = srgbToLinearScalar( m.emissiveRGB[1] ) * m.emissiveIntensity * emisMask;
-					pm.mat.emissive[2] = srgbToLinearScalar( m.emissiveRGB[2] ) * m.emissiveIntensity * emisMask;
-				}
-				pm.mat.roughness = std::clamp( m.roughness, 0.045f, 1.0f );
-				pm.mat.metallic = std::clamp( m.metallic, 0.0f, 1.0f );
-				pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 2.0f );
-				pm.mat.ior = m.specularIor > 1.0f ? m.specularIor : 1.5f;
-				pm.mat.specTint[0] = srgbToLinearScalar( m.specularTint[0] );
-				pm.mat.specTint[1] = srgbToLinearScalar( m.specularTint[1] );
-				pm.mat.specTint[2] = srgbToLinearScalar( m.specularTint[2] );
-				pm.mat.normalStrength = std::clamp( m.normalStrength, 0.0f, 4.0f );
-				pm.mat.ao = std::clamp( m.ao, 0.0f, 1.0f );
-				pm.mat.diffuseRoughness = std::clamp( m.diffuseRoughness, 0.0f, 1.0f );
 			} else if ( lsp ) {
 				if ( ptNif ) {
 					const QString diffPath = lsp->fileName( 0 );

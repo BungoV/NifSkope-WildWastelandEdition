@@ -50,12 +50,21 @@ struct Material
 	float ao = 1.0f;
 	float alphaThreshold = 0.5f;
 	std::uint32_t v7Swizzle = 0u;
-	float diffuseRoughness = 0.0f;
+	float specularIorMax = 4.25f;
+	std::uint32_t v7Routing0[4] = { 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+	std::uint32_t v7Routing1[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u };
+	float coatParams[4] = { 0.0f, 0.0f, 1.6f, 1.0f };
+	float coatColor[3] = { 1.0f, 1.0f, 1.0f };
+	float baseWeight = 1.0f;
+	float fuzzColor[3] = { 1.0f, 1.0f, 1.0f };
+	float fuzzWeight = 0.0f;
 	std::uint32_t flags = 0; // bit0=twoSided, 1=baseTex, 2=rmaosTex, 3=v7Swizzle, 4=legacySpec, 5=normTex, 6=emisTex, 7=rmaosSpecW, 8=rmaosRough, 9=rmaosMetal, 10=rmaosAo, 11=emisMaskA, 12=alphaTest
 	VkImageView baseTexView = VK_NULL_HANDLE;
 	VkImageView rmaosTexView = VK_NULL_HANDLE;
 	VkImageView normalTexView = VK_NULL_HANDLE;
 	VkImageView emissiveTexView = VK_NULL_HANDLE;
+	VkImageView extraTex4View = VK_NULL_HANDLE;
+	VkImageView extraTex5View = VK_NULL_HANDLE;
 };
 
 struct SceneMesh

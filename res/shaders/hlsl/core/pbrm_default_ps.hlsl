@@ -190,7 +190,14 @@ cbuffer LooseUniforms : register(b31, space0)
 	float2 uvOffset;
 	float wwSplitX;			// Wave 163B: > 0 -> pixels with gl_FragCoord.x < wwSplitX show unlit flat channel (1e9 = full Flat)
 	int wwFlatChannel;		// Wave 163B: 0=Albedo, 1=Normal, 2=Rough, 3=Metal, 4=AO, 5=SpecW, 6=Emissive, 7=BentN, 8=VCol, 9=Alpha
-	int pbrV7Swizzle;		// Wave 277r: bit 16 = v7 packed-input swizzle active; 4-bit nibbles (slot<<2|chan) for rough/metal/ao/specW
+	int pbrV7Swizzle;		// Legacy 3-slot v7 swizzle fallback
+	uint4 pbrV7Routing0;	// Wave 279: canonical v7 routing (x=flags, y=base/op/norm/height, z=rough/metal/ao/specW, w=emisCol/emisMask/sssCol/sssW)
+	uint4 pbrV7Routing1;	// Wave 279: canonical v7 routing (x=specCol/specIor/sssThick/sssAniso, y=tint0..3, z=0, w=0)
+	float4 pbrCoatParams;	// x=coatWeight, y=coatRoughness, z=coatIor, w=coatDarkening
+	float3 pbrCoatColor;	// linear coat tint
+	float  pbrBaseWeight;	// OpenPBR base_weight
+	float4 pbrFuzzParams;	// rgb=linear fuzzColor, w=fuzzWeight
+	float  pbrFuzzRoughness;
 };
 #include "../air/lookdev_fog.hlsli"
 #ifdef WW_SUNSHADOW
@@ -500,6 +507,23 @@ void directLightA( Surface s, float3 L, float3 Ls, float rS, float3 V, float3 ms
 		dSpec = spec * OPENPBR_INV_PI;
 		dDiff = ( 1.0 - s.metal ) * s.base * NoLo * OpenPBR_DirectDiffuseWeight( F0, NoVo, NoLo, saturate( dot( L, Ho ) ), s.diffRough )
 			* OPENPBR_INV_PI;
+		// Wave 279: OpenPBR Clearcoat + Fuzz lobes
+		if ( pbrCoatParams.x > 0.0 ) {
+			float cIor = max( pbrCoatParams.z, 1.01 );
+			float cR0 = ( cIor - 1.0 ) / ( cIor + 1.0 );
+			float3 cF0 = (float3)( cR0 * cR0 );
+			float cRough = clamp( pbrCoatParams.y, OPENPBR_MIN_PERCEPTUAL_ROUGHNESS, 1.0 );
+			float3 cSpec = OpenPBR_DirectSpecular( cF0, cRough, NoLso, NoVo, saturate( dot( s.N, Ho ) ), VoHo ) * OPENPBR_INV_PI;
+			float3 cF = OpenPBR_F_Schlick( cF0, max( NoVo, NoLo ) );
+			float3 cTrans = lerp( (float3)( 1.0 ), ( 1.0 - cF ) * lerp( (float3)( 1.0 ), max( pbrCoatColor, (float3)( 0.0 ) ), pbrCoatParams.w ), pbrCoatParams.x );
+			dDiff *= cTrans;
+			dSpec = dSpec * cTrans + cSpec * pbrCoatParams.x;
+		}
+		if ( pbrFuzzParams.w > 0.0 ) {
+			float fRough = clamp( pbrFuzzRoughness, 0.05, 1.0 );
+			float grazing = pow( 1.0 - max( NoVo, 0.0 ), lerp( 5.0, 2.0, fRough ) );
+			dDiff = lerp( dDiff, dDiff + max( pbrFuzzParams.rgb, (float3)( 0.0 ) ) * ( grazing * NoLo * OPENPBR_INV_PI ), pbrFuzzParams.w );
+		}
 		return;
 	}
 	float3 H = normalize( Ls + V );
@@ -555,6 +579,35 @@ void directLight( Surface s, float3 L, float3 V, float3 ms, out float3 dDiff, ou
 	directLightA( s, L, L, openPbrEmitterRough( s.rough, OPENPBR_SUN_ANGULAR_RADIUS ), V, ms, dDiff, dSpec );
 }
 
+// Wave 279: Canonical PBRM v7 6-slot arbitrary routing helpers (1:1 with Fusion Shaders PBRM.h)
+float4 v7SampleSlot( uint slot, float2 uv )
+{
+	if ( slot == 0u ) return BaseMap.Sample( _BaseMap_sampler, uv );
+	if ( slot == 1u ) return NormalMap.Sample( _NormalMap_sampler, uv );
+	if ( slot == 2u ) return RmaosMap.Sample( _RmaosMap_sampler, uv );
+	if ( slot == 3u ) return EmissiveMap.Sample( _EmissiveMap_sampler, uv );
+	if ( slot == 4u ) return SpecColorMap.Sample( _SpecColorMap_sampler, uv );
+	return TintMaskMap.Sample( _TintMaskMap_sampler, uv );
+}
+float v7PickChan( float4 v, uint ch )
+{
+	return ( ch == 0u ) ? v.r : ( ( ch == 1u ) ? v.g : ( ( ch == 2u ) ? v.b : v.a ) );
+}
+float v7ReadScalar( uint routeByte, float2 uv, float fallback )
+{
+	if ( routeByte == 0xFFu ) return fallback;
+	return v7PickChan( v7SampleSlot( routeByte & 15u, uv ), ( routeByte >> 4u ) & 3u );
+}
+float3 v7ReadColor( uint routeByte, float2 uv, float3 fallback, bool decodeSrgb, bool graySrgb )
+{
+	if ( routeByte == 0xFFu ) return fallback;
+	float4 t = v7SampleSlot( routeByte & 15u, uv );
+	uint mode = ( routeByte >> 4u ) & 15u;
+	float3 c = ( mode == 0u ) ? t.rgb : ( ( mode == 1u ) ? t.rrr : ( ( mode == 2u ) ? t.ggg : ( ( mode == 3u ) ? t.bbb : t.aaa ) ) );
+	bool doSrgb = ( mode == 0u ) ? decodeSrgb : graySrgb;
+	return doSrgb ? srgbToLinear( c ) : c;
+}
+
 void frag_main()
 {
 	bool killPx = false;	// the alpha tests' discard, taken after the last texture sample (derivatives defined on every route)
@@ -566,10 +619,20 @@ void frag_main()
 	precise float2 offset = texCoord.xy * uvScale + uvOffset;
 
 	// --- base color / opacity ---
+	const bool v7Routed = ( pbrV7Routing0.x & 1u ) != 0u;
 	float3 base = pbrBaseColor;
 	float op = pbrOpacity;
 	float4 bcRaw = float4( 1.0, 1.0, 1.0, 1.0 );
-	if ( hasFeature( F_BASECOLOR ) ) {
+	if ( v7Routed ) {
+		uint rBase = ( pbrV7Routing0.y >> 0u ) & 0xFFu;
+		uint rOp   = ( pbrV7Routing0.y >> 8u ) & 0xFFu;
+		if ( rBase != 0xFFu ) {
+			base = v7ReadColor( rBase, offset, (float3)( 1.0 ), !baseIsSrgbTex, ( pbrV7Routing0.x & 2u ) != 0u ) * pbrBaseColor;
+		}
+		if ( rOp != 0xFFu ) {
+			op = v7ReadScalar( rOp, offset, pbrOpacity );
+		}
+	} else if ( hasFeature( F_BASECOLOR ) ) {
 		float4 bc = BaseMap.Sample( _BaseMap_sampler, offset );
 		bcRaw = bc;
 		// decoded as sRGB whatever the DXGI tag says: an sRGB-tagged
@@ -579,11 +642,22 @@ void frag_main()
 		if ( hasFeature( F_OPACITY ) )
 			op = ( pbrComposition >= 0 ) ? bc.a : bc.a * pbrOpacity;	// the editor's baseAlpha replaces (ED:2258)
 	}
+	if ( pbrBaseWeight > 0.0 )
+		base *= pbrBaseWeight;
 
 	// --- tint masks (ED:2310-2316, verbatim) ---
 	if ( pbrTintEnabled && ( r4Red & 4 ) == 0 ) {
 		float4 masks = pbrTintMasks;
-		if ( pbrTintUseTex != 0 ) {
+		if ( v7Routed ) {
+			uint rt0 = ( pbrV7Routing1.y >> 0u ) & 0xFFu;
+			uint rt1 = ( pbrV7Routing1.y >> 8u ) & 0xFFu;
+			uint rt2 = ( pbrV7Routing1.y >> 16u ) & 0xFFu;
+			uint rt3 = ( pbrV7Routing1.y >> 24u ) & 0xFFu;
+			if ( rt0 != 0xFFu ) masks.r = v7ReadScalar( rt0, offset, masks.r );
+			if ( rt1 != 0xFFu ) masks.g = v7ReadScalar( rt1, offset, masks.g );
+			if ( rt2 != 0xFFu ) masks.b = v7ReadScalar( rt2, offset, masks.b );
+			if ( rt3 != 0xFFu ) masks.a = v7ReadScalar( rt3, offset, masks.a );
+		} else if ( pbrTintUseTex != 0 ) {
 			float4 tm = TintMaskMap.Sample( _TintMaskMap_sampler, offset );
 			if ( ( pbrTintUseTex & 1 ) != 0 ) masks.r = tm.r;
 			if ( ( pbrTintUseTex & 2 ) != 0 ) masks.g = tm.g;
@@ -640,7 +714,14 @@ void frag_main()
 	// height when the material says so, never a normal component)
 	float3 normal = float3( 0.0, 0.0, 1.0 );
 	float4 nm = float4( 0.5, 0.5, 0.5, 0.5 );
-	if ( hasFeature( F_NORMAL ) ) {
+	if ( v7Routed ) {
+		uint rNorm = ( pbrV7Routing0.y >> 16u ) & 0xFFu;
+		if ( rNorm != 0xFFu ) {
+			nm = v7SampleSlot( rNorm & 15u, offset );
+			normal.rg = clamp( ( nm.rg * 255.0 - 128.0 ) / 127.0, -1.0, 1.0 ) * pbrNormalStrength;
+			normal.b = sqrt( max( 1.0 - dot( normal.rg, normal.rg ), 0.0 ) );
+		}
+	} else if ( hasFeature( F_NORMAL ) ) {
 		nm = NormalMap.Sample( _NormalMap_sampler, offset );
 		normal.rg = clamp( ( nm.rg * 255.0 - 128.0 ) / 127.0, -1.0, 1.0 ) * pbrNormalStrength;
 		normal.b = sqrt( max( 1.0 - dot( normal.rg, normal.rg ), 0.0 ) );
@@ -689,7 +770,12 @@ void frag_main()
 	s.ao = pbrAo;
 	s.weight = pbrSpecWeight;
 	float f0ior = pbrF0;
-	if ( ( pbrV7Swizzle & 0x10000 ) != 0 ) {
+	if ( v7Routed ) {
+		s.rough  = v7ReadScalar( ( pbrV7Routing0.z >> 0u ) & 0xFFu,  offset, s.rough );
+		s.metal  = v7ReadScalar( ( pbrV7Routing0.z >> 8u ) & 0xFFu,  offset, s.metal );
+		s.ao     = v7ReadScalar( ( pbrV7Routing0.z >> 16u ) & 0xFFu, offset, s.ao );
+		s.weight = v7ReadScalar( ( pbrV7Routing0.z >> 24u ) & 0xFFu, offset, s.weight );
+	} else if ( ( pbrV7Swizzle & 0x10000 ) != 0 ) {
 		float4 rmV7 = hasFeature( F_RMAOS ) ? RmaosMap.Sample( _RmaosMap_sampler, offset ) : float4( 0.5, 0.0, 1.0, 1.0 );
 		int cR = ( pbrV7Swizzle >> 0 ) & 15;
 		int cM = ( pbrV7Swizzle >> 4 ) & 15;
@@ -733,7 +819,17 @@ void frag_main()
 		s.ao *= lerp( 0.65, 1.0, bentAlign * lerp( 0.75, 1.0, bentSky ) );
 	}
 	s.tint = pbrSpecTint;
-	if ( or( hasFeature( F_SPECCOLOR ), hasFeature( F_SPECIOR ) ) ) {
+	if ( v7Routed ) {
+		uint rSpecCol = ( pbrV7Routing1.x >> 0u ) & 0xFFu;
+		uint rSpecIor = ( pbrV7Routing1.x >> 8u ) & 0xFFu;
+		if ( rSpecCol != 0xFFu )
+			s.tint = v7ReadColor( rSpecCol, offset, s.tint, !specIsSrgbTex, false );
+		if ( rSpecIor != 0xFFu ) {
+			float ior = v7ReadScalar( rSpecIor, offset, 1.5 / max( pbrIorMax, 1.0 ) ) * pbrIorMax;
+			float r = ( ior - 1.0 ) / ( ior + 1.0 );
+			f0ior = min( r * r, 1.0 );
+		}
+	} else if ( or( hasFeature( F_SPECCOLOR ), hasFeature( F_SPECIOR ) ) ) {
 		float4 sc = SpecColorMap.Sample( _SpecColorMap_sampler, offset );
 		if ( hasFeature( F_SPECCOLOR ) )
 			s.tint = specIsSrgbTex ? sc.rgb : srgbToLinear( sc.rgb );
@@ -1077,7 +1173,14 @@ void frag_main()
 		float3 ecol = pow( max( pbrEmissiveColor, (float3)( 0.0 ) ), (float3)( 2.2 ) );
 		float emask = pbrEmissiveMask;
 		float nightSwitch = 0.0;
-		if ( hasFeature( F_EMISSIVE ) ) {
+		if ( v7Routed ) {
+			uint rEmCol  = ( pbrV7Routing0.w >> 0u ) & 0xFFu;
+			uint rEmMask = ( pbrV7Routing0.w >> 8u ) & 0xFFu;
+			if ( rEmCol != 0xFFu )
+				ecol = v7ReadColor( rEmCol, offset, ecol, !emissiveIsSrgbTex, false );
+			if ( rEmMask != 0xFFu )
+				emask = v7ReadScalar( rEmMask, offset, emask );
+		} else if ( hasFeature( F_EMISSIVE ) ) {
 			float4 em = EmissiveMap.Sample( _EmissiveMap_sampler, offset );
 			float3 emap = emissiveIsSrgbTex ? em.rgb : srgbToLinear( em.rgb );
 			if ( ( r4Red & 2 ) != 0 ) {

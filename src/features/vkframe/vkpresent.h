@@ -99,12 +99,21 @@ struct PathTraceMat
 	float ao = 1.0f;
 	float alphaThreshold = 0.5f;
 	std::uint32_t v7Swizzle = 0u;
-	float diffuseRoughness = 0.0f;
+	float specularIorMax = 4.25f;
+	std::uint32_t v7Routing0[4] = { 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+	std::uint32_t v7Routing1[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u };
+	float coatParams[4] = { 0.0f, 0.0f, 1.6f, 1.0f }; // weight, roughness, ior, darkening
+	float coatColor[3] = { 1.0f, 1.0f, 1.0f };
+	float baseWeight = 1.0f;
+	float fuzzColor[3] = { 1.0f, 1.0f, 1.0f };
+	float fuzzWeight = 0.0f;
 	std::uint32_t flags = 0u;
 	std::uint64_t baseTexHandle = 0u;
 	std::uint64_t rmaosTexHandle = 0u;
 	std::uint64_t normalTexHandle = 0u;
 	std::uint64_t emissiveTexHandle = 0u;
+	std::uint64_t extraTex4Handle = 0u;
+	std::uint64_t extraTex5Handle = 0u;
 };
 
 struct PathTraceMesh

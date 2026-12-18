@@ -13460,12 +13460,21 @@ bool ptHostSetSceneWorker( void * raw, std::string & why )
 		dst.mat.ao = src.mat.ao;
 		dst.mat.alphaThreshold = src.mat.alphaThreshold;
 		dst.mat.v7Swizzle = src.mat.v7Swizzle;
-		dst.mat.diffuseRoughness = src.mat.diffuseRoughness;
+		dst.mat.specularIorMax = src.mat.specularIorMax;
+		std::memcpy( dst.mat.v7Routing0, src.mat.v7Routing0, sizeof( dst.mat.v7Routing0 ) );
+		std::memcpy( dst.mat.v7Routing1, src.mat.v7Routing1, sizeof( dst.mat.v7Routing1 ) );
+		std::memcpy( dst.mat.coatParams, src.mat.coatParams, sizeof( dst.mat.coatParams ) );
+		std::memcpy( dst.mat.coatColor, src.mat.coatColor, sizeof( dst.mat.coatColor ) );
+		dst.mat.baseWeight = src.mat.baseWeight;
+		std::memcpy( dst.mat.fuzzColor, src.mat.fuzzColor, sizeof( dst.mat.fuzzColor ) );
+		dst.mat.fuzzWeight = src.mat.fuzzWeight;
 		dst.mat.flags = src.mat.flags;
 		dst.mat.baseTexView = src.mat.baseTexHandle ? directTexViewOf( src.mat.baseTexHandle ) : VK_NULL_HANDLE;
 		dst.mat.rmaosTexView = src.mat.rmaosTexHandle ? directTexViewOf( src.mat.rmaosTexHandle ) : VK_NULL_HANDLE;
 		dst.mat.normalTexView = src.mat.normalTexHandle ? directTexViewOf( src.mat.normalTexHandle ) : VK_NULL_HANDLE;
 		dst.mat.emissiveTexView = src.mat.emissiveTexHandle ? directTexViewOf( src.mat.emissiveTexHandle ) : VK_NULL_HANDLE;
+		dst.mat.extraTex4View = src.mat.extraTex4Handle ? directTexViewOf( src.mat.extraTex4Handle ) : VK_NULL_HANDLE;
+		dst.mat.extraTex5View = src.mat.extraTex5Handle ? directTexViewOf( src.mat.extraTex5Handle ) : VK_NULL_HANDLE;
 		conv.push_back( dst );
 	}
 	if ( !WwVkPathTrace::setScene( conv.data(), conv.size(), why ) ) {

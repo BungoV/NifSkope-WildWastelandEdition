@@ -10,12 +10,17 @@ struct PtVertex
 
 struct PtMaterial
 {
-	float4 baseOpacity;  // rgb = baseColor, a = opacity
-	float4 emisRough;    // rgb = emissive,  a = roughness
-	float4 pbrParams;    // x = metallic, y = specWeight, z = ior, w = flags
-	float4 specTintNorm; // rgb = specTint,  w = normalStrength
-	float4 uvXform;      // xy = uvScale,    zw = uvOffset
-	float4 extraParams;  // x = aoConst,     y = alphaThreshold, z = asfloat(v7Swizzle), w = diffuseRoughness
+	float4 baseOpacity;    // rgb = baseColor, a = opacity
+	float4 emisRough;      // rgb = emissive,  a = roughness
+	float4 pbrParams;      // x = metallic, y = specWeight, z = ior, w = flags
+	float4 specTintNorm;   // rgb = specTint,  w = normalStrength
+	float4 uvXform;        // xy = uvScale,    zw = uvOffset
+	float4 extraParams;    // x = aoConst,     y = alphaThreshold, z = asfloat(v7Swizzle), w = specularIorMax
+	uint4  v7Routing0;     // Wave 279: x=flags, y=base/op/norm/height, z=rough/metal/ao/specW, w=emisCol/emisMask/sssCol/sssW
+	uint4  v7Routing1;     // Wave 279: x=specCol/specIor/sssThick/sssAniso, y=tint0..3, z=0, w=0
+	float4 coatParams;     // x = coatWeight,  y = coatRoughness, z = coatIor, w = coatDarkening
+	float4 coatColorBaseW; // rgb = coatColor, w = baseWeight
+	float4 fuzzParams;     // rgb = fuzzColor, w = fuzzWeight
 };
 
 [[vk::binding( 9, 0 )]]
@@ -48,6 +53,8 @@ cbuffer PtParams : register( b0, space0 )
 [[vk::binding( 12, 0 )]] SamplerState                   gMatSampler;
 [[vk::binding( 13, 0 )]] Texture2D<float4>              gNormalTex[64];
 [[vk::binding( 14, 0 )]] Texture2D<float4>              gEmissiveTex[64];
+[[vk::binding( 15, 0 )]] Texture2D<float4>              gTex4[64];
+[[vk::binding( 16, 0 )]] Texture2D<float4>              gTex5[64];
 
 static const float kPi     = 3.14159265359f;
 static const float kTwoPi  = 6.28318530718f;
@@ -214,13 +221,31 @@ float pickChannel( float4 v, uint ch )
 	return ( ch == 0u ) ? v.r : ( ( ch == 1u ) ? v.g : ( ( ch == 2u ) ? v.b : v.a ) );
 }
 
-// PBRM v7 nibble encoding (src/io/pbrmfile.cpp:311-376): upper 2 bits = slot (0=Rmaos, 1=Base, 2=Normal), lower 2 bits = channel (0..3)
-float pickV7( float4 rm, float4 bt, float4 nm, uint nib )
+// Wave 279: Canonical PBRM v7 6-slot arbitrary routing helpers (slots 0..5 -> base/normal/rmaos/emissive/tex4/tex5)
+float4 v7SamplePt( uint texSlot, uint v7Slot, float2 uv )
 {
-	uint slot = ( nib >> 2u ) & 3u;
-	uint ch   = nib & 3u;
-	float4 src = ( slot == 1u ) ? bt : ( ( slot == 2u ) ? nm : rm );
-	return pickChannel( src, ch );
+	if ( v7Slot == 0u ) return gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f );
+	if ( v7Slot == 1u ) return gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f );
+	if ( v7Slot == 2u ) return gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f );
+	if ( v7Slot == 3u ) return gEmissiveTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f );
+	if ( v7Slot == 4u ) return gTex4[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f );
+	return gTex5[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f );
+}
+
+float v7ReadScalarPt( uint texSlot, uint routeByte, float2 uv, float fallback )
+{
+	if ( routeByte == 0xFFu ) return fallback;
+	return pickChannel( v7SamplePt( texSlot, routeByte & 15u, uv ), ( routeByte >> 4u ) & 3u );
+}
+
+float3 v7ReadColorPt( uint texSlot, uint routeByte, float2 uv, float3 fallback, bool decodeSrgb, bool graySrgb )
+{
+	if ( routeByte == 0xFFu ) return fallback;
+	float4 t = v7SamplePt( texSlot, routeByte & 15u, uv );
+	uint mode = ( routeByte >> 4u ) & 15u;
+	float3 c = ( mode == 0u ) ? t.rgb : ( ( mode == 1u ) ? t.rrr : ( ( mode == 2u ) ? t.ggg : ( ( mode == 3u ) ? t.bbb : t.aaa ) ) );
+	bool doSrgb = ( mode == 0u ) ? decodeSrgb : graySrgb;
+	return doSrgb ? pow( max( c, 0.0f ), 2.2f ) : c;
 }
 
 bool passAlphaCandidate( uint triIdx, float2 bc )
@@ -242,7 +267,13 @@ bool passAlphaCandidate( uint triIdx, float2 bc )
 		+ float2( v2.posU.w, v2.nrmV.w ) * bc.y;
 	uv = uv * mat.uvXform.xy + mat.uvXform.zw;
 	uint texSlot = min( matIdx, 63u );
-	float a = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f ).a * mat.baseOpacity.a;
+	float a = 1.0f;
+	if ( ( mat.v7Routing0.x & 1u ) != 0u ) {
+		uint rOp = ( mat.v7Routing0.y >> 8u ) & 0xFFu;
+		a = v7ReadScalarPt( texSlot, rOp, uv, 1.0f ) * mat.baseOpacity.a;
+	} else {
+		a = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f ).a * mat.baseOpacity.a;
+	}
 	return a >= mat.extraParams.y;
 }
 
@@ -409,56 +440,76 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			uint texSlot = min( matIdx, 63u );
 			float2 hitUv = hitUvRaw * mat.uvXform.xy + mat.uvXform.zw;
 
-			float4 bt = float4( 1.0f, 1.0f, 1.0f, 1.0f );
+			const bool v7Routed = ( mat.v7Routing0.x & 1u ) != 0u;
 			float3 baseTexCol = float3( 1.0f, 1.0f, 1.0f );
-			if ( ( matFlags & 2u ) != 0u ) {
-				bt = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				baseTexCol = pow( max( bt.rgb, 0.0f ), 2.2f );
-			}
 			float4 nm = float4( 0.5f, 0.5f, 1.0f, 0.0f );
-			if ( ( matFlags & 32u ) != 0u ) {
-				nm = gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-			}
-			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb * baseTexCol );
+			bool hasNormMap = false;
 			float  rough  = clamp( mat.emisRough.a, 0.045f, 1.0f );
 			float  metal  = saturate( mat.pbrParams.x );
 			float  specW  = max( mat.pbrParams.y, 0.0f );
 			float  aoVal  = saturate( mat.extraParams.x );
-			if ( ( matFlags & ( 4u | 8u ) ) != 0u ) {
-				float4 rm = float4( 0.5f, 0.0f, 1.0f, 1.0f );
-				if ( ( matFlags & 4u ) != 0u )
-					rm = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				uint sw = ( ( matFlags & 8u ) != 0u ) ? asuint( mat.extraParams.z ) : 0u;
-				bool hasSw = ( sw & ( 1u << 16 ) ) != 0u;
-				if ( hasSw ) {
-					if ( ( matFlags & 256u ) != 0u )
-						rough = clamp( pickV7( rm, bt, nm, sw & 15u ), 0.045f, 1.0f );
-					if ( ( matFlags & 512u ) != 0u )
-						metal = saturate( pickV7( rm, bt, nm, ( sw >> 4u ) & 15u ) );
-					if ( ( matFlags & 1024u ) != 0u )
-						aoVal = saturate( pickV7( rm, bt, nm, ( sw >> 8u ) & 15u ) );
-					if ( ( matFlags & 128u ) != 0u )
-						specW = saturate( pickV7( rm, bt, nm, ( sw >> 12u ) & 15u ) );
-				} else {
-					if ( ( matFlags & 256u ) != 0u )
-						rough = clamp( rm.r, 0.045f, 1.0f );
-					if ( ( matFlags & 512u ) != 0u )
-						metal = saturate( rm.g );
-					if ( ( matFlags & 1024u ) != 0u )
-						aoVal = saturate( rm.b );
-					if ( ( matFlags & 128u ) != 0u )
-						specW = saturate( rm.a );
+			float  ior    = max( mat.pbrParams.z, 1.0f );
+			float3 specTint = max( mat.specTintNorm.rgb, 0.0f );
+			float3 emis   = max( mat.emisRough.rgb, 0.0f );
+
+			if ( v7Routed ) {
+				uint rBase = ( mat.v7Routing0.y >> 0u ) & 0xFFu;
+				uint rNorm = ( mat.v7Routing0.y >> 16u ) & 0xFFu;
+				if ( rBase != 0xFFu )
+					baseTexCol = v7ReadColorPt( texSlot, rBase, hitUv, float3( 1.0f, 1.0f, 1.0f ), true, ( mat.v7Routing0.x & 2u ) != 0u );
+				if ( rNorm != 0xFFu ) {
+					nm = v7SamplePt( texSlot, rNorm & 15u, hitUv );
+					hasNormMap = true;
 				}
-			} else if ( ( matFlags & 16u ) != 0u ) {
-				// Fallout 4 legacy _s.dds (fo4_default.frag:829): R = specular mask, G = smoothness/gloss
-				float4 sp = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				float baseSmooth = saturate( 1.0f - mat.emisRough.a );
-				float smoothness = saturate( sp.g ) * max( baseSmooth, 0.01f );
-				rough = clamp( 1.0f - smoothness, 0.045f, 1.0f );
-				specW = saturate( sp.r ) * max( mat.pbrParams.y, 0.0f );
+				rough = clamp( v7ReadScalarPt( texSlot, ( mat.v7Routing0.z >> 0u ) & 0xFFu,  hitUv, rough ), 0.045f, 1.0f );
+				metal = saturate( v7ReadScalarPt( texSlot, ( mat.v7Routing0.z >> 8u ) & 0xFFu,  hitUv, metal ) );
+				aoVal = saturate( v7ReadScalarPt( texSlot, ( mat.v7Routing0.z >> 16u ) & 0xFFu, hitUv, aoVal ) );
+				specW = max( v7ReadScalarPt( texSlot, ( mat.v7Routing0.z >> 24u ) & 0xFFu, hitUv, specW ), 0.0f );
+				uint rSpecCol = ( mat.v7Routing1.x >> 0u ) & 0xFFu;
+				uint rSpecIor = ( mat.v7Routing1.x >> 8u ) & 0xFFu;
+				if ( rSpecCol != 0xFFu )
+					specTint = v7ReadColorPt( texSlot, rSpecCol, hitUv, specTint, true, false );
+				if ( rSpecIor != 0xFFu )
+					ior = max( v7ReadScalarPt( texSlot, rSpecIor, hitUv, ior / max( mat.extraParams.w, 1.0f ) ) * max( mat.extraParams.w, 1.0f ), 1.0f );
+				uint rEmCol  = ( mat.v7Routing0.w >> 0u ) & 0xFFu;
+				uint rEmMask = ( mat.v7Routing0.w >> 8u ) & 0xFFu;
+				if ( rEmCol != 0xFFu )
+					emis *= v7ReadColorPt( texSlot, rEmCol, hitUv, float3( 1.0f, 1.0f, 1.0f ), true, false );
+				if ( rEmMask != 0xFFu )
+					emis *= saturate( v7ReadScalarPt( texSlot, rEmMask, hitUv, 1.0f ) );
+			} else {
+				if ( ( matFlags & 2u ) != 0u ) {
+					float4 bt = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+					baseTexCol = pow( max( bt.rgb, 0.0f ), 2.2f );
+				}
+				if ( ( matFlags & 32u ) != 0u ) {
+					nm = gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+					hasNormMap = true;
+				}
+				if ( ( matFlags & 4u ) != 0u ) {
+					float4 rm = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+					if ( ( matFlags & 256u ) != 0u ) rough = clamp( rm.r, 0.045f, 1.0f );
+					if ( ( matFlags & 512u ) != 0u ) metal = saturate( rm.g );
+					if ( ( matFlags & 1024u ) != 0u ) aoVal = saturate( rm.b );
+					if ( ( matFlags & 128u ) != 0u ) specW = saturate( rm.a );
+				} else if ( ( matFlags & 16u ) != 0u ) {
+					// Fallout 4 legacy _s.dds (fo4_default.frag:829): R = specular mask, G = smoothness/gloss
+					float4 sp = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+					float baseSmooth = saturate( 1.0f - mat.emisRough.a );
+					float smoothness = saturate( sp.g ) * max( baseSmooth, 0.01f );
+					rough = clamp( 1.0f - smoothness, 0.045f, 1.0f );
+					specW = saturate( sp.r ) * max( mat.pbrParams.y, 0.0f );
+				}
+				if ( ( matFlags & ( 64u | 2048u ) ) != 0u ) {
+					float4 em = gEmissiveTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+					if ( ( matFlags & 64u ) != 0u ) emis *= pow( max( em.rgb, 0.0f ), 2.2f );
+					if ( ( matFlags & 2048u ) != 0u ) emis *= saturate( em.a );
+				}
 			}
+
+			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb * baseTexCol * max( mat.coatColorBaseW.w, 0.0f ) );
 			albedo *= lerp( 1.0f, aoVal, 0.65f );
-			if ( ( matFlags & 32u ) != 0u ) {
+			if ( hasNormMap ) {
 				float2 nxy = clamp( ( nm.rg * 255.0f - 128.0f ) / 127.0f, -1.0f, 1.0f ) * max( mat.specTintNorm.w, 0.0f );
 				float  nxyLen2 = dot( nxy, nxy );
 				if ( nxyLen2 > 0.99f ) {
@@ -490,25 +541,29 @@ void main( uint3 dtid : SV_DispatchThreadID )
 					}
 				}
 			}
-			float3 emis = max( mat.emisRough.rgb, 0.0f );
-			if ( ( matFlags & ( 64u | 2048u ) ) != 0u ) {
-				float4 em = gEmissiveTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				if ( ( matFlags & 64u ) != 0u )
-					emis *= pow( max( em.rgb, 0.0f ), 2.2f );
-				if ( ( matFlags & 2048u ) != 0u )
-					emis *= saturate( em.a );
-			}
 
 			radiance += throughput * emis;
 			if ( bounce == maxBounces )
 				break;
 
 			float3 V = -rayD;
-			float  ior = max( mat.pbrParams.z, 1.0f );
 			float  r0  = ( ior - 1.0f ) / ( ior + 1.0f );
 			float  f0s = clamp( r0 * r0 * specW, 0.0f, 1.0f );
-			float3 f0d = saturate( f0s * max( mat.specTintNorm.rgb, 0.0f ) );
+			float3 f0d = saturate( f0s * specTint );
 			float3 f0  = lerp( f0d, albedo, metal );
+			// OpenPBR Clearcoat darkening + grazing fuzz approximation in Path Tracer
+			if ( mat.coatParams.x > 0.0f ) {
+				float cIor = max( mat.coatParams.z, 1.01f );
+				float cR0 = ( cIor - 1.0f ) / ( cIor + 1.0f );
+				float3 cF0 = float3( cR0 * cR0, cR0 * cR0, cR0 * cR0 );
+				albedo *= lerp( float3( 1.0f, 1.0f, 1.0f ), max( mat.coatColorBaseW.rgb, 0.0f ), mat.coatParams.x * mat.coatParams.w );
+				f0 = lerp( f0, max( f0, cF0 ), mat.coatParams.x );
+				rough = lerp( rough, min( rough, max( mat.coatParams.y, 0.045f ) ), mat.coatParams.x * 0.65f );
+			}
+			if ( mat.fuzzParams.w > 0.0f ) {
+				float fz = pow( saturate( 1.0f - max( dot( shadeN, V ), 0.0f ) ), 3.0f ) * mat.fuzzParams.w;
+				albedo = lerp( albedo, max( mat.fuzzParams.rgb, 0.0f ), fz * 0.5f );
+			}
 			float3 diffAlbedo = albedo * ( 1.0f - metal );
 			float  alpha = rough * rough;
 
