@@ -26698,7 +26698,7 @@ void NifSkope::initDockWidgets()
 				opt.text.clear();
 				style()->drawControl( QStyle::CE_PushButton, &opt, &p, this );
 				// Exact 10px left padding & 24px right padding (1px border + 10px / 24px), 1:1 with QComboBox
-				const QRect textRect = rect().adjusted( 11, 0, -25, 0 );
+				const QRect textRect = rect().adjusted( 7, 0, -25, 0 );
 				p.setPen( isEnabled() ? QColor( 0xe6, 0xe8, 0xeb ) : QColor( 0x77, 0x7c, 0x84 ) );
 				const QString elided = fontMetrics().elidedText( savedText, Qt::ElideRight, std::max( 0, textRect.width() ) );
 				p.drawText( textRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided );
@@ -26777,7 +26777,8 @@ void NifSkope::initDockWidgets()
 		btnSplit->setFixedSize( 38, 26 );
 		btnSplit->setCursor( Qt::ArrowCursor );
 		btnSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
-		btnSplit->setToolTip( tr( "Toggle A | B split-screen comparison (drag the vertical divider in the viewport)." ) );
+		btnSplit->setContextMenuPolicy( Qt::CustomContextMenu );
+		btnSplit->setToolTip( tr( "Toggle A | B split-screen comparison (drag the vertical divider in the viewport; right-click to swap A and B)." ) );
 		vmRow->addWidget( btnSplit, 0 );
 
 		struct ViewModeButton final : public QPushButton
@@ -26792,7 +26793,7 @@ void NifSkope::initDockWidgets()
 				const QString savedText = opt.text;
 				opt.text.clear();
 				style()->drawControl( QStyle::CE_PushButton, &opt, &p, this );
-				const QRect textRect = rect().adjusted( 11, 0, -25, 0 );
+				const QRect textRect = rect().adjusted( 7, 0, -25, 0 );
 				p.setPen( isEnabled() ? QColor( 0xe6, 0xe8, 0xeb ) : QColor( 0x77, 0x7c, 0x84 ) );
 				const QString elided = fontMetrics().elidedText( savedText, Qt::ElideRight, std::max( 0, textRect.width() ) );
 				p.drawText( textRect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, elided );
@@ -27850,6 +27851,25 @@ void NifSkope::initDockWidgets()
 				pushProp( "wwShadingMode", 2, QStringLiteral( "GLView/Shading/Mode" ) );
 			else if ( on && ( *vmViewA == -1 || *vmViewB == -1 ) )
 				pushProp( "wwShadingMode", 1, QStringLiteral( "GLView/Shading/Mode" ) );
+		} );
+		connect( btnSplit, &QWidget::customContextMenuRequested, this, [vmViewA, vmViewB, syncViewModeBtn, applyShadingMode, pushProp, btnSplit]( const QPoint & ) {
+			const int newA = *vmViewB;
+			const int newB = *vmViewA;
+			if ( newA == newB )
+				return;
+			if ( newA >= 0 )
+				pushProp( "wwFlatChannel", std::clamp( newA, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
+			else if ( newB >= 0 )
+				pushProp( "wwFlatChannel", std::clamp( newB, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
+			syncViewModeBtn( newA, newB );
+			if ( btnSplit && btnSplit->isChecked() && ( newA == -2 || newB == -2 ) )
+				pushProp( "wwShadingMode", 2, QStringLiteral( "GLView/Shading/Mode" ) );
+			else if ( newA == -1 || ( btnSplit && btnSplit->isChecked() && newB == -1 ) )
+				pushProp( "wwShadingMode", 1, QStringLiteral( "GLView/Shading/Mode" ) );
+			else if ( newA == -2 )
+				applyShadingMode( 2 );
+			else
+				applyShadingMode( 0 );
 		} );
 		connect( sldHour, &QSlider::valueChanged, this, [lblHour, pushProp]( int v ) {
 			const double h = double( v ) * 0.1;
