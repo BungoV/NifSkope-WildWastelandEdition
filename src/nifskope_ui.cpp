@@ -28267,24 +28267,6 @@ void NifSkope::initDockWidgets()
 		refreshCollisionBar();
 
 		ui->tView->addWidget( colBtn );
-
-		// Full Screen toggle in the 3D Viewport header bar, directly between Collision and the dock close (x) button
-		if ( QAction * aFullHdr = findChild<QAction *>( QStringLiteral( "aViewportFullScreen" ) ) ) {
-			QWidget * gap = new QWidget( ui->tView );
-			gap->setFixedWidth( 4 );
-			ui->tView->addWidget( gap );
-			QToolButton * fullButton = new QToolButton( this );
-			fullButton->setObjectName( QStringLiteral( "ViewportFullScreenButton" ) );
-			fullButton->setIcon( aFullHdr->icon() );
-			fullButton->setIconSize( QSize( 12, 12 ) );
-			fullButton->setFixedSize( 18, 18 );
-			fullButton->setFocusPolicy( Qt::NoFocus );
-			fullButton->setToolButtonStyle( Qt::ToolButtonIconOnly );
-			fullButton->setToolTip( tr( "Full Screen (F11)" ) );
-			fullButton->setAutoRaise( true );
-			connect( fullButton, &QToolButton::clicked, aFullHdr, &QAction::trigger );
-			ui->tView->addWidget( fullButton );
-		}
 	}
 
 
@@ -32197,6 +32179,31 @@ void NifSkope::restoreUi()
 						insertAt = closeIdx;
 				}
 				vpLay->insertWidget( insertAt, ui->tView, 0, Qt::AlignVCenter );
+				if ( QAction * aFullHdr = findChild<QAction *>( QStringLiteral( "aViewportFullScreen" ) ) ) {
+					if ( !vpTitle->findChild<QToolButton *>( QStringLiteral( "ViewportFullScreenButton" ) ) ) {
+						auto * fullButton = new QToolButton( vpTitle );
+						fullButton->setObjectName( QStringLiteral( "ViewportFullScreenButton" ) );
+						fullButton->setIcon( aFullHdr->icon() );
+						fullButton->setIconSize( QSize( 11, 11 ) );
+						fullButton->setFixedSize( 18, 18 );
+						fullButton->setFocusPolicy( Qt::NoFocus );
+						fullButton->setAutoRaise( true );
+						fullButton->setToolTip( tr( "Full Screen (F11)" ) );
+						fullButton->setStyleSheet( QStringLiteral(
+							"QToolButton#ViewportFullScreenButton {"
+							"  background: transparent; border: 1px solid transparent; border-radius: 3px;"
+							"  padding: 0px; min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;"
+							"}"
+							"QToolButton#ViewportFullScreenButton:hover {"
+							"  background: #3a3d43; border-color: #555a64;"
+							"}"
+							"QToolButton#ViewportFullScreenButton:pressed {"
+							"  background: #484c54;"
+							"}" ) );
+						connect( fullButton, &QToolButton::clicked, aFullHdr, &QAction::trigger );
+						vpLay->insertWidget( insertAt + 1, fullButton, 0, Qt::AlignVCenter );
+					}
+				}
 			}
 			if ( !ui->tView->actions().isEmpty() )
 				ui->tView->show();
