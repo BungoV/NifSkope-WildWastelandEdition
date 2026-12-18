@@ -85,7 +85,10 @@ namespace
 const char * const kPluginKey = "Settings/Render/Scene/Lookdev Plugin Override";
 const char * const kWeatherKey = "Settings/Render/Scene/Lookdev Weather";
 const char * const kHourKey = "Settings/Render/Scene/Lookdev Hour";
-const char * const kGroundKey = "Settings/Render/Scene/Lookdev Ground";
+const char * const kGroundKey = "Settings/Render/Scene/Lookdev Ground2";
+const char * const kGroundScaleKey = "Settings/Render/Scene/Lookdev Ground Scale";
+const char * const kGroundColorKey = "Settings/Render/Scene/Lookdev Ground Color";
+const char * const kEnvRotKey = "Settings/Render/Scene/Lookdev Env Rotation";
 const char * const kSkyKey = "Settings/Render/Scene/Lookdev Sky";
 const char * const kSunKey = "Settings/Render/Scene/Lookdev Sun";
 const char * const kCloudsKey = "Settings/Render/Scene/Lookdev Clouds";
@@ -122,7 +125,10 @@ struct LdState
 	QString plugin;			// the chosen plugin (full path); empty = Data/Fallout4.esm
 	QString weatherKey = QStringLiteral( "CommonwealthClear" );
 	double hour = 12.0;		// ruling Q8: noon
-	bool ground = true;		// the Ground row defaults ON in Lookdev
+	bool ground = false;		// Studio ground plane toggle (defaults OFF)
+	float groundScale = 1.0f;	// Ground plane scale relative to viewport grid (1.0 = full grid size)
+	float groundColor[3] = { 0.34f, 0.35f, 0.37f };	// Neutral studio ground sRGB color (0..1)
+	float envRotDeg = 0.0f;		// Global environment rotation around world +Z in degrees (0..360)
 	QString cube;
 
 	// resolved
@@ -925,6 +931,28 @@ bool wwPhysAxesRed()
 	return kept;
 }
 
+inline void rotateEnvZ( float deg, float v[3] )
+{
+	if ( deg == 0.0f )
+		return;
+	const float rad = deg * 0.017453292519943295f;
+	const float c = std::cos( rad ), s = std::sin( rad );
+	const float x = v[0], y = v[1];
+	v[0] = x * c - y * s;
+	v[1] = x * s + y * c;
+}
+
+inline void rotateEnvZd( float deg, double v[3] )
+{
+	if ( deg == 0.0f )
+		return;
+	const double rad = double( deg ) * 0.017453292519943295;
+	const double c = std::cos( rad ), s = std::sin( rad );
+	const double x = v[0], y = v[1];
+	v[0] = x * c - y * s;
+	v[1] = x * s + y * c;
+}
+
 MoonGeo moonGeo( const LdState & s, const float gamePos[3] )
 {
 	MoonGeo g;
@@ -955,6 +983,9 @@ MoonGeo moonGeo( const LdState & s, const float gamePos[3] )
 		for ( int k = 0; k < 3; k++ )
 			g.S[k] = -g.D[k];
 	g.alphaDeg = wwskydisc::phaseAngleDeg( g.D, g.S );
+	rotateEnvZd( s.envRotDeg, g.D );
+	rotateEnvZd( s.envRotDeg, g.S );
+	rotateEnvZd( s.envRotDeg, g.P );
 	return g;
 }
 
@@ -998,6 +1029,7 @@ void sunBodyDir( const LdState & s, float out[3] )
 	const float l = std::sqrt( out[0] * out[0] + out[1] * out[1] + out[2] * out[2] );
 	for ( int c = 0; c < 3; c++ )
 		out[c] = l > 1e-9f ? out[c] / l : ( c == 2 ? 1.0f : 0.0f );
+	rotateEnvZ( s.envRotDeg, out );
 }
 
 //! lane WEATHERRECX4: the sun's source with atmosphere.sunIlluminance (ground lux, zenith sun, clear-day air)
@@ -1068,6 +1100,7 @@ LdLight currentLight()
 	static bool physSky = false;	// lane PHYSUNITS1: real units while the cell's HDR camera draws
 	static unsigned long long wxOv = 0;	// lane MODULES1 item 12: a live sun / ambient override
 	static quint64 placeGen = 0;	// live user coordinate / date override from Shading popover
+	static float envRot = 0.0f;	// global environment rotation around +Z
 	static LdLight memo;
 	// lane SKYA (NIGHT1): the Moon Phase and Stars row with the moon's phase (the game day moves it)
 	int atmoKey = wwAtmoSunKey() + 3 * 16 * wwAtmoNightKey( wwMoonPhase( s.gameDay, s.clim.tnam[5] ) );
@@ -1086,9 +1119,11 @@ LdLight currentLight()
 	WW_SWITCH_STATIC( QString, mrKept, mrNow() );
 	const QString mr = wwCamUniRed( "envkeys" ) ? mrNow() : mrKept;
 	if ( gen != s.gen || hour != s.hour || sun != s.sun || atmoSun != atmoKey || !( sunPath == sunKey ) || wxStamp != wx
-		|| mr != moonRed || physSky != wwPhysSkyOn() || wxOv != wwWxOvStamp() || placeGen != wwplace::userOverrideGen() ) {
+		|| mr != moonRed || physSky != wwPhysSkyOn() || wxOv != wwWxOvStamp() || placeGen != wwplace::userOverrideGen()
+		|| envRot != s.envRotDeg ) {
 		physSky = wwPhysSkyOn();
 		placeGen = wwplace::userOverrideGen();
+		envRot = s.envRotDeg;
 		memo = computeLight();
 		wxOv = wwWxOvStamp();
 		wwWxOv3( WwWx::SunColor, memo.sun );
@@ -1359,6 +1394,8 @@ LdLight computeLight()
 		wwSunPathGameHorizon( gc.A, gc.D );
 	}
 	wwSunPathApply( s.hour, s.gameDay, L.sunDir, L.discPos );
+	rotateEnvZ( s.envRotDeg, L.sunDir );
+	rotateEnvZ( s.envRotDeg, L.discPos );
 	if ( !s.haveWeather ) {
 		neutral( L.sun, L.amb, L.dalc );
 		std::copy( L.sun, L.sun + 3, L.effect );
@@ -1559,6 +1596,7 @@ LdLight computeLight()
 		 * the Day / Night keys anchored at 45 degrees as ATMOSUN1 anchors the sun (tests/features/sky/moonlight1101a) */
 		double rs[3];
 		const double eSun = wwSunPathReal( s.hour, s.gameDay, rs );
+		rotateEnvZd( s.envRotDeg, rs );
 		const MoonGeo g = moonGeo( s, raw.sunPos );
 		const bool moonUp = ( g.real || engNight ) && g.D[2] > 0.0;	// the game clock's moon is the engine's night point
 		const float wN = wwmoon::nightWeight( float( eSun ) );
@@ -2258,6 +2296,57 @@ void wwLookdevSetGround( bool on )
 		QSettings().setValue( QLatin1StringView( kGroundKey ), on );
 }
 
+float wwLookdevGroundScale()
+{
+	return st().groundScale;
+}
+
+void wwLookdevSetGroundScale( float scale )
+{
+	LdState & s = st();
+	s.groundScale = std::clamp( scale, 0.1f, 16.0f );
+	if ( !wwR2aRed( "nosave" ) )
+		QSettings().setValue( QLatin1StringView( kGroundScaleKey ), double( s.groundScale ) );
+}
+
+void wwLookdevGroundColor( float rgb[3] )
+{
+	const LdState & s = st();
+	rgb[0] = s.groundColor[0];
+	rgb[1] = s.groundColor[1];
+	rgb[2] = s.groundColor[2];
+}
+
+void wwLookdevSetGroundColor( float r, float g, float b )
+{
+	LdState & s = st();
+	s.groundColor[0] = std::clamp( r, 0.0f, 1.0f );
+	s.groundColor[1] = std::clamp( g, 0.0f, 1.0f );
+	s.groundColor[2] = std::clamp( b, 0.0f, 1.0f );
+	if ( !wwR2aRed( "nosave" ) ) {
+		const int ir = std::clamp( int( std::lround( s.groundColor[0] * 255.0f ) ), 0, 255 );
+		const int ig = std::clamp( int( std::lround( s.groundColor[1] * 255.0f ) ), 0, 255 );
+		const int ib = std::clamp( int( std::lround( s.groundColor[2] * 255.0f ) ), 0, 255 );
+		QSettings().setValue( QLatin1StringView( kGroundColorKey ), QString::asprintf( "#%02X%02X%02X", ir, ig, ib ) );
+	}
+}
+
+float wwLookdevEnvRotation()
+{
+	return st().envRotDeg;
+}
+
+void wwLookdevSetEnvRotation( float deg )
+{
+	LdState & s = st();
+	float wrapped = std::fmod( deg, 360.0f );
+	if ( wrapped < 0.0f )
+		wrapped += 360.0f;
+	s.envRotDeg = wrapped;
+	if ( !wwR2aRed( "nosave" ) )
+		QSettings().setValue( QLatin1StringView( kEnvRotKey ), double( s.envRotDeg ) );
+}
+
 QString wwLookdevCubePath()
 {
 	return st().cube;
@@ -2470,6 +2559,28 @@ void wwLookdevLoadSettings()
 		s.hour = std::clamp( settings.value( QLatin1StringView( kHourKey ) ).toDouble(), 0.0, 23.99 );
 	if ( !s.pinGround && settings.contains( QLatin1StringView( kGroundKey ) ) )
 		s.ground = settings.value( QLatin1StringView( kGroundKey ) ).toBool();
+	if ( settings.contains( QLatin1StringView( kGroundScaleKey ) ) )
+		s.groundScale = std::clamp( float( settings.value( QLatin1StringView( kGroundScaleKey ) ).toDouble() ), 0.1f, 16.0f );
+	if ( settings.contains( QLatin1StringView( kGroundColorKey ) ) ) {
+		const QString hex = settings.value( QLatin1StringView( kGroundColorKey ) ).toString().trimmed();
+		if ( hex.size() == 7 && hex[0] == QLatin1Char( '#' ) ) {
+			bool okR = false, okG = false, okB = false;
+			const int ir = hex.mid( 1, 2 ).toInt( &okR, 16 );
+			const int ig = hex.mid( 3, 2 ).toInt( &okG, 16 );
+			const int ib = hex.mid( 5, 2 ).toInt( &okB, 16 );
+			if ( okR && okG && okB ) {
+				s.groundColor[0] = float( ir ) / 255.0f;
+				s.groundColor[1] = float( ig ) / 255.0f;
+				s.groundColor[2] = float( ib ) / 255.0f;
+			}
+		}
+	}
+	if ( settings.contains( QLatin1StringView( kEnvRotKey ) ) ) {
+		float wrapped = std::fmod( float( settings.value( QLatin1StringView( kEnvRotKey ) ).toDouble() ), 360.0f );
+		if ( wrapped < 0.0f )
+			wrapped += 360.0f;
+		s.envRotDeg = wrapped;
+	}
 	auto part = [&settings]( bool pin, const char * key, bool & v ) {
 		if ( !pin && settings.contains( QLatin1StringView( key ) ) )
 			v = settings.value( QLatin1StringView( key ) ).toBool();
@@ -4927,6 +5038,7 @@ bool drawAtmoNative( Scene * scene, const void * globalUboBytes, const float vie
 	if ( night ) {
 		for ( int c = 0; c < 3; c++ )
 			in.moonW[c] = raw.sunPos[c];
+		rotateEnvZ( s.envRotDeg, in.moonW );
 		in.moonUp = raw.sunPos[2] > 0.0f;
 		if ( wwAtmoDiscs() ) {
 			const MoonGeo g = moonGeo( s, raw.sunPos );
@@ -5055,6 +5167,7 @@ void drawStarsNative( Scene * scene, const SkyFrame & f, const void * globalUboB
 		const float x[3] = { ax[1] * v[2] - ax[2] * v[1], ax[2] * v[0] - ax[0] * v[2], ax[0] * v[1] - ax[1] * v[0] };
 		for ( int c = 0; c < 3; c++ )
 			pos[k + c] = v[c] * cs + x[c] * sn + ax[c] * d * ( 1.0f - cs );
+		rotateEnvZ( s.envRotDeg, &pos[k] );
 	}
 	QVector<float> colExt;
 	if ( wwAtmoNightOn() && m->nv > 0 && m->col.size() == int( m->nv ) * 4 && pos.size() == int( m->nv ) * 3 ) {

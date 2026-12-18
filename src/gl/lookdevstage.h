@@ -127,6 +127,14 @@ void wwLookdevClimateTnam( unsigned char out[4] );	// lane GAPLOOK1: the climate
 void wwLookdevSetHour( double h );
 bool wwLookdevGround();
 void wwLookdevSetGround( bool on );
+//! Wave 277: Ground plane scale multiplier (1.0 = full viewport grid size, e.g. 1024u for FO4 / 16u for SF)
+float wwLookdevGroundScale();
+void wwLookdevSetGroundScale( float scale );
+//! Wave 277: Unified Environment Rotation in degrees [0..360) around world +Z (rotates HDRI/EXR, skydome, sun, moon, clouds, stars)
+float wwLookdevEnvRotation();
+void wwLookdevGroundColor( float rgb[3] );
+void wwLookdevSetGroundColor( float r, float g, float b );
+void wwLookdevSetEnvRotation( float deg );
 //! the weather preview rows (lane PBRWX1), all OFF by default
 bool wwLookdevSky();
 void wwLookdevSetSky( bool on );

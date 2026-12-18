@@ -4520,8 +4520,9 @@ void GLView::paintGL()
 				m[1].shuffleValues( 0xD2 );
 				m[2].shuffleValues( 0xD2 );
 			}
-			const float r_c = float( std::cos( envMapRotation * float( 3.1415926536 / 180.0 ) ) );
-			const float r_s = float( std::sin( envMapRotation * float( 3.1415926536 / 180.0 ) ) );
+			const float totalEnvRot = envMapRotation + wwLookdevEnvRotation();
+			const float r_c = float( std::cos( totalEnvRot * float( 3.1415926536 / 180.0 ) ) );
+			const float r_s = float( std::sin( totalEnvRot * float( 3.1415926536 / 180.0 ) ) );
 			m[0] = FloatVector4( m[0][0] * r_c - m[0][1] * r_s, m[0][0] * r_s + m[0][1] * r_c, m[0][2], m[0][3] );
 			m[1] = FloatVector4( m[1][0] * r_c - m[1][1] * r_s, m[1][0] * r_s + m[1][1] * r_c, m[1][2], m[1][3] );
 			m[2] = FloatVector4( m[2][0] * r_c - m[2][1] * r_s, m[2][0] * r_s + m[2][1] * r_c, m[2][2], m[2][3] );

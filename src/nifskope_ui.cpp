@@ -32,6 +32,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ***** END LICENCE BLOCK *****/
 
 #include "ui/widgets/wwdropdown.h"
+#include <QColorDialog>
 #include "gamemanager.h"
 #include "wwswitch.h"	// the WW_* switch store
 #include "celldoorlive.h"	// a path frame poses the live door
@@ -27247,10 +27248,144 @@ void NifSkope::initDockWidgets()
 		fogLay->addWidget( lblFog, 0 );
 		rtForm->addRow( makeFormLabel( tr( "Fog Density" ) ), fogRow );
 
-		connect( shadeMenu, &QMenu::aboutToShow, pop, [pop, syncEnvVisibility, syncTonemapCombo, syncExposureSlider]() {
+		// 11. Environment Rotation slider (rotates HDRI/EXR + skydome + sun + moon + clouds + stars)
+		auto * envRotRow = new QWidget( pop );
+		auto * envRotLay = new QHBoxLayout( envRotRow );
+		envRotLay->setContentsMargins( 0, 0, 0, 0 );
+		envRotLay->setSpacing( 6 );
+		auto * sldEnvRot = new QSlider( Qt::Horizontal, envRotRow );
+		sldEnvRot->setObjectName( QStringLiteral( "ShadingEnvRotationSlider" ) );
+		sldEnvRot->setRange( 0, 360 );
+		sldEnvRot->setValue( std::clamp( int( std::lround( wwLookdevEnvRotation() ) ), 0, 360 ) );
+		sldEnvRot->setToolTip( tr( "Rotate the entire environment (HDRI/EXR, sky, sun, moon, clouds, stars) around the vertical Z axis." ) );
+		auto * lblEnvRot = new QLabel( QString::asprintf( "%d\xc2\xb0", sldEnvRot->value() ), envRotRow );
+		lblEnvRot->setObjectName( QStringLiteral( "Muted" ) );
+		lblEnvRot->setFixedWidth( 38 );
+		lblEnvRot->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		envRotLay->addWidget( sldEnvRot, 1 );
+		envRotLay->addWidget( lblEnvRot, 0 );
+		connect( sldEnvRot, &QSlider::valueChanged, this, [this, lblEnvRot]( int deg ) {
+			lblEnvRot->setText( QString::asprintf( "%d\xc2\xb0", deg ) );
+			wwLookdevSetEnvRotation( float( deg ) );
+			if ( ogl ) {
+				if ( ogl->property( "wwShadingMode" ).toInt() == 2 )
+					QMetaObject::invokeMethod( ogl, "wwResetPathTrace" );
+				ogl->update();
+			}
+		} );
+		rtForm->addRow( makeFormLabel( tr( "Env Rotation" ) ), envRotRow );
+
+		// 12. Ground Plane toggle + Color swatch + Scale slider (default 1.0x = exact viewport grid size)
+		auto * groundRow = new QWidget( pop );
+		auto * groundLay = new QHBoxLayout( groundRow );
+		groundLay->setContentsMargins( 0, 0, 0, 0 );
+		groundLay->setSpacing( 6 );
+		auto * chkGround = new QCheckBox( tr( "Ground Plane" ), groundRow );
+		chkGround->setObjectName( QStringLiteral( "ShadingGroundPlaneCheck" ) );
+		chkGround->setChecked( wwLookdevGround() );
+		chkGround->setToolTip( tr( "Show a shadow-receiving studio ground plane (default size matches the full viewport grid)." ) );
+		auto * btnGroundCol = new QPushButton( groundRow );
+		btnGroundCol->setObjectName( QStringLiteral( "ShadingGroundColorButton" ) );
+		btnGroundCol->setFixedSize( 28, 18 );
+		btnGroundCol->setCursor( Qt::PointingHandCursor );
+		btnGroundCol->setToolTip( tr( "Pick ground plane color" ) );
+		auto updateGroundSwatch = [btnGroundCol]() {
+			float rgb[3] = { 0.34f, 0.35f, 0.37f };
+			wwLookdevGroundColor( rgb );
+			const int r = std::clamp( int( std::lround( rgb[0] * 255.0f ) ), 0, 255 );
+			const int g = std::clamp( int( std::lround( rgb[1] * 255.0f ) ), 0, 255 );
+			const int b = std::clamp( int( std::lround( rgb[2] * 255.0f ) ), 0, 255 );
+			btnGroundCol->setStyleSheet( QString::asprintf(
+				"QPushButton { background-color: #%02X%02X%02X; border: 1px solid #525866; border-radius: 3px; }"
+				"QPushButton:hover { border: 1px solid #9AA3B2; }"
+				"QPushButton:disabled { opacity: 0.4; }", r, g, b ) );
+		};
+		updateGroundSwatch();
+		groundLay->addWidget( chkGround, 1 );
+		groundLay->addWidget( btnGroundCol, 0 );
+		rtForm->addRow( groundRow );
+
+		auto * gScaleRow = new QWidget( pop );
+		auto * gScaleLay = new QHBoxLayout( gScaleRow );
+		gScaleLay->setContentsMargins( 0, 0, 0, 0 );
+		gScaleLay->setSpacing( 6 );
+		auto * sldGScale = new QSlider( Qt::Horizontal, gScaleRow );
+		sldGScale->setObjectName( QStringLiteral( "ShadingGroundScaleSlider" ) );
+		sldGScale->setRange( 25, 400 ); // 0.25x .. 4.00x of grid size
+		sldGScale->setValue( std::clamp( int( std::lround( wwLookdevGroundScale() * 100.0f ) ), 25, 400 ) );
+		auto * lblGScale = new QLabel( QString::asprintf( "%.2fx", sldGScale->value() / 100.0 ), gScaleRow );
+		lblGScale->setObjectName( QStringLiteral( "Muted" ) );
+		lblGScale->setFixedWidth( 38 );
+		lblGScale->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
+		gScaleLay->addWidget( sldGScale, 1 );
+		gScaleLay->addWidget( lblGScale, 0 );
+		auto * lblGScaleKey = makeFormLabel( tr( "Ground Scale" ) );
+		rtForm->addRow( lblGScaleKey, gScaleRow );
+
+		auto syncGroundControls = [chkGround, btnGroundCol, sldGScale, lblGScaleKey, gScaleRow]() {
+			const bool on = chkGround->isChecked();
+			btnGroundCol->setEnabled( on );
+			sldGScale->setEnabled( on );
+			lblGScaleKey->setEnabled( on );
+			gScaleRow->setEnabled( on );
+		};
+		syncGroundControls();
+
+		connect( chkGround, &QCheckBox::toggled, this, [this, syncGroundControls]( bool on ) {
+			wwLookdevSetGround( on );
+			syncGroundControls();
+			if ( ogl ) {
+				if ( ogl->property( "wwShadingMode" ).toInt() == 2 )
+					QMetaObject::invokeMethod( ogl, "wwResetPathTrace" );
+				ogl->update();
+			}
+		} );
+		connect( btnGroundCol, &QPushButton::clicked, this, [this, updateGroundSwatch]() {
+			float rgb[3] = { 0.34f, 0.35f, 0.37f };
+			wwLookdevGroundColor( rgb );
+			const QColor cur(
+				std::clamp( int( std::lround( rgb[0] * 255.0f ) ), 0, 255 ),
+				std::clamp( int( std::lround( rgb[1] * 255.0f ) ), 0, 255 ),
+				std::clamp( int( std::lround( rgb[2] * 255.0f ) ), 0, 255 ) );
+			const QColor picked = QColorDialog::getColor( cur, this, tr( "Ground Plane Color" ) );
+			if ( picked.isValid() ) {
+				wwLookdevSetGroundColor( float( picked.redF() ), float( picked.greenF() ), float( picked.blueF() ) );
+				updateGroundSwatch();
+				if ( ogl ) {
+					if ( ogl->property( "wwShadingMode" ).toInt() == 2 )
+						QMetaObject::invokeMethod( ogl, "wwResetPathTrace" );
+					ogl->update();
+				}
+			}
+		} );
+		connect( sldGScale, &QSlider::valueChanged, this, [this, lblGScale]( int pct ) {
+			const float sc = float( pct ) / 100.0f;
+			lblGScale->setText( QString::asprintf( "%.2fx", double( sc ) ) );
+			wwLookdevSetGroundScale( sc );
+			if ( ogl ) {
+				if ( ogl->property( "wwShadingMode" ).toInt() == 2 )
+					QMetaObject::invokeMethod( ogl, "wwResetPathTrace" );
+				ogl->update();
+			}
+		} );
+
+		connect( shadeMenu, &QMenu::aboutToShow, pop, [pop, syncEnvVisibility, syncTonemapCombo, syncExposureSlider,
+			sldEnvRot, lblEnvRot, chkGround, sldGScale, lblGScale, updateGroundSwatch, syncGroundControls]() {
 			syncEnvVisibility();
 			syncTonemapCombo();
 			syncExposureSlider();
+			{
+				QSignalBlocker b1( sldEnvRot ), b2( chkGround ), b3( sldGScale );
+				const int deg = std::clamp( int( std::lround( wwLookdevEnvRotation() ) ), 0, 360 );
+				sldEnvRot->setValue( deg );
+				lblEnvRot->setText( QString::asprintf( "%d\xc2\xb0", deg ) );
+				chkGround->setChecked( wwLookdevGround() );
+				const int pct = std::clamp( int( std::lround( wwLookdevGroundScale() * 100.0f ) ), 25, 400 );
+				sldGScale->setValue( pct );
+				lblGScale->setText( QString::asprintf( "%.2fx", pct / 100.0 ) );
+			}
+			updateGroundSwatch();
+			syncGroundControls();
 			pop->adjustSize();
 		} );
 
@@ -27522,21 +27657,14 @@ void NifSkope::initDockWidgets()
 			if ( ui->mView )
 				ui->mView->addAction( aScene );
 		}
-		// the viewport fills the screen; F11 or Esc leaves
-		{
-			QAction * aFull = new QAction( tlMakeIcon( QStringLiteral( "fullscreen" ), icoColHdr ), tr( "Full Screen" ), this );
-			aFull->setObjectName( QStringLiteral( "aViewportFullScreen" ) );
-			aFull->setShortcut( QKeySequence( Qt::Key_F11 ) );
-			connect( aFull, &QAction::triggered, this, [this]() { toggleViewportFullScreen(); } );
-			addAction( aFull );	// the key works while every bar is hidden
-			if ( ui->mView )
-				ui->mView->addAction( aFull );
-			QToolButton * fullButton = new QToolButton( this );
-			fullButton->setObjectName( QStringLiteral( "ViewportFullScreenButton" ) );
-			fullButton->setDefaultAction( aFull );
-			fullButton->setAutoRaise( true );
-			ui->tRender->addWidget( fullButton );
-		}
+		// the viewport fills the screen; F11 or Esc leaves (button sits in the 3D Viewport header bar beside Collision)
+		QAction * aFull = new QAction( tlMakeIcon( QStringLiteral( "fullscreen" ), icoColHdr ), tr( "Full Screen" ), this );
+		aFull->setObjectName( QStringLiteral( "aViewportFullScreen" ) );
+		aFull->setShortcut( QKeySequence( Qt::Key_F11 ) );
+		connect( aFull, &QAction::triggered, this, [this]() { toggleViewportFullScreen(); } );
+		addAction( aFull );	// the key works while every bar is hidden
+		if ( ui->mView )
+			ui->mView->addAction( aFull );
 		// F3 (bungo 11-09): the live framerate in the viewport's corner (glview.h wwFramerateOverlayOn)
 		{
 			QAction * aFps = new QAction( tr( "Show Framerate" ), this );
@@ -28139,6 +28267,20 @@ void NifSkope::initDockWidgets()
 		refreshCollisionBar();
 
 		ui->tView->addWidget( colBtn );
+
+		// Full Screen toggle in the 3D Viewport header bar, directly between Collision and the dock close (x) button
+		if ( QAction * aFullHdr = findChild<QAction *>( QStringLiteral( "aViewportFullScreen" ) ) ) {
+			QWidget * gap = new QWidget( ui->tView );
+			gap->setFixedWidth( 4 );
+			ui->tView->addWidget( gap );
+			QToolButton * fullButton = new QToolButton( this );
+			fullButton->setObjectName( QStringLiteral( "ViewportFullScreenButton" ) );
+			fullButton->setDefaultAction( aFullHdr );
+			fullButton->setToolButtonStyle( Qt::ToolButtonIconOnly );
+			fullButton->setToolTip( tr( "Full Screen (F11)" ) );
+			fullButton->setAutoRaise( true );
+			ui->tView->addWidget( fullButton );
+		}
 	}
 
 

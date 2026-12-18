@@ -699,13 +699,37 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 			// node so geometry-less nodes (NiNode, lights) are visible and can be
 			// grabbed, even with the gizmo handles toggled off
 			if ( !editMode ) {
-				scene->setGLPointSize( 8.0f * float( devicePixelRatioF() ) );
-				if ( gb == objActive )
-					scene->setGLColor( 1.0f, 0.616f, 0.0f, 1.0f );	// active #FF9D00
-				else
-					scene->setGLColor( 1.0f, 0.447f, 0.0f, 1.0f );	// secondary #FF7200
-				Vector3 o;
-				scene->drawPoints( &o, 1 );
+				const Vector3 cv = viewTrans * pivot;
+				const FloatVector4 * pm = scene->activeProjection();
+				const float p11 = ( pm && std::fabs( pm[1][1] ) > 1e-6f ) ? std::fabs( pm[1][1] ) : 1.732f;
+				const bool isOrtho = ( pm && std::fabs( pm[3][3] - 1.0f ) < 1e-4f );
+				const float vh = float( std::max( 1, height() ) );
+				const float depth = isOrtho ? 1.0f : std::max( -cv[2], 0.01f );
+				const float pxScale = ( 2.0f * depth ) / ( p11 * vh );
+				auto drawDotDisc = [&]( float radiusCssPx, const FloatVector4 & col ) {
+					constexpr int kSeg = 24;
+					const float r = radiusCssPx * pxScale;
+					Vector3 tris[kSeg * 3];
+					FloatVector4 cols[kSeg * 3];
+					for ( int i = 0; i < kSeg; i++ ) {
+						const float a0 = float( i ) * ( 6.28318530718f / float( kSeg ) );
+						const float a1 = float( i + 1 ) * ( 6.28318530718f / float( kSeg ) );
+						tris[i * 3 + 0] = cv;
+						tris[i * 3 + 1] = Vector3( cv[0] + std::cos( a0 ) * r, cv[1] + std::sin( a0 ) * r, cv[2] );
+						tris[i * 3 + 2] = Vector3( cv[0] + std::cos( a1 ) * r, cv[1] + std::sin( a1 ) * r, cv[2] );
+						cols[i * 3 + 0] = col;
+						cols[i * 3 + 1] = col;
+						cols[i * 3 + 2] = col;
+					}
+					scene->loadModelViewMatrix( Transform() );
+					scene->drawTriangles( tris, kSeg * 3, cols, true );
+				};
+				const FloatVector4 fillCol = ( gb == objActive )
+					? FloatVector4( 1.0f, 0.616f, 0.0f, 1.0f )	// active #FF9D00
+					: FloatVector4( 1.0f, 0.447f, 0.0f, 1.0f );	// secondary #FF7200
+				drawDotDisc( 4.5f, FloatVector4( 0.05f, 0.05f, 0.05f, 1.0f ) );
+				drawDotDisc( 3.1f, fillCol );
+				scene->loadModelViewMatrix( viewTrans * nt );
 			}
 
 			if ( gizmoHandlesOn ) {
@@ -1356,23 +1380,45 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 		ovlDepthMask( GL_FALSE );
 		scene->loadModelViewMatrix( viewTrans );
 		float dpr = float( devicePixelRatioF() );
+		const FloatVector4 * pm = scene->activeProjection();
+		const float p11 = ( pm && std::fabs( pm[1][1] ) > 1e-6f ) ? std::fabs( pm[1][1] ) : 1.732f;
+		const bool isOrtho = ( pm && std::fabs( pm[3][3] - 1.0f ) < 1e-4f );
+		const float vh = float( std::max( 1, height() ) );
 		for ( int ob : selN ) {
 			Node * n = scene->getNode( model, model->getBlockIndex( ob ) );
 			if ( !n )
 				continue;
 			Vector3 o = n->worldTrans().translation;
-			scene->setGLPointSize( 9.0f * dpr );
-			scene->setGLColor( 0.05f, 0.05f, 0.05f, 1.0f );
-			scene->drawPoints( &o, 1 );
-			scene->setGLPointSize( 6.0f * dpr );
+			const Vector3 cv = viewTrans * o;
+			const float depth = isOrtho ? 1.0f : std::max( -cv[2], 0.01f );
+			const float pxScale = ( 2.0f * depth ) / ( p11 * vh );
+			auto drawDotDisc = [&]( float radiusCssPx, const FloatVector4 & col ) {
+				constexpr int kSeg = 24;
+				const float r = radiusCssPx * pxScale;
+				Vector3 tris[kSeg * 3];
+				FloatVector4 cols[kSeg * 3];
+				for ( int i = 0; i < kSeg; i++ ) {
+					const float a0 = float( i ) * ( 6.28318530718f / float( kSeg ) );
+					const float a1 = float( i + 1 ) * ( 6.28318530718f / float( kSeg ) );
+					tris[i * 3 + 0] = cv;
+					tris[i * 3 + 1] = Vector3( cv[0] + std::cos( a0 ) * r, cv[1] + std::sin( a0 ) * r, cv[2] );
+					tris[i * 3 + 2] = Vector3( cv[0] + std::cos( a1 ) * r, cv[1] + std::sin( a1 ) * r, cv[2] );
+					cols[i * 3 + 0] = col;
+					cols[i * 3 + 1] = col;
+					cols[i * 3 + 2] = col;
+				}
+				scene->loadModelViewMatrix( Transform() );
+				scene->drawTriangles( tris, kSeg * 3, cols, true );
+			};
 			// selection colours matching the block list / wireframe:
 			// active (last-selected) #FF9D00, other selected #FF7200
 			bool isActive = editMode ? ( ob == editShapeBlock ) : ( ob == objActive );
-			if ( isActive )
-				scene->setGLColor( 1.0f, 0.616f, 0.0f, 1.0f );
-			else
-				scene->setGLColor( 1.0f, 0.447f, 0.0f, 1.0f );
-			scene->drawPoints( &o, 1 );
+			const FloatVector4 fillCol = isActive
+				? FloatVector4( 1.0f, 0.616f, 0.0f, 1.0f )
+				: FloatVector4( 1.0f, 0.447f, 0.0f, 1.0f );
+			drawDotDisc( 4.5f, FloatVector4( 0.05f, 0.05f, 0.05f, 1.0f ) );
+			drawDotDisc( 3.1f, fillCol );
+			scene->loadModelViewMatrix( viewTrans );
 			// dashed relationship line to the parent's origin
 			int pb = model->getParent( ob );
 			if ( pb >= 0 && model->blockInherits( model->getBlockIndex( pb ), "NiAVObject" ) ) {

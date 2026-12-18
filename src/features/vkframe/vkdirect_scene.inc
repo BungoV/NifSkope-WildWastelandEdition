@@ -1566,6 +1566,149 @@ void emitDirectSkybox( const Scene * scene, const NifSkopeOpenGLContext::GlobalU
 	WwVkPresent::directDraw( d );
 }
 
+std::uint64_t ensureDirectGroundQuadMesh( std::string & why )
+{
+	static const float kPos[12] = {
+		-1.0f, -1.0f, 0.0f,
+		 1.0f, -1.0f, 0.0f,
+		 1.0f,  1.0f, 0.0f,
+		-1.0f,  1.0f, 0.0f
+	};
+	static const float kNorm[12] = {
+		0.0f, 0.0f, 1.0f,
+		0.0f, 0.0f, 1.0f,
+		0.0f, 0.0f, 1.0f,
+		0.0f, 0.0f, 1.0f
+	};
+	static const float kTan[12] = {
+		1.0f, 0.0f, 0.0f,
+		1.0f, 0.0f, 0.0f,
+		1.0f, 0.0f, 0.0f,
+		1.0f, 0.0f, 0.0f
+	};
+	static const float kBitan[12] = {
+		0.0f, 1.0f, 0.0f,
+		0.0f, 1.0f, 0.0f,
+		0.0f, 1.0f, 0.0f,
+		0.0f, 1.0f, 0.0f
+	};
+	static const float kUv[8] = {
+		0.0f, 0.0f,
+		1.0f, 0.0f,
+		1.0f, 1.0f,
+		0.0f, 1.0f
+	};
+	static const std::uint16_t kIdx[6] = { 0, 1, 2, 0, 2, 3 };
+	constexpr std::uint64_t kGroundMeshHash = 0x47524F554E445031ULL;
+	auto & mcache = directMeshHandleCache();
+	if ( mcache.find( kGroundMeshHash ) != mcache.end() )
+		return kGroundMeshHash;
+	WwVkPresent::DirectMeshDesc desc;
+	desc.verts = kPos;
+	desc.norms = kNorm;
+	desc.tangents = kTan;
+	desc.bitangents = kBitan;
+	desc.uv0 = kUv;
+	desc.vertCount = 4u;
+	desc.indices = kIdx;
+	desc.indexCount = 6u;
+	const std::uint64_t mh = WwVkPresent::directMeshUpload( kGroundMeshHash, desc, why );
+	if ( mh != 0u )
+		mcache.insert( mh );
+	return mh;
+}
+
+float directGroundPlaneHalf( const Scene * scene )
+{
+	const float baseHalf = ( scene && scene->nifModel && scene->nifModel->getBSVersion() >= 170u ) ? 8.0f : 512.0f;
+	return baseHalf * wwLookdevGroundScale();
+}
+
+void emitDirectGroundPlane( const Scene * scene, const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why )
+{
+	if ( !scene || !wwLookdevGround() || scene->selecting || scene->hasVisMode( Scene::VisSilhouette ) )
+		return;
+	const DirectTwinLayout & lay = directLayoutForTwin( 4 );
+	if ( !lay.valid )
+		return;
+	const std::uint64_t mh = ensureDirectGroundQuadMesh( why );
+	if ( mh == 0u )
+		return;
+
+	const float half = directGroundPlaneHalf( scene );
+	Transform gt;
+	gt.scale = half;
+	gt.translation = Vector3( 0.0f, 0.0f, -0.05f );
+	const Transform mvTrans = scene->view * gt;
+
+	LoosePacker vsPack( lay.vsMembers, lay.vsIndex, lay.vsBytes );
+	LoosePacker psPack( lay.psMembers, lay.psIndex, lay.psBytes );
+	vsPack.setMat4( "modelViewMatrix", mvTrans.toMatrix4() );
+	vsPack.setMat3( "normalMatrix", scene->view.rotation );
+	psPack.setMat3( "normalMatrix", scene->view.rotation );
+	vsPack.setVec4( "vertexColorOverride", 1.0f, 1.0f, 1.0f, 1.0f );
+	psPack.setVec4( "vertexColorOverride", 1.0f, 1.0f, 1.0f, 1.0f );
+
+	float grgb[3] = { 0.34f, 0.35f, 0.37f };
+	wwLookdevGroundColor( grgb );
+	psPack.setInt( "pbrFeatures", 0 );
+	psPack.setBool( "pbrSpecV6", true );
+	psPack.setFloat( "pbrSpecWeight", 0.35f );
+	psPack.setFloat( "pbrF0", 0.04f );
+	psPack.setVec3( "pbrSpecTint", 1.0f, 1.0f, 1.0f );
+	psPack.setFloat( "pbrIorMax", 1.5f );
+	psPack.setFloat( "pbrDiffuseRoughness", 0.0f );
+	psPack.setVec3( "pbrBaseColor", srgbToLinearScalar( grgb[0] ), srgbToLinearScalar( grgb[1] ), srgbToLinearScalar( grgb[2] ) );
+	psPack.setFloat( "pbrOpacity", 1.0f );
+	psPack.setFloat( "pbrRoughness", 0.85f );
+	psPack.setFloat( "pbrMetallic", 0.0f );
+	psPack.setFloat( "pbrAo", 1.0f );
+	psPack.setFloat( "pbrNormalStrength", 1.0f );
+	psPack.setFloat( "pbrGlobalOpacity", 1.0f );
+	psPack.setFloat( "pbrAlphaThreshold", 0.0f );
+	psPack.setBool( "pbrAlphaConst", true );
+	psPack.setInt( "pbrComposition", 0 );
+	psPack.setInt( "sceneMode", wwSceneMode() );
+	psPack.setFloat( "sceneExposure", wwSceneExposureScale() );
+	psPack.setInt( "viewTransform", wwSceneViewTransform() );
+	psPack.setFloat( "studioProbe", wwStudioProbe() );
+	psPack.setFloat( "studioSun", wwStudioSunScale() );
+	psPack.setVec2( "uvScale", 1.0f, 1.0f );
+	psPack.setVec2( "uvOffset", 0.0f, 0.0f );
+	psPack.setFloat( "alpha", 1.0f );
+	psPack.setBool( "doubleSided", true );
+	psPack.setBool( "hasCubeMap", false );
+	psPack.setBool( "hasStudioCube", false );
+
+	WwVkPresent::DirectDraw d;
+	d.twin = 4;
+	d.meshHandle = mh;
+	d.indexCount = 6u;
+	d.globalUbo = &globalUbo;
+	d.globalBytes = sizeof( globalUbo );
+	d.vsLooseUbo = vsPack.buf.empty() ? nullptr : vsPack.buf.data();
+	d.vsLooseBytes = vsPack.buf.size();
+	d.looseUbo = psPack.buf.empty() ? nullptr : psPack.buf.data();
+	d.looseBytes = psPack.buf.size();
+	d.twoSided = true;
+	d.depthTest = true;
+	d.depthWrite = true;
+	d.depthFunc = 6u; // GEQUAL (Reverse-Z)
+	d.blendOn = false;
+	if ( scene->nifModel ) {
+		const QString studioPath = wwStudioCubePath();
+		if ( !studioPath.isEmpty() ) {
+			const std::uint64_t hStudio = directTexForPath( scene->nifModel, studioPath, true );
+			if ( hStudio != 0u ) {
+				psPack.setBool( "hasStudioCube", true );
+				d.textures.push_back( WwVkPresent::DirectTexBind{ "StudioCube", hStudio, 0u } );
+				d.textures.push_back( WwVkPresent::DirectTexBind{ "IrradianceMap", hStudio, 0u } );
+			}
+		}
+	}
+	WwVkPresent::directDraw( d );
+}
+
 // Wave 164C: Cached O(1) lookup of the owning GLView for reading Viewport Shading Popover properties
 GLView * findDirectGlViewForScene( const Scene * scene )
 {
@@ -1613,6 +1756,14 @@ void fillDirectPathTraceSky( GLView * gv, WwVkPresent::PathTraceFrame & frame )
 	float sz = float( std::max( elev, 0.08 ) );
 	const float slen = std::sqrt( sx * sx + sy * sy + sz * sz );
 	if ( slen > 1e-5f ) { sx /= slen; sy /= slen; sz /= slen; }
+	const float envRotDeg = wwLookdevEnvRotation();
+	if ( std::fabs( envRotDeg ) > 1e-4f ) {
+		const float rad = envRotDeg * 0.017453292519943295f;
+		const float cs = std::cos( rad ), sn = std::sin( rad );
+		const float rx = sx * cs - sy * sn;
+		const float ry = sx * sn + sy * cs;
+		sx = rx; sy = ry;
+	}
 	frame.sunDir[0] = sx;
 	frame.sunDir[1] = sy;
 	frame.sunDir[2] = sz;
@@ -1850,6 +2001,38 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 		for ( const ShapeItem & it : blended )
 			appendPtShape( it );
 
+		static const float kPtGroundVerts[12] = { -1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f, -1.0f, 1.0f, 0.0f };
+		static const float kPtGroundNorms[12] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f };
+		static const std::uint16_t kPtGroundIdx[6] = { 0, 1, 2, 0, 2, 3 };
+		if ( wwLookdevGround() ) {
+			WwVkPresent::PathTraceMesh gpm {};
+			gpm.verts = kPtGroundVerts;
+			gpm.norms = kPtGroundNorms;
+			gpm.vertCount = 4u;
+			gpm.indices = kPtGroundIdx;
+			gpm.indexCount = 6u;
+			Transform gt;
+			gt.scale = directGroundPlaneHalf( scene );
+			gt.translation = Vector3( 0.0f, 0.0f, -0.05f );
+			const Matrix4 gwt = gt.toMatrix4();
+			gpm.hasTransform = true;
+			std::memcpy( gpm.transform, gwt.data(), sizeof( gpm.transform ) );
+			float grgb[3] = { 0.34f, 0.35f, 0.37f };
+			wwLookdevGroundColor( grgb );
+			gpm.mat.baseColor[0] = srgbToLinearScalar( grgb[0] );
+			gpm.mat.baseColor[1] = srgbToLinearScalar( grgb[1] );
+			gpm.mat.baseColor[2] = srgbToLinearScalar( grgb[2] );
+			gpm.mat.opacity = 1.0f;
+			gpm.mat.roughness = 0.85f;
+			gpm.mat.metallic = 0.0f;
+			gpm.mat.specWeight = 0.35f;
+			gpm.mat.ior = 1.5f;
+			gpm.mat.flags = 1u;
+			ptHash = fnv1a64( gpm.transform, sizeof( gpm.transform ), ptHash );
+			ptHash = fnv1a64( &gpm.mat, sizeof( gpm.mat ), ptHash );
+			ptMeshes.push_back( gpm );
+		}
+
 		std::string ptWhy;
 		if ( !ptMeshes.empty() && WwVkPresent::directPathTraceSetScene( ptHash, ptMeshes.data(), ptMeshes.size(), ptWhy ) ) {
 			// If A|B split view is enabled in Path Traced mode, rasterize the Flat channel left half first
@@ -1918,6 +2101,7 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 
 		if ( globalUbo.cubeBgndMipLevel >= 0 && proj( 3, 3 ) == 0.0f )
 			emitDirectSkybox( scene, globalUbo, why );
+		emitDirectGroundPlane( scene, globalUbo, why );
 
 		for ( const ShapeItem & it : opaque )
 			emitDirectShape( scene, it.sh, globalUbo, it.ast, it.twin, why );

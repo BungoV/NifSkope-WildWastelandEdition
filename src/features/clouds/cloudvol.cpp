@@ -621,6 +621,20 @@ Cam cameraOf( Scene * scene )
 			eye[i] -= vt.rotation( j, i ) * vt.translation[j] / sc;
 	for ( int i = 0; i < 3; i++ )
 		c.km[i] = eye[i] * kUnitKm;
+	// Wave 277: Rotate cloud dome around world +Z by envRotDeg (equivalent to rotating view rays & eye by -envRotDeg)
+	const float envDeg = wwLookdevEnvRotation();
+	if ( std::fabs( envDeg ) > 1e-4f ) {
+		const float rad = -envDeg * ( 3.14159265358979323846f / 180.0f );
+		const float cs = std::cos( rad ), sn = std::sin( rad );
+		for ( int col = 0; col < 3; col++ ) {
+			const float rx = c.m[col * 3 + 0], ry = c.m[col * 3 + 1];
+			c.m[col * 3 + 0] = rx * cs - ry * sn;
+			c.m[col * 3 + 1] = rx * sn + ry * cs;
+		}
+		const float ex = c.km[0], ey = c.km[1];
+		c.km[0] = ex * cs - ey * sn;
+		c.km[1] = ex * sn + ey * cs;
+	}
 	return c;
 }
 
@@ -2201,7 +2215,20 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 		}
 		float keyW[3], keyK = 0.0f;
 		keyLight( f, keyW, keyK );
+		const float envDegCloud = wwLookdevEnvRotation();
+		if ( std::fabs( envDegCloud ) > 1e-4f ) {
+			const float rad = -envDegCloud * ( 3.14159265358979323846f / 180.0f );
+			const float cs = std::cos( rad ), sn = std::sin( rad );
+			const float kx = keyW[0], ky = keyW[1];
+			keyW[0] = kx * cs - ky * sn;
+			keyW[1] = kx * sn + ky * cs;
+		}
+		static float sPrevEnvDegCloud = 0.0f;
 		CvGpu & g = gpus()[nullptr];
+		if ( std::fabs( envDegCloud - sPrevEnvDegCloud ) > 1e-3f ) {
+			sPrevEnvDegCloud = envDegCloud;
+			g.histOk = false;
+		}
 		if ( !ensureNoiseNative( g ) ) {
 			drew << refusal( s, QStringLiteral( "native noise upload" ) );
 			return false;
