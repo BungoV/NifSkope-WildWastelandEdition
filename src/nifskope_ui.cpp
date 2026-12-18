@@ -26452,24 +26452,17 @@ void NifSkope::initDockWidgets()
 		}
 		modeLay->addLayout( modeRow );
 
-		setPbrmMode( PbrmModeLegacyAndPBR );
-		auto * chkPbrm = new QCheckBox( tr( "Show PBRM Materials" ), pop );
-		chkPbrm->setChecked( true );
-		chkPbrm->setToolTip( tr( "Render PBRM (.pbrm) materials alongside legacy spec/gloss materials." ) );
+		const bool initRenderPbr = QSettings().value( QStringLiteral( "Settings/Render/PBRM Mode" ), int( PbrmModeLegacyAndPBR ) ).toInt() != int( PbrmModeLegacy );
+		setPbrmMode( initRenderPbr ? int( PbrmModeLegacyAndPBR ) : int( PbrmModeLegacy ) );
+		setPbrmAutoReplace( initRenderPbr );
+		auto * chkPbrm = new QCheckBox( tr( "Render PBR Materials" ), pop );
+		chkPbrm->setChecked( initRenderPbr );
+		chkPbrm->setToolTip( tr( "Render PBRM (.pbrm) materials and automatically use same-name .pbrm files beside BGSM/BGEM materials." ) );
 		connect( chkPbrm, &QCheckBox::toggled, this, [this]( bool on ) {
 			const int mode = on ? int( PbrmModeLegacyAndPBR ) : int( PbrmModeLegacy );
 			QSettings().setValue( QStringLiteral( "Settings/Render/PBRM Mode" ), mode );
-			setPbrmMode( mode );
-			if ( ogl )
-				ogl->update();
-		} );
-		modeLay->addWidget( chkPbrm );
-
-		auto * chkPbrmAuto = new QCheckBox( tr( "Auto-replace BGSM/BGEM with .pbrm" ), pop );
-		chkPbrmAuto->setChecked( QSettings().value( QStringLiteral( "Settings/Render/PBRM Auto Replace" ), true ).toBool() );
-		chkPbrmAuto->setToolTip( tr( "When a material has a same-name .pbrm beside it, use the .pbrm instead." ) );
-		connect( chkPbrmAuto, &QCheckBox::toggled, this, [this]( bool on ) {
 			QSettings().setValue( QStringLiteral( "Settings/Render/PBRM Auto Replace" ), on );
+			setPbrmMode( mode );
 			setPbrmAutoReplace( on );
 			if ( ogl ) {
 				ogl->updateSettings();
@@ -26478,7 +26471,7 @@ void NifSkope::initDockWidgets()
 				ogl->update();
 			}
 		} );
-		modeLay->addWidget( chkPbrmAuto );
+		modeLay->addWidget( chkPbrm );
 
 		// Wave 252A: Shared label width & PBRMaterialEditorQt 1:1 searchable combo styling across Shading popover cards
 		const int formLabelW = std::max( {

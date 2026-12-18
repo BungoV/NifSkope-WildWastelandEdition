@@ -9520,6 +9520,93 @@ void GLView::drawObjectOutlines()
 {
 	float dpr = float( devicePixelRatioF() );
 
+	// Pure-Vulkan path (vkedovl): extract silhouette + boundary edges in view space and draw via EdOvlLinesXray
+	if ( scene && scene->vkEdOvlActive ) {
+		const bool cpuSkin = scene->hasOption( Scene::DoSkinning );
+		WwVkPresent::edOvlSetXray( true );
+		scene->loadModelViewMatrix( Transform() );
+		scene->setGLLineWidth( 2.4f * dpr );
+
+		for ( int b : objSelection ) {
+			QVector<Shape *> shs;
+			for ( Shape * s : scene->shapes ) {
+				if ( !s || s->isHidden() || s->verts.isEmpty() || s->triangles.isEmpty() )
+					continue;
+				int p = s->id();
+				while ( p >= 0 && p != b )
+					p = model->getParent( p );
+				if ( p != b )
+					continue;
+				shs.append( s );
+			}
+			if ( shs.isEmpty() )
+				continue;
+
+			bool transforming = false;
+			if ( gizmoMode ) {
+				for ( const auto & st : gizmoNodes ) {
+					if ( model->getBlockNumber( QModelIndex( st.iBlock ) ) == b ) {
+						transforming = true;
+						break;
+					}
+				}
+			}
+			const FloatVector4 outlineColor = transforming
+				? FloatVector4( 1.0f, 1.0f, 1.0f, 1.0f )
+				: b == objActive ? FloatVector4( 1.0f, 0.616f, 0.0f, 1.0f )	// #FF9D00
+				: FloatVector4( 1.0f, 0.447f, 0.0f, 1.0f );				// #FF7200
+
+			QVector<Vector3> silLines;
+			for ( Shape * shape : shs ) {
+				const int nv = shape->verts.size();
+				const Transform mv = shape->viewTrans();
+				const bool skinned = cpuSkin && shape->wwGpuSkinned();
+				QVector<Vector3> vv( nv );
+				for ( int i = 0; i < nv; i++ ) {
+					const Vector3 pLocal = skinned ? shape->skinVertex( i, shape->verts.at( i ) ) : shape->verts.at( i );
+					vv[i] = mv * pLocal;
+				}
+				std::unordered_map<std::uint64_t, std::uint8_t> edgeMask;
+				edgeMask.reserve( std::size_t( shape->triangles.size() ) * 2u );
+				auto addEdge = [&]( int a, int c, std::uint8_t bit ) {
+					const std::uint32_t lo = std::uint32_t( std::min( a, c ) );
+					const std::uint32_t hi = std::uint32_t( std::max( a, c ) );
+					const std::uint64_t key = ( std::uint64_t( lo ) << 32 ) | std::uint64_t( hi );
+					edgeMask[key] |= bit;
+				};
+				for ( const Triangle & t : shape->triangles ) {
+					if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
+						continue;
+					const Vector3 & p0 = vv[t[0]];
+					const Vector3 & p1 = vv[t[1]];
+					const Vector3 & p2 = vv[t[2]];
+					const Vector3 n = Vector3::crossproduct( p1 - p0, p2 - p0 );
+					// View-space camera is at origin looking down -Z; front-facing when dot(n, -p0) > 0
+					const bool front = ( Vector3::dotproduct( n, p0 ) < 0.0f );
+					const std::uint8_t bit = front ? 1u : 2u;
+					addEdge( t[0], t[1], bit );
+					addEdge( t[1], t[2], bit );
+					addEdge( t[2], t[0], bit );
+				}
+				for ( const auto & kv : edgeMask ) {
+					// Silhouette edge (front+back) or open boundary of front-facing mesh (bit == 1)
+					if ( kv.second == 3u || kv.second == 1u ) {
+						const int a = int( kv.first >> 32 );
+						const int c = int( kv.first & 0xFFFFFFFFULL );
+						silLines.append( vv[a] );
+						silLines.append( vv[c] );
+					}
+				}
+			}
+			if ( !silLines.isEmpty() ) {
+				scene->setGLColor( outlineColor );
+				scene->drawLines( silLines.constData(), size_t( silLines.size() ), nullptr );
+			}
+		}
+		WwVkPresent::edOvlSetXray( false );
+		return;
+	}
+
 	glEnable( GL_STENCIL_TEST );
 	glStencilMask( 0xFF );
 	glDisable( GL_DEPTH_TEST );	// the outline shows around the whole object

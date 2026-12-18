@@ -1155,13 +1155,18 @@ static void sunShadowPassImpl( Scene * scene )
 				s.split1 = std::max( s.split1, 0.58 );
 			}
 		} else if ( sr > 1.0f && sr < 1500.0f && !wwCellLightsFor( scene->nifModel ) ) {
-			// Tight studio CSM fit for standalone NIF props/characters so Cascade 0 delivers crisp shadows
-			const double tightD = std::clamp( double( sr ) * 10.0, 600.0, s.D );
+			// Tight studio CSM fit for standalone NIF props/characters: size Cascade 0 to cover
+			// the model + its cast ground shadow from the current camera distance at 4096x4096.
+			const Vector3 vc = scene->view * scene->bounds().center;
+			const double camDist = std::max( double( -vc[2] ), double( sr ) );
+			const double c0 = std::clamp( camDist + double( sr ) * 3.0, 220.0, 1400.0 );
+			const double tightD = std::clamp( c0 * 3.5, 900.0, s.D );
+			s.map = std::max( s.map, 4096 );
 			s.D = tightD;
-			s.split0 = std::clamp( double( sr ) * 2.0, 120.0, 360.0 );
-			s.split1 = std::clamp( double( sr ) * 5.0, 360.0, 1000.0 );
-			s.blend = std::min( s.blend, s.split0 * 0.15 );
-			s.lightBack = std::min( s.lightBack, tightD * 0.8 );
+			s.split0 = c0;
+			s.split1 = std::min( tightD * 0.75, c0 * 2.2 );
+			s.blend = std::min( s.blend, c0 * 0.10 );
+			s.lightBack = std::min( s.lightBack, std::max( tightD, 1500.0 ) );
 		}
 	}
 	s.offStable = !presetOn && offStableNow();

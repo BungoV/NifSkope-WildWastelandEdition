@@ -312,11 +312,25 @@ void NifTreeView::pasteArray()
 void NifTreeView::drawBranches( QPainter * painter, const QRect & rect, const QModelIndex & index ) const
 {
 	// Fill the branch/indent gutter with the row's background colour (e.g. the
-	// object-mode selection highlight) so the arrow area isn't left dark while
-	// the rest of the row is coloured.
+	// object-mode primary/secondary selection highlight) so the arrow area matches
+	// the rest of the row without QTreeView::branch:selected painting a different blue over it.
 	QVariant bg = index.data( Qt::BackgroundRole );
-	if ( bg.canConvert<QColor>() )
+	if ( bg.canConvert<QColor>() ) {
 		painter->fillRect( rect, bg.value<QColor>() );
+		if ( rootIsDecorated() && model() && model()->hasChildren( index ) ) {
+			QStyleOptionViewItem opt;
+			initViewItemOption( &opt );
+			const int ind = indentation();
+			const int arrowW = std::min( rect.width(), ind );
+			opt.rect = QRect( rect.right() - arrowW + 1, rect.top(), arrowW, rect.height() );
+			opt.state &= ~QStyle::State_Selected;
+			opt.state |= QStyle::State_Children;
+			if ( isExpanded( index ) )
+				opt.state |= QStyle::State_Open;
+			style()->drawPrimitive( QStyle::PE_IndicatorBranch, &opt, painter, this );
+		}
+		return;
+	}
 
 	if ( rootIsDecorated() )
 		QTreeView::drawBranches( painter, rect, index );

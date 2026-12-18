@@ -3,6 +3,7 @@
 
 #include "ui/settingspane.h"
 
+#include <QApplication>
 #include <QDebug>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -31,137 +32,42 @@ SettingsDialog::SettingsDialog( QWidget * parent ) :
 	setWindowFlags( Qt::Tool );
 	setWindowModality( Qt::WindowModality::ApplicationModal );
 	installEventFilter( this );
-	resize( 980, 680 );
+	resize( 980, 660 );
 	setMinimumSize( 820, 560 );
 
-	// Wave 277: Redesign Settings dialog to match FusionSkope / PBRM Editor interface
+	// Match PBRMaterialEditorQt::showSettingsDialog() layout and let res/style.qss style all widgets natively.
 	if ( ui->verticalLayout ) {
-		ui->verticalLayout->setContentsMargins( 0, 0, 0, 0 );
-		ui->verticalLayout->setSpacing( 0 );
+		ui->verticalLayout->setContentsMargins( 9, 9, 9, 9 );
+		ui->verticalLayout->setSpacing( 9 );
 	}
 	if ( ui->horizontalLayout ) {
 		ui->horizontalLayout->setContentsMargins( 0, 0, 0, 0 );
-		ui->horizontalLayout->setSpacing( 0 );
+		ui->horizontalLayout->setSpacing( 9 );
 	}
 	if ( ui->categoryFrame ) {
-		ui->categoryFrame->setFixedWidth( 216 );
+		ui->categoryFrame->setFixedWidth( 185 );
 		if ( ui->verticalLayout_3 ) {
-			ui->verticalLayout_3->setContentsMargins( 10, 14, 10, 12 );
-			ui->verticalLayout_3->setSpacing( 8 );
-			auto * railHeader = new QLabel( tr( "SETTINGS" ), ui->categoryFrame );
-			railHeader->setObjectName( QStringLiteral( "SettingsRailHeader" ) );
-			ui->verticalLayout_3->insertWidget( 0, railHeader );
+			ui->verticalLayout_3->setContentsMargins( 0, 0, 0, 0 );
+			ui->verticalLayout_3->setSpacing( 6 );
 		}
 	}
 	if ( ui->contentFrame && ui->verticalLayout_2 ) {
-		ui->verticalLayout_2->setContentsMargins( 18, 16, 18, 12 );
-		ui->verticalLayout_2->setSpacing( 12 );
+		ui->verticalLayout_2->setContentsMargins( 0, 0, 0, 0 );
+		ui->verticalLayout_2->setSpacing( 9 );
 	}
 	if ( categories ) {
-		QFont navFont( QStringLiteral( "Segoe UI" ), 10 );
-		categories->setFont( navFont );
-		categories->setMaximumWidth( 16777215 );
+		categories->setFont( QApplication::font() );
+		categories->setMaximumWidth( 185 );
+		categories->setFrameShape( QFrame::StyledPanel );
 		categories->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
 		categories->setVerticalScrollBarPolicy( Qt::ScrollBarAsNeeded );
 		categories->setFocusPolicy( Qt::NoFocus );
 		categories->setSpacing( 2 );
 	}
 	if ( ui->restoreAllDefaults ) {
-		QFont btnFont( QStringLiteral( "Segoe UI" ), 9 );
-		ui->restoreAllDefaults->setFont( btnFont );
+		ui->restoreAllDefaults->setFont( QApplication::font() );
 		ui->restoreAllDefaults->setStyleSheet( QString() );
-		ui->restoreAllDefaults->setCursor( Qt::PointingHandCursor );
 	}
-
-	// Let standard widgets (tabs, combos, spinboxes, checkboxes, lists, buttons, scrollbars)
-	// inherit the app's PBRM Editor theme from res/style.qss; style only Settings-specific chrome.
-	setStyleSheet( QStringLiteral( R"QSS(
-		QDialog#SettingsDialog {
-			background-color: #1c1e22;
-		}
-		QFrame#categoryFrame {
-			background-color: #181a1d;
-			border: none;
-			border-right: 1px solid #2e3137;
-		}
-		QLabel#SettingsRailHeader {
-			color: #8b8f98;
-			font-size: 8pt;
-			font-weight: 600;
-			letter-spacing: 1px;
-			padding: 0px 8px 4px 8px;
-			background: transparent;
-		}
-		QListWidget#categoryList {
-			background-color: transparent;
-			border: none;
-			outline: none;
-			padding: 2px 0px;
-		}
-		QListWidget#categoryList::item {
-			color: #b5b9c1;
-			padding: 7px 10px;
-			border-radius: 3px;
-			border-left: 2px solid transparent;
-		}
-		QListWidget#categoryList::item:hover {
-			background-color: #26282d;
-			color: #e6e8ec;
-		}
-		QListWidget#categoryList::item:selected {
-			background-color: #2d3036;
-			color: #ffffff;
-			font-weight: 600;
-			border-left: 2px solid #c99848;
-		}
-		QPushButton#restoreAllDefaults {
-			background-color: #232529;
-			color: #9ea3ad;
-			border: 1px solid #35383f;
-			border-radius: 3px;
-			padding: 5px 10px;
-		}
-		QPushButton#restoreAllDefaults:hover {
-			background-color: #2c2f35;
-			color: #e6e8ec;
-			border-color: #484c55;
-		}
-		QFrame#contentFrame {
-			background-color: #222428;
-			border: none;
-		}
-		QGroupBox {
-			background-color: #282a2e;
-			border: 1px solid #35383f;
-			border-radius: 3px;
-			margin-top: 14px;
-			padding: 10px 10px 8px 10px;
-		}
-		QGroupBox::title {
-			subcontrol-origin: margin;
-			subcontrol-position: top left;
-			left: 8px;
-			top: 2px;
-			padding: 0 5px;
-			color: #c99848;
-			font-weight: 600;
-			background-color: #222428;
-		}
-		QPushButton#SettingsSaveButton {
-			background-color: #3b78e7;
-			color: #ffffff;
-			border: 1px solid #4d88f2;
-			font-weight: 600;
-		}
-		QPushButton#SettingsSaveButton:hover {
-			background-color: #4a88f7;
-		}
-		QPushButton#SettingsSaveButton:disabled {
-			background-color: #282b31;
-			color: #6b707a;
-			border-color: #35383f;
-		}
-	)QSS" ) );
 
 	content->addWidget( new SettingsGeneral( this ) );
 	content->addWidget( new SettingsRender( this ) );
