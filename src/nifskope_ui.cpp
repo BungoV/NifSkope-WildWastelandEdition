@@ -27662,6 +27662,8 @@ void NifSkope::initDockWidgets()
 		auto vmViewLabel = [vmFlatChanLabel]( int v ) -> QString {
 			if ( v == -1 ) return tr( "Real-Time" );
 			if ( v == -2 ) return tr( "Path Traced" );
+			if ( v == 38 ) return tr( "Solid" );
+			if ( v == 39 ) return tr( "Solid + Normals" );
 			return vmFlatChanLabel( v );
 		};
 
@@ -27701,7 +27703,7 @@ void NifSkope::initDockWidgets()
 			} else if ( viewId == -2 ) {
 				applyShadingMode( 2 );
 			} else {
-				const int cid = std::clamp( viewId, 0, 37 );
+				const int cid = std::clamp( viewId, 0, 39 );
 				pushProp( "wwFlatChannel", cid, QStringLiteral( "GLView/Shading/FlatChannel" ) );
 				syncViewModeBtn( cid, *vmViewB );
 				applyShadingMode( 0 );
@@ -27716,7 +27718,7 @@ void NifSkope::initDockWidgets()
 				return;
 			}
 			if ( viewId >= 0 )
-				pushProp( "wwFlatChannel", std::clamp( viewId, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
+				pushProp( "wwFlatChannel", std::clamp( viewId, 0, 39 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
 			syncViewModeBtn( *vmViewA, viewId );
 			if ( btnSplit && btnSplit->isChecked() && *vmViewA >= 0 && viewId == -1 )
 				pushProp( "wwShadingMode", 1, QStringLiteral( "GLView/Shading/Mode" ) );
@@ -27807,10 +27809,14 @@ void NifSkope::initDockWidgets()
 
 			const bool matchRt = filter.isEmpty() || tr( "Real-Time" ).contains( filter, Qt::CaseInsensitive );
 			const bool matchPt = filter.isEmpty() || tr( "Path Traced" ).contains( filter, Qt::CaseInsensitive );
-			if ( matchRt || matchPt ) {
+			const bool matchSolid = filter.isEmpty() || tr( "Solid" ).contains( filter, Qt::CaseInsensitive );
+			const bool matchSolidN = filter.isEmpty() || tr( "Solid + Normals" ).contains( filter, Qt::CaseInsensitive );
+			if ( matchRt || matchPt || matchSolid || matchSolidN ) {
 				addSectionHeader( tr( "SHADING" ) );
 				if ( matchRt ) addRow( tr( "Real-Time" ), -1 );
 				if ( matchPt ) addRow( tr( "Path Traced" ), -2 );
+				if ( matchSolid ) addRow( tr( "Solid" ), 38 );
+				if ( matchSolidN ) addRow( tr( "Solid + Normals" ), 39 );
 			}
 
 			bool addedChanHdr = false;
@@ -27870,9 +27876,9 @@ void NifSkope::initDockWidgets()
 			btnSplit->swapped = !btnSplit->swapped;
 			btnSplit->update();
 			if ( newA >= 0 )
-				pushProp( "wwFlatChannel", std::clamp( newA, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
+				pushProp( "wwFlatChannel", std::clamp( newA, 0, 39 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
 			else if ( newB >= 0 )
-				pushProp( "wwFlatChannel", std::clamp( newB, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
+				pushProp( "wwFlatChannel", std::clamp( newB, 0, 39 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
 			syncViewModeBtn( newA, newB );
 			if ( btnSplit && btnSplit->isChecked() && ( newA == -2 || newB == -2 ) )
 				pushProp( "wwShadingMode", 2, QStringLiteral( "GLView/Shading/Mode" ) );

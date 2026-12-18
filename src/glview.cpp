@@ -4624,7 +4624,7 @@ void GLView::paintGL()
 
 		// Wave 163B + 225: read Viewport Shading Popover dynamic properties and drive full Fusion Shaders suite
 		const int wwShadeMode = property( "wwShadingMode" ).isValid() ? property( "wwShadingMode" ).toInt() : 1;
-		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 37 ) : 0;
+		const int wwFlatCh = property( "wwFlatChannel" ).isValid() ? std::clamp( property( "wwFlatChannel" ).toInt(), 0, 39 ) : 0;
 		const bool wwSplitOn = property( "wwSplitView" ).toBool();
 		{
 			const bool physSky = property( "wwPhysicalSky" ).toBool();
@@ -4701,16 +4701,23 @@ void GLView::paintGL()
 					wwLookdevSetSky( physSky );
 					wwLookdevSetSun( physSky );
 					wwLookdevSetMoon( physSky );
-					if ( physSky ) {
-						// Pick a cloudy weather with active cloud layers so Cloud Density 0..100% sweeps smoothly from clear to overcast
+					if ( physSky && wwLookdevWeatherKey().isEmpty() ) {
+						// Wave 279C: Default to CommonwealthClear (which exists in Fallout4.esm and has a .recx)
+						// only when no weather is already selected, so user-picked weathers persist across mode switches.
 						const QVector<WwWeatherEntry> ws = wwLookdevWeathers();
+						const WwWeatherEntry * pick = nullptr;
 						for ( const WwWeatherEntry & e : ws ) {
-							if ( e.edid.compare( QLatin1String( "CommonwealthCloudy" ), Qt::CaseInsensitive ) == 0
-								|| e.edid.contains( QLatin1String( "Cloudy" ), Qt::CaseInsensitive ) ) {
-								wwLookdevSetWeather( QStringLiteral( "%1 [%2]" ).arg( e.edid ).arg( e.formID, 8, 16, QLatin1Char( '0' ) ) );
+							if ( e.edid.compare( QLatin1String( "CommonwealthClear" ), Qt::CaseInsensitive ) == 0 ) {
+								pick = &e;
 								break;
 							}
+							if ( !pick && e.edid.compare( QLatin1String( "CommonwealthOvercast" ), Qt::CaseInsensitive ) == 0 )
+								pick = &e;
 						}
+						if ( !pick && !ws.isEmpty() )
+							pick = &ws.first();
+						if ( pick )
+							wwLookdevSetWeather( QStringLiteral( "%1 [%2]" ).arg( pick->edid ).arg( pick->formID, 8, 16, QLatin1Char( '0' ) ) );
 					}
 				}
 				if ( std::abs( skyHour - sSkyHour ) > 1e-3 ) {
@@ -4840,8 +4847,8 @@ void GLView::paintGL()
 			if ( wwSplitOn ) {
 				const int viewA = property( "wwViewA" ).isValid() ? property( "wwViewA" ).toInt() : ( wwShadeMode == 0 ? wwFlatCh : ( wwShadeMode == 2 ? -2 : -1 ) );
 				const int viewB = property( "wwViewB" ).isValid() ? property( "wwViewB" ).toInt() : wwFlatCh;
-				const int chA = ( viewA >= 0 ) ? std::clamp( viewA, 0, 37 ) : 255;
-				const int chB = ( viewB >= 0 ) ? std::clamp( viewB, 0, 37 ) : 255;
+				const int chA = ( viewA >= 0 ) ? std::clamp( viewA, 0, 39 ) : 255;
+				const int chB = ( viewB >= 0 ) ? std::clamp( viewB, 0, 39 ) : 255;
 				const int packed = 0x10000 | ( chA & 0xFF ) | ( ( chB & 0xFF ) << 8 );
 				wwVkSetFlatSplit( wwSplitPos * pxW, packed );
 			} else {
@@ -24505,7 +24512,7 @@ void wwUpdateSplitPill( GLView * v, bool show, qreal splitX, qreal mouseY, bool 
 		pill = new WwSplitPillOverlay( QApplication::activeWindow() );
 		v->setProperty( "wwSplitPillWidget", QVariant::fromValue<QObject *>( pill ) );
 	}
-	static const char * const kFlatNames[38] = {
+	static const char * const kFlatNames[40] = {
 		"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "Ambient Occlusion",
 		"Specular Weight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility",
 		"Specular Color", "Specular IOR / F0", "Diffuse Roughness", "Tangent Normal", "Height / Parallax",
@@ -24513,15 +24520,15 @@ void wwUpdateSplitPill( GLView * v, bool show, qreal splitX, qreal mouseY, bool 
 		"Wind Sway", "Leaf Flutter", "UVs / Texel Density", "Subsurface Weight", "Subsurface Color",
 		"Coat Weight", "Coat Roughness", "Coat Color", "Fuzz Weight", "Fuzz Color",
 		"Thin Film Weight", "Thin Film Thickness", "Transmission Weight", "Transmission Color",
-		"Porosity", "Anisotropy", "Glints"
+		"Porosity", "Anisotropy", "Glints", "Solid", "Solid + Normals"
 	};
 	auto viewLabel = []( int id ) -> QString {
 		if ( id == -1 ) return QStringLiteral( "Real-Time" );
 		if ( id == -2 ) return QStringLiteral( "Path Traced" );
-		return QLatin1StringView( kFlatNames[std::clamp( id, 0, 37 )] );
+		return QLatin1StringView( kFlatNames[std::clamp( id, 0, 39 )] );
 	};
 	const int wwShadeMode = v->property( "wwShadingMode" ).isValid() ? v->property( "wwShadingMode" ).toInt() : 1;
-	const int wwFlatCh = v->property( "wwFlatChannel" ).isValid() ? std::clamp( v->property( "wwFlatChannel" ).toInt(), 0, 37 ) : 0;
+	const int wwFlatCh = v->property( "wwFlatChannel" ).isValid() ? std::clamp( v->property( "wwFlatChannel" ).toInt(), 0, 39 ) : 0;
 	const int viewA = v->property( "wwViewA" ).isValid() ? v->property( "wwViewA" ).toInt() : ( wwShadeMode == 0 ? wwFlatCh : ( wwShadeMode == 2 ? -2 : -1 ) );
 	const int viewB = v->property( "wwViewB" ).isValid() ? v->property( "wwViewB" ).toInt() : wwFlatCh;
 	pill->text = QStringLiteral( "%1  |  %2" ).arg( viewLabel( viewA ), viewLabel( viewB ) );

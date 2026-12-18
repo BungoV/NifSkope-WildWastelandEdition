@@ -1307,6 +1307,23 @@ void frag_main()
 			float chk = fmod( abs( uvc.x + uvc.y ), 2.0 ) < 0.5 ? 0.85 : 0.35;
 			flatCol = float3( frac( offset ), chk );
 		}
+		else if ( wwActiveFlatCh == 38 || wwActiveFlatCh == 39 ) {
+			// Wave 279C: Solid (mesh/vertex normals only) and Solid + Normals (with normal maps)
+			float3 sn = ( wwActiveFlatCh == 38 ) ? normalize( tbn[2] ) : normalize( s.N );
+			float3 sv = normalize( V );
+			float3 keyDir  = normalize( float3( 0.42, 0.58, 0.70 ) );
+			float3 fillDir = normalize( float3( -0.65, 0.25, 0.35 ) );
+			float3 rimDir  = normalize( float3( 0.0, -0.45, -0.89 ) );
+			float keyN  = max( dot( sn, keyDir ), 0.0 );
+			float fillN = max( dot( sn, fillDir ), 0.0 );
+			float rimN  = max( dot( sn, rimDir ), 0.0 );
+			float hemi  = sn.y * 0.5 + 0.5;
+			float3 Hk   = normalize( keyDir + sv );
+			float specK = pow( max( dot( sn, Hk ), 0.0 ), 28.0 ) * 0.16;
+			float fres  = pow( 1.0 - max( dot( sn, sv ), 0.0 ), 3.5 ) * 0.10;
+			float3 clay = float3( 0.48, 0.50, 0.53 ) * ( 0.18 + 0.22 * hemi + 0.72 * keyN + 0.24 * fillN + 0.14 * rimN ) + (float3)( specK + fres );
+			flatCol = pow( max( clay, (float3)( 0.0 ) ), (float3)( 1.0 / 2.2 ) );
+		}
 #ifdef WW_CELLLIGHTS
 		if ( cellOn && cellIsOn && cellIsLinear )
 			fragColor = float4( -( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ) + (float3)( 1.0 ) ), 1.0 );
