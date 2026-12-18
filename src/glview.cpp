@@ -4666,6 +4666,10 @@ void GLView::paintGL()
 				} else if ( curCl && curCl->summary == QLatin1String( "standalone-realtime-suite" ) ) {
 					wwCellLightsRemove( scene->nifModel );
 					wwSetSceneMode( WwSceneStudio );
+					wwLookdevSetSky( false );
+					wwLookdevSetClouds( false );
+					wwLookdevSetFog( false );
+					wwVolAirSetOn( false );
 				}
 			}
 
@@ -4728,12 +4732,13 @@ void GLView::paintGL()
 				}
 				if ( wxOverride && std::abs( fogDensity - sFogDensity ) > 1e-3 ) {
 					sFogDensity = fogDensity;
-					// Exact .recx physical froxel fog + atmospheric haze overrides:
-					// 0% = crystal clear (air=0, haze=300 km), 100% = dense fog (air=15/km, haze=300 m)
-					const double airPerKm = fogDensity * fogDensity * 15.0;
+					// Wave 278E: Match Fusion Shaders .recx fog/haze separation (e.g. ExampleFoggy.recx visibility=2500..6000 m):
+					// Close-range dense fog comes from volumetric air density (0..12/km), while atmospheric haze visibility
+					// stays >= 3000 m so the 1.2 km Mie column never extinguishes the sun to 0 lux (pitch-black night).
+					const double airPerKm = fogDensity * fogDensity * 12.0;
 					const double hazeVisM = ( fogDensity <= 1e-3 )
-						? 300000.0
-						: std::clamp( 300000.0 * std::pow( 0.001, fogDensity ), 300.0, 300000.0 );
+						? 100000.0
+						: std::clamp( 80000.0 * std::pow( 0.0375, fogDensity ), 3000.0, 100000.0 );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_AIR_DENSITY" ), QByteArray::number( airPerKm, 'f', 3 ), false );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_FOG_MAX" ), QByteArray::number( fogDensity, 'f', 3 ), false );
 					wwSwitchSet( QByteArrayLiteral( "WW_WX_HAZE_VISIBILITY" ), QByteArray::number( hazeVisM, 'f', 1 ), false );
@@ -4749,8 +4754,9 @@ void GLView::paintGL()
 					sSsShad = wantSsShad;
 					wwShadowSetContactTier( wantSsShad ? 3 : 0 );
 				}
-				// Wave 258: When Physical Sky is active and weather override is OFF, let the loaded Fallout 4 weather drive clouds & fog.
-				const bool wantClouds = volClouds || ( physSky && ( !wxOverride || cloudDensity > 0.01 ) );
+				// Wave 278E: Clouds and atmospheric fog require Physical Sky ON and respect their explicit toggles,
+				// preventing daylight fog from leaking over the dark-grey Studio backdrop when Physical Sky is OFF.
+				const bool wantClouds = physSky && volClouds && ( !wxOverride || cloudDensity > 0.01 );
 				if ( int( wantClouds ) != sVolClouds ) {
 					sVolClouds = int( wantClouds );
 					wwLookdevSetClouds( wantClouds );
@@ -4759,7 +4765,7 @@ void GLView::paintGL()
 					wwCloudVolSetVariety( wantClouds ? 1 : 0 );
 					wwCloudShadowSetTier( wantClouds ? 2 : 0 );
 				}
-				const bool wantFog = volFog || ( physSky && ( !wxOverride || fogDensity > 0.01 ) );
+				const bool wantFog = physSky && volFog && ( !wxOverride || fogDensity > 0.01 );
 				if ( int( wantFog ) != sVolFog ) {
 					sVolFog = int( wantFog );
 					wwLookdevSetFog( wantFog );
