@@ -2,6 +2,7 @@
 #include "ui_settingsdialog.h"
 
 #include "ui/settingspane.h"
+#include "ui/scenewindow.h"
 
 #include <QApplication>
 #include <QDebug>
@@ -71,6 +72,24 @@ SettingsDialog::SettingsDialog( QWidget * parent ) :
 
 	content->addWidget( new SettingsGeneral( this ) );
 	content->addWidget( new SettingsRender( this ) );
+
+	// Wave 277k: Full Scene Graphics settings (migrated from viewport lightbulb popover; lazily instantiated)
+	auto * sceneGfxPage = new QWidget( this );
+	sceneGfxPage->setObjectName( QStringLiteral( "SettingsSceneGraphicsPage" ) );
+	auto * sceneGfxLay = new QVBoxLayout( sceneGfxPage );
+	sceneGfxLay->setContentsMargins( 0, 0, 0, 0 );
+	sceneGfxLay->setSpacing( 0 );
+	content->addWidget( sceneGfxPage );
+	registerPage( this, tr( "Scene Graphics" ) );
+	connect( content, &QStackedWidget::currentChanged, this, [this, sceneGfxPage, sceneGfxLay]( int ) {
+		if ( content->currentWidget() != sceneGfxPage )
+			return;
+		if ( !sceneGfxPage->findChild<QWidget *>( QStringLiteral( "SceneWindow" ) ) ) {
+			auto * sw = new SceneWindow( this, [this]() { emit update3D(); }, nullptr, /*embedded=*/true );
+			sceneGfxLay->addWidget( sw );
+		}
+	} );
+
 	content->addWidget( new SettingsResources( this ) );
 	content->addWidget( new SettingsShortcuts( this ) );
 

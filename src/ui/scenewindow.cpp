@@ -428,7 +428,8 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 		// (NifSkope::wwPlaceHeadlessWindow)
 		setProperty( "wwOwnGeometry", true );
 	} else {
-		setFixedSize( 430, 600 );
+		setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Expanding );
+		setMinimumSize( 320, 240 );
 	}
 
 	setStyleSheet( QStringLiteral(
@@ -545,9 +546,11 @@ SceneWindow::SceneWindow( QWidget * mainWindow, std::function<void()> repaint, s
 	makeCheck( frameTimersBox, "frameTimers", PassTime::on() );
 	cardScene->addRow( tr( "Frame Timers" ), frameTimersBox, true );
 
-	/* ---- 2. Weather & Time (expanded) ---- */
+	/* ---- 2. Weather & Time (hidden: migrated out — Shading popover owns Weather & Time) ---- */
 	auto cardWeather = addCard( tr( "Weather & Time" ),
-		tr( "Active weather record, time of day, and plugin source" ), nullptr, true );
+		tr( "Active weather record, time of day, and plugin source" ), nullptr, false );
+	cards->pop_back();
+	cardWeather->frame->hide();
 
 	weatherBox = new QComboBox( tree );
 	weatherBox->setObjectName( QStringLiteral( "lookdevWeather" ) );

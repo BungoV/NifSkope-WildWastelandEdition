@@ -26728,40 +26728,64 @@ void NifSkope::initDockWidgets()
 			"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { width: 0px; height: 0px; border: none; background: none; } "
 			"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }" );
 
-		// --- Card 2: Flat & Split View ---
-		auto * flatLay = makeCard( tr( "Flat & Split View" ) );
-		auto * chanRow = new QHBoxLayout();
-		chanRow->setContentsMargins( 0, 0, 0, 0 );
-		chanRow->setSpacing( 6 );
-		// Wave 251A/252A: PBRMaterialEditorQt 1:1 QComboBox-styled searchable Channel dropdown (WwComboButton for exact 10px left-aligned text + thin V-chevron + seamless weld)
-		auto * btnChannel = new WwComboButton( pop );
-		btnChannel->setObjectName( QStringLiteral( "ChannelComboButton" ) );
-		btnChannel->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
-		btnChannel->setMinimumWidth( 0 );
-		btnChannel->setStyleSheet( kComboBtnQss );
-		// Wave 271: Use QFrame(Qt::Popup) instead of nested QMenu so opening Channel/Weather
-		// inside shadeMenu (QMenu) never triggers QMenu's parent-menu dismissal on the first click.
-		auto * chanMenu = new QFrame( btnChannel, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint );
-		chanMenu->setObjectName( QStringLiteral( "ChannelComboMenu" ) );
-		chanMenu->setProperty( "wwComboPopup", true );
-		chanMenu->setStyleSheet( QStringLiteral(
-			"QFrame#ChannelComboMenu { background: #1e2128; border: 1px solid #3c424f; border-top: none; border-bottom-left-radius: 3px; border-bottom-right-radius: 3px; }" ) );
-		auto * chanPopLay = new QVBoxLayout( chanMenu );
-		chanPopLay->setContentsMargins( 4, 4, 4, 4 );
-		chanPopLay->setSpacing( 2 );
-		auto * edtChanSearch = new QLineEdit( chanMenu );
-		edtChanSearch->setPlaceholderText( tr( "Search channels..." ) );
-		edtChanSearch->setClearButtonEnabled( true );
-		edtChanSearch->setStyleSheet( kComboSearchQss );
-		chanPopLay->addWidget( edtChanSearch );
-		auto * lstChannel = new QListWidget( chanMenu );
-		lstChannel->setFrameShape( QFrame::NoFrame );
-		lstChannel->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
-		lstChannel->setVerticalScrollMode( QAbstractItemView::ScrollPerPixel );
-		lstChannel->setMinimumWidth( 0 );
-		lstChannel->setFixedHeight( 260 );
-		lstChannel->setStyleSheet( kComboListQss );
-		chanPopLay->addWidget( lstChannel );
+		// Wave 277j: PBRM-Editor top-right viewport overlay ([A|B] [Real-Time v]) replacing Shading popover's Flat & Split View card
+		struct SplitOverlayButton final : public QToolButton
+		{
+			using QToolButton::QToolButton;
+		protected:
+			void paintEvent( QPaintEvent * ) override
+			{
+				QPainter p( this );
+				QStyleOptionToolButton opt;
+				initStyleOption( &opt );
+				opt.text.clear();
+				style()->drawComplexControl( QStyle::CC_ToolButton, &opt, &p, this );
+
+				const QFontMetrics fm( font() );
+				const QRect tightA = fm.tightBoundingRect( QLatin1String( "A" ) );
+				constexpr int gap = 3;
+				const int cx = width() / 2;
+
+				const QColor col = opt.palette.color( QPalette::ButtonText );
+				p.setPen( col );
+				p.drawText( QRect( 0, 0, cx - gap, height() ), Qt::AlignVCenter | Qt::AlignRight, QLatin1String( "A" ) );
+				p.drawText( QRect( cx + 1 + gap, 0, width() - ( cx + 1 + gap ), height() ), Qt::AlignVCenter | Qt::AlignLeft, QLatin1String( "B" ) );
+
+				const int baseY = ( height() + fm.ascent() - fm.descent() ) / 2;
+				const int yTop = baseY + tightA.top();
+				const int barH = tightA.height() + 2;
+				p.fillRect( cx, yTop - 1, 1, barH, col );
+			}
+		};
+
+		auto * vmOverlay = new QWidget( this, Qt::Tool | Qt::FramelessWindowHint );
+		vmOverlay->setObjectName( QStringLiteral( "ViewportViewModeOverlay" ) );
+		vmOverlay->setAttribute( Qt::WA_TranslucentBackground, true );
+		vmOverlay->setAttribute( Qt::WA_NoSystemBackground, true );
+		vmOverlay->setAttribute( Qt::WA_StyledBackground, false );
+		vmOverlay->setAttribute( Qt::WA_ShowWithoutActivating, true );
+		vmOverlay->setAutoFillBackground( false );
+		vmOverlay->setStyleSheet( QStringLiteral( "QWidget#ViewportViewModeOverlay { background: transparent; border: none; }" ) );
+		auto * vmRow = new QHBoxLayout( vmOverlay );
+		vmRow->setContentsMargins( 0, 0, 0, 0 );
+		vmRow->setSpacing( 6 );
+
+		auto * btnSplit = new SplitOverlayButton( vmOverlay );
+		btnSplit->setObjectName( QStringLiteral( "ViewportSplitButton" ) );
+		btnSplit->setCheckable( true );
+		btnSplit->setText( tr( "A|B" ) );
+		btnSplit->setFixedWidth( 38 );
+		btnSplit->setCursor( Qt::ArrowCursor );
+		btnSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
+		btnSplit->setToolTip( tr( "Toggle A | B split-screen comparison (drag the vertical divider in the viewport)." ) );
+		vmRow->addWidget( btnSplit, 0 );
+
+		auto * cmbViewMode = new QComboBox( vmOverlay );
+		cmbViewMode->setObjectName( QStringLiteral( "ViewportViewModeCombo" ) );
+		cmbViewMode->setCursor( Qt::ArrowCursor );
+		cmbViewMode->setMinimumWidth( 165 );
+		cmbViewMode->setMaxVisibleItems( 20 );
+		cmbViewMode->setToolTip( tr( "Viewport shading mode or flat inspection channel" ) );
 
 		struct FlatChanDef { int id; const char * label; };
 		static const FlatChanDef kFlatChans[] = {
@@ -26804,115 +26828,29 @@ void NifSkope::initDockWidgets()
 			{ 36, "Anisotropy" },
 			{ 37, "Glints / Retroreflection" },
 		};
-		auto flatChanLabel = []( int id ) -> QString {
-			for ( const FlatChanDef & d : kFlatChans )
-				if ( d.id == id ) return QObject::tr( d.label );
-			return QObject::tr( "Base Color / Diffuse" );
-		};
-		auto populateFlatChannels = [this, btnChannel, lstChannel, edtChanSearch, flatChanLabel]() {
-			const QString filter = edtChanSearch ? edtChanSearch->text().trimmed() : QString();
-			quint64 avail = ( 1ull << 0 ) | ( 1ull << 1 ) | ( 1ull << 19 ) | ( 1ull << 23 );
-			if ( ogl && ogl->getScene() ) {
-				Scene * sc = ogl->getScene();
-				for ( Shape * sh : sc->shapes ) {
-					if ( !sh || !sh->isVisible() ) continue;
-					if ( !sh->colors.isEmpty() )
-						avail |= ( 1ull << 8 ) | ( 1ull << 20 );
-					if ( auto * lp = sh->findProperty<BSShaderLightingProperty>() ) {
-						if ( lp->hasSF2( ShaderFlags::SLSF2_Tree_Anim ) )
-							avail |= ( 1ull << 21 ) | ( 1ull << 22 );
-						if ( lp->hasSF1( ShaderFlags::SLSF1_Own_Emit ) )
-							avail |= ( 1ull << 6 );
-						if ( lp->pbrmValid ) {
-							const PbrmMaterial * pm = &lp->pbrm;
-							const quint32 f = pm->features;
-							if ( f & PbrmMaterial::RmaosRoughness )      avail |= ( 1ull << 2 );
-							if ( f & PbrmMaterial::RmaosMetallic )       avail |= ( 1ull << 3 );
-							if ( f & PbrmMaterial::RmaosAo )             avail |= ( 1ull << 4 );
-							if ( f & PbrmMaterial::RmaosSpecularWeight ) avail |= ( 1ull << 5 );
-							if ( ( f & PbrmMaterial::EmissiveTexture ) || pm->emissiveIntensity > 0.0f ) avail |= ( 1ull << 6 );
-							if ( pm->hlodBentNormalInNormalBA )          avail |= ( 1ull << 7 );
-							if ( ( f & PbrmMaterial::OpacityTexture ) || pm->opacity < 0.999f ) avail |= ( 1ull << 9 );
-							if ( pm->hlodSkyVis.enabled || lp->hasSF1( ShaderFlags::SLSF1_Model_Space_Normals ) )
-								avail |= ( 1ull << 10 ) | ( 1ull << 17 );
-							if ( f & PbrmMaterial::SpecularColorTexture ) avail |= ( 1ull << 11 );
-							if ( f & PbrmMaterial::SpecularIorTexture )   avail |= ( 1ull << 12 );
-							if ( pm->diffuseRoughness > 0.001f )         avail |= ( 1ull << 13 );
-							if ( f & PbrmMaterial::NormalTexture )       avail |= ( 1ull << 14 );
-							if ( pm->heightInBlue )                      avail |= ( 1ull << 15 );
-							if ( pm->curvatureInAlpha )                  avail |= ( 1ull << 16 );
-							if ( pm->tintEnabled )                       avail |= ( 1ull << 18 );
-							if ( pm->subsurface.enabled || pm->thinWalled ) avail |= ( 1ull << 24 ) | ( 1ull << 25 );
-							if ( pm->alphaCarries.compare( QLatin1String( "Porosity" ), Qt::CaseInsensitive ) == 0 )
-								avail |= ( 1ull << 35 );
-							avail |= ( 1ull << 2 ) | ( 1ull << 3 ) | ( 1ull << 4 ) | ( 1ull << 5 );
-						} else {
-							avail |= ( 1ull << 2 ) | ( 1ull << 5 ) | ( 1ull << 9 ) | ( 1ull << 14 );
-						}
+		{
+			auto addHdr = [cmbViewMode]( const QString & title ) {
+				cmbViewMode->addItem( title, QVariant() );
+				if ( auto * model = qobject_cast<QStandardItemModel *>( cmbViewMode->model() ) ) {
+					if ( QStandardItem * item = model->item( cmbViewMode->count() - 1 ) ) {
+						item->setEnabled( false );
+						QFont f = item->font();
+						f.setBold( true );
+						f.setPointSizeF( std::max( 7.5, f.pointSizeF() - 1.0 ) );
+						item->setFont( f );
 					}
 				}
-			}
-			const int savedId = QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt();
-			btnChannel->setText( flatChanLabel( savedId ) );
-			btnChannel->setProperty( "wwChanId", savedId );
-			QSignalBlocker blk( lstChannel );
-			lstChannel->clear();
-			QListWidgetItem * selItem = nullptr;
-			// 1. Available channels first (enabled)
-			for ( const FlatChanDef & d : kFlatChans ) {
-				if ( ( avail & ( 1ull << d.id ) ) == 0 ) continue;
-				const QString lbl = QObject::tr( d.label );
-				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) ) continue;
-				auto * it = new QListWidgetItem( lbl, lstChannel );
-				it->setData( Qt::UserRole, d.id );
-				if ( d.id == savedId ) selItem = it;
-			}
-			// 2. Unavailable channels at bottom (disabled, greyed out, non-activable)
-			bool addedSep = false;
-			for ( const FlatChanDef & d : kFlatChans ) {
-				if ( ( avail & ( 1ull << d.id ) ) != 0 ) continue;
-				const QString lbl = QObject::tr( d.label );
-				if ( !filter.isEmpty() && !lbl.contains( filter, Qt::CaseInsensitive ) ) continue;
-				if ( !addedSep ) {
-					addedSep = true;
-					auto * sep = new QListWidgetItem( QObject::tr( "— Not in current scene —" ), lstChannel );
-					sep->setData( Qt::UserRole, -1 );
-					sep->setFlags( Qt::NoItemFlags );
-				}
-				auto * it = new QListWidgetItem( lbl, lstChannel );
-				it->setData( Qt::UserRole, d.id );
-				it->setFlags( Qt::NoItemFlags );
-			}
-			if ( selItem )
-				lstChannel->setCurrentItem( selItem );
-		};
-		populateFlatChannels();
-		connect( shadeMenu, &QMenu::aboutToShow, btnChannel, populateFlatChannels );
-		connect( btnChannel, &QPushButton::clicked, btnChannel, [btnChannel, chanMenu, edtChanSearch, populateFlatChannels]() {
-			if ( chanMenu->isVisible() ) {
-				chanMenu->hide();
-				return;
-			}
-			const int popW = btnChannel->width() > 60 ? btnChannel->width() : 200;
-			chanMenu->setFixedWidth( popW );
-			if ( edtChanSearch ) {
-				edtChanSearch->clear();
-			}
-			populateFlatChannels();
-			chanMenu->move( btnChannel->mapToGlobal( QPoint( 0, btnChannel->height() - 1 ) ) );
-			chanMenu->show();
-			if ( edtChanSearch )
-				edtChanSearch->setFocus();
-		} );
-		connect( edtChanSearch, &QLineEdit::textChanged, lstChannel, populateFlatChannels );
-		chanRow->addWidget( makeFormLabel( tr( "Channel" ) ), 0 );
-		chanRow->addWidget( btnChannel, 1 );
-		flatLay->addLayout( chanRow );
-
-		auto * chkSplit = new QCheckBox( tr( "A|B Split View" ), pop );
-		chkSplit->setChecked( QSettings().value( QStringLiteral( "GLView/Shading/SplitView" ), false ).toBool() );
-		chkSplit->setToolTip( tr( "Show Flat channel on one side and Real-Time / Path Traced on the other via draggable vertical divider." ) );
-		flatLay->addWidget( chkSplit );
+			};
+			addHdr( tr( "SHADING" ) );
+			cmbViewMode->addItem( tr( "Real-Time" ), QStringLiteral( "mode:1" ) );
+			cmbViewMode->addItem( tr( "Path Traced" ), QStringLiteral( "mode:2" ) );
+			addHdr( tr( "CHANNELS" ) );
+			for ( const FlatChanDef & d : kFlatChans )
+				cmbViewMode->addItem( QObject::tr( d.label ), d.id );
+		}
+		vmRow->addWidget( cmbViewMode, 0 );
+		vmOverlay->adjustSize();
+		this->setProperty( "wwViewModeOverlay", QVariant::fromValue<QObject *>( vmOverlay ) );
 
 		// --- Card 3: Real-Time Graphics ---
 		auto * rtLay = makeCard( tr( "Real-Time Graphics" ) );
@@ -27641,7 +27579,21 @@ void NifSkope::initDockWidgets()
 			}
 		};
 
-		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp]( int m ) {
+		auto syncViewModeCombo = [cmbViewMode]( int m, int chanId ) {
+			if ( !cmbViewMode ) return;
+			QSignalBlocker blk( cmbViewMode );
+			int target = -1;
+			if ( m == 1 )
+				target = cmbViewMode->findData( QStringLiteral( "mode:1" ) );
+			else if ( m == 2 )
+				target = cmbViewMode->findData( QStringLiteral( "mode:2" ) );
+			else
+				target = cmbViewMode->findData( chanId );
+			if ( target >= 0 )
+				cmbViewMode->setCurrentIndex( target );
+		};
+
+		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp, syncViewModeCombo]( int m ) {
 			m = std::clamp( m, 0, 2 );
 			if ( m < modeBtns.size() ) {
 				QSignalBlocker b( modeBtns.at( m ) );
@@ -27656,22 +27608,33 @@ void NifSkope::initDockWidgets()
 			shadeButton->setIcon( tlMakeIcon( modeIcons.at( m ), icoColHdr ) );
 			shadeButton->setToolTip( tr( "Viewport shading: %1\n%2" ).arg( modeLabels.at( m ), modeTips.at( m ) ) );
 			pushProp( "wwShadingMode", m, QStringLiteral( "GLView/Shading/Mode" ) );
+			syncViewModeCombo( m, QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );
 		};
 
 		connect( modeGrp, &QButtonGroup::idClicked, this, [applyShadingMode]( int id ) {
 			applyShadingMode( id );
 		} );
-		connect( lstChannel, &QListWidget::itemClicked, this, [btnChannel, chanMenu, pushProp]( QListWidgetItem * it ) {
-			if ( !it || !( it->flags() & Qt::ItemIsEnabled ) ) return;
-			const int chanId = it->data( Qt::UserRole ).toInt();
+		connect( cmbViewMode, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [cmbViewMode, pushProp, applyShadingMode]( int idx ) {
+			const QVariant v = cmbViewMode->itemData( idx );
+			if ( !v.isValid() ) return;
+			if ( v.typeId() == QMetaType::QString ) {
+				const QString s = v.toString();
+				if ( s == QLatin1String( "mode:1" ) ) {
+					applyShadingMode( 1 );
+					return;
+				}
+				if ( s == QLatin1String( "mode:2" ) ) {
+					applyShadingMode( 2 );
+					return;
+				}
+			}
+			const int chanId = v.toInt();
 			if ( chanId >= 0 ) {
-				btnChannel->setText( it->text() );
-				btnChannel->setProperty( "wwChanId", chanId );
 				pushProp( "wwFlatChannel", chanId, QStringLiteral( "GLView/Shading/FlatChannel" ) );
-				if ( chanMenu ) chanMenu->close();
+				applyShadingMode( 0 );
 			}
 		} );
-		connect( chkSplit, &QCheckBox::toggled, this, [pushProp]( bool on ) {
+		connect( btnSplit, &QToolButton::toggled, this, [pushProp]( bool on ) {
 			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
 		} );
 		connect( sldHour, &QSlider::valueChanged, this, [lblHour, pushProp]( int v ) {
@@ -27712,9 +27675,9 @@ void NifSkope::initDockWidgets()
 			QSettings s;
 			if ( ogl ) {
 				setProperty( "wwGlViewObj", QVariant::fromValue<QObject *>( ogl ) );
-				const int initChan = btnChannel->property( "wwChanId" ).toInt();
+				const int initChan = s.value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt();
 				ogl->setProperty( "wwFlatChannel", initChan >= 0 ? initChan : 0 );
-				ogl->setProperty( "wwSplitView", chkSplit->isChecked() );
+				ogl->setProperty( "wwSplitView", btnSplit->isChecked() );
 				ogl->setProperty( "wwEnvPath", s.value( QStringLiteral( "GLView/Shading/EnvPath" ) ).toString() );
 				ogl->setProperty( "wwPhysicalSky", s.value( QStringLiteral( "GLView/Shading/PhysicalSky" ), false ).toBool() );
 				syncEnvVisibility();
@@ -27770,40 +27733,139 @@ void NifSkope::initDockWidgets()
 			wwStartupMark( "docks: shade menu" );
 
 			auto sceneWin = std::make_shared< QPointer<SceneWindow> >();
-			auto sceneHost = new QWidget( sceneMenu );
-			sceneHost->setObjectName( QStringLiteral( "ScenePopover" ) );
-			auto * sceneHostLay = new QVBoxLayout( sceneHost );
-			sceneHostLay->setContentsMargins( 0, 0, 0, 0 );
-			sceneHostLay->setSpacing( 0 );
-			auto * sceneAct = new QWidgetAction( sceneMenu );
-			sceneAct->setDefaultWidget( sceneHost );
-			sceneMenu->addAction( sceneAct );
-
-			auto makeScene = [this, aScene, sceneWin, sceneHostLay]() -> QWidget * {
-				if ( !*sceneWin ) {
-					QElapsedTimer t;
-					t.start();
-					*sceneWin = new SceneWindow( this,
-						[this]() {
-							if ( ogl )
-								ogl->update();
-						},
-						[aScene]( bool shown ) {
-							const QSignalBlocker block( aScene );
-							aScene->setChecked( shown );
-						},
-						/*embedded=*/true );
-					sceneHostLay->addWidget( *sceneWin );
-					std::fprintf( stderr, "scene popover: built %lld ms (%s)\n", (long long) t.elapsed(),
-						wwStartupEager() ? "at start, WW_STARTUP_EAGER=1" : "on first show" );
+			auto makeScene = [this, aScene, sceneWin]() -> QWidget * {
+				if ( !*sceneWin && options ) {
+					if ( auto * gfxPage = options->findChild<QWidget *>( QStringLiteral( "SettingsSceneGraphicsPage" ) ) ) {
+						if ( auto * existing = gfxPage->findChild<QWidget *>( QStringLiteral( "SceneWindow" ) ) ) {
+							*sceneWin = static_cast<SceneWindow *>( existing );
+						} else if ( auto * lay = gfxPage->layout() ) {
+							QElapsedTimer t;
+							t.start();
+							*sceneWin = new SceneWindow( options,
+								[this]() {
+									if ( ogl )
+										ogl->update();
+								},
+								[aScene]( bool shown ) {
+									const QSignalBlocker block( aScene );
+									aScene->setChecked( shown );
+								},
+								/*embedded=*/true );
+							lay->addWidget( *sceneWin );
+							std::fprintf( stderr, "scene settings: built %lld ms (%s)\n", (long long) t.elapsed(),
+								wwStartupEager() ? "at start, WW_STARTUP_EAGER=1" : "on first show" );
+						}
+					}
 				}
 				return sceneWin->data();
 			};
 			wwSceneWindowSetMaker( this, makeScene );
-			connect( sceneMenu, &QMenu::aboutToShow, this, [makeScene, sceneHost, sceneMenu]() {
+
+			// Wave 277k: Compact #Card quick-toggle popover on the lightbulb button; full controls live in Settings > Scene Graphics
+			auto * sceneQuick = new QWidget( sceneMenu );
+			sceneQuick->setObjectName( QStringLiteral( "ScenePopover" ) );
+			sceneQuick->setFixedWidth( 248 );
+			auto * sqOuter = new QVBoxLayout( sceneQuick );
+			sqOuter->setContentsMargins( 6, 6, 6, 6 );
+			sqOuter->setSpacing( 6 );
+
+			auto * sqCard = new QFrame( sceneQuick );
+			sqCard->setObjectName( QStringLiteral( "Card" ) );
+			auto * sqLay = new QVBoxLayout( sqCard );
+			sqLay->setContentsMargins( 6, 6, 6, 6 );
+			sqLay->setSpacing( 5 );
+			auto * sqHdr = new QLabel( tr( "Graphics" ), sqCard );
+			sqHdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+			sqLay->addWidget( sqHdr );
+
+			auto * sqModeRow = new QHBoxLayout();
+			sqModeRow->setContentsMargins( 0, 0, 0, 0 );
+			sqModeRow->setSpacing( 8 );
+			auto * sqModeLbl = new QLabel( tr( "Lighting" ), sqCard );
+			auto * sqModeBox = new QComboBox( sqCard );
+			sqModeBox->addItems( { tr( "Lookdev" ), tr( "Interior" ), tr( "Neutral" ) } );
+			sqModeRow->addWidget( sqModeLbl, 0 );
+			sqModeRow->addWidget( sqModeBox, 1 );
+			sqLay->addLayout( sqModeRow );
+
+			struct QuickToggleDef {
+				QCheckBox * box = nullptr;
+				std::function<QCheckBox *( SceneWindow * )> target;
+			};
+			auto quickToggles = std::make_shared<QVector<QuickToggleDef>>();
+			auto addQuickToggle = [&]( const QString & label, std::function<QCheckBox *( SceneWindow * )> target ) {
+				auto * cb = new QCheckBox( label, sqCard );
+				sqLay->addWidget( cb );
+				quickToggles->push_back( { cb, target } );
+				connect( cb, &QCheckBox::toggled, this, [makeScene, target]( bool on ) {
+					if ( auto * sw = static_cast<SceneWindow *>( makeScene() ) ) {
+						if ( QCheckBox * dst = target( sw ) ) {
+							if ( dst->isChecked() != on )
+								dst->setChecked( on );
+						}
+					}
+				} );
+			};
+			addQuickToggle( tr( "Physical Sky" ), []( SceneWindow * sw ) { return sw->skyBox; } );
+			addQuickToggle( tr( "Volumetric Clouds" ), []( SceneWindow * sw ) { return sw->cloudsBox; } );
+			addQuickToggle( tr( "Shadows" ), []( SceneWindow * sw ) { return sw->shadowsBox; } );
+			addQuickToggle( tr( "Ambient Occlusion" ), []( SceneWindow * sw ) { return sw->aoBox; } );
+			addQuickToggle( tr( "Global Illumination (SSGI)" ), []( SceneWindow * sw ) { return sw->ssgiBox; } );
+			addQuickToggle( tr( "Ray-Traced GI (RTXGI)" ), []( SceneWindow * sw ) { return sw->rtxgiBox; } );
+			addQuickToggle( tr( "Volumetric Fog & Air" ), []( SceneWindow * sw ) { return sw->volAirBox; } );
+			addQuickToggle( tr( "Bloom & Glare" ), []( SceneWindow * sw ) { return sw->bloomEnableBox; } );
+			addQuickToggle( tr( "Temporal Anti-Aliasing (TAA)" ), []( SceneWindow * sw ) { return sw->taaBox; } );
+
+			connect( sqModeBox, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [makeScene]( int idx ) {
+				if ( auto * sw = static_cast<SceneWindow *>( makeScene() ) ) {
+					if ( sw->modeBox && idx >= 0 && idx < sw->modeBox->count() && sw->modeBox->currentIndex() != idx )
+						sw->modeBox->setCurrentIndex( idx );
+				}
+			} );
+
+			sqOuter->addWidget( sqCard );
+
+			auto * btnAllGfx = new QPushButton( tr( "Graphics Settings..." ), sceneQuick );
+			btnAllGfx->setToolTip( tr( "Open full Scene Graphics settings in Settings dialog" ) );
+			connect( btnAllGfx, &QPushButton::clicked, this, [this, sceneMenu, makeScene]() {
+				if ( sceneMenu ) sceneMenu->close();
 				makeScene();
-				if ( sceneHost )
-					sceneHost->adjustSize();
+				if ( options ) {
+					if ( auto * cat = options->findChild<QListWidget *>( QStringLiteral( "categoryList" ) ) ) {
+						for ( int i = 0; i < cat->count(); ++i ) {
+							if ( cat->item( i )->text().contains( QLatin1String( "Scene Graphics" ), Qt::CaseInsensitive ) ) {
+								cat->setCurrentRow( i );
+								break;
+							}
+						}
+					}
+					options->show();
+					options->raise();
+					options->activateWindow();
+				}
+			} );
+			sqOuter->addWidget( btnAllGfx );
+
+			auto * sceneAct = new QWidgetAction( sceneMenu );
+			sceneAct->setDefaultWidget( sceneQuick );
+			sceneMenu->addAction( sceneAct );
+
+			connect( sceneMenu, &QMenu::aboutToShow, this, [makeScene, sqModeBox, quickToggles, sceneQuick, sceneMenu]() {
+				if ( auto * sw = static_cast<SceneWindow *>( makeScene() ) ) {
+					if ( sw->modeBox ) {
+						QSignalBlocker b( sqModeBox );
+						sqModeBox->setCurrentIndex( std::clamp( sw->modeBox->currentIndex(), 0, sqModeBox->count() - 1 ) );
+					}
+					for ( const QuickToggleDef & q : *quickToggles ) {
+						if ( QCheckBox * dst = q.target( sw ) ) {
+							QSignalBlocker b( q.box );
+							q.box->setChecked( dst->isChecked() );
+							q.box->setEnabled( dst->isEnabled() );
+						}
+					}
+				}
+				if ( sceneQuick )
+					sceneQuick->adjustSize();
 				if ( sceneMenu )
 					sceneMenu->adjustSize();
 			} );
@@ -31868,6 +31930,10 @@ void NifSkope::restoreUi()
 					if ( !win->isVisible() || win->isMinimized() || !view->isVisible() || view->width() < 60 || view->height() < 40 ) {
 						if ( bar->isVisible() )
 							bar->hide();
+						if ( auto * vmOvl = qobject_cast<QWidget *>( win->property( "wwViewModeOverlay" ).value<QObject *>() ) ) {
+							if ( vmOvl->isVisible() )
+								vmOvl->hide();
+						}
 						return;
 					}
 					const int inset = 6;
@@ -32050,6 +32116,18 @@ void NifSkope::restoreUi()
 #endif
 					if ( !bar->isVisible() )
 						bar->show();
+					if ( auto * vmOvl = qobject_cast<QWidget *>( win->property( "wwViewModeOverlay" ).value<QObject *>() ) ) {
+						vmOvl->adjustSize();
+						const bool hasGizmo = win->ogl && win->ogl->getScene() && win->ogl->getScene()->hasOption( Scene::ShowAxes );
+						const int rightInset = hasGizmo ? 114 : 10;
+						const int vmW = vmOvl->width();
+						const int vmH = vmOvl->height();
+						const int lx = std::max( 10, view->width() - rightInset - vmW );
+						const QPoint vmTL = view->mapToGlobal( QPoint( lx, 10 ) );
+						vmOvl->setGeometry( vmTL.x(), vmTL.y(), vmW, vmH );
+						if ( !vmOvl->isVisible() )
+							vmOvl->show();
+					}
 				}
 				bool eventFilter( QObject * obj, QEvent * ev ) override {
 					if ( obj == bar && ev->type() == QEvent::Paint && bar ) {
@@ -32057,6 +32135,18 @@ void NifSkope::restoreUi()
 						p.setCompositionMode( QPainter::CompositionMode_Source );
 						p.fillRect( bar->rect(), Qt::transparent );
 						return true;
+					}
+					if ( win ) {
+						if ( auto * vmOvl = qobject_cast<QWidget *>( win->property( "wwViewModeOverlay" ).value<QObject *>() ) ) {
+							if ( obj == vmOvl && ev->type() == QEvent::Paint ) {
+								QPainter p( vmOvl );
+								p.setCompositionMode( QPainter::CompositionMode_Source );
+								p.fillRect( vmOvl->rect(), Qt::transparent );
+								return true;
+							}
+							if ( obj == vmOvl )
+								return QObject::eventFilter( obj, ev );
+						}
 					}
 					if ( obj == bar )
 						return QObject::eventFilter( obj, ev );
@@ -32077,6 +32167,8 @@ void NifSkope::restoreUi()
 			};
 			auto * syncObj = new ViewportOverlaySync( this, graphicsView, viewportHeader );
 			viewportHeader->installEventFilter( syncObj );
+			if ( auto * vmOvl = qobject_cast<QWidget *>( this->property( "wwViewModeOverlay" ).value<QObject *>() ) )
+				vmOvl->installEventFilter( syncObj );
 			this->installEventFilter( syncObj );
 			if ( graphicsView )
 				graphicsView->installEventFilter( syncObj );
