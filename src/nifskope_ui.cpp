@@ -26649,7 +26649,7 @@ void NifSkope::initDockWidgets()
 			if ( ogl ) {
 				ogl->updateSettings();
 				ogl->getScene()->clear();
-				ogl->setNif( nif );
+				ogl->modelChanged();
 				ogl->update();
 			}
 		} );
