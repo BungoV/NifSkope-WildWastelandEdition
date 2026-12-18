@@ -21,6 +21,7 @@ public:
     ~ProximityScrollBarController() override;
 
     static void install(QApplication* app);
+    static void wrapApplicationStyle(QApplication* app);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

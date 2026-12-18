@@ -67,7 +67,7 @@ ProximityScrollBarController::ProximityScrollBarController(QApplication* app)
     m_timer.setInterval(16);
     connect(&m_timer, &QTimer::timeout, this, &ProximityScrollBarController::tick);
     if (app) {
-        app->setStyle(new AbsoluteSliderStyle(app->style()));
+        wrapApplicationStyle(app);
         app->installEventFilter(this);
     }
 }
@@ -84,6 +84,16 @@ void ProximityScrollBarController::install(QApplication* app)
         return;
     if (!s_instance)
         new ProximityScrollBarController(app);
+}
+
+void ProximityScrollBarController::wrapApplicationStyle(QApplication* app)
+{
+    if (!app)
+        return;
+    QStyle* cur = app->style();
+    if (!cur || dynamic_cast<AbsoluteSliderStyle*>(cur))
+        return;
+    app->setStyle(new AbsoluteSliderStyle(cur));
 }
 
 bool ProximityScrollBarController::eventFilter(QObject* watched, QEvent* event)

@@ -32,6 +32,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ***** END LICENCE BLOCK *****/
 
 #include "ui/widgets/wwdropdown.h"
+#include "ui/proximityscrollbar.h"
 #include <QColorDialog>
 #include "gamemanager.h"
 #include "wwswitch.h"	// the WW_* switch store
@@ -3228,6 +3229,7 @@ static void wwCardBatchNext()
 		// every window starts from the process-start look, as each per-base launch's one window did
 		QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
 		QApplication::setStyle( QStyleFactory::create( b.style ) );
+		ProximityScrollBarController::wrapApplicationStyle( qApp );
 		qApp->setStyleSheet( b.sheet );
 		QApplication::setPalette( b.palette );
 		QApplication::setFont( b.font );
@@ -25925,27 +25927,30 @@ void NifSkope::initDockWidgets()
 			a->setIcon( wwGreyscaleIcon( a->icon() ) );
 		}
 
-		// Wave 277: Blender-style Overlays popover (clean muted section headings + checkboxes, no colorful icons)
-		QMenu * ovlPopMenu = new QMenu( btn );
+		// Wave 277: PBRM-Editor #Card Overlays popover (matches Shading popover color, cards & seamless weld)
+		QMenu * ovlPopMenu = new PersistentActionMenu( btn );
 		ovlPopMenu->setObjectName( QStringLiteral( "ViewportOverlaysPopoverMenu" ) );
-		ovlPopMenu->setStyleSheet( QStringLiteral(
-			"QMenu#ViewportOverlaysPopoverMenu { background: #1e2024; border: 1px solid #3c4048; border-radius: 6px; padding: 2px; }" ) );
 		auto * ovlPop = new QWidget( ovlPopMenu );
 		ovlPop->setObjectName( QStringLiteral( "ViewportOverlaysPopover" ) );
-		ovlPop->setMinimumWidth( 236 );
+		ovlPop->setMinimumWidth( 256 );
 		auto * ovlLay = new QVBoxLayout( ovlPop );
-		ovlLay->setContentsMargins( 10, 8, 10, 8 );
-		ovlLay->setSpacing( 4 );
+		ovlLay->setContentsMargins( 6, 6, 6, 6 );
+		ovlLay->setSpacing( 6 );
 
-		auto addOvlHeader = [&]( const QString & title, bool topGap ) {
-			if ( topGap )
-				ovlLay->addSpacing( 6 );
-			auto * lbl = new QLabel( title, ovlPop );
-			lbl->setStyleSheet( QStringLiteral( "color: #8f95a0; font-size: 8.5pt; font-weight: 500; padding-bottom: 2px;" ) );
-			ovlLay->addWidget( lbl );
+		auto makeOvlCard = [ovlPop, ovlLay]( const QString & title ) -> QVBoxLayout * {
+			auto * card = new QFrame( ovlPop );
+			card->setObjectName( QStringLiteral( "Card" ) );
+			auto * cl = new QVBoxLayout( card );
+			cl->setContentsMargins( 6, 6, 6, 6 );
+			cl->setSpacing( 5 );
+			auto * hdr = new QLabel( title, card );
+			hdr->setObjectName( QStringLiteral( "GroupTitle" ) );
+			cl->addWidget( hdr );
+			ovlLay->addWidget( card );
+			return cl;
 		};
 		QVector<QPair<QCheckBox *, QAction *>> ovlChecks;
-		auto addOvlCheck = [&]( QAction * act, const QString & labelOverride = QString() ) -> QCheckBox * {
+		auto addOvlCheck = [&]( QVBoxLayout * targetLay, QAction * act, const QString & labelOverride = QString() ) -> QCheckBox * {
 			if ( !act ) return nullptr;
 			auto * cb = new QCheckBox( labelOverride.isEmpty() ? act->text() : labelOverride, ovlPop );
 			cb->setChecked( act->isChecked() );
@@ -25955,30 +25960,30 @@ void NifSkope::initDockWidgets()
 				if ( act->isChecked() != on )
 					act->setChecked( on );
 			} );
-			ovlLay->addWidget( cb );
+			targetLay->addWidget( cb );
 			ovlChecks.append( { cb, act } );
 			return cb;
 		};
 
-		addOvlHeader( tr( "Viewport Overlays" ), false );
-		addOvlCheck( ui->aShowAxes, tr( "Axes" ) );
-		addOvlCheck( ui->aShowNodes, tr( "Nodes" ) );
-		addOvlCheck( ui->aShowCollision, tr( "Collision" ) );
-		addOvlCheck( ui->aShowConstraints, tr( "Constraints" ) );
-		addOvlCheck( ui->aShowMarkers, tr( "Markers" ) );
-		addOvlCheck( ui->aShowHidden, tr( "Hidden Geometry" ) );
-		addOvlCheck( ui->aDoSkinning, tr( "Skinning" ) );
+		auto * ovlMainLay = makeOvlCard( tr( "Viewport Overlays" ) );
+		addOvlCheck( ovlMainLay, ui->aShowAxes, tr( "Axes" ) );
+		addOvlCheck( ovlMainLay, ui->aShowNodes, tr( "Nodes" ) );
+		addOvlCheck( ovlMainLay, ui->aShowCollision, tr( "Collision" ) );
+		addOvlCheck( ovlMainLay, ui->aShowConstraints, tr( "Constraints" ) );
+		addOvlCheck( ovlMainLay, ui->aShowMarkers, tr( "Markers" ) );
+		addOvlCheck( ovlMainLay, ui->aShowHidden, tr( "Hidden Geometry" ) );
+		addOvlCheck( ovlMainLay, ui->aDoSkinning, tr( "Skinning" ) );
 
-		addOvlHeader( tr( "Guides & Gizmos" ), true );
-		addOvlCheck( aShowCursor, tr( "3D Cursor" ) );
-		addOvlCheck( aGizmoHandles, tr( "Transform Gizmo" ) );
-		addOvlCheck( aOrigins, tr( "Origins" ) );
-		addOvlCheck( aCrosshair, tr( "Crosshair" ) );
-		addOvlCheck( aBillboard, tr( "Billboards Face Camera" ) );
-		addOvlCheck( aOrbitSel, tr( "Orbit Around Selection" ) );
+		auto * ovlGuideLay = makeOvlCard( tr( "Guides & Gizmos" ) );
+		addOvlCheck( ovlGuideLay, aShowCursor, tr( "3D Cursor" ) );
+		addOvlCheck( ovlGuideLay, aGizmoHandles, tr( "Transform Gizmo" ) );
+		addOvlCheck( ovlGuideLay, aOrigins, tr( "Origins" ) );
+		addOvlCheck( ovlGuideLay, aCrosshair, tr( "Crosshair" ) );
+		addOvlCheck( ovlGuideLay, aBillboard, tr( "Billboards Face Camera" ) );
+		addOvlCheck( ovlGuideLay, aOrbitSel, tr( "Orbit Around Selection" ) );
 
-		addOvlHeader( tr( "Skeleton" ), true );
-		addOvlCheck( aShowSkeleton, tr( "Show Skeleton" ) );
+		auto * ovlSkelLay = makeOvlCard( tr( "Skeleton" ) );
+		addOvlCheck( ovlSkelLay, aShowSkeleton, tr( "Show Skeleton" ) );
 		auto * skelRow = new QHBoxLayout();
 		skelRow->setContentsMargins( 0, 0, 0, 0 );
 		skelRow->setSpacing( 6 );
@@ -25991,7 +25996,7 @@ void NifSkope::initDockWidgets()
 				ogl->setArmatureDisplay( idx );
 		} );
 		skelRow->addWidget( cmbBoneDisp, 1 );
-		ovlLay->addLayout( skelRow );
+		ovlSkelLay->addLayout( skelRow );
 		auto * skelFlagsRow = new QHBoxLayout();
 		skelFlagsRow->setContentsMargins( 0, 0, 0, 0 );
 		skelFlagsRow->setSpacing( 10 );
@@ -26012,9 +26017,9 @@ void NifSkope::initDockWidgets()
 		skelFlagsRow->addWidget( cbBoneXray );
 		skelFlagsRow->addWidget( cbBoneNames );
 		skelFlagsRow->addStretch( 1 );
-		ovlLay->addLayout( skelFlagsRow );
+		ovlSkelLay->addLayout( skelFlagsRow );
 
-		addOvlHeader( tr( "Collision" ), true );
+		auto * ovlColLay = makeOvlCard( tr( "Collision" ) );
 		auto * colForm = new QFormLayout();
 		colForm->setContentsMargins( 0, 0, 0, 0 );
 		colForm->setHorizontalSpacing( 8 );
@@ -26037,7 +26042,7 @@ void NifSkope::initDockWidgets()
 			if ( ogl ) ogl->update();
 		} );
 		colForm->addRow( tr( "Labels" ), cmbColLbl );
-		ovlLay->addLayout( colForm );
+		ovlColLay->addLayout( colForm );
 		auto * colFlagsRow = new QHBoxLayout();
 		colFlagsRow->setContentsMargins( 0, 0, 0, 0 );
 		colFlagsRow->setSpacing( 10 );
@@ -26058,7 +26063,7 @@ void NifSkope::initDockWidgets()
 		colFlagsRow->addWidget( cbColSolid );
 		colFlagsRow->addWidget( cbColXray );
 		colFlagsRow->addStretch( 1 );
-		ovlLay->addLayout( colFlagsRow );
+		ovlColLay->addLayout( colFlagsRow );
 		auto * cbColOnly = new QCheckBox( tr( "Collision Only" ), ovlPop );
 		cbColOnly->setChecked( QSettings().value( QStringLiteral( "CollisionManager/CollisionOnly" ), false ).toBool() );
 		cbColOnly->setToolTip( tr( "Hide render geometry and show only collision" ) );
@@ -26067,17 +26072,17 @@ void NifSkope::initDockWidgets()
 			Scene::refreshCollisionOnlySetting();
 			if ( ogl ) ogl->update();
 		} );
-		ovlLay->addWidget( cbColOnly );
+		ovlColLay->addWidget( cbColOnly );
 
-		addOvlHeader( tr( "View" ), true );
-		addOvlCheck( aCleanView, tr( "Clean View (Alt+Shift+Z)" ) );
+		auto * ovlViewLay = makeOvlCard( tr( "View" ) );
+		addOvlCheck( ovlViewLay, aCleanView, tr( "Clean View (Alt+Shift+Z)" ) );
 		auto * btnSolo = new QPushButton( tr( "Solo Selected (Alt+Q)" ), ovlPop );
 		connect( btnSolo, &QPushButton::clicked, ovlPopMenu, [aSolo, ovlPopMenu]() {
 			if ( aSolo )
 				aSolo->trigger();
 			ovlPopMenu->close();
 		} );
-		ovlLay->addWidget( btnSolo );
+		ovlViewLay->addWidget( btnSolo );
 
 		connect( ovlPopMenu, &QMenu::aboutToShow, ovlPop, [ovlChecks, cmbBoneDisp, cbBoneXray, cbBoneNames,
 			cmbColBy, cmbColLbl, cbColSolid, cbColXray, cbColOnly]() {
@@ -32578,6 +32583,7 @@ void NifSkope::loadTheme()
 			}
 			if ( theme != ThemeDark && theme != ThemeLight ) {
 				QApplication::setStyle( QStyleFactory::create( a.at( i )->text() ) );
+				ProximityScrollBarController::wrapApplicationStyle( qApp );
 				qApp->setStyleSheet("");
 				qApp->setPalette( style()->standardPalette() );
 				return;
@@ -32587,6 +32593,7 @@ void NifSkope::loadTheme()
 	case ThemeDark:
 	case ThemeLight:
 		QApplication::setStyle( QStyleFactory::create( "Fusion" ) );
+		ProximityScrollBarController::wrapApplicationStyle( qApp );
 		break;
 	}
 

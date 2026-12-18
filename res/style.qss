@@ -515,6 +515,7 @@ QComboBox {
     padding: 0px 24px 0px 10px;
     color: ${text};
     selection-background-color: ${toggle};
+    combobox-popup: 0;
     outline: none;
 }
 QComboBox:hover { background: ${bgComboHover}; border-color: ${borderHover}; }
