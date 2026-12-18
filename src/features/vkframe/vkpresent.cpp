@@ -8981,9 +8981,9 @@ bool fxWaitSlot( int kind, const char * site, std::string & why )
 			return false;
 		F.pendingRing[next] = false;
 	}
-	// Wave 278P: kind 0 (volSky) and kind 1 (clouds) now use 4-slot FxProg UBO/set rings and per-slot
-	// framebuffers, so they never need to wait on the previous frame's same-kind GPU fence!
-	if ( kind >= 2 && kind < 32 ) {
+	// Wave 278P/Q: kind 0 (volSky), kind 1 (clouds), and kind 7 (cloudfront) use 4-slot UBO/set rings
+	// and per-slot framebuffers, so they never need to wait on the previous frame's same-kind GPU fence!
+	if ( kind >= 2 && kind != 7 && kind < 32 ) {
 		const int ks = F.kindSlot[kind];
 		if ( ks >= 0 && ks < Fx::kFxRing && F.pendingRing[ks] ) {
 			if ( !fenceDone( F.fenceRing[ks], true, site, why ) )

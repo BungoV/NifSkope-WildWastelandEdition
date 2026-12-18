@@ -11,19 +11,24 @@ constexpr int kCfBindings = 7;  // b31; t64..t66; s128..s130 (vkframe_spirv.sh f
 
 struct CloudFront
 {
+	static constexpr int kCfRing = 4;
 	bool made = false, broken = false;
 	std::string brokenWhy;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
 	VkDescriptorSet set = VK_NULL_HANDLE;
+	VkDescriptorSet setRing[kCfRing] = {};
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkShaderModule ps = VK_NULL_HANDLE;
-	VkBuffer ubo = VK_NULL_HANDLE;  // b31 at kFxLooseAt
+	VkBuffer ubo = VK_NULL_HANDLE;  // b31 at kFxLooseAt (4-slot ring)
 	VkDeviceMemory uboMem = VK_NULL_HANDLE;
 	std::uint8_t * uboPtr = nullptr;
+	VkDeviceSize uboStride = 0;
+	int ringIdx = 0;
 	VkRenderPass pass = VK_NULL_HANDLE;
 	VkPipeline pipe[4] = {};  // [red & 3]: 0 GL's state; 1 stencil off; 2 no blend; 3 both (gates only)
 	VkFramebuffer fb = VK_NULL_HANDLE;
+	VkFramebuffer fbRing[Fx::kFxRing] = {};
 	int samples = 0, pipelines = 0;
 	double buildMs = 0.0;
 	// this run's job (the drawing thread writes it before the hand, the worker records it)
@@ -55,9 +60,11 @@ bool cfStatic( std::string & why )
 	VkDescriptorSetLayoutCreateInfo lci { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	lci.bindingCount = kCfBindings;
 	lci.pBindings = b;
-	VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 3 } };
+	VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, CloudFront::kCfRing },
+		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3u * CloudFront::kCfRing },
+		{ VK_DESCRIPTOR_TYPE_SAMPLER, 3u * CloudFront::kCfRing } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = 1;
+	pci.maxSets = CloudFront::kCfRing;
 	pci.poolSizeCount = 3;
 	pci.pPoolSizes = ps;
 	if ( v.vkCreateDescriptorSetLayout( v.dev, &lci, nullptr, &D.dsl ) != VK_SUCCESS
@@ -65,24 +72,29 @@ bool cfStatic( std::string & why )
 		why = "the clouds-in-front descriptor set layout / pool failed";
 		return false;
 	}
+	VkDescriptorSetLayout dsls[CloudFront::kCfRing];
+	for ( int r = 0; r < CloudFront::kCfRing; r++ )
+		dsls[r] = D.dsl;
 	VkDescriptorSetAllocateInfo dai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	dai.descriptorPool = D.dpool;
-	dai.descriptorSetCount = 1;
-	dai.pSetLayouts = &D.dsl;
+	dai.descriptorSetCount = CloudFront::kCfRing;
+	dai.pSetLayouts = dsls;
 	VkPipelineLayoutCreateInfo plci { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	plci.setLayoutCount = 1;
 	plci.pSetLayouts = &D.dsl;
-	if ( v.vkAllocateDescriptorSets( v.dev, &dai, &D.set ) != VK_SUCCESS
+	if ( v.vkAllocateDescriptorSets( v.dev, &dai, D.setRing ) != VK_SUCCESS
 		|| v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &D.layout ) != VK_SUCCESS ) {
 		why = "the clouds-in-front descriptor set / pipeline layout failed";
 		return false;
 	}
+	D.set = D.setRing[0];
 	if ( !fxModule( vkframe_cloud_composite_view_ps_spv, sizeof( vkframe_cloud_composite_view_ps_spv ), D.ps ) ) {
 		why = "the clouds-in-front shader module failed";
 		return false;
 	}
+	D.uboStride = ( ( kFxLooseAt + VkDeviceSize( WwVkPresent::kT_cloudfrontBytes ) ) + 255ull ) & ~255ull;
 	VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	bci.size = kFxLooseAt + VkDeviceSize( WwVkPresent::kT_cloudfrontBytes );
+	bci.size = D.uboStride * VkDeviceSize( CloudFront::kCfRing );
 	bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 	bool mapped = v.vkCreateBuffer( v.dev, &bci, nullptr, &D.ubo ) == VK_SUCCESS;
 	if ( mapped ) {
@@ -318,14 +330,18 @@ bool cloudFrontRun( const CloudFrontRun & t, std::string & why )
 		smp[k] = x.sampler;
 	}
 	const VkImageView att[2] = { T.colorView, T.dsView };
-	if ( !fxFb( D.fb, D.pass, att, 2, T.w, T.h ) )
+	if ( !fxFb( D.fbRing[F.ringSlot], D.pass, att, 2, T.w, T.h ) )
 		return breakOff( "the clouds-in-front framebuffer over the tone frame failed" );
-	std::memcpy( D.uboPtr + kFxLooseAt, t.loose, size_t( kT_cloudfrontBytes ) );
+	D.fb = D.fbRing[F.ringSlot];
+	D.ringIdx = ( D.ringIdx + 1 ) % CloudFront::kCfRing;
+	D.set = D.setRing[D.ringIdx];
+	const VkDeviceSize uboBase = VkDeviceSize( D.ringIdx ) * D.uboStride;
+	std::memcpy( D.uboPtr + uboBase + kFxLooseAt, t.loose, size_t( kT_cloudfrontBytes ) );
 	if ( t.red & 4 ) {  // red: the display composite (cvFront 1: exposure, view transform, un-premultiplied) in the linear frame
 		const int one = 1;
-		std::memcpy( D.uboPtr + kFxLooseAt + kT_cloudfrontFrontAt, &one, 4 );
+		std::memcpy( D.uboPtr + uboBase + kFxLooseAt + kT_cloudfrontFrontAt, &one, 4 );
 	}
-	VkDescriptorBufferInfo bi { D.ubo, kFxLooseAt, VkDeviceSize( kT_cloudfrontBytes ) };
+	VkDescriptorBufferInfo bi { D.ubo, uboBase + kFxLooseAt, VkDeviceSize( kT_cloudfrontBytes ) };
 	VkDescriptorImageInfo ii[6] = {};
 	VkWriteDescriptorSet ws[kCfBindings] = {};
 	for ( int k = 0; k < kCfBindings; k++ ) {
