@@ -4330,7 +4330,7 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 		*borderLockOut += borderLockCount;
 
 	std::vector<QTri> tris( nt );
-	struct TriNrmD { double nx = 0, ny = 0, nz = 0; bool ok = false; };
+	struct TriNrmD { double nx = 0, ny = 0, nz = 0, d = 0; bool ok = false; };
 	std::vector<TriNrmD> initN( nt );
 	for ( size_t t = 0; t < nt; t++ ) {
 		const int i0 = int( m.idx[t * 3] );
@@ -4357,7 +4357,7 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 			const double unx = nx * invL, uny = ny * invL, unz = nz * invL;
 			const double d = -( unx * p0.x + uny * p0.y + unz * p0.z );
 			const double area = 0.5 * len;
-			initN[t] = { unx, uny, unz, true };
+			initN[t] = { unx, uny, unz, d, true };
 			verts[size_t( i0 )].Q.addPlane( unx, uny, unz, d, area );
 			verts[size_t( i1 )].Q.addPlane( unx, uny, unz, d, area );
 			verts[size_t( i2 )].Q.addPlane( unx, uny, unz, d, area );
@@ -4599,6 +4599,28 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 			}
 		}
 
+		// Wave 274B: Thin-sheet anti-pinch guard — never merge a front-facing sheet vertex onto an
+		// opposing back-facing sheet vertex (dot(nU, nV) < -0.5), which would kill a 1-voxel wall's
+		// rim cap and allow QEM to zip the entire hollow wall away at 0 plane error!
+		if ( maxErrorWorld > 0.0f ) {
+			for ( int tiU : verts[size_t( u )].tris ) {
+				if ( !tris[size_t( tiU )].alive || !initN[size_t( tiU )].ok ) continue;
+				const QTri & trU = tris[size_t( tiU )];
+				if ( trU.v[0] == v || trU.v[1] == v || trU.v[2] == v ) continue;
+				const TriNrmD & nU = initN[size_t( tiU )];
+				for ( int tiV : verts[size_t( v )].tris ) {
+					if ( !tris[size_t( tiV )].alive || !initN[size_t( tiV )].ok ) continue;
+					const QTri & trV = tris[size_t( tiV )];
+					if ( trV.v[0] == u || trV.v[1] == u || trV.v[2] == u ) continue;
+					const TriNrmD & nV = initN[size_t( tiV )];
+					if ( nU.nx * nV.nx + nU.ny * nV.ny + nU.nz * nV.nz < -0.5 ) {
+						if ( statsOut ) statsOut->rejFlip++;
+						return false;
+					}
+				}
+			}
+		}
+
 		// 3 & 4. Evaluate ALL candidate placements {opt, vu, vv, mid} sorted by ascending QEF error,
 		//        picking the lowest-error placement that passes BOTH maxErrorWorld AND checkRing!
 		//        (Wave 104 fix: previously only tested the single lowest-error point, discarding 50% of
@@ -4656,12 +4678,24 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 		}
 
 		const double microBevelLen = 1.25 * double( voxelSize ) * double( voxelSize );
+		const double maxPlaneDev = ( maxErrorWorld > 0.0f )
+			? std::max( double( maxErrorWorld ) * 1.5, double( voxelSize ) * 0.75 )
+			: 0.0;
 		auto checkRing = [&]( int owner, int other, double px, double py, double pz, double & ioMaxAR ) -> bool {
 			for ( int ti : verts[size_t( owner )].tris ) {
 				if ( !tris[size_t( ti )].alive ) continue;
 				const QTri & tr = tris[size_t( ti )];
 				if ( tr.v[0] == other || tr.v[1] == other || tr.v[2] == other )
 					continue;
+				// Wave 274: L-infinity per-triangle initial-plane deviation guard.
+				// Prevents area-averaged QEM (sqrt(err/areaW)) from melting 1-voxel-thick hollow
+				// walls inward when large wall faces dilute a tiny rim-cap triangle's plane error.
+				if ( maxPlaneDev > 0.0 && initN[size_t( ti )].ok ) {
+					const TriNrmD & in = initN[size_t( ti )];
+					const double planeDev = std::fabs( in.nx * px + in.ny * py + in.nz * pz + in.d );
+					if ( planeDev > maxPlaneDev )
+						return false;
+				}
 				double oxp[3], oyp[3], ozp[3], nxp[3], nyp[3], nzp[3];
 				for ( int k = 0; k < 3; k++ ) {
 					const QVert & vk = verts[size_t( tr.v[k] )];
@@ -4689,8 +4723,8 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 					return false;
 				if ( oLen > 1e-2 ) {
 					const double ndot = ( onx * nnx + ony * nny + onz * nnz ) / ( oLen * nLen );
-					// Keep strict minFlipDot on real wall/roof tris; allow -0.35 on tiny 1-voxel DC bevel tris
-					const double effMinDot = ( oLen < microBevelLen ) ? std::min( minFlipDot, -0.35 ) : minFlipDot;
+					// Keep strict minFlipDot on real wall/roof tris; never allow backwards fold (< 0) on 1-voxel rims
+					const double effMinDot = ( oLen < microBevelLen ) ? std::min( minFlipDot, 0.0 ) : minFlipDot;
 					if ( ndot <= effMinDot )
 						return false;
 				}
@@ -4744,7 +4778,7 @@ static void simplifyShellManifoldQem( ShellMesh & m, int targetTris, float voxel
 	size_t liveTris = 0;
 	for ( const QTri & tr : tris ) if ( tr.alive ) liveTris++;
 
-	const double flipPasses[4] = { 0.20, 0.05, 0.05, -0.25 };
+	const double flipPasses[4] = { 0.20, 0.08, 0.05, 0.02 };
 	using CandHeap = std::priority_queue<CollapseCand, std::vector<CollapseCand>, std::greater<CollapseCand>>;
 	auto compactHeap = [&]( CandHeap & hp ) {
 		std::vector<CollapseCand> kept;
@@ -8052,6 +8086,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					bool usedDecalPrio = false;
 					bool usedBakeOnly = false;
 					bool usedIso = false;
+					bool usedDeepInward = false;
 					int blendTri = -1;
 					float blendU = 0.0f, blendV = 0.0f, blendA = 0.0f;
 					const int wantCl = hasTriSrcCluster ? (*triSrcCluster)[t] : -1;
@@ -8104,11 +8139,21 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								if ( got )
 									localBidir++;
 							}
+							// Wave 274B: Deep inward ray (up to 1024u = 4 modular bays) for sealed open doorways/archways/lobbies
+							// (e.g. DecoMainA2x1ArchFull01 -> DecoMainA1x1DoorDouble01 384u behind) BEFORE sideways
+							// nearestTriangleFrontBiased so open archways sample the real recessed interior wall instead
+							// of a 45-deg Voronoi bowtie smeared from the 4 surrounding doorframe edges!
+							if ( !got ) {
+								const float deepInwardT = std::max( inwardMaxT * 8.0f, 1024.0f );
+								got = bvh.intersectRayCastFromOutside( P, rayN, adaptOut, deepInwardT, hitTri, hu, hv, &mats, &usedDecalPrio, false, &usedBakeOnly, wantCl, wantXk, &usedIso, &blendTri, &blendU, &blendV, &blendA );
+								if ( got )
+									usedDeepInward = true;
+							}
 							if ( usedDecalPrio ) localDecalPrio++;
 							if ( usedBakeOnly ) localBakeOnlyHits++;
 							if ( usedIso ) localIsoHits++;
 							if ( !got )
-								got = bvh.nearestTriangleFrontBiased( P, rayN, inwardMaxT, hitTri, hu, hv );
+								got = bvh.nearestTriangleFrontBiased( P, rayN, std::min( inwardMaxT, voxelSize * 1.5f ), hitTri, hu, hv );
 						}
 					}
 					if ( !got || hitTri < 0 ) {
@@ -8116,6 +8161,8 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 					}
 
 						sampleHitTri( hitTri, hu, hv, N, B, T, i0, i1, i2, w0, w1, w2, isDirectTri, blendTri, blendU, blendV, blendA, subs[sIdx] );
+						if ( usedDeepInward )
+							subs[sIdx].ao *= 0.35f;
 						maxSubLuma = std::max( maxSubLuma, subs[sIdx].luma );
 					}
 
@@ -10424,7 +10471,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	// + repeated shared-UV prototypes in Tier 0 alongside Arch so instanced landmarks are never evicted!
 	const double minClusterArea = 64.0 * double( baseVox ) * double( baseVox );
 	const double minArchArea = ( tier <= 8 ) ? minClusterArea : ( 32.0 * double( baseVox ) * double( baseVox ) );
-	const size_t maxClusters = ( tier == 4 ) ? 384 : ( tier == 8 ) ? 1024 : ( tier == 16 ) ? 768 : 1024;
+	const size_t maxClusters = ( tier == 4 ) ? 1024 : ( tier == 8 ) ? 1024 : ( tier == 16 ) ? 768 : 1024;
 	struct RankedCluster { size_t idx; double area; quint8 cat; bool isHero; int protoId; };
 	std::vector<RankedCluster> ranked;
 	ranked.reserve( clusters.size() );
