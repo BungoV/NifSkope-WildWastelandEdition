@@ -10,9 +10,12 @@ struct PtVertex
 
 struct PtMaterial
 {
-	float4 baseOpacity; // rgb = baseColor, a = opacity
-	float4 emisRough;   // rgb = emissive,  a = roughness
-	float4 pbrParams;   // x = metallic, y = specWeight, z = ior, w = flags (bit0 = twoSided)
+	float4 baseOpacity;  // rgb = baseColor, a = opacity
+	float4 emisRough;    // rgb = emissive,  a = roughness
+	float4 pbrParams;    // x = metallic, y = specWeight, z = ior, w = flags
+	float4 specTintNorm; // rgb = specTint,  w = normalStrength
+	float4 uvXform;      // xy = uvScale,    zw = uvOffset
+	float4 extraParams;  // x = aoConst,     y = alphaThreshold, z = asfloat(v7Swizzle), w = diffuseRoughness
 };
 
 [[vk::binding( 9, 0 )]]
@@ -206,6 +209,34 @@ float3 evalBrdf( float3 N, float3 V, float3 L, float3 diffAlbedo, float3 f0, flo
 	return diff + spec;
 }
 
+float pickChannel( float4 v, uint ch )
+{
+	return ( ch == 0u ) ? v.r : ( ( ch == 1u ) ? v.g : ( ( ch == 2u ) ? v.b : v.a ) );
+}
+
+bool passAlphaCandidate( uint triIdx, float2 bc )
+{
+	uint matIdx = gTriMat[triIdx];
+	PtMaterial mat = gMats[matIdx];
+	uint matFlags = uint( max( mat.pbrParams.w, 0.0f ) + 0.5f );
+	if ( ( matFlags & 4096u ) == 0u )
+		return true;
+	uint i0 = gIndices[triIdx * 3u + 0u];
+	uint i1 = gIndices[triIdx * 3u + 1u];
+	uint i2 = gIndices[triIdx * 3u + 2u];
+	PtVertex v0 = gVerts[i0];
+	PtVertex v1 = gVerts[i1];
+	PtVertex v2 = gVerts[i2];
+	float w0 = 1.0f - bc.x - bc.y;
+	float2 uv = float2( v0.posU.w, v0.nrmV.w ) * w0
+		+ float2( v1.posU.w, v1.nrmV.w ) * bc.x
+		+ float2( v2.posU.w, v2.nrmV.w ) * bc.y;
+	uv = uv * mat.uvXform.xy + mat.uvXform.zw;
+	uint texSlot = min( matIdx, 63u );
+	float a = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, uv, 0.0f ).a * mat.baseOpacity.a;
+	return a >= mat.extraParams.y;
+}
+
 bool traceShadow( float3 origin, float3 dir, float tMax )
 {
 	RayDesc rd;
@@ -217,8 +248,11 @@ bool traceShadow( float3 origin, float3 dir, float tMax )
 	RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
 	q.TraceRayInline( gTlas, RAY_FLAG_NONE, 0xFF, rd );
 	while ( q.Proceed() ) {
-		if ( q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE )
-			q.CommitNonOpaqueTriangleHit();
+		if ( q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE ) {
+			uint cTri = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+			if ( passAlphaCandidate( cTri, q.CandidateTriangleBarycentrics() ) )
+				q.CommitNonOpaqueTriangleHit();
+		}
 	}
 	return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
@@ -310,8 +344,11 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			RayQuery<RAY_FLAG_NONE> q;
 			q.TraceRayInline( gTlas, RAY_FLAG_NONE, 0xFF, rd );
 			while ( q.Proceed() ) {
-				if ( q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE )
-					q.CommitNonOpaqueTriangleHit();
+				if ( q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE ) {
+					uint cTri = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+					if ( passAlphaCandidate( cTri, q.CandidateTriangleBarycentrics() ) )
+						q.CommitNonOpaqueTriangleHit();
+				}
 			}
 
 			if ( q.CommittedStatus() != COMMITTED_TRIANGLE_HIT ) {
@@ -354,13 +391,14 @@ void main( uint3 dtid : SV_DispatchThreadID )
 				shadeN = normalize( lerp( shadeN, geomN, 0.5f ) );
 
 			float4 vCol = v0.color * w0 + v1.color * bc.x + v2.color * bc.y;
-			float2 hitUv = float2( v0.posU.w, v0.nrmV.w ) * w0
+			float2 hitUvRaw = float2( v0.posU.w, v0.nrmV.w ) * w0
 				+ float2( v1.posU.w, v1.nrmV.w ) * bc.x
 				+ float2( v2.posU.w, v2.nrmV.w ) * bc.y;
 			uint matIdx = gTriMat[triIdx];
 			PtMaterial mat = gMats[matIdx];
 			uint matFlags = uint( max( mat.pbrParams.w, 0.0f ) + 0.5f );
 			uint texSlot = min( matIdx, 63u );
+			float2 hitUv = hitUvRaw * mat.uvXform.xy + mat.uvXform.zw;
 
 			float3 baseTexCol = float3( 1.0f, 1.0f, 1.0f );
 			if ( ( matFlags & 2u ) != 0u ) {
@@ -370,47 +408,70 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb * baseTexCol );
 			float  rough  = clamp( mat.emisRough.a, 0.045f, 1.0f );
 			float  metal  = saturate( mat.pbrParams.x );
-			float  specW  = saturate( mat.pbrParams.y );
+			float  specW  = max( mat.pbrParams.y, 0.0f );
+			float  aoVal  = saturate( mat.extraParams.x );
 			if ( ( matFlags & 4u ) != 0u ) {
 				float4 rm = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				bool v7 = ( matFlags & 8u ) != 0u;
-				rough = clamp( v7 ? rm.g : rm.r, 0.045f, 1.0f );
-				metal = saturate( v7 ? rm.r : rm.g );
-				albedo *= lerp( 1.0f, saturate( rm.b ), 0.5f );
-				specW = saturate( rm.a );
+				uint sw = ( ( matFlags & 8u ) != 0u ) ? asuint( mat.extraParams.z ) : 0u;
+				bool hasSw = ( sw & ( 1u << 16 ) ) != 0u;
+				uint chRough = hasSw ? ( sw & 3u ) : 0u;
+				uint chMetal = hasSw ? ( ( sw >> 4u ) & 3u ) : 1u;
+				uint chAo    = hasSw ? ( ( sw >> 8u ) & 3u ) : 2u;
+				uint chSpecW = hasSw ? ( ( sw >> 12u ) & 3u ) : 3u;
+				if ( ( matFlags & 256u ) != 0u )
+					rough = clamp( pickChannel( rm, chRough ), 0.045f, 1.0f );
+				if ( ( matFlags & 512u ) != 0u )
+					metal = saturate( pickChannel( rm, chMetal ) );
+				if ( ( matFlags & 1024u ) != 0u )
+					aoVal = saturate( pickChannel( rm, chAo ) );
+				if ( ( matFlags & 128u ) != 0u )
+					specW = saturate( pickChannel( rm, chSpecW ) );
 			} else if ( ( matFlags & 16u ) != 0u ) {
+				// Fallout 4 legacy _s.dds (fo4_default.frag:829): R = specular mask, G = smoothness/gloss
 				float4 sp = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				rough = clamp( 1.0f - saturate( sp.r ) * 0.90f, 0.08f, 0.96f );
-				specW = saturate( sp.g );
+				float baseSmooth = saturate( 1.0f - mat.emisRough.a );
+				float smoothness = saturate( sp.g ) * max( baseSmooth, 0.01f );
+				rough = clamp( 1.0f - smoothness, 0.045f, 1.0f );
+				specW = saturate( sp.r ) * max( mat.pbrParams.y, 0.0f );
 			}
+			albedo *= lerp( 1.0f, aoVal, 0.65f );
 			if ( ( matFlags & 32u ) != 0u ) {
 				float4 nm = gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				float2 nxy = clamp( ( nm.rg * 255.0f - 128.0f ) / 127.0f, -1.0f, 1.0f );
-				float  nz  = sqrt( max( 1.0f - dot( nxy, nxy ), 0.0f ) );
+				float2 nxy = clamp( ( nm.rg * 255.0f - 128.0f ) / 127.0f, -1.0f, 1.0f ) * max( mat.specTintNorm.w, 0.0f );
+				float  nxyLen2 = dot( nxy, nxy );
+				if ( nxyLen2 > 0.99f ) {
+					nxy *= rsqrt( nxyLen2 ) * 0.995f;
+					nxyLen2 = dot( nxy, nxy );
+				}
+				float  nz  = sqrt( max( 1.0f - nxyLen2, 0.0f ) );
 				float3 dp1 = v1.posU.xyz - v0.posU.xyz;
 				float3 dp2 = v2.posU.xyz - v0.posU.xyz;
-				float2 duv1 = float2( v1.posU.w, v1.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w );
-				float2 duv2 = float2( v2.posU.w, v2.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w );
+				float2 duv1 = ( float2( v1.posU.w, v1.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w ) ) * mat.uvXform.xy;
+				float2 duv2 = ( float2( v2.posU.w, v2.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w ) ) * mat.uvXform.xy;
 				float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
 				if ( abs( det ) > 1e-8f ) {
 					float  invDet = 1.0f / det;
 					float3 tRaw   = ( dp1 * duv2.y - dp2 * duv1.y ) * invDet;
+					float3 bRaw   = ( dp2 * duv1.x - dp1 * duv2.x ) * invDet;
 					float3 tOrtho = tRaw - shadeN * dot( tRaw, shadeN );
 					float  tLen   = length( tOrtho );
 					if ( tLen > 1e-5f ) {
 						float3 Tn = tOrtho / tLen;
-						float3 Bn = cross( shadeN, Tn ) * ( det < 0.0f ? -1.0f : 1.0f );
+						float  handed = ( dot( cross( shadeN, Tn ), bRaw ) < 0.0f ) ? -1.0f : 1.0f;
+						float3 Bn = cross( shadeN, Tn ) * handed;
 						float3 mapped = normalize( Tn * nxy.x + Bn * nxy.y + shadeN * nz );
 						if ( dot( mapped, geomN ) > 0.0f )
 							shadeN = mapped;
 					}
 				}
 			}
-			float3 emis   = max( mat.emisRough.rgb, 0.0f );
-			if ( ( matFlags & 64u ) != 0u ) {
+			float3 emis = max( mat.emisRough.rgb, 0.0f );
+			if ( ( matFlags & ( 64u | 2048u ) ) != 0u ) {
 				float4 em = gEmissiveTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
-				float3 emLin = pow( max( em.rgb, 0.0f ), 2.2f );
-				emis = ( dot( emis, float3( 1.0f, 1.0f, 1.0f ) ) > 1e-4f ) ? ( emis * emLin ) : emLin;
+				if ( ( matFlags & 64u ) != 0u )
+					emis *= pow( max( em.rgb, 0.0f ), 2.2f );
+				if ( ( matFlags & 2048u ) != 0u )
+					emis *= saturate( em.a );
 			}
 
 			radiance += throughput * emis;
@@ -418,7 +479,11 @@ void main( uint3 dtid : SV_DispatchThreadID )
 				break;
 
 			float3 V = -rayD;
-			float3 f0 = lerp( float3( 0.04f, 0.04f, 0.04f ) * specW, albedo, metal );
+			float  ior = max( mat.pbrParams.z, 1.0f );
+			float  r0  = ( ior - 1.0f ) / ( ior + 1.0f );
+			float  f0s = clamp( r0 * r0 * specW, 0.0f, 1.0f );
+			float3 f0d = saturate( f0s * max( mat.specTintNorm.rgb, 0.0f ) );
+			float3 f0  = lerp( f0d, albedo, metal );
 			float3 diffAlbedo = albedo * ( 1.0f - metal );
 			float  alpha = rough * rough;
 

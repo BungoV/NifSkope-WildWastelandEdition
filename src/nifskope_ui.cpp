@@ -32692,7 +32692,9 @@ void NifSkope::restoreUi()
 					perfLbl->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
 					perfLbl->setMinimumWidth( 0 );
 					perfLbl->setStyleSheet( QStringLiteral(
-						"QLabel#ViewportPerfStatsLabel { color: #8c929c; font-size: 8pt; font-weight: 500; padding-left: 9px; padding-right: 9px; background: transparent; }" ) );
+						"QLabel#ViewportPerfStatsLabel { color: #8c929c; font-size: 8pt; font-weight: 500; padding-left: 6px; padding-right: 6px; background: transparent; }" ) );
+					if ( vpLay->count() > 0 )
+						vpLay->setStretch( 0, 0 );
 					vpLay->insertWidget( std::min( 1, vpLay->count() ), perfLbl, 1, Qt::AlignVCenter );
 					if ( ogl )
 						ogl->setProperty( "wwPerfStatsLabel", QVariant::fromValue<QObject *>( perfLbl ) );

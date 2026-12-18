@@ -13451,6 +13451,16 @@ bool ptHostSetSceneWorker( void * raw, std::string & why )
 		dst.mat.metallic = src.mat.metallic;
 		dst.mat.specWeight = src.mat.specWeight;
 		dst.mat.ior = src.mat.ior;
+		std::memcpy( dst.mat.specTint, src.mat.specTint, sizeof( dst.mat.specTint ) );
+		dst.mat.normalStrength = src.mat.normalStrength;
+		dst.mat.uvScale[0] = src.mat.uvScale[0];
+		dst.mat.uvScale[1] = src.mat.uvScale[1];
+		dst.mat.uvOffset[0] = src.mat.uvOffset[0];
+		dst.mat.uvOffset[1] = src.mat.uvOffset[1];
+		dst.mat.ao = src.mat.ao;
+		dst.mat.alphaThreshold = src.mat.alphaThreshold;
+		dst.mat.v7Swizzle = src.mat.v7Swizzle;
+		dst.mat.diffuseRoughness = src.mat.diffuseRoughness;
 		dst.mat.flags = src.mat.flags;
 		dst.mat.baseTexView = src.mat.baseTexHandle ? directTexViewOf( src.mat.baseTexHandle ) : VK_NULL_HANDLE;
 		dst.mat.rmaosTexView = src.mat.rmaosTexHandle ? directTexViewOf( src.mat.rmaosTexHandle ) : VK_NULL_HANDLE;

@@ -43,7 +43,15 @@ struct Material
 	float metallic = 0.0f;
 	float specWeight = 1.0f;
 	float ior = 1.5f;
-	std::uint32_t flags = 0; // bit 0=twoSided, bit 1=hasBaseTex, bit 2=hasRmaosTex, bit 3=v7Swizzle, bit 4=legacySpec, bit 5=hasNormalTex, bit 6=hasEmissiveTex
+	float specTint[3] = { 1.0f, 1.0f, 1.0f };
+	float normalStrength = 1.0f;
+	float uvScale[2] = { 1.0f, 1.0f };
+	float uvOffset[2] = { 0.0f, 0.0f };
+	float ao = 1.0f;
+	float alphaThreshold = 0.5f;
+	std::uint32_t v7Swizzle = 0u;
+	float diffuseRoughness = 0.0f;
+	std::uint32_t flags = 0; // bit0=twoSided, 1=baseTex, 2=rmaosTex, 3=v7Swizzle, 4=legacySpec, 5=normTex, 6=emisTex, 7=rmaosSpecW, 8=rmaosRough, 9=rmaosMetal, 10=rmaosAo, 11=emisMaskA, 12=alphaTest
 	VkImageView baseTexView = VK_NULL_HANDLE;
 	VkImageView rmaosTexView = VK_NULL_HANDLE;
 	VkImageView normalTexView = VK_NULL_HANDLE;

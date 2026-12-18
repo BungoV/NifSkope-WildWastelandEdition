@@ -27,8 +27,11 @@ struct PtMaterialGpu
 	float baseOpacity[4];
 	float emisRough[4];
 	float pbrParams[4];
+	float specTintNorm[4]; // rgb = specTint, w = normalStrength
+	float uvXform[4];      // xy = uvScale, zw = uvOffset
+	float extraParams[4];  // x = aoConst, y = alphaThreshold, z = asfloat(v7Swizzle), w = diffuseRoughness
 };
-static_assert( sizeof( PtMaterialGpu ) == 48, "PtMaterialGpu must match pathtrace_cs.hlsl PtMaterial" );
+static_assert( sizeof( PtMaterialGpu ) == 96, "PtMaterialGpu must match pathtrace_cs.hlsl PtMaterial" );
 
 struct PtParamsGpu
 {
@@ -810,6 +813,7 @@ bool setScene( const SceneMesh * meshes, std::size_t meshCount, std::string & wh
 		S.matEmissiveViews[ti] = S.dummyEnv.view;
 	}
 
+	bool anyAlphaTest = false;
 	for ( std::size_t mi = 0; mi < meshCount; mi++ ) {
 		const SceneMesh & sm = meshes[mi];
 		const WwVkPresent::DirectMeshDesc & d = sm.mesh;
@@ -832,6 +836,20 @@ bool setScene( const SceneMesh * meshes, std::size_t meshCount, std::string & wh
 		mg.pbrParams[1] = sm.mat.specWeight;
 		mg.pbrParams[2] = sm.mat.ior;
 		mg.pbrParams[3] = static_cast<float>( sm.mat.flags );
+		mg.specTintNorm[0] = sm.mat.specTint[0];
+		mg.specTintNorm[1] = sm.mat.specTint[1];
+		mg.specTintNorm[2] = sm.mat.specTint[2];
+		mg.specTintNorm[3] = sm.mat.normalStrength;
+		mg.uvXform[0] = sm.mat.uvScale[0];
+		mg.uvXform[1] = sm.mat.uvScale[1];
+		mg.uvXform[2] = sm.mat.uvOffset[0];
+		mg.uvXform[3] = sm.mat.uvOffset[1];
+		mg.extraParams[0] = sm.mat.ao;
+		mg.extraParams[1] = sm.mat.alphaThreshold;
+		std::memcpy( &mg.extraParams[2], &sm.mat.v7Swizzle, sizeof( std::uint32_t ) );
+		mg.extraParams[3] = sm.mat.diffuseRoughness;
+		if ( ( sm.mat.flags & 4096u ) != 0u )
+			anyAlphaTest = true;
 		if ( matIdx < PtState::kMaxMatTex ) {
 			if ( sm.mat.baseTexView != VK_NULL_HANDLE )
 				S.matBaseViews[matIdx] = sm.mat.baseTexView;
@@ -941,7 +959,7 @@ bool setScene( const SceneMesh * meshes, std::size_t meshCount, std::string & wh
 	// 3. Query BLAS build sizes & create BLAS
 	VkAccelerationStructureGeometryKHR blasGeom { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
 	blasGeom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-	blasGeom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+	blasGeom.flags = anyAlphaTest ? 0u : VK_GEOMETRY_OPAQUE_BIT_KHR;
 	blasGeom.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
 	blasGeom.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
 	blasGeom.geometry.triangles.vertexData.deviceAddress = S.vertBuf.addr;

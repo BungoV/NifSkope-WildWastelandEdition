@@ -1749,22 +1749,39 @@ void fillDirectPathTraceSky( GLView * gv, WwVkPresent::PathTraceFrame & frame )
 	const int weather = ( gv && gv->property( "wwSkyWeather" ).isValid() )
 		? std::clamp( gv->property( "wwSkyWeather" ).toInt(), 0, 5 ) : 0;
 
-	// Compute Z-up sun direction from hour (6:00 sunrise +X, 12:00 zenith, 18:00 sunset -X)
+	// Wave 278R: Sync Path Tracer sun direction from wwLookdevLight() when Physical Sky / Lookdev is active
+	// so direct sunlight, shadows, and specular highlights match Real-Time mode (instead of backlighting the model).
+	float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+	bool haveLookdevSun = false;
+	if ( wwLookdevActive() ) {
+		float ldDir[3] = {}, ldDiff[4] = {}, ldAmb[4] = {};
+		wwLookdevLight( ldDir, ldDiff, ldAmb );
+		const float l2 = ldDir[0] * ldDir[0] + ldDir[1] * ldDir[1] + ldDir[2] * ldDir[2];
+		if ( l2 > 1e-4f ) {
+			const float invL = 1.0f / std::sqrt( l2 );
+			sx = ldDir[0] * invL;
+			sy = ldDir[1] * invL;
+			sz = ldDir[2] * invL;
+			haveLookdevSun = true;
+		}
+	}
 	const double sunAngle = ( hour - 6.0 ) * ( 3.14159265359 / 12.0 );
-	const double elev = std::sin( sunAngle );
-	const double azim = std::cos( sunAngle );
-	float sx = float( azim * 0.82 );
-	float sy = float( 0.52 );
-	float sz = float( std::max( elev, 0.08 ) );
-	const float slen = std::sqrt( sx * sx + sy * sy + sz * sz );
-	if ( slen > 1e-5f ) { sx /= slen; sy /= slen; sz /= slen; }
-	const float envRotDeg = wwLookdevEnvRotation();
-	if ( std::fabs( envRotDeg ) > 1e-4f ) {
-		const float rad = envRotDeg * 0.017453292519943295f;
-		const float cs = std::cos( rad ), sn = std::sin( rad );
-		const float rx = sx * cs - sy * sn;
-		const float ry = sx * sn + sy * cs;
-		sx = rx; sy = ry;
+	const double elev = haveLookdevSun ? double( sz ) : std::sin( sunAngle );
+	if ( !haveLookdevSun ) {
+		const double azim = std::cos( sunAngle );
+		sx = float( azim * 0.82 );
+		sy = float( -0.52 );
+		sz = float( std::max( elev, 0.08 ) );
+		const float slen = std::sqrt( sx * sx + sy * sy + sz * sz );
+		if ( slen > 1e-5f ) { sx /= slen; sy /= slen; sz /= slen; }
+		const float envRotDeg = wwLookdevEnvRotation();
+		if ( std::fabs( envRotDeg ) > 1e-4f ) {
+			const float rad = envRotDeg * 0.017453292519943295f;
+			const float cs = std::cos( rad ), sn = std::sin( rad );
+			const float rx = sx * cs - sy * sn;
+			const float ry = sx * sn + sy * cs;
+			sx = rx; sy = ry;
+		}
 	}
 	frame.sunDir[0] = sx;
 	frame.sunDir[1] = sy;
@@ -1801,11 +1818,12 @@ void fillDirectPathTraceSky( GLView * gv, WwVkPresent::PathTraceFrame & frame )
 		frame.groundColor[0] = 0.12f; frame.groundColor[1] = 0.14f; frame.groundColor[2] = 0.09f;
 		frame.envExposure = 0.95f;
 	} else {
-		frame.sunIntensity = ( weather == 1 ) ? 3.0f : 4.5f;
+		// Physical ~7:1 sun-to-sky daylight contrast so metals, roughness, and shadows read crisply
+		frame.sunIntensity = ( weather == 1 ) ? 5.5f : 9.0f;
 		frame.sunColor[0] = 1.00f; frame.sunColor[1] = 0.96f; frame.sunColor[2] = 0.88f;
-		frame.skyZenith[0] = 0.14f; frame.skyZenith[1] = 0.34f; frame.skyZenith[2] = 0.72f;
-		frame.skyHorizon[0] = 0.62f; frame.skyHorizon[1] = 0.76f; frame.skyHorizon[2] = 0.92f;
-		frame.groundColor[0] = 0.16f; frame.groundColor[1] = 0.15f; frame.groundColor[2] = 0.14f;
+		frame.skyZenith[0] = 0.09f; frame.skyZenith[1] = 0.24f; frame.skyZenith[2] = 0.58f;
+		frame.skyHorizon[0] = 0.42f; frame.skyHorizon[1] = 0.56f; frame.skyHorizon[2] = 0.74f;
+		frame.groundColor[0] = 0.12f; frame.groundColor[1] = 0.11f; frame.groundColor[2] = 0.10f;
 		frame.envExposure = 1.0f;
 	}
 }
@@ -1916,10 +1934,12 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 		std::vector<const Shape *> ptMeshShapes;
 		std::vector<std::vector<float>> ptColorBufs;
 		std::vector<std::vector<float>> ptVertBufs;
+		std::vector<std::vector<float>> ptNormBufs;
 		ptMeshes.reserve( totalShapes );
 		ptMeshShapes.reserve( totalShapes );
 		ptColorBufs.reserve( totalShapes );
 		ptVertBufs.reserve( totalShapes );
+		ptNormBufs.reserve( totalShapes );
 
 		auto appendPtShape = [&]( const ShapeItem & it ) {
 			Shape * sh = it.sh;
@@ -1963,10 +1983,18 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 
 			std::uint32_t mFlags = it.ast.twoSided ? 1u : 0u;
 			const NifModel * ptNif = scene->nifModel;
-			// Extract PBR material constants + BaseColor/RMAOS textures from PBRM or legacy BSLightingShaderProperty
+			if ( sp ) {
+				pm.mat.uvScale[0] = ( std::fabs( sp->uvScale.x ) > 1e-6f ) ? sp->uvScale.x : 1.0f;
+				pm.mat.uvScale[1] = ( std::fabs( sp->uvScale.y ) > 1e-6f ) ? sp->uvScale.y : 1.0f;
+				pm.mat.uvOffset[0] = sp->uvOffset.x;
+				pm.mat.uvOffset[1] = sp->uvOffset.y;
+			}
+			// Extract PBR material constants + BaseColor/RMAOS/Normal/Emissive textures from PBRM or legacy BSLightingShaderProperty
 			if ( sp && sp->pbrmValid ) {
 				const auto & m = sp->pbrm;
-				if ( ptNif && m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() ) {
+				if ( m.twoSided )
+					mFlags |= 1u;
+				if ( ptNif && m.baseColor.enabled && !m.overrideColor && !m.baseColor.lookupPath.isEmpty() ) {
 					pm.mat.baseTexHandle = directTexForPath( ptNif, m.baseColor.lookupPath, false );
 					if ( pm.mat.baseTexHandle != 0u )
 						mFlags |= 2u;
@@ -1975,36 +2003,69 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 					pm.mat.rmaosTexHandle = directTexForPath( ptNif, m.rmaos.lookupPath, false );
 					if ( pm.mat.rmaosTexHandle != 0u ) {
 						mFlags |= 4u;
-						if ( m.v7Swizzle )
+						if ( ( m.v7Swizzle & ( 1u << 16 ) ) != 0u ) {
 							mFlags |= 8u;
+							pm.mat.v7Swizzle = m.v7Swizzle;
+						}
+						if ( !m.overrideRoughness )
+							mFlags |= 256u;
+						if ( !m.overrideMetallic )
+							mFlags |= 512u;
+						if ( !m.overrideAo )
+							mFlags |= 1024u;
+						if ( !m.overrideSpecularWeight && m.alphaCarries == QLatin1String( "Specular Weight" ) )
+							mFlags |= 128u;
 					}
 				}
-				if ( ptNif && m.normal.enabled && !m.normal.lookupPath.isEmpty() ) {
+				if ( ptNif && m.normal.enabled && !m.overrideNormal && !m.normal.lookupPath.isEmpty() ) {
 					pm.mat.normalTexHandle = directTexForPath( ptNif, m.normal.lookupPath, false );
 					if ( pm.mat.normalTexHandle != 0u )
 						mFlags |= 32u;
 				}
-				if ( ptNif && m.emissive.enabled && !m.emissive.lookupPath.isEmpty() ) {
+				if ( ptNif && m.emissive.enabled && m.emissiveIntensity > 0.0f && !m.emissive.lookupPath.isEmpty()
+					&& ( !m.overrideEmissiveColor || !m.overrideEmissiveMask ) )
+				{
 					pm.mat.emissiveTexHandle = directTexForPath( ptNif, m.emissive.lookupPath, false );
-					if ( pm.mat.emissiveTexHandle != 0u )
-						mFlags |= 64u;
+					if ( pm.mat.emissiveTexHandle != 0u ) {
+						if ( !m.overrideEmissiveColor )
+							mFlags |= 64u;
+						if ( !m.overrideEmissiveMask )
+							mFlags |= 2048u;
+					}
 				}
-				const float bcMax = std::max( { m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] } );
-				if ( ( mFlags & 2u ) != 0u && bcMax < 1e-3f ) {
+				if ( ( mFlags & 2u ) != 0u ) {
 					pm.mat.baseColor[0] = pm.mat.baseColor[1] = pm.mat.baseColor[2] = 1.0f;
 				} else {
-					pm.mat.baseColor[0] = m.baseColorRGB[0];
-					pm.mat.baseColor[1] = m.baseColorRGB[1];
-					pm.mat.baseColor[2] = m.baseColorRGB[2];
+					pm.mat.baseColor[0] = srgbToLinearScalar( m.baseColorRGB[0] );
+					pm.mat.baseColor[1] = srgbToLinearScalar( m.baseColorRGB[1] );
+					pm.mat.baseColor[2] = srgbToLinearScalar( m.baseColorRGB[2] );
 				}
 				pm.mat.opacity = m.opacity * m.globalOpacity;
-				pm.mat.emissive[0] = m.emissiveRGB[0] * m.emissiveIntensity;
-				pm.mat.emissive[1] = m.emissiveRGB[1] * m.emissiveIntensity;
-				pm.mat.emissive[2] = m.emissiveRGB[2] * m.emissiveIntensity;
+				if ( m.composition == 1 && ( mFlags & 2u ) != 0u && !m.overrideOpacity && !m.alphaSourceConstant ) {
+					mFlags |= 4096u;
+					pm.mat.alphaThreshold = std::clamp( m.alphaThreshold, 0.0f, 1.0f );
+				}
+				const float emisMask = ( ( mFlags & 2048u ) != 0u ) ? 1.0f : m.emissiveMask;
+				if ( ( mFlags & 64u ) != 0u ) {
+					// PBRM replace semantics: emissive texture RGB replaces constant color, scaled by intensity * mask
+					pm.mat.emissive[0] = m.emissiveIntensity * emisMask;
+					pm.mat.emissive[1] = m.emissiveIntensity * emisMask;
+					pm.mat.emissive[2] = m.emissiveIntensity * emisMask;
+				} else {
+					pm.mat.emissive[0] = srgbToLinearScalar( m.emissiveRGB[0] ) * m.emissiveIntensity * emisMask;
+					pm.mat.emissive[1] = srgbToLinearScalar( m.emissiveRGB[1] ) * m.emissiveIntensity * emisMask;
+					pm.mat.emissive[2] = srgbToLinearScalar( m.emissiveRGB[2] ) * m.emissiveIntensity * emisMask;
+				}
 				pm.mat.roughness = std::clamp( m.roughness, 0.045f, 1.0f );
 				pm.mat.metallic = std::clamp( m.metallic, 0.0f, 1.0f );
-				pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 1.0f );
+				pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 2.0f );
 				pm.mat.ior = m.specularIor > 1.0f ? m.specularIor : 1.5f;
+				pm.mat.specTint[0] = srgbToLinearScalar( m.specularTint[0] );
+				pm.mat.specTint[1] = srgbToLinearScalar( m.specularTint[1] );
+				pm.mat.specTint[2] = srgbToLinearScalar( m.specularTint[2] );
+				pm.mat.normalStrength = std::clamp( m.normalStrength, 0.0f, 4.0f );
+				pm.mat.ao = std::clamp( m.ao, 0.0f, 1.0f );
+				pm.mat.diffuseRoughness = std::clamp( m.diffuseRoughness, 0.0f, 1.0f );
 			} else if ( lsp ) {
 				if ( ptNif ) {
 					const QString diffPath = lsp->fileName( 0 );
@@ -2025,7 +2086,7 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 						if ( pm.mat.normalTexHandle != 0u )
 							mFlags |= 32u;
 					}
-					if ( lsp->hasGlowMap ) {
+					if ( lsp->hasGlowMap && lsp->hasEmittance && lsp->emissiveMult > 0.0f ) {
 						const QString glowPath = lsp->fileName( 2 );
 						if ( !glowPath.isEmpty() ) {
 							pm.mat.emissiveTexHandle = directTexForPath( ptNif, glowPath, false );
@@ -2036,9 +2097,9 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 				}
 				const float tintMax = std::max( { lsp->tintColor.red(), lsp->tintColor.green(), lsp->tintColor.blue() } );
 				if ( lsp->hasTintColor && tintMax > 1e-3f ) {
-					pm.mat.baseColor[0] = lsp->tintColor.red();
-					pm.mat.baseColor[1] = lsp->tintColor.green();
-					pm.mat.baseColor[2] = lsp->tintColor.blue();
+					pm.mat.baseColor[0] = srgbToLinearScalar( lsp->tintColor.red() );
+					pm.mat.baseColor[1] = srgbToLinearScalar( lsp->tintColor.green() );
+					pm.mat.baseColor[2] = srgbToLinearScalar( lsp->tintColor.blue() );
 				} else if ( ( mFlags & 2u ) != 0u ) {
 					pm.mat.baseColor[0] = 1.0f;
 					pm.mat.baseColor[1] = 1.0f;
@@ -2049,17 +2110,28 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 					pm.mat.baseColor[2] = 0.72f;
 				}
 				pm.mat.opacity = lsp->alpha;
+				if ( ( it.ast.alphaFlags & 7 ) != 0 && ( mFlags & 2u ) != 0u ) {
+					mFlags |= 4096u;
+					pm.mat.alphaThreshold = std::clamp( it.ast.alphaThreshold, 0.0f, 1.0f );
+				}
 				if ( lsp->hasEmittance && lsp->emissiveMult > 0.0f ) {
-					pm.mat.emissive[0] = lsp->emissiveColor.red() * lsp->emissiveMult;
-					pm.mat.emissive[1] = lsp->emissiveColor.green() * lsp->emissiveMult;
-					pm.mat.emissive[2] = lsp->emissiveColor.blue() * lsp->emissiveMult;
+					pm.mat.emissive[0] = srgbToLinearScalar( lsp->emissiveColor.red() ) * lsp->emissiveMult;
+					pm.mat.emissive[1] = srgbToLinearScalar( lsp->emissiveColor.green() ) * lsp->emissiveMult;
+					pm.mat.emissive[2] = srgbToLinearScalar( lsp->emissiveColor.blue() ) * lsp->emissiveMult;
 				}
 				const float smooth = ( lsp->specularGloss > 1.0f )
 					? std::clamp( std::log2( lsp->specularGloss ) * ( 1.0f / 8.0f ), 0.0f, 1.0f )
 					: std::clamp( lsp->specularGloss, 0.0f, 1.0f );
-				pm.mat.roughness = std::clamp( 1.0f - smooth * 0.85f, 0.08f, 0.96f );
+				pm.mat.roughness = std::clamp( 1.0f - smooth, 0.045f, 1.0f );
 				pm.mat.metallic = 0.0f;
-				pm.mat.specWeight = std::clamp( lsp->specularStrength, 0.0f, 1.0f );
+				pm.mat.specWeight = std::clamp( lsp->specularStrength, 0.0f, 4.0f );
+				pm.mat.ior = 1.5f;
+				const float scMax = std::max( { lsp->specularColor.red(), lsp->specularColor.green(), lsp->specularColor.blue() } );
+				if ( scMax > 1e-3f ) {
+					pm.mat.specTint[0] = srgbToLinearScalar( lsp->specularColor.red() );
+					pm.mat.specTint[1] = srgbToLinearScalar( lsp->specularColor.green() );
+					pm.mat.specTint[2] = srgbToLinearScalar( lsp->specularColor.blue() );
+				}
 			} else {
 				pm.mat.baseColor[0] = 0.72f;
 				pm.mat.baseColor[1] = 0.72f;
@@ -2088,22 +2160,39 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 		for ( const ShapeItem & it : blended )
 			appendPtShape( it );
 
-		// Wave 278O: Skin animated skeletal meshes into BLAS vertex buffers only when pose/scene hash changes.
+		// Wave 278O/R: Skin animated skeletal vertices AND normals into BLAS buffers when pose/scene hash changes.
 		static std::uint64_t sLastPtSkinHash = 0;
 		if ( ptHash != sLastPtSkinHash ) {
 			for ( std::size_t mi = 0; mi < ptMeshes.size(); mi++ ) {
 				const Shape * sh = ptMeshShapes[mi];
 				if ( sh && sh->wwGpuSkinned() ) {
 					const int vc = sh->verts.size();
+					const bool hasN = ( sh->norms.size() == vc );
 					ptVertBufs.emplace_back( std::size_t( vc ) * 3u );
 					float * dstV = ptVertBufs.back().data();
+					float * dstN = nullptr;
+					if ( hasN ) {
+						ptNormBufs.emplace_back( std::size_t( vc ) * 3u );
+						dstN = ptNormBufs.back().data();
+					}
 					for ( int vi = 0; vi < vc; vi++ ) {
 						const Vector3 sv = sh->skinVertex( vi, sh->verts[vi] );
 						dstV[vi * 3 + 0] = sv[0];
 						dstV[vi * 3 + 1] = sv[1];
 						dstV[vi * 3 + 2] = sv[2];
+						if ( dstN ) {
+							Vector3 sn = sh->skinVertex( vi, sh->verts[vi] + sh->norms[vi] ) - sv;
+							const float nl = sn.length();
+							if ( nl > 1e-6f ) sn /= nl;
+							else sn = sh->norms[vi];
+							dstN[vi * 3 + 0] = sn[0];
+							dstN[vi * 3 + 1] = sn[1];
+							dstN[vi * 3 + 2] = sn[2];
+						}
 					}
 					ptMeshes[mi].verts = dstV;
+					if ( dstN )
+						ptMeshes[mi].norms = dstN;
 				}
 			}
 			sLastPtSkinHash = ptHash;

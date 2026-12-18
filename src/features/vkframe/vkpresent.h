@@ -92,6 +92,14 @@ struct PathTraceMat
 	float metallic = 0.0f;
 	float specWeight = 1.0f;
 	float ior = 1.5f;
+	float specTint[3] = { 1.0f, 1.0f, 1.0f };
+	float normalStrength = 1.0f;
+	float uvScale[2] = { 1.0f, 1.0f };
+	float uvOffset[2] = { 0.0f, 0.0f };
+	float ao = 1.0f;
+	float alphaThreshold = 0.5f;
+	std::uint32_t v7Swizzle = 0u;
+	float diffuseRoughness = 0.0f;
 	std::uint32_t flags = 0u;
 	std::uint64_t baseTexHandle = 0u;
 	std::uint64_t rmaosTexHandle = 0u;

@@ -4906,7 +4906,7 @@ void GLView::paintGL()
 		bool fpsInHeader = false;
 		if ( auto * perfLbl = qobject_cast<QLabel *>( property( "wwPerfStatsLabel" ).value<QObject *>() ) ) {
 			if ( !cleanView && !fpsLine.isEmpty() && perfLbl->isVisible() ) {
-				const int availW = std::max( 0, perfLbl->width() - 18 );
+				const int availW = std::max( 0, perfLbl->width() - 12 );
 				const QFontMetrics pfm( perfLbl->font() );
 				QString shown = fpsLine;
 				if ( availW > 24 && pfm.horizontalAdvance( shown ) > availW ) {
