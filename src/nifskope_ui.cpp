@@ -32653,6 +32653,18 @@ void NifSkope::restoreUi()
 				btn->setStyleSheet( vpTitleBtnQss );
 			}
 			if ( vpLay->indexOf( ui->tView ) < 0 ) {
+				if ( !vpTitle->findChild<QLabel *>( QStringLiteral( "ViewportPerfStatsLabel" ) ) ) {
+					auto * perfLbl = new QLabel( vpTitle );
+					perfLbl->setObjectName( QStringLiteral( "ViewportPerfStatsLabel" ) );
+					perfLbl->setAlignment( Qt::AlignLeft | Qt::AlignVCenter );
+					perfLbl->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Fixed );
+					perfLbl->setMinimumWidth( 0 );
+					perfLbl->setStyleSheet( QStringLiteral(
+						"QLabel#ViewportPerfStatsLabel { color: #8c929c; font-size: 8pt; font-weight: 500; padding-left: 9px; padding-right: 9px; background: transparent; }" ) );
+					vpLay->insertWidget( std::min( 1, vpLay->count() ), perfLbl, 1, Qt::AlignVCenter );
+					if ( ogl )
+						ogl->setProperty( "wwPerfStatsLabel", QVariant::fromValue<QObject *>( perfLbl ) );
+				}
 				int insertAt = vpLay->count();
 				if ( auto * closeBtn = vpTitle->findChild<QToolButton *>( QStringLiteral( "PbrDockCloseBtn" ) ) ) {
 					const int closeIdx = vpLay->indexOf( closeBtn );

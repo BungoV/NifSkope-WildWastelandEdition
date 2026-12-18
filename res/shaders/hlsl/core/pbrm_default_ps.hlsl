@@ -1204,7 +1204,12 @@ void frag_main()
 			float chk = fmod( abs( uvc.x + uvc.y ), 2.0 ) < 0.5 ? 0.85 : 0.35;
 			flatCol = float3( frac( offset ), chk );
 		}
-		fragColor = float4( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ), 1.0 );
+#ifdef WW_CELLLIGHTS
+		if ( cellOn && cellIsOn && cellIsLinear )
+			fragColor = float4( -( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ) + (float3)( 1.0 ) ), 1.0 );
+		else
+#endif
+			fragColor = float4( clamp( flatCol, (float3)( 0.0 ), (float3)( 1.0 ) ), 1.0 );
 	}
 #ifdef WW_CELLLIGHTS
 	/* lane PBRMVIEWS1: as fo4_default.frag (FO4CELLGI1), the probe and pass views compile only under the loader's

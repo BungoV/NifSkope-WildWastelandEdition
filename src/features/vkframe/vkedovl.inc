@@ -22,6 +22,7 @@ struct EdOvlSpan
 	std::uint32_t vertCount = 0;
 	float pointSize = 4.0f;
 	bool depthBias = false;
+	float outlinePx = 0.0f;
 };
 
 struct EdOvlState
@@ -36,6 +37,9 @@ struct EdOvlState
 	VkRenderPass pass = VK_NULL_HANDLE;
 	VkPipeline pipe[WwVkPresent::EdOvlKinds] = {};
 	VkPipeline pipeTrisBias = VK_NULL_HANDLE;
+	VkPipeline pipeOutlineMask = VK_NULL_HANDLE;
+	VkPipeline pipeOutlineDraw = VK_NULL_HANDLE;
+	VkPipeline pipeOutlineClear = VK_NULL_HANDLE;
 	int pipeSamples = 0;
 
 	VkImageView vColor[kViewSlots] = {};
@@ -119,10 +123,12 @@ void edOvlPipesDrop()
 			E.pipe[k] = VK_NULL_HANDLE;
 		}
 	}
-	if ( E.pipeTrisBias ) {
-		if ( v.dev )
-			v.vkDestroyPipeline( v.dev, E.pipeTrisBias, nullptr );
-		E.pipeTrisBias = VK_NULL_HANDLE;
+	for ( VkPipeline * p : { &E.pipeTrisBias, &E.pipeOutlineMask, &E.pipeOutlineDraw, &E.pipeOutlineClear } ) {
+		if ( *p ) {
+			if ( v.dev )
+				v.vkDestroyPipeline( v.dev, *p, nullptr );
+			*p = VK_NULL_HANDLE;
+		}
 	}
 	if ( E.pass ) {
 		if ( v.dev )
@@ -309,7 +315,7 @@ bool edOvlPipes( int samples, std::string & why )
 	dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
 	dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
 	VkRenderPassCreateInfo rci { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
 	rci.attachmentCount = 2;
@@ -437,6 +443,72 @@ bool edOvlPipes( int samples, std::string & why )
 		why = "vkCreateGraphicsPipelines (edovl bias, " + std::to_string( samples ) + " samples) failed";
 		return false;
 	}
+
+	// Wave 277u: GPU stencil silhouette outline pipelines (bit 0x80, zero wireframe, 8-tap screen-space dilation)
+	VkPipelineColorBlendAttachmentState cbNoColor = cb;
+	cbNoColor.colorWriteMask = 0;
+	cbNoColor.blendEnable = VK_FALSE;
+	VkPipelineColorBlendStateCreateInfo cbsNoColor = cbs;
+	cbsNoColor.pAttachments = &cbNoColor;
+
+	VkStencilOpState stMask {};
+	stMask.failOp = VK_STENCIL_OP_REPLACE;
+	stMask.passOp = VK_STENCIL_OP_REPLACE;
+	stMask.depthFailOp = VK_STENCIL_OP_REPLACE;
+	stMask.compareOp = VK_COMPARE_OP_ALWAYS;
+	stMask.compareMask = 0x80u;
+	stMask.writeMask = 0x80u;
+	stMask.reference = 0x80u;
+
+	VkPipelineDepthStencilStateCreateInfo dsMask { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+	dsMask.depthTestEnable = VK_FALSE;
+	dsMask.depthWriteEnable = VK_FALSE;
+	dsMask.stencilTestEnable = VK_TRUE;
+	dsMask.front = stMask;
+	dsMask.back = stMask;
+
+	VkStencilOpState stDraw {};
+	stDraw.failOp = VK_STENCIL_OP_KEEP;
+	stDraw.passOp = VK_STENCIL_OP_KEEP;
+	stDraw.depthFailOp = VK_STENCIL_OP_KEEP;
+	stDraw.compareOp = VK_COMPARE_OP_NOT_EQUAL;
+	stDraw.compareMask = 0x80u;
+	stDraw.writeMask = 0x00u;
+	stDraw.reference = 0x80u;
+
+	VkPipelineDepthStencilStateCreateInfo dsDraw = dsMask;
+	dsDraw.front = stDraw;
+	dsDraw.back = stDraw;
+
+	VkStencilOpState stClear = stMask;
+	stClear.failOp = VK_STENCIL_OP_ZERO;
+	stClear.passOp = VK_STENCIL_OP_ZERO;
+	stClear.depthFailOp = VK_STENCIL_OP_ZERO;
+	stClear.reference = 0x00u;
+
+	VkPipelineDepthStencilStateCreateInfo dsClear = dsMask;
+	dsClear.front = stClear;
+	dsClear.back = stClear;
+
+	VkGraphicsPipelineCreateInfo gpOvl[3] = {
+		gp[WwVkPresent::EdOvlTrisAlpha],
+		gp[WwVkPresent::EdOvlTrisAlpha],
+		gp[WwVkPresent::EdOvlTrisAlpha]
+	};
+	gpOvl[0].pDepthStencilState = &dsMask;
+	gpOvl[0].pColorBlendState = &cbsNoColor;
+	gpOvl[1].pDepthStencilState = &dsDraw;
+	gpOvl[2].pDepthStencilState = &dsClear;
+	gpOvl[2].pColorBlendState = &cbsNoColor;
+	VkPipeline outPipes[3] = {};
+	if ( v.vkCreateGraphicsPipelines( v.dev, tone().cache, 3, gpOvl, nullptr, outPipes ) != VK_SUCCESS ) {
+		edOvlPipesDrop();
+		why = "vkCreateGraphicsPipelines (edovl outline, " + std::to_string( samples ) + " samples) failed";
+		return false;
+	}
+	E.pipeOutlineMask = outPipes[0];
+	E.pipeOutlineDraw = outPipes[1];
+	E.pipeOutlineClear = outPipes[2];
 	E.pipeSamples = samples;
 	toneCacheSave();
 	return true;
@@ -501,7 +573,7 @@ bool edOvlWorker( void *, std::string & why )
 	mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
 		| VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 	mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 	v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
 		0, 1, &mb, 0, nullptr, 0, nullptr );
@@ -527,6 +599,45 @@ bool edOvlWorker( void *, std::string & why )
 	for ( const EdOvlSpan & sp : E.jobSpans ) {
 		if ( sp.vertCount == 0 )
 			continue;
+		if ( sp.outlinePx > 0.0f ) {
+			// Pass 1: mark interior in stencil bit 0x80 (color mask = 0)
+			v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, E.pipeOutlineMask );
+			v.vkCmdPushConstants( cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, std::uint32_t( sizeof( EdOvlPc ) ), &curPc );
+			v.vkCmdDraw( cmd, sp.vertCount, 1, sp.firstVert, 0 );
+
+			// Pass 2: 8-tap screen-space dilated silhouette clipped to stencil bit 0x80 == 0
+			v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, E.pipeOutlineDraw );
+			const float ndcX = ( E.w > 0 ) ? ( sp.outlinePx * 2.0f / float( E.w ) ) : 0.0f;
+			const float ndcY = ( E.h > 0 ) ? ( sp.outlinePx * 2.0f / float( E.h ) ) : 0.0f;
+			static constexpr float kDir[8][2] = {
+				{  1.0f,  0.0f }, { -1.0f,  0.0f }, {  0.0f,  1.0f }, {  0.0f, -1.0f },
+				{  0.70710678f,  0.70710678f }, { -0.70710678f,  0.70710678f },
+				{  0.70710678f, -0.70710678f }, { -0.70710678f, -0.70710678f }
+			};
+			for ( int tap = 0; tap < 8; tap++ ) {
+				EdOvlPc tapPc = curPc;
+				const float dx = kDir[tap][0] * ndcX;
+				const float dy = kDir[tap][1] * ndcY;
+				for ( int col = 0; col < 4; col++ ) {
+					const float wRow = curPc.mvp[col * 4 + 3];
+					tapPc.mvp[col * 4 + 0] += dx * wRow;
+					tapPc.mvp[col * 4 + 1] += dy * wRow;
+				}
+				v.vkCmdPushConstants( cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+					0, std::uint32_t( sizeof( EdOvlPc ) ), &tapPc );
+				v.vkCmdDraw( cmd, sp.vertCount, 1, sp.firstVert, 0 );
+			}
+
+			// Pass 3: restore unshifted MVP and clear stencil bit 0x80
+			v.vkCmdPushConstants( cmd, E.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, std::uint32_t( sizeof( EdOvlPc ) ), &curPc );
+			v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, E.pipeOutlineClear );
+			v.vkCmdDraw( cmd, sp.vertCount, 1, sp.firstVert, 0 );
+			boundKind = -1;
+			boundBias = false;
+			continue;
+		}
 		const bool wantBias = ( sp.kind == WwVkPresent::EdOvlTrisAlpha ) && sp.depthBias;
 		if ( sp.kind != boundKind || wantBias != boundBias ) {
 			VkPipeline pl = wantBias ? E.pipeTrisBias : E.pipe[sp.kind];
@@ -632,6 +743,17 @@ void edOvlPush( EdOvlKind kind, const EdOvlVert * verts, std::size_t count )
 	} else {
 		E.spans.push_back( EdOvlSpan{ k, first, cnt, pt, isBias } );
 	}
+}
+
+void edOvlPushOutline( const EdOvlVert * verts, std::size_t count, float widthPx )
+{
+	if ( !verts || count == 0 || widthPx <= 0.0f )
+		return;
+	EdOvlState & E = edOvl();
+	const std::uint32_t first = std::uint32_t( E.verts.size() );
+	const std::uint32_t cnt = std::uint32_t( count );
+	E.verts.insert( E.verts.end(), verts, verts + count );
+	E.spans.push_back( EdOvlSpan { EdOvlTrisAlpha, first, cnt, E.pc.pointSize, false, widthPx } );
 }
 
 bool edOvlFlush( std::string & why )

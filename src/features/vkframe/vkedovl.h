@@ -40,6 +40,8 @@ bool edOvlGetXray();
 void edOvlSetDepthBias( bool bias );
 //! Append vertices to one of the 5 overlay primitive queues (depth/xray lines, depth/xray points, alpha tris).
 void edOvlPush( EdOvlKind kind, const EdOvlVert * verts, std::size_t count );
+//! Append filled object triangles to render as a Blender-style GPU stencil silhouette outline (width in pixels).
+void edOvlPushOutline( const EdOvlVert * verts, std::size_t count, float widthPx = 2.0f );
 //! Record and submit all queued batches onto the current Vulkan view slot on the present worker.
 bool edOvlFlush( std::string & why );
 //! Release all Vulkan resources held by the 3D editor overlay module (called on shutdown / dropView).

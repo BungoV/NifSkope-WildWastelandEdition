@@ -150,6 +150,11 @@ bool ToneSample( ToneJob j, F4FX_ImageSpace p, int2 px, uint s, float3 foBloom, 
 		v = x;
 		return true;
 	}
+	// Wave 277t: Un-tonemapped flat/split channel pass-through (encoded as -(flatCol + 1.0) in RGBA16F ToneFrame)
+	if ( x.r < -0.5f && x.g < -0.5f && x.b < -0.5f ) {
+		v = float4( clamp( -x.rgb - 1.0f, 0.0f, 1.0f ), 1.0f );
+		return true;
+	}
 	v = float4( F4FX_Dither8( F4FX_CellImageSpace( sqrt( max( x.rgb, zero ) ), measureOn, mb, gain, foHere, p, ToneLut,
 		ToneLinearClamp ), uint2( fc ), j.ints.y, j.ints.z ), 1.0f );
 	return true;

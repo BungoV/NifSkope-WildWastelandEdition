@@ -4868,14 +4868,14 @@ void GLView::paintGL()
 				if ( GetProcessMemoryInfo( GetCurrentProcess(), &pmc, sizeof( pmc ) ) ) {
 					const double mb = double( pmc.WorkingSetSize ) / ( 1024.0 * 1024.0 );
 					ramStr = ( mb >= 1024.0 )
-						? QStringLiteral( "   %1 GB RAM" ).arg( mb / 1024.0, 0, 'f', 2 )
-						: QStringLiteral( "   %1 MB RAM" ).arg( std::llround( mb ) );
+						? QStringLiteral( " - %1 GB RAM" ).arg( mb / 1024.0, 0, 'f', 2 )
+						: QStringLiteral( " - %1 MB RAM" ).arg( std::llround( mb ) );
 				}
 #endif
 				const QString gpuStr = fm.gpuN > 0
-					? QStringLiteral( "   %1 ms GPU" ).arg( fm.gpuMs / double( fm.gpuN ), 0, 'f', 2 )
+					? QStringLiteral( " - %1 ms GPU" ).arg( fm.gpuMs / double( fm.gpuN ), 0, 'f', 2 )
 					: QString();
-				fm.line = QStringLiteral( "%1 fps   %2 ms CPU%3%4   vk-pure" )
+				fm.line = QStringLiteral( "%1 fps - %2 ms CPU%3%4" )
 					.arg( double( fm.frames ) * 1000.0 / double( ms ), 0, 'f', 1 )
 					.arg( fm.cpuMs / double( fm.frames ), 0, 'f', 2 )
 					.arg( gpuStr, ramStr );
@@ -4887,7 +4887,31 @@ void GLView::paintGL()
 			}
 			fpsLine = fm.line.isEmpty() ? QStringLiteral( "-- fps" ) : fm.line;
 		}
-		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || !fpsLine.isEmpty() || wwSplitOn ) ) {
+		bool fpsInHeader = false;
+		if ( auto * perfLbl = qobject_cast<QLabel *>( property( "wwPerfStatsLabel" ).value<QObject *>() ) ) {
+			if ( !cleanView && !fpsLine.isEmpty() && perfLbl->isVisible() ) {
+				const int availW = std::max( 0, perfLbl->width() - 18 );
+				const QFontMetrics pfm( perfLbl->font() );
+				QString shown = fpsLine;
+				if ( availW > 24 && pfm.horizontalAdvance( shown ) > availW ) {
+					QStringList parts = fpsLine.split( QStringLiteral( " - " ), Qt::SkipEmptyParts );
+					while ( parts.size() > 1 && pfm.horizontalAdvance( shown ) > availW ) {
+						parts.removeLast();
+						shown = parts.join( QStringLiteral( " - " ) );
+					}
+					if ( pfm.horizontalAdvance( shown ) > availW )
+						shown = pfm.elidedText( shown, Qt::ElideRight, availW );
+				}
+				if ( perfLbl->text() != shown )
+					perfLbl->setText( shown );
+				fpsInHeader = true;
+			} else if ( cleanView || fpsLine.isEmpty() ) {
+				if ( !perfLbl->text().isEmpty() )
+					perfLbl->clear();
+				fpsInHeader = true;
+			}
+		}
+		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || ( !fpsLine.isEmpty() && !fpsInHeader ) || wwSplitOn ) ) {
 			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
 				QPainter painter( painterDevice );
 				if ( wwSplitOn ) {
@@ -4902,7 +4926,7 @@ void GLView::paintGL()
 					if ( pillW->isVisible() )
 						pillW->hide();
 				}
-				if ( !fpsLine.isEmpty() ) {
+				if ( !fpsLine.isEmpty() && !fpsInHeader ) {
 					painter.setRenderHint( QPainter::Antialiasing, true );
 					painter.setRenderHint( QPainter::TextAntialiasing, true );
 					QFont f( QStringLiteral( "Segoe UI" ) );
@@ -9505,13 +9529,9 @@ void GLView::drawObjectOutlines()
 {
 	float dpr = float( devicePixelRatioF() );
 
-	// Pure-Vulkan path (vkedovl): extract silhouette + boundary edges in view space and draw via EdOvlLinesXray
+	// Pure-Vulkan path (vkedovl): GPU stencil silhouette outline (bit 0x80, zero internal wireframe)
 	if ( scene && scene->vkEdOvlActive ) {
 		const bool cpuSkin = scene->hasOption( Scene::DoSkinning );
-		WwVkPresent::edOvlSetXray( true );
-		scene->loadModelViewMatrix( Transform() );
-		scene->setGLLineWidth( 2.4f * dpr );
-
 		for ( int b : objSelection ) {
 			QVector<Shape *> shs;
 			for ( Shape * s : scene->shapes ) {
@@ -9540,8 +9560,20 @@ void GLView::drawObjectOutlines()
 				? FloatVector4( 1.0f, 1.0f, 1.0f, 1.0f )
 				: b == objActive ? FloatVector4( 1.0f, 0.616f, 0.0f, 1.0f )	// #FF9D00
 				: FloatVector4( 1.0f, 0.447f, 0.0f, 1.0f );				// #FF7200
+			const auto toU8 = []( float f ) -> std::uint32_t {
+				return std::uint32_t( std::lround( std::clamp( f, 0.0f, 1.0f ) * 255.0f ) );
+			};
+			const std::uint32_t rgba = toU8( outlineColor[0] )
+				| ( toU8( outlineColor[1] ) << 8 )
+				| ( toU8( outlineColor[2] ) << 16 )
+				| ( toU8( outlineColor[3] ) << 24 );
 
-			QVector<Vector3> silLines;
+			std::vector<WwVkPresent::EdOvlVert> triVerts;
+			std::size_t totalTris = 0;
+			for ( Shape * shape : shs )
+				totalTris += std::size_t( shape->triangles.size() );
+			triVerts.reserve( totalTris * 3u );
+
 			for ( Shape * shape : shs ) {
 				const int nv = shape->verts.size();
 				const Transform mv = shape->viewTrans();
@@ -9551,44 +9583,18 @@ void GLView::drawObjectOutlines()
 					const Vector3 pLocal = skinned ? shape->skinVertex( i, shape->verts.at( i ) ) : shape->verts.at( i );
 					vv[i] = mv * pLocal;
 				}
-				std::unordered_map<std::uint64_t, std::uint8_t> edgeMask;
-				edgeMask.reserve( std::size_t( shape->triangles.size() ) * 2u );
-				auto addEdge = [&]( int a, int c, std::uint8_t bit ) {
-					const std::uint32_t lo = std::uint32_t( std::min( a, c ) );
-					const std::uint32_t hi = std::uint32_t( std::max( a, c ) );
-					const std::uint64_t key = ( std::uint64_t( lo ) << 32 ) | std::uint64_t( hi );
-					edgeMask[key] |= bit;
-				};
 				for ( const Triangle & t : shape->triangles ) {
 					if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
 						continue;
-					const Vector3 & p0 = vv[t[0]];
-					const Vector3 & p1 = vv[t[1]];
-					const Vector3 & p2 = vv[t[2]];
-					const Vector3 n = Vector3::crossproduct( p1 - p0, p2 - p0 );
-					// View-space camera is at origin looking down -Z; front-facing when dot(n, -p0) > 0
-					const bool front = ( Vector3::dotproduct( n, p0 ) < 0.0f );
-					const std::uint8_t bit = front ? 1u : 2u;
-					addEdge( t[0], t[1], bit );
-					addEdge( t[1], t[2], bit );
-					addEdge( t[2], t[0], bit );
-				}
-				for ( const auto & kv : edgeMask ) {
-					// Silhouette edge (front+back) or open boundary of front-facing mesh (bit == 1)
-					if ( kv.second == 3u || kv.second == 1u ) {
-						const int a = int( kv.first >> 32 );
-						const int c = int( kv.first & 0xFFFFFFFFULL );
-						silLines.append( vv[a] );
-						silLines.append( vv[c] );
+					for ( int k = 0; k < 3; k++ ) {
+						const Vector3 & p = vv[t[k]];
+						triVerts.push_back( WwVkPresent::EdOvlVert { p[0], p[1], p[2], rgba } );
 					}
 				}
 			}
-			if ( !silLines.isEmpty() ) {
-				scene->setGLColor( outlineColor );
-				scene->drawLines( silLines.constData(), size_t( silLines.size() ), nullptr );
-			}
+			if ( !triVerts.empty() )
+				WwVkPresent::edOvlPushOutline( triVerts.data(), triVerts.size(), 1.8f * dpr );
 		}
-		WwVkPresent::edOvlSetXray( false );
 		return;
 	}
 
