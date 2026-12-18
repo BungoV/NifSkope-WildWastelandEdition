@@ -663,8 +663,8 @@ bool lodgenBuildTerrainChunk( NifModel * nif, const EsmWorld & world,
 	if ( !nif )
 		return fail( QStringLiteral( "no model" ) );
 	const int dim = opts.dim;
-	if ( dim != 4 && dim != 8 && dim != 16 && dim != 32 )
-		return fail( QStringLiteral( "dim must be 4, 8, 16 or 32" ) );
+	if ( dim != 2 && dim != 4 && dim != 8 && dim != 16 && dim != 32 )
+		return fail( QStringLiteral( "dim must be 2, 4, 8, 16 or 32" ) );
 	if ( chunkX % dim || chunkY % dim )
 		return fail( QString( "chunk (%1,%2) is not aligned to dim %3" )
 			.arg( chunkX ).arg( chunkY ).arg( dim ) );
@@ -4518,14 +4518,14 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	if ( !nif && !rawOut )
 		return fail( QStringLiteral( "no model" ) );
 	const int dim = opts.dim;
-	if ( dim != 4 && dim != 8 && dim != 16 && dim != 32 )
-		return fail( QStringLiteral( "dim must be 4, 8, 16 or 32" ) );
+	if ( dim != 2 && dim != 4 && dim != 8 && dim != 16 && dim != 32 )
+		return fail( QStringLiteral( "dim must be 2, 4, 8, 16 or 32" ) );
 	if ( chunkX % dim || chunkY % dim )
 		return fail( QString( "chunk (%1,%2) is not aligned to dim %3" )
 			.arg( chunkX ).arg( chunkY ).arg( dim ) );
 	const int lodLevel = opts.lodLevel >= 0 ? opts.lodLevel
-		: ( dim == 4 ? 0 : dim == 8 ? 1 : dim == 16 ? 2 : 3 );
-	const int segs = ( dim == 4 ) ? 16 : 1;
+		: ( dim <= 4 ? 0 : dim == 8 ? 1 : dim == 16 ? 2 : 3 );
+	const int segs = ( dim == 4 ) ? 16 : ( dim == 2 ) ? 4 : 1;
 	const float invDim = 1.0f / float( dim );
 	const float cwX = float( chunkX ) * 4096.0f, cwY = float( chunkY ) * 4096.0f;
 
@@ -4773,7 +4773,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		qint64 leafTrisBefore = 0, leafTrisAfter = 0;
 	};
 	QHash<QString, TreeLod4Cached> treeLod4Cache;
-	const float nearDimMult = ( dim >= 32 ) ? 4.0f : ( dim >= 16 ) ? 2.0f : ( dim >= 8 ) ? 1.0f : 0.5f;
+	const float nearDimMult = ( dim >= 32 ) ? 4.0f : ( dim >= 16 ) ? 2.0f : ( dim >= 8 ) ? 1.0f : ( dim >= 4 ) ? 0.5f : 0.25f;
 	const float nearMinRadForDim = opts.hlodNearMinRadius * nearDimMult;
 	const bool hlodRemeshActive = opts.hlodFromNear && ( lodLevel >= 1 || rawOut != nullptr );
 	auto isNearExcludedName = []( const QString & s ) -> bool {
@@ -5348,14 +5348,21 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					const bool isLeaf = ts.hasAlpha || ts.matAlphaTest || ts.nearFacts.alphaTest;
 					if ( isLeaf ) {
 						entry.leafTrisBefore += ts.tris.size();
-						qint64 cb = 0, ca = 0;
-						lodgenThinLeafCards( ts, 0.45f, 1.42f, &cb, &ca );
-						entry.leafCardsBefore += cb;
-						entry.leafCardsAfter += ca;
-						entry.leafTrisAfter += ts.tris.size();
+						if ( dim <= 2 ) {
+							// LOD2 (2x2): keep real 3D tree foliage 1:1 (no card deletion or centroid scaling
+							// that disconnects twig clusters from branches).
+							entry.leafTrisAfter += ts.tris.size();
+						} else {
+							qint64 cb = 0, ca = 0;
+							lodgenThinLeafCards( ts, 0.45f, 1.42f, &cb, &ca );
+							entry.leafCardsBefore += cb;
+							entry.leafCardsAfter += ca;
+							entry.leafTrisAfter += ts.tris.size();
+						}
 					} else {
 						entry.trunkBefore += ts.tris.size();
-						lodgenSimplifyTreeTrunk( ts, 0.40f );
+						if ( dim > 2 )
+							lodgenSimplifyTreeTrunk( ts, 0.40f );
 						entry.trunkAfter += ts.tris.size();
 					}
 				}
@@ -5389,7 +5396,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		const bool isTree = baseIsTree || std::memcmp( &base.type, "TREE", 4 ) == 0
 			|| lodgenIsTreeModel( model );
 		quint32 treeHash = 0;
-		if ( isTree ) {
+		if ( isTree && !usedNearTreeLod4 ) {
 			treeHash = ( quint32( qRound( r.pos[0] ) ) * 2654435761U )
 				^ ( quint32( qRound( r.pos[1] ) ) * 40503U );
 			Matrix rz;
@@ -5397,7 +5404,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				float( treeHash % 360U ) * 0.01745329f );
 			xf.rotation = xf.rotation * rz;
 		}
-		const bool mirrorU = isTree && ( ( treeHash >> 8 ) & 1 );
+		const bool mirrorU = isTree && !usedNearTreeLod4 && ( ( treeHash >> 8 ) & 1 );
 
 		// cell attribution for the dim4 segment split
 		int cellIdx = 0;
@@ -5697,7 +5704,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			// One bucket per distinct material: textures, the specular slot, the constants and the source
 			// material's name, so two sources sharing a diffuse but not a material never merge into one shape
 			// (they used to: the key was the diffuse and normal alone).
-			ObjBucket & bucket = buckets[s.tex0.toLower() + QChar( '|' ) + s.tex1.toLower() + QChar( '|' )
+			const bool shapeHasAlpha = s.hasAlpha || s.matAlphaTest || s.nearFacts.alphaTest;
+			const QString baseKey = s.tex0.toLower() + QChar( '|' ) + s.tex1.toLower() + QChar( '|' )
 				+ s.tex7.toLower() + QChar( '|' ) + s.matName.toLower()
 				+ QString( "|%1|%2" ).arg( double( s.smoothness ) ).arg( double( s.specMult ) )
 				// two sources that emit differently are two shapes: the key says so
@@ -5707,11 +5715,23 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				+ ( shapeGlow ? ( QStringLiteral( "|glow|" ) + s.glowTex.toLower() ) : QString() )
 				+ ( shapeG2p ? ( QStringLiteral( "|g2p|" ) + s.g2pTex.toLower()
 					+ QString( "|%1" ).arg( double( shapeG2pScale ) ) ) : QString() )
-				+ ( s.hasAlpha ? QStringLiteral( "|at" ) : QString() )
+				+ ( shapeHasAlpha ? QStringLiteral( "|at" ) : QString() )
 				+ ( shapeCat.isEmpty() ? QString() : ( QStringLiteral( "|cat=" ) + shapeCat ) )
 				+ ( shapeXesp.isEmpty() ? QString() : ( QStringLiteral( "|xesp=" ) + shapeXesp ) )
 				+ ( placementProtoTag.isEmpty() ? QString() : ( QStringLiteral( "|proto=" ) + placementProtoTag ) )
-				+ ( shapeDecal ? QStringLiteral( "|dec" ) : QString() )];
+				+ ( shapeDecal ? QStringLiteral( "|dec" ) : QString() );
+			QString bucketKey = baseKey;
+			if ( !rawOut ) {
+				for ( int part = 0; part < 32; part++ ) {
+					const QString tryKey = ( part == 0 ) ? baseKey : ( baseKey + QStringLiteral( "#p" ) + QString::number( part ) );
+					auto bit = buckets.constFind( tryKey );
+					if ( bit == buckets.constEnd() || bit->pos.size() + s.pos.size() <= 65535 ) {
+						bucketKey = tryKey;
+						break;
+					}
+				}
+			}
+			ObjBucket & bucket = buckets[bucketKey];
 			if ( bucket.cellTris.isEmpty() ) {
 				bucket.cellTris.resize( segs );
 				bucket.tex0 = s.tex0;
@@ -5725,9 +5745,9 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.ownEmit = shapeOwnEmit;
 				bucket.glowFlag = shapeGlow;
 				bucket.glowTex = shapeGlow ? s.glowTex : QString();
-				bucket.hasAlpha = s.hasAlpha;
-				bucket.alphaFlags = s.alphaFlags;
-				bucket.alphaThreshold = s.alphaThreshold;
+				bucket.hasAlpha = shapeHasAlpha;
+				bucket.alphaFlags = s.hasAlpha ? s.alphaFlags : 4844;
+				bucket.alphaThreshold = s.hasAlpha ? s.alphaThreshold : 128;
 				bucket.g2pFlag = shapeG2p;
 				bucket.g2pScale = shapeG2pScale;
 				bucket.g2pTex = shapeG2p ? s.g2pTex : QString();
@@ -5827,7 +5847,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				bucket.uv.append( mirrorU
 					? Vector2( uMid - s.uv[v][0], s.uv[v][1] ) : s.uv[v] );
 				Color4 c = idColor;
-				if ( opts.hlodFromNear && lodLevel >= 1 ) {
+				if ( opts.hlodFromNear && ( lodLevel >= 1 || dim == 2 ) ) {
 					// Wave 118: forward real source NIF vertex colors (or white when untinted) into pre-remesh
 					// LOD8+ .BTO so hlodremesh bakes exact g2p (paletteScale * vc.r) and vertex tints!
 					c = ( s.colStream && s.vcFlag && v < s.col.size() )
@@ -6008,7 +6028,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 		rawOut->bsVer = 130U;
 		rawOut->buckets.clear();
 		rawOut->buckets.reserve( size_t( bucketCount ) );
-		const bool forwardSrcVCol = opts.hlodFromNear && lodLevel >= 1;
+		const bool forwardSrcVCol = opts.hlodFromNear && ( lodLevel >= 1 || dim == 2 );
 		const float fDim = float( dim );
 		int bIdx = 0;
 		for ( auto it = buckets.begin(); it != buckets.end(); ++it, ++bIdx ) {
@@ -6091,7 +6111,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 	// Built rather than hardcoded once the extra channels are in play: the stride is whatever the flags add up
 	// to, and a constant that disagrees with the flags writes a file whose Data Size and vertex rows do not
 	// match -- which reads as corruption, not as a wrong number.
-	const bool forwardSrcVCol = opts.hlodFromNear && lodLevel >= 1;
+	const bool forwardSrcVCol = opts.hlodFromNear && ( lodLevel >= 1 || dim == 2 );
 	const bool writeVCol = opts.identity || forwardSrcVCol;
 	BSVertexDesc objDesc( writeVCol ? OBJ_VERTEX_DESC_COLORS : OBJ_VERTEX_DESC );
 	const bool extraChannels = opts.identity && opts.objectChannels;
@@ -6310,6 +6330,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 			sf1 |= ( 1U << 26 ); // SLSF1_Decal (Wave 132: Marmoset decal_prio!)
 		nif->set<quint32>( iShader, "Shader Flags 1", sf1 );
 		quint32 sf2 = writeVCol ? ( 5U | 0x20U ) : 5U;   // vertex-colours bit with identity or pre-remesh vcol forwarding
+		if ( bucket.hasAlpha || bucket.isTreeBucket )
+			sf2 |= ( 1U << 4 ); // SLSF2_Double_Sided (leaf cards & cutouts)
 		if ( hasGlowTex )
 			sf2 |= ( 1U << 6 ); // SLSF2_Glow_Map (Wave 145A)
 		nif->set<quint32>( iShader, "Shader Flags 2", sf2 );

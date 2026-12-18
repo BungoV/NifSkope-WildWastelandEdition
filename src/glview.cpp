@@ -4825,6 +4825,16 @@ void GLView::paintGL()
 			std::fprintf( stderr, "vk pure paint: %s\n", pureWhy.c_str() );
 		if ( isCellScene )
 			wwCellGrassFrameEnd();
+		// Wave 275: Draw Pure-Vulkan editor overlays (object-mode selection outline, transform gizmos,
+		// edit-mode highlights) — paintEditorOverlays already routes all draws through vkedovl (0 GL calls).
+		if ( !scene->selecting ) {
+			WwVkPresent::edOvlBegin( proj.data(), 4.0f );
+			scene->vkEdOvlActive = true;
+			paintEditorOverlays( viewTrans );
+			scene->vkEdOvlActive = false;
+			std::string ovlWhy;
+			WwVkPresent::edOvlFlush( ovlWhy );
+		}
 
 		// 2D QPainter HUD onto pure-Vulkan CPU overlay image (vkoverlay.inc, zero GL)
 		WW_SWITCH_STATIC( bool, purePassTimeClean, wwEnvInt( "WW_RENDER_CLEAN" ) == 1 );
