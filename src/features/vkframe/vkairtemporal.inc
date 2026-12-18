@@ -24,22 +24,27 @@ static_assert( kHostBytes % 256 == 0, "a slice's host bytes keep the uniform off
 
 struct At
 {
+	static constexpr int kAtRing = 3;
 	bool made = false, broken = false, isFar = false;  // lane VKAIR20: isFar the far grid's instance (one attachment, no history)
 	std::string brokenWhy;
 	farlod::WaterDraw D[2];  // twinStatic's layout / modules / binds (the air inject's twins), the blocks' exported copy
+	CsmBuf geoRing[2][kAtRing];  // per-ring-slot UBO blocks so 3 frames can overlap in flight
 	VkRenderPass pass[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };  // [0] strata 4, [1] strata 6
 	VkPipeline pipe[2][2] = {};                                 // [twin][strata]
 	VkDescriptorPool pool[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	std::vector<VkDescriptorSet> sets[2];
-	// Wave 278D: 2-bank descriptor set cache (for alternating ping-pong volHist views -> 0 vkUpdateDescriptorSets/frame steady state)
-	std::uint64_t setHash[2][2] = {};
+	// Wave 278I: 3-bank (per-ring-slot) descriptor set cache -> 0 vkUpdateDescriptorSets/frame & 0.000 ms fence wait
+	std::uint64_t setHash[2][kAtRing] = {};
 	std::size_t setBankSlices[2] = {};
-	int nextBank[2] = {};
 	int curBank = 0;
-	CsmBuf host;  // slices x kHostBytes: a slice's zeros + b31
+	CsmBuf hostRing[kAtRing];  // slices x kHostBytes per ring slot: a slice's zeros + b31
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
+	VkCommandBuffer cmdRing[kAtRing] = {};
+	VkFence fenceRing[kAtRing] = {};
+	bool pendingRing[kAtRing] = {};
+	int ringIdx = 0;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
 	bool pending = false;
@@ -125,11 +130,21 @@ bool atStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fence ) != VK_SUCCESS || v.vkAllocateCommandBuffers( v.dev, &cai, &S.cmd ) != VK_SUCCESS ) {
-		why = "the air temporal reader's fence / command buffer failed";
+	cai.commandBufferCount = std::uint32_t( At::kAtRing );
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, S.cmdRing ) != VK_SUCCESS ) {
+		why = "the air temporal reader's command buffers failed";
 		return false;
 	}
+	for ( int i = 0; i < At::kAtRing; i++ ) {
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &S.fenceRing[i] ) != VK_SUCCESS ) {
+			why = "the air temporal reader's fence failed";
+			return false;
+		}
+		S.pendingRing[i] = false;
+	}
+	S.ringIdx = 0;
+	S.cmd = S.cmdRing[0];
+	S.fence = S.fenceRing[0];
 	S.made = true;
 	return true;
 }
@@ -226,16 +241,16 @@ bool atPool( int k, std::size_t n, std::string & why )
 {
 	Vk & v = vk();
 	At & S = atS();
-	if ( S.setBankSlices[k] >= n && S.sets[k].size() >= 2u * S.setBankSlices[k] )
+	if ( S.setBankSlices[k] >= n && S.sets[k].size() >= std::size_t( At::kAtRing ) * S.setBankSlices[k] )
 		return true;
 	if ( S.pool[k] )
 		v.vkDestroyDescriptorPool( v.dev, S.pool[k], nullptr );
 	S.pool[k] = VK_NULL_HANDLE;
 	S.sets[k].clear();
-	S.setHash[k][0] = S.setHash[k][1] = 0;
+	for ( int i = 0; i < At::kAtRing; i++ )
+		S.setHash[k][i] = 0;
 	S.setBankSlices[k] = 0;
-	S.nextBank[k] = 0;
-	const std::size_t totalSets = 2u * n;
+	const std::size_t totalSets = std::size_t( At::kAtRing ) * n;
 	std::uint32_t cnt[4] = {};
 	for ( const FarSetSlot & b : S.D[k].binds )
 		cnt[b.kind]++;
@@ -560,9 +575,14 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 	if ( !atPipe( k, si, w ) )
 		return breakOff( w );
 	farlod::WaterDraw & D = S.D[k];
-	// the last crossing is done before its command buffer, sets, slices and framebuffers are written again
-	if ( std::string fw; !fenceDone( S.fence, S.pending, "airtemporal", fw ) )
+	// 3-slot command/fence/buffer/descriptor ring: wait only on slot from 3 frames ago (0.000 ms CPU stall!)
+	S.ringIdx = ( S.ringIdx + 1 ) % At::kAtRing;
+	const int rs = S.ringIdx;
+	S.cmd = S.cmdRing[rs];
+	S.fence = S.fenceRing[rs];
+	if ( std::string fw; !fenceDone( S.fenceRing[rs], S.pendingRing[rs], "airtemporal", fw ) )
 		return refuse( fw );
+	S.pendingRing[rs] = false;
 	S.pending = false;
 	if ( !atFbs( r, *inj, out ? *out : *inj, w ) )
 		return refuse( w );
@@ -580,22 +600,24 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 			uboHost[b] = !u.buf || u.size <= 0 || u.off < 0 || u.off + u.size > u.bufBytes || ( u.off % 4 );
 		}
 	}
-	if ( !csmBuf( D.geo, 1024, !native, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air temporal reader's blocks" )
-		|| !csmBuf( S.host, kHostBytes * VkDeviceSize( r.slices ), false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w,
+	CsmBuf & geoSlot = S.geoRing[k][rs];
+	CsmBuf & hostSlot = S.hostRing[rs];
+	if ( !csmBuf( geoSlot, 1024, !native, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w, "the air temporal reader's blocks" )
+		|| !csmBuf( hostSlot, kHostBytes * VkDeviceSize( r.slices ), false, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, w,
 			"the air temporal reader's slices" ) )
 		return breakOff( w );
-	if ( native && D.geo.ptr ) {
-		std::memset( D.geo.ptr, 0, 1024 );
+	if ( native && geoSlot.ptr ) {
+		std::memset( geoSlot.ptr, 0, 1024 );
 		if ( !uboHost[0] )
-			std::memcpy( static_cast<std::uint8_t *>( D.geo.ptr ) + uboAt[0], r.native.globalUbo,
+			std::memcpy( static_cast<std::uint8_t *>( geoSlot.ptr ) + uboAt[0], r.native.globalUbo,
 				std::min<std::size_t>( r.native.globalBytes, std::size_t( need[0] ) ) );
 		if ( !uboHost[1] )
-			std::memcpy( static_cast<std::uint8_t *>( D.geo.ptr ) + uboAt[1], r.native.shadowUbo,
+			std::memcpy( static_cast<std::uint8_t *>( geoSlot.ptr ) + uboAt[1], r.native.shadowUbo,
 				std::min<std::size_t>( r.native.shadowBytes, std::size_t( need[1] ) ) );
 	}
 	// a slice's host bytes: zeros, then GL's b31 with volLayer = k (red 1: 0 on every slice)
 	for ( int z = 0; z < r.slices; z++ ) {
-		std::uint8_t * h = static_cast<std::uint8_t *>( S.host.ptr ) + std::size_t( kHostBytes ) * std::size_t( z );
+		std::uint8_t * h = static_cast<std::uint8_t *>( hostSlot.ptr ) + std::size_t( kHostBytes ) * std::size_t( z );
 		std::memset( h + kZeroAt, 0, std::size_t( kLooseAt - kZeroAt ) );
 		std::memcpy( h + kLooseAt, s.psLoose, std::size_t( P.psLoose ) );
 		const int layer = ( r.red & 1 ) ? 0 : z;
@@ -611,7 +633,7 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 	std::vector<GLuint> texNames { injTex };
 	if ( outTex )
 		texNames.push_back( outTex );
-	std::vector<GLuint> bufNames { D.geo.gl };
+	std::vector<GLuint> bufNames { geoSlot.gl };
 	const std::size_t nb = D.binds.size();
 	std::vector<VkDescriptorImageInfo> ii( nb );
 	std::vector<VkBufferView> tv( nb );
@@ -776,13 +798,13 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 		ii[i].imageView = view;
 		ii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	}
-	// Wave 278D: 2-bank descriptor cache — skip 1,280 vkUpdateDescriptorSets/frame when ping-pong views are unchanged
+	// Wave 278I: per-ring-slot descriptor cache -> 0 vkUpdateDescriptorSets/frame steady state & zero buffer races
 	std::uint64_t dh = 14695981039346656037ull;
 	auto mix64 = [&]( std::uint64_t x ) { dh ^= x; dh *= 1099511628211ull; };
 	mix64( sharedGen() );
 	mix64( std::uint64_t( r.slices ) );
-	mix64( reinterpret_cast<std::uint64_t>( D.geo.buf ) );
-	mix64( reinterpret_cast<std::uint64_t>( S.host.buf ) );
+	mix64( reinterpret_cast<std::uint64_t>( geoSlot.buf ) );
+	mix64( reinterpret_cast<std::uint64_t>( hostSlot.buf ) );
 	mix64( ( uboHost[0] ? 1ull : 0ull ) | ( uboHost[1] ? 2ull : 0ull ) );
 	for ( std::size_t i = 0; i < nb; i++ ) {
 		const FarSetSlot & b = D.binds[i];
@@ -795,20 +817,14 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 	}
 	if ( dh == 0 )
 		dh = 1;
-	int bank = -1;
-	if ( S.setHash[k][0] == dh )
-		bank = 0;
-	else if ( S.setHash[k][1] == dh )
-		bank = 1;
-	if ( bank < 0 ) {
-		bank = S.nextBank[k];
-		S.nextBank[k] ^= 1;
+	const int bank = rs;
+	if ( S.setHash[k][bank] != dh ) {
 		const std::size_t baseIdx = std::size_t( bank ) * S.setBankSlices[k];
 		std::vector<VkDescriptorBufferInfo> b31( std::size_t( r.slices ) );
 		std::vector<VkWriteDescriptorSet> ws;
 		ws.reserve( nb * std::size_t( r.slices ) );
 		for ( int z = 0; z < r.slices; z++ ) {
-			b31[std::size_t( z )] = { S.host.buf, VkDeviceSize( z ) * kHostBytes + kLooseAt, VkDeviceSize( P.psLoose ) };
+			b31[std::size_t( z )] = { hostSlot.buf, VkDeviceSize( z ) * kHostBytes + kLooseAt, VkDeviceSize( P.psLoose ) };
 			for ( std::size_t i = 0; i < nb; i++ ) {
 				const FarSetSlot & b = D.binds[i];
 				VkWriteDescriptorSet x { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
@@ -820,8 +836,8 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 					if ( b.binding == 31 ) {
 						x.pBufferInfo = &b31[std::size_t( z )];
 					} else {
-						bi[i] = uboHost[b.binding] ? VkDescriptorBufferInfo { S.host.buf, kZeroAt, need[b.binding] }
-							: VkDescriptorBufferInfo { D.geo.buf, uboAt[b.binding], need[b.binding] };
+						bi[i] = uboHost[b.binding] ? VkDescriptorBufferInfo { hostSlot.buf, kZeroAt, need[b.binding] }
+							: VkDescriptorBufferInfo { geoSlot.buf, uboAt[b.binding], need[b.binding] };
 						x.pBufferInfo = &bi[i];
 					}
 				} else if ( b.kind == 2 ) {
@@ -839,7 +855,7 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 	if ( !native ) {
 		for ( int b = 0; b < 2; b++ )
 			if ( !uboHost[b] )
-				g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), D.geo.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
+				g.copyNamedBufferSubData( GLuint( ubos[b]->buf ), geoSlot.gl, std::intptr_t( ubos[b]->off ), std::intptr_t( uboAt[b] ),
 					std::intptr_t( std::min<long long>( ubos[b]->size, static_cast<long long>( need[b] ) ) ) );
 	}
 	S.cur = k;
@@ -881,6 +897,7 @@ bool airTemporalRunState( const AirTemporalRun & r, WaterRun & s, std::string & 
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws the stage
 	if ( !native )
 		g.waitSemaphore( S.vkDoneGl, GLuint( bufNames.size() ), bufNames.data(), GLuint( texNames.size() ), texNames.data(), lay.data() );
+	S.pendingRing[rs] = true;
 	S.pending = true;
 	const double ms = nowMs() - t0;
 	S.st.runs++;

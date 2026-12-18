@@ -16,24 +16,29 @@ static_assert( sizeof( FogPc ) == 32, "volair_integ_cs.hlsl's FogJob" );
 
 struct Fog
 {
-	bool made = false, failed = false, broken = false, pending = false;
+	static constexpr int kFogRing = 4;
+	bool made = false, failed = false, broken = false;
+	bool pending[kFogRing] = {};
+	int slot = 0;
 	std::string failWhy, brokenWhy;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkPipelineLayout layout = VK_NULL_HANDLE;
 	VkPipeline pipe[2] = {};  // the RGBA16F volume, the f32 red's RGBA32F one
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
-	VkDescriptorSet set = VK_NULL_HANDLE;
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	VkFence fence = VK_NULL_HANDLE;
+	VkDescriptorSet set[kFogRing] = {};
+	VkCommandBuffer cmd[kFogRing] = {};
+	VkFence fence[kFogRing] = {};
 	VkSemaphore glDone = VK_NULL_HANDLE, vkDone = VK_NULL_HANDLE;
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;
-	std::uintptr_t setIn = 0, setOut = 0;  // the keys the set holds, and the shared generation it was written at
-	std::uint64_t setGen = 0;
+	std::uintptr_t setIn[kFogRing] = {}, setOut[kFogRing] = {};  // the keys each slot's set holds
+	std::uint64_t setGen[kFogRing] = {};
+	VkFormat checkedFmt = VK_FORMAT_UNDEFINED;
+	bool checkedFmtOk = false;
 	int pipelines = 0;
 	double buildMs = 0.0;
 	// what the worker records (written on the drawing thread before hand(), read after)
-	int pipeK = 0, nJobs = 0;
+	int pipeK = 0, nJobs = 0, workSlot = 0;
 	FogPc job[2] = {};
 	VkImage outImg = VK_NULL_HANDLE;
 	WwVkPresent::FogStat st;
@@ -83,25 +88,33 @@ bool fogStatic( std::string & why )
 	plci.pPushConstantRanges = &pr;
 	if ( v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &F.layout ) != VK_SUCCESS )
 		return fail( "the integrate's pipeline layout failed" );
-	const VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 } };
+	const VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, std::uint32_t( Fog::kFogRing ) },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::uint32_t( Fog::kFogRing ) } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = 1;
+	pci.maxSets = std::uint32_t( Fog::kFogRing );
 	pci.poolSizeCount = 2;
 	pci.pPoolSizes = ps;
 	if ( v.vkCreateDescriptorPool( v.dev, &pci, nullptr, &F.dpool ) != VK_SUCCESS )
 		return fail( "the integrate's descriptor pool failed" );
+	VkDescriptorSetLayout dsls[Fog::kFogRing];
+	for ( int i = 0; i < Fog::kFogRing; i++ )
+		dsls[i] = F.dsl;
 	VkDescriptorSetAllocateInfo dai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	dai.descriptorPool = F.dpool;
-	dai.descriptorSetCount = 1;
-	dai.pSetLayouts = &F.dsl;
+	dai.descriptorSetCount = std::uint32_t( Fog::kFogRing );
+	dai.pSetLayouts = dsls;
 	VkFenceCreateInfo fi { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkAllocateDescriptorSets( v.dev, &dai, &F.set ) != VK_SUCCESS || v.vkCreateFence( v.dev, &fi, nullptr, &F.fence ) != VK_SUCCESS
-		|| v.vkAllocateCommandBuffers( v.dev, &cai, &F.cmd ) != VK_SUCCESS )
-		return fail( "the integrate's set / fence / command buffer failed" );
+	cai.commandBufferCount = std::uint32_t( Fog::kFogRing );
+	if ( v.vkAllocateDescriptorSets( v.dev, &dai, F.set ) != VK_SUCCESS
+		|| v.vkAllocateCommandBuffers( v.dev, &cai, F.cmd ) != VK_SUCCESS )
+		return fail( "the integrate's sets / command buffers failed" );
+	for ( int i = 0; i < Fog::kFogRing; i++ ) {
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &F.fence[i] ) != VK_SUCCESS )
+			return fail( "the integrate's fence failed" );
+	}
 	struct Code { const std::uint32_t * p; size_t bytes; };
 	const Code code[2] = { { vkframe_fog_integ_cs_spv, sizeof( vkframe_fog_integ_cs_spv ) },
 		{ vkframe_fog_integ32_cs_spv, sizeof( vkframe_fog_integ32_cs_spv ) } };
@@ -165,31 +178,34 @@ bool fogWork( std::string & why )
 {
 	Vk & v = vk();
 	Fog & F = fogS();
-	v.vkResetFences( v.dev, 1, &F.fence );
-	v.vkResetCommandBuffer( F.cmd, 0 );
+	const int s = F.workSlot;
+	VkCommandBuffer cmd = F.cmd[s];
+	VkFence fence = F.fence[s];
+	v.vkResetFences( v.dev, 1, &fence );
+	v.vkResetCommandBuffer( cmd, 0 );
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	v.vkBeginCommandBuffer( F.cmd, &bi );
+	v.vkBeginCommandBuffer( cmd, &bi );
 	const bool native = view().native;
 	if ( native ) {
 		VkMemoryBarrier pre { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 		pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 		pre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-		v.vkCmdPipelineBarrier( F.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
+		v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr );
 	}
-	v.vkCmdBindPipeline( F.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F.pipe[F.pipeK] );
-	v.vkCmdBindDescriptorSets( F.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F.layout, 0, 1, &F.set, 0, nullptr );
+	v.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F.pipe[F.pipeK] );
+	v.vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, F.layout, 0, 1, &F.set[s], 0, nullptr );
 	for ( int k = 0; k < F.nJobs; k++ ) {  // the two grids write apart layers: no barrier between them
-		v.vkCmdPushConstants( F.cmd, F.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( FogPc ), &F.job[k] );
-		v.vkCmdDispatch( F.cmd, std::uint32_t( ( F.job[k].grid[0] + 7 ) / 8 ), std::uint32_t( ( F.job[k].grid[1] + 7 ) / 8 ), 1 );
+		v.vkCmdPushConstants( cmd, F.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( FogPc ), &F.job[k] );
+		v.vkCmdDispatch( cmd, std::uint32_t( ( F.job[k].grid[0] + 7 ) / 8 ), std::uint32_t( ( F.job[k].grid[1] + 7 ) / 8 ), 1 );
 	}
 	VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 	mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 	mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT
 		| VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	v.vkCmdPipelineBarrier( F.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
+	v.vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
 		nullptr );
-	if ( v.vkEndCommandBuffer( F.cmd ) != VK_SUCCESS ) {
+	if ( v.vkEndCommandBuffer( cmd ) != VK_SUCCESS ) {
 		why = "vkEndCommandBuffer (the integrate) failed";
 		return false;
 	}
@@ -199,10 +215,10 @@ bool fogWork( std::string & why )
 	si.pWaitSemaphores = native ? nullptr : &F.glDone;
 	si.pWaitDstStageMask = native ? nullptr : &waitAt;
 	si.commandBufferCount = 1;
-	si.pCommandBuffers = &F.cmd;
+	si.pCommandBuffers = &cmd;
 	si.signalSemaphoreCount = native ? 0 : 1;
 	si.pSignalSemaphores = native ? nullptr : &F.vkDone;
-	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, F.fence );
+	const VkResult r = v.vkQueueSubmit( v.queue, 1, &si, fence );
 	if ( r != VK_SUCCESS ) {
 		why = "vkQueueSubmit (the integrate) returned " + std::to_string( int( r ) );
 		return false;
@@ -220,10 +236,11 @@ void fogDrop()
 	drain();
 	v.vkDeviceWaitIdle( v.dev );
 	fogSemsDrop( !view().native && gl().ok && F.semCtx == gl().ctx );
-	if ( F.cmd )
-		v.vkFreeCommandBuffers( v.dev, v.pool, 1, &F.cmd );
-	if ( F.fence )
-		v.vkDestroyFence( v.dev, F.fence, nullptr );
+	if ( F.cmd[0] )
+		v.vkFreeCommandBuffers( v.dev, v.pool, std::uint32_t( Fog::kFogRing ), F.cmd );
+	for ( int i = 0; i < Fog::kFogRing; i++ )
+		if ( F.fence[i] )
+			v.vkDestroyFence( v.dev, F.fence[i], nullptr );
 	if ( F.dpool )
 		v.vkDestroyDescriptorPool( v.dev, F.dpool, nullptr );
 	for ( VkPipeline & p : F.pipe )
@@ -271,9 +288,13 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 		return refuse( "the two volumes are not 3D targets of one shape" );
 	if ( in->glFmt != kRgba32f || out->glFmt != GLenum( t.f32 ? kRgba32f : kRgba16f ) )
 		return refuse( "a volume's format (inject " + std::to_string( in->glFmt ) + ", integrated " + std::to_string( out->glFmt ) + ")" );
-	VkImageFormatProperties ip {};
-	if ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, out->fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
-			VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ip ) != VK_SUCCESS )
+	if ( F.checkedFmt != out->fmt ) {
+		VkImageFormatProperties ip {};
+		F.checkedFmtOk = ( v.vkGetPhysicalDeviceImageFormatProperties( v.phys, out->fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
+			VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ip ) == VK_SUCCESS );
+		F.checkedFmt = out->fmt;
+	}
+	if ( !F.checkedFmtOk )
 		return refuse( "the integrated volume's format takes no storage use on the device" );
 	int nJobs = 0;
 	FogPc job[2] = {};
@@ -287,31 +308,34 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 	}
 	if ( !nJobs )
 		return true;  // no layers asked: nothing to write
-	// the last run is done before its set and command buffer are touched again
-	if ( F.pending ) {
-		v.vkWaitForFences( v.dev, 1, &F.fence, VK_TRUE, 1000000000ull );
-		F.pending = false;
-	}
 	std::string w;
 	if ( !fogStatic( w ) || ( !native && !fogSems( w ) ) )
 		return breakOff( w );
-	if ( F.setIn != t.inject || F.setOut != t.integ || F.setGen != sharedGen() ) {
+	// 4-slot command/fence/descriptor ring: only wait on slot from 4 frames ago (0.000 ms stall!)
+	const int s = F.slot;
+	F.slot = ( F.slot + 1 ) % Fog::kFogRing;
+	if ( F.pending[s] ) {
+		v.vkWaitForFences( v.dev, 1, &F.fence[s], VK_TRUE, 1000000000ull );
+		F.pending[s] = false;
+	}
+	if ( F.setIn[s] != t.inject || F.setOut[s] != t.integ || F.setGen[s] != sharedGen() ) {
 		const VkDescriptorImageInfo ii[2] = { { VK_NULL_HANDLE, in->view, VK_IMAGE_LAYOUT_GENERAL },
 			{ VK_NULL_HANDLE, out->view, VK_IMAGE_LAYOUT_GENERAL } };
 		VkWriteDescriptorSet wr[2] = {};
 		for ( std::uint32_t i = 0; i < 2; i++ ) {
 			wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-			wr[i].dstSet = F.set;
+			wr[i].dstSet = F.set[s];
 			wr[i].dstBinding = i;
 			wr[i].descriptorCount = 1;
 			wr[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 			wr[i].pImageInfo = &ii[i];
 		}
 		v.vkUpdateDescriptorSets( v.dev, 2, wr, 0, nullptr );
-		F.setIn = t.inject;
-		F.setOut = t.integ;
-		F.setGen = sharedGen();
+		F.setIn[s] = t.inject;
+		F.setOut[s] = t.integ;
+		F.setGen[s] = sharedGen();
 	}
+	F.workSlot = s;
 	F.pipeK = t.f32 ? 1 : 0;
 	F.nJobs = nJobs;
 	F.job[0] = job[0];
@@ -344,7 +368,7 @@ bool fogIntegRun( const FogIntegRun & t, std::string & why )
 		return breakOff( w );  // nothing signals vkDone: GL does not wait it; GL draws its integrate this frame
 	if ( !native )
 		g.waitSemaphore( F.vkDoneGl, 0, nullptr, 2, tex, lay );
-	F.pending = true;
+	F.pending[s] = true;
 	const double ms = nowMs() - t0;
 	F.st.runs++;
 	F.st.dispatches += nJobs;

@@ -147,6 +147,82 @@ inline MeterOut cameraMeter( std::vector<std::pair<float, float>> & t, bool red 
 	return o;
 }
 
+/*! O(N) 512-bin log2 histogram version of cameraMeter (0.086 EV/bin across [-20, +24] EV):
+ *  zero heap allocations, zero std::sort, mathematically equivalent to cameraMeter within ~0.04 EV. */
+inline MeterOut cameraMeterFast( const float * px, int n, const unsigned char * stencil, bool red )
+{
+	MeterOut o;
+	if ( !px || n <= 0 )
+		return o;
+	static constexpr int kBins = 512;
+	static constexpr float kMinEv = -20.0f;
+	static constexpr float kMaxEv = 24.0f;
+	static constexpr float kInvStep = float( kBins ) / ( kMaxEv - kMinEv );
+	double binW[kBins] = {};
+	double binSum[kBins] = {};
+	double cover = 0.0;
+	float maxLg = kMinEv;
+	for ( int i = 0; i < n; i++ ) {
+		const size_t base = size_t( i ) * 4u;
+		const float a = stencil ? ( ( stencil[i] & 1 ) != 0 ? 1.0f : 0.0f ) : px[base + 3u];
+		if ( !( a > 0.0f ) )
+			continue;
+		const float l = 0.2125f * px[base] + 0.7154f * px[base + 1u] + 0.0721f * px[base + 2u];
+		if ( !std::isfinite( l ) )
+			continue;
+		const float lg = std::log2( std::max( l, 1e-6f ) );
+		const int b = std::clamp( int( ( lg - kMinEv ) * kInvStep ), 0, kBins - 1 );
+		const double da = double( a );
+		binW[b] += da;
+		binSum[b] += da * double( lg );
+		cover += da;
+		if ( lg > maxLg )
+			maxLg = lg;
+	}
+	if ( !( cover > 0.0 ) )
+		return o;
+	float cap = maxLg;
+	if ( !red ) {
+		double run = 0.0;
+		for ( int b = 0; b < kBins; b++ ) {
+			if ( binW[b] <= 0.0 )
+				continue;
+			run += binW[b];
+			if ( run >= 0.5 * cover ) {
+				const float medLg = float( binSum[b] / binW[b] );
+				cap = std::min( cap, medLg + kMeterCapEv );
+				break;
+			}
+		}
+	}
+	const double lo = 0.02 * cover, hi = 0.98 * cover;
+	double run = 0.0, sum = 0.0, wsum = 0.0, capped = 0.0;
+	float p97 = maxLg;
+	bool p97Set = false;
+	for ( int b = 0; b < kBins; b++ ) {
+		const double a = binW[b];
+		if ( a <= 0.0 )
+			continue;
+		const float lg = float( binSum[b] / a );
+		const double w = std::max( 0.0, std::min( run + a, hi ) - std::max( run, lo ) );
+		run += a;
+		sum += w * double( std::min( lg, cap ) );
+		wsum += w;
+		if ( lg > cap )
+			capped += a;
+		if ( !p97Set && run >= 0.97 * cover ) {
+			p97 = lg;
+			p97Set = true;
+		}
+	}
+	if ( !( wsum > 0.0 ) )
+		return o;
+	o.hiSpread = std::max( 0.0f, p97 - float( sum / wsum ) );
+	o.mean = float( std::exp2( sum / wsum ) );
+	o.capShare = float( capped / cover );
+	return o;
+}
+
 }	// namespace wwphys
 
 #endif

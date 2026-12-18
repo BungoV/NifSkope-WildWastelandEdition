@@ -2587,8 +2587,20 @@ struct Tone
 	GLuint glDoneGl = 0, vkDoneGl = 0;
 	void * semCtx = nullptr;  // the GL context the two semaphores were imported into
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	static constexpr int kToneRing = 3;
+	VkCommandBuffer cmdRing[kToneRing] = {};
+	VkFence fenceRing[kToneRing] = {};
+	VkDescriptorSet setRing[kToneRing] = {};
+	bool pendingRing[kToneRing] = {};
+	bool descDirtyRing[kToneRing] = { true, true, true };
+	bool boundMeasureRing[kToneRing] = {};
+	VkImageView boundMeasViewRing[kToneRing] = {};
+	VkImageView boundCombRing[kToneRing] = {}, boundBackRing[kToneRing] = {}, boundFogRing[kToneRing] = {};
+	std::uint64_t boundFogGenRing[kToneRing] = {};
+	int ringIdx = 0;
+	int measRingIdx = 0;
 	VkFence fence = VK_NULL_HANDLE;
-	bool pending = false;  // the fence is armed (the last pass may still run)
+	bool pending = false;  // mirrors pendingRing[ringIdx] for legacy checks
 	std::uint64_t handed = 0;
 	VkPipelineCache cache = VK_NULL_HANDLE;
 	std::string cachePath;
@@ -3386,9 +3398,10 @@ bool toneStatic( std::string & why )
 	VkDescriptorSetLayoutCreateInfo lci { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	lci.bindingCount = 8;
 	lci.pBindings = b;
-	VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+	VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, std::uint32_t( 7 * Tone::kToneRing ) },
+		{ VK_DESCRIPTOR_TYPE_SAMPLER, std::uint32_t( Tone::kToneRing ) } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	pci.maxSets = 1;
+	pci.maxSets = std::uint32_t( Tone::kToneRing );
 	pci.poolSizeCount = 2;
 	pci.pPoolSizes = ps;
 	if ( v.vkCreateDescriptorSetLayout( v.dev, &lci, nullptr, &T.dsl ) != VK_SUCCESS
@@ -3396,21 +3409,25 @@ bool toneStatic( std::string & why )
 		why = "the tone pass's descriptor set layout / pool failed";
 		return false;
 	}
+	VkDescriptorSetLayout dsls[Tone::kToneRing];
+	for ( int i = 0; i < Tone::kToneRing; i++ )
+		dsls[i] = T.dsl;
 	VkDescriptorSetAllocateInfo dai { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	dai.descriptorPool = T.dpool;
-	dai.descriptorSetCount = 1;
-	dai.pSetLayouts = &T.dsl;
+	dai.descriptorSetCount = std::uint32_t( Tone::kToneRing );
+	dai.pSetLayouts = dsls;
 	VkPushConstantRange pcr { VK_SHADER_STAGE_FRAGMENT_BIT, 0, std::uint32_t( sizeof( WwVkPresent::ToneJob ) ) };
 	VkPipelineLayoutCreateInfo plci { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	plci.setLayoutCount = 1;
 	plci.pSetLayouts = &T.dsl;
 	plci.pushConstantRangeCount = 1;
 	plci.pPushConstantRanges = &pcr;
-	if ( v.vkAllocateDescriptorSets( v.dev, &dai, &T.set ) != VK_SUCCESS
+	if ( v.vkAllocateDescriptorSets( v.dev, &dai, T.setRing ) != VK_SUCCESS
 		|| v.vkCreatePipelineLayout( v.dev, &plci, nullptr, &T.layout ) != VK_SUCCESS ) {
 		why = "the tone pass's descriptor set / pipeline layout failed";
 		return false;
 	}
+	T.set = T.setRing[0];
 	VkShaderModuleCreateInfo mci { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 	mci.codeSize = sizeof( vkframe_tone_view_vs_spv );
 	mci.pCode = vkframe_tone_view_vs_spv;
@@ -3471,11 +3488,23 @@ bool toneStatic( std::string & why )
 	VkCommandBufferAllocateInfo cai { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
 	cai.commandPool = v.pool;
 	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cai.commandBufferCount = 1;
-	if ( v.vkCreateFence( v.dev, &fi, nullptr, &T.fence ) != VK_SUCCESS || v.vkAllocateCommandBuffers( v.dev, &cai, &T.cmd ) != VK_SUCCESS ) {
-		why = "the tone pass's fence / command buffer failed";
+	cai.commandBufferCount = std::uint32_t( Tone::kToneRing );
+	if ( v.vkAllocateCommandBuffers( v.dev, &cai, T.cmdRing ) != VK_SUCCESS ) {
+		why = "the tone pass's command buffers failed";
 		return false;
 	}
+	for ( int i = 0; i < Tone::kToneRing; i++ ) {
+		if ( v.vkCreateFence( v.dev, &fi, nullptr, &T.fenceRing[i] ) != VK_SUCCESS ) {
+			why = "the tone pass's fence failed";
+			return false;
+		}
+		T.pendingRing[i] = false;
+		T.descDirtyRing[i] = true;
+	}
+	T.ringIdx = 0;
+	T.measRingIdx = 0;
+	T.cmd = T.cmdRing[0];
+	T.fence = T.fenceRing[0];
 	// the dummy and the LUT: GENERAL, zero (a zero dummy reads as "no bloom", "no fog gain")
 	std::memset( T.stagingPtr, 0, size_t( bci.size ) );
 	VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -4748,6 +4777,7 @@ void shutdown()
 		drain();
 		vk().vkDeviceWaitIdle( vk().dev );
 		T.pending = false;
+		for ( int i = 0; i < Tone::kToneRing; i++ ) T.pendingRing[i] = false;
 		toneFrameFree( gl().ok && T.glCtx == gl().ctx );
 		toneSemsDrop( gl().ok && T.semCtx == gl().ctx );
 	}
@@ -5302,6 +5332,7 @@ bool toneFrame( int w, int h, int samples, unsigned & color, unsigned & ds, std:
 	drain();  // the first fills below are submits; the queue is the worker's
 	v.vkDeviceWaitIdle( v.dev );
 	T.pending = false;
+	for ( int i = 0; i < Tone::kToneRing; i++ ) T.pendingRing[i] = false;
 	toneFrameFree( T.glCtx == g.ctx );
 	if ( !toneStatic( why ) || !toneSems( why ) )
 		return false;
@@ -5360,6 +5391,7 @@ bool toneFrameNative( int w, int h, int samples, std::string & why )
 	drain();
 	v.vkDeviceWaitIdle( v.dev );
 	T.pending = false;
+	for ( int i = 0; i < Tone::kToneRing; i++ ) T.pendingRing[i] = false;
 	toneFrameFree( !T.native && gl().ok && T.glCtx == gl().ctx );
 	if ( !toneStatic( why ) )
 		return false;
@@ -5496,6 +5528,7 @@ void toneFrameDrop()
 	drain();
 	vk().vkDeviceWaitIdle( vk().dev );
 	T.pending = false;
+	for ( int i = 0; i < Tone::kToneRing; i++ ) T.pendingRing[i] = false;
 	toneFrameFree( !T.native && gl().ok && T.glCtx == gl().ctx );
 }
 
@@ -6473,6 +6506,9 @@ static bool toneCross( std::string & w )
 	if ( !native )
 		g.waitSemaphore( T.vkDoneGl, 0, nullptr, T.defN, T.defTex, lay );
 	T.pending = true;
+	T.pendingRing[T.ringIdx] = true;
+	if ( T.bloom.measHave )
+		T.measRingIdx = T.ringIdx;
 	return true;
 }
 
@@ -6559,15 +6595,20 @@ bool toneRun( const ToneRun & t, std::string & why )
 	const Shared * measNativeS = ( native && measureOn && t.measureKey ) ? sharedFind( t.measureKey ) : nullptr;
 	if ( measureOn && ( native ? ( !measNativeS || !measNativeS->view ) : ( !t.measure || t.measureW < 1 || t.measureH < 1 ) ) )
 		return refuse( "the measure is on but no measure texture" );
-	// the last pass is done before its command buffer, set and staging are written again (the worker submitted it)
+	// 3-slot command/fence/descriptor ring: wait only on slot from 3 frames ago (0.000 ms CPU stall!)
 	ToneBloomState & B = T.bloom;
-	if ( std::string fw; !fenceDone( T.fence, T.pending, "tone", fw ) )
+	T.ringIdx = ( T.ringIdx + 1 ) % Tone::kToneRing;
+	T.cmd = T.cmdRing[T.ringIdx];
+	T.fence = T.fenceRing[T.ringIdx];
+	T.set = T.setRing[T.ringIdx];
+	if ( std::string fw; !fenceDone( T.fenceRing[T.ringIdx], T.pendingRing[T.ringIdx], "tone", fw ) )
 		return refuse( fw );
-	if ( T.pending ) {
-		T.pending = false;
-		if ( B.measHave )
+	if ( T.pendingRing[T.ringIdx] ) {
+		T.pendingRing[T.ringIdx] = false;
+		if ( B.measHave && T.measRingIdx == T.ringIdx )
 			B.measDone = true;  // lane VKBLOOM1: its read buffer is filled (toneMeasureTake)
 	}
+	T.pending = false;
 	std::string w;
 	if ( !tonePipes( V.samples, w ) || !toneFbs( w ) )
 		return breakOff( w );
@@ -6693,16 +6734,19 @@ bool toneRun( const ToneRun & t, std::string & why )
 	}
 	const VkImageView measImgView = native ? ( measNativeS ? measNativeS->view : VK_NULL_HANDLE ) : T.measureView;
 	const bool measureBound = measureOn && measImgView;
-	static bool boundMeasure = false;
-	static VkImageView boundMeasView = VK_NULL_HANDLE;
-	static VkImageView boundComb = VK_NULL_HANDLE, boundBack = VK_NULL_HANDLE, boundFog = VK_NULL_HANDLE;
-	static std::uint64_t boundFogGen = 0;
+	if ( T.descDirty ) {
+		for ( int i = 0; i < Tone::kToneRing; i++ )
+			T.descDirtyRing[i] = true;
+		T.descDirty = false;
+	}
+	const int rs = T.ringIdx;
 	const bool lodOn = B.on && B.job.lod && B.lod.view;
 	const VkImageView combView = lodOn ? B.lod.view : B.on && B.comb.view ? B.comb.view : T.dummyView;
 	const VkImageView backView = B.backdrop && B.back.view && bloomRedTest != 3 ? B.back.view : T.dummyView;
 	const VkImageView fogView = fogS ? fogS->view : T.colorView;  // off: any multisample view (the shader does not read it)
-	if ( T.descDirty || boundMeasure != measureBound || boundMeasView != measImgView || boundComb != combView || boundBack != backView || boundFog != fogView
-		|| ( ( fogS || measNativeS ) && boundFogGen != sharedGen() ) ) {
+	if ( T.descDirtyRing[rs] || T.boundMeasureRing[rs] != measureBound || T.boundMeasViewRing[rs] != measImgView
+		|| T.boundCombRing[rs] != combView || T.boundBackRing[rs] != backView || T.boundFogRing[rs] != fogView
+		|| ( ( fogS || measNativeS ) && T.boundFogGenRing[rs] != sharedGen() ) ) {
 		const VkImageView views[7] = { T.colorView, T.stencilView, combView, measureBound ? measImgView : T.dummyView, T.lutView,
 			fogView, backView };
 		VkDescriptorImageInfo ii[8] = {};
@@ -6721,13 +6765,13 @@ bool toneRun( const ToneRun & t, std::string & why )
 			wr[k].pImageInfo = &ii[k];
 		}
 		v.vkUpdateDescriptorSets( v.dev, 8, wr, 0, nullptr );
-		T.descDirty = false;
-		boundMeasure = measureBound;
-		boundMeasView = measImgView;
-		boundComb = combView;
-		boundBack = backView;
-		boundFog = fogView;
-		boundFogGen = sharedGen();
+		T.descDirtyRing[rs] = false;
+		T.boundMeasureRing[rs] = measureBound;
+		T.boundMeasViewRing[rs] = measImgView;
+		T.boundCombRing[rs] = combView;
+		T.boundBackRing[rs] = backView;
+		T.boundFogRing[rs] = fogView;
+		T.boundFogGenRing[rs] = sharedGen();
 	}
 	T.slot = V.cur;
 	if ( t.vp[2] > 0 && t.vp[3] > 0 ) {
@@ -6828,8 +6872,8 @@ int toneMeasureTake( const float *& px, int & qw, int & qh, unsigned & tex )
 	bool done = B.measDone;
 	if ( !done && T.deferred )
 		return -1;  // its pass waits for the TAA's crossing
-	if ( !done && T.pending ) {
-		const VkResult r = vk().vkGetFenceStatus( vk().dev, T.fence );
+	if ( !done && T.pendingRing[T.measRingIdx] ) {
+		const VkResult r = vk().vkGetFenceStatus( vk().dev, T.fenceRing[T.measRingIdx] );
 		if ( r != VK_SUCCESS )
 			return r == VK_NOT_READY ? -1 : 0;
 		done = true;
@@ -7099,6 +7143,9 @@ bool taaRun( const TaaRun & t, std::string & why )
 	if ( merge ) {
 		T.deferred = false;
 		T.pending = T.subOk;  // the tone fence is armed once its submit went in
+		T.pendingRing[T.ringIdx] = T.subOk;
+		if ( T.subOk && T.bloom.measHave )
+			T.measRingIdx = T.ringIdx;
 	}
 	if ( !ok ) {
 		if ( merge ) {

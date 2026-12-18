@@ -303,12 +303,9 @@ bool cloudMapRun( const CloudMapRun & t, std::string & why )
 	const Shared * tgt = sharedFind( t.key );
 	if ( !tgt || !tgt->view || tgt->w != t.n || tgt->h != t.n || tgt->fmt != VK_FORMAT_R8G8B8A8_UNORM )
 		return refuse( "the map is not a shared RGBA8 n x n target" );
-	// the last crossing (any fx pass) is done before its command buffer, sets, framebuffer and buffers are written again
-	if ( F.pending ) {
-		v.vkWaitForFences( v.dev, 1, &F.fence, VK_TRUE, 1000000000ull );
-		F.pending = false;
-	}
 	std::string w;
+	if ( !fxWaitSlot( 13, "cloudmap", w ) )
+		return breakOff( w );
 	if ( !fxStatic( w ) || ( !native && !fxSems( w ) ) || !cmStatic( w ) )
 		return breakOff( w );
 	FxNames names;

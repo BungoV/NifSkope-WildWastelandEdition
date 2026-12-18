@@ -1859,8 +1859,12 @@ void wwCellHdrEnd( Scene * scene )
 			wwCellBloomPresentWeights( t.job.fo[0], t.job.fo[1], t.job.fo[2] );
 		}
 		if ( isMeasureMode() == 0 ) {
-			t.measQw = std::max( 1, s.w >> 2 );
-			t.measQh = std::max( 1, s.h >> 2 );
+			// Meter every 4th frame (~40 Hz at 160 FPS vs ~1s eye adaptation constant) to save 75% of readback+metering CPU work
+			static int sMeasCadence = 0;
+			if ( ( sMeasCadence++ & 3 ) == 0 || !mg.doc ) {
+				t.measQw = std::max( 1, s.w >> 2 );
+				t.measQh = std::max( 1, s.h >> 2 );
+			}
 		}
 		t.job.ints[0] = flags;
 		const int dither = wwCellDitherSeed();

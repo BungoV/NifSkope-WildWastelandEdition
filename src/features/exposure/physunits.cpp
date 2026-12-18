@@ -270,23 +270,9 @@ float wwPhysMeter( const float * px, int n, const unsigned char * stencil )
 {
 	if ( meterRed() || !wwPhysSkyOn() || !px || n <= 0 )
 		return -1.0f;
-	std::vector<std::pair<float, float>> t;	// (log2 luminance, cover)
-	t.reserve( size_t( n ) );
-	double cover = 0.0;
-	for ( int i = 0; i < n; i++ ) {
-		const float a = stencil ? ( ( stencil[i] & 1 ) != 0 ? 1.0f : 0.0f ) : px[size_t( i ) * 4 + 3];	// the pass: its stencil's cover
-		if ( !( a > 0.0f ) )
-			continue;
-		const float l = 0.2125f * px[size_t( i ) * 4] + 0.7154f * px[size_t( i ) * 4 + 1] + 0.0721f * px[size_t( i ) * 4 + 2];
-		if ( !std::isfinite( l ) )
-			continue;
-		t.emplace_back( std::log2( std::max( l, 1e-6f ) ), a );
-		cover += a;
-	}
-	if ( t.empty() || !( cover > 0.0 ) )
-		return -1.0f;
-	// MODULES1 G1: the meter's core lives in physcamera.h (the emitter cap; red WW_PHYSUNITS_CAMERA_RED=1 = no cap)
-	const wwphys::MeterOut m = wwphys::cameraMeter( t, wwEnvInt( "WW_PHYSUNITS_CAMERA_RED" ) == 1 );
+	// Wave 278I: O(N) 512-bin log2 histogram (eliminates per-frame vector alloc + std::sort over 22k-130k pixels)
+	static const bool sCamRed = ( wwEnvInt( "WW_PHYSUNITS_CAMERA_RED" ) == 1 );
+	const wwphys::MeterOut m = wwphys::cameraMeterFast( px, n, stencil, sCamRed );
 	if ( m.mean < 0.0f )
 		return -1.0f;
 	ps().hiSpread = m.hiSpread;
@@ -366,7 +352,7 @@ float wwPhysExposure( const float * h, float adapted )
 	const float e = 1.0f / ( 1.2f * std::exp2( applied ) );
 	s.evMetered = c.ev;
 	s.evApplied = applied;
-	if ( std::fabs( applied - s.logApplied ) > 0.03f || std::fabs( c.ev - s.logMetered ) > 0.03f ) {	// telemetry on a move
+	if ( std::fabs( applied - s.logApplied ) > 0.15f || std::fabs( c.ev - s.logMetered ) > 0.25f ) {	// telemetry on a meaningful move (above 2-frame dither noise)
 		std::fprintf( stderr, "phys camera: La %.5g cd/m2 EV100 metered %.2f eye %.2f key %.2f reflected %.2f incident %s%.2f (day %.2f, sun %.0f lux normal, %.0f lux level) hilite %.2f (p97 +%.2f EV) applied %.2f%s exposure %.5g target %.2f adapt %s dt %.3f s emitter cap %.1f %% of cover%s\n",
 			double( adapted ), double( c.ev ), double( c.ecEye ), double( c.ecKey ), double( c.reflected ), in.incident ? "" : "OFF ",
 			double( s.incEv ), double( s.dayW ), double( s.luxNormal ), double( s.luxLevel ), double( c.guard ), double( s.hiSpread ), double( applied ),

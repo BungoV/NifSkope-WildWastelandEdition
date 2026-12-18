@@ -1160,7 +1160,10 @@ static void sunShadowPassImpl( Scene * scene )
 			// the model + its cast ground shadow from the current camera distance at 4096x4096.
 			const Vector3 vc = scene->view * scene->bounds().center;
 			const double camDist = std::max( double( -vc[2] ), double( sr ) );
-			const double c0 = std::clamp( camDist + double( sr ) * 3.0, 220.0, 1400.0 );
+			// Quantize c0 upward to 64-unit steps so animated bounding-sphere jitter does not shift
+			// cascade texel grids or trigger per-frame shadow shimmer / log spam.
+			const double c0Raw = std::clamp( camDist + double( sr ) * 3.0, 220.0, 1400.0 );
+			const double c0 = std::min( 1400.0, std::ceil( c0Raw / 64.0 ) * 64.0 );
 			const double tightD = std::clamp( c0 * 3.5, 900.0, s.D );
 			s.map = std::max( s.map, 4096 );
 			s.D = tightD;

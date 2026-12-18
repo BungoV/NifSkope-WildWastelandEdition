@@ -2195,12 +2195,28 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		why = "wwVkCellPaintScene: no active Vulkan view size";
 		return false;
 	}
+	static const bool sCellStageProf = ( std::getenv( "WW_CELL_PASSTIME" ) != nullptr && std::getenv( "WW_CELL_PASSTIME" )[0] == '1' );
+	struct CellStageProf {
+		double sum[16] = {};
+		int n = 0;
+	};
+	static CellStageProf sProf;
+	using Clk = std::chrono::steady_clock;
+	Clk::time_point tPrev = sCellStageProf ? Clk::now() : Clk::time_point {};
+	auto markStage = [&]( int idx ) {
+		if ( !sCellStageProf )
+			return;
+		const Clk::time_point now = Clk::now();
+		sProf.sum[idx] += std::chrono::duration<double, std::milli>( now - tPrev ).count();
+		tPrev = now;
+	};
 
 	// 1. Pre-geometry world & shadow/GI passes (0 GL when WwVkPresent::viewIsNative())
 	if ( wwLookdevActive() ) {
 		PassTime::Scope pt( PassTime::SunShadows );
 		wwSunShadowPass( scene );
 	}
+	markStage( 0 ); // sunShadow
 	PassTime::begin( PassTime::CellShadows );
 	wwCellShadowPass( scene );
 	PassTime::end( PassTime::CellShadows );
@@ -2212,6 +2228,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		PassTime::Zone wwZone( "gi frame" );
 		rtddgiCellFrame( scene );
 	}
+	markStage( 1 ); // cellSh+probe+gi
 
 	// 2. Pack Cell View lights, DALC, clusters, lamp shadows, sun shadows & reflection probes
 	WwVkCellFrameGlobals fg {};
@@ -2301,6 +2318,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 	// Wave 151B Lane 2 + 151C: Single scene-root walk + camera frustum cull per frame (including water), reused across G-buf, SSR, Opaque, Water & Blended
 	CellFrameCache & fc = cellFrameCache();
 	buildCellFrameCache( scene, fg.csmOn, true, true, true, true, &proj, fc );
+	markStage( 2 ); // pack+cull
 	fc.active = true;
 	struct FrameCacheGuard
 	{
@@ -2313,6 +2331,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 	PassTime::begin( PassTime::Obscurance );
 	wwCellAoPass( scene, cellPasses );
 	PassTime::end( PassTime::Obscurance );
+	markStage( 3 ); // ao+gbuf
 	{
 		PassTime::Zone wwZone( "restir" );
 		rtddgiRestirPass( scene );
@@ -2327,12 +2346,15 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 	PassTime::begin( PassTime::Reflections );
 	wwCellSsrPass( scene, cellPasses );
 	PassTime::end( PassTime::Reflections );
+	markStage( 4 ); // ssr
 	PassTime::begin( PassTime::Contact );
 	wwContactShadowPass( scene );
 	PassTime::end( PassTime::Contact );
+	markStage( 5 ); // contact
 	PassTime::begin( PassTime::Ssgi );
 	wwCellSsgiPass( scene, cellPasses );
 	PassTime::end( PassTime::Ssgi );
+	markStage( 6 ); // ssgi
 
 	// Pull AO/SSR/SSGI native keys so VolAir & near shading bind live outputs
 	WwCellAoNativeKeys aoKeys {};
@@ -2373,10 +2395,12 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 	PassTime::begin( PassTime::Air );
 	wwVolAirPassNative( scene, &globalUbo, fg.shadowFrameUbo, fg.gbufDepthKey, cellPasses );
 	PassTime::end( PassTime::Air );
+	markStage( 7 ); // volAir
 	PassTime::begin( PassTime::ReflProbes );
 	wwCellReflProbePass( scene, cellPasses );
 	PassTime::end( PassTime::ReflProbes );
 	fg.cellSpecMapKey = wwCellReflProbeNativeKey( scene );
+	markStage( 8 ); // reflProbe
 
 	// 4. Always clear native view slot first so background/sky behind stencil-0 pixels is deterministic
 	float bgClear[4] = { clearRgba[0], clearRgba[1], clearRgba[2], clearRgba[3] };
@@ -2470,6 +2494,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 	if ( hdr )
 		wwVolAirSkyDrawNative( scene, &globalUbo, false );
 	PassTime::end( PassTime::Background );
+	markStage( 9 ); // sky+hdrBeg+airSky
 
 	// 7. Batched Pure-Vulkan near opaque pass -> Far tree cards -> Native Water -> Blended/Effects/Particles/Bolts
 	if ( hdr ) {
@@ -2479,6 +2504,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 			return false;
 		}
 		PassTime::end( PassTime::Opaque );
+		markStage( 10 ); // opaque
 
 		// Far tree impostor cards (lit, drawn after opaque so smoke/blended effects sort in front!)
 		if ( !shView ) {
@@ -2534,6 +2560,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		PassTime::begin( PassTime::Clouds );
 		wwCloudVolSceneDepthNative( scene, wwCellHdrDepthNativeKey(), vw, vh );
 		PassTime::end( PassTime::Clouds );
+		markStage( 11 ); // sorted+cloudsFront
 
 		PassTime::begin( PassTime::Underwater );
 		wwCellUnderwaterPass( scene );
@@ -2547,6 +2574,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		PassTime::begin( PassTime::ToneMap );
 		wwCellHdrEnd( scene );
 		PassTime::end( PassTime::ToneMap );
+		markStage( 12 ); // toneEnd
 	}
 
 	// 9. Post-tonemap passes (TAA inputs, Post7 DoF/MotionBlur, Lens Flares, TAA Resolve, Tone Flush)
@@ -2561,6 +2589,7 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		}
 	}
 	WwVkPresent::toneFlush();
+	markStage( 13 ); // post+taa+flush
 
 	// 10. Pure-Vulkan 3D Editor Overlays (grid, nodes, havok, markers, selection)
 	if ( !scene->selecting ) {
@@ -2571,6 +2600,19 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		scene->vkEdOvlActive = false;
 		std::string ovlWhy;
 		WwVkPresent::edOvlFlush( ovlWhy );
+	}
+	markStage( 14 ); // edOvl
+	if ( sCellStageProf && ++sProf.n >= 120 ) {
+		const double inv = 1.0 / double( sProf.n );
+		double tot = 0.0;
+		for ( int i = 0; i < 15; i++ ) tot += sProf.sum[i];
+		std::fprintf( stderr,
+			"vk cell stages (mean of %d, tot %.2f ms): sunSh=%.2f cellSh=%.2f pack=%.2f ao=%.2f ssr=%.2f ct=%.2f ssgi=%.2f air=%.2f probe=%.2f sky=%.2f opaq=%.2f cldF=%.2f tone=%.2f post=%.2f ovl=%.2f\n",
+			sProf.n, tot * inv,
+			sProf.sum[0]*inv, sProf.sum[1]*inv, sProf.sum[2]*inv, sProf.sum[3]*inv, sProf.sum[4]*inv,
+			sProf.sum[5]*inv, sProf.sum[6]*inv, sProf.sum[7]*inv, sProf.sum[8]*inv, sProf.sum[9]*inv,
+			sProf.sum[10]*inv, sProf.sum[11]*inv, sProf.sum[12]*inv, sProf.sum[13]*inv, sProf.sum[14]*inv );
+		sProf = {};
 	}
 	static int sCellLogCnt = 0;
 	if ( ++sCellLogCnt <= 5 || ( sCellLogCnt % 30 ) == 0 ) {
