@@ -113,10 +113,22 @@ bool ProximityScrollBarController::eventFilter(QObject* watched, QEvent* event)
             while (p && !qobject_cast<QComboBox*>(p)) p = p->parentWidget();
             if (auto* combo = qobject_cast<QComboBox*>(p)) {
                 QWidget* popupWin = view->window();
-                const bool above = popupWin && popupWin->y() < combo->mapToGlobal(QPoint(0, 0)).y();
+                const QPoint comboGlobal = combo->mapToGlobal(QPoint(0, 0));
+                const bool above = popupWin && popupWin->y() < comboGlobal.y();
                 if (popupWin) {
                     if (auto* frame = qobject_cast<QFrame*>(popupWin)) {
                         frame->setFrameShape(QFrame::NoFrame);
+                    }
+                    popupWin->setContentsMargins(0, 0, 0, 0);
+                    if (auto* lay = popupWin->layout()) {
+                        lay->setContentsMargins(0, 0, 0, 0);
+                        lay->setSpacing(0);
+                    }
+                    const int targetW = std::max(combo->width(), popupWin->width());
+                    const int targetH = popupWin->height();
+                    const int targetY = above ? (comboGlobal.y() - targetH) : (comboGlobal.y() + combo->height());
+                    if (popupWin->x() != comboGlobal.x() || popupWin->y() != targetY || popupWin->width() != targetW) {
+                        popupWin->setGeometry(comboGlobal.x(), targetY, targetW, targetH);
                     }
                     const QRect r = popupWin->rect();
                     if (r.width() > 8 && r.height() > 8) {
