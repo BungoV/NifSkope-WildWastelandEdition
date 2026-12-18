@@ -27724,16 +27724,14 @@ void NifSkope::initDockWidgets()
 
 			const QString kPillBase = QStringLiteral(
 				"QToolButton { border-radius: 3px; font-size: 7.5pt; font-weight: 700; padding: 0px; min-width: 18px; max-width: 18px; min-height: 16px; max-height: 16px; } " );
-			const QString kPillAOff = kPillBase + QStringLiteral(
+			const QString kPillOff = kPillBase + QStringLiteral(
 				"QToolButton { background: #2d3036; border: 1px solid #444850; color: #8c929c; } "
-				"QToolButton:hover { background: #3b4f73; border-color: #5b8def; color: #ffffff; }" );
-			const QString kPillAOn = kPillBase + QStringLiteral(
-				"QToolButton { background: #4772b3; border: 1px solid #5d8cd4; color: #ffffff; }" );
-			const QString kPillBOff = kPillBase + QStringLiteral(
-				"QToolButton { background: #2d3036; border: 1px solid #444850; color: #8c929c; } "
-				"QToolButton:hover { background: #6b4b22; border-color: #d9943b; color: #ffffff; }" );
-			const QString kPillBOn = kPillBase + QStringLiteral(
-				"QToolButton { background: #c27824; border: 1px solid #e0963e; color: #ffffff; }" );
+				"QToolButton:hover { background: #3d414a; border-color: #6b7280; color: #ffffff; } "
+				"QToolButton:pressed { background: #484c54; border-color: #707887; color: #ffffff; }" );
+			const QString kPillOn = kPillBase + QStringLiteral(
+				"QToolButton { background: #4772b3; border: 1px solid #5d8cd4; color: #ffffff; } "
+				"QToolButton:hover { background: #5280c7; border-color: #7aa6eb; color: #ffffff; } "
+				"QToolButton:pressed { background: #3a5d94; border-color: #4d79bd; color: #ffffff; }" );
 
 			auto addSectionHeader = [lstVm]( const QString & title ) {
 				auto * it = new QListWidgetItem( lstVm );
@@ -27754,6 +27752,8 @@ void NifSkope::initDockWidgets()
 
 				auto * row = new QWidget( lstVm );
 				row->setObjectName( QStringLiteral( "VmRow" ) );
+				row->setAttribute( Qt::WA_Hover, true );
+				row->setMouseTracking( true );
 				row->setStyleSheet( isPrimary
 					? QStringLiteral( "QWidget#VmRow { background: #334d80; border-radius: 3px; }" )
 					: QStringLiteral( "QWidget#VmRow { background: transparent; border-radius: 3px; } QWidget#VmRow:hover { background: #32353b; }" ) );
@@ -27775,9 +27775,10 @@ void NifSkope::initDockWidgets()
 
 				auto * pillA = new QToolButton( row );
 				pillA->setText( QStringLiteral( "A" ) );
+				pillA->setAttribute( Qt::WA_Hover, true );
 				pillA->setCursor( Qt::PointingHandCursor );
 				pillA->setToolTip( QObject::tr( "Set as Primary (A) view" ) );
-				pillA->setStyleSheet( isPrimary ? kPillAOn : kPillAOff );
+				pillA->setStyleSheet( isPrimary ? kPillOn : kPillOff );
 				QObject::connect( pillA, &QToolButton::clicked, row, [applyPrimaryView, viewId]() {
 					applyPrimaryView( viewId );
 				} );
@@ -27785,9 +27786,10 @@ void NifSkope::initDockWidgets()
 
 				auto * pillB = new QToolButton( row );
 				pillB->setText( QStringLiteral( "B" ) );
+				pillB->setAttribute( Qt::WA_Hover, true );
 				pillB->setCursor( Qt::PointingHandCursor );
 				pillB->setToolTip( QObject::tr( "Set as Secondary (B) view for A|B split comparison" ) );
-				pillB->setStyleSheet( isSecondary ? kPillBOn : kPillBOff );
+				pillB->setStyleSheet( isSecondary ? kPillOn : kPillOff );
 				QObject::connect( pillB, &QToolButton::clicked, row, [applySecondaryView, viewId]() {
 					applySecondaryView( viewId );
 				} );
