@@ -228,8 +228,25 @@ void frag_main()
 	// Wave 272d: For rays below the planet horizon (e.g. orbiting above a floating LOD chunk),
 	// extend the physical horizon sky smoothly downward with gentle nadir darkening instead of
 	// sampling the black planet lower hemisphere of atSunView.
+	// Wave 279F: Project downward rays onto the exact horizon elevation muC without nadir
+	// blowup (normalize(float3(d.xy, muC)) collapses to +Z zenith when d.xy -> 0, causing
+	// concentric bullseye rings around straight-down). Blend smoothly to a clean ground-bounce
+	// hemisphere below muH with zero azimuth singularity at nadir.
 	float muH = -sqrt( max( 0.0, 1.0 - 40449600.0 / max( atCamR * atCamR, 40449600.0 ) ) );
-	float3 dSky = ( d.z < muH + 0.002 ) ? normalize( float3( d.xy, muH + 0.002 ) ) : d;
+	float belowT = ( d.z < muH ) ? smoothstep( 0.0, 0.35, muH - d.z ) : 0.0;
+	float3 dSky = d;
+	if ( d.z < muH + 0.002 ) {
+		float muC = muH + 0.002;
+		float sinC = sqrt( max( 0.0, 1.0 - muC * muC ) );
+		float sunXyLen = length( atSunW.xy );
+		float2 sunPerp = ( sunXyLen > 1e-4 ) ? ( float2( -atSunW.y, atSunW.x ) / sunXyLen ) : float2( 1.0, 0.0 );
+		float hLen = length( d.xy );
+		float2 hDir = ( hLen > 1e-4 ) ? ( d.xy / hLen ) : sunPerp;
+		float2 hMix = lerp( hDir, sunPerp, belowT );
+		float hMixLen = length( hMix );
+		float2 hFinal = ( hMixLen > 1e-4 ) ? ( hMix / hMixLen ) : sunPerp;
+		dSky = float3( hFinal * sinC, muC );
+	}
 	float3 c;
 	if ( atPerPixel > 0.5 ) {
 		c = atSunK * atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, dSky, atSunW );
@@ -240,13 +257,10 @@ void frag_main()
 		if ( atMoonK > 0.0 )
 			c += atMoonK * atLookup( atMoonView, _atMoonView_sampler, dSky, atMoonW );
 	}
-	// Wave 279E: Smoothly blend the below-horizon hemisphere from the true horizon sky color into
-	// a soft desaturated ground-bounce gradient instead of a flat clamped blue sheet.
-	if ( d.z < muH ) {
-		float belowT = smoothstep( 0.0, 0.45, muH - d.z );
+	if ( belowT > 0.0 ) {
 		float lumH = dot( c, float3( 0.2126, 0.7152, 0.0722 ) );
 		float3 gndBounce = float3( lumH * 0.42, lumH * 0.43, lumH * 0.45 );
-		c = lerp( c, gndBounce, belowT * 0.85 );
+		c = lerp( c, gndBounce, belowT );
 	}
 	if ( atFloor.g > 0.0 ) {
 		// the emitting shell at ~90 km seen slant (van Rhijn 1921): brighter toward the horizon, then dimmed by the air

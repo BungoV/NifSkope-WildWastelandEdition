@@ -1951,7 +1951,12 @@ void frag_main()
         _muH = (atSkyCamR > 6360.0f) ? -sqrt(max(0.0f, 1.0f - (40449600.0f / (atSkyCamR * atSkyCamR)))) : 0.0f;
         if (volSkyMode == 0 && _muOrig < _muH + 0.002f)
         {
-            dirViewArg5 = normalize(dirViewArg5 + viewMatrix[2] * ((_muH + 0.002f) - _muOrig));
+            float muC = _muH + 0.002f;
+            float sinC = sqrt(max(0.0f, 1.0f - muC * muC));
+            float3 hVec = dirViewArg5 - viewMatrix[2] * _muOrig;
+            float hLen = length(hVec);
+            float3 hDir = (hLen > 1e-4f) ? (hVec / hLen) : viewMatrix[0];
+            dirViewArg5 = hDir * sinC + viewMatrix[2] * muC;
         }
         aPick3 = wwVolAirSky(dirViewArg5);
     }
@@ -1977,7 +1982,12 @@ void frag_main()
         float3 vr = wwSkyRay();
         if (volSkyMode == 0 && _muOrig < _muH + 0.002f)
         {
-            vr = normalize(vr + viewMatrix[2] * ((_muH + 0.002f) - _muOrig));
+            float muC = _muH + 0.002f;
+            float sinC = sqrt(max(0.0f, 1.0f - muC * muC));
+            float3 hVec = vr - viewMatrix[2] * _muOrig;
+            float hLen = length(hVec);
+            float3 hDir = (hLen > 1e-4f) ? (hVec / hLen) : viewMatrix[0];
+            vr = hDir * sinC + viewMatrix[2] * muC;
         }
         // world up: viewMatrix's columns are the world axes in view space
         float mu = dot(vr, viewMatrix[2]);
@@ -2114,17 +2124,17 @@ void frag_main()
             a = float4(aPick, tr);
         }
     }
-    // Wave 279E: Mirror atmo_sky_ps's smooth below-horizon ground-bounce gradient so fogged and
-    // clear horizons blend seamlessly into the lower hemisphere with zero flat wall or seam.
+    // Wave 279F: Smoothly fade volsky fog out below the horizon as atmo_sky_ps blends into the
+    // clean ground-bounce hemisphere, eliminating steep-pitch nadir bullseye rings and behind-camera
+    // froxel seams while keeping 100% continuity right at the horizon (_muOrig == _muH).
     if (volSkyMode == 0 && volSkyOn && _muOrig < _muH)
     {
-        float belowT = smoothstep(0.0f, 0.45f, _muH - _muOrig);
-        float lumA = dot(a.xyz, float3(0.2126f, 0.7152f, 0.0722f));
-        float3 gndA = float3(lumA * 0.42f, lumA * 0.43f, lumA * 0.45f);
-        a.xyz = lerp(a.xyz, gndA, belowT * 0.85f);
-        float lumAir = dot(air.xyz, float3(0.2126f, 0.7152f, 0.0722f));
-        float3 gndAir = float3(lumAir * 0.42f, lumAir * 0.43f, lumAir * 0.45f);
-        air.xyz = lerp(air.xyz, gndAir, belowT * 0.85f);
+        float belowT = smoothstep(0.0f, 0.35f, _muH - _muOrig);
+        float keep = 1.0f - belowT;
+        a.xyz *= keep;
+        a.w = lerp(a.w, 1.0f, belowT);
+        air.xyz *= keep;
+        air.w = lerp(air.w, 1.0f, belowT);
     }
     bool cond37 = (volSkyMode == 0) && volSkyOn;
     bool cond36;
