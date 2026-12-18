@@ -21,6 +21,7 @@ BSD License - see nifskope.h
 #include "gl/celltreewind.h"	// lane WINDTREE1: a tree-wind shape's caster sways with it
 #include "gl/celllights.h"	// lane INTSKY1: a sunlit interior's casters
 #include "gl/celllooks.h"
+#include "cellcambounds.h"
 #include "features/shared/cellpasstime.h"	// lane PERF1: the casters' draw count
 #include "features/near/cellqueue.h"	// lane GPUDRIVEN1: the casters' render queues
 #include "features/vkframe/vkpresent.h"	// lane VKSHADOW1: the queued casters on the present device
@@ -1154,7 +1155,7 @@ static void sunShadowPassImpl( Scene * scene )
 				s.split0 = std::max( s.split0, 0.28 );
 				s.split1 = std::max( s.split1, 0.58 );
 			}
-		} else if ( sr > 1.0f && sr < 1500.0f && !wwCellLightsFor( scene->nifModel ) ) {
+		} else if ( sr > 1.0f && sr < 2500.0f && !cellCamBoundsIsCell( scene->nifModel ) ) {
 			// Tight studio CSM fit for standalone NIF props/characters: size Cascade 0 to cover
 			// the model + its cast ground shadow from the current camera distance at 4096x4096.
 			const Vector3 vc = scene->view * scene->bounds().center;

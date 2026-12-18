@@ -25925,7 +25925,184 @@ void NifSkope::initDockWidgets()
 			a->setIcon( wwGreyscaleIcon( a->icon() ) );
 		}
 
-		btn->setMenu( m );
+		// Wave 277: Blender-style Overlays popover (clean muted section headings + checkboxes, no colorful icons)
+		QMenu * ovlPopMenu = new QMenu( btn );
+		ovlPopMenu->setObjectName( QStringLiteral( "ViewportOverlaysPopoverMenu" ) );
+		ovlPopMenu->setStyleSheet( QStringLiteral(
+			"QMenu#ViewportOverlaysPopoverMenu { background: #1e2024; border: 1px solid #3c4048; border-radius: 6px; padding: 2px; }" ) );
+		auto * ovlPop = new QWidget( ovlPopMenu );
+		ovlPop->setObjectName( QStringLiteral( "ViewportOverlaysPopover" ) );
+		ovlPop->setMinimumWidth( 236 );
+		auto * ovlLay = new QVBoxLayout( ovlPop );
+		ovlLay->setContentsMargins( 10, 8, 10, 8 );
+		ovlLay->setSpacing( 4 );
+
+		auto addOvlHeader = [&]( const QString & title, bool topGap ) {
+			if ( topGap )
+				ovlLay->addSpacing( 6 );
+			auto * lbl = new QLabel( title, ovlPop );
+			lbl->setStyleSheet( QStringLiteral( "color: #8f95a0; font-size: 8.5pt; font-weight: 500; padding-bottom: 2px;" ) );
+			ovlLay->addWidget( lbl );
+		};
+		QVector<QPair<QCheckBox *, QAction *>> ovlChecks;
+		auto addOvlCheck = [&]( QAction * act, const QString & labelOverride = QString() ) -> QCheckBox * {
+			if ( !act ) return nullptr;
+			auto * cb = new QCheckBox( labelOverride.isEmpty() ? act->text() : labelOverride, ovlPop );
+			cb->setChecked( act->isChecked() );
+			if ( !act->toolTip().isEmpty() )
+				cb->setToolTip( act->toolTip() );
+			connect( cb, &QCheckBox::toggled, act, [act]( bool on ) {
+				if ( act->isChecked() != on )
+					act->setChecked( on );
+			} );
+			ovlLay->addWidget( cb );
+			ovlChecks.append( { cb, act } );
+			return cb;
+		};
+
+		addOvlHeader( tr( "Viewport Overlays" ), false );
+		addOvlCheck( ui->aShowAxes, tr( "Axes" ) );
+		addOvlCheck( ui->aShowNodes, tr( "Nodes" ) );
+		addOvlCheck( ui->aShowCollision, tr( "Collision" ) );
+		addOvlCheck( ui->aShowConstraints, tr( "Constraints" ) );
+		addOvlCheck( ui->aShowMarkers, tr( "Markers" ) );
+		addOvlCheck( ui->aShowHidden, tr( "Hidden Geometry" ) );
+		addOvlCheck( ui->aDoSkinning, tr( "Skinning" ) );
+
+		addOvlHeader( tr( "Guides & Gizmos" ), true );
+		addOvlCheck( aShowCursor, tr( "3D Cursor" ) );
+		addOvlCheck( aGizmoHandles, tr( "Transform Gizmo" ) );
+		addOvlCheck( aOrigins, tr( "Origins" ) );
+		addOvlCheck( aCrosshair, tr( "Crosshair" ) );
+		addOvlCheck( aBillboard, tr( "Billboards Face Camera" ) );
+		addOvlCheck( aOrbitSel, tr( "Orbit Around Selection" ) );
+
+		addOvlHeader( tr( "Skeleton" ), true );
+		addOvlCheck( aShowSkeleton, tr( "Show Skeleton" ) );
+		auto * skelRow = new QHBoxLayout();
+		skelRow->setContentsMargins( 0, 0, 0, 0 );
+		skelRow->setSpacing( 6 );
+		auto * cmbBoneDisp = new QComboBox( ovlPop );
+		cmbBoneDisp->addItems( { tr( "Octahedral" ), tr( "Stick" ), tr( "Wire" ) } );
+		cmbBoneDisp->setCurrentIndex( qBound( 0, QSettings().value( QStringLiteral( "GLView/ArmatureDisplay" ), 0 ).toInt(), 2 ) );
+		connect( cmbBoneDisp, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [this]( int idx ) {
+			QSettings().setValue( QStringLiteral( "GLView/ArmatureDisplay" ), idx );
+			if ( ogl )
+				ogl->setArmatureDisplay( idx );
+		} );
+		skelRow->addWidget( cmbBoneDisp, 1 );
+		ovlLay->addLayout( skelRow );
+		auto * skelFlagsRow = new QHBoxLayout();
+		skelFlagsRow->setContentsMargins( 0, 0, 0, 0 );
+		skelFlagsRow->setSpacing( 10 );
+		auto * cbBoneXray = new QCheckBox( tr( "X-ray" ), ovlPop );
+		cbBoneXray->setChecked( QSettings().value( QStringLiteral( "GLView/ArmatureXray" ), true ).toBool() );
+		connect( cbBoneXray, &QCheckBox::toggled, this, [this]( bool on ) {
+			QSettings().setValue( QStringLiteral( "GLView/ArmatureXray" ), on );
+			if ( ogl )
+				ogl->setArmatureXray( on );
+		} );
+		auto * cbBoneNames = new QCheckBox( tr( "Names" ), ovlPop );
+		cbBoneNames->setChecked( QSettings().value( QStringLiteral( "GLView/ArmatureNames" ), false ).toBool() );
+		connect( cbBoneNames, &QCheckBox::toggled, this, [this]( bool on ) {
+			QSettings().setValue( QStringLiteral( "GLView/ArmatureNames" ), on ? 1 : 0 );
+			if ( ogl )
+				ogl->setArmatureNames( on ? 1 : 0 );
+		} );
+		skelFlagsRow->addWidget( cbBoneXray );
+		skelFlagsRow->addWidget( cbBoneNames );
+		skelFlagsRow->addStretch( 1 );
+		ovlLay->addLayout( skelFlagsRow );
+
+		addOvlHeader( tr( "Collision" ), true );
+		auto * colForm = new QFormLayout();
+		colForm->setContentsMargins( 0, 0, 0, 0 );
+		colForm->setHorizontalSpacing( 8 );
+		colForm->setVerticalSpacing( 4 );
+		auto * cmbColBy = new QComboBox( ovlPop );
+		cmbColBy->addItems( { tr( "Material" ), tr( "Layer" ), tr( "State" ), tr( "Type" ) } );
+		cmbColBy->setCurrentIndex( std::clamp( QSettings().value( QStringLiteral( "CollisionManager/ColourBy" ), 0 ).toInt(), 0, 3 ) );
+		connect( cmbColBy, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [this]( int idx ) {
+			QSettings().setValue( QStringLiteral( "CollisionManager/ColourBy" ), idx );
+			Scene::refreshCollisionOnlySetting();
+			if ( ogl ) ogl->update();
+		} );
+		colForm->addRow( tr( "Colour By" ), cmbColBy );
+		auto * cmbColLbl = new QComboBox( ovlPop );
+		cmbColLbl->addItems( { tr( "Off" ), tr( "Selected" ), tr( "All" ) } );
+		cmbColLbl->setCurrentIndex( std::clamp( QSettings().value( QStringLiteral( "CollisionManager/Labels" ), 1 ).toInt(), 0, 2 ) );
+		connect( cmbColLbl, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [this]( int idx ) {
+			QSettings().setValue( QStringLiteral( "CollisionManager/Labels" ), idx );
+			Scene::refreshCollisionOnlySetting();
+			if ( ogl ) ogl->update();
+		} );
+		colForm->addRow( tr( "Labels" ), cmbColLbl );
+		ovlLay->addLayout( colForm );
+		auto * colFlagsRow = new QHBoxLayout();
+		colFlagsRow->setContentsMargins( 0, 0, 0, 0 );
+		colFlagsRow->setSpacing( 10 );
+		auto * cbColSolid = new QCheckBox( tr( "Solid" ), ovlPop );
+		cbColSolid->setChecked( QSettings().value( QStringLiteral( "CollisionManager/Solid" ), true ).toBool() );
+		connect( cbColSolid, &QCheckBox::toggled, this, [this]( bool on ) {
+			QSettings().setValue( QStringLiteral( "CollisionManager/Solid" ), on );
+			Scene::refreshCollisionOnlySetting();
+			if ( ogl ) ogl->update();
+		} );
+		auto * cbColXray = new QCheckBox( tr( "X-ray" ), ovlPop );
+		cbColXray->setChecked( QSettings().value( QStringLiteral( "CollisionManager/XRay" ), false ).toBool() );
+		connect( cbColXray, &QCheckBox::toggled, this, [this]( bool on ) {
+			QSettings().setValue( QStringLiteral( "CollisionManager/XRay" ), on );
+			Scene::refreshCollisionOnlySetting();
+			if ( ogl ) ogl->update();
+		} );
+		colFlagsRow->addWidget( cbColSolid );
+		colFlagsRow->addWidget( cbColXray );
+		colFlagsRow->addStretch( 1 );
+		ovlLay->addLayout( colFlagsRow );
+		auto * cbColOnly = new QCheckBox( tr( "Collision Only" ), ovlPop );
+		cbColOnly->setChecked( QSettings().value( QStringLiteral( "CollisionManager/CollisionOnly" ), false ).toBool() );
+		cbColOnly->setToolTip( tr( "Hide render geometry and show only collision" ) );
+		connect( cbColOnly, &QCheckBox::toggled, this, [this]( bool on ) {
+			QSettings().setValue( QStringLiteral( "CollisionManager/CollisionOnly" ), on );
+			Scene::refreshCollisionOnlySetting();
+			if ( ogl ) ogl->update();
+		} );
+		ovlLay->addWidget( cbColOnly );
+
+		addOvlHeader( tr( "View" ), true );
+		addOvlCheck( aCleanView, tr( "Clean View (Alt+Shift+Z)" ) );
+		auto * btnSolo = new QPushButton( tr( "Solo Selected (Alt+Q)" ), ovlPop );
+		connect( btnSolo, &QPushButton::clicked, ovlPopMenu, [aSolo, ovlPopMenu]() {
+			if ( aSolo )
+				aSolo->trigger();
+			ovlPopMenu->close();
+		} );
+		ovlLay->addWidget( btnSolo );
+
+		connect( ovlPopMenu, &QMenu::aboutToShow, ovlPop, [ovlChecks, cmbBoneDisp, cbBoneXray, cbBoneNames,
+			cmbColBy, cmbColLbl, cbColSolid, cbColXray, cbColOnly]() {
+			for ( const auto & pair : ovlChecks ) {
+				if ( pair.first && pair.second ) {
+					QSignalBlocker b( pair.first );
+					pair.first->setChecked( pair.second->isChecked() );
+				}
+			}
+			QSettings s;
+			{ QSignalBlocker b( cmbBoneDisp ); cmbBoneDisp->setCurrentIndex( qBound( 0, s.value( QStringLiteral( "GLView/ArmatureDisplay" ), 0 ).toInt(), 2 ) ); }
+			{ QSignalBlocker b( cbBoneXray ); cbBoneXray->setChecked( s.value( QStringLiteral( "GLView/ArmatureXray" ), true ).toBool() ); }
+			{ QSignalBlocker b( cbBoneNames ); cbBoneNames->setChecked( s.value( QStringLiteral( "GLView/ArmatureNames" ), false ).toBool() ); }
+			{ QSignalBlocker b( cmbColBy ); cmbColBy->setCurrentIndex( std::clamp( s.value( QStringLiteral( "CollisionManager/ColourBy" ), 0 ).toInt(), 0, 3 ) ); }
+			{ QSignalBlocker b( cmbColLbl ); cmbColLbl->setCurrentIndex( std::clamp( s.value( QStringLiteral( "CollisionManager/Labels" ), 1 ).toInt(), 0, 2 ) ); }
+			{ QSignalBlocker b( cbColSolid ); cbColSolid->setChecked( s.value( QStringLiteral( "CollisionManager/Solid" ), true ).toBool() ); }
+			{ QSignalBlocker b( cbColXray ); cbColXray->setChecked( s.value( QStringLiteral( "CollisionManager/XRay" ), false ).toBool() ); }
+			{ QSignalBlocker b( cbColOnly ); cbColOnly->setChecked( s.value( QStringLiteral( "CollisionManager/CollisionOnly" ), false ).toBool() ); }
+		} );
+
+		auto * ovlWa = new QWidgetAction( ovlPopMenu );
+		ovlWa->setDefaultWidget( ovlPop );
+		ovlPopMenu->addAction( ovlWa );
+
+		btn->setMenu( ovlPopMenu );
 		// NOT added to the row here:
 		// It belongs at the right-hand end beside Shading - Blender puts Overlays, X-ray and Shading together
 		// as the last group of the header - and that group is built further down.
