@@ -24435,7 +24435,7 @@ public:
 	QString text;
 	bool dragging = false;
 	explicit WwSplitPillOverlay( QWidget * owner )
-		: QWidget( owner, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint )
+		: QWidget( owner, Qt::Tool | Qt::FramelessWindowHint )
 	{
 		setAttribute( Qt::WA_TranslucentBackground, true );
 		setAttribute( Qt::WA_NoSystemBackground, true );
@@ -24527,17 +24527,12 @@ void GLView::mouseMoveEvent( QMouseEvent * event )
 			return;
 		}
 		if ( event->buttons() == Qt::NoButton ) {
-			if ( std::abs( sp.x() - splitPx ) <= 8.0 ) {
+			if ( std::abs( sp.x() - splitPx ) <= 8.0 )
 				setCursor( Qt::SplitHCursor );
-				wwUpdateSplitPill( this, true, splitPx, sp.y(), false );
-			} else {
-				if ( cursor().shape() == Qt::SplitHCursor )
-					unsetCursor();
-				wwUpdateSplitPill( this, false, 0.0, 0.0, false );
-			}
-		} else {
-			wwUpdateSplitPill( this, false, 0.0, 0.0, false );
+			else if ( cursor().shape() == Qt::SplitHCursor )
+				unsetCursor();
 		}
+		wwUpdateSplitPill( this, false, 0.0, 0.0, false );
 	} else {
 		wwUpdateSplitPill( this, false, 0.0, 0.0, false );
 	}
@@ -25057,9 +25052,7 @@ void GLView::mouseReleaseEvent( QMouseEvent * event )
 {
 	if ( wwSplitDragging && event->button() == Qt::LeftButton ) {
 		wwSplitDragging = false;
-		const QPointF sp = getQMouseEventPosition( event );
-		const double splitPx = double( wwSplitPos ) * double( std::max( width(), 1 ) );
-		wwUpdateSplitPill( this, std::abs( sp.x() - splitPx ) <= 8.0, splitPx, sp.y(), false );
+		wwUpdateSplitPill( this, false, 0.0, 0.0, false );
 		update();
 		event->accept();
 		return;
