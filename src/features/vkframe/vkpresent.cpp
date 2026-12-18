@@ -848,6 +848,8 @@ bool makeDevice( std::string & why, bool headless = false, bool wantAsync = true
 				}
 			}
 			v.rt = hasRtExts && rqQ.rayQuery == VK_TRUE && asQ.accelerationStructure == VK_TRUE && v12Q.bufferDeviceAddress == VK_TRUE;
+			std::fprintf( stderr, "vk rt probe: rt=%d hasExts=%d rayQuery=%d accel=%d bda=%d\n",
+				v.rt ? 1 : 0, hasRtExts ? 1 : 0, int( rqQ.rayQuery ), int( asQ.accelerationStructure ), int( v12Q.bufferDeviceAddress ) );
 			if ( v.rt ) {
 				v12En.bufferDeviceAddress = VK_TRUE;
 				asEn.accelerationStructure = VK_TRUE;
@@ -1038,6 +1040,7 @@ struct Worker
 	std::mutex m;
 	std::condition_variable cv, idle;
 	std::deque<Work> q;
+	std::thread::id threadId {};
 	bool started = false, busy = false, rebuild = false;
 	bool inFlight[kSlots] = {};  // queued or running: its vkDone signal is not submitted yet
 	WwVkPresent::Split split;
@@ -1087,6 +1090,10 @@ bool sigBind( SigGl & sg, HDC dc, HGLRC ctx, std::string & why )
 void workerLoop()
 {
 	Worker & W = wk();
+	{
+		std::lock_guard<std::mutex> lk( W.m );
+		W.threadId = std::this_thread::get_id();
+	}
 	SigGl sg;
 	for ( ;; ) {
 		Work j;
@@ -1221,6 +1228,10 @@ void drain()
 {
 	Worker & W = wk();
 	std::unique_lock<std::mutex> lk( W.m );
+	// Wave 278F: Never self-deadlock when a worker-thread callback (e.g. ptHostDrawWorker -> makeImageNative)
+	// calls nativeOneShot() -> drain() while W.busy == true on the worker thread itself!
+	if ( W.threadId == std::this_thread::get_id() )
+		return;
 	W.idle.wait( lk, [&W]() { return W.q.empty() && !W.busy; } );
 }
 
@@ -13315,6 +13326,8 @@ bool ptHostSetSceneWorker( void * raw, std::string & why )
 		dst.mat.specWeight = src.mat.specWeight;
 		dst.mat.ior = src.mat.ior;
 		dst.mat.flags = src.mat.flags;
+		dst.mat.baseTexView = src.mat.baseTexHandle ? directTexViewOf( src.mat.baseTexHandle ) : VK_NULL_HANDLE;
+		dst.mat.rmaosTexView = src.mat.rmaosTexHandle ? directTexViewOf( src.mat.rmaosTexHandle ) : VK_NULL_HANDLE;
 		conv.push_back( dst );
 	}
 	if ( !WwVkPathTrace::setScene( conv.data(), conv.size(), why ) ) {

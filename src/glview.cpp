@@ -4836,7 +4836,7 @@ void GLView::paintGL()
 		std::string pureWhy;
 		const bool painted = isCellScene
 			? wwVkCellPaintScene( this, scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, shView, dvView, pureWhy )
-			: wwVkDirectPaintScene( scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, pureWhy );
+			: wwVkDirectPaintScene( this, scene, proj, viewTrans.toMatrix4(), Pos, clearRgba, globalUbo, pureWhy );
 		if ( !painted && !pureWhy.empty() )
 			std::fprintf( stderr, "vk pure paint: %s\n", pureWhy.c_str() );
 		if ( isCellScene )

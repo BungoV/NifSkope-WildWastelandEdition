@@ -40,6 +40,9 @@ cbuffer PtParams : register( b0, space0 )
 [[vk::binding( 7, 0 )]] Texture2D<float4>               gEnvEquirect;
 [[vk::binding( 8, 0 )]] SamplerState                    gEnvSampler;
 // binding(9, 0) is cbuffer PtParams (mapped via -fvk-b-shift 9 0 or explicit [[vk::binding(9,0)]])
+[[vk::binding( 10, 0 )]] Texture2D<float4>              gBaseTex[64];
+[[vk::binding( 11, 0 )]] Texture2D<float4>              gRmaosTex[64];
+[[vk::binding( 12, 0 )]] SamplerState                   gMatSampler;
 
 static const float kPi     = 3.14159265359f;
 static const float kTwoPi  = 6.28318530718f;
@@ -205,7 +208,7 @@ bool traceShadow( float3 origin, float3 dir, float tMax )
 {
 	RayDesc rd;
 	rd.Origin    = origin;
-	rd.TMin      = 1e-3f;
+	rd.TMin      = 0.01f;
 	rd.Direction = dir;
 	rd.TMax      = tMax;
 
@@ -298,7 +301,7 @@ void main( uint3 dtid : SV_DispatchThreadID )
 		for ( uint bounce = 0u; bounce <= maxBounces; bounce++ ) {
 			RayDesc rd;
 			rd.Origin    = rayO;
-			rd.TMin      = ( bounce == 0u ) ? 1e-3f : 2e-3f;
+			rd.TMin      = ( bounce == 0u ) ? 1e-3f : 0.01f;
 			rd.Direction = rayD;
 			rd.TMax      = 1e7f;
 
@@ -349,13 +352,35 @@ void main( uint3 dtid : SV_DispatchThreadID )
 				shadeN = normalize( lerp( shadeN, geomN, 0.5f ) );
 
 			float4 vCol = v0.color * w0 + v1.color * bc.x + v2.color * bc.y;
+			float2 hitUv = float2( v0.posU.w, v0.nrmV.w ) * w0
+				+ float2( v1.posU.w, v1.nrmV.w ) * bc.x
+				+ float2( v2.posU.w, v2.nrmV.w ) * bc.y;
 			uint matIdx = gTriMat[triIdx];
 			PtMaterial mat = gMats[matIdx];
+			uint matFlags = uint( max( mat.pbrParams.w, 0.0f ) + 0.5f );
+			uint texSlot = min( matIdx, 63u );
 
-			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb );
+			float3 baseTexCol = float3( 1.0f, 1.0f, 1.0f );
+			if ( ( matFlags & 2u ) != 0u ) {
+				float4 bt = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+				baseTexCol = pow( max( bt.rgb, 0.0f ), 2.2f );
+			}
+			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb * baseTexCol );
 			float  rough  = clamp( mat.emisRough.a, 0.045f, 1.0f );
 			float  metal  = saturate( mat.pbrParams.x );
 			float  specW  = saturate( mat.pbrParams.y );
+			if ( ( matFlags & 4u ) != 0u ) {
+				float4 rm = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+				bool v7 = ( matFlags & 8u ) != 0u;
+				rough = clamp( v7 ? rm.g : rm.r, 0.045f, 1.0f );
+				metal = saturate( v7 ? rm.r : rm.g );
+				albedo *= lerp( 1.0f, saturate( rm.b ), 0.5f );
+				specW = saturate( rm.a );
+			} else if ( ( matFlags & 16u ) != 0u ) {
+				float4 sp = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+				rough = clamp( 1.0f - saturate( sp.r ) * 0.90f, 0.08f, 0.96f );
+				specW = saturate( sp.g );
+			}
 			float3 emis   = max( mat.emisRough.rgb, 0.0f );
 
 			radiance += throughput * emis;
@@ -373,7 +398,7 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			float diffLuma = dot( diffAlbedo, float3( 0.2126f, 0.7152f, 0.0722f ) );
 			float pSpec = clamp( specLuma / max( specLuma + diffLuma, 1e-4f ), 0.10f, 0.95f );
 
-			float3 rayOriginBias = hitPos + geomN * ( 1e-3f * max( 1.0f, length( hitPos - rayO ) * 1e-3f ) );
+			float3 rayOriginBias = hitPos + geomN * max( 0.02f, length( hitPos - rayO ) * 1e-4f );
 
 			// Next-Event Estimation: direct physical sun light with MIS
 			if ( !useHdri && sunInt > 0.0f ) {

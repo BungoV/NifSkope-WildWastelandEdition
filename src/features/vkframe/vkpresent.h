@@ -93,6 +93,8 @@ struct PathTraceMat
 	float specWeight = 1.0f;
 	float ior = 1.5f;
 	std::uint32_t flags = 0u;
+	std::uint64_t baseTexHandle = 0u;
+	std::uint64_t rmaosTexHandle = 0u;
 };
 
 struct PathTraceMesh

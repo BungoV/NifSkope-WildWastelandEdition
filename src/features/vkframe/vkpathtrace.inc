@@ -147,9 +147,13 @@ struct PtState
 	PtBuf ubo[kPtRingSlots] = {};
 	std::uint32_t ringCur = 0;
 
-	// Default 1x1 black environment texture + sampler
+	// Default 1x1 black environment texture + sampler + per-material texture slots (Wave 278F)
+	static constexpr std::uint32_t kMaxMatTex = 64u;
 	PtImg dummyEnv {};
 	VkSampler envSampler = VK_NULL_HANDLE;
+	VkSampler matSampler = VK_NULL_HANDLE;
+	VkImageView matBaseViews[kMaxMatTex] = {};
+	VkImageView matRmaosViews[kMaxMatTex] = {};
 
 	// Progressive RGBA32F accumulation image
 	PtImg accum {};
@@ -455,27 +459,34 @@ void ptDestroyPipeline( PtState & S )
 		S.fn.vkDestroySampler( S.dh.dev, S.envSampler, nullptr );
 		S.envSampler = VK_NULL_HANDLE;
 	}
+	if ( S.matSampler ) {
+		S.fn.vkDestroySampler( S.dh.dev, S.matSampler, nullptr );
+		S.matSampler = VK_NULL_HANDLE;
+	}
 	ptDestroyImg( S, S.dummyEnv );
 	ptDestroyImg( S, S.accum );
 }
 
 bool ptCreatePipelineAndDefaults( PtState & S, std::string & why )
 {
-	// 1. Descriptor set layout matching pathtrace_cs.hlsl bindings 0..9
-	VkDescriptorSetLayoutBinding bindings[10] {};
-	bindings[0] = { 0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[1] = { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[2] = { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[3] = { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[4] = { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[5] = { 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[6] = { 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[7] = { 7, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[8] = { 8, VK_DESCRIPTOR_TYPE_SAMPLER,                    1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-	bindings[9] = { 9, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,             1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	// 1. Descriptor set layout matching pathtrace_cs.hlsl bindings 0..12
+	VkDescriptorSetLayoutBinding bindings[13] {};
+	bindings[0]  = { 0,  VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[1]  = { 1,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[2]  = { 2,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[3]  = { 3,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[4]  = { 4,  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[5]  = { 5,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[6]  = { 6,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[7]  = { 7,  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[8]  = { 8,  VK_DESCRIPTOR_TYPE_SAMPLER,                    1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[9]  = { 9,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,             1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[10] = { 10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              PtState::kMaxMatTex, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[11] = { 11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              PtState::kMaxMatTex, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[12] = { 12, VK_DESCRIPTOR_TYPE_SAMPLER,                    1,                  VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 
 	VkDescriptorSetLayoutCreateInfo dli { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-	dli.bindingCount = 10;
+	dli.bindingCount = 13;
 	dli.pBindings = bindings;
 	if ( S.fn.vkCreateDescriptorSetLayout( S.dh.dev, &dli, nullptr, &S.dsl ) != VK_SUCCESS ) {
 		why = "vkCreateDescriptorSetLayout failed";
@@ -514,8 +525,8 @@ bool ptCreatePipelineAndDefaults( PtState & S, std::string & why )
 	poolSizes[0] = { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kPtRingSlots };
 	poolSizes[1] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             kPtRingSlots * 4u };
 	poolSizes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              kPtRingSlots * 2u };
-	poolSizes[3] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              kPtRingSlots };
-	poolSizes[4] = { VK_DESCRIPTOR_TYPE_SAMPLER,                    kPtRingSlots };
+	poolSizes[3] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              kPtRingSlots * ( 1u + 2u * PtState::kMaxMatTex ) };
+	poolSizes[4] = { VK_DESCRIPTOR_TYPE_SAMPLER,                    kPtRingSlots * 2u };
 	poolSizes[5] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,             kPtRingSlots };
 
 	VkDescriptorPoolCreateInfo dpi { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -557,6 +568,14 @@ bool ptCreatePipelineAndDefaults( PtState & S, std::string & why )
 	sci.maxLod = VK_LOD_CLAMP_NONE;
 	if ( S.fn.vkCreateSampler( S.dh.dev, &sci, nullptr, &S.envSampler ) != VK_SUCCESS ) {
 		why = "vkCreateSampler failed";
+		return false;
+	}
+	VkSamplerCreateInfo msci = sci;
+	msci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	msci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	msci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+	if ( S.fn.vkCreateSampler( S.dh.dev, &msci, nullptr, &S.matSampler ) != VK_SUCCESS ) {
+		why = "vkCreateSampler (matSampler) failed";
 		return false;
 	}
 
@@ -780,6 +799,10 @@ bool setScene( const SceneMesh * meshes, std::size_t meshCount, std::string & wh
 	std::vector<std::uint32_t> triMats;
 	std::vector<PtMaterialGpu> mats;
 	mats.reserve( meshCount );
+	for ( std::uint32_t ti = 0; ti < PtState::kMaxMatTex; ti++ ) {
+		S.matBaseViews[ti] = S.dummyEnv.view;
+		S.matRmaosViews[ti] = S.dummyEnv.view;
+	}
 
 	for ( std::size_t mi = 0; mi < meshCount; mi++ ) {
 		const SceneMesh & sm = meshes[mi];
@@ -802,7 +825,13 @@ bool setScene( const SceneMesh * meshes, std::size_t meshCount, std::string & wh
 		mg.pbrParams[0] = sm.mat.metallic;
 		mg.pbrParams[1] = sm.mat.specWeight;
 		mg.pbrParams[2] = sm.mat.ior;
-		std::memcpy( &mg.pbrParams[3], &sm.mat.flags, sizeof( float ) );
+		mg.pbrParams[3] = static_cast<float>( sm.mat.flags );
+		if ( matIdx < PtState::kMaxMatTex ) {
+			if ( sm.mat.baseTexView != VK_NULL_HANDLE )
+				S.matBaseViews[matIdx] = sm.mat.baseTexView;
+			if ( sm.mat.rmaosTexView != VK_NULL_HANDLE )
+				S.matRmaosViews[matIdx] = sm.mat.rmaosTexView;
+		}
 		mats.push_back( mg );
 
 		const std::uint32_t baseV = static_cast<std::uint32_t>( verts.size() );
@@ -1189,24 +1218,37 @@ bool traceFrameWithView( VkCommandBuffer cmd, VkImage outImage, VkImageView outV
 	VkDescriptorImageInfo  iEnv    { VK_NULL_HANDLE, activeEnvView,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo  iSamp   { S.envSampler,   VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
 
-	VkWriteDescriptorSet w[10] {};
-	for ( int i = 0; i < 10; i++ ) {
+	VkDescriptorImageInfo iBaseArr[PtState::kMaxMatTex] {};
+	VkDescriptorImageInfo iRmaosArr[PtState::kMaxMatTex] {};
+	for ( std::uint32_t ti = 0; ti < PtState::kMaxMatTex; ti++ ) {
+		const bool bLive = ( S.matBaseViews[ti] && S.matBaseViews[ti] != S.dummyEnv.view );
+		const bool rLive = ( S.matRmaosViews[ti] && S.matRmaosViews[ti] != S.dummyEnv.view );
+		iBaseArr[ti]  = { VK_NULL_HANDLE, bLive ? S.matBaseViews[ti]  : S.dummyEnv.view, bLive ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		iRmaosArr[ti] = { VK_NULL_HANDLE, rLive ? S.matRmaosViews[ti] : S.dummyEnv.view, rLive ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	}
+	VkDescriptorImageInfo iMatSamp { S.matSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+
+	VkWriteDescriptorSet w[13] {};
+	for ( int i = 0; i < 13; i++ ) {
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		w[i].dstSet = S.dsets[slot];
 		w[i].dstBinding = static_cast<std::uint32_t>( i );
 		w[i].descriptorCount = 1;
 	}
-	w[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; w[0].pNext = &asWrite;
-	w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[1].pBufferInfo = &bVert;
-	w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[2].pBufferInfo = &bIdx;
-	w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[3].pBufferInfo = &bTriMat;
-	w[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[4].pBufferInfo = &bMat;
-	w[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              w[5].pImageInfo = &iAccum;
-	w[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              w[6].pImageInfo = &iOut;
-	w[7].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;              w[7].pImageInfo = &iEnv;
-	w[8].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;                    w[8].pImageInfo = &iSamp;
-	w[9].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;             w[9].pBufferInfo = &bUbo;
-	S.fn.vkUpdateDescriptorSets( S.dh.dev, 10, w, 0, nullptr );
+	w[0].descriptorType  = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; w[0].pNext = &asWrite;
+	w[1].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[1].pBufferInfo = &bVert;
+	w[2].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[2].pBufferInfo = &bIdx;
+	w[3].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[3].pBufferInfo = &bTriMat;
+	w[4].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             w[4].pBufferInfo = &bMat;
+	w[5].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              w[5].pImageInfo = &iAccum;
+	w[6].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              w[6].pImageInfo = &iOut;
+	w[7].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;              w[7].pImageInfo = &iEnv;
+	w[8].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLER;                    w[8].pImageInfo = &iSamp;
+	w[9].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;             w[9].pBufferInfo = &bUbo;
+	w[10].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;              w[10].descriptorCount = PtState::kMaxMatTex; w[10].pImageInfo = iBaseArr;
+	w[11].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;              w[11].descriptorCount = PtState::kMaxMatTex; w[11].pImageInfo = iRmaosArr;
+	w[12].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;                    w[12].pImageInfo = &iMatSamp;
+	S.fn.vkUpdateDescriptorSets( S.dh.dev, 13, w, 0, nullptr );
 
 	// 5. Image layout barriers before compute dispatch
 	VkImageMemoryBarrier preBarriers[2] {};

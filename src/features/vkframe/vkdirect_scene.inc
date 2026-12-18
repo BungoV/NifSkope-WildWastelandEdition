@@ -1822,7 +1822,7 @@ void wwVkDirectSceneClearCache()
 	WwVkPresent::directPathTraceReset();
 }
 
-bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & viewMat,
+bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & proj, const Matrix4 & viewMat,
 	const Vector3 & viewPos, const float clearRgba[4],
 	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why )
 {
@@ -1884,11 +1884,22 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 
 	// Wave 164C: Progressive Vulkan 1.2 VK_KHR_ray_query Path Traced mode (wwShadingMode == 2).
 	// Real-Time (1) and Flat (0) skip this block completely with zero overhead!
-	GLView * ptView = scene->selecting ? nullptr : findDirectGlViewForScene( scene );
+	GLView * ptView = scene->selecting ? nullptr : ( directView ? directView : findDirectGlViewForScene( scene ) );
 	const int ptShadeMode = ( ptView && ptView->property( "wwShadingMode" ).isValid() )
 		? ptView->property( "wwShadingMode" ).toInt() : 1;
 	const bool ptRequested = ( ptShadeMode == 2 && !scene->selecting && proj.data()[15] == 0.0f
 		&& ( !opaque.empty() || !blended.empty() ) && WwVkPresent::directPathTraceAvailable() );
+	{
+		static int sPtDiag = -1;
+		const int diagKey = ( ptShadeMode & 7 ) | ( ptView ? 8 : 0 ) | ( ( proj.data()[15] == 0.0f ) ? 16 : 0 )
+			| ( ( !opaque.empty() || !blended.empty() ) ? 32 : 0 ) | ( WwVkPresent::directPathTraceAvailable() ? 64 : 0 );
+		if ( diagKey != sPtDiag ) {
+			sPtDiag = diagKey;
+			std::fprintf( stderr, "vk pathtrace gate: ptView=%d mode=%d proj15=%g shapes=%zu rtAvail=%d -> requested=%d\n",
+				ptView ? 1 : 0, ptShadeMode, double( proj.data()[15] ), opaque.size() + blended.size(),
+				WwVkPresent::directPathTraceAvailable() ? 1 : 0, ptRequested ? 1 : 0 );
+		}
+	}
 	const bool ptSplitOn = ptRequested && ptView && ptView->property( "wwSplitView" ).toBool()
 		&& g_wwVkSplitX > 0.0f && g_wwVkSplitX < 1.0e8f;
 
@@ -1922,7 +1933,10 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 				pm.norms = &( sh->norms[0][0] );
 			if ( !sh->coords.isEmpty() && sh->coords[0].size() == sh->verts.size() )
 				pm.uv0 = &( sh->coords[0][0][0] );
-			if ( sh->colors.size() == sh->verts.size() ) {
+			const auto * sp = sh->wwShaderLighting();
+			const auto * lsp = sh->wwLightingShader();
+			const bool useVertCols = ( lsp ? lsp->hasVertexColors : ( sp ? sp->hasVertexColors : false ) );
+			if ( useVertCols && sh->colors.size() == sh->verts.size() ) {
 				ptColorBufs.emplace_back( std::size_t( sh->colors.size() ) * 4u );
 				float * dstC = ptColorBufs.back().data();
 				for ( int vi = 0; vi < sh->colors.size(); vi++ ) {
@@ -1943,13 +1957,32 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 			pm.hasTransform = true;
 			std::memcpy( pm.transform, wt.data(), sizeof( pm.transform ) );
 
-			// Extract PBR material constants from PBRM or legacy BSLightingShaderProperty
-			const auto * sp = sh->wwShaderLighting();
+			std::uint32_t mFlags = it.ast.twoSided ? 1u : 0u;
+			const NifModel * ptNif = scene->nifModel;
+			// Extract PBR material constants + BaseColor/RMAOS textures from PBRM or legacy BSLightingShaderProperty
 			if ( sp && sp->pbrmValid ) {
 				const auto & m = sp->pbrm;
-				pm.mat.baseColor[0] = m.baseColorRGB[0];
-				pm.mat.baseColor[1] = m.baseColorRGB[1];
-				pm.mat.baseColor[2] = m.baseColorRGB[2];
+				if ( ptNif && m.baseColor.enabled && !m.baseColor.lookupPath.isEmpty() ) {
+					pm.mat.baseTexHandle = directTexForPath( ptNif, m.baseColor.lookupPath, false );
+					if ( pm.mat.baseTexHandle != 0u )
+						mFlags |= 2u;
+				}
+				if ( ptNif && m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() ) {
+					pm.mat.rmaosTexHandle = directTexForPath( ptNif, m.rmaos.lookupPath, false );
+					if ( pm.mat.rmaosTexHandle != 0u ) {
+						mFlags |= 4u;
+						if ( m.v7Swizzle )
+							mFlags |= 8u;
+					}
+				}
+				const float bcMax = std::max( { m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] } );
+				if ( ( mFlags & 2u ) != 0u && bcMax < 1e-3f ) {
+					pm.mat.baseColor[0] = pm.mat.baseColor[1] = pm.mat.baseColor[2] = 1.0f;
+				} else {
+					pm.mat.baseColor[0] = m.baseColorRGB[0];
+					pm.mat.baseColor[1] = m.baseColorRGB[1];
+					pm.mat.baseColor[2] = m.baseColorRGB[2];
+				}
 				pm.mat.opacity = m.opacity * m.globalOpacity;
 				pm.mat.emissive[0] = m.emissiveRGB[0] * m.emissiveIntensity;
 				pm.mat.emissive[1] = m.emissiveRGB[1] * m.emissiveIntensity;
@@ -1958,11 +1991,30 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 				pm.mat.metallic = std::clamp( m.metallic, 0.0f, 1.0f );
 				pm.mat.specWeight = std::clamp( m.specularWeight, 0.0f, 1.0f );
 				pm.mat.ior = m.specularIor > 1.0f ? m.specularIor : 1.5f;
-			} else if ( const auto * lsp = sh->wwLightingShader() ) {
-				if ( lsp->hasTintColor ) {
+			} else if ( lsp ) {
+				if ( ptNif ) {
+					const QString diffPath = lsp->fileName( 0 );
+					if ( !diffPath.isEmpty() ) {
+						pm.mat.baseTexHandle = directTexForPath( ptNif, diffPath, false );
+						if ( pm.mat.baseTexHandle != 0u )
+							mFlags |= 2u;
+					}
+					const QString specPath = lsp->fileName( 7 );
+					if ( !specPath.isEmpty() ) {
+						pm.mat.rmaosTexHandle = directTexForPath( ptNif, specPath, false );
+						if ( pm.mat.rmaosTexHandle != 0u )
+							mFlags |= 16u;
+					}
+				}
+				const float tintMax = std::max( { lsp->tintColor.red(), lsp->tintColor.green(), lsp->tintColor.blue() } );
+				if ( lsp->hasTintColor && tintMax > 1e-3f ) {
 					pm.mat.baseColor[0] = lsp->tintColor.red();
 					pm.mat.baseColor[1] = lsp->tintColor.green();
 					pm.mat.baseColor[2] = lsp->tintColor.blue();
+				} else if ( ( mFlags & 2u ) != 0u ) {
+					pm.mat.baseColor[0] = 1.0f;
+					pm.mat.baseColor[1] = 1.0f;
+					pm.mat.baseColor[2] = 1.0f;
 				} else {
 					pm.mat.baseColor[0] = 0.72f;
 					pm.mat.baseColor[1] = 0.72f;
@@ -1987,7 +2039,7 @@ bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & 
 				pm.mat.roughness = 0.55f;
 				pm.mat.metallic = 0.0f;
 			}
-			pm.mat.flags = it.ast.twoSided ? 1u : 0u;
+			pm.mat.flags = mFlags;
 
 			const std::uintptr_t shKey = reinterpret_cast<std::uintptr_t>( sh );
 			ptHash = fnv1a64( &shKey, sizeof( shKey ), ptHash );

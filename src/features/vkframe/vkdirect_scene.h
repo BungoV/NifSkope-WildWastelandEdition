@@ -8,12 +8,13 @@
 
 #include <string>
 
+class GLView;
 class Scene;
 class Matrix4;
 class Vector3;
 
 //! Paint `scene` directly onto the active Vulkan view slot with zero OpenGL calls.
-bool wwVkDirectPaintScene( Scene * scene, const Matrix4 & proj, const Matrix4 & viewMat,
+bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & proj, const Matrix4 & viewMat,
 	const Vector3 & viewPos, const float clearRgba[4],
 	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why );
 
