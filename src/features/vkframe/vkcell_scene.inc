@@ -1935,11 +1935,12 @@ void emitCellGroundPlane( Scene * scene, const WwVkCellFrameGlobals & fg, CellPa
 {
 	if ( !scene || !wwLookdevGround() || scene->selecting || scene->hasVisMode( Scene::VisSilhouette ) )
 		return;
-	const CellTwinLayout & glay = cellLayoutForTwin( 2, rtVariant );
+	const int gtwin = ( probeMode == 20 ) ? 2 : ( fg.csmOn ? 3 : 2 );
+	const CellTwinLayout & glay = cellLayoutForTwin( gtwin, rtVariant );
 	const std::uint64_t gmh = ensureDirectGroundQuadMesh( why );
 	if ( !glay.valid || gmh == 0u )
 		return;
-	const CellPassTemplate & gtpl = scratch.getTemplate( glay, 2, rtVariant, probeMode, false, false, scene, fg );
+	const CellPassTemplate & gtpl = scratch.getTemplate( glay, gtwin, rtVariant, probeMode, false, false, scene, fg );
 	scratch.vsBuf = gtpl.vsTpl;
 	scratch.psBuf = gtpl.psTpl;
 	const CellVsOff & GV = glay.vs;
@@ -1981,7 +1982,7 @@ void emitCellGroundPlane( Scene * scene, const WwVkCellFrameGlobals & fg, CellPa
 		putFloat( scratch.psBuf, GP.pbrAo, 1.0f );
 	}
 	WwVkPresent::DirectDraw gd;
-	gd.twin = 2;
+	gd.twin = gtwin;
 	gd.rtVariant = rtVariant;
 	gd.meshHandle = gmh;
 	gd.indexCount = 6u;

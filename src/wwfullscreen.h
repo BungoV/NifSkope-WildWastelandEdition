@@ -28,6 +28,8 @@ private:
 	QPointer<QWidget> keptDock;
 	QPointer<QWidget> savedDockTitleBar;
 	QPointer<QWidget> emptyDockTitleBar;
+	QMargins savedDockMargins;
+	bool hasSavedDockMargins = false;
 	QList<QWidget *> extra;
 	QList<QPointer<QWidget>> hidden;
 	QByteArray geometry;

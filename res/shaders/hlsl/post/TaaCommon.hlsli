@@ -95,15 +95,16 @@ void F4FX_TaaResolve( int2 ip, int2 size, F4FX_TaaParams P, Texture2D<float4> cu
 
 	float3 m1 = float3( 0.0f, 0.0f, 0.0f ), m2 = float3( 0.0f, 0.0f, 0.0f ), mn = float3( 1e9f, 1e9f, 1e9f ), mx = float3( -1e9f, -1e9f, -1e9f );
 	float3 sumC = float3( 0.0f, 0.0f, 0.0f ), cC = float3( 0.0f, 0.0f, 0.0f );
-	float sumW = 0.0f, dMin = 2.0f;
+	float sumW = 0.0f, dMax = -1.0f;
 	int2 dTap = ip;
 	[unroll] for ( int dy = -1; dy <= 1; dy++ ) {
 		[unroll] for ( int dx = -1; dx <= 1; dx++ ) {
 			int2 q = clamp( ip + int2( dx, dy ), int2( 0, 0 ), size - 1 );
 			float3 c = F4FX_TaaToYCoCg( F4FX_TaaTonemapIn( curTex.Load( int3( q, 0 ) ).rgb, P ) );
 			float d = depthTex.Load( int3( q, 0 ) ).r;
-			if ( d < dMin ) {
-				dMin = d;
+			// Reverse-Z [1=near..0=far]: closest surface in the 3x3 is the MAXIMUM depth value
+			if ( d > dMax ) {
+				dMax = d;
 				dTap = q;
 			}
 			m1 += c;
@@ -177,9 +178,9 @@ void F4FX_TaaResolve( int2 ip, int2 size, F4FX_TaaParams P, Texture2D<float4> cu
 		alpha *= 1.0f - msk.r;
 		alpha = min( alpha, lerp( alpha, 0.5f, msk.g ) );
 		if ( P.tier >= 3 && !redNoLumaWeight ) {
-			float4 v = float4( ( float2( dTap ) + 0.5f ) * P.invSize * 2.0f - 1.0f, dMin * 2.0f - 1.0f, 1.0f );
+			float4 v = float4( ( float2( dTap ) + 0.5f ) * P.invSize * 2.0f - 1.0f, dMax, 1.0f );
 			float4 p = P.reproj[0] * v.x + P.reproj[1] * v.y + P.reproj[2] * v.z + P.reproj[3] * v.w;
-			float expect = 1.0f - ( p.z / p.w * 0.5f + 0.5f );
+			float expect = p.z / p.w;
 			float was = histTex.Load( int3( hp, 0 ) ).a;
 			if ( msk.b < 0.5f && was > expect * 1.05f + 1e-4f && ( ( P.red & 128 ) != 0 || keep < 0.5f ) )
 				alpha = 0.0f;
@@ -190,7 +191,7 @@ void F4FX_TaaResolve( int2 ip, int2 size, F4FX_TaaParams P, Texture2D<float4> cu
 		}
 	}
 	float3 rgb = max( F4FX_TaaToRgb( res ), float3( 0.0f, 0.0f, 0.0f ) );
-	o0 = float4( rgb, 1.0f - min( dMin, 1.0f ) );
+	o0 = float4( rgb, clamp( dMax, 0.0f, 1.0f ) );
 	o1 = P.linearIn != 0 ? float4( F4FX_TaaTonemapOut( rgb, P ), 1.0f )
 		: float4( F4FX_Dither8( clamp( rgb, 0.0f, 1.0f ), uint2( fragCoord ), P.ditherOn, P.ditherSeed ), 1.0f );
 	o2 = float4( lockOut, rng );

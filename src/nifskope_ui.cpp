@@ -27549,7 +27549,7 @@ void NifSkope::initDockWidgets()
 				ogl->setProperty( "wwFogDensity", initFog );
 				ogl->setProperty( "wwCascadedShadows", s.value( QStringLiteral( "GLView/Shading/CascadedShadows" ), true ).toBool() );
 				ogl->setProperty( "wwScreenSpaceShadows", s.value( QStringLiteral( "GLView/Shading/ScreenSpaceShadows" ), true ).toBool() );
-				ogl->setProperty( "wwVolClouds", s.value( QStringLiteral( "GLView/Shading/VolClouds" ), false ).toBool() );
+				ogl->setProperty( "wwVolClouds", s.value( QStringLiteral( "GLView/Shading/VolClouds" ), true ).toBool() );
 				ogl->setProperty( "wwVolFog", s.value( QStringLiteral( "GLView/Shading/VolFog" ), false ).toBool() );
 				ogl->setProperty( "wwAoMethod", s.value( QStringLiteral( "GLView/Shading/AoMethod" ), 0 ).toInt() );
 				ogl->setProperty( "wwSsgi", s.value( QStringLiteral( "GLView/Shading/Ssgi" ), false ).toBool() );

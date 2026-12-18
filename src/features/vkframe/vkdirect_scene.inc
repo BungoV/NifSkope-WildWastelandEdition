@@ -1620,7 +1620,7 @@ std::uint64_t ensureDirectGroundQuadMesh( std::string & why )
 
 float directGroundPlaneHalf( const Scene * scene )
 {
-	const float baseHalf = ( scene && scene->nifModel && scene->nifModel->getBSVersion() >= 170u ) ? 8.0f : 512.0f;
+	const float baseHalf = ( scene && scene->nifModel && scene->nifModel->getBSVersion() >= 170u ) ? 16.0f : 1024.0f;
 	return baseHalf * wwLookdevGroundScale();
 }
 

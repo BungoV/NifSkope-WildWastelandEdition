@@ -1,6 +1,7 @@
 #include "wwfullscreen.h"
 
 #include <QDockWidget>
+#include <QLayout>
 #include <QMainWindow>
 #include <QStatusBar>
 #include <QToolBar>
@@ -44,6 +45,14 @@ void WwFullScreen::enter()
 			emptyDockTitleBar->setFixedHeight( 0 );
 		}
 		d->setTitleBarWidget( emptyDockTitleBar );
+		hasSavedDockMargins = false;
+		if ( QWidget * inner = d->widget() ) {
+			if ( QLayout * lay = inner->layout() ) {
+				savedDockMargins = lay->contentsMargins();
+				hasSavedDockMargins = true;
+				lay->setContentsMargins( 0, 0, 0, 0 );
+			}
+		}
 	}
 	on = true;
 	win->showFullScreen();
@@ -56,7 +65,14 @@ void WwFullScreen::leave()
 	on = false;
 	if ( auto * d = qobject_cast<QDockWidget *>( keptDock.data() ) ) {
 		d->setTitleBarWidget( savedDockTitleBar );
+		if ( hasSavedDockMargins ) {
+			if ( QWidget * inner = d->widget() ) {
+				if ( QLayout * lay = inner->layout() )
+					lay->setContentsMargins( savedDockMargins );
+			}
+		}
 	}
+	hasSavedDockMargins = false;
 	keptDock = nullptr;
 	savedDockTitleBar = nullptr;
 	for ( const QPointer<QWidget> & w : std::as_const( hidden ) )
