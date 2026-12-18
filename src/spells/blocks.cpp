@@ -3421,5 +3421,5 @@ QString wwBlockSummary( const NifModel * nif, int block, QString & status )
 	if ( status.isEmpty() && wwHasMissingTexture( nif, idx ) )
 		status = QObject::tr( "missing texture" );
 
-	return bits.join( QStringLiteral( " · " ) );
+	return bits.join( QStringLiteral( " - " ) );
 }

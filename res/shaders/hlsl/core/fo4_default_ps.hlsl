@@ -1306,39 +1306,47 @@ void frag_main()
 	}
 #endif
 	fragColor = color;
-	// Wave 163B: Flat channel inspection & draggable A|B split-view wipe
-	if ( wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) {
+	// Wave 163B + 277m: Flat channel inspection & any-to-any A|B split-view wipe
+	int wwActiveFlatCh = -1;
+	if ( ( wwFlatChannel & 0x10000 ) != 0 ) {
+		int chSide = ( gl_FragCoord.x < wwSplitX ) ? ( wwFlatChannel & 0xFF ) : ( ( wwFlatChannel >> 8 ) & 0xFF );
+		if ( chSide < 255 )
+			wwActiveFlatCh = chSide;
+	} else if ( wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) {
+		wwActiveFlatCh = wwFlatChannel;
+	}
+	if ( wwActiveFlatCh >= 0 ) {
 		float3 flatCol = albedo;
-		if ( wwFlatChannel == 0 )      flatCol = albedo;
-		else if ( wwFlatChannel == 1 ) flatCol = normal * 0.5 + 0.5;
-		else if ( wwFlatChannel == 2 ) flatCol = (float3)( 1.0 - smoothness );
-		else if ( wwFlatChannel == 3 ) flatCol = (float3)( 0.0 );
-		else if ( wwFlatChannel == 4 ) flatCol = (float3)( wwFarAo );
-		else if ( wwFlatChannel == 5 ) flatCol = (float3)( specMask );
-		else if ( wwFlatChannel == 6 ) flatCol = emissive;
-		else if ( wwFlatChannel == 7 ) flatCol = normal * 0.5 + 0.5;
-		else if ( wwFlatChannel == 8 ) flatCol = C.rgb;
-		else if ( wwFlatChannel == 9 ) flatCol = (float3)( color.a );
-		else if ( wwFlatChannel == 10 ) flatCol = (float3)( clamp( wwFarSkyVis, 0.0, 1.0 ) );
-		else if ( wwFlatChannel == 11 ) flatCol = specColor;
-		else if ( wwFlatChannel == 12 ) flatCol = (float3)( 0.04 );
-		else if ( wwFlatChannel == 13 ) flatCol = (float3)( 1.0 - smoothness );
-		else if ( wwFlatChannel == 14 ) flatCol = normalMap.rgb * 0.5 + 0.5;
-		else if ( wwFlatChannel == 15 ) flatCol = (float3)( 0.5 );
-		else if ( wwFlatChannel == 16 ) flatCol = (float3)( 0.5 );
-		else if ( wwFlatChannel == 17 ) flatCol = (float3)( 0.0 );
-		else if ( wwFlatChannel == 18 ) flatCol = (float3)( 0.0 );
-		else if ( wwFlatChannel == 19 ) {
+		if ( wwActiveFlatCh == 0 )      flatCol = albedo;
+		else if ( wwActiveFlatCh == 1 ) flatCol = normal * 0.5 + 0.5;
+		else if ( wwActiveFlatCh == 2 ) flatCol = (float3)( 1.0 - smoothness );
+		else if ( wwActiveFlatCh == 3 ) flatCol = (float3)( 0.0 );
+		else if ( wwActiveFlatCh == 4 ) flatCol = (float3)( wwFarAo );
+		else if ( wwActiveFlatCh == 5 ) flatCol = (float3)( specMask );
+		else if ( wwActiveFlatCh == 6 ) flatCol = emissive;
+		else if ( wwActiveFlatCh == 7 ) flatCol = normal * 0.5 + 0.5;
+		else if ( wwActiveFlatCh == 8 ) flatCol = C.rgb;
+		else if ( wwActiveFlatCh == 9 ) flatCol = (float3)( color.a );
+		else if ( wwActiveFlatCh == 10 ) flatCol = (float3)( clamp( wwFarSkyVis, 0.0, 1.0 ) );
+		else if ( wwActiveFlatCh == 11 ) flatCol = specColor;
+		else if ( wwActiveFlatCh == 12 ) flatCol = (float3)( 0.04 );
+		else if ( wwActiveFlatCh == 13 ) flatCol = (float3)( 1.0 - smoothness );
+		else if ( wwActiveFlatCh == 14 ) flatCol = normalMap.rgb * 0.5 + 0.5;
+		else if ( wwActiveFlatCh == 15 ) flatCol = (float3)( 0.5 );
+		else if ( wwActiveFlatCh == 16 ) flatCol = (float3)( 0.5 );
+		else if ( wwActiveFlatCh == 17 ) flatCol = (float3)( 0.0 );
+		else if ( wwActiveFlatCh == 18 ) flatCol = (float3)( 0.0 );
+		else if ( wwActiveFlatCh == 19 ) {
 			float maxC = max( albedo.r, max( albedo.g, albedo.b ) );
 			float luma = dot( albedo, float3( 0.2126, 0.7152, 0.0722 ) );
 			if ( luma < 30.0 / 255.0 )       flatCol = lerp( albedo, float3( 0.15, 0.45, 1.0 ), 0.78 );
 			else if ( maxC > 240.0 / 255.0 ) flatCol = lerp( albedo, float3( 1.0, 0.18, 0.18 ), 0.78 );
 			else                             flatCol = lerp( albedo, float3( 0.18, 0.80, 0.32 ), 0.42 );
 		}
-		else if ( wwFlatChannel == 20 ) flatCol = (float3)( C.a );
-		else if ( wwFlatChannel == 21 ) flatCol = (float3)( C.a );
-		else if ( wwFlatChannel == 22 ) flatCol = (float3)( C.g );
-		else if ( wwFlatChannel == 23 ) {
+		else if ( wwActiveFlatCh == 20 ) flatCol = (float3)( C.a );
+		else if ( wwActiveFlatCh == 21 ) flatCol = (float3)( C.a );
+		else if ( wwActiveFlatCh == 22 ) flatCol = (float3)( C.g );
+		else if ( wwActiveFlatCh == 23 ) {
 			float2 uvc = floor( offset * 16.0 );
 			float chk = fmod( abs( uvc.x + uvc.y ), 2.0 ) < 0.5 ? 0.85 : 0.35;
 			flatCol = float3( frac( offset ), chk );
@@ -1352,10 +1360,10 @@ void frag_main()
 	 * the GI volume read: compiled in, never run, they set fo4_cell's light-loop occupancy there (300 lights offline: 50 ms
 	 * with them, 40 without). Without the volume the program keeps them (its machine code as before) */
 #if defined( WW_CELL_VIEWS ) || !defined( WW_CELL_RTDDGI )
-	if ( cellOn && cellProbe > 0 && !( cellProbe == 6 && wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) )
+	if ( cellOn && cellProbe > 0 && !( cellProbe == 6 && wwActiveFlatCh >= 0 ) )
 		fragColor = cellProbe == 6 ? float4( cellHdr * cellProbeGain, color.a ) : float4( cellProbeOut( normal, -ViewDir, alphaR, kSmith ), 1.0 );
 #else
-	if ( cellOn && cellProbe > 0 && !( cellProbe == 6 && wwSplitX > 0.0 && gl_FragCoord.x < wwSplitX ) )	// 6 the measuring pass; 20, 60 and 61 (the AO and SSR passes) write over it below
+	if ( cellOn && cellProbe > 0 && !( cellProbe == 6 && wwActiveFlatCh >= 0 ) )	// 6 the measuring pass; 20, 60 and 61 (the AO and SSR passes) write over it below
 		fragColor = cellProbe == 6 ? float4( cellHdr * cellProbeGain, color.a ) : float4( cellWorldDir( normal ) * 0.5 + 0.5, 1.0 );
 #endif
 	if ( cellOn && cellProbe >= 50 && cellProbe <= 53 )	// lane CUBE1

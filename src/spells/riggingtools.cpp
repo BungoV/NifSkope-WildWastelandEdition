@@ -6029,9 +6029,9 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 				}
 			}
 			weightMapStatus->setText( rowType == RiggingReceiverSubsegmentRow
-				? QObject::tr( "Subsegment %1.%2 · %3 member faces · binary membership\nOrange = member   Grey = not a member" )
+				? QObject::tr( "Subsegment %1.%2 - %3 member faces - binary membership\nOrange = member   Grey = not a member" )
 					.arg( selectedSegment ).arg( selectedSubsegment ).arg( selectedCount )
-				: QObject::tr( "Segment %1 · %2 member faces including its subsegments · binary membership\nOrange = member   Grey = not a member" )
+				: QObject::tr( "Segment %1 - %2 member faces including its subsegments - binary membership\nOrange = member   Grey = not a member" )
 					.arg( selectedSegment ).arg( selectedCount ) );
 			*heatmapTargetBlock = *targetBlock;
 			applyHeatmap();
@@ -6074,7 +6074,7 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 				heatmapColors->append( riggingWeightHeatColor( weights.at( vertex ) ) );
 			}
 		}
-		weightMapStatus->setText( QObject::tr( "%1 · %2 weighted vertices · maximum %3\n"
+		weightMapStatus->setText( QObject::tr( "%1 - %2 weighted vertices - maximum %3\n"
 			"Blue 0   Cyan 0.25   Yellow 0.75   Red 1" )
 			.arg( bone.isEmpty() ? QObject::tr( "<unnamed bone>" ) : bone )
 			.arg( weightedVertices ).arg( maximum, 0, 'g', 4 ) );
@@ -6484,7 +6484,7 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 		*overlaySoup = soup;
 		*overlayTargetBlock = *targetBlock;
 		QString donorName = donor.get<QString>( donor.getBlockIndex( donorBlock ), "Name" );
-		overlayStatus->setText( QObject::tr( "%1\n%2 vertices · %3 triangles · cyan preview only" )
+		overlayStatus->setText( QObject::tr( "%1\n%2 vertices - %3 triangles - cyan preview only" )
 			.arg( donorName.isEmpty() ? QFileInfo( fileName ).fileName() : donorName )
 			.arg( donorShape.pos.size() ).arg( donorShape.tris.size() ) );
 		clearOverlayButton->setEnabled( true );
@@ -6626,7 +6626,7 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 					break;
 				}
 			}
-			targetStatus->setText( QObject::tr( "%1  [block %2]\n%3 vertices · %4 bones · %5 segments / %6 subsegments · RemapData: %7" )
+			targetStatus->setText( QObject::tr( "%1  [block %2]\n%3 vertices - %4 bones - %5 segments / %6 subsegments - RemapData: %7" )
 				.arg( shapeName.isEmpty() ? QObject::tr( "<unnamed shape>" ) : shapeName )
 				.arg( *targetBlock ).arg( vertices ).arg( bones.size() ).arg( segmentCount ).arg( subsegmentCount )
 				.arg( remapBytes < 0 ? QObject::tr( "not attached" )
@@ -6652,7 +6652,7 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 				const int displayedFaces = parentRange.triangleCount;
 				auto * segmentItem = new QTreeWidgetItem( boneTree );
 				segmentItem->setText( 0, QObject::tr( "SEG %1" ).arg( parentRange.segment ) );
-				segmentItem->setText( 1, QObject::tr( "Segment %1 · %2 faces" )
+				segmentItem->setText( 1, QObject::tr( "Segment %1 - %2 faces" )
 					.arg( parentRange.segment ).arg( displayedFaces ) );
 				segmentItem->setData( 0, RiggingReceiverRowTypeRole, RiggingReceiverSegmentRow );
 				segmentItem->setData( 0, RiggingReceiverSegmentRole, parentRange.segment );
@@ -6671,12 +6671,12 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 					auto * subitem = new QTreeWidgetItem( segmentItem );
 					subitem->setText( 0, QObject::tr( "SUB %1.%2" )
 						.arg( childRange.segment ).arg( childRange.subsegment ) );
-					QString details = QObject::tr( "Subsegment %1.%2 · %3 faces" )
+					QString details = QObject::tr( "Subsegment %1.%2 - %3 faces" )
 						.arg( childRange.segment ).arg( childRange.subsegment ).arg( childRange.triangleCount );
 					if ( childRange.hasSharedData ) {
-						details += QObject::tr( " · user %1" ).arg( childRange.userIndex );
+						details += QObject::tr( " - user %1" ).arg( childRange.userIndex );
 						if ( childRange.boneId != std::numeric_limits<quint32>::max() )
-							details += QObject::tr( " · bone 0x%1" )
+							details += QObject::tr( " - bone 0x%1" )
 								.arg( childRange.boneId, 8, 16, QLatin1Char( '0' ) ).toUpper();
 					}
 					subitem->setText( 1, details );
@@ -6800,7 +6800,7 @@ QDockWidget * tlCreateRiggingManagerDock( NifModel * nif, QMainWindow * mw, GLVi
 				: QObject::tr( "All bones from the selected secondary meshes are already bound to the receiver." ) );
 		} else {
 			contextBoneStatus->setText( QObject::tr(
-				"%1 secondary mesh(es) · %2 missing binding(s). Select donor bones, then add them to the receiver." )
+				"%1 secondary mesh(es) - %2 missing binding(s). Select donor bones, then add them to the receiver." )
 				.arg( secondaryCount ).arg( missingCount ) );
 		}
 		updateContextButton();
@@ -7632,7 +7632,7 @@ QDockWidget * tlCreateVertexPaintManagerDock( NifModel * nif, QMainWindow * mw, 
 			const int vertices = nif->rowCount( nif->getIndex( selected, "Vertex Data" ) );
 			const bool hasColors = nif->get<BSVertexDesc>( selected, "Vertex Desc" )
 				.HasFlag( VertexAttribute::VA_COLOR );
-			targetStatus->setText( QObject::tr( "%1  [block %2]\n%3 vertices · RGBA channel: %4" )
+			targetStatus->setText( QObject::tr( "%1  [block %2]\n%3 vertices - RGBA channel: %4" )
 				.arg( name.isEmpty() ? QObject::tr( "<unnamed shape>" ) : name )
 				.arg( selectedBlock ).arg( vertices )
 				.arg( hasColors ? QObject::tr( "ready" ) : QObject::tr( "will initialize to opaque white" ) ) );

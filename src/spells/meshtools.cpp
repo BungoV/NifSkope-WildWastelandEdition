@@ -1076,7 +1076,7 @@ QDockWidget * tlCreateMatTexManagerDock( NifModel * nif, QMainWindow * mw, GLVie
 				else { previewWindow->raise(); previewWindow->activateWindow(); }
 			} );
 
-		QLabel * hint = new QLabel( QObject::tr( "Live, undoable edits · Double-click a material to unfold · Right-click for tools" ), panel );
+		QLabel * hint = new QLabel( QObject::tr( "Live, undoable edits - Double-click a material to unfold - Right-click for tools" ), panel );
 		hint->setWordWrap( true );
 		hint->setMaximumHeight( 24 );
 		materialLay->addWidget( hint );
@@ -1614,8 +1614,8 @@ QDockWidget * tlCreateMatTexManagerDock( NifModel * nif, QMainWindow * mw, GLVie
 				if ( !shader.isValid() ) continue;
 				shaderCount++;
 				QStringList issues = tlMaterialIssues( nif, shader );
-				if ( !issues.isEmpty() ) report << QObject::tr( "Block %1 — %2\n  • %3" )
-					.arg( b ).arg( tlShaderMaterialPath( nif, shader ), issues.join( QStringLiteral( "\n  • " ) ) );
+				if ( !issues.isEmpty() ) report << QObject::tr( "Block %1 — %2\n  - %3" )
+					.arg( b ).arg( tlShaderMaterialPath( nif, shader ), issues.join( QStringLiteral( "\n  - " ) ) );
 			}
 			QMessageBox::information( panel, QObject::tr( "Material Check" ), report.isEmpty()
 				? QObject::tr( "Checked %1 shader properties. No problems were found." ).arg( shaderCount )

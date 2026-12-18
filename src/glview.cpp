@@ -4813,8 +4813,17 @@ void GLView::paintGL()
 			int vw = 0, vh = 0;
 			WwVkPresent::viewSize( vw, vh );
 			const float pxW = float( vw > 0 ? vw : std::max( int( width() * devicePixelRatioF() + 0.5 ), 1 ) );
-			const float splitX = ( wwShadeMode == 0 ) ? 1.0e9f : ( wwSplitOn ? ( wwSplitPos * pxW ) : -1.0f );
-			wwVkSetFlatSplit( splitX, wwFlatCh );
+			if ( wwSplitOn ) {
+				const int viewA = property( "wwViewA" ).isValid() ? property( "wwViewA" ).toInt() : ( wwShadeMode == 0 ? wwFlatCh : ( wwShadeMode == 2 ? -2 : -1 ) );
+				const int viewB = property( "wwViewB" ).isValid() ? property( "wwViewB" ).toInt() : wwFlatCh;
+				const int chA = ( viewA >= 0 ) ? std::clamp( viewA, 0, 37 ) : 255;
+				const int chB = ( viewB >= 0 ) ? std::clamp( viewB, 0, 37 ) : 255;
+				const int packed = 0x10000 | ( chA & 0xFF ) | ( ( chB & 0xFF ) << 8 );
+				wwVkSetFlatSplit( wwSplitPos * pxW, packed );
+			} else {
+				const float splitX = ( wwShadeMode == 0 ) ? 1.0e9f : -1.0f;
+				wwVkSetFlatSplit( splitX, wwFlatCh );
+			}
 		}
 
 		const bool isCellScene = wwCellLightsWanted( scene );
@@ -4881,17 +4890,7 @@ void GLView::paintGL()
 		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || !fpsLine.isEmpty() || wwSplitOn ) ) {
 			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
 				QPainter painter( painterDevice );
-				if ( wwSplitOn && wwShadeMode != 0 ) {
-					static const char * const kFlatNames[38] = {
-						"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "Ambient Occlusion",
-						"Specular Weight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility",
-						"Specular Color", "Specular IOR / F0", "Diffuse Roughness", "Tangent Normal", "Height / Parallax",
-						"Curvature", "Day/Night Emissive", "Tint Masks", "PBR Albedo Validator", "Vertex Alpha",
-						"Wind Sway", "Leaf Flutter", "UVs / Texel Density", "Subsurface Weight", "Subsurface Color",
-						"Coat Weight", "Coat Roughness", "Coat Color", "Fuzz Weight", "Fuzz Color",
-						"Thin Film Weight", "Thin Film Thickness", "Transmission Weight", "Transmission Color",
-						"Porosity", "Anisotropy", "Glints"
-					};
+				if ( wwSplitOn ) {
 					const qreal sx = qreal( wwSplitPos ) * qreal( width() );
 					painter.setRenderHint( QPainter::Antialiasing, false );
 					painter.setPen( QPen( QColor( 0, 0, 0, 170 ), 3.0 ) );
@@ -4899,23 +4898,9 @@ void GLView::paintGL()
 					painter.setPen( QPen( wwSplitDragging ? QColor( 77, 140, 255, 255 ) : QColor( 232, 236, 242, 235 ), 1.0 ) );
 					painter.drawLine( QPointF( sx, 0.0 ), QPointF( sx, qreal( height() ) ) );
 					painter.setRenderHint( QPainter::Antialiasing, true );
-					const QString pill = QStringLiteral( "%1  |  %2" )
-						.arg( QLatin1StringView( kFlatNames[wwFlatCh] ) )
-						.arg( wwShadeMode == 2 ? QStringLiteral( "Path Traced" ) : QStringLiteral( "Real-Time" ) );
-					QFont pf = painter.font();
-					pf.setPointSizeF( 8.5 );
-					pf.setBold( true );
-					painter.setFont( pf );
-					const QFontMetricsF fm( pf );
-					const qreal pw = fm.horizontalAdvance( pill ) + 18.0;
-					const qreal ph = 22.0;
-					const qreal px = std::clamp( sx - pw * 0.5, 8.0, std::max( 8.0, qreal( width() ) - pw - 8.0 ) );
-					const QRectF pr( px, 10.0, pw, ph );
-					painter.setBrush( QColor( 32, 34, 38, 215 ) );
-					painter.setPen( QPen( wwSplitDragging ? QColor( 77, 140, 255, 255 ) : QColor( 99, 105, 118, 220 ), 1.0 ) );
-					painter.drawRoundedRect( pr, 6.0, 6.0 );
-					painter.setPen( QColor( 235, 238, 244 ) );
-					painter.drawText( pr, Qt::AlignCenter, pill );
+				} else if ( auto * pillW = qobject_cast<QWidget *>( property( "wwSplitPillWidget" ).value<QObject *>() ) ) {
+					if ( pillW->isVisible() )
+						pillW->hide();
 				}
 				if ( !fpsLine.isEmpty() ) {
 					painter.setRenderHint( QPainter::Antialiasing, true );
@@ -24443,24 +24428,118 @@ void GLView::wwResetPathTrace()
 	update();
 }
 
+namespace {
+class WwSplitPillOverlay final : public QWidget
+{
+public:
+	QString text;
+	bool dragging = false;
+	explicit WwSplitPillOverlay( QWidget * owner )
+		: QWidget( owner, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint )
+	{
+		setAttribute( Qt::WA_TranslucentBackground, true );
+		setAttribute( Qt::WA_NoSystemBackground, true );
+		setAttribute( Qt::WA_TransparentForMouseEvents, true );
+		setAttribute( Qt::WA_ShowWithoutActivating, true );
+		setAutoFillBackground( false );
+	}
+protected:
+	void paintEvent( QPaintEvent * ) override
+	{
+		QPainter p( this );
+		p.setRenderHint( QPainter::Antialiasing, true );
+		const QRectF r = QRectF( rect() ).adjusted( 0.5, 0.5, -0.5, -0.5 );
+		p.setBrush( QColor( 32, 34, 38, 230 ) );
+		p.setPen( QPen( dragging ? QColor( 77, 140, 255, 255 ) : QColor( 99, 105, 118, 235 ), 1.0 ) );
+		p.drawRoundedRect( r, 6.0, 6.0 );
+		QFont pf = font();
+		pf.setPointSizeF( 8.5 );
+		pf.setBold( true );
+		p.setFont( pf );
+		p.setPen( QColor( 235, 238, 244 ) );
+		p.drawText( r, Qt::AlignCenter, text );
+	}
+};
+
+void wwUpdateSplitPill( GLView * v, bool show, qreal splitX, qreal mouseY, bool dragging )
+{
+	if ( !v ) return;
+	auto * pill = static_cast<WwSplitPillOverlay *>( qobject_cast<QWidget *>( v->property( "wwSplitPillWidget" ).value<QObject *>() ) );
+	if ( !show || !v->isVisible() ) {
+		if ( pill && pill->isVisible() )
+			pill->hide();
+		return;
+	}
+	if ( !pill ) {
+		pill = new WwSplitPillOverlay( QApplication::activeWindow() );
+		v->setProperty( "wwSplitPillWidget", QVariant::fromValue<QObject *>( pill ) );
+	}
+	static const char * const kFlatNames[38] = {
+		"Base Color / Diffuse", "Normal", "Roughness", "Metallic", "Ambient Occlusion",
+		"Specular Weight", "Emissive", "Bent Normal", "Vertex Color", "Alpha", "Sky Visibility",
+		"Specular Color", "Specular IOR / F0", "Diffuse Roughness", "Tangent Normal", "Height / Parallax",
+		"Curvature", "Day/Night Emissive", "Tint Masks", "PBR Albedo Validator", "Vertex Alpha",
+		"Wind Sway", "Leaf Flutter", "UVs / Texel Density", "Subsurface Weight", "Subsurface Color",
+		"Coat Weight", "Coat Roughness", "Coat Color", "Fuzz Weight", "Fuzz Color",
+		"Thin Film Weight", "Thin Film Thickness", "Transmission Weight", "Transmission Color",
+		"Porosity", "Anisotropy", "Glints"
+	};
+	auto viewLabel = []( int id ) -> QString {
+		if ( id == -1 ) return QStringLiteral( "Real-Time" );
+		if ( id == -2 ) return QStringLiteral( "Path Traced" );
+		return QLatin1StringView( kFlatNames[std::clamp( id, 0, 37 )] );
+	};
+	const int wwShadeMode = v->property( "wwShadingMode" ).isValid() ? v->property( "wwShadingMode" ).toInt() : 1;
+	const int wwFlatCh = v->property( "wwFlatChannel" ).isValid() ? std::clamp( v->property( "wwFlatChannel" ).toInt(), 0, 37 ) : 0;
+	const int viewA = v->property( "wwViewA" ).isValid() ? v->property( "wwViewA" ).toInt() : ( wwShadeMode == 0 ? wwFlatCh : ( wwShadeMode == 2 ? -2 : -1 ) );
+	const int viewB = v->property( "wwViewB" ).isValid() ? v->property( "wwViewB" ).toInt() : wwFlatCh;
+	pill->text = QStringLiteral( "%1  |  %2" ).arg( viewLabel( viewA ), viewLabel( viewB ) );
+	pill->dragging = dragging;
+
+	QFont pf = pill->font();
+	pf.setPointSizeF( 8.5 );
+	pf.setBold( true );
+	const QFontMetricsF fm( pf );
+	const int pw = int( std::ceil( fm.horizontalAdvance( pill->text ) + 18.0 ) );
+	const int ph = 22;
+	const int lx = int( std::lround( std::clamp( splitX - pw * 0.5, 6.0, std::max( 6.0, qreal( v->width() ) - pw - 6.0 ) ) ) );
+	const int ly = int( std::lround( std::clamp( mouseY - ph * 0.5, 6.0, std::max( 6.0, qreal( v->height() ) - ph - 6.0 ) ) ) );
+	const QPoint gpos = v->mapToGlobal( QPoint( lx, ly ) );
+	pill->setGeometry( gpos.x(), gpos.y(), pw, ph );
+	if ( !pill->isVisible() )
+		pill->show();
+	pill->raise();
+	pill->update();
+}
+} // namespace
+
 void GLView::mouseMoveEvent( QMouseEvent * event )
 {
-	if ( property( "wwSplitView" ).toBool() && ( !property( "wwShadingMode" ).isValid() || property( "wwShadingMode" ).toInt() != 0 ) ) {
+	if ( property( "wwSplitView" ).toBool() ) {
 		const QPointF sp = getQMouseEventPosition( event );
 		const double splitPx = double( wwSplitPos ) * double( std::max( width(), 1 ) );
 		if ( wwSplitDragging ) {
 			wwSplitPos = std::clamp( float( sp.x() / double( std::max( width(), 1 ) ) ), 0.02f, 0.98f );
 			setCursor( Qt::SplitHCursor );
+			wwUpdateSplitPill( this, true, double( wwSplitPos ) * double( std::max( width(), 1 ) ), sp.y(), true );
 			update();
 			event->accept();
 			return;
 		}
 		if ( event->buttons() == Qt::NoButton ) {
-			if ( std::abs( sp.x() - splitPx ) <= 8.0 )
+			if ( std::abs( sp.x() - splitPx ) <= 8.0 ) {
 				setCursor( Qt::SplitHCursor );
-			else if ( cursor().shape() == Qt::SplitHCursor )
-				unsetCursor();
+				wwUpdateSplitPill( this, true, splitPx, sp.y(), false );
+			} else {
+				if ( cursor().shape() == Qt::SplitHCursor )
+					unsetCursor();
+				wwUpdateSplitPill( this, false, 0.0, 0.0, false );
+			}
+		} else {
+			wwUpdateSplitPill( this, false, 0.0, 0.0, false );
 		}
+	} else {
+		wwUpdateSplitPill( this, false, 0.0, 0.0, false );
 	}
 	{	// the place mode's hover (the camera keeps the move) and its yaw drag
 		const QPointF cp = getQMouseEventPosition( event );
@@ -24712,13 +24791,13 @@ void GLView::mouseMoveEvent( QMouseEvent * event )
 
 void GLView::mousePressEvent( QMouseEvent * event )
 {
-	if ( event->button() == Qt::LeftButton && property( "wwSplitView" ).toBool()
-		&& ( !property( "wwShadingMode" ).isValid() || property( "wwShadingMode" ).toInt() != 0 ) ) {
+	if ( event->button() == Qt::LeftButton && property( "wwSplitView" ).toBool() ) {
 		const QPointF sp = getQMouseEventPosition( event );
 		const double splitPx = double( wwSplitPos ) * double( std::max( width(), 1 ) );
 		if ( std::abs( sp.x() - splitPx ) <= 8.0 ) {
 			wwSplitDragging = true;
 			setCursor( Qt::SplitHCursor );
+			wwUpdateSplitPill( this, true, splitPx, sp.y(), true );
 			event->accept();
 			return;
 		}
@@ -24978,6 +25057,9 @@ void GLView::mouseReleaseEvent( QMouseEvent * event )
 {
 	if ( wwSplitDragging && event->button() == Qt::LeftButton ) {
 		wwSplitDragging = false;
+		const QPointF sp = getQMouseEventPosition( event );
+		const double splitPx = double( wwSplitPos ) * double( std::max( width(), 1 ) );
+		wwUpdateSplitPill( this, std::abs( sp.x() - splitPx ) <= 8.0, splitPx, sp.y(), false );
 		update();
 		event->accept();
 		return;

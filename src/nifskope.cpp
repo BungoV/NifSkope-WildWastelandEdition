@@ -2374,7 +2374,7 @@ NifSkope::NifSkope( bool background )
 	connect( copySummary, &QAction::triggered, this, [this]() {
 		const QString source = currentFile.isEmpty()
 			? tr( "Untitled NIF" ) : QFileInfo( currentFile ).fileName();
-		QApplication::clipboard()->setText( tr( "%1\nNIF %2 · User %3 · Bethesda %4" )
+		QApplication::clipboard()->setText( tr( "%1\nNIF %2 - User %3 - Bethesda %4" )
 			.arg( source, nif->getVersion() )
 			.arg( nif->getUserVersion() ).arg( nif->getBSVersion() ) );
 	} );
@@ -2552,7 +2552,7 @@ NifSkope::NifSkope( bool background )
 	connect( nifBrowserFavouritesOnly, &QToolButton::toggled,
 		bsaProxyModel, &BSAProxyModel::setFavouritesOnly );
 	loadedNifsModel = new QStandardItemModel( this );
-	loadedNifsModel->setHorizontalHeaderLabels( { tr( "Loaded files · 0" ) } );
+	loadedNifsModel->setHorizontalHeaderLabels( { tr( "Loaded files - 0" ) } );
 	loadedNifsPane = new QWidget( this );
 	loadedNifsPane->setObjectName( QStringLiteral( "LoadedNifsPane" ) );
 	auto * loadedLayout = new QVBoxLayout( loadedNifsPane );
@@ -2742,9 +2742,9 @@ NifSkope::NifSkope( bool background )
 	loadedNifsView->header()->setStretchLastSection( true );
 	loadedNifsView->header()->setToolTip( tr(
 		"Row key: arrow = make this document primary, orange on the one that "
-		"already is · face = face donor · skull = skeleton (only one at a time) · "
-		"pistol = weapon part · bone = follows the skeleton's pose · then the rule, "
-		"then eye = visible · half-disc = semi-transparent. A red name is unsaved. "
+		"already is - face = face donor - skull = skeleton (only one at a time) - "
+		"pistol = weapon part - bone = follows the skeleton's pose - then the rule, "
+		"then eye = visible - half-disc = semi-transparent. A red name is unsaved. "
 		"Everything right of the face donor is a one-click toggle. On the primary "
 		"row the marks and the arrow are shown faded because they already describe "
 		"it; its eye and disc work like every other row's." ) );
@@ -3777,11 +3777,11 @@ void NifSkope::updateLoadedNifsPresentation()
 		&& !loadedNifsFilter->text().trimmed().isEmpty();
 	QString title;
 	if ( filtering )
-		title = tr( "Loaded files · %1 of %2" ).arg( shown ).arg( total );
+		title = tr( "Loaded files - %1 of %2" ).arg( shown ).arg( total );
 	else if ( total == 1 )
-		title = tr( "Loaded file · 1" );
+		title = tr( "Loaded file - 1" );
 	else
-		title = tr( "Loaded files · %1" ).arg( total );
+		title = tr( "Loaded files - %1" ).arg( total );
 	loadedNifsModel->setHeaderData( 0, Qt::Horizontal, title, Qt::DisplayRole );
 
 	auto * view = static_cast<LoadedNifsTreeView *>( loadedNifsView );
@@ -4274,9 +4274,9 @@ void NifSkope::mergeLoadedDocumentsMenu( const QPoint & globalPos, const QModelI
 	QMenu menu( this );
 	if ( usesMarkedSkeleton )
 		menu.addSection( skeletonMarkIcon(),
-			tr( "%1 selected · Skeleton target: %2" ).arg( picked.size() ).arg( targetName ) );
+			tr( "%1 selected - Skeleton target: %2" ).arg( picked.size() ).arg( targetName ) );
 	else
-		menu.addSection( tr( "%1 documents selected · Target: %2" )
+		menu.addSection( tr( "%1 documents selected - Target: %2" )
 			.arg( picked.size() ).arg( targetName ) );
 	// In place first: it is the one that needs no save dialog and leaves the result
 	// loaded, which is what "combine these" usually means in a workspace.
@@ -5708,7 +5708,7 @@ void NifSkope::updateHeaderPresentation()
 	const QString displayName = hasSource
 		? QFileInfo( currentFile ).fileName() : tr( "Untitled NIF" );
 	headerIdentity->setText( displayName + ( isWindowModified() ? QStringLiteral( " *" ) : QString() ) );
-	headerMeta->setText( tr( "NIF %1 · User %2 · Bethesda %3" )
+	headerMeta->setText( tr( "NIF %1 - User %2 - Bethesda %3" )
 		.arg( nif->getVersion() ).arg( nif->getUserVersion() ).arg( nif->getBSVersion() ) );
 	const QString source = hasSource ? QDir::toNativeSeparators( currentFile ) : tr( "Not saved yet" );
 	const QString tip = tr( "%1\nNIF version %2\nUser version %3\nBethesda version %4" )
@@ -6623,7 +6623,7 @@ void NifSkope::updateBlockListFooter()
 	if ( blockListFooter ) {
 		const int availW = list && list->viewport() ? list->viewport()->width() : blockListFooter->width();
 		const QString summary = ( availW > 0 && availW < 215 )
-			? tr( "%1 blk · %2 shp · %3 v · %4 t" )
+			? tr( "%1 blk - %2 shp - %3 v - %4 t" )
 				.arg( blockListVisibleBlockCount >= 0 ? QStringLiteral( "%1/%2" ).arg( blockListVisibleBlockCount ).arg( blockListStatsBlocks ) : QString::number( blockListStatsBlocks ) )
 				.arg( blockListStatsShapes )
 				.arg( blockListStatsVertices )
@@ -6633,9 +6633,9 @@ void NifSkope::updateBlockListFooter()
 				quantity( blockListStatsShapes, tr( "shape" ), tr( "shapes" ) ),
 				quantity( blockListStatsVertices, tr( "vert" ), tr( "verts" ) ),
 				quantity( blockListStatsTriangles, tr( "tri" ), tr( "tris" ) )
-			}.join( QStringLiteral( " · " ) );
+			}.join( QStringLiteral( " - " ) );
 		blockListFooter->setText( summary );
-		blockListFooter->setToolTip( tr( "NIF %1 · Bethesda version %2" )
+		blockListFooter->setToolTip( tr( "NIF %1 - Bethesda version %2" )
 			.arg( nif->getVersion() ).arg( nif->getBSVersion() ) );
 	}
 
@@ -9971,7 +9971,7 @@ bool NifSkope::renderMarkIconSheet( const QString & path ) const
 	p.drawText( left, 34, tr( "Loaded files row marks — 1x as drawn, 8x as inspected" ) );
 	p.setFont( QFont() );
 	p.setPen( dim );
-	p.drawText( left, 56, tr( "left column LIT (marked) · right column DIM (not marked)" ) );
+	p.drawText( left, 56, tr( "left column LIT (marked) - right column DIM (not marked)" ) );
 
 	auto cell = [&]( int x, int y, const QPixmap & pm, const QString & caption ) {
 		p.setPen( ink );
@@ -10045,7 +10045,7 @@ bool NifSkope::renderMarkIconSheet( const QString & path ) const
 	const QRect rule = loadedNifDividerRect( strip );
 	p.drawLine( rule.topLeft(), rule.bottomLeft() );
 	p.setPen( dim );
-	p.drawText( left, y + 104, tr( "face donor · skeleton · weapon · pose follow  |  visible · see-through" ) );
+	p.drawText( left, y + 104, tr( "face donor - skeleton - weapon - pose follow  |  visible - see-through" ) );
 	p.end();
 	return sheet.save( path );
 }

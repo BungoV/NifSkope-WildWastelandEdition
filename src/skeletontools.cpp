@@ -677,7 +677,7 @@ QDockWidget * tlCreateSkeletonManagerDock( NifModel * nif, QMainWindow * mw, GLV
 		if ( !isolated->isEmpty() )
 			rootLabel->setText( rootLabel->text()
 				+ QObject::tr( "   —  ISOLATED (%1 bone(s))" ).arg( isolated->size() ) );
-		footer->setText( QObject::tr( "%1 node(s) shown · %2 bone(s), %3 deforming, %4 unused · %5 skinned shape(s)" )
+		footer->setText( QObject::tr( "%1 node(s) shown - %2 bone(s), %3 deforming, %4 unused - %5 skinned shape(s)" )
 			.arg( shown )
 			.arg( report.deformingCount() + report.unusedCount() )
 			.arg( report.deformingCount() )

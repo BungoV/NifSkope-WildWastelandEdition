@@ -1813,7 +1813,7 @@ void TimelineWidget::addControllerLanes( const QModelIndex & iController )
 	if ( tname.isEmpty() && iTarget.isValid() )
 		tname = nif->itemName( iTarget );
 
-	QString label = tname.isEmpty() ? ctype : tname + QStringLiteral( " · " ) + ctype;
+	QString label = tname.isEmpty() ? ctype : tname + QStringLiteral( " - " ) + ctype;
 	int targetBlock = iTarget.isValid() ? nif->getBlockNumber( iTarget ) : -1;
 
 	// If the target block is a property/shader, resolve up to the AV object that owns it
@@ -1823,7 +1823,7 @@ void TimelineWidget::addControllerLanes( const QModelIndex & iController )
 			targetBlock = p;
 			QString ownerName = nif->resolveString( nif->getBlockIndex( p ), "Name" );
 			if ( !ownerName.isEmpty() )
-				label = ownerName + QStringLiteral( " · " ) + ctype;
+				label = ownerName + QStringLiteral( " - " ) + ctype;
 		}
 	}
 
@@ -1892,7 +1892,7 @@ void TimelineWidget::addInterpolatorLane( const QModelIndex & iInterp, const QSt
 {
 	TimelineLane lane;
 	lane.label = label;
-	lane.tooltip = label + QStringLiteral( "  · " ) + nif->itemName( iInterp );
+	lane.tooltip = label + QStringLiteral( "  - " ) + nif->itemName( iInterp );
 	lane.iSelect = iInterp;
 	lane.iController = iController;
 	lane.blockNums.insert( nif->getBlockNumber( iInterp ) );
@@ -1950,7 +1950,7 @@ void TimelineWidget::addSequenceLanes( const QModelIndex & iSeq, bool withHeader
 		if ( nif->getIndex( iSeq, "Cycle Type" ).isValid() ) {
 			static const char * const cyc[] = { "loop", "ping-pong", "once" };
 			const int ct = nif->get<int>( iSeq, "Cycle Type" );
-			header.label += QStringLiteral( "  · %1" )
+			header.label += QStringLiteral( "  - %1" )
 				.arg( ct >= 0 && ct <= 2 ? QLatin1String( cyc[ct] ) : QLatin1String( "?" ) );
 		}
 		header.start = nif->get<float>( iSeq, "Start Time" );
@@ -1978,7 +1978,7 @@ void TimelineWidget::addSequenceLanes( const QModelIndex & iSeq, bool withHeader
 
 		QString label = nodeName;
 		if ( !ctype.isEmpty() )
-			label = ( label.isEmpty() ? QString() : label + QStringLiteral( " · " ) ) + ctype;
+			label = ( label.isEmpty() ? QString() : label + QStringLiteral( " - " ) ) + ctype;
 		if ( label.isEmpty() )
 			label = tr( "Controlled Block %1" ).arg( r );
 

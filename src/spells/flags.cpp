@@ -240,7 +240,7 @@ bool wwFlagListDialog( const QString & title, const QString & kindId,
 					selected++;
 			}
 		}
-		countLabel->setText( QObject::tr( "%1 selected · %2 shown" ).arg( selected ).arg( shownCount ) );
+		countLabel->setText( QObject::tr( "%1 selected - %2 shown" ).arg( selected ).arg( shownCount ) );
 		QStringList raw;
 		for ( int f = 0; f < fields.size(); f++ ) {
 			raw << QStringLiteral( "%1 0x%2" ).arg( fieldTag( f ) )
@@ -264,7 +264,7 @@ bool wwFlagListDialog( const QString & title, const QString & kindId,
 			QTreeWidgetItem * item = new QTreeWidgetItem( tree );
 			item->setText( 0, entry.name );
 			item->setText( 1, multiField
-				? QObject::tr( "%1 · bit %2" ).arg( fieldTag( entry.field ) ).arg( entry.bit )
+				? QObject::tr( "%1 - bit %2" ).arg( fieldTag( entry.field ) ).arg( entry.bit )
 				: QObject::tr( "bit %1" ).arg( entry.bit ) );
 			item->setData( 0, Qt::UserRole, entry.field );
 			item->setData( 0, Qt::UserRole + 1, entry.bit );

@@ -146,15 +146,15 @@ static QString blockListSummary( const NifModel * nif, const QModelIndex & sourc
 		int tris = nif->getIndex( counts, "Num Triangles" ).isValid() ? nif->get<int>( counts, "Num Triangles" ) : 0;
 		const bool skinned = nif->getLink( block, "Skin" ) >= 0
 			|| type.contains( QStringLiteral( "SubIndex" ), Qt::CaseInsensitive );
-		lines << QObject::tr( "%1 vertices · %2 triangles%3" ).arg( verts ).arg( tris )
-			.arg( skinned ? QObject::tr( " · skinned" ) : QString() );
+		lines << QObject::tr( "%1 vertices - %2 triangles%3" ).arg( verts ).arg( tris )
+			.arg( skinned ? QObject::tr( " - skinned" ) : QString() );
 	} else if ( nif->blockInherits( block, "NiNode" ) ) {
 		lines << QObject::tr( "%1 child link(s)" ).arg( nif->getChildLinks( blockNumber ).size() );
 	} else if ( nif->blockInherits( block, "NiTimeController" ) ) {
 		int target = nif->getLink( block, "Target" );
 		if ( target >= 0 ) lines << QObject::tr( "Target: #%1" ).arg( target );
 	}
-	lines << QObject::tr( "%1 outgoing link(s) · %2 reference(s)" )
+	lines << QObject::tr( "%1 outgoing link(s) - %2 reference(s)" )
 		.arg( nif->getChildLinks( blockNumber ).size() ).arg( nif->getParentLinks( blockNumber ).size() );
 	/* THE DEFECT MARKER, which used to be the red text in the Summary column.
 	 *

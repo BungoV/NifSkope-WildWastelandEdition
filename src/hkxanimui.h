@@ -58,7 +58,7 @@ struct WwHkxListEntry
 	bool refused = false;	//!< shown marked, with `reason` in the summary line
 	QString reason;			//!< the refusal, in words; empty on a good clip
 
-	//! What the list shows: "Jog · 93 frames @ 60 fps" or "skeleton · refused".
+	//! What the list shows: "Jog - 93 frames @ 60 fps" or "skeleton - refused".
 	QString label() const;
 };
 

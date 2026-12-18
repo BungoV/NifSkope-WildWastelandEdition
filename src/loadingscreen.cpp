@@ -27,7 +27,7 @@ BSD License - see nifskope.h
  * world transform back on afterwards, which cancels out, so the vertex we want
  * is simply
  *
- *     world = ( Σ wᵢ · boneWorldᵢ · boneBindᵢ ) / Σ wᵢ  ·  v
+ *     world = ( Σ wᵢ - boneWorldᵢ - boneBindᵢ ) / Σ wᵢ  -  v
  *
  * with `v` the stored vertex and `boneBind` the `BSSkinBoneTrans` for that bone.
  */

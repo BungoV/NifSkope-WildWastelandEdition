@@ -268,7 +268,7 @@ protected:
 			hover.name( QColor::HexRgb ).toUpper() );
 		painter.setPen( QColor( 180, 180, 180 ) );
 		painter.drawText( card.adjusted( 64, 29, -8, -7 ), Qt::AlignVCenter,
-			tr( "Click to sample · Esc to cancel" ) );
+			tr( "Click to sample - Esc to cancel" ) );
 	}
 
 private:
@@ -829,7 +829,7 @@ ColorPickerPanel::ColorPickerPanel( const QColor & color, bool alpha,
 	addValueRow( tr( "R" ), redSlider, red );
 	addValueRow( tr( "G" ), greenSlider, green );
 	addValueRow( tr( "B" ), blueSlider, blue );
-	sectionLabel( tr( "HSV" ), tr( "Hue · Saturation · Value" ) );
+	sectionLabel( tr( "HSV" ), tr( "Hue - Saturation - Value" ) );
 	addValueRow( tr( "H" ), hueSlider, hue );
 	addValueRow( tr( "S" ), saturationSlider, saturation );
 	addValueRow( tr( "V" ), valueSlider, value );
@@ -1237,7 +1237,7 @@ QColor ColorWheel::choose( const QColor & c, bool alphaEnable, QWidget * parent 
 	addValueRow( tr( "R" ), redSlider, red );
 	addValueRow( tr( "G" ), greenSlider, green );
 	addValueRow( tr( "B" ), blueSlider, blue );
-	sectionLabel( tr( "HSV" ), tr( "Hue · Saturation · Value" ) );
+	sectionLabel( tr( "HSV" ), tr( "Hue - Saturation - Value" ) );
 	addValueRow( tr( "H" ), hueSlider, hue );
 	addValueRow( tr( "S" ), saturationSlider, saturation );
 	addValueRow( tr( "V" ), valueSlider, value );

@@ -12217,7 +12217,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						skope->loadedNifsView->verticalScrollBarPolicy() == Qt::ScrollBarAsNeeded );
 					check( "Loaded NIFs reports total workspace membership and explains its glyphs",
 						skope->loadedNifsModel->headerData( 0, Qt::Horizontal ).toString()
-							== QStringLiteral( "Loaded files · 2" )
+							== QStringLiteral( "Loaded files - 2" )
 							&& !skope->loadedNifsView->header()->toolTip().isEmpty() );
 					const QList<int> nifSplitterBefore = skope->nifWorkspaceSplitter->sizes();
 					skope->nifWorkspaceSplitter->setSizes( { 200, 160 } );
@@ -12298,7 +12298,7 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 							if ( !skope->loadedNifsView->isRowHidden( r, QModelIndex() ) ) shown++;
 						check( "Loaded NIF search finds the named row and reports shown/total",
 							shown == 1 && skope->loadedNifsModel->headerData(
-								0, Qt::Horizontal ).toString() == QStringLiteral( "Loaded files · 1 of 2" ) );
+								0, Qt::Horizontal ).toString() == QStringLiteral( "Loaded files - 1 of 2" ) );
 						skope->loadedNifsFilter->setText(
 							QStringLiteral( "no-such-loaded-nif-ww-probe" ) );
 						QApplication::processEvents();
@@ -25516,8 +25516,8 @@ void NifSkope::initDockWidgets()
 		ui->tMode->addWidget( modeButton );
 		insertToolBar( ui->tRender, ui->tMode );
 
-		// Blender-style viewport header menus: Select · Add · Object in object mode, Select · Mesh · Vertex ·
-		// Edge · Face in edit mode, Select · Weights/Paint/Segments while painting.
+		// Blender-style viewport header menus: Select - Add - Object in object mode, Select - Mesh - Vertex ·
+		// Edge - Face in edit mode, Select - Weights/Paint/Segments while painting.
 		QToolBar * modeBar = ui->tMode;
 		// thin line where the drag grip used to sit, delimiting the mode menus
 		// from the previous toolbar group
@@ -26808,8 +26808,8 @@ void NifSkope::initDockWidgets()
 		auto * btnViewMode = new ViewModeButton( vmOverlay );
 		btnViewMode->setObjectName( QStringLiteral( "ViewportViewModeButton" ) );
 		btnViewMode->setCursor( Qt::ArrowCursor );
-		btnViewMode->setFixedWidth( 205 );
-		btnViewMode->setToolTip( tr( "Select Primary (A) view or mark Secondary (B) channel for A|B split comparison" ) );
+		btnViewMode->setFixedWidth( 240 );
+		btnViewMode->setToolTip( tr( "Select Primary (A) view or mark Secondary (B) view for A|B split comparison" ) );
 		btnViewMode->setStyleSheet( QStringLiteral(
 			"QPushButton#ViewportViewModeButton { background: #232529; color: #e6e8eb; "
 			"border: 1px solid #3c3f45; border-radius: 3px; min-height: 24px; max-height: 24px; "
@@ -26826,13 +26826,16 @@ void NifSkope::initDockWidgets()
 			"border-top-left-radius: 0px; border-top-right-radius: 0px; "
 			"border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; }" ) );
 		auto * vmPopLay = new QVBoxLayout( vmPopup );
-		vmPopLay->setContentsMargins( 4, 4, 4, 4 );
-		vmPopLay->setSpacing( 4 );
+		vmPopLay->setContentsMargins( 3, 3, 3, 3 );
+		vmPopLay->setSpacing( 3 );
 
 		auto * edtVmSearch = new QLineEdit( vmPopup );
 		edtVmSearch->setPlaceholderText( tr( "Search views & channels..." ) );
 		edtVmSearch->setClearButtonEnabled( true );
-		edtVmSearch->setStyleSheet( kComboSearchQss );
+		edtVmSearch->setStyleSheet( QStringLiteral(
+			"QLineEdit { background: #1c1e22; border: 1px solid #3c3f45; border-radius: 3px; "
+			"color: #e6e8eb; padding: 3px 6px; margin: 0px; min-height: 20px; max-height: 22px; } "
+			"QLineEdit:focus { border-color: #528bff; }" ) );
 		vmPopLay->addWidget( edtVmSearch );
 
 		auto * lstVm = new QListWidget( vmPopup );
@@ -26844,7 +26847,8 @@ void NifSkope::initDockWidgets()
 		lstVm->setFixedHeight( 340 );
 		lstVm->setStyleSheet( QStringLiteral(
 			"QListWidget { background: transparent; border: none; outline: 0; padding: 0px; }"
-			"QListWidget::item { background: transparent; border: none; padding: 0px; margin: 0px; }" ) );
+			"QListWidget::item { background: transparent; border: none; padding: 0px; margin: 0px; }"
+			"QScrollBar:vertical { width: 12px; background: transparent; border: none; margin: 0px 0px 0px 3px; }" ) );
 		vmPopLay->addWidget( lstVm );
 
 		struct FlatChanDef { int id; const char * label; };
@@ -26911,9 +26915,8 @@ void NifSkope::initDockWidgets()
 		};
 		vmPopup->installEventFilter( new VmPopupHideWatch( btnViewMode, vmPopup ) );
 
-		auto vmLastLitMode = std::make_shared<int>( 1 );
-		auto vmCurMode = std::make_shared<int>( 1 );
-		auto vmCurChan = std::make_shared<int>( std::clamp( QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt(), 0, 37 ) );
+		auto vmViewA = std::make_shared<int>( QSettings().value( QStringLiteral( "GLView/Shading/ViewA" ), -1 ).toInt() );
+		auto vmViewB = std::make_shared<int>( QSettings().value( QStringLiteral( "GLView/Shading/ViewB" ), 0 ).toInt() );
 		auto vmRebuildList = std::make_shared<std::function<void()>>();
 
 		vmRow->addWidget( btnViewMode, 0 );
@@ -27647,25 +27650,24 @@ void NifSkope::initDockWidgets()
 			}
 		};
 
-		auto syncViewModeBtn = [btnViewMode, vmCurMode, vmCurChan, vmLastLitMode, vmFlatChanLabel, vmPopup, vmRebuildList]( int m, int chanId ) {
-			*vmCurMode = m;
-			if ( m == 1 || m == 2 )
-				*vmLastLitMode = m;
-			if ( chanId >= 0 )
-				*vmCurChan = chanId;
-			if ( btnViewMode ) {
-				if ( m == 1 )
-					btnViewMode->setText( tr( "Real-Time" ) );
-				else if ( m == 2 )
-					btnViewMode->setText( tr( "Path Traced" ) );
-				else
-					btnViewMode->setText( vmFlatChanLabel( *vmCurChan ) );
-			}
+		auto vmViewLabel = [vmFlatChanLabel]( int v ) -> QString {
+			if ( v == -1 ) return tr( "Real-Time" );
+			if ( v == -2 ) return tr( "Path Traced" );
+			return vmFlatChanLabel( v );
+		};
+
+		auto syncViewModeBtn = [btnViewMode, vmViewA, vmViewB, vmViewLabel, vmPopup, vmRebuildList, pushProp]( int a, int b ) {
+			*vmViewA = a;
+			*vmViewB = b;
+			pushProp( "wwViewA", a, QStringLiteral( "GLView/Shading/ViewA" ) );
+			pushProp( "wwViewB", b, QStringLiteral( "GLView/Shading/ViewB" ) );
+			if ( btnViewMode )
+				btnViewMode->setText( vmViewLabel( a ) );
 			if ( vmPopup && vmPopup->isVisible() && *vmRebuildList )
 				( *vmRebuildList )();
 		};
 
-		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp, syncViewModeBtn]( int m ) {
+		auto applyShadingMode = [this, shadeButton, modeBtns, modeIcons, modeLabels, modeTips, icoColHdr, pushProp, syncViewModeBtn, vmViewA, vmViewB]( int m ) {
 			m = std::clamp( m, 0, 2 );
 			if ( m < modeBtns.size() ) {
 				QSignalBlocker b( modeBtns.at( m ) );
@@ -27680,14 +27682,42 @@ void NifSkope::initDockWidgets()
 			shadeButton->setIcon( tlMakeIcon( modeIcons.at( m ), icoColHdr ) );
 			shadeButton->setToolTip( tr( "Viewport shading: %1\n%2" ).arg( modeLabels.at( m ), modeTips.at( m ) ) );
 			pushProp( "wwShadingMode", m, QStringLiteral( "GLView/Shading/Mode" ) );
-			syncViewModeBtn( m, QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() );
+			const int nextA = ( m == 1 ) ? -1 : ( ( m == 2 ) ? -2 : ( *vmViewA >= 0 ? *vmViewA : QSettings().value( QStringLiteral( "GLView/Shading/FlatChannel" ), 0 ).toInt() ) );
+			syncViewModeBtn( nextA, *vmViewB );
 		};
 
-		*vmRebuildList = [lstVm, edtVmSearch, vmPopup, vmCurMode, vmCurChan, applyShadingMode, pushProp, syncViewModeBtn]() {
+		auto applyPrimaryView = [pushProp, applyShadingMode, syncViewModeBtn, vmViewB]( int viewId ) {
+			if ( viewId == -1 ) {
+				applyShadingMode( 1 );
+			} else if ( viewId == -2 ) {
+				applyShadingMode( 2 );
+			} else {
+				const int cid = std::clamp( viewId, 0, 37 );
+				pushProp( "wwFlatChannel", cid, QStringLiteral( "GLView/Shading/FlatChannel" ) );
+				syncViewModeBtn( cid, *vmViewB );
+				applyShadingMode( 0 );
+			}
+		};
+
+		auto applySecondaryView = [pushProp, syncViewModeBtn, vmViewA, btnSplit, applyShadingMode]( int viewId ) {
+			if ( viewId == -2 && btnSplit && btnSplit->isChecked() ) {
+				// Path Traced on B side requires wwShadingMode == 2 so vkdirect_scene runs PT on right half
+				syncViewModeBtn( *vmViewA, -2 );
+				pushProp( "wwShadingMode", 2, QStringLiteral( "GLView/Shading/Mode" ) );
+				return;
+			}
+			if ( viewId >= 0 )
+				pushProp( "wwFlatChannel", std::clamp( viewId, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
+			syncViewModeBtn( *vmViewA, viewId );
+			if ( btnSplit && btnSplit->isChecked() && *vmViewA >= 0 && viewId == -1 )
+				pushProp( "wwShadingMode", 1, QStringLiteral( "GLView/Shading/Mode" ) );
+		};
+
+		*vmRebuildList = [lstVm, edtVmSearch, vmPopup, vmViewA, vmViewB, applyPrimaryView, applySecondaryView]() {
 			if ( !lstVm ) return;
 			const QString filter = edtVmSearch ? edtVmSearch->text().trimmed() : QString();
-			const int curMode = *vmCurMode;
-			const int curChan = *vmCurChan;
+			const int curA = *vmViewA;
+			const int curB = *vmViewB;
 			lstVm->clear();
 
 			const QString kPillBase = QStringLiteral(
@@ -27708,13 +27738,14 @@ void NifSkope::initDockWidgets()
 				it->setFlags( Qt::NoItemFlags );
 				auto * lbl = new QLabel( title, lstVm );
 				lbl->setStyleSheet( QStringLiteral(
-					"color: #8c929c; font-size: 7.5pt; font-weight: 700; padding: 5px 6px 2px 6px; background: transparent;" ) );
-				it->setSizeHint( QSize( 0, 22 ) );
+					"color: #8c929c; font-size: 7.5pt; font-weight: 700; padding: 6px 6px 3px 6px; background: transparent;" ) );
+				it->setSizeHint( QSize( 0, 24 ) );
 				lstVm->setItemWidget( it, lbl );
 			};
 
-			auto addRow = [&]( const QString & label, bool isPrimary, bool hasSecondary, bool isSecondary,
-				std::function<void( bool closePopup )> onPrimary, std::function<void()> onSecondary ) {
+			auto addRow = [&]( const QString & label, int viewId ) {
+				const bool isPrimary = ( curA == viewId );
+				const bool isSecondary = ( curB == viewId );
 				auto * it = new QListWidgetItem( lstVm );
 				it->setFlags( Qt::ItemIsEnabled );
 				it->setSizeHint( QSize( 0, 26 ) );
@@ -27725,16 +27756,19 @@ void NifSkope::initDockWidgets()
 					? QStringLiteral( "QWidget#VmRow { background: #334d80; border-radius: 3px; }" )
 					: QStringLiteral( "QWidget#VmRow { background: transparent; border-radius: 3px; } QWidget#VmRow:hover { background: #32353b; }" ) );
 				auto * hl = new QHBoxLayout( row );
-				hl->setContentsMargins( 6, 2, 4, 2 );
+				hl->setContentsMargins( 6, 3, 3, 3 );
 				hl->setSpacing( 3 );
 
 				auto * nameBtn = new QPushButton( label, row );
 				nameBtn->setFlat( true );
 				nameBtn->setCursor( Qt::PointingHandCursor );
 				nameBtn->setStyleSheet( isPrimary
-					? QStringLiteral( "QPushButton { background: transparent; border: none; color: #ffffff; text-align: left; padding: 0px; min-height: 0px; max-height: 22px; }" )
-					: QStringLiteral( "QPushButton { background: transparent; border: none; color: #e6e8eb; text-align: left; padding: 0px; min-height: 0px; max-height: 22px; }" ) );
-				QObject::connect( nameBtn, &QPushButton::clicked, row, [onPrimary]() { onPrimary( true ); } );
+					? QStringLiteral( "QPushButton { background: transparent; border: none; color: #ffffff; text-align: left; padding: 0px; min-height: 0px; max-height: 20px; }" )
+					: QStringLiteral( "QPushButton { background: transparent; border: none; color: #e6e8eb; text-align: left; padding: 0px; min-height: 0px; max-height: 20px; }" ) );
+				QObject::connect( nameBtn, &QPushButton::clicked, row, [applyPrimaryView, vmPopup, viewId]() {
+					applyPrimaryView( viewId );
+					if ( vmPopup ) vmPopup->hide();
+				} );
 				hl->addWidget( nameBtn, 1 );
 
 				auto * pillA = new QToolButton( row );
@@ -27742,20 +27776,20 @@ void NifSkope::initDockWidgets()
 				pillA->setCursor( Qt::PointingHandCursor );
 				pillA->setToolTip( QObject::tr( "Set as Primary (A) view" ) );
 				pillA->setStyleSheet( isPrimary ? kPillAOn : kPillAOff );
-				QObject::connect( pillA, &QToolButton::clicked, row, [onPrimary]() { onPrimary( false ); } );
+				QObject::connect( pillA, &QToolButton::clicked, row, [applyPrimaryView, viewId]() {
+					applyPrimaryView( viewId );
+				} );
 				hl->addWidget( pillA, 0 );
 
-				if ( hasSecondary ) {
-					auto * pillB = new QToolButton( row );
-					pillB->setText( QStringLiteral( "B" ) );
-					pillB->setCursor( Qt::PointingHandCursor );
-					pillB->setToolTip( QObject::tr( "Set as Secondary (B) view for A|B split comparison" ) );
-					pillB->setStyleSheet( isSecondary ? kPillBOn : kPillBOff );
-					QObject::connect( pillB, &QToolButton::clicked, row, [onSecondary]() { onSecondary(); } );
-					hl->addWidget( pillB, 0 );
-				} else {
-					hl->addSpacing( 21 );
-				}
+				auto * pillB = new QToolButton( row );
+				pillB->setText( QStringLiteral( "B" ) );
+				pillB->setCursor( Qt::PointingHandCursor );
+				pillB->setToolTip( QObject::tr( "Set as Secondary (B) view for A|B split comparison" ) );
+				pillB->setStyleSheet( isSecondary ? kPillBOn : kPillBOff );
+				QObject::connect( pillB, &QToolButton::clicked, row, [applySecondaryView, viewId]() {
+					applySecondaryView( viewId );
+				} );
+				hl->addWidget( pillB, 0 );
 
 				lstVm->setItemWidget( it, row );
 			};
@@ -27764,20 +27798,8 @@ void NifSkope::initDockWidgets()
 			const bool matchPt = filter.isEmpty() || tr( "Path Traced" ).contains( filter, Qt::CaseInsensitive );
 			if ( matchRt || matchPt ) {
 				addSectionHeader( tr( "SHADING" ) );
-				if ( matchRt ) {
-					addRow( tr( "Real-Time" ), curMode == 1, false, false,
-						[applyShadingMode, vmPopup]( bool closePop ) {
-							applyShadingMode( 1 );
-							if ( closePop && vmPopup ) vmPopup->hide();
-						}, {} );
-				}
-				if ( matchPt ) {
-					addRow( tr( "Path Traced" ), curMode == 2, false, false,
-						[applyShadingMode, vmPopup]( bool closePop ) {
-							applyShadingMode( 2 );
-							if ( closePop && vmPopup ) vmPopup->hide();
-						}, {} );
-				}
+				if ( matchRt ) addRow( tr( "Real-Time" ), -1 );
+				if ( matchPt ) addRow( tr( "Path Traced" ), -2 );
 			}
 
 			bool addedChanHdr = false;
@@ -27789,17 +27811,7 @@ void NifSkope::initDockWidgets()
 					addedChanHdr = true;
 					addSectionHeader( tr( "CHANNELS" ) );
 				}
-				const int cid = d.id;
-				addRow( lbl, curMode == 0 && curChan == cid, true, curChan == cid,
-					[cid, pushProp, applyShadingMode, vmPopup]( bool closePop ) {
-						pushProp( "wwFlatChannel", cid, QStringLiteral( "GLView/Shading/FlatChannel" ) );
-						applyShadingMode( 0 );
-						if ( closePop && vmPopup ) vmPopup->hide();
-					},
-					[cid, pushProp, syncViewModeBtn, vmCurMode]() {
-						pushProp( "wwFlatChannel", cid, QStringLiteral( "GLView/Shading/FlatChannel" ) );
-						syncViewModeBtn( *vmCurMode, cid );
-					} );
+				addRow( lbl, d.id );
 			}
 		};
 
@@ -27808,8 +27820,7 @@ void NifSkope::initDockWidgets()
 				vmPopup->hide();
 				return;
 			}
-			const int popW = std::max( btnViewMode->width(), 240 );
-			vmPopup->setFixedWidth( popW );
+			vmPopup->setFixedWidth( btnViewMode->width() );
 			if ( edtVmSearch ) {
 				QSignalBlocker b( edtVmSearch );
 				edtVmSearch->clear();
@@ -27820,8 +27831,7 @@ void NifSkope::initDockWidgets()
 			btnViewMode->style()->unpolish( btnViewMode );
 			btnViewMode->style()->polish( btnViewMode );
 			btnViewMode->update();
-			const QPoint br = btnViewMode->mapToGlobal( QPoint( btnViewMode->width() - popW, btnViewMode->height() - 1 ) );
-			vmPopup->move( br );
+			vmPopup->move( btnViewMode->mapToGlobal( QPoint( 0, btnViewMode->height() - 1 ) ) );
 			vmPopup->show();
 			if ( edtVmSearch )
 				edtVmSearch->setFocus();
@@ -27834,10 +27844,12 @@ void NifSkope::initDockWidgets()
 		connect( modeGrp, &QButtonGroup::idClicked, this, [applyShadingMode]( int id ) {
 			applyShadingMode( id );
 		} );
-		connect( btnSplit, &QToolButton::toggled, this, [pushProp, vmCurMode, vmLastLitMode, applyShadingMode]( bool on ) {
-			if ( on && *vmCurMode == 0 )
-				applyShadingMode( *vmLastLitMode );
+		connect( btnSplit, &QToolButton::toggled, this, [pushProp, vmViewA, vmViewB]( bool on ) {
 			pushProp( "wwSplitView", on, QStringLiteral( "GLView/Shading/SplitView" ) );
+			if ( on && *vmViewB == -2 )
+				pushProp( "wwShadingMode", 2, QStringLiteral( "GLView/Shading/Mode" ) );
+			else if ( on && ( *vmViewA == -1 || *vmViewB == -1 ) )
+				pushProp( "wwShadingMode", 1, QStringLiteral( "GLView/Shading/Mode" ) );
 		} );
 		connect( sldHour, &QSlider::valueChanged, this, [lblHour, pushProp]( int v ) {
 			const double h = double( v ) * 0.1;
@@ -31449,7 +31461,7 @@ void NifSkope::initToolBars()
 	if ( QStatusBar * sb = statusBar() ) {
 		sb->setSizeGripEnabled( false );
 		sb->setFixedHeight( 24 );
-		auto * verBadge = new QLabel( QStringLiteral( "Vulkan 1.2 \u2022 Reverse-Z \u2022 FusionSkope " WW_EDITION_VERSION ), sb );
+		auto * verBadge = new QLabel( QStringLiteral( "Vulkan 1.2 - Reverse-Z - FusionSkope " WW_EDITION_VERSION ), sb );
 		verBadge->setObjectName( QStringLiteral( "VersionBadge" ) );
 		sb->addPermanentWidget( verBadge );
 		sb->show();

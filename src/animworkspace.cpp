@@ -2155,9 +2155,9 @@ void AnimWorkspace::updateReadout()
 	syncing = false;
 	const HkxClipDocument * d = document();
 	if ( d ) {
-		readout->setText( tr( "frame %1 / %2 · %3 s" ).arg( f ).arg( std::max( 0, d->numFrames() - 1 ) ).arg( curTime, 0, 'f', 3 ) );
+		readout->setText( tr( "frame %1 / %2 - %3 s" ).arg( f ).arg( std::max( 0, d->numFrames() - 1 ) ).arg( curTime, 0, 'f', 3 ) );
 	} else {
-		readout->setText( tr( "frame %1 · %2 s" ).arg( f ).arg( curTime, 0, 'f', 3 ) );
+		readout->setText( tr( "frame %1 - %2 s" ).arg( f ).arg( curTime, 0, 'f', 3 ) );
 	}
 	if ( !curIsClip ) {
 		const int frames = std::max( 1, int( std::lround( ( sceneMax - sceneMin ) * 30.0f ) ) + 1 );
