@@ -1975,6 +1975,16 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 							mFlags |= 8u;
 					}
 				}
+				if ( ptNif && m.normal.enabled && !m.normal.lookupPath.isEmpty() ) {
+					pm.mat.normalTexHandle = directTexForPath( ptNif, m.normal.lookupPath, false );
+					if ( pm.mat.normalTexHandle != 0u )
+						mFlags |= 32u;
+				}
+				if ( ptNif && m.emissive.enabled && !m.emissive.lookupPath.isEmpty() ) {
+					pm.mat.emissiveTexHandle = directTexForPath( ptNif, m.emissive.lookupPath, false );
+					if ( pm.mat.emissiveTexHandle != 0u )
+						mFlags |= 64u;
+				}
 				const float bcMax = std::max( { m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] } );
 				if ( ( mFlags & 2u ) != 0u && bcMax < 1e-3f ) {
 					pm.mat.baseColor[0] = pm.mat.baseColor[1] = pm.mat.baseColor[2] = 1.0f;
@@ -2004,6 +2014,20 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 						pm.mat.rmaosTexHandle = directTexForPath( ptNif, specPath, false );
 						if ( pm.mat.rmaosTexHandle != 0u )
 							mFlags |= 16u;
+					}
+					const QString normPath = lsp->fileName( 1 );
+					if ( !normPath.isEmpty() ) {
+						pm.mat.normalTexHandle = directTexForPath( ptNif, normPath, false );
+						if ( pm.mat.normalTexHandle != 0u )
+							mFlags |= 32u;
+					}
+					if ( lsp->hasGlowMap ) {
+						const QString glowPath = lsp->fileName( 2 );
+						if ( !glowPath.isEmpty() ) {
+							pm.mat.emissiveTexHandle = directTexForPath( ptNif, glowPath, false );
+							if ( pm.mat.emissiveTexHandle != 0u )
+								mFlags |= 64u;
+						}
 					}
 				}
 				const float tintMax = std::max( { lsp->tintColor.red(), lsp->tintColor.green(), lsp->tintColor.blue() } );

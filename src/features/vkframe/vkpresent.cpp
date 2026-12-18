@@ -13375,6 +13375,8 @@ bool ptHostSetSceneWorker( void * raw, std::string & why )
 		dst.mat.flags = src.mat.flags;
 		dst.mat.baseTexView = src.mat.baseTexHandle ? directTexViewOf( src.mat.baseTexHandle ) : VK_NULL_HANDLE;
 		dst.mat.rmaosTexView = src.mat.rmaosTexHandle ? directTexViewOf( src.mat.rmaosTexHandle ) : VK_NULL_HANDLE;
+		dst.mat.normalTexView = src.mat.normalTexHandle ? directTexViewOf( src.mat.normalTexHandle ) : VK_NULL_HANDLE;
+		dst.mat.emissiveTexView = src.mat.emissiveTexHandle ? directTexViewOf( src.mat.emissiveTexHandle ) : VK_NULL_HANDLE;
 		conv.push_back( dst );
 	}
 	if ( !WwVkPathTrace::setScene( conv.data(), conv.size(), why ) ) {

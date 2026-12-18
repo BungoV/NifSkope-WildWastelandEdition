@@ -95,6 +95,8 @@ struct PathTraceMat
 	std::uint32_t flags = 0u;
 	std::uint64_t baseTexHandle = 0u;
 	std::uint64_t rmaosTexHandle = 0u;
+	std::uint64_t normalTexHandle = 0u;
+	std::uint64_t emissiveTexHandle = 0u;
 };
 
 struct PathTraceMesh

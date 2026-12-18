@@ -43,6 +43,8 @@ cbuffer PtParams : register( b0, space0 )
 [[vk::binding( 10, 0 )]] Texture2D<float4>              gBaseTex[64];
 [[vk::binding( 11, 0 )]] Texture2D<float4>              gRmaosTex[64];
 [[vk::binding( 12, 0 )]] SamplerState                   gMatSampler;
+[[vk::binding( 13, 0 )]] Texture2D<float4>              gNormalTex[64];
+[[vk::binding( 14, 0 )]] Texture2D<float4>              gEmissiveTex[64];
 
 static const float kPi     = 3.14159265359f;
 static const float kTwoPi  = 6.28318530718f;
@@ -381,7 +383,35 @@ void main( uint3 dtid : SV_DispatchThreadID )
 				rough = clamp( 1.0f - saturate( sp.r ) * 0.90f, 0.08f, 0.96f );
 				specW = saturate( sp.g );
 			}
+			if ( ( matFlags & 32u ) != 0u ) {
+				float4 nm = gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+				float2 nxy = clamp( ( nm.rg * 255.0f - 128.0f ) / 127.0f, -1.0f, 1.0f );
+				float  nz  = sqrt( max( 1.0f - dot( nxy, nxy ), 0.0f ) );
+				float3 dp1 = v1.posU.xyz - v0.posU.xyz;
+				float3 dp2 = v2.posU.xyz - v0.posU.xyz;
+				float2 duv1 = float2( v1.posU.w, v1.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w );
+				float2 duv2 = float2( v2.posU.w, v2.nrmV.w ) - float2( v0.posU.w, v0.nrmV.w );
+				float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
+				if ( abs( det ) > 1e-8f ) {
+					float  invDet = 1.0f / det;
+					float3 tRaw   = ( dp1 * duv2.y - dp2 * duv1.y ) * invDet;
+					float3 tOrtho = tRaw - shadeN * dot( tRaw, shadeN );
+					float  tLen   = length( tOrtho );
+					if ( tLen > 1e-5f ) {
+						float3 Tn = tOrtho / tLen;
+						float3 Bn = cross( shadeN, Tn ) * ( det < 0.0f ? -1.0f : 1.0f );
+						float3 mapped = normalize( Tn * nxy.x + Bn * nxy.y + shadeN * nz );
+						if ( dot( mapped, geomN ) > 0.0f )
+							shadeN = mapped;
+					}
+				}
+			}
 			float3 emis   = max( mat.emisRough.rgb, 0.0f );
+			if ( ( matFlags & 64u ) != 0u ) {
+				float4 em = gEmissiveTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+				float3 emLin = pow( max( em.rgb, 0.0f ), 2.2f );
+				emis = ( dot( emis, float3( 1.0f, 1.0f, 1.0f ) ) > 1e-4f ) ? ( emis * emLin ) : emLin;
+			}
 
 			radiance += throughput * emis;
 			if ( bounce == maxBounces )

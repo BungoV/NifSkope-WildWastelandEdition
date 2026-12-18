@@ -4642,7 +4642,9 @@ void GLView::paintGL()
 			const bool bloomOn = property( "wwBloomGlare" ).toBool();
 			const bool taaOn = property( "wwTaa" ).toBool();
 
-			const bool wantRtSuite = ( wwShadeMode == 1 )
+			const bool splitHasRt = wwSplitOn
+				&& ( property( "wwViewA" ).toInt() == -1 || property( "wwViewB" ).toInt() == -1 );
+			const bool wantRtSuite = ( wwShadeMode == 1 || splitHasRt )
 				&& ( physSky || volClouds || volFog || aoMethod > 0 || ssgiOn || rtxgiOn || bloomOn || taaOn );
 
 			if ( scene && scene->nifModel ) {

@@ -43,9 +43,11 @@ struct Material
 	float metallic = 0.0f;
 	float specWeight = 1.0f;
 	float ior = 1.5f;
-	std::uint32_t flags = 0; // bit 0=twoSided, bit 1=hasBaseTex, bit 2=hasRmaosTex, bit 3=v7Swizzle, bit 4=legacySpec
+	std::uint32_t flags = 0; // bit 0=twoSided, bit 1=hasBaseTex, bit 2=hasRmaosTex, bit 3=v7Swizzle, bit 4=legacySpec, bit 5=hasNormalTex, bit 6=hasEmissiveTex
 	VkImageView baseTexView = VK_NULL_HANDLE;
 	VkImageView rmaosTexView = VK_NULL_HANDLE;
+	VkImageView normalTexView = VK_NULL_HANDLE;
+	VkImageView emissiveTexView = VK_NULL_HANDLE;
 };
 
 struct SceneMesh
