@@ -214,6 +214,15 @@ float pickChannel( float4 v, uint ch )
 	return ( ch == 0u ) ? v.r : ( ( ch == 1u ) ? v.g : ( ( ch == 2u ) ? v.b : v.a ) );
 }
 
+// PBRM v7 nibble encoding (src/io/pbrmfile.cpp:311-376): upper 2 bits = slot (0=Rmaos, 1=Base, 2=Normal), lower 2 bits = channel (0..3)
+float pickV7( float4 rm, float4 bt, float4 nm, uint nib )
+{
+	uint slot = ( nib >> 2u ) & 3u;
+	uint ch   = nib & 3u;
+	float4 src = ( slot == 1u ) ? bt : ( ( slot == 2u ) ? nm : rm );
+	return pickChannel( src, ch );
+}
+
 bool passAlphaCandidate( uint triIdx, float2 bc )
 {
 	uint matIdx = gTriMat[triIdx];
@@ -400,32 +409,46 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			uint texSlot = min( matIdx, 63u );
 			float2 hitUv = hitUvRaw * mat.uvXform.xy + mat.uvXform.zw;
 
+			float4 bt = float4( 1.0f, 1.0f, 1.0f, 1.0f );
 			float3 baseTexCol = float3( 1.0f, 1.0f, 1.0f );
 			if ( ( matFlags & 2u ) != 0u ) {
-				float4 bt = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+				bt = gBaseTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
 				baseTexCol = pow( max( bt.rgb, 0.0f ), 2.2f );
+			}
+			float4 nm = float4( 0.5f, 0.5f, 1.0f, 0.0f );
+			if ( ( matFlags & 32u ) != 0u ) {
+				nm = gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
 			}
 			float3 albedo = saturate( mat.baseOpacity.rgb * vCol.rgb * baseTexCol );
 			float  rough  = clamp( mat.emisRough.a, 0.045f, 1.0f );
 			float  metal  = saturate( mat.pbrParams.x );
 			float  specW  = max( mat.pbrParams.y, 0.0f );
 			float  aoVal  = saturate( mat.extraParams.x );
-			if ( ( matFlags & 4u ) != 0u ) {
-				float4 rm = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
+			if ( ( matFlags & ( 4u | 8u ) ) != 0u ) {
+				float4 rm = float4( 0.5f, 0.0f, 1.0f, 1.0f );
+				if ( ( matFlags & 4u ) != 0u )
+					rm = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
 				uint sw = ( ( matFlags & 8u ) != 0u ) ? asuint( mat.extraParams.z ) : 0u;
 				bool hasSw = ( sw & ( 1u << 16 ) ) != 0u;
-				uint chRough = hasSw ? ( sw & 3u ) : 0u;
-				uint chMetal = hasSw ? ( ( sw >> 4u ) & 3u ) : 1u;
-				uint chAo    = hasSw ? ( ( sw >> 8u ) & 3u ) : 2u;
-				uint chSpecW = hasSw ? ( ( sw >> 12u ) & 3u ) : 3u;
-				if ( ( matFlags & 256u ) != 0u )
-					rough = clamp( pickChannel( rm, chRough ), 0.045f, 1.0f );
-				if ( ( matFlags & 512u ) != 0u )
-					metal = saturate( pickChannel( rm, chMetal ) );
-				if ( ( matFlags & 1024u ) != 0u )
-					aoVal = saturate( pickChannel( rm, chAo ) );
-				if ( ( matFlags & 128u ) != 0u )
-					specW = saturate( pickChannel( rm, chSpecW ) );
+				if ( hasSw ) {
+					if ( ( matFlags & 256u ) != 0u )
+						rough = clamp( pickV7( rm, bt, nm, sw & 15u ), 0.045f, 1.0f );
+					if ( ( matFlags & 512u ) != 0u )
+						metal = saturate( pickV7( rm, bt, nm, ( sw >> 4u ) & 15u ) );
+					if ( ( matFlags & 1024u ) != 0u )
+						aoVal = saturate( pickV7( rm, bt, nm, ( sw >> 8u ) & 15u ) );
+					if ( ( matFlags & 128u ) != 0u )
+						specW = saturate( pickV7( rm, bt, nm, ( sw >> 12u ) & 15u ) );
+				} else {
+					if ( ( matFlags & 256u ) != 0u )
+						rough = clamp( rm.r, 0.045f, 1.0f );
+					if ( ( matFlags & 512u ) != 0u )
+						metal = saturate( rm.g );
+					if ( ( matFlags & 1024u ) != 0u )
+						aoVal = saturate( rm.b );
+					if ( ( matFlags & 128u ) != 0u )
+						specW = saturate( rm.a );
+				}
 			} else if ( ( matFlags & 16u ) != 0u ) {
 				// Fallout 4 legacy _s.dds (fo4_default.frag:829): R = specular mask, G = smoothness/gloss
 				float4 sp = gRmaosTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
@@ -436,7 +459,6 @@ void main( uint3 dtid : SV_DispatchThreadID )
 			}
 			albedo *= lerp( 1.0f, aoVal, 0.65f );
 			if ( ( matFlags & 32u ) != 0u ) {
-				float4 nm = gNormalTex[NonUniformResourceIndex( texSlot )].SampleLevel( gMatSampler, hitUv, 0.0f );
 				float2 nxy = clamp( ( nm.rg * 255.0f - 128.0f ) / 127.0f, -1.0f, 1.0f ) * max( mat.specTintNorm.w, 0.0f );
 				float  nxyLen2 = dot( nxy, nxy );
 				if ( nxyLen2 > 0.99f ) {
@@ -460,8 +482,11 @@ void main( uint3 dtid : SV_DispatchThreadID )
 						float  handed = ( dot( cross( shadeN, Tn ), bRaw ) < 0.0f ) ? -1.0f : 1.0f;
 						float3 Bn = cross( shadeN, Tn ) * handed;
 						float3 mapped = normalize( Tn * nxy.x + Bn * nxy.y + shadeN * nz );
-						if ( dot( mapped, geomN ) > 0.0f )
+						if ( dot( mapped, geomN ) > 0.0f ) {
 							shadeN = mapped;
+							if ( dot( shadeN, -rayD ) < 0.02f )
+								shadeN = normalize( lerp( shadeN, geomN, 0.35f ) );
+						}
 					}
 				}
 			}

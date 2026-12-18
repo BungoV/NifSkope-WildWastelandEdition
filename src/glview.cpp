@@ -4647,6 +4647,10 @@ void GLView::paintGL()
 			const bool wantRtSuite = ( wwShadeMode == 1 || splitHasRt )
 				&& ( physSky || volClouds || volFog || aoMethod > 0 || ssgiOn || rtxgiOn || bloomOn || taaOn );
 
+			static int sPhysSky = -1, sCsm = -1, sSsShad = -1, sWxOverride = -1;
+			static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
+			static double sSkyHour = -1.0, sCloudDensity = -1.0, sFogDensity = -1.0;
+
 			if ( scene && scene->nifModel ) {
 				const WwCellLighting * curCl = wwCellLightsFor( scene->nifModel );
 				if ( wantRtSuite ) {
@@ -4664,6 +4668,10 @@ void GLView::paintGL()
 						wwCellSsrSetOn( true );
 						wwCellImageSpaceSetOn( true );
 						wwPhysSetMaster( 1 );
+						// Wave 278S: Force full re-apply of sky/clouds/sun/fog/effects whenever re-entering Real-Time from Path Traced or Flat
+						sPhysSky = sCsm = sSsShad = sWxOverride = -1;
+						sVolClouds = sVolFog = sSsgi = sRtxgi = sBloom = sTaa = sAo = -1;
+						sSkyHour = sCloudDensity = sFogDensity = -1.0;
 					}
 				} else if ( curCl && curCl->summary == QLatin1String( "standalone-realtime-suite" ) ) {
 					wwCellLightsRemove( scene->nifModel );
@@ -4672,13 +4680,13 @@ void GLView::paintGL()
 					wwLookdevSetClouds( false );
 					wwLookdevSetFog( false );
 					wwVolAirSetOn( false );
+					sPhysSky = sCsm = sSsShad = sWxOverride = -1;
+					sVolClouds = sVolFog = sSsgi = sRtxgi = sBloom = sTaa = sAo = -1;
+					sSkyHour = sCloudDensity = sFogDensity = -1.0;
 				}
 			}
 
 			if ( wantRtSuite ) {
-				static int sPhysSky = -1, sCsm = -1, sSsShad = -1, sWxOverride = -1;
-				static int sVolClouds = -1, sVolFog = -1, sSsgi = -1, sRtxgi = -1, sBloom = -1, sTaa = -1, sAo = -1;
-				static double sSkyHour = -1.0, sCloudDensity = -1.0, sFogDensity = -1.0;
 
 				if ( int( physSky ) != sPhysSky ) {
 					sPhysSky = int( physSky );

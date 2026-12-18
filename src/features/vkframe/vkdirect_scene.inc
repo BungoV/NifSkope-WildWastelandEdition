@@ -2001,21 +2001,25 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 				}
 				if ( ptNif && m.rmaos.enabled && !m.rmaos.lookupPath.isEmpty() ) {
 					pm.mat.rmaosTexHandle = directTexForPath( ptNif, m.rmaos.lookupPath, false );
-					if ( pm.mat.rmaosTexHandle != 0u ) {
+					if ( pm.mat.rmaosTexHandle != 0u )
 						mFlags |= 4u;
-						if ( ( m.v7Swizzle & ( 1u << 16 ) ) != 0u ) {
-							mFlags |= 8u;
-							pm.mat.v7Swizzle = m.v7Swizzle;
-						}
-						if ( !m.overrideRoughness )
-							mFlags |= 256u;
-						if ( !m.overrideMetallic )
-							mFlags |= 512u;
-						if ( !m.overrideAo )
-							mFlags |= 1024u;
-						if ( !m.overrideSpecularWeight && m.alphaCarries == QLatin1String( "Specular Weight" ) )
-							mFlags |= 128u;
-					}
+				}
+				// Wave 278S: PBRM v7 channel-packs Roughness/Metallic/AO/SpecWeight across BaseMap (slot 1),
+				// NormalMap (slot 2), and optional RmaosMap (slot 0) even when m.rmaos.enabled is false!
+				const bool v7Active = ( m.v7Swizzle & ( 1u << 16 ) ) != 0u;
+				if ( v7Active ) {
+					mFlags |= 8u;
+					pm.mat.v7Swizzle = m.v7Swizzle;
+				}
+				if ( ( ( mFlags & 4u ) != 0u ) || v7Active ) {
+					if ( !m.overrideRoughness )
+						mFlags |= 256u;
+					if ( !m.overrideMetallic )
+						mFlags |= 512u;
+					if ( !m.overrideAo )
+						mFlags |= 1024u;
+					if ( !m.overrideSpecularWeight && ( v7Active || m.alphaCarries == QLatin1String( "Specular Weight" ) ) )
+						mFlags |= 128u;
 				}
 				if ( ptNif && m.normal.enabled && !m.overrideNormal && !m.normal.lookupPath.isEmpty() ) {
 					pm.mat.normalTexHandle = directTexForPath( ptNif, m.normal.lookupPath, false );
