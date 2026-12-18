@@ -3926,7 +3926,10 @@ bool toneRecord( std::string & why )
 		draw( 1, 0, 1, 1 );
 		draw( 2, 2, 1, 1 );
 	} else {
-		draw( 0, 0, T.sorted ? 1 : 0, 1 );
+		// When sky is drawn into the HDR linear frame (!splitSky), sky pixels have stencil 0 (when volAir is off)
+		// or stencil 1 (when volAir sky pass ran). Keep all pixels with stencil != 2 so Physical Sky + Clouds
+		// remain visible even when Volumetric Fog is OFF or Fog Density == 0%.
+		draw( 0, 0, T.sorted ? 2 : 0, 2 );
 	}
 	if ( T.sorted )
 		draw( 0, 1, 1, 2 );

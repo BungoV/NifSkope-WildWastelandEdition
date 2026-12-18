@@ -5314,6 +5314,13 @@ bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool pro
 	pk.i1( "volSkyMode", 0 );
 	pk.i1( "volSkyOn", 1 );
 	pk.i1( "volSkySea", wwEndlessSeaReach( scene ) > 0.0f && wwEndlessSeaAirFlat() ? 1 : 0 );
+	// Wave 278M: Pack Aerial Perspective (atAp / atApProj / atApDouble / atApSkyRule) so volsky_view_ps
+	// computes the AP residual instead of double-counting the atmosphere and erasing volumetric clouds.
+	const bool apOn = ak.valid && ( ak.apKey != 0 ) && wwAtmoApActive();
+	pk.f4( "atAp", apOn ? 1.0f : 0.0f, ak.apMaxKm, apOn ? ak.apKmPerView : 0.0f, apOn ? float( std::max( ak.apN, 1 ) ) : 1.0f );
+	pk.f4( "atApProj", ak.apProj[0], ak.apProj[1], ak.apProj[2], ak.apProj[3] );
+	pk.f1( "atApDouble", ak.apDouble );
+	pk.i1( "atApSkyRule", ak.apSkyRule );
 	const WwAtmoFrame & af = wwAtmoFrame();
 	if ( af.valid ) {
 		const float * ray = WwAtmoMath::rayK(), * oz = WwAtmoMath::ozoneK();
