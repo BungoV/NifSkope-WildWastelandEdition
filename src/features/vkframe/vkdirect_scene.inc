@@ -1913,9 +1913,13 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 		ptHash = fnv1a64( &totalShapes, sizeof( totalShapes ), ptHash );
 
 		std::vector<WwVkPresent::PathTraceMesh> ptMeshes;
+		std::vector<const Shape *> ptMeshShapes;
 		std::vector<std::vector<float>> ptColorBufs;
+		std::vector<std::vector<float>> ptVertBufs;
 		ptMeshes.reserve( totalShapes );
+		ptMeshShapes.reserve( totalShapes );
 		ptColorBufs.reserve( totalShapes );
+		ptVertBufs.reserve( totalShapes );
 
 		auto appendPtShape = [&]( const ShapeItem & it ) {
 			Shape * sh = it.sh;
@@ -2071,13 +2075,39 @@ bool wwVkDirectPaintScene( GLView * directView, Scene * scene, const Matrix4 & p
 			ptHash = fnv1a64( &pm.indexCount, sizeof( pm.indexCount ), ptHash );
 			ptHash = fnv1a64( pm.transform, sizeof( pm.transform ), ptHash );
 			ptHash = fnv1a64( &pm.mat, sizeof( pm.mat ), ptHash );
+			if ( sh->wwGpuSkinned() && !sh->wwBoneTransforms().empty() ) {
+				const auto & bt = sh->wwBoneTransforms();
+				ptHash = fnv1a64( bt.data(), bt.size() * sizeof( bt[0] ), ptHash );
+			}
 			ptMeshes.push_back( pm );
+			ptMeshShapes.push_back( sh );
 		};
 
 		for ( const ShapeItem & it : opaque )
 			appendPtShape( it );
 		for ( const ShapeItem & it : blended )
 			appendPtShape( it );
+
+		// Wave 278O: Skin animated skeletal meshes into BLAS vertex buffers only when pose/scene hash changes.
+		static std::uint64_t sLastPtSkinHash = 0;
+		if ( ptHash != sLastPtSkinHash ) {
+			for ( std::size_t mi = 0; mi < ptMeshes.size(); mi++ ) {
+				const Shape * sh = ptMeshShapes[mi];
+				if ( sh && sh->wwGpuSkinned() ) {
+					const int vc = sh->verts.size();
+					ptVertBufs.emplace_back( std::size_t( vc ) * 3u );
+					float * dstV = ptVertBufs.back().data();
+					for ( int vi = 0; vi < vc; vi++ ) {
+						const Vector3 sv = sh->skinVertex( vi, sh->verts[vi] );
+						dstV[vi * 3 + 0] = sv[0];
+						dstV[vi * 3 + 1] = sv[1];
+						dstV[vi * 3 + 2] = sv[2];
+					}
+					ptMeshes[mi].verts = dstV;
+				}
+			}
+			sLastPtSkinHash = ptHash;
+		}
 
 		static const float kPtGroundVerts[12] = { -1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f, -1.0f, 1.0f, 0.0f };
 		static const float kPtGroundNorms[12] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f };
