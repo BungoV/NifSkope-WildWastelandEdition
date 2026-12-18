@@ -26732,6 +26732,7 @@ void NifSkope::initDockWidgets()
 		struct SplitOverlayButton final : public QToolButton
 		{
 			using QToolButton::QToolButton;
+			bool swapped = false;
 		protected:
 			void paintEvent( QPaintEvent * ) override
 			{
@@ -26748,8 +26749,8 @@ void NifSkope::initDockWidgets()
 
 				const QColor col = opt.palette.color( QPalette::ButtonText );
 				p.setPen( col );
-				p.drawText( QRect( 0, 0, cx - gap, height() ), Qt::AlignVCenter | Qt::AlignRight, QLatin1String( "A" ) );
-				p.drawText( QRect( cx + 1 + gap, 0, width() - ( cx + 1 + gap ), height() ), Qt::AlignVCenter | Qt::AlignLeft, QLatin1String( "B" ) );
+				p.drawText( QRect( 0, 0, cx - gap, height() ), Qt::AlignVCenter | Qt::AlignRight, swapped ? QLatin1String( "B" ) : QLatin1String( "A" ) );
+				p.drawText( QRect( cx + 1 + gap, 0, width() - ( cx + 1 + gap ), height() ), Qt::AlignVCenter | Qt::AlignLeft, swapped ? QLatin1String( "A" ) : QLatin1String( "B" ) );
 
 				const int baseY = ( height() + fm.ascent() - fm.descent() ) / 2;
 				const int yTop = baseY + tightA.top();
@@ -27857,6 +27858,8 @@ void NifSkope::initDockWidgets()
 			const int newB = *vmViewA;
 			if ( newA == newB )
 				return;
+			btnSplit->swapped = !btnSplit->swapped;
+			btnSplit->update();
 			if ( newA >= 0 )
 				pushProp( "wwFlatChannel", std::clamp( newA, 0, 37 ), QStringLiteral( "GLView/Shading/FlatChannel" ) );
 			else if ( newB >= 0 )
