@@ -169,7 +169,26 @@ void frag_main()
 		if ( cvSceneZ.w > 0.5 && dm >= tScene )
 			discard;
 	}
-	float4 h = cvHist.Sample( _cvHist_sampler, uv );
+	/* Wave 280A, the Fusion Shaders composite's step 4 (VolumetricCloudsCompositePS.hlsl F3): the history is a quarter
+	 * (High) or half (Ultra) of the frame, and one bilinear read of it showed its texel grid as facets on every cloud
+	 * edge. Four bilinear reads on a cross turned per pixel (interleaved gradient noise in place of Fusion's blue noise
+	 * tile), radius lerp(1.25, 0.5, D / 8 km) history texels: near clouds smooth, far edges kept sharp. */
+	float4 h;
+	{
+		int2 hsz = textureSize( cvHist, 0 );
+		float2 inv = 1.0 / float2( hsz );
+		float4 qd = cvHistDepth.GatherRed( _cvHistDepth_sampler, uv );
+		float dk = min( min( qd.x, qd.y ), min( qd.z, qd.w ) );	// km; 1e4 where no cloud
+		float radius = lerp( 1.25, 0.5, saturate( dk / 8.0 ) );
+		float ign = frac( 52.9829189 * frac( dot( gl_FragCoord.xy, float2( 0.06711056, 0.00583715 ) ) ) );
+		float ang = ign * 1.5707963;
+		h = (float4)( 0.0 );
+		[unroll] for ( int k = 0; k < 4; k++ ) {
+			float t = ang + float( k ) * 1.5707963;
+			h += cvHist.SampleLevel( _cvHist_sampler, uv + radius * float2( cos( t ), sin( t ) ) * inv, 0 );
+		}
+		h *= 0.25;
+	}
 	float a = clamp( 1.0 - h.a, 0.0, 1.0 );
 	// Wave 279E: Smoothly fade volumetric clouds into the horizon near d.z = 0 so they never
 	// leave a razor-sharp horizontal cut against the lower hemisphere in open/lookdev scenes.
