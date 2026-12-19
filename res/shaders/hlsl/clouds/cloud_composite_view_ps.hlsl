@@ -313,6 +313,13 @@ bool ciSheet( float3 d, out float3 S, out float A )
 	float mus = dot( up, cvCi2.xyz );
 	float3 src = cvCiE.rgb * ( ciPhase( dot( d, cvCi2.xyz ), halo ) * exp( -0.5 * tauV / max( abs( mus ), 0.05 ) ) + ms );
 	src += cvCiL.rgb;	// sky light from above, the lit air and ground below
+	// Wave 282B: the layers' tone compression (VcSource step 7, knee 1.6 as the march's cvKnee) against the sky light at
+	// the clouds, cvCiTz.w = lum(cvAmb); 0 = off (WW_CLOUDVOL_RED=notone)
+	if ( cvCiTz.w > 0.0 ) {
+		float x = dot( src, float3( 0.2126, 0.7152, 0.0722 ) ) / cvCiTz.w;
+		if ( x > 1.6 )
+			src *= 1.6 * ( 1.0 + log( x / 1.6 ) ) / x;
+	}
 	// the air between the camera and the sheet: the zenith transmittance over the slant path's airmass
 	float3 tair = pow( max( cvCiTz.rgb, (float3)( 1e-6 ) ), (float3)( t / max( alt - h0, 1.0 ) ) );
 	S = max( src, (float3)( 0.0 ) ) * ( 1.0 - T ) * tair;

@@ -1910,6 +1910,10 @@ void cirrusOf( CvGpu & g, const WwAtmoFrame & f, const float keyW[3], float keyK
 	o[12] = E[0]; o[13] = E[1]; o[14] = E[2]; o[15] = tauF;
 	o[16] = L[0]; o[17] = L[1]; o[18] = L[2]; o[19] = tauB;
 	o[20] = Tz[0]; o[21] = Tz[1]; o[22] = Tz[2];
+	// Wave 282B: the sheet's tone knee reference (CirrusSheet.hlsli: VcSource step 7 against the same sky light, Lup =
+	// amb, the march's cvAmb); 0 = off (red notone)
+	o[23] = red( "notone" ) ? 0.0f
+		: std::max( 0.2126f * amb[0] + 0.7152f * amb[1] + 0.0722f * amb[2], 1e-6f * keyK );
 }
 
 bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const float km[3], std::uintptr_t sceneDepthKey, int w, int h, int samples )
