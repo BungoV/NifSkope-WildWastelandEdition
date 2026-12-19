@@ -4733,7 +4733,10 @@ void GLView::paintGL()
 				}
 				if ( std::abs( skyHour - sSkyHour ) > 1e-3 ) {
 					sSkyHour = skyHour;
-					wwLookdevSetHour( skyHour );
+					// Wave 281B: a pinned WW_LOOKDEV_HOUR (harness, path hour step) wins over the viewport's hour
+					// property, which was pushed on the first frame and so undid every harness hour pin
+					if ( wwEnvStr( "WW_LOOKDEV_HOUR" ).trimmed().isEmpty() )
+						wwLookdevSetHour( skyHour );
 				}
 				if ( int( wxOverride ) != sWxOverride ) {
 					sWxOverride = int( wxOverride );
