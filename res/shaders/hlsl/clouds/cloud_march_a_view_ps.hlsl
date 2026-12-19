@@ -69,6 +69,7 @@ cbuffer LooseUniforms : register(b31, space0)
     float3 atHazeSpec;	// lane WEATHERRECX1: the haze extinction's (lambda / 550)^-angstrom (1 = grey, before 1.3)
     float atMsOld;
   float cvKnee;	// Wave 282A: Fusion's cloud tone knee (VcSource step 7); 0 = off
+  float cvPowder;	// Wave 282C: Fusion's powder weight (VcSource, Light1.z); 0 = off
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -284,7 +285,7 @@ float cvShaftDens(float3 p)
 #include "ww_droplet_phase.hlsli"
 #undef WW_FN_wwIcePhase
 
-float cvOctaveSum(float cosT, float tauL)
+float cvOctaveSum(float cosT, float tauL, float pw)
 {
     float s = 0.0f;
     float a = 1.0f;
@@ -302,7 +303,9 @@ float cvOctaveSum(float cosT, float tauL)
             float kArg = k;
             ph = lerp(ph, wwIcePhase(cArg2, kArg), cvIceNow);
         }
-        s += ((a * exp((-b) * tauL)) * ph);
+        // Wave 282C: Fusion's powder (Schneider & Vos 2015) on the single scatter only: lerp(1, 1 - e^(-2 tauS), pw)
+        float pd = (i == 0) ? lerp(1.0f, 1.0f - exp(-2.0f * tauL), pw) : 1.0f;
+        s += (((a * exp((-b) * tauL)) * ph) * pd);
         a *= 0.5f;
         b *= 0.5f;
         k *= 0.5f;
@@ -628,7 +631,7 @@ void frag_main()
             float3 key = atTrans(cvTrans, _cvTrans_sampler, rArg6, muArg5) * cvKeyK;
             float cosTArg2 = cosT;
             float tauLArg2 = tauL;
-            float ph = cvOctaveSum(cosTArg2, tauLArg2);
+            float ph = cvOctaveSum(cosTArg2, tauLArg2, cvPowder);
             // lane NIGHTHAZE1: the two-stream floor per colour when clouds.albedo is not grey
             float3 phC = ph.xxx;
             bool alC = any(bool3(cvAlbedoD.x != 0.0f.xxx.x, cvAlbedoD.y != 0.0f.xxx.y, cvAlbedoD.z != 0.0f.xxx.z));
@@ -837,7 +840,7 @@ void frag_main()
         cvIceNow = cvIce.z;
         float cosTArg = cosT;
         float tauLArg = 0.5f * tau_1;
-        float3 S_1 = ((0.9900000095367431640625f.xxx + cvAlbedoD) * cvTint[2]) * ((key_1 * cvOctaveSum(cosTArg, tauLArg)) + (cvAmb * cvAmbOn));
+        float3 S_1 = ((0.9900000095367431640625f.xxx + cvAlbedoD) * cvTint[2]) * ((key_1 * cvOctaveSum(cosTArg, tauLArg, 0.0f)) + (cvAmb * cvAmbOn));
         S_1 = cvToneFusion(S_1);
         L += (S_1 * (T * al));
         dsum += ((T * al) * th);

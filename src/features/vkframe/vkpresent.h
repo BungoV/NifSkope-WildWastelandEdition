@@ -761,7 +761,7 @@ inline constexpr FxField kT_gihalf[] = {
 	{ "cellDdgiRed", 4048, 1, 1, 1, 0 }, { "giFull", 4084, 2, 1, 1, 0 }, { "giProj", 4096, 2, 1, 0, 0 }, { "giStep", 4104, 1, 1, 1, 0 },
 };
 inline constexpr int kT_gihalfBytes = 4112;
-// kT_march: 57 fields, 1156 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
+// kT_march: 58 fields, 1160 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_march[] = {
 	{ "cvCal", 0, 1, 34, 0, 0 }, { "cvBands.baseKm", 544, 3, 1, 0, 0 }, { "cvBands.topKm", 560, 3, 1, 0, 0 },
 	{ "cvBands.density", 576, 3, 1, 0, 0 }, { "cvBands.coverage", 592, 3, 1, 0, 0 }, { "cvBands.sheet", 604, 1, 1, 0, 0 },
@@ -783,9 +783,10 @@ inline constexpr FxField kT_march[] = {
 	{ "atOzone", 1104, 3, 1, 0, 0 }, { "atG", 1116, 1, 1, 0, 0 }, { "atHazeAlbedo", 1120, 3, 1, 0, 0 },
 	{ "atHazeSpec", 1136, 3, 1, 0, 0 }, { "atMsOld", 1148, 1, 1, 0, 0 },
 	{ "cvKnee", 1152, 1, 1, 0, 0 },	// Wave 282A (DXC -Fc offset)
+	{ "cvPowder", 1156, 1, 1, 0, 0 },	// Wave 282C (DXC -Fc offset)
 };
-inline constexpr int kT_marchBytes = 1156;
-// kT_march_a: 58 fields, 1172 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
+inline constexpr int kT_marchBytes = 1160;
+// kT_march_a: 59 fields, 1176 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_march_a[] = {
 	{ "cvCal", 0, 1, 34, 0, 0 }, { "cvBands.baseKm", 544, 3, 1, 0, 0 }, { "cvBands.topKm", 560, 3, 1, 0, 0 },
 	{ "cvBands.density", 576, 3, 1, 0, 0 }, { "cvBands.coverage", 592, 3, 1, 0, 0 }, { "cvBands.sheet", 604, 1, 1, 0, 0 },
@@ -807,8 +808,9 @@ inline constexpr FxField kT_march_a[] = {
 	{ "atHaze", 1108, 3, 1, 0, 0 }, { "atOzone", 1120, 3, 1, 0, 0 }, { "atG", 1132, 1, 1, 0, 0 },
 	{ "atHazeAlbedo", 1136, 3, 1, 0, 0 }, { "atHazeSpec", 1152, 3, 1, 0, 0 }, { "atMsOld", 1164, 1, 1, 0, 0 },
 	{ "cvKnee", 1168, 1, 1, 0, 0 },	// Wave 282A (DXC -Fc offset)
+	{ "cvPowder", 1172, 1, 1, 0, 0 },	// Wave 282C (DXC -Fc offset)
 };
-inline constexpr int kT_march_aBytes = 1172;
+inline constexpr int kT_march_aBytes = 1176;
 // lane VKCLOUD2: the march with the fly-through box (cloud_fly_ps / cloud_fly_a_ps: + cf*, the box skip)
 // kT_fly: 64 fields, 1236 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_fly[] = {
