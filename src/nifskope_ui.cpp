@@ -2923,6 +2923,232 @@ static bool wwLiveReopenHook( float shotT )
 	return true;
 }
 
+/* MCP1 (bungo 2026-12-19, "FusionSkope MCP Upgrade Handoff"): the view a reload keeps -- the orbit camera, the
+ * projection, the selected sequence, the playhead, and whether animation is on and playing. File > Reload keeps it,
+ * the live port's `reload` keeps it (`preserve=0` does not), and `viewstate` reads and writes it as JSON for
+ * tools/fusionskope_mcp.py. Only public GLView calls, so it reads what the user is looking at. */
+struct WwViewKeep
+{
+	GLView::CameraKeep cam;
+	bool persp = true;
+	QString seq;
+	float time = 0.0f;
+	bool playing = false;
+	bool animOn = false;
+};
+static int g_wwViewKeepSerial = 0;		// bumped once a reload's kept view is back (the live `reload` waits on it)
+static QString g_wwViewKeepReport;		// what that restore said: "" or the misses
+static QMetaObject::Connection g_wwViewKeepConn;
+
+static WwViewKeep wwViewCapture( NifSkope * skope )
+{
+	WwViewKeep k;
+	GLView * ogl = skope->getGLView();
+	k.cam = ogl->keepCamera();
+	k.persp = skope->ui->aViewPerspective->isChecked();
+	if ( Scene * sc = ogl->getScene() )
+		k.seq = sc->animGroup;
+	k.time = ogl->sceneTime();
+	k.playing = skope->ui->aAnimPlay->isChecked();
+	k.animOn = skope->ui->aAnimate->isChecked();
+	return k;
+}
+
+//! put the parts of k that are asked for back; "" when all of it landed, else the misses
+static QString wwViewApply( NifSkope * skope, const WwViewKeep & k, bool camera, bool anim, bool seq, bool time, bool play )
+{
+	GLView * ogl = skope->getGLView();
+	QStringList miss;
+	if ( camera ) {
+		ogl->restoreCamera( k.cam );
+		if ( skope->ui->aViewPerspective->isChecked() != k.persp )
+			skope->ui->aViewPerspective->setChecked( k.persp );	// toggled -> setProjection, and the menu agrees
+	}
+	if ( anim && skope->ui->aAnimate->isChecked() != k.animOn )
+		skope->ui->aAnimate->trigger();
+	Scene * sc = ogl->getScene();
+	if ( seq && sc && sc->animGroup != k.seq ) {
+		if ( k.seq.isEmpty() )
+			ogl->clearSceneSequence();
+		else if ( sc->animGroups.contains( k.seq ) )
+			ogl->setSceneSequence( k.seq );
+		else
+			miss << QStringLiteral( "sequence \"%1\" is not in the file (playing \"%2\")" ).arg( k.seq, sc->animGroup );
+	}
+	if ( time )
+		ogl->setSceneTime( k.time );
+	if ( play && skope->ui->aAnimPlay->isChecked() != k.playing ) {
+		if ( skope->ui->aAnimPlay->isEnabled() )
+			skope->ui->aAnimPlay->trigger();
+		else
+			miss << QStringLiteral( "play is disabled (nothing to animate)" );
+	}
+	return miss.join( QStringLiteral( "; " ) );
+}
+
+/*! Keep the view over the next load of this window: capture it now, put it back when that load completes. The
+ *  camera goes back inside completeLoading (before load() reframes, which is then a no-op on the same view) and
+ *  again with the sequence and the playhead one event later, after every consumer of the load has run. */
+static bool g_wwViewKeepArmed = false;	// a keep is waiting for its load (File > Reload does not arm a second)
+static void wwViewKeepArm( NifSkope * skope, bool preserve )
+{
+	QObject::disconnect( g_wwViewKeepConn );
+	g_wwViewKeepArmed = true;
+	const WwViewKeep k = wwViewCapture( skope );
+	g_wwViewKeepConn = QObject::connect( skope, &NifSkope::completeLoading, skope, [skope, k, preserve]( bool ok, QString & ) {
+		QObject::disconnect( g_wwViewKeepConn );
+		g_wwViewKeepArmed = false;
+		if ( ok && preserve )
+			skope->getGLView()->restoreCamera( k.cam );
+		QTimer::singleShot( 0, skope, [skope, k, ok, preserve]() {
+			g_wwViewKeepReport = !ok ? QStringLiteral( "the load failed" )
+				: preserve ? wwViewApply( skope, k, true, true, true, true, true ) : QString();
+			++g_wwViewKeepSerial;
+		} );
+	} );
+}
+
+static QJsonObject wwViewStateObject( NifSkope * skope )
+{
+	GLView * ogl = skope->getGLView();
+	const WwViewKeep k = wwViewCapture( skope );
+	float eye[3], rot[3], at[3], fov = 0.0f, dist = 0.0f;
+	ogl->wwCameraNow( eye, rot, fov, dist, at );
+	auto v3 = []( float x, float y, float z ) { return QJsonArray{ double( x ), double( y ), double( z ) }; };
+	const QJsonObject cam{
+		{ QStringLiteral( "rot" ), v3( k.cam.rot[0], k.cam.rot[1], k.cam.rot[2] ) },
+		{ QStringLiteral( "lookat" ), v3( -k.cam.pos[0], -k.cam.pos[1], -k.cam.pos[2] ) },	// setCenter: Pos = -centre
+		{ QStringLiteral( "dist" ), double( k.cam.dist ) },
+		{ QStringLiteral( "zoom" ), k.cam.zoom },
+		{ QStringLiteral( "fov" ), double( fov ) },
+		{ QStringLiteral( "persp" ), k.persp },
+		{ QStringLiteral( "view" ), k.cam.view },
+		{ QStringLiteral( "eye" ), v3( eye[0], eye[1], eye[2] ) } };
+	QJsonObject o{
+		{ QStringLiteral( "camera" ), cam },
+		{ QStringLiteral( "sequence" ), k.seq },
+		{ QStringLiteral( "anim_time" ), double( k.time ) },
+		{ QStringLiteral( "playing" ), k.playing },
+		{ QStringLiteral( "animate" ), k.animOn },
+		{ QStringLiteral( "file" ), skope->getCurrentFile() } };
+	if ( Scene * sc = ogl->getScene() ) {
+		o.insert( QStringLiteral( "anim_min" ), double( sc->timeMin() ) );
+		o.insert( QStringLiteral( "anim_max" ), double( sc->timeMax() ) );
+		o.insert( QStringLiteral( "sequences" ), QJsonArray::fromStringList( sc->animGroups ) );
+	}
+	return o;
+}
+
+static QString wwViewStateJson( NifSkope * skope )
+{
+	return QString::fromUtf8( QJsonDocument( wwViewStateObject( skope ) ).toJson( QJsonDocument::Compact ) );
+}
+
+//! `viewstate set {json}`: any of camera{rot,lookat,dist,zoom|fov,persp,view}, sequence, anim_time, playing, animate
+static QString wwViewStateSet( NifSkope * skope, const QString & json )
+{
+	QJsonParseError err;
+	const QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8(), &err );
+	if ( !doc.isObject() )
+		return QStringLiteral( "refused viewstate set: not a JSON object (%1)" ).arg( err.errorString() );
+	const QJsonObject o = doc.object();
+	WwViewKeep k = wwViewCapture( skope );
+	const bool cam = o.contains( QLatin1StringView( "camera" ) );
+	if ( cam ) {
+		const QJsonObject c = o.value( QLatin1StringView( "camera" ) ).toObject();
+		auto read3 = [&c]( const char * key, Vector3 & v ) {
+			const QJsonArray a = c.value( QLatin1StringView( key ) ).toArray();
+			if ( a.size() != 3 )
+				return false;
+			for ( int i = 0; i < 3; i++ )
+				v[i] = float( a[i].toDouble() );
+			return true;
+		};
+		read3( "rot", k.cam.rot );
+		if ( Vector3 at; read3( "lookat", at ) )
+			k.cam.pos = Vector3() - at;
+		if ( c.contains( QLatin1StringView( "dist" ) ) )
+			k.cam.dist = float( c.value( QLatin1StringView( "dist" ) ).toDouble() );
+		if ( c.contains( QLatin1StringView( "zoom" ) ) ) {
+			k.cam.zoom = c.value( QLatin1StringView( "zoom" ) ).toDouble();
+		} else if ( const double f = c.value( QLatin1StringView( "fov" ) ).toDouble(); f > 0.0 ) {
+			float e[3], r[3], a[3], fovNow = 0.0f, d = 0.0f;
+			skope->getGLView()->wwCameraNow( e, r, fovNow, d, a );	// fovNow = base fov / Zoom
+			k.cam.zoom = double( fovNow ) * k.cam.zoom / f;
+		}
+		k.cam.zoom = std::clamp( k.cam.zoom, 0.05, 20.0 );
+		if ( c.contains( QLatin1StringView( "persp" ) ) )
+			k.persp = c.value( QLatin1StringView( "persp" ) ).toBool();
+		if ( c.contains( QLatin1StringView( "view" ) ) )
+			k.cam.view = std::clamp( c.value( QLatin1StringView( "view" ) ).toInt(), 0, int( GLView::ViewUser ) );
+	}
+	const bool anim = o.contains( QLatin1StringView( "animate" ) );
+	k.animOn = o.value( QLatin1StringView( "animate" ) ).toBool( k.animOn );
+	const bool seq = o.contains( QLatin1StringView( "sequence" ) );
+	k.seq = o.value( QLatin1StringView( "sequence" ) ).toString( k.seq );
+	const bool time = o.contains( QLatin1StringView( "anim_time" ) );
+	k.time = float( o.value( QLatin1StringView( "anim_time" ) ).toDouble( double( k.time ) ) );
+	const bool play = o.contains( QLatin1StringView( "playing" ) );
+	k.playing = o.value( QLatin1StringView( "playing" ) ).toBool( k.playing );
+	const QString miss = wwViewApply( skope, k, cam, anim, seq, time, play );
+	return ( miss.isEmpty() ? QString() : QStringLiteral( "partial: %1 | " ).arg( miss ) ) + wwViewStateJson( skope );
+}
+
+/*! `reload [textures=0|1] [preserve=0|1] [PATH]`: reload the document (or open PATH in its place), re-reading the
+ *  loose and archive texture indices when textures=1 (the default) and keeping the view when preserve=1 (the
+ *  default). Waits for the load and the restore, then answers with the view state. A window with unsaved changes is
+ *  refused rather than asked: there is nobody at a live port to answer the Save dialog. */
+static QString wwLiveReload( NifSkope * skope, const QString & args )
+{
+	bool textures = true, preserve = true;
+	QString rest = args.trimmed();
+	for ( ;; ) {
+		const QString tok = rest.section( QLatin1Char( ' ' ), 0, 0 );
+		if ( tok.startsWith( QLatin1StringView( "textures=" ) ) )
+			textures = tok.mid( 9 ) != QLatin1StringView( "0" );
+		else if ( tok.startsWith( QLatin1StringView( "preserve=" ) ) )
+			preserve = tok.mid( 9 ) != QLatin1StringView( "0" );
+		else
+			break;
+		rest = rest.section( QLatin1Char( ' ' ), 1 ).trimmed();
+	}
+	if ( skope->isWindowModified() )
+		return QStringLiteral( "refused reload: the document has unsaved changes" );
+	const QString cur = skope->getCurrentFile();
+	QString path = rest.isEmpty() ? cur : rest;
+	if ( path.isEmpty() )
+		return QStringLiteral( "refused reload: no document is open and no path was given" );
+	if ( !rest.isEmpty() && !QFileInfo::exists( rest ) )
+		return QStringLiteral( "refused reload: no such file: %1" ).arg( rest );
+	const bool same = rest.isEmpty()
+		|| QFileInfo( rest ).absoluteFilePath().compare( QFileInfo( cur ).absoluteFilePath(), Qt::CaseInsensitive ) == 0;
+	QElapsedTimer t;
+	t.start();
+	const int before = g_wwViewKeepSerial;
+	if ( textures )
+		Game::GameManager::close_resources();	// the next lookup re-reads the loose folders and the archives
+	wwViewKeepArm( skope, preserve );
+	if ( same )
+		skope->ui->aReload->trigger();	// File > Reload itself (it re-reads the indices whatever textures= says)
+	else
+		skope->openFile( path );		// clean document, so no prompt
+	while ( g_wwViewKeepSerial == before && t.elapsed() < 120000 ) {
+		QEventLoop lp;
+		QTimer::singleShot( 20, &lp, &QEventLoop::quit );
+		lp.exec();
+	}
+	if ( g_wwViewKeepSerial == before ) {
+		QObject::disconnect( g_wwViewKeepConn );
+		g_wwViewKeepArmed = false;
+		return QStringLiteral( "refused reload: no load completed in 120 s (%1)" ).arg( path );
+	}
+	wwLivePump( skope->getGLView(), 2 );
+	return QStringLiteral( "reloaded %1 in %2 ms (textures %3, preserve %4)%5 | %6" )
+		.arg( skope->getCurrentFile() ).arg( t.elapsed() ).arg( int( textures ) ).arg( int( preserve ) )
+		.arg( g_wwViewKeepReport.isEmpty() ? QString() : QStringLiteral( "; " ) + g_wwViewKeepReport )
+		.arg( wwViewStateJson( skope ) );
+}
+
 QString wwLiveCommand( NifSkope * skope, const QString & line )
 {
 	WwLiveState & L = wwLive();
@@ -2986,6 +3212,21 @@ QString wwLiveCommand( NifSkope * skope, const QString & line )
 	if ( verb == QLatin1StringView( "quit" ) ) {
 		QTimer::singleShot( 0, qApp, &QApplication::quit );
 		return QStringLiteral( "quit" );
+	}
+	// MCP1: the view a reload keeps, and the reload itself (tools/fusionskope_mcp.py drives these)
+	if ( verb == QLatin1StringView( "viewstate" ) ) {
+		if ( rest.startsWith( QLatin1StringView( "set " ) ) )
+			return wwViewStateSet( skope, rest.mid( 4 ) );
+		if ( !rest.isEmpty() )
+			return QStringLiteral( "refused viewstate: `viewstate` or `viewstate set {json}`" );
+		return wwViewStateJson( skope );
+	}
+	if ( verb == QLatin1StringView( "reload" ) )
+		return wwLiveReload( skope, rest );
+	if ( verb == QLatin1StringView( "reloadtex" ) ) {	// View > Update View: drop the indices and the texture caches
+		skope->ui->aUpdateView->trigger();
+		wwLivePump( ogl, 2 );
+		return QStringLiteral( "textures reloaded (loose and archive indices re-read, caches flushed)" );
 	}
 	if ( L.rowRefused && verb != QLatin1StringView( "apply" ) )
 		return QStringLiteral( "skipped (a set of this row was refused: relaunch)" );
@@ -35605,6 +35846,9 @@ void NifSkope::on_aReload_triggered()
 		 * fallback) until a restart (bungo 2026-12-19, X01Tesla shieldtesla_lightning_wake.dds). The compile that
 		 * follows already flushes the texture caches; dropping the indices makes the next lookup rebuild them. */
 		Game::GameManager::close_resources();
+		// MCP1: and keeps what the user was looking at -- camera, sequence, playhead, play (bungo 2026-12-19)
+		if ( !g_wwViewKeepArmed && ogl )
+			wwViewKeepArm( this, true );
 		reload();
 	}
 }
