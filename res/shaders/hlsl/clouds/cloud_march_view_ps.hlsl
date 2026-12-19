@@ -67,8 +67,21 @@ cbuffer LooseUniforms : register(b31, space0)
     float3 atHazeAlbedo;	// lane WEATHERRECX1: the haze's albedo at 680 / 550 / 440 nm (3.996 / 4.40 grey before 1.3)
     float3 atHazeSpec;	// lane WEATHERRECX1: the haze extinction's (lambda / 550)^-angstrom (1 = grey, before 1.3)
     float atMsOld;
+  float cvKnee;	// Wave 282A: Fusion's cloud tone knee (VcSource step 7); 0 = off
 };
-Texture2D<float4> cvMap : register(t0, space0);	// CLOUD1's map: R Low, G Mid, B Low sheet, A High coverage
+// Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
+// light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
+// the sun keep their shape instead of clipping. Knee 1.6 = Fusion's spec start value; 0 = off (WW_CLOUDVOL_RED=notone).
+float3 cvToneFusion(float3 S)
+{
+    if (cvKnee <= 0.0f)
+    {
+        return S;
+    }
+    float lu = max(dot(cvAmb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f * cvKeyK);
+    float x = dot(S, float3(0.2126f, 0.7152f, 0.0722f)) / lu;
+    return x > cvKnee ? S * (cvKnee * (1.0f + log(x / cvKnee)) / x) : S;
+}Texture2D<float4> cvMap : register(t0, space0);	// CLOUD1's map: R Low, G Mid, B Low sheet, A High coverage
 SamplerState _cvMap_sampler : register(s0, space0);
 Texture3D<float4> cvShape : register(t1, space0);	// 128^3 R8 Perlin-Worley (src/features/clouds/cloudnoise.h), period kCvShapeKm
 SamplerState _cvShape_sampler : register(s1, space0);
@@ -740,6 +753,7 @@ void frag_main()
             }
             // lane MODULES1: the light the droplets passed on, red absorbed by the water on its way in (cloudvolmath.h waterAbsorbK)
             float3 S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * (((key * phC) * exp((-cvWaterK) * tauL)) + (((cvAmb * cvAmbOn) * ambC) * exp((-cvWaterK) * tauU)));
+            S = cvToneFusion(S);
             float tr = exp(((-dens) * 40.0f) * dt);
             float w = T * (1.0f - tr);
             // Frostbite: S (1 - e^(-sigma dt)) / sigma x sigma_s, sigma_s = albedo sigma
@@ -791,6 +805,7 @@ void frag_main()
         float cosTArg = cosT;
         float tauLArg = 0.5f * tau_1;
         float3 S_1 = ((0.9900000095367431640625f.xxx + cvAlbedoD) * cvTint[2]) * ((key_1 * cvOctaveSum(cosTArg, tauLArg)) + (cvAmb * cvAmbOn));
+        S_1 = cvToneFusion(S_1);
         L += (S_1 * (T * al));
         dsum += ((T * al) * th);
         wsum += (T * al);

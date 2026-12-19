@@ -835,6 +835,7 @@ bool marchPass(Renderer * r, CvGpu & g, const CvRedo & d, const WwAtmoFrame & f,
 	p->uni1f( "cvAmbOn", 1.0f );
 	p->uni1f( "cvApOn", 1.0f );
 	p->uni4f( "cvDeckAp", FloatVector4( d.deckAp[0], d.deckAp[1], d.deckAp[2], d.deckAp[3] ) );	// SKYLIGHT1 round 2
+	p->uni1f( "cvKnee", red( "notone" ) ? 0.0f : 1.6f );	// Wave 282A (the Vulkan twins' cvKnee)
 	p->uni1f( "cvFrame", d.frameNo );
 	p->uni1f( "cvMaxKm", pr.maxKm );
 	p->uni1f( "cvSlab", 0.0f );
@@ -1609,7 +1610,7 @@ struct CvMarchFields
 	const WwVkPresent::FxField *cam, *proj, *camKm, *histSize, *stride, *phase, *steps, *taps, *octaves, *lightKm;
 	const WwVkPresent::FxField *blueSlice, *phasePrm, *ice, *shaft, *amb, *ambOn, *apOn, *deckAp;
 	const WwVkPresent::FxField *frame, *maxKm, *slab, *probe, *msOn, *msG, *waterK, *topOn, *ambDark;
-	const WwVkPresent::FxField *tint, *albedoD, *sceneZ;
+	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee;
 	const WwVkPresent::FxField *atRay, *atMieS, *atMieE, *atHaze, *atOzone, *atG, *atHazeAlbedo, *atHazeSpec, *atMsOld;
 
 	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
@@ -1623,7 +1624,7 @@ struct CvMarchFields
 			F( "cvSteps" ), F( "cvTaps" ), F( "cvOctaves" ), F( "cvLightKm" ),
 			F( "cvBlueSlice" ), F( "cvPhasePrm" ), F( "cvIce" ), F( "cvShaft" ), F( "cvAmb" ), F( "cvAmbOn" ), F( "cvApOn" ), F( "cvDeckAp" ),
 			F( "cvFrame" ), F( "cvMaxKm" ), F( "cvSlab" ), F( "cvProbe" ), F( "cvMsOn" ), F( "cvMsG" ), F( "cvWaterK" ), F( "cvTopOn" ), F( "cvAmbDark" ),
-			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ),
+			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ),
 			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" )
 		};
 	}
@@ -1780,6 +1781,9 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	mp.f3( mf.waterK, wk[0], wk[1], wk[2] );
 	mp.f1( mf.topOn, red( "notop" ) ? 0.0f : d.topColumn ? 2.0f : 1.0f );
 	mp.f1( mf.ambDark, d.ambDark && !red( "flatamb" ) ? 1.0f : 0.0f );
+	// Wave 282A: Fusion's cloud tone knee (VcSource step 7, spec start value 1.6): a sample's light past 1.6 x the sky's
+	// light at the clouds (cvAmb) is compressed logarithmically; red notone = off
+	mp.f1( mf.knee, red( "notone" ) ? 0.0f : 1.6f );
 	float tintArr[9] = {
 		d.b.tint[0][0], d.b.tint[0][1], d.b.tint[0][2],
 		d.b.tint[1][0], d.b.tint[1][1], d.b.tint[1][2],
