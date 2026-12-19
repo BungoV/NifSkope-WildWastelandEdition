@@ -6,6 +6,8 @@
 #include "features/vkframe/vkpresent.h"
 #include "features/vkframe/vkrtbuf.h"
 
+int wwLandSplatDbg();	// src/gl/renderer.cpp (Wave 282G: the blended-ground edge guard's red and probe, natively too)
+
 #include "gl/glscene.h"
 #include "gl/glshape.h"
 #include "gl/bsshape.h"
@@ -1702,7 +1704,7 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 		d.texSlotCount = mat.fullSlotCount;
 
 		putBool( psBuf, P.cellSsrMat, mat.ssrMatFlag );
-		putInt( psBuf, P.landSplatDbg, 0 );
+		putInt( psBuf, P.landSplatDbg, wwLandSplatDbg() );	// Wave 282G: guard / red edgepass / probe edge as GL sets it (was 0)
 		if ( mat.mulDecal != 0 )
 			putInt( psBuf, P.wwMulDecal, mat.mulDecal );
 		if ( mat.hasDecalPom )

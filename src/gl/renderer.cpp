@@ -854,8 +854,9 @@ static Scene * wwAoScene = nullptr;	// lane AO1: the drawing scene, set by setup
 
 /* lane ALLON2: the blended-ground layer-edge guard (fo4_default.frag / pbrm_default.frag landSplatDbg).
  * 0 = guard on; red WW_TERRBLEND_RED=edgepass = 1 (the old output); probe WW_TERRBLEND_PROBE=edge = 2 (a pass
- * whose colour or share came out non-finite draws green, everything else black). */
-static int wwLandSplatDbg()
+ * whose colour or share came out non-finite draws green, everything else black). Wave 282G: also read by the native
+ * cell pass (vkcell_scene.inc), which had it pinned to 0, so the probe and the red did nothing in the default view. */
+int wwLandSplatDbg()
 {
 	WW_SWITCH_STATIC( int, v, wwEnv( "WW_TERRBLEND_PROBE" ) == "edge" ? 2 : wwEnv( "WW_TERRBLEND_RED" ) == "edgepass" ? 1 : 0 );
 	return v;
