@@ -452,6 +452,31 @@ void isApply( Scene * scene, const float * px, int qw, int qh )
 			if ( std::isfinite( px[i * 4 + c] ) )
 				sum += wgt[c] * px[i * 4 + c];
 	}
+	// Wave 281C: what the take holds (WW_IS_MEASURE_ECHO=1, every 32nd take): counted share, black share, median, p97, max
+	{
+		WW_SWITCH_STATIC( bool, statEcho, wwEnvInt( "WW_IS_MEASURE_ECHO" ) == 1 );
+		static unsigned takes = 0;
+		if ( statEcho && ( takes++ % 32u ) == 0u ) {
+			std::vector<float> lum;
+			lum.reserve( size_t( qw ) * size_t( qh ) );
+			int black = 0;
+			for ( size_t i = 0; i < size_t( qw ) * size_t( qh ); i++ ) {
+				if ( !( px[i * 4 + 3] > 0.0f ) )
+					continue;
+				const float l = float( wgt[0] * px[i * 4] + wgt[1] * px[i * 4 + 1] + wgt[2] * px[i * 4 + 2] );
+				if ( !std::isfinite( l ) )
+					continue;
+				black += l < 1e-4f ? 1 : 0;
+				lum.push_back( l );
+			}
+			std::sort( lum.begin(), lum.end() );
+			const auto at = [&lum]( double q ) { return lum.empty() ? 0.0f : lum[size_t( q * double( lum.size() - 1 ) )]; };
+			std::fprintf( stderr, "cell is measure (take %u): %dx%d counted %.3f black %.3f p10 %.4g median %.4g p97 %.4g max %.4g\n",
+				takes - 1u, qw, qh, double( lum.size() ) / double( std::max( qw * qh, 1 ) ),
+				double( black ) / double( std::max<size_t>( lum.size(), 1 ) ), double( at( 0.10 ) ), double( at( 0.5 ) ),
+				double( at( 0.97 ) ), double( lum.empty() ? 0.0f : lum.back() ) );
+		}
+	}
 	// lane PHYSUNITS1 (LATE ITEM 11-08): the physical camera meters the log average, so a bulb cannot set the street's EV
 	const float meter = wwPhysMeter( px, qw * qh );
 	if ( meter >= 0.0f )
@@ -1769,6 +1794,22 @@ void wwCellHdrEnd( Scene * scene )
 				mg.vkTone = false;
 				if ( took > 0 && mg.doc == doc && tpx )
 					isApply( scene, tpx, tqw, tqh );
+			}
+			// Wave 281C: the native take's outcome (WW_IS_MEASURE_ECHO=1), once per change
+			WW_SWITCH_STATIC( bool, takeEcho, wwEnvInt( "WW_IS_MEASURE_ECHO" ) == 1 );
+			static int saidTake = -9;
+			const int tk = took * 4 + ( mg.doc == doc ? 2 : 0 ) + ( tpx ? 1 : 0 );
+			if ( takeEcho && tk != saidTake ) {
+				saidTake = tk;
+				std::fprintf( stderr, "cell is measure (native take): took %d doc %s px %s %dx%d\n", took,
+					mg.doc == doc ? "same" : "other", tpx ? "yes" : "no", tqw, tqh );
+			}
+		} else {
+			WW_SWITCH_STATIC( bool, takeEcho, wwEnvInt( "WW_IS_MEASURE_ECHO" ) == 1 );
+			static bool saidNone = false;
+			if ( takeEcho && !saidNone ) {
+				saidNone = true;
+				std::fprintf( stderr, "cell is measure (native take): none asked (vkTone off)\n" );
 			}
 		}
 		std::string copyWhy;

@@ -6836,6 +6836,11 @@ bool toneRun( const ToneRun & t, std::string & why )
 		B.measRan = B.measHave = true;
 		B.measDone = false;
 		B.measRecord++;
+		/* Wave 281C (FOUND, NOT FIXED): toneCross armed this slot's fence above but tags the measure's slot only while
+		 * measHave was already set, and measHave is set just here, so outside a TAA merge every take comes back "never
+		 * submitted" (WW_IS_MEASURE_ECHO=1: take code 5) and the camera stays on the incident seed. Tagging the slot here
+		 * (if !T.deferred: T.measRingIdx = T.ringIdx) makes the meter live, but its reading is not the shown frame (noon:
+		 * sky p97 ~9700, median 6.65 under a 47758 lux incident; dusk converges ~4.5 EV over): fix the reading first. */
 	}
 	T.ranSinceTaa = true;
 	const double ms = nowMs() - t0;
@@ -6870,8 +6875,21 @@ int toneMeasureTake( const float *& px, int & qw, int & qh, unsigned & tex )
 	px = nullptr;
 	qw = qh = 0;
 	tex = 0;
-	if ( !B.measHave || B.broken || !B.readPtr || ( view().native ? !B.meas.img : !B.meas.tex ) )
+	// Wave 281C: why a take came back empty (WW_IS_MEASURE_ECHO=1), once per change
+	static const bool sEcho = qEnvironmentVariableIntValue( "WW_IS_MEASURE_ECHO" ) == 1;
+	static int sSaid = -1;
+	auto why = [&]( int code ) {
+		if ( sEcho && code != sSaid ) {
+			sSaid = code;
+			std::fprintf( stderr, "tone measure take: %d (1 no measure, 2 broken, 3 no read, 4 no target, 5 never submitted; "
+				"have %d done %d deferred %d ring %d pending %d native %d)\n", code, int( B.measHave ), int( B.measDone ),
+				int( T.deferred ), T.measRingIdx, int( T.pendingRing[T.measRingIdx] ), int( view().native ) );
+		}
+	};
+	if ( !B.measHave || B.broken || !B.readPtr || ( view().native ? !B.meas.img : !B.meas.tex ) ) {
+		why( !B.measHave ? 1 : B.broken ? 2 : !B.readPtr ? 3 : 4 );
 		return 0;
+	}
 	bool done = B.measDone;
 	if ( !done && T.deferred )
 		return -1;  // its pass waits for the TAA's crossing
@@ -6881,6 +6899,8 @@ int toneMeasureTake( const float *& px, int & qw, int & qh, unsigned & tex )
 			return r == VK_NOT_READY ? -1 : 0;
 		done = true;
 	}
+	if ( !done )
+		why( 5 );
 	B.measHave = false;
 	if ( !done )
 		return 0;  // its pass never went in (a failed submit): the caller measures on GL
