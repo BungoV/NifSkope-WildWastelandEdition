@@ -2195,6 +2195,8 @@ void BSEffectShaderProperty::resetParams()
 	greyscaleAlpha = false;
 
 	hasWeaponBlood = false;
+	hasRefraction = false;
+	refractionStrength = 0.0f;
 
 	falloff.startAngle = 1.0f;
 	falloff.stopAngle = 0.0f;
@@ -2267,6 +2269,8 @@ void BSEffectShaderProperty::updateParams( const NifModel * nif )
 		falloff.stopOpacity = m->fFalloffStopOpacity;
 		falloff.softDepth = m->fSoftDepth;
 		soft = m->bSoftEnabled;
+		hasRefraction = m->bRefraction || hasSF1( ShaderFlags::SLSF1_Refraction ) || hasSF1( ShaderFlags::SLSF1_Fire_Refraction );
+		refractionStrength = m->bRefraction ? m->fRefractionPower : ( hasRefraction ? 0.5f : 0.0f );
 
 	} else { // m == nullptr
 
@@ -2282,6 +2286,11 @@ void BSEffectShaderProperty::updateParams( const NifModel * nif )
 		depthTest = hasSF1( ShaderFlags::SLSF1_ZBuffer_Test );
 		depthWrite = hasSF2( ShaderFlags::SLSF2_ZBuffer_Write );
 		isDoubleSided = hasSF2( ShaderFlags::SLSF2_Double_Sided );
+		hasRefraction = hasSF1( ShaderFlags::SLSF1_Refraction ) || hasSF1( ShaderFlags::SLSF1_Fire_Refraction );
+		if ( hasRefraction ) {
+			const float rs = nif->get<float>( esp, "Refraction Strength" );
+			refractionStrength = ( rs > 0.0f ) ? rs : 0.5f;
+		}
 
 		if ( bsVersion < 130 ) {
 			hasWeaponBlood = hasSF2( ShaderFlags::SLSF2_Weapon_Blood );

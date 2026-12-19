@@ -1291,14 +1291,6 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 		const float ca = std::cos( ang ) * rad;
 		const float sa = std::sin( ang ) * rad;
 		Color4 col = i < pCols.size() ? pCols[i] : Color4( 1.0f, 1.0f, 1.0f, 1.0f );
-		if ( hdrStencil ) {
-			// particles_cell linear HDR law (glparticles.cpp:515 & particles_ps.hlsl:430,435): raise vertex RGBA^2.2
-			col = Color4(
-				std::pow( std::max( col[0], 0.0f ), 2.2f ),
-				std::pow( std::max( col[1], 0.0f ), 2.2f ),
-				std::pow( std::max( col[2], 0.0f ), 2.2f ),
-				std::pow( std::max( col[3], 0.0f ), 2.2f ) );
-		}
 		const Vector2 u0 = i < pUvOff.size() ? pUvOff[i] : Vector2( 0.0f, 0.0f );
 
 		const std::uint16_t baseV = std::uint16_t( qVerts.size() );
@@ -1394,11 +1386,17 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 		return false;
 	};
 
+	const float hdrScaleVal = ( hdrStencil && fxUnlitK > 0.0f ) ? fxUnlitK : 0.0f;
+	psPack.setFloat( "hdrScale", hdrScaleVal );
+	psPack.setBool( "doRefraction", false );
+	psPack.setFloat( "refractionStrength", 0.0f );
 	if ( esp ) {
 		const std::uint8_t cl = clampModeByte( esp->clampMode );
 		const bool hasSrc = addTex( "BaseMap", esp->fileName( 0 ), cl );
 		if ( hasSrc )
 			addTex( "textureUnits[0]", esp->fileName( 0 ), cl );
+		else
+			addTex( "textureUnits[0]", QStringLiteral( "#FFFFFFFF" ), cl );
 		const bool hasGs = esp->hasGreyscaleMap && addTex( "GreyscaleMap", esp->fileName( 1 ), 0u );
 		const bool hasNrm = esp->hasNormalMap && addTex( "NormalMap", esp->fileName( 3 ), cl );
 		QString cubePath = esp->fileName( 2 );
@@ -1413,13 +1411,8 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 			gcR = gcG = gcB = 1.0f;
 			gm = 1.0f;
 		}
-		if ( hdrStencil ) {
-			gcR = std::pow( std::max( gcR, 0.0f ), 2.2f );
-			gcG = std::pow( std::max( gcG, 0.0f ), 2.2f );
-			gcB = std::pow( std::max( gcB, 0.0f ), 2.2f );
-			if ( fxUnlitK > 0.0f )
-				gm *= fxUnlitK;
-		}
+		// Wave 279L: Keep glowColor & glowMult in sRGB so GreyscaleMap palette lookup (bc.r * C.r)
+		// uses exact sRGB coordinates; particles_ps.hlsl linearizes & multiplies by hdrScale after palette lookup.
 		psPack.setVec4( "glowColor", gcR, gcG, gcB, gcA );
 		psPack.setFloat( "glowMult", ( pfxGame & 1 ) ? gm : std::min( std::max( gm, 0.0f ), 4.0f ) );
 		psPack.setBool( "greyscaleColor", esp->greyscaleColor );
@@ -1433,9 +1426,38 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 		psPack.setBool( "hasGreyscaleMap", hasGs );
 		psPack.setBool( "hasCubeMap", hasCube );
 		psPack.setInt( "pfxGame", pfxGame );
+		if ( esp->hasRefraction && scene->showRefraction ) {
+			d.needsRefractionCopy = true;
+			d.srcColor = 6u; d.dstColor = 7u; d.srcAlpha = 1u; d.dstAlpha = 7u; // SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+			psPack.setBool( "doRefraction", true );
+			psPack.setFloat( "refractionStrength", esp->refractionStrength );
+		}
 	} else {
-		psPack.setVec4( "glowColor", 1.0f, 1.0f, 1.0f, 1.0f );
-		psPack.setFloat( "glowMult", 1.0f );
+		auto * lsp = p->findProperty<BSLightingShaderProperty>();
+		if ( !lsp && p->shaderProperty().isValid() )
+			lsp = dynamic_cast<BSLightingShaderProperty *>( const_cast<Scene *>( scene )->getProperty( nif, p->shaderProperty() ) );
+		if ( lsp ) {
+			const std::uint8_t cl = clampModeByte( lsp->clampMode );
+			const bool hasSrc = addTex( "BaseMap", lsp->fileName( 0 ), cl );
+			if ( hasSrc )
+				addTex( "textureUnits[0]", lsp->fileName( 0 ), cl );
+			else
+				addTex( "textureUnits[0]", QStringLiteral( "#FFFFFFFF" ), cl );
+			const bool hasNrm = addTex( "NormalMap", lsp->fileName( 1 ), cl );
+			psPack.setBool( "hasNormalMap", hasNrm );
+			psPack.setVec4( "glowColor", 1.0f, 1.0f, 1.0f, lsp->alpha );
+			psPack.setFloat( "glowMult", 1.0f );
+			if ( lsp->hasRefraction && scene->showRefraction ) {
+				d.needsRefractionCopy = true;
+				d.srcColor = 6u; d.dstColor = 7u; d.srcAlpha = 1u; d.dstAlpha = 7u;
+				psPack.setBool( "doRefraction", true );
+				psPack.setFloat( "refractionStrength", lsp->refractionStrength );
+			}
+		} else {
+			addTex( "textureUnits[0]", QStringLiteral( "#FFFFFFFF" ), 3u );
+			psPack.setVec4( "glowColor", 1.0f, 1.0f, 1.0f, 1.0f );
+			psPack.setFloat( "glowMult", 1.0f );
+		}
 	}
 
 	d.vsLooseUbo = vsPack.buf.empty() ? nullptr : vsPack.buf.data();
@@ -1447,7 +1469,7 @@ int emitDirectParticles( const Scene * scene, Particles * p,
 }
 
 bool emitDirectBolt( Scene * scene, ProcLightningController * pl, const Matrix4 & viewMat,
-	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why, bool hdrStencil = false )
+	const NifSkopeOpenGLContext::GlobalUniforms & globalUbo, std::string & why, bool hdrStencil = false, float fxUnlitK = 1.0f )
 {
 	if ( !pl || !pl->isVisible() )
 		return false;
@@ -1529,6 +1551,7 @@ bool emitDirectBolt( Scene * scene, ProcLightningController * pl, const Matrix4 
 		psPack.setBool( "greyscaleAlpha", palAlpha );
 		psPack.setFloat( "paletteRow", esp ? esp->emissiveColor[0] : 1.0f );
 	}
+	psPack.setFloat( "hdrScale", ( hdrStencil && fxUnlitK > 0.0f ) ? fxUnlitK : 0.0f );
 
 	d.vsLooseUbo = vsPack.buf.empty() ? nullptr : vsPack.buf.data();
 	d.vsLooseBytes = vsPack.buf.size();

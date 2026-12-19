@@ -951,6 +951,8 @@ public:
 	bool greyscaleAlpha = false;
 
 	bool hasWeaponBlood = false;
+	bool hasRefraction = false;
+	float refractionStrength = 0.0f;
 
 	struct Falloff
 	{

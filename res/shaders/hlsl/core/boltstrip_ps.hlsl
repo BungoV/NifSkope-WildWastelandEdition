@@ -15,6 +15,7 @@ cbuffer LooseUniforms : register(b31, space0)
 	bool greyscaleColor;
 	bool greyscaleAlpha;
 	float paletteRow;	// the effect's base colour R, the palette row
+	float hdrScale;		// Wave 279L: > 0 in Physical Light Units HDR pass (linearize + scale by fxUnlitK)
 };
 
 
@@ -31,6 +32,12 @@ void frag_main()
 		fragColor.rgb = GreyscaleMap.SampleLevel( _GreyscaleMap_sampler, float2( tex.g, paletteRow ), 0.0 ).rgb;
 	if ( greyscaleAlpha )
 		fragColor.a = GreyscaleMap.SampleLevel( _GreyscaleMap_sampler, float2( tex.a, C.a ), 0.0 ).a;
+	if ( hdrScale > 0.0 ) {
+		float3 lin = pow( max( fragColor.rgb, (float3)( 0.0 ) ), (float3)( 2.2 ) ) * hdrScale;
+		if ( or( any( isnan( lin ) ), any( isinf( lin ) ) ) )
+			lin = (float3)( 0.0 );
+		fragColor.rgb = min( lin, (float3)( 32768.0 ) );
+	}
 }
 
 struct SPIRV_Cross_Input

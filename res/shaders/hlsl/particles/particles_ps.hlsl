@@ -187,6 +187,12 @@ cbuffer LooseUniforms : register(b31, space0)
 	// lane FXPARITY1: a Soft particle's fade near the surface behind it and near the eye (fo4_effectshader.frag cellFxFade)
 	float fxSoftDepth;		// game units
 	float fxDistScale;		// view units -> game units
+#else
+	// Wave 279L: Physical Light Units HDR scale (> 0 in Real-Time/Cell HDR pass: linearize after GreyscaleMap lookup)
+	float hdrScale;
+	// Wave 279M: Screen-space refraction/distortion for heat-haze / shockwave particles
+	bool doRefraction;
+	float refractionStrength;
 #endif
 };
 #ifdef WW_CELLLIGHTS
@@ -255,6 +261,9 @@ Texture2D<float4> textureUnits[10] : register(t46, space0); SamplerState _textur
 Texture2D<float4> NormalMap : register(t56, space0); SamplerState _NormalMap_sampler : register(s56, space0);
 Texture2D<float4> GreyscaleMap : register(t57, space0); SamplerState _GreyscaleMap_sampler : register(s57, space0);
 TextureCube<float4> CubeMap : register(t58, space0); SamplerState _CubeMap_sampler : register(s58, space0);
+#if !defined(WW_CELLLIGHTS)
+Texture2D<float4> RefractionSrc : register(t60, space0); SamplerState _RefractionSrc_sampler : register(s60, space0);
+#endif
 
 static float3 ViewDir;
 
@@ -406,6 +415,8 @@ void frag_main()
 			ca = pow( max( C.a, 0.0 ), 2.2 );	// lane SUNCELL1's vertex alpha, kept
 		float fade = cellOn ? pfxSoftFade() : 1.0;
 #else
+		if ( hdrScale > 0.0 )
+			ca = pow( max( C.a, 0.0 ), 2.2 );
 		float fade = 1.0;
 #endif
 		float4 bc = glowColor;
@@ -477,6 +488,37 @@ void frag_main()
 			fragColor = float4( lin, color.a );	// the imagespace's measure: the linear value, blended as drawn
 		else
 			fragColor = float4( cellIsLinear ? lin : cellIsOn ? cellImageSpace( sqrt( lin ) ) : pow( lin, (float3)( 1.0 / 2.2 ) ), color.a );
+		return;
+	}
+#else
+	if ( doRefraction ) {
+		float mask = clamp( color.a, 0.0, 1.0 );
+		if ( mask <= 0.001 )
+			discard;
+		float2 suv = ( gl_FragCoord.xy - float2( viewportDimensions.xy ) ) / float2( viewportDimensions.zw );
+		float2 distXY = hasNormalMap ? normal.xy : ( baseMap0.rg * 2.0 - 1.0 );
+		float rStrength = clamp( refractionStrength, 0.0, 1.0 ) * mask;
+		const float refractionMaxScreenFraction = 0.05;
+		float2 roffs = distXY * rStrength * refractionMaxScreenFraction
+			* float2( float( viewportDimensions.w ) / float( max( viewportDimensions.z, 1 ) ), 1.0 );
+		float3 bg = RefractionSrc.Sample( _RefractionSrc_sampler, clamp( suv + roffs, (float2)( 0.001 ), (float2)( 0.999 ) ) ).rgb;
+		fragColor = float4( bg, mask );
+		return;
+	}
+	if ( hdrScale > 0.0 ) {
+		// Wave 279L: Physical Light Units HDR law for direct particles (Todd's Treat Ptcl asm 00604/00903/00613):
+		// sRGB GreyscaleMap palette lookup ran above with raw sRGB C & glowColor; now linearize and scale by fxUnlitK.
+		if ( ( pfxGame & 1 ) == 0 )
+			color.a = baseMap.a * pow( max( C.a, 0.0 ), 2.2 );
+		float3 lin = pow( max( color.rgb, (float3)( 0.0 ) ), (float3)( 2.2 ) ) * hdrScale;
+		if ( ( pfxGame & 4 ) == 0 ) {
+			if ( or( or( any( isnan( lin ) ), any( isinf( lin ) ) ), isnan( color.a ) ) ) {
+				lin = (float3)( 0.0 );
+				color.a = 0.0;
+			}
+			lin = min( lin, (float3)( 32768.0 ) );
+		}
+		fragColor = float4( lin, color.a );
 		return;
 	}
 #endif

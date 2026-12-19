@@ -2221,7 +2221,7 @@ bool wwVkCellPaintNearGeometry( Scene * scene, bool opaquePass, bool blendedPass
 			emitDirectParticles( scene, p, C.globalUbo, why, hdrTarget, C.globals.cellFxUnlitK );
 		const Matrix4 viewMat = scene->view.toMatrix4();
 		for ( ProcLightningController * pl : fc.bolts )
-			emitDirectBolt( scene, pl, viewMat, C.globalUbo, why, hdrTarget );
+			emitDirectBolt( scene, pl, viewMat, C.globalUbo, why, hdrTarget, C.globals.cellFxUnlitK );
 		scene->pendingBolts.clear();
 	}
 
