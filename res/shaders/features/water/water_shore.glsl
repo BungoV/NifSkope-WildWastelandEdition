@@ -261,7 +261,7 @@ float wwShoreFoamWave( vec2 field, vec2 P, float t, float column, float colFoot,
 	dbg = vec3( hs / 64.0, amount, dep / 64.0 );
 	// the surf: breaking where the column is under H / gamma, crests running in as before
 	float db = hs / waterShoreK3.y;
-	float surf = 1.0 - smoothstep( 0.6 * db, 1.2 * db + dF, dep );
+	float surf = ( 1.0 - smoothstep( 0.6 * db, 1.2 * db + dF, dep ) ) * ( db / ( db + dF + 1e-4 ) );	// Wave 282E: a breaker band thinner than the pixel = fainter, not a 1 px white row (as the lap line)
 	float x = max( field.x - waterShoreK0.x, 0.0 );
 	float wave = 0.5 + 0.5 * cos( 6.2831853 * ( x / waterShoreK1.x + t / waterShoreK1.y ) );
 	surf *= mix( waterShoreK1.z, 1.0, wave );

@@ -1139,7 +1139,7 @@ float wwShoreFoamWave(float2 field, float2 P, float t, float column, float colFo
     dbg = float3(hs / 64.0f, amount, dep / 64.0f);
     // the surf: breaking where the column is under H / gamma, crests running in as before
     float db = hs / waterShoreK3.y;
-    float surf = 1.0f - smoothstep(0.60000002384185791015625f * db, (1.2000000476837158203125f * db) + dF, dep);
+    float surf = (1.0f - smoothstep(0.60000002384185791015625f * db, (1.2000000476837158203125f * db) + dF, dep)) * (db / ((db + dF) + 9.9999997473787516355514526367188e-05f));
     float x = max(field.x - waterShoreK0.x, 0.0f);
     float wave = 0.5f + (0.5f * cos(6.283185482025146484375f * ((x / waterShoreK1.x) + (t / waterShoreK1.y))));
     surf *= lerp(waterShoreK1.z, 1.0f, wave);
