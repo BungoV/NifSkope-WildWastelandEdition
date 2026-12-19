@@ -32179,11 +32179,7 @@ void NifSkope::restoreUi()
 				void sync() {
 					if ( !win || !view || !bar )
 						return;
-					// Wave 279H: Hide floating Qt::Tool viewport overlays whenever FusionSkope is not
-					// the active foreground application so they can never float on top of Explorer or
-					// other desktop windows.
-					const bool appActive = !qApp || qApp->applicationState() == Qt::ApplicationActive;
-					if ( !appActive || !win->isVisible() || win->isMinimized() || !view->isVisible() || view->width() < 60 || view->height() < 40 ) {
+					if ( !win->isVisible() || win->isMinimized() || !view->isVisible() || view->width() < 60 || view->height() < 40 ) {
 						if ( bar->isVisible() )
 							bar->hide();
 						if ( auto * vmOvl = qobject_cast<QWidget *>( win->property( "wwViewModeOverlay" ).value<QObject *>() ) ) {
@@ -32383,6 +32379,29 @@ void NifSkope::restoreUi()
 						vmOvl->setGeometry( vmTL.x(), vmTL.y(), vmW, vmH );
 						if ( !vmOvl->isVisible() )
 							vmOvl->show();
+#ifdef Q_OS_WIN
+						// Wave 279K: Keep both Qt::Tool overlays strictly owned by win and anchored
+						// immediately above win in Z-order (never HWND_TOP over Explorer or other apps,
+						// while staying visible when FusionSkope is unfocused on a second monitor).
+						if ( HWND wh = reinterpret_cast<HWND>( win->winId() ) ) {
+							HWND prevAboveWin = GetWindow( wh, GW_HWNDPREV );
+							auto anchorOvl = [&]( QWidget * ovl ) {
+								if ( !ovl || !ovl->isVisible() ) return;
+								HWND oh = reinterpret_cast<HWND>( ovl->winId() );
+								if ( !oh ) return;
+								if ( reinterpret_cast<HWND>( GetWindowLongPtrW( oh, GWLP_HWNDPARENT ) ) != wh )
+									SetWindowLongPtrW( oh, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>( wh ) );
+								// Skip if prevAboveWin is one of our own overlays
+								HWND insertAfter = prevAboveWin;
+								while ( insertAfter && ( insertAfter == oh || insertAfter == reinterpret_cast<HWND>( bar->winId() ) || insertAfter == reinterpret_cast<HWND>( vmOvl->winId() ) ) )
+									insertAfter = GetWindow( insertAfter, GW_HWNDPREV );
+								SetWindowPos( oh, insertAfter ? insertAfter : HWND_NOTOPMOST, 0, 0, 0, 0,
+									SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
+							};
+							anchorOvl( bar );
+							anchorOvl( vmOvl );
+						}
+#endif
 					}
 				}
 				bool eventFilter( QObject * obj, QEvent * ev ) override {
@@ -32412,8 +32431,6 @@ void NifSkope::restoreUi()
 					case QEvent::Show:
 					case QEvent::Hide:
 					case QEvent::WindowStateChange:
-					case QEvent::WindowActivate:
-					case QEvent::WindowDeactivate:
 					case QEvent::LayoutRequest:
 						sync();
 						break;
@@ -32434,11 +32451,6 @@ void NifSkope::restoreUi()
 				dViewport->installEventFilter( syncObj );
 				connect( dViewport, &QDockWidget::topLevelChanged, syncObj, [syncObj]( bool ) {
 					QTimer::singleShot( 0, syncObj, [syncObj]() { syncObj->sync(); } );
-				} );
-			}
-			if ( qApp ) {
-				connect( qApp, &QGuiApplication::applicationStateChanged, syncObj, [syncObj]( Qt::ApplicationState ) {
-					syncObj->sync();
 				} );
 			}
 			QTimer::singleShot( 0, syncObj, [syncObj]() { syncObj->sync(); } );
