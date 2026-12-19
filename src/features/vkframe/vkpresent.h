@@ -1230,8 +1230,11 @@ inline constexpr FxField kT_cloudfront[] = {
 	{ "cvFront", 24, 1, 1, 1, 0 }, { "cvSceneZ", 32, 4, 1, 0, 0 }, { "cvProj", 48, 4, 1, 0, 0 },
 	{ "cvLtOn", 64, 1, 1, 1, 0 }, { "cvLtSrc", 80, 4, 1, 0, 0 }, { "cvLtPrm", 96, 4, 1, 0, 0 },
 	{ "cvLtCol", 112, 3, 1, 0, 0 }, { "cvCam", 128, 3, 1, 0, 3 }, { "cvCamKm", 176, 3, 1, 0, 0 },
+	// Wave 280B: the high ice sheet (Fusion Shaders CirrusSheet.hlsli), the sky backdrop pass only
+	{ "cvCi0", 192, 4, 1, 0, 0 }, { "cvCi1", 208, 4, 1, 0, 0 }, { "cvCi2", 224, 4, 1, 0, 0 },
+	{ "cvCiE", 240, 4, 1, 0, 0 }, { "cvCiL", 256, 4, 1, 0, 0 }, { "cvCiTz", 272, 4, 1, 0, 0 },
 };
-inline constexpr int kT_cloudfrontBytes = 192;
+inline constexpr int kT_cloudfrontBytes = 288;
 inline constexpr int kT_cloudfrontFrontAt = 24;
 inline constexpr int kT_cloudfrontFlashAt = 64;  // cvLtOn: a flash frame stays GL's (cloudfrontview's flash job)  //!< cvFront (the pass runs mode 2 only)
 struct CloudFrontRun

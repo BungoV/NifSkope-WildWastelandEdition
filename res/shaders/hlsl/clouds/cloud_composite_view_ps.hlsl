@@ -40,6 +40,19 @@ cbuffer LooseUniforms : register(b31, space0)
 	float3 cvLtCol;	// the flash's light: colour x level x power x w / (4 pi) / (4 pi D) x the Low band's tint
 	row_major float3x3 cvCam;	// world columns: right, up, back (cloud_march.frag)
 	float3 cvCamKm;	// world x, y km, height km
+	/* Wave 280B, the Fusion Shaders high ice sheet (CirrusSheet.hlsli / CirrusModel.h), the backdrop pass only:
+	 * cvCi0 cover (0 = none), type (0 cirrocumulus, 0.5 cirrus, 1 cirrostratus), the sheet's altitude (m), on;
+	 * cvCi1 the high wind's direction xy, its along-wind offset and the slower field's (m, wrapped at 96 km);
+	 * cvCi2 toward the key light (world), w the pixel's angle (rad); cvCiE the key's irradiance at the sheet (scene units)
+	 * (w the air's zenith optical depth between the camera and the sheet, scatterers only); cvCiL the sky and ground light
+	 * on the sheet, 0.5 (L_up + L_ground), w the air's zenith optical depth beyond the sheet;
+	 * cvCiTz the air's transmittance straight up from the camera to the sheet. */
+	float4 cvCi0;
+	float4 cvCi1;
+	float4 cvCi2;
+	float4 cvCiE;
+	float4 cvCiL;
+	float4 cvCiTz;
 };
 
 Texture2D<float4> cvHistDepth : register(t1, space0); SamplerState _cvHistDepth_sampler : register(s1, space0);
@@ -154,6 +167,166 @@ float3 cvLtLight( float2 uv, float a )
 	return a * cvLtCol * cvLtField( p, d );
 }
 
+// ---- Wave 280B: the high ice sheet (Fusion Shaders CirrusSheet.hlsli), its textures as periodic value noise ----
+static const float kCiR = 6360000.0;
+static const float3 kCiHaloDeg = float3( 21.69, 21.87, 22.14 );
+static const float kCiGForward = 0.95, kCiGBody = 0.6, kCiForwardShare = 0.5;
+static const float kCiHaloInnerDeg = 0.3, kCiHaloOuterDeg = 2.0;
+
+float ciHash( int2 i )
+{
+	uint h = uint( i.x ) * 73856093u ^ uint( i.y ) * 19349663u;
+	h ^= h >> 13;
+	h *= 0x5bd1e995u;
+	h ^= h >> 15;
+	return float( h & 0xffffu ) / 65535.0;
+}
+
+// value noise whose lattice wraps every px cells along x (the along-wind offsets wrap at 96 km: no jump)
+float ciNoise( float2 p, int px )
+{
+	float2 i = floor( p );
+	float2 f = p - i;
+	float2 u = f * f * ( 3.0 - 2.0 * f );
+	int2 a = int2( i );
+	int x0 = ( ( a.x % px ) + px ) % px;
+	int x1 = ( x0 + 1 ) % px;
+	float n00 = ciHash( int2( x0, a.y ) ), n10 = ciHash( int2( x1, a.y ) );
+	float n01 = ciHash( int2( x0, a.y + 1 ) ), n11 = ciHash( int2( x1, a.y + 1 ) );
+	return lerp( lerp( n00, n10, u.x ), lerp( n01, n11, u.x ), u.y );
+}
+
+// an fbm stretched to the full 0..1 range of a noise texture's channel (around 0.5)
+float ciField( float2 p, int px, int oct )
+{
+	float s = 0.0, a = 0.5, w = 0.0;
+	for ( int k = 0; k < oct; k++ ) {
+		s += a * ciNoise( p, px );
+		w += a;
+		p *= 2.0;
+		px *= 2;
+		a *= 0.5;
+	}
+	return saturate( 0.5 + ( s / w - 0.5 ) * 2.2 );
+}
+
+float3 ciWeights( float t )
+{
+	float cc = saturate( 1.0 - 2.0 * t ), cs = saturate( 2.0 * t - 1.0 );
+	return float3( cc, 1.0 - cc - cs, cs );
+}
+
+float ciHG( float g, float c )
+{
+	float d = max( 1.0 + g * g - 2.0 * g * c, 1e-6 );
+	return ( 1.0 - g * g ) / ( 12.5663706 * d * sqrt( d ) );
+}
+
+float3 ciHaloLobe( float thetaDeg )
+{
+	float3 x = thetaDeg - kCiHaloDeg;
+	float3 inner = exp( -( x / kCiHaloInnerDeg ) * ( x / kCiHaloInnerDeg ) );
+	float3 outer = exp( -x / kCiHaloOuterDeg );
+	float3 f = lerp( inner, outer, step( (float3)( 0.0 ), x ) );	// x < 0 inside the ring
+	float3 norm = 6.2831853 * sin( kCiHaloDeg * 0.01745329 ) * ( kCiHaloInnerDeg * 0.886226925 + kCiHaloOuterDeg ) * 0.01745329;
+	return f / norm;
+}
+
+float3 ciPhase( float cosT, float halo )
+{
+	float th = degrees( acos( clamp( cosT, -1.0, 1.0 ) ) );
+	float sm = kCiForwardShare * ciHG( kCiGForward, cosT ) + ( 1.0 - kCiForwardShare ) * ciHG( kCiGBody, cosT );
+	return ( 1.0 - halo ) * sm + halo * ciHaloLobe( th );
+}
+
+float ciFade( float n, float feature, float fp ) { return lerp( 0.5, n, saturate( 1.5 - fp / feature ) ); }
+
+// CirrusSheet.hlsli CiTau: the sheet's optical depth straight through it at world xy (m); fp the footprint (m)
+float ciTau( float2 xy, float fp )
+{
+	float2 wd = cvCi1.xy;
+	float u0 = dot( xy, wd ), v = dot( xy, float2( -wd.y, wd.x ) );
+	float u = u0 + cvCi1.z, us = u0 + cvCi1.w;
+	float cover = cvCi0.x;
+	float3 w = ciWeights( cvCi0.y );
+	// where the sheet lies: patches tens of km across, on the slower field so they evolve
+	float patch = ciField( float2( us / 24000.0, v / 24000.0 ), 4, 2 );
+	// hooks and bends: the strands' cross-wind position warped along their length
+	float2 dw = float2( ciField( float2( u / 6000.0, v / 3000.0 ), 16, 2 ),
+		ciField( float2( u / 6000.0, v / 3000.0 + 517.3 ), 16, 2 ) ) - 0.5;
+	float vb = v + 2600.0 * dw.x + 1200.0 * dw.y;
+	// cirrus: long strands (along 24..3 km, across 1.5 km..190 m) and fine fibres over them
+	float strands = ciFade( ciField( float2( us / 24000.0, vb / 1500.0 ), 4, 4 ), 250.0, fp );
+	float fibres = ciFade( ciField( float2( u / 6000.0, vb / 375.0 + 211.9 ), 16, 3 ), 60.0, fp );
+	float fib = 0.65 * strands + 0.35 * fibres;
+	float lift = 0.9 * ( patch - 0.5 );
+	float tau = 0.0;
+	[branch] if ( w.y > 0.0 ) {
+		float d = saturate( ( fib + lift - ( 1.0 - cover ) ) / 0.2 );
+		tau += w.y * 0.45 * d * d * ( 3.0 - 2.0 * d );
+	}
+	// cirrocumulus: puffs ~600 m in rows across the wind (1.2 km apart)
+	[branch] if ( w.x > 0.0 ) {
+		float rows = 0.5 + 0.5 * cos( 6.2831853 * ( u + 500.0 * dw.x ) / 1200.0 );
+		float puffs = ciField( float2( u / 600.0, vb / 600.0 + 733.1 ), 160, 2 );
+		float cc = ciFade( puffs * ( 0.35 + 0.65 * rows ), 300.0, fp );
+		float d = saturate( ( cc + lift - ( 1.0 - cover ) ) / 0.15 );
+		tau += w.x * 0.30 * d * d * ( 3.0 - 2.0 * d );
+	}
+	// cirrostratus: a nearly even veil with a faint grain of the strands
+	[branch] if ( w.z > 0.0 ) {
+		float veil = 0.72 + 0.28 * strands;
+		float d = saturate( ( veil + 0.7 * lift - ( 1.0 - cover ) ) / 0.35 );
+		tau += w.z * 0.3 * d;
+	}
+	return tau;
+}
+
+/* CirrusSheet.hlsli CiSheet: the sheet along the world direction d; S light toward the camera (the air between applied),
+ * A its opacity over the sky behind it: (1 - T) x the share of the sky's light from beyond the sheet along this ray, so
+ * the in-scatter between the camera and the sheet (already in the sky this pass blends over) is kept, not greyed */
+bool ciSheet( float3 d, out float3 S, out float A )
+{
+	S = (float3)( 0.0 );
+	A = 0.0;
+	float T = 1.0;
+	float h0 = max( cvCamKm.z * 1000.0, 1.0 ), alt = cvCi0.z;
+	float b = ( kCiR + h0 ) * d.z;
+	float c = ( h0 - alt ) * ( 2.0 * kCiR + h0 + alt );
+	if ( c >= 0.0 )
+		return false;	// at or above the sheet
+	float muH = -sqrt( h0 * ( 2.0 * kCiR + h0 ) ) / ( kCiR + h0 );
+	if ( d.z < muH )
+		return false;	// the ground first
+	float s = sqrt( b * b - c );
+	float t = b > 0.0 ? -c / ( b + s ) : s - b;
+	float3 p = d * t;
+	float3 up = normalize( float3( p.xy, kCiR + h0 + p.z ) );
+	float muV = max( dot( d, up ), 0.0 );
+	float fp = t * cvCi2.w / max( muV, 0.03 );
+	float tauV = ciTau( cvCamKm.xy * 1000.0 + p.xy, fp );
+	if ( tauV <= 1e-4 )
+		return false;
+	T = exp( -tauV / max( muV, 0.06 ) );
+	float halo = dot( ciWeights( cvCi0.y ), float3( 0.0, 0.015, 0.05 ) );
+	float ms = 0.6 * min( tauV, 2.0 ) / 12.5663706;	// the veil's diffuse light, per unit irradiance
+	float mus = dot( up, cvCi2.xyz );
+	float3 src = cvCiE.rgb * ( ciPhase( dot( d, cvCi2.xyz ), halo ) * exp( -0.5 * tauV / max( abs( mus ), 0.05 ) ) + ms );
+	src += cvCiL.rgb;	// sky light from above, the lit air and ground below
+	// the air between the camera and the sheet: the zenith transmittance over the slant path's airmass
+	float3 tair = pow( max( cvCiTz.rgb, (float3)( 1e-6 ) ), (float3)( t / max( alt - h0, 1.0 ) ) );
+	S = max( src, (float3)( 0.0 ) ) * ( 1.0 - T ) * tair;
+	/* the sky behind: only the share of its light from beyond the sheet is hidden, the air in front stays in the sky this
+	 * pass blends over. Single scattering of an even source along the ray: the slant optical depth in front tf (zenith
+	 * cvCiE.w x the airmass to the sheet) and beyond tb (zenith cvCiL.w over the ray's cosine at the sheet): the share is
+	 * e^-tf (1 - e^-tb) / (1 - e^-(tf + tb)), ~0.3 at the zenith, ~0.02 along the horizon (the far light is dimmed) */
+	float tf = cvCiE.w * t / max( alt - h0, 1.0 );
+	float tb = cvCiL.w / max( muV, 0.05 );
+	float share = exp( -tf ) * ( 1.0 - exp( -tb ) ) / max( 1.0 - exp( -( tf + tb ) ), 1e-5 );
+	A = ( 1.0 - T ) * saturate( share );
+	return true;
+}
+
 void frag_main()
 {
 	float2 uv = ( gl_FragCoord.xy - cvRect.xy ) * cvRect.zw;
@@ -198,6 +371,17 @@ void frag_main()
 		float hFade = smoothstep( 0.0, 0.045, dRay.z );
 		h.rgb *= hFade;
 		a *= hFade;
+		/* Wave 280B: the high ice sheet behind the volume (Fusion Shaders VolumetricCloudsCompositePS.hlsl: cl.rgb +=
+		 * T_vol x S_sheet), in the sky backdrop pass only (no scene depth: the sheet is behind anything drawn) */
+		if ( cvCi0.w > 0.5 && cvSceneZ.w < 0.5 && cvFront == 2 ) {
+			float3 Sc;
+			float Ac;
+			if ( ciSheet( dRay, Sc, Ac ) ) {
+				float Tv = 1.0 - a;
+				h.rgb += Tv * Sc;
+				a = 1.0 - Tv * ( 1.0 - Ac );
+			}
+		}
 	}
 	if ( a <= 1e-4 )
 		discard;

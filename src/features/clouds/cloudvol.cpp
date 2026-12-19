@@ -232,6 +232,7 @@ struct CvGpu
 	float frontProj[4] = {}, frontExposure = 1.0f;
 	int frontVt = 0;
 	bool redo = false;	// lane CLOUD2C: this frame's march had no depth of this frame: run it again after the scene
+	float ci[24] = {};	// Wave 280B: the high ice sheet's cvCi0..cvCiTz for the backdrop pass (ci[3] = on)
 };
 
 QHash<Renderer *, CvGpu> & gpus()
@@ -1661,6 +1662,7 @@ struct CvFrontFields
 {
 	const WwVkPresent::FxField *rect, *exposure, *vt, *front, *sceneZ, *proj;
 	const WwVkPresent::FxField *ltOn, *ltSrc, *ltPrm, *ltCol, *cam, *camKm;
+	const WwVkPresent::FxField *ci[6];	// Wave 280B: cvCi0, cvCi1, cvCi2, cvCiE, cvCiL, cvCiTz
 
 	static const CvFrontFields & get()
 	{
@@ -1670,7 +1672,8 @@ struct CvFrontFields
 			};
 			return CvFrontFields {
 				F( "cvRect" ), F( "sceneExposure" ), F( "viewTransform" ), F( "cvFront" ), F( "cvSceneZ" ), F( "cvProj" ),
-				F( "cvLtOn" ), F( "cvLtSrc" ), F( "cvLtPrm" ), F( "cvLtCol" ), F( "cvCam" ), F( "cvCamKm" )
+				F( "cvLtOn" ), F( "cvLtSrc" ), F( "cvLtPrm" ), F( "cvLtCol" ), F( "cvCam" ), F( "cvCamKm" ),
+				{ F( "cvCi0" ), F( "cvCi1" ), F( "cvCi2" ), F( "cvCiE" ), F( "cvCiL" ), F( "cvCiTz" ) }
 			};
 		}();
 		return f;
@@ -1832,6 +1835,79 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	return WwVkPresent::cloudRun( t, why );
 }
 
+/* Wave 280B: the Fusion Shaders high ice sheet (CirrusModel.h ClassCirrus / Resolve / WindOf, CirrusSheet.hlsli's light)
+ * for the composite's backdrop pass: one sheet at 9 km (or 500 m over the High band's top), a Pleasant weather's cover
+ * 0.30 (cirrus-leaning type 0.45) x the default amount 0.6, dropped under a closing main deck (smooth 0.93..0.98); Rainy,
+ * Snow and Cloudy weathers have none (Fusion's ahead-of-the-front cover needs the previous weather: not ported). The high
+ * wind turned 30 degrees from the deck's and 2.5x faster, its offsets wrapped at 96 km; the slower field drifts 15 % less.
+ * WW_CLOUDVOL_RED=nocirrus: no sheet. */
+void cirrusOf( CvGpu & g, const WwAtmoFrame & f, const float keyW[3], float keyK, const float amb[3], const Bands & b,
+	double secs, const float camKm[3], float p11, int viewH )
+{
+	std::fill( std::begin( g.ci ), std::end( g.ci ), 0.0f );
+	if ( red( "nocirrus" ) )
+		return;
+	unsigned flags = 0, thunder = 0;
+	int sounds = 0, precip = 0;
+	wwLookdevWeatherClass( flags, thunder, &sounds, &precip );
+	constexpr unsigned kPleasant = 1, kRainy = 4, kSnow = 8;	// cloudmath.h kWx*
+	const bool clear = ( flags & kPleasant ) && !( flags & ( kRainy | kSnow ) ) && sounds <= 0;
+	if ( !clear )
+		return;
+	float mainCover = 0.0f;
+	for ( int i = 0; i < 3; i++ )
+		mainCover = std::max( mainCover, b.coverage[i] );
+	const auto smooth = []( float e0, float e1, float x ) {
+		const float t = std::clamp( ( x - e0 ) / ( e1 - e0 ), 0.0f, 1.0f );
+		return t * t * ( 3.0f - 2.0f * t );
+	};
+	const float cover = std::clamp( 0.30f * 0.6f, 0.0f, 1.0f ) * ( 1.0f - smooth( 0.93f, 0.98f, mainCover ) );
+	if ( cover <= 1e-3f )
+		return;
+	const float altM = std::clamp( std::max( 9000.0f, b.topKm[2] * 1000.0f + 500.0f ), 6500.0f, 13000.0f );
+	const float altKm = altM * 0.001f, h0Km = std::max( camKm[2], 0.0f );
+	if ( h0Km >= altKm )
+		return;
+	// the high wind (CirrusModel.h WindOf): the deck's run along +x (the march's windKm.x), turned and scaled
+	const double run = double( V::windKm( secs ) ) * 1000.0 * 2.5;
+	const auto wrap = []( double v ) { return float( v - std::floor( v / 96000.0 ) * 96000.0 ); };
+	const float turn = 30.0f * 3.14159265f / 180.0f;
+	// the key at the sheet: the transmittance from the sheet toward it x the key's level (the march's atTrans x cvKeyK)
+	float tk[3], tg[3], tc[3], ta[3], sc[3], sa[3];
+	WwAtmoMath::cpuTrans( altKm, keyW[2], f.haze, false, tk );
+	WwAtmoMath::cpuTrans( 0.0f, keyW[2], f.haze, false, tg );
+	WwAtmoMath::cpuTrans( h0Km, 1.0f, f.haze, false, tc );
+	WwAtmoMath::cpuTrans( altKm, 1.0f, f.haze, false, ta );
+	/* the share of the sky's light that comes from beyond the sheet (the scatterers' optical depth above it over the
+	 * camera's; no ozone: it absorbs, it does not scatter): the sheet hides only that share of the sky this pass blends
+	 * over. Fusion puts the air in front back with its aerial-perspective LUT; the composite has none, and (1 - T) x the
+	 * air's transmittance greyed the sky behind the sheet (~70 % of the zenith's light is below 9 km). */
+	WwAtmoMath::cpuTrans( h0Km, 1.0f, f.haze, true, sc );
+	WwAtmoMath::cpuTrans( altKm, 1.0f, f.haze, true, sa );
+	float tauB = 0.0f, tauF = 0.0f;	// the scatterers' zenith optical depth beyond the sheet and between it and the camera
+	for ( int c = 0; c < 3; c++ ) {
+		const float b = -std::log( std::max( sa[c], 1e-6f ) ), all = -std::log( std::max( sc[c], 1e-6f ) );
+		tauB += b / 3.0f;
+		tauF += std::max( all - b, 0.0f ) / 3.0f;
+	}
+	float E[3], L[3], Tz[3];
+	for ( int c = 0; c < 3; c++ ) {
+		E[c] = tk[c] * keyK;
+		// the sky's light from above and the lit ground's (albedo 0.2) from below: 0.5 (L_up + L_ground)
+		const float ground = 0.2f * ( tg[c] * keyK * std::max( keyW[2], 0.0f ) / 3.14159265f + amb[c] );
+		L[c] = 0.5f * ( amb[c] + ground );
+		Tz[c] = std::clamp( tc[c] / std::max( ta[c], 1e-6f ), 0.0f, 1.0f );
+	}
+	const float pixRad = 2.0f * std::atan( 1.0f / std::max( p11, 1e-4f ) ) / float( std::max( viewH, 1 ) );
+	float * o = g.ci;
+	o[0] = cover; o[1] = 0.45f; o[2] = altM; o[3] = 1.0f;
+	o[4] = std::cos( turn ); o[5] = std::sin( turn ); o[6] = wrap( run ); o[7] = wrap( run * 0.85 );
+	o[8] = keyW[0]; o[9] = keyW[1]; o[10] = keyW[2]; o[11] = pixRad;
+	o[12] = E[0]; o[13] = E[1]; o[14] = E[2]; o[15] = tauF;
+	o[16] = L[0]; o[17] = L[1]; o[18] = L[2]; o[19] = tauB;
+	o[20] = Tz[0]; o[21] = Tz[1]; o[22] = Tz[2];
+}
+
 bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const float km[3], std::uintptr_t sceneDepthKey, int w, int h, int samples )
 {
 	if ( !g.hist[g.frontHist].shared || w <= 0 || h <= 0 )
@@ -1871,6 +1947,10 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 		fp.f4( ff.ltSrc, lt.f.src[0], lt.f.src[1], lt.f.src[2], lt.f.invDelta );
 		fp.f4( ff.ltPrm, lt.f.r0sq, lt.f.mirLo, lt.f.mirHi, lt.f.flux );
 		fp.f3( ff.ltCol, lt.col[0], lt.col[1], lt.col[2] );
+	}
+	if ( sceneDepthKey == 0 && g.ci[3] > 0.5f ) {	// Wave 280B: the high ice sheet, the backdrop pass only
+		for ( int i = 0; i < 6; i++ )
+			fp.f4( ff.ci[i], g.ci[4 * i], g.ci[4 * i + 1], g.ci[4 * i + 2], g.ci[4 * i + 3] );
 	}
 	std::string why;
 	const bool ok = WwVkPresent::cloudFrontRun( t, why );
@@ -2337,8 +2417,10 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 			std::copy( cam.km, cam.km + 3, g.prevKm );
 			int tw = 0, th = 0;
 			WwVkPresent::toneFrameSize( tw, th );
-			if ( tw > 0 && th > 0 )
+			if ( tw > 0 && th > 0 ) {
+				cirrusOf( g, f, keyW, keyK, amb, b, view.cloudSeconds, cam.km, cam.proj[1], th );
 				frontNative( g, lt, g.prevCam, g.prevKm, 0, tw, th, 1 );
+			}
 		} else {
 			g.redo = false;
 			g.histOk = false;
