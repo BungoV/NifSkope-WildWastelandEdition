@@ -8,7 +8,7 @@
 	TEMPLATE = app
 }
 
-TARGET   = NifSkope
+TARGET   = FusionSkope
 
 macx: {
 	QMAKE_CC = clang

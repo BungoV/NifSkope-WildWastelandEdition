@@ -32179,7 +32179,11 @@ void NifSkope::restoreUi()
 				void sync() {
 					if ( !win || !view || !bar )
 						return;
-					if ( !win->isVisible() || win->isMinimized() || !view->isVisible() || view->width() < 60 || view->height() < 40 ) {
+					// Wave 279H: Hide floating Qt::Tool viewport overlays whenever FusionSkope is not
+					// the active foreground application so they can never float on top of Explorer or
+					// other desktop windows.
+					const bool appActive = !qApp || qApp->applicationState() == Qt::ApplicationActive;
+					if ( !appActive || !win->isVisible() || win->isMinimized() || !view->isVisible() || view->width() < 60 || view->height() < 40 ) {
 						if ( bar->isVisible() )
 							bar->hide();
 						if ( auto * vmOvl = qobject_cast<QWidget *>( win->property( "wwViewModeOverlay" ).value<QObject *>() ) ) {
@@ -32408,6 +32412,8 @@ void NifSkope::restoreUi()
 					case QEvent::Show:
 					case QEvent::Hide:
 					case QEvent::WindowStateChange:
+					case QEvent::WindowActivate:
+					case QEvent::WindowDeactivate:
 					case QEvent::LayoutRequest:
 						sync();
 						break;
@@ -32428,6 +32434,11 @@ void NifSkope::restoreUi()
 				dViewport->installEventFilter( syncObj );
 				connect( dViewport, &QDockWidget::topLevelChanged, syncObj, [syncObj]( bool ) {
 					QTimer::singleShot( 0, syncObj, [syncObj]() { syncObj->sync(); } );
+				} );
+			}
+			if ( qApp ) {
+				connect( qApp, &QGuiApplication::applicationStateChanged, syncObj, [syncObj]( Qt::ApplicationState ) {
+					syncObj->sync();
 				} );
 			}
 			QTimer::singleShot( 0, syncObj, [syncObj]() { syncObj->sync(); } );

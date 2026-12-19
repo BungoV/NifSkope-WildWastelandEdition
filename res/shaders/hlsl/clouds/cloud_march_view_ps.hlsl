@@ -494,8 +494,14 @@ void frag_main()
         if (z_1 > 1e-6f)
         {
             float3 v = float3((ndc.x + cvProj.z) / cvProj.x, (ndc.y + cvProj.w) / cvProj.y, -1.0f);
-            tScene = ((length(v) * cvSceneZ.y) / max(z_1 + cvSceneZ.x, 1e-7f)) * cvSceneZ.z;
-            t1 = min(t1, tScene);
+            float tHit = ((length(v) * cvSceneZ.y) / max(z_1 + cvSceneZ.x, 1e-7f)) * cvSceneZ.z;
+            // Wave 279G: Never clip sky cloud history against foreground objects closer than the
+            // cloud shell; keeps temporal history intact behind silhouettes during camera orbit.
+            if (tHit > max(t0, 0.5f))
+            {
+                tScene = tHit;
+                t1 = min(t1, tScene);
+            }
         }
     }
     float3 L = 0.0f.xxx;
