@@ -188,6 +188,9 @@ def handle(msg):
 
 
 def main():
+    # JSON-RPC is UTF-8 on the wire; Windows would read and write the ANSI codepage (a non-ASCII path breaks)
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     for line in sys.stdin:
         line = line.strip()
         if not line:
