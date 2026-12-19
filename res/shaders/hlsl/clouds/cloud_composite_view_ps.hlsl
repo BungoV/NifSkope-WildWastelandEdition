@@ -327,40 +327,130 @@ bool ciSheet( float3 d, out float3 S, out float A )
 	return true;
 }
 
+/* Wave 280C, the Fusion Shaders composite's VcTap / VcCompatible: the history texel q was marched to the scene distance
+ * at its centre (cloud_march: cvScene at (q + 0.5) / size), so a texel whose scene distance differs from this pixel's d
+ * (|a - b| >= 0.1 min(a, b) + 20 m) holds another surface's clouds (the sky's behind a twig, or a wall's few metres) */
+bool cvTapOk( int2 q, int2 hs, float d, out float4 c, out float e )
+{
+	q = clamp( q, (int2)( 0 ), hs - 1 );
+	c = cvHist.Load( int3( q, 0 ) );
+	float2 quv = ( float2( q ) + 0.5 ) / float2( hs );
+	float z = cvScene.SampleLevel( _cvScene_sampler, quv, 0 ).r;
+	float2 ndc = quv * 2.0 - 1.0;
+	float3 v = float3( ( ndc.x + cvProj.z ) / cvProj.x, ( ndc.y + cvProj.w ) / cvProj.y, -1.0 );
+	float ts = z <= 1e-6 ? 1e9 : length( v ) * cvSceneZ.y / max( z + cvSceneZ.x, 1e-7 ) * cvSceneZ.z;
+	e = abs( ts - d );
+	return e < 0.1 * min( ts, d ) + 0.02;
+}
+
+// VcBilinearTap: a bilinear of the history at hpos (texels) that drops depth-incompatible texels; returns the weight
+float cvBilinearOk( float2 hpos, int2 hs, float d, out float4 S )
+{
+	int2 h0 = int2( floor( hpos ) );
+	float2 f = hpos - float2( h0 );
+	S = (float4)( 0.0 );
+	float w = 0.0;
+	[unroll] for ( int b = 0; b < 2; b++ ) {
+		[unroll] for ( int a = 0; a < 2; a++ ) {
+			float4 c;
+			float e;
+			if ( cvTapOk( h0 + int2( a, b ), hs, d, c, e ) ) {
+				float wt = ( a == 0 ? 1.0 - f.x : f.x ) * ( b == 0 ? 1.0 - f.y : f.y ) + 1e-5;
+				S += c * wt;
+				w += wt;
+			}
+		}
+	}
+	return w;
+}
+
 void frag_main()
 {
 	float2 uv = ( gl_FragCoord.xy - cvRect.xy ) * cvRect.zw;
-	if ( cvFront >= 1 && cvSceneZ.w > 0.5 ) {
+	const bool overScene = cvFront >= 1 && cvSceneZ.w > 0.5;
+	float tScene = 1e9;
+	if ( overScene ) {
 		float z = cvScene.Sample( _cvScene_sampler, uv ).r;
 		if ( z <= 1e-6 )
 			discard;
 		float2 ndc = uv * 2.0 - 1.0;
 		float3 v = float3( ( ndc.x + cvProj.z ) / cvProj.x, ( ndc.y + cvProj.w ) / cvProj.y, -1.0 );
-		float tScene = length( v ) * cvSceneZ.y / max( z + cvSceneZ.x, 1e-7 ) * cvSceneZ.z;
+		tScene = length( v ) * cvSceneZ.y / max( z + cvSceneZ.x, 1e-7 ) * cvSceneZ.z;
 		int2 hs = textureSize( cvHistDepth, 0 );
 		float dm = cvHistDepth.Load( int3(clamp( int2( uv * float2( hs ) ), (int2)( 0 ), hs - 1 ), 0) ).r;
-		if ( cvSceneZ.w > 0.5 && dm >= tScene )
+		if ( dm >= tScene )
 			discard;
+	}
+	int2 hsz = textureSize( cvHist, 0 );
+	float4 h = (float4)( 0.0 );
+	bool f3 = true;
+	const bool tapDepth = overScene && cvSceneZ.w < 1.5;	// w 2: the red control, the taps as before 280C
+	/* Wave 280C, Fusion's steps 2-3 over the scene: the 2 x 2 around the pixel, each texel weighted by its depth match
+	 * exp(-e / (0.05 d + 1 m)); a geometry pixel with any incompatible texel is on a depth edge and takes the nearest-depth
+	 * texel as it is (no smoothing across the silhouette: no sky clouds bled onto a near rock's rim) */
+	if ( tapDepth ) {
+		float2 hpos = uv * float2( hsz ) - 0.5;
+		int2 h0 = int2( floor( hpos ) );
+		float2 f = hpos - float2( h0 );
+		float4 S = (float4)( 0.0 ), nearC = float4( 0.0, 0.0, 0.0, 1.0 );
+		float w = 0.0, nearE = 1e30;
+		bool edge = false;
+		[unroll] for ( int b = 0; b < 2; b++ ) {
+			[unroll] for ( int a = 0; a < 2; a++ ) {
+				float4 c;
+				float e;
+				bool ok = cvTapOk( h0 + int2( a, b ), hsz, tScene, c, e );
+				if ( e < nearE ) {
+					nearE = e;
+					nearC = c;
+				}
+				if ( ok ) {
+					float wt = ( a == 0 ? 1.0 - f.x : f.x ) * ( b == 0 ? 1.0 - f.y : f.y ) * exp( -e / ( 0.05 * tScene + 0.001 ) ) + 1e-4;
+					S += c * wt;
+					w += wt;
+				} else {
+					edge = true;
+				}
+			}
+		}
+		if ( edge || w <= 1e-4 ) {
+			h = nearC;
+			f3 = false;
+		} else {
+			h = S / w;
+		}
 	}
 	/* Wave 280A, the Fusion Shaders composite's step 4 (VolumetricCloudsCompositePS.hlsl F3): the history is a quarter
 	 * (High) or half (Ultra) of the frame, and one bilinear read of it showed its texel grid as facets on every cloud
 	 * edge. Four bilinear reads on a cross turned per pixel (interleaved gradient noise in place of Fusion's blue noise
-	 * tile), radius lerp(1.25, 0.5, D / 8 km) history texels: near clouds smooth, far edges kept sharp. */
-	float4 h;
-	{
-		int2 hsz = textureSize( cvHist, 0 );
+	 * tile), radius lerp(1.25, 0.5, D / 8 km) history texels: near clouds smooth, far edges kept sharp. Over the scene
+	 * (280C) each read keeps only its depth-compatible texels, and a read with none is left out. */
+	if ( f3 ) {
 		float2 inv = 1.0 / float2( hsz );
 		float4 qd = cvHistDepth.GatherRed( _cvHistDepth_sampler, uv );
 		float dk = min( min( qd.x, qd.y ), min( qd.z, qd.w ) );	// km; 1e4 where no cloud
 		float radius = lerp( 1.25, 0.5, saturate( dk / 8.0 ) );
 		float ign = frac( 52.9829189 * frac( dot( gl_FragCoord.xy, float2( 0.06711056, 0.00583715 ) ) ) );
 		float ang = ign * 1.5707963;
-		h = (float4)( 0.0 );
+		float4 S4 = (float4)( 0.0 );
+		float n4 = 0.0;
 		[unroll] for ( int k = 0; k < 4; k++ ) {
 			float t = ang + float( k ) * 1.5707963;
-			h += cvHist.SampleLevel( _cvHist_sampler, uv + radius * float2( cos( t ), sin( t ) ) * inv, 0 );
+			float2 o = radius * float2( cos( t ), sin( t ) );
+			if ( tapDepth ) {
+				float4 c;
+				float wt = cvBilinearOk( uv * float2( hsz ) - 0.5 + o, hsz, tScene, c );
+				if ( wt > 1e-4 ) {
+					S4 += c / wt;
+					n4 += 1.0;
+				}
+			} else {
+				S4 += cvHist.SampleLevel( _cvHist_sampler, uv + o * inv, 0 );
+				n4 += 1.0;
+			}
 		}
-		h *= 0.25;
+		if ( n4 > 0.0 )
+			h = S4 / n4;
 	}
 	float a = clamp( 1.0 - h.a, 0.0, 1.0 );
 	// Wave 279E: Smoothly fade volumetric clouds into the horizon near d.z = 0 so they never

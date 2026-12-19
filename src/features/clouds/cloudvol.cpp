@@ -1938,7 +1938,8 @@ bool frontNative( CvGpu & g, const CvLightning & lt, const float cam[9], const f
 	fp.f1( ff.exposure, g.frontExposure );
 	fp.i1( ff.vt, g.frontVt );
 	fp.i1( ff.front, 2 );
-	fp.f4( ff.sceneZ, g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
+	// Wave 280C: w 2 (WW_CLOUDVOL_RED=notapdepth) is the pass over the scene with the old taps (no depth compatibility)
+	fp.f4( ff.sceneZ, g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? ( red( "notapdepth" ) ? 2.0f : 1.0f ) : 0.0f );
 	fp.f4( ff.proj, g.frontProj[0], g.frontProj[1], g.frontProj[2], g.frontProj[3] );
 	fp.i1( ff.ltOn, lt.on ? 1 : 0 );
 	fp.m3( ff.cam, cam );
