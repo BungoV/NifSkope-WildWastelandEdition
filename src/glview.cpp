@@ -3323,6 +3323,14 @@ void GLView::updateAnimationState( bool checked )
 		else
 			animState &= ~opt;
 
+		if ( opt == AnimPlay && checked && scene && scene->timeMax() > scene->timeMin() ) {
+			const bool reverse = ( animSpeed * animDir < 0.0f );
+			if ( reverse ? ( time <= scene->timeMin() + 1e-4f ) : ( time >= scene->timeMax() - 1e-4f ) ) {
+				time = reverse ? scene->timeMax() : scene->timeMin();
+				emit sceneTimeChanged( time, scene->timeMin(), scene->timeMax() );
+			}
+		}
+
 		scene->animate = (animState & AnimEnabled);
 		lastTime = std::chrono::steady_clock::now();
 
@@ -4452,12 +4460,15 @@ void GLView::paintGL()
 			}
 			axis = ( scene->bounds().radius <= 0 ) ? 1024.0 * scale() : scene->bounds().radius;
 			if ( scene->timeMin() != scene->timeMax() ) {
-				if ( time < scene->timeMin() || time > scene->timeMax() )
+				if ( doCenter || time < scene->timeMin() || time > scene->timeMax() )
 					time = scene->timeMin();
 				emit sequencesUpdated();
 				announceSequenceCycle();
-			} else if ( scene->timeMax() == 0 ) {
-				emit sequencesDisabled( true );
+			} else {
+				time = scene->timeMin();
+				emit sequencesUpdated();
+				if ( scene->timeMax() == 0 )
+					emit sequencesDisabled( true );
 			}
 			emit sceneTimeChanged( time, scene->timeMin(), scene->timeMax() );
 			isDisabled = false;
@@ -5244,7 +5255,7 @@ void GLView::paintGL()
 		axis = (scene->bounds().radius <= 0) ? 1024.0 * scale() : scene->bounds().radius;
 
 		if ( scene->timeMin() != scene->timeMax() ) {
-			if ( time < scene->timeMin() || time > scene->timeMax() )
+			if ( doCenter || time < scene->timeMin() || time > scene->timeMax() )
 				time = scene->timeMin();
 
 			emit sequencesUpdated();
@@ -5252,9 +5263,13 @@ void GLView::paintGL()
 			// selects one without ever passing through setSceneSequence.
 			announceSequenceCycle();
 
-		} else if ( scene->timeMax() == 0 ) {
-			// No Animations in this NIF
-			emit sequencesDisabled( true );
+		} else {
+			time = scene->timeMin();
+			emit sequencesUpdated();
+			if ( scene->timeMax() == 0 ) {
+				// No Animations in this NIF
+				emit sequencesDisabled( true );
+			}
 		}
 		emit sceneTimeChanged( time, scene->timeMin(), scene->timeMax() );
 		isDisabled = false;

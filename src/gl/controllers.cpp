@@ -927,6 +927,42 @@ static Color4 tlLerpColor( const Color4 & a, const Color4 & b, float t )
 	               a[2] + ( b[2] - a[2] ) * t, a[3] + ( b[3] - a[3] ) * t );
 }
 
+float PSysSimController::CtrlTiming::evalTime( float time ) const
+{
+	if ( !valid || !computeScaledTime )
+		return time;
+	float t = frequency * time + phase;
+	if ( !( t >= start && t <= stop ) ) {
+		const float delta = stop - start;
+		switch ( extrapolation ) {
+		case Cyclic:
+			if ( delta <= 0.0f )
+				t = start;
+			else {
+				const float x = ( t - start ) / delta;
+				t = start + ( x - std::floor( x ) ) * delta;
+			}
+			break;
+		case Reverse:
+			if ( delta <= 0.0f )
+				t = start;
+			else {
+				const float x = ( t - start ) / delta;
+				const float y = ( x - std::floor( x ) ) * delta;
+				t = ( ( int( std::fabs( std::floor( x ) ) ) & 1 ) == 0 ) ? ( start + y ) : ( stop - y );
+			}
+			break;
+		case Constant:
+		default:
+			t = ( t < start ) ? start : stop;
+			break;
+		}
+	}
+	if ( playBackwards && stop > start )
+		return start + stop - t;
+	return t;
+}
+
 PSysSimController::PSysSimController( Particles * particles, const QModelIndex & index )
 	: Controller( index ), target( particles )
 {
@@ -1278,11 +1314,37 @@ bool PSysSimController::update( const NifModel * nif, const QModelIndex & index 
 		}
 	}
 
+	auto readTiming = [nif]( const QModelIndex & iC ) -> CtrlTiming {
+		CtrlTiming ct;
+		ct.start = nif->get<float>( iC, "Start Time" );
+		ct.stop = nif->get<float>( iC, "Stop Time" );
+		ct.phase = nif->get<float>( iC, "Phase" );
+		ct.frequency = nif->get<float>( iC, "Frequency" );
+		const int fl = nif->get<int>( iC, "Flags" );
+		ct.extrapolation = Extrapolation( ( fl & 0x06 ) >> 1 );
+		ct.playBackwards = ( fl & 0x10 ) != 0;
+		ct.computeScaledTime = ( fl & 0x40 ) != 0;
+		ct.valid = ( ct.stop > ct.start );
+		return ct;
+	};
+	bool hasSubRange = ( stop > start );
+
 	// emitter controllers on the particle system's controller chain
 	QModelIndex iCtlr = nif->getBlockIndex( nif->getLink( iPSys, "Controller" ) );
 	int guard = 0;
 	while ( iCtlr.isValid() && guard++ < 64 ) {
 		iExtras.append( iCtlr );
+		const CtrlTiming ct = readTiming( iCtlr );
+		if ( ct.valid ) {
+			if ( !hasSubRange ) {
+				start = ct.start;
+				stop = ct.stop;
+				hasSubRange = true;
+			} else {
+				start = qMin( start, ct.start );
+				stop = qMax( stop, ct.stop );
+			}
+		}
 		// lane GAPFIX1: BSPSysMultiTargetEmitterCtlr (MPS fire/smoke) IS an emitter controller (nif.xml inherits
 		// NiPSysEmitterCtlr); the exact-name match left its birth rate 0. Red WW_CELL_PARTICLES_RED=nomulti.
 		WW_SWITCH_STATIC( bool, multiRed, wwEnv( "WW_CELL_PARTICLES_RED" ).trimmed() == "nomulti" );	// lane LIVESET3: live
@@ -1293,6 +1355,7 @@ bool PSysSimController::update( const NifModel * nif, const QModelIndex & index 
 				if ( e.name != modName )
 					continue;
 				e.ctlrBlock = nif->getBlockNumber( iCtlr );
+				e.ctlrTiming = ct;
 				QModelIndex iInterp = nif->getBlockIndex( nif->getLink( iCtlr, "Interpolator" ) );
 				if ( iInterp.isValid() ) {
 					iExtras.append( iInterp );
@@ -1350,6 +1413,7 @@ bool PSysSimController::update( const NifModel * nif, const QModelIndex & index 
 						continue;
 					ma.keys = keys;
 					ma.ctlrBlock = nif->getBlockNumber( iCtlr );
+					ma.timing = ct;
 				}
 			} else {
 				static const struct { const char * type; int slot; } emitCurves[] = {
@@ -1373,6 +1437,7 @@ bool PSysSimController::update( const NifModel * nif, const QModelIndex & index 
 						// data of its own, and the sequence walk below needs the
 						// block number to find the row that really drives it.
 						e.curveCtlr[ec.slot] = nif->getBlockNumber( iCtlr );
+						e.curveTiming[ec.slot] = ct;
 					}
 					break;
 				}
@@ -1758,6 +1823,11 @@ void PSysSimController::updateTime( float time )
 	if ( dt < 0.0f ) {
 		// scrubbed backwards or the sequence looped: restart the simulation
 		parts.clear();
+		target->verts.clear();
+		target->colors.clear();
+		target->sizes.clear();
+		target->uvOffsets.clear();
+		target->angles.clear();
 		for ( Emitter & e : emitters )
 			e.accum = 0;
 		// and forget where the inherit-velocity objects were: differencing the
@@ -1789,7 +1859,7 @@ void PSysSimController::updateTime( float time )
 				continue;
 			bool on = ma.active;
 			if ( ma.keys.isValid() ) {
-				interpolate( on, ma.keys, time, ma.idx );
+				interpolate( on, ma.keys, ma.timing.evalTime( time ), ma.idx );
 			} else if ( !ma.seqKeys.isEmpty() ) {
 				ModActive::SeqKeys * sk = &ma.seqKeys[0];
 				for ( auto & c : ma.seqKeys ) {
@@ -2061,7 +2131,7 @@ void PSysSimController::updateTime( float time )
 		for ( int c = 0; c < Emitter::CCount; c++ ) {
 			e.live[c] = authored[c];
 			if ( e.curveKeys[c].isValid() ) {
-				interpolate( e.live[c], e.curveKeys[c], time, e.curveIdx[c] );
+				interpolate( e.live[c], e.curveKeys[c], e.curveTiming[c].evalTime( time ), e.curveIdx[c] );
 			} else if ( !e.seqCurve[c].isEmpty() ) {
 				Emitter::SeqKeys * sk = &e.seqCurve[c][0];
 				for ( auto & k : e.seqCurve[c] ) {
@@ -2075,9 +2145,10 @@ void PSysSimController::updateTime( float time )
 			}
 		}
 
+		const float eTime = e.ctlrTiming.evalTime( time );
 		float rate = e.birthRate;
 		if ( e.iBirthKeys.isValid() ) {
-			interpolate( rate, e.iBirthKeys, time, e.birthIdx );
+			interpolate( rate, e.iBirthKeys, eTime, e.birthIdx );
 		} else if ( !e.seqBirth.isEmpty() ) {
 			// manager rig: use the active sequence's keys (else the first set)
 			Emitter::SeqKeys * sk = &e.seqBirth[0];
@@ -2094,7 +2165,7 @@ void PSysSimController::updateTime( float time )
 
 		bool vis = true;
 		if ( e.iVisKeys.isValid() ) {
-			interpolate( vis, e.iVisKeys, time, e.visIdx );
+			interpolate( vis, e.iVisKeys, eTime, e.visIdx );
 		} else if ( !e.seqVis.isEmpty() ) {
 			Emitter::SeqKeys * sk = &e.seqVis[0];
 			for ( auto & c : e.seqVis ) {

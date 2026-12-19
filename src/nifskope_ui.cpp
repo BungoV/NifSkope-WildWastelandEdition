@@ -28582,17 +28582,20 @@ void NifSkope::initDockWidgets()
 			// Plenty of files animate entirely through controllers that no NiControllerSequence names — every
 			// NiPSys effect in Meshes/Effects is like that — and a file can have both, where picking a
 			// sequence binds its interpolators over the top and hides what the file does on its own.
-			*seqGuard = true;
-			seqCombo->clear();
-			seqCombo->addItem( tr( "(no sequence)" ), -1 );
-			for ( const QString & g : groups )
-				seqCombo->addItem( g.isEmpty() ? tr( "(unnamed)" ) : g, g );
-			if ( sc ) {
-				// row 0 is "(no sequence)", so the groups start at 1
-				const int ix = groups.indexOf( sc->animGroup );
-				seqCombo->setCurrentIndex( ( ix >= 0 && !sc->animGroup.isNull() ) ? ix + 1 : 0 );
+			{
+				QSignalBlocker seqBlk( seqCombo );
+				*seqGuard = true;
+				seqCombo->clear();
+				seqCombo->addItem( tr( "(no sequence)" ), -1 );
+				for ( const QString & g : groups )
+					seqCombo->addItem( g.isEmpty() ? tr( "(unnamed)" ) : g, g );
+				if ( sc ) {
+					// row 0 is "(no sequence)", so the groups start at 1
+					const int ix = groups.indexOf( sc->animGroup );
+					seqCombo->setCurrentIndex( ( ix >= 0 && !sc->animGroup.isNull() ) ? ix + 1 : 0 );
+				}
+				*seqGuard = false;
 			}
-			*seqGuard = false;
 
 			// The action-backed buttons take their enabled state from the ACTION,
 			// not the button, so disabling the widget alone left them live.
@@ -28641,7 +28644,7 @@ void NifSkope::initDockWidgets()
 			}
 			animBtn->update();
 		};
-		connect( seqCombo, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
+		connect( seqCombo, QOverload<int>::of( &QComboBox::activated ), this,
 			[this, seqCombo, seqGuard]( int ix ) {
 				if ( *seqGuard || ix < 0 )
 					return;
@@ -31536,18 +31539,20 @@ void NifSkope::initToolBars()
 
 	connect( ui->aAnimate, &QAction::toggled, ogl, &GLView::updateAnimationState );
 
-	// Play implies animation enabled.
-	connect( ui->aAnimPlay, &QAction::triggered, this, [this]( bool checked ) {
+	// Play implies animation enabled; toggled keeps aAnimPlay and GLView::animState in strict lockstep.
+	connect( ui->aAnimPlay, &QAction::toggled, this, [this]( bool checked ) {
 		if ( checked && !ui->aAnimate->isChecked() )
 			ui->aAnimate->setChecked( true );	// emits toggled -> sets AnimEnabled
 	} );
-	connect( ui->aAnimPlay, &QAction::triggered, ogl, &GLView::updateAnimationState );
+	connect( ui->aAnimPlay, &QAction::toggled, ogl, &GLView::updateAnimationState );
 	connect( ui->aAnimLoop, &QAction::toggled, ogl, &GLView::updateAnimationState );
 	connect( ui->aAnimSwitch, &QAction::toggled, ogl, &GLView::updateAnimationState );
 
 	// The timeline slider and animation-group combo formerly shown here have moved to the animation workspace
 	// (Timeline dock: playhead scrub + sequence selector).
-	connect( ogl, &GLView::sequenceStopped, ui->aAnimPlay, &QAction::toggle );
+	connect( ogl, &GLView::sequenceStopped, ui->aAnimPlay, [this]() {
+		ui->aAnimPlay->setChecked( false );
+	} );
 	connect( ogl, &GLView::sequencesUpdated, [this]() {
 		ui->aAnimSwitch->setVisible( ogl->getScene()->animGroups.count() > 1 );
 	} );
@@ -32250,7 +32255,7 @@ void NifSkope::restoreUi()
 					if ( win->ui && win->ui->tView && win->ui->tView->isVisible() ) {
 						const bool titleCompact = ( view->width() < 380 );
 						bool changedTitle = false;
-						for ( QToolButton * btn : win->ui->tView->findChildren<QToolButton *>() ) {
+						for ( QToolButton * btn : win->ui->tView->findChildren<QToolButton *>( QString(), Qt::FindDirectChildrenOnly ) ) {
 							if ( btn->objectName() == QLatin1String( "qt_toolbar_ext_button" ) )
 								continue;
 							if ( !btn->icon().isNull() && !btn->text().isEmpty() ) {
@@ -32709,7 +32714,7 @@ void NifSkope::restoreUi()
 				          QStringLiteral( "padding: 0px 15px 0px 6px;" ) )
 				.replace( QStringLiteral( "right: 3px; width: 8px;" ),
 				          QStringLiteral( "right: 4px; width: 8px;" ) );
-			for ( QToolButton * btn : ui->tView->findChildren<QToolButton *>() ) {
+			for ( QToolButton * btn : ui->tView->findChildren<QToolButton *>( QString(), Qt::FindDirectChildrenOnly ) ) {
 				btn->setFixedHeight( 18 );
 				btn->setStyleSheet( vpTitleBtnQss );
 			}

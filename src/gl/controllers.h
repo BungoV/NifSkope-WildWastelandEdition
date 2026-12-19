@@ -294,6 +294,20 @@ class PSysSimController final : public Controller
 		float angVel = 0;                  // rotation speed (radians/sec)
 	};
 
+	struct CtrlTiming
+	{
+		float start = 0.0f;
+		float stop = 0.0f;
+		float phase = 0.0f;
+		float frequency = 1.0f;
+		Extrapolation extrapolation = Cyclic;
+		bool playBackwards = false;
+		bool computeScaledTime = true;
+		bool valid = false;
+
+		float evalTime( float t ) const;
+	};
+
 	struct Emitter
 	{
 		QPersistentModelIndex iBlock;
@@ -320,6 +334,7 @@ class PSysSimController final : public Controller
 		float accum = 0;
 		int birthIdx = 0, visIdx = 0;
 		int ctlrBlock = -1;                // NiPSysEmitterCtlr block number
+		CtrlTiming ctlrTiming;             // NiPSysEmitterCtlr start/stop/phase/freq/cycle
 
 		// manager-driven rigs: the emitter controller only holds blend
 		// interpolators; the real keys live in the controller sequences
@@ -351,6 +366,7 @@ class PSysSimController final : public Controller
 		//! its interpolator is then a NiBlendFloatInterpolator stub and the real
 		//! keys live in the sequences, exactly as for BirthRate.
 		int curveCtlr[CCount] = { 0 };
+		CtrlTiming curveTiming[CCount];
 		QVector<SeqKeys> seqCurve[CCount];
 		//! this frame's values: the authored field, or the curve where there is one
 		float live[CCount] = { 0 };
@@ -376,6 +392,7 @@ class PSysSimController final : public Controller
 		QPersistentModelIndex keys;        //!< NiBoolData keys of an Active controller
 		int idx = 0;
 		int ctlrBlock = -1;                //!< the Active controller's block number
+		CtrlTiming timing;                 //!< Active controller start/stop/phase/freq/cycle
 		QVector<SeqKeys> seqKeys;          //!< manager rig: the keys live in the sequences
 	};
 
