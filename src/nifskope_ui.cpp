@@ -21702,6 +21702,11 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 						qApp->quit();
 						return;
 					}
+					/* autorun1219: one stream tick first. A stream that has never ticked has no wanted cells and reads idle,
+					 * and the gears timer may not have fired since the open: the shot was the far ground with no near cell.
+					 * Red WW_CELL_STREAM_RED=grabnotick: check without the tick (the old shot). */
+					if ( wwEnvStr( "WW_CELL_STREAM_RED" ) != QLatin1String( "grabnotick" ) )
+						skope->ogl->wwCellStreamFrame();
 					if ( cellStreamBusy( nullptr ) )
 						wwCellStreamSettle( skope->ogl, 16, 600000 );
 					// a live reopen ends here (window, camera and options applied again, the cells in)
