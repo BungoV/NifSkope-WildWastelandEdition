@@ -7365,6 +7365,21 @@ bool presentNative( void * hwnd, int w, int h, bool vsync, std::string & why )
 		why = "the device lacks swapchain / win32 surface entry points";
 		return false;
 	}
+	// Wave 279J: Detect minimize/restore on the root window (child QWindow::isExposed() stays
+	// true on Windows even when minimized) and consume worker-flagged VK_ERROR_OUT_OF_DATE_KHR
+	// rebuilds in presentNative(), so minimize/restore or DWM resets always rebuild cleanly.
+	const HWND rootWnd = GetAncestor( reinterpret_cast<HWND>( hwnd ), GA_ROOT );
+	static bool sWasIconic = false;
+	if ( rootWnd && IsIconic( rootWnd ) ) {
+		sWasIconic = true;
+		return true;
+	}
+	if ( sWasIconic ) {
+		sWasIconic = false;
+		ch().rebuild = true;
+	}
+	if ( takeRebuild() )
+		ch().rebuild = true;
 	if ( !ensureNative( reinterpret_cast<HWND>( hwnd ), w, h, vsync, why ) )
 		return false;
 	toneFlush( nullptr );  // Wave 150D.1: flush any deferred native tone pass (e.g. TAA off) before presenting view slot
@@ -13063,6 +13078,8 @@ bool frame( QWindow * w, const std::function<void()> & paint, QOpenGLContext * g
 	const bool nativeMode = ( glCtx == nullptr );
 	const bool renderShot = wwEnvIsSet( "WW_RENDER_SHOT" ) || wwEnvIsSet( "WW_FRAME_SHOTS" );
 	if ( ( !w->isExposed() && !( nativeMode && renderShot ) ) || ds.width() < 1 || ds.height() < 1 ) {
+		if ( ch().swap )
+			ch().rebuild = true;
 		viewLast = false;
 		return false;
 	}
