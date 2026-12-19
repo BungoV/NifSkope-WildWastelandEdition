@@ -7,6 +7,9 @@
 #include "cloudcaljobs.h"	// lane PERFFIX3: the coverage tables off the GL thread
 #include "cloudfly.h"
 #include "cloudlightning.h"	// lane CLOUD6f: the storm's lightning inside the clouds
+#include "cloudbolt.h"	// Wave 282D: the drawn channel of a cloud-to-ground strike (Fusion BoltVSPS)
+#include "features/vkframe/vkbolt.h"	// Wave 282D: the strips' pass (lane VKOBJ15) draws the channel
+#include "features/vkframe/vkobjmesh.h"	// Wave 282D: directTexUpload (the channel's across profile)
 #include "gl/lookdevstage.h"
 #include "features/sky/atmosphere.h"
 #include "features/sky/atmomath.h"
@@ -1157,6 +1160,8 @@ struct CvLightning
 	double everyS = -1.0;	// the schedule's mean time between strikes
 	float baseKm = 0.0f, sigma = 0.0f, gain = 0.0f;
 	float lin[3] = {};	// the colour, luminance 1, x the Low band's tint
+	double strikeS = -1.0;	// Wave 282D: the flashing strike's start (keys its drawn channel, cloudbolt.h)
+	float sunK = 0.0f;	// Wave 282D: the key's scale the flash was sized against (the channel's radiance unit)
 };
 
 /* lane LIGHTNING2 (LIGHTNINGFREQ1): WW_LIGHTNING_FREQ (live) = the strikes follow the WTHR DATA frequency byte and the
@@ -1253,6 +1258,8 @@ CvLightning lightningAt( float baseKm, float topKm, float density, const float t
 	}
 	lt.baseKm = baseKm;
 	lt.sigma = sigma;
+	lt.strikeS = s.startS;
+	lt.sunK = sunK;
 	lt.on = k > 0.0f;
 	lt.state = lt.on ? "flash" : "dark";
 	return lt;
@@ -2850,6 +2857,150 @@ WwCloudVolNativeKeys wwCloudVolNativeKeys()
 	return out;
 }
 
+/* Wave 282D: the drawn channel of a cloud-to-ground strike (cloudbolt.h, Fusion VolumetricCloudsBoltVSPS) into the tone
+ * frame over the scene, depth tested against it, blended ONE + ONE (vkbolt's strips' pass: SRC_ALPHA / ONE at alpha 1).
+ * Red WW_CLOUDVOL_RED=nobolt: no channel (the flash lights the clouds alone, as before). Pure-Vulkan view only. */
+static void boltNative( Scene * scene, const CvGpu & g, const CvLightning & lt, int w, int h )
+{
+	namespace B = WwCloudBolt;
+	static QString said;
+	auto say = [&]( const QString & line ) {
+		if ( line != said ) {
+			said = line;
+			std::fprintf( stderr, "volclouds bolt: %s\n", qPrintable( line ) );
+		}
+	};
+	if ( red( "nobolt" ) || !lt.on || lt.strikeS < 0.0 || lt.sunK <= 0.0f || !scene ) {
+		if ( !red( "nobolt" ) && !lt.on )
+			say( QStringLiteral( "dark (share %1, next strike %2 s)" ).arg( double( lt.share ), 0, 'f', 2 ).arg( lt.nextS, 0, 'f', 3 ) );
+		return;
+	}
+	const std::uint32_t key = B::keyOf( lt.strikeS );
+	if ( !B::groundStrike( key ) ) {
+		say( QStringLiteral( "in-cloud strike at %1 s (no channel; next strike %2 s)" ).arg( lt.strikeS, 0, 'f', 3 ).arg( lt.nextS, 0, 'f', 3 ) );
+		return;
+	}
+	const FloatVector4 * pm = scene->activeProjection();
+	if ( !pm )
+		return;
+	// the profile across the strip, once (64 x 1 RGBA8)
+	static std::uint64_t profile = 0;
+	if ( !profile ) {
+		static std::uint8_t texels[B::kProfileN * 4];
+		B::profileTexels( texels );
+		WwVkPresent::DirectTexMip mip;
+		mip.data = texels;
+		mip.bytes = sizeof( texels );
+		mip.w = B::kProfileN;
+		mip.h = 1;
+		std::string why;
+		profile = WwVkPresent::directTexUpload( 0x57570b017ull, 37u /* R8G8B8A8_UNORM */, B::kProfileN, 1, 1, false, &mip, 1, nullptr,
+			false, why );
+		if ( !profile ) {
+			say( QStringLiteral( "the profile texture failed: %1" ).arg( QString::fromStdString( why ) ) );
+			return;
+		}
+	}
+	// the camera: eye (world units), rotation world -> view, scale (cameraOf's)
+	const Transform & vt = scene->view;
+	const float sc = vt.scale != 0.0f ? vt.scale : 1.0f;
+	float eye[3] = { 0, 0, 0 };
+	for ( int i = 0; i < 3; i++ )
+		for ( int j = 0; j < 3; j++ )
+			eye[i] -= vt.rotation( j, i ) * vt.translation[j] / sc;
+	const float mPerUnit = kUnitKm * 1000.0f;
+	// the strike in world km (cameraOf turns the clouds' frame by -envDeg about +Z: turn it back)
+	float sx = lt.f.src[0], sy = lt.f.src[1];
+	const float envDeg = wwLookdevEnvRotation();
+	if ( std::fabs( envDeg ) > 1e-4f ) {
+		const float rad = -envDeg * ( 3.14159265358979323846f / 180.0f );
+		const float cs = std::cos( rad ), sn = std::sin( rad );
+		const float x = sx, y = sy;
+		sx = x * cs + y * sn;
+		sy = -x * sn + y * cs;
+	}
+	// the channel in metres, camera-relative: from the deck's base over the strike to the ground (world z 0)
+	const float eyeM[3] = { eye[0] * mPerUnit, eye[1] * mPerUnit, eye[2] * mPerUnit };
+	const float strikeM[2] = { sx * 1000.0f - eyeM[0], sy * 1000.0f - eyeM[1] };
+	const float from[3] = { strikeM[0], strikeM[1], lt.baseKm * 1000.0f - eyeM[2] };
+	float to[3];
+	B::groundEnd( strikeM, key, to );
+	to[2] -= eyeM[2];
+	static std::vector<std::vector<B::Node>> channels;
+	static std::uint32_t builtFor = 0;
+	static float builtFrom[3] = {};
+	if ( builtFor != key || builtFrom[0] != from[0] || builtFrom[1] != from[1] || builtFrom[2] != from[2] ) {
+		B::build( from, to, key, channels );
+		builtFor = key;
+		std::memcpy( builtFrom, from, sizeof( builtFrom ) );
+	}
+	const float mToView = sc / mPerUnit;
+	auto toView = [&]( const float p[3], float o[3] ) {
+		for ( int i = 0; i < 3; i++ )
+			o[i] = sc * ( vt.rotation( i, 0 ) * p[0] + vt.rotation( i, 1 ) * p[1] + vt.rotation( i, 2 ) * p[2] ) / mPerUnit;
+	};
+	const float p11 = pm[1][1];
+	const float pixAngle = 2.0f * std::atan( 1.0f / std::max( p11, 1e-4f ) ) / float( std::max( h, 1 ) );
+	/* the radiance: Fusion's 40 x the pulse x SunColor, the KEY light (the sun, at night the moon: a white surface under
+	 * it shows E / pi, so the core is 40 pi x that surface); ours 40 x the pulse x the march's key (keyLight: the sun
+	 * above -0.1, else the moon's direct light). Linear, like the front composite's front 2 output: the frame's one tone
+	 * map applies the exposure. */
+	(void)g;
+	const auto rd = redos().constFind( nullptr );
+	const float keyK = rd != redos().constEnd() && rd->keyK > 0.0f ? rd->keyK : lt.sunK;
+	const float radiance = B::kRadiance * std::min( lt.level * lt.gain, 2.0f ) * keyK;
+	static std::vector<float> pos, col, uv;
+	const int n = B::strips( channels, toView, mToView, pixAngle, radiance, pos, col, uv );
+	if ( n < 3 )
+		return;
+	static WwVkPresent::BoltRun t;
+	t = WwVkPresent::BoltRun();
+	t.w = w;
+	t.h = h;
+	t.vp[0] = 0;
+	t.vp[1] = 0;
+	t.vp[2] = w;
+	t.vp[3] = h;
+	t.color = 0u;
+	t.n = n;
+	t.pos = pos.data();
+	t.col = col.data();
+	t.uv = uv.data();
+	NifSkopeOpenGLContext::GlobalUniforms gu {};
+	std::memcpy( &gu.projectionMatrix[0][0], pm, sizeof( FloatVector4 ) * 4 );
+	gu.toneMapScale = 1.0f;
+	gu.brightnessScale = 1.0f;
+	gu.viewportDimensions[2] = w;
+	gu.viewportDimensions[3] = h;
+	std::memcpy( t.global, &gu, std::min<std::size_t>( sizeof( gu ), sizeof( t.global ) ) );
+	static const float kIdentity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };	// the vertices are in view space
+	std::memcpy( t.vsLoose, kIdentity, sizeof( kIdentity ) );
+	for ( int k = 0; k < 2; k++ ) {	// t0 the profile; t1 (GreyscaleMap, unread: the palette flags are 0) the same view
+		t.tex[k].directTexHandle = profile;
+		t.tex[k].sampler = WwVkPresent::kFxLinearClamp;
+	}
+	t.depthFunc = 0x0203;	// GL_LEQUAL: vkbolt flips it for Reverse-Z
+	t.cullFace = 0;
+	auto rowOf = [&]( const float p[3] ) {	// the window row (0 = top) and the clip w of a channel point
+		float v[3];
+		toView( p, v );
+		float c[4];
+		for ( int r = 0; r < 4; r++ )
+			c[r] = pm[0][r] * v[0] + pm[1][r] * v[1] + pm[2][r] * v[2] + pm[3][r];
+		return QStringLiteral( "row %1 w %2 z/w %3" ).arg( c[3] > 0.0f ? ( 0.5f - 0.5f * c[1] / c[3] ) * float( h ) : -1.0f, 0, 'f', 1 )
+			.arg( double( c[3] ), 0, 'g', 4 ).arg( c[3] != 0.0f ? double( c[2] / c[3] ) : 0.0, 0, 'g', 4 );
+	};
+	std::string why;
+	// the line changes with the strike and the camera, not the pulse (which changes every frame of the strokes)
+	if ( WwVkPresent::boltRun( t, why ) )
+		say( QStringLiteral( "[top %1; ground %2] " ).arg( rowOf( from ), rowOf( to ) ) + QStringLiteral( "channel at %1 s: %2 vertices, strike %3,%4 km" ).arg( lt.strikeS, 0, 'f', 3 ).arg( n )
+				.arg( double( sx ), 0, 'f', 2 ).arg( double( sy ), 0, 'f', 2 )
+				+ QStringLiteral( ", key %1 (day %2), deck base %3 km, eye %4 km" ).arg( double( keyK ), 0, 'g', 4 ).arg( double( lt.sunK ), 0, 'g', 4 )
+					.arg( double( lt.baseKm ), 0, 'f', 3 ).arg( double( eyeM[2] ) / 1000.0, 0, 'f', 3 ) );
+	else
+		say( QStringLiteral( "refused: %1" ).arg( QString::fromStdString( why ) ) );
+}
+
 void wwCloudVolSceneDepthNative( Scene * scene, std::uintptr_t sceneDepthKey, int w, int h )
 {
 	if ( !scene || !gpus().contains( nullptr ) )
@@ -2903,6 +3054,7 @@ void wwCloudVolSceneDepthNative( Scene * scene, std::uintptr_t sceneDepthKey, in
 	if ( !red( "display" ) ) {
 		const auto lit = lightnings().constFind( nullptr );
 		frontNative( g, lit != lightnings().constEnd() ? *lit : CvLightning(), g.prevCam, g.prevKm, g.sceneKey, w, h, 1 );
+		boltNative( scene, g, lit != lightnings().constEnd() ? *lit : CvLightning(), w, h );	// Wave 282D
 		g.drewNow = false;
 	}
 }
