@@ -784,8 +784,9 @@ inline constexpr FxField kT_march[] = {
 	{ "atHazeSpec", 1136, 3, 1, 0, 0 }, { "atMsOld", 1148, 1, 1, 0, 0 },
 	{ "cvKnee", 1152, 1, 1, 0, 0 },	// Wave 282A (DXC -Fc offset)
 	{ "cvPowder", 1156, 1, 1, 0, 0 },	// Wave 282C (DXC -Fc offset)
+	{ "cvDeckHz", 1168, 4, 1, 0, 0 }, { "cvDeckL", 1184, 4, 1, 0, 0 },	// Wave 282H (DXC -Fc offsets)
 };
-inline constexpr int kT_marchBytes = 1160;
+inline constexpr int kT_marchBytes = 1200;
 // kT_march_a: 59 fields, 1176 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_march_a[] = {
 	{ "cvCal", 0, 1, 34, 0, 0 }, { "cvBands.baseKm", 544, 3, 1, 0, 0 }, { "cvBands.topKm", 560, 3, 1, 0, 0 },
@@ -809,8 +810,9 @@ inline constexpr FxField kT_march_a[] = {
 	{ "atHazeAlbedo", 1136, 3, 1, 0, 0 }, { "atHazeSpec", 1152, 3, 1, 0, 0 }, { "atMsOld", 1164, 1, 1, 0, 0 },
 	{ "cvKnee", 1168, 1, 1, 0, 0 },	// Wave 282A (DXC -Fc offset)
 	{ "cvPowder", 1172, 1, 1, 0, 0 },	// Wave 282C (DXC -Fc offset)
+	{ "cvDeckHz", 1184, 4, 1, 0, 0 }, { "cvDeckL", 1200, 4, 1, 0, 0 },	// Wave 282H (DXC -Fc offsets)
 };
-inline constexpr int kT_march_aBytes = 1176;
+inline constexpr int kT_march_aBytes = 1216;
 // lane VKCLOUD2: the march with the fly-through box (cloud_fly_ps / cloud_fly_a_ps: + cf*, the box skip)
 // kT_fly: 64 fields, 1236 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_fly[] = {

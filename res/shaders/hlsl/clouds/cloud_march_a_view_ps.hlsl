@@ -70,6 +70,8 @@ cbuffer LooseUniforms : register(b31, space0)
     float atMsOld;
   float cvKnee;	// Wave 282A: Fusion's cloud tone knee (VcSource step 7); 0 = off
   float cvPowder;	// Wave 282C: Fusion's powder weight (VcSource, Light1.z); 0 = off
+  float4 cvDeckHz;	// Wave 282H: Fusion's closing deck (VcDeckClosing): rgb the weather's horizon chroma (luminance 1), w the closing share
+  float4 cvDeckL;	// Wave 282H: x the light under the deck (luminance, scene units), the tone reference as the deck closes; yzw 0
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -81,6 +83,7 @@ float3 cvToneFusion(float3 S)
         return S;
     }
     float lu = max(dot(cvAmb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f * cvKeyK);
+    lu = lerp(lu, max(lu, cvDeckL.x), cvDeckHz.w);	// Wave 282H: Fusion VcSource, the reference rises to the deck's light as it closes
     float x = dot(S, float3(0.2126f, 0.7152f, 0.0722f)) / lu;
     return x > cvKnee ? S * (cvKnee * (1.0f + log(x / cvKnee)) / x) : S;
 }Texture2D<float4> cvMap : register(t0, space0);	// CLOUD1's map: R Low, G Mid, B Low sheet, A High coverage
@@ -893,6 +896,9 @@ void frag_main()
             float3 und = (keyH * cvDeckAp.y) + (cvAmb * cvDeckAp.z);
             ap *= ((1.0f - cvDeckAp.x).xxx + (clamp(und / max(clr, 9.999999717180685365747194737196e-10f.xxx), 0.0f.xxx, 1.0f.xxx) * cvDeckAp.x));
         }
+        // Wave 282H: Fusion VcApplyAir lerps the air in front to the weather's horizon colour by the closing share (a closed
+        // deck: no blue Rayleigh sky in front of it); here the horizon's chroma at the in-scatter's own luminance (our units)
+        ap = lerp(ap, cvDeckHz.rgb * dot(ap, float3(0.2126f, 0.7152f, 0.0722f)), cvDeckHz.w);
         L = (L * tair) + ((ap * (1.0f.xxx - tair)) * (1.0f - T));
     }
     cvOut = float4(L, T);
