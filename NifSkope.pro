@@ -608,6 +608,7 @@ SOURCES += \
 	src/filestab.cpp \
 	src/filestabtest.cpp \
 	src/archlocktest.cpp \
+	src/rescantest.cpp \
 	src/harnesswindow.cpp \
 	src/uialigntest.cpp \
 	src/viewfulltest.cpp \

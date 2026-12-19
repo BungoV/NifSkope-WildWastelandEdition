@@ -9438,6 +9438,10 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 		wwArchLockHarness( skope );
 	}
 	{
+		extern void wwRescanHarness( NifSkope * );	// WW_RESCAN_TEST: src/rescantest.cpp
+		wwRescanHarness( skope );
+	}
+	{
 		extern void wwHkxModelHarness( NifSkope * );	// WW_HKXMODEL_TEST
 		wwHkxModelHarness( skope );
 	}
@@ -35572,6 +35576,10 @@ void NifSkope::on_aCloseArchives_triggered()
 
 void NifSkope::on_aUpdateView_triggered()
 {
+	/* "Flush texture cache" also re-reads the disk: the archive and loose-folder indices are built once, so a texture
+	 * file created after they were built stayed a miss (white fallback) until a restart. Dropping them makes the next
+	 * lookup rebuild them (~0.2 s each). */
+	Game::GameManager::close_resources();
 	ogl->flush();
 	ogl->updateShaders();
 	emit ogl->getScene()->sceneUpdated();
@@ -35592,6 +35600,11 @@ void NifSkope::on_aReload_triggered()
 	if ( !saveConfirm() )
 		return;
 	if ( NifModel::loadXML() ) {
+		/* Reload re-reads the disk for the document's resources too, not only the document: the archive and
+		 * loose-folder indices are built once, so a .dds created while the window was open stayed a miss (white
+		 * fallback) until a restart (bungo 2026-12-19, X01Tesla shieldtesla_lightning_wake.dds). The compile that
+		 * follows already flushes the texture caches; dropping the indices makes the next lookup rebuild them. */
+		Game::GameManager::close_resources();
 		reload();
 	}
 }
