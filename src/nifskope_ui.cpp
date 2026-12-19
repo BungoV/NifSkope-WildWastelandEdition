@@ -9457,6 +9457,75 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 		wwSceneHarness( skope );
 	}
 
+	// TEST HARNESS (WW_PLAY_TEST=1): diagnose Animation popover Play button & replay on any NIF.
+	if ( !fname.isEmpty() && wwEnvIsSet( "WW_PLAY_TEST" ) ) {
+		QObject::connect( skope, &NifSkope::completeLoading, skope, [skope]( bool ok, QString & ) {
+			QTimer::singleShot( 1800, skope, [skope, ok]() {
+				QFile logf( QApplication::applicationDirPath() + "/ww_play_test.log" );
+				if ( !logf.open( QIODevice::WriteOnly | QIODevice::Text ) )
+					return;
+				QTextStream log( &logf );
+				GLView * ogl = skope->getGLView();
+				Scene * sc = ogl ? ogl->getScene() : nullptr;
+				auto dump = [&]( const char * tag ) {
+					log << tag
+						<< ": ok=" << int( ok )
+						<< " t=" << ( ogl ? ogl->sceneTime() : -1.0f )
+						<< " range=" << ( sc ? sc->timeMin() : -1.0f ) << ".." << ( sc ? sc->timeMax() : -1.0f )
+						<< " groups=" << ( sc ? sc->animGroups.join( "," ) : QString() )
+						<< " ct=" << ( sc ? sc->cycleType() : -1 )
+						<< " scAnim=" << ( sc ? int( sc->animate ) : -1 )
+						<< " aAnim=" << int( skope->ui->aAnimate->isChecked() )
+						<< " aPlay=" << int( skope->ui->aAnimPlay->isChecked() )
+						<< " aPlayEn=" << int( skope->ui->aAnimPlay->isEnabled() )
+						<< " aLoop=" << int( skope->ui->aAnimLoop->isChecked() )
+						<< " spd=" << ( ogl ? ogl->animationSpeed() : 0.0f )
+						<< " vis=" << ( ogl ? int( ogl->isVisible() ) : -1 )
+						<< " exp=" << ( ogl ? int( ogl->isExposed() ) : -1 )
+						<< "\n";
+				};
+				dump( "init" );
+				QToolButton * animBtn = skope->findChild<QToolButton *>( QStringLiteral( "ViewAnimationButton" ) );
+				QToolButton * playBtn = nullptr;
+				if ( animBtn && animBtn->menu() ) {
+					for ( QToolButton * b : animBtn->menu()->findChildren<QToolButton *>() ) {
+						if ( b->defaultAction() == skope->ui->aAnimPlay )
+							playBtn = b;
+					}
+				}
+				log << "playBtn=" << ( playBtn ? "found" : "NULL" )
+					<< " checkable=" << ( playBtn ? int( playBtn->isCheckable() ) : -1 )
+					<< " enabled=" << ( playBtn ? int( playBtn->isEnabled() ) : -1 )
+					<< " checked=" << ( playBtn ? int( playBtn->isChecked() ) : -1 ) << "\n";
+				if ( playBtn ) {
+					playBtn->click();
+					QApplication::processEvents();
+					dump( "after_click1" );
+					QEventLoop el;
+					QTimer::singleShot( 200, &el, &QEventLoop::quit );
+					el.exec();
+					dump( "after_200ms" );
+					QTimer::singleShot( 500, &el, &QEventLoop::quit );
+					el.exec();
+					dump( "after_700ms" );
+					if ( !skope->ui->aAnimPlay->isChecked() ) {
+						playBtn->click();
+						QApplication::processEvents();
+						dump( "after_click2" );
+						QTimer::singleShot( 200, &el, &QEventLoop::quit );
+						el.exec();
+						dump( "after_click2_200ms" );
+					}
+				}
+				logf.close();
+				if ( NifModel * n = skope->getNifModel(); n && n->undoStack )
+					n->undoStack->setClean();
+				skope->setWindowModified( false );
+				QTimer::singleShot( 0, qApp, &QApplication::quit );
+			} );
+		} );
+	}
+
 	// TEST HARNESS (WW_CYCLETYPE_TEST=1): does the preview do what the SEQUENCE says it does at its end?
 	if ( !fname.isEmpty() && wwEnvIsSet( "WW_CYCLETYPE_TEST" ) ) {
 		QObject::connect( skope, &NifSkope::completeLoading, skope, [skope]( bool ok, QString & ) {

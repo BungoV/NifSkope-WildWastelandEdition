@@ -64,7 +64,8 @@ QHash<Scene *, bool> & held()
 
 bool isCell( Scene * scene )
 {
-	return scene && scene->nifModel && wwCellLightsFor( scene->nifModel );
+	const WwCellLighting * cl = ( scene && scene->nifModel ) ? wwCellLightsFor( scene->nifModel ) : nullptr;
+	return cl && cl->summary != QLatin1String( "standalone-realtime-suite" );
 }
 
 double pinnedSeconds()
