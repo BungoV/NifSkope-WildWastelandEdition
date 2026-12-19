@@ -4921,6 +4921,11 @@ void GLView::paintGL()
 					.arg( double( fm.frames ) * 1000.0 / double( ms ), 0, 'f', 1 )
 					.arg( fm.cpuMs / double( fm.frames ), 0, 'f', 2 )
 					.arg( gpuStr, ramStr );
+				// Wave 281A: WW_FPS_LOG=1 writes each 500 ms window's line to the notes (harness GPU cost A/B on Vulkan,
+				// where WW_RENDER_GPUMS has no GL context to time)
+				WW_SWITCH_STATIC( bool, fpsLog, wwEnvInt( "WW_FPS_LOG" ) == 1 );
+				if ( fpsLog )
+					qInfo().noquote() << QStringLiteral( "fps window: " ) + fm.line;
 				fm.frames = 0;
 				fm.cpuMs = 0.0;
 				fm.gpuMs = 0.0;
