@@ -90,17 +90,25 @@ bool LodTaggedBundle::write( const QString & outPath, QString * errorOut )
 
 	quint64 curOff = alignUp4096( sizeof( FsLod::TaggedBundleHeader )
 		+ quint64( sections.size() ) * sizeof( FsLod::TaggedSectionEntry ) );
+	ZSTD_CCtx * cctx = ZSTD_createCCtx();
+	if ( cctx ) {
+		ZSTD_CCtx_setParameter( cctx, ZSTD_c_compressionLevel, 9 );
+		ZSTD_CCtx_setParameter( cctx, ZSTD_c_enableLongDistanceMatching, 1 );
+		ZSTD_CCtx_setParameter( cctx, ZSTD_c_nbWorkers, 4 );
+	}
 	for ( size_t i = 0; i < m_pending.size(); i++ ) {
 		const QByteArray & raw = m_pending[i].bytes;
 		const size_t rawLen = size_t( raw.size() );
 		quint32 secFlags = m_pending[i].flags & ~1u;
 		QByteArray outPayload = raw;
 
-		// Compress section with Zstd level 6 if it shrinks by >= 5% (same 1.5 GB/s decompress speed!)
+		// Compress section with Zstd-9 + Long-Distance Matching if it shrinks by >= 5% (same 1.5 GB/s decompress speed!)
 		if ( rawLen >= 256u ) {
 			const size_t bound = ZSTD_compressBound( rawLen );
 			QByteArray comp( qsizetype( bound ), Qt::Uninitialized );
-			const size_t csz = ZSTD_compress( comp.data(), bound, raw.constData(), rawLen, 6 );
+			const size_t csz = cctx
+				? ZSTD_compress2( cctx, comp.data(), bound, raw.constData(), rawLen )
+				: ZSTD_compress( comp.data(), bound, raw.constData(), rawLen, 9 );
 			if ( !ZSTD_isError( csz ) && csz * 100u < rawLen * 95u ) {
 				comp.resize( qsizetype( csz ) );
 				outPayload = std::move( comp );
@@ -118,6 +126,7 @@ bool LodTaggedBundle::write( const QString & outPath, QString * errorOut )
 		curOff = alignUp4096( curOff + se.dataSize );
 		stored[i] = std::move( outPayload );
 	}
+	if ( cctx ) ZSTD_freeCCtx( cctx );
 
 	header.magic = FsLod::kBundleMagic;
 	header.version = FsLod::kBundleVersion;

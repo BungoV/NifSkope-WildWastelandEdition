@@ -15,8 +15,9 @@
 namespace {
 
 constexpr quint32 kLodOccMagic = 0x434F3446u; // "F4OC" little-endian
-constexpr quint32 kLodOccVersionV1 = 1u;      // float32 vertices (12 B/vert)
-constexpr quint32 kLodOccVersion = 2u;        // Wave 299: uint16 cell-local AABB quantized vertices (6 B/vert)
+constexpr quint32 kLodOccVersionV1 = 1u;      // float32 vertices (12 B/vert) + uint16 indices
+constexpr quint32 kLodOccVersionV2 = 2u;      // Wave 299: uint16 cell-local AABB vertices (6 B/vert) + uint16 indices
+constexpr quint32 kLodOccVersion = 3u;        // Wave 300: first-use vert reorder + mod-65536 delta verts + HWM LEB128 varint indices
 constexpr int kLodOccHeaderBytes = 32;
 constexpr int kLodOccCellRecordBytes = 44;
 
@@ -292,85 +293,157 @@ bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEn
 		return false;
 	};
 
+	struct EncodedCell {
+		qint16 cellX = 0;
+		qint16 cellY = 0;
+		float bmin[3] = { 0.0f, 0.0f, 0.0f };
+		float bmax[3] = { 0.0f, 0.0f, 0.0f };
+		std::vector<quint16> deltaVerts; // 3 * nv mod-65536 deltas in first-use order
+		std::vector<quint8> varintIdx;   // high-water-mark LEB128 varint indices
+		quint32 nv = 0;
+		quint32 ni = 0;
+	};
+
+	std::vector<EncodedCell> encoded;
+	encoded.reserve( cells.size() );
 	quint32 totalVerts = 0;
 	quint32 totalIndices = 0;
+	quint32 totalIdxBytes = 0;
+
 	for ( const LodOccluderCellEntry & c : cells ) {
-		totalVerts += quint32( c.mesh.vertexCount() );
-		totalIndices += quint32( c.mesh.indices.size() );
-	}
-
-	const qsizetype payloadBytes = qsizetype( cells.size() ) * kLodOccCellRecordBytes
-		+ qsizetype( totalVerts ) * 6
-		+ qsizetype( totalIndices ) * 2;
-	QByteArray buf( kLodOccHeaderBytes + payloadBytes, '\0' );
-
-	int dirOff = kLodOccHeaderBytes;
-	int vertOff = dirOff + int( cells.size() ) * kLodOccCellRecordBytes;
-	int idxOff = vertOff + int( totalVerts ) * 6;
-
-	quint32 curVert = 0;
-	quint32 curIdx = 0;
-	for ( const LodOccluderCellEntry & c : cells ) {
-		const quint32 nv = quint32( c.mesh.vertexCount() );
+		EncodedCell ec;
+		ec.cellX = c.cellX;
+		ec.cellY = c.cellY;
+		const quint32 origNv = quint32( c.mesh.vertexCount() );
 		const quint32 ni = quint32( c.mesh.indices.size() );
-		float bmin[3] = { c.aabbMin[0], c.aabbMin[1], c.aabbMin[2] };
-		float bmax[3] = { c.aabbMax[0], c.aabbMax[1], c.aabbMax[2] };
-		// Always compute tight cell AABB over vertices for exact uint16 quantization
+		ec.ni = ni;
+
+		// Reorder vertices into monotonic first-use order along triangle indices
+		std::vector<qint32> remap( origNv, -1 );
+		std::vector<quint32> order;
+		order.reserve( origNv );
+		std::vector<quint16> remappedIdx;
+		remappedIdx.reserve( ni );
+		for ( quint32 i = 0; i < ni; i++ ) {
+			const quint16 oldIdx = c.mesh.indices[i];
+			if ( oldIdx >= origNv )
+				return fail( QStringLiteral( "occluder vertex index out of range" ) );
+			qint32 mapped = remap[oldIdx];
+			if ( mapped < 0 ) {
+				mapped = qint32( order.size() );
+				remap[oldIdx] = mapped;
+				order.push_back( oldIdx );
+			}
+			remappedIdx.push_back( quint16( mapped ) );
+		}
+		const quint32 nv = quint32( order.size() );
+		ec.nv = nv;
+
+		ec.bmin[0] = c.aabbMin[0]; ec.bmin[1] = c.aabbMin[1]; ec.bmin[2] = c.aabbMin[2];
+		ec.bmax[0] = c.aabbMax[0]; ec.bmax[1] = c.aabbMax[1]; ec.bmax[2] = c.aabbMax[2];
 		if ( nv > 0 ) {
-			bmin[0] = bmax[0] = c.mesh.vertices[0];
-			bmin[1] = bmax[1] = c.mesh.vertices[1];
-			bmin[2] = bmax[2] = c.mesh.vertices[2];
+			const quint32 v0 = order[0];
+			for ( int k = 0; k < 3; k++ )
+				ec.bmin[k] = ec.bmax[k] = c.mesh.vertices[size_t( v0 ) * 3 + k];
 			for ( quint32 v = 1; v < nv; v++ ) {
+				const quint32 ov = order[v];
 				for ( int k = 0; k < 3; k++ ) {
-					const float val = c.mesh.vertices[size_t( v ) * 3 + k];
-					if ( val < bmin[k] ) bmin[k] = val;
-					if ( val > bmax[k] ) bmax[k] = val;
+					const float val = c.mesh.vertices[size_t( ov ) * 3 + k];
+					if ( val < ec.bmin[k] ) ec.bmin[k] = val;
+					if ( val > ec.bmax[k] ) ec.bmax[k] = val;
 				}
 			}
 		}
 
-		putLE<qint16>( buf, dirOff + 0, c.cellX );
-		putLE<qint16>( buf, dirOff + 2, c.cellY );
-		putFloatLE( buf, dirOff + 4, bmin[0] );
-		putFloatLE( buf, dirOff + 8, bmin[1] );
-		putFloatLE( buf, dirOff + 12, bmin[2] );
-		putFloatLE( buf, dirOff + 16, bmax[0] );
-		putFloatLE( buf, dirOff + 20, bmax[1] );
-		putFloatLE( buf, dirOff + 24, bmax[2] );
+		// Quantize vertices to uint16 cell-local AABB + lossless mod-65536 delta from previous vertex
+		ec.deltaVerts.resize( size_t( nv ) * 3u );
+		const float ext[3] = { ec.bmax[0] - ec.bmin[0], ec.bmax[1] - ec.bmin[1], ec.bmax[2] - ec.bmin[2] };
+		quint16 prev[3] = { 0u, 0u, 0u };
+		for ( quint32 v = 0; v < nv; v++ ) {
+			const quint32 ov = order[v];
+			for ( int k = 0; k < 3; k++ ) {
+				const float val = c.mesh.vertices[size_t( ov ) * 3 + k];
+				const quint16 q = ( ext[k] > 1e-6f )
+					? quint16( std::clamp( int( std::lround( ( ( val - ec.bmin[k] ) / ext[k] ) * 65535.0f ) ), 0, 65535 ) )
+					: 0u;
+				ec.deltaVerts[size_t( v ) * 3u + k] = quint16( q - prev[k] );
+				prev[k] = q;
+			}
+		}
+
+		// High-water-mark delta + unsigned LEB128 varint index encoding (100% lossless)
+		ec.varintIdx.reserve( ni + ni / 4u );
+		quint32 highWater = 0u;
+		for ( quint32 i = 0; i < ni; i++ ) {
+			const quint32 idx = remappedIdx[i];
+			quint32 code = 0u;
+			if ( idx == highWater ) {
+				code = 0u;
+				highWater++;
+			} else {
+				code = highWater - idx;
+			}
+			while ( code >= 0x80u ) {
+				ec.varintIdx.push_back( quint8( ( code & 0x7Fu ) | 0x80u ) );
+				code >>= 7;
+			}
+			ec.varintIdx.push_back( quint8( code ) );
+		}
+
+		totalVerts += nv;
+		totalIndices += ni;
+		totalIdxBytes += quint32( ec.varintIdx.size() );
+		encoded.push_back( std::move( ec ) );
+	}
+
+	const qsizetype payloadBytes = qsizetype( encoded.size() ) * kLodOccCellRecordBytes
+		+ qsizetype( totalVerts ) * 6
+		+ qsizetype( totalIdxBytes );
+	QByteArray buf( kLodOccHeaderBytes + payloadBytes, '\0' );
+
+	int dirOff = kLodOccHeaderBytes;
+	int vertOff = dirOff + int( encoded.size() ) * kLodOccCellRecordBytes;
+	int idxOff = vertOff + int( totalVerts ) * 6;
+
+	quint32 curVert = 0;
+	quint32 curIdxByte = 0;
+	for ( const EncodedCell & ec : encoded ) {
+		putLE<qint16>( buf, dirOff + 0, ec.cellX );
+		putLE<qint16>( buf, dirOff + 2, ec.cellY );
+		putFloatLE( buf, dirOff + 4, ec.bmin[0] );
+		putFloatLE( buf, dirOff + 8, ec.bmin[1] );
+		putFloatLE( buf, dirOff + 12, ec.bmin[2] );
+		putFloatLE( buf, dirOff + 16, ec.bmax[0] );
+		putFloatLE( buf, dirOff + 20, ec.bmax[1] );
+		putFloatLE( buf, dirOff + 24, ec.bmax[2] );
 		putLE<quint32>( buf, dirOff + 28, curVert );
-		putLE<quint32>( buf, dirOff + 32, nv );
-		putLE<quint32>( buf, dirOff + 36, curIdx );
-		putLE<quint32>( buf, dirOff + 40, ni );
+		putLE<quint32>( buf, dirOff + 32, ec.nv );
+		putLE<quint32>( buf, dirOff + 36, curIdxByte );
+		putLE<quint32>( buf, dirOff + 40, ec.ni );
 		dirOff += kLodOccCellRecordBytes;
 
-		const float ext[3] = { bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2] };
-		for ( quint32 v = 0; v < nv; v++ ) {
-			for ( int k = 0; k < 3; k++ ) {
-				const float val = c.mesh.vertices[size_t( v ) * 3 + k];
-				const quint16 q = ( ext[k] > 1e-6f )
-					? quint16( std::clamp( int( std::lround( ( ( val - bmin[k] ) / ext[k] ) * 65535.0f ) ), 0, 65535 ) )
-					: 0u;
-				putLE<quint16>( buf, vertOff + k * 2, q );
-			}
+		for ( quint32 v = 0; v < ec.nv; v++ ) {
+			for ( int k = 0; k < 3; k++ )
+				putLE<quint16>( buf, vertOff + k * 2, ec.deltaVerts[size_t( v ) * 3u + k] );
 			vertOff += 6;
 		}
-		for ( quint32 i = 0; i < ni; i++ ) {
-			putLE<quint16>( buf, idxOff, c.mesh.indices[i] );
-			idxOff += 2;
+		if ( !ec.varintIdx.empty() ) {
+			std::memcpy( buf.data() + idxOff, ec.varintIdx.data(), ec.varintIdx.size() );
+			idxOff += int( ec.varintIdx.size() );
 		}
-		curVert += nv;
-		curIdx += ni;
+		curVert += ec.nv;
+		curIdxByte += quint32( ec.varintIdx.size() );
 	}
 
 	const quint32 crc = crc32Bytes( reinterpret_cast<const uchar *>( buf.constData() ) + kLodOccHeaderBytes,
 		size_t( payloadBytes ) );
 	putLE<quint32>( buf, 0, kLodOccMagic );
 	putLE<quint32>( buf, 4, kLodOccVersion );
-	putLE<quint32>( buf, 8, quint32( cells.size() ) );
+	putLE<quint32>( buf, 8, quint32( encoded.size() ) );
 	putLE<quint32>( buf, 12, totalVerts );
 	putLE<quint32>( buf, 16, totalIndices );
 	putLE<quint32>( buf, 20, crc );
-	putLE<quint32>( buf, 24, 0u );
+	putLE<quint32>( buf, 24, totalIdxBytes );
 	putLE<quint32>( buf, 28, 0u );
 
 	QFile f( path );
@@ -400,19 +473,22 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 	if ( getLE<quint32>( base + 0 ) != kLodOccMagic )
 		return fail( QStringLiteral( "%1 bad magic" ).arg( path ) );
 	const quint32 ver = getLE<quint32>( base + 4 );
-	if ( ver != kLodOccVersionV1 && ver != kLodOccVersion )
+	if ( ver != kLodOccVersionV1 && ver != kLodOccVersionV2 && ver != kLodOccVersion )
 		return fail( QStringLiteral( "%1 unsupported version" ).arg( path ) );
-	const qsizetype vertStride = ( ver == kLodOccVersion ) ? 6 : 12;
+	const qsizetype vertStride = ( ver >= kLodOccVersionV2 ) ? 6 : 12;
 
 	const quint32 cellCount = getLE<quint32>( base + 8 );
 	const quint32 totalVerts = getLE<quint32>( base + 12 );
 	const quint32 totalIndices = getLE<quint32>( base + 16 );
 	const quint32 storedCrc = getLE<quint32>( base + 20 );
+	const qsizetype idxSectionBytes = ( ver == kLodOccVersion )
+		? qsizetype( getLE<quint32>( base + 24 ) )
+		: qsizetype( totalIndices ) * 2;
 
 	const qsizetype expectedSize = kLodOccHeaderBytes
 		+ qsizetype( cellCount ) * kLodOccCellRecordBytes
 		+ qsizetype( totalVerts ) * vertStride
-		+ qsizetype( totalIndices ) * 2;
+		+ idxSectionBytes;
 	if ( buf.size() != expectedSize )
 		return fail( QStringLiteral( "%1 size mismatch (%2 != %3)" ).arg( path ).arg( buf.size() ).arg( expectedSize ) );
 
@@ -440,11 +516,21 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 		const quint32 nv = getLE<quint32>( rec + 32 );
 		const quint32 firstIdx = getLE<quint32>( rec + 36 );
 		const quint32 ni = getLE<quint32>( rec + 40 );
-		if ( firstVert + nv > totalVerts || firstIdx + ni > totalIndices )
-			return fail( QStringLiteral( "%1 cell %2 range out of bounds" ).arg( path ).arg( ci ) );
+		if ( firstVert + nv > totalVerts )
+			return fail( QStringLiteral( "%1 cell %2 vert range out of bounds" ).arg( path ).arg( ci ) );
 
 		e.mesh.vertices.resize( size_t( nv ) * 3 );
 		if ( ver == kLodOccVersion ) {
+			const float ext[3] = { e.aabbMax[0] - e.aabbMin[0], e.aabbMax[1] - e.aabbMin[1], e.aabbMax[2] - e.aabbMin[2] };
+			quint16 acc[3] = { 0u, 0u, 0u };
+			for ( quint32 v = 0; v < nv; v++ ) {
+				const uchar * vp = vertBase + qsizetype( firstVert + v ) * 6;
+				for ( int k = 0; k < 3; k++ ) {
+					acc[k] = quint16( acc[k] + getLE<quint16>( vp + k * 2 ) );
+					e.mesh.vertices[size_t( v ) * 3 + k] = e.aabbMin[k] + ( float( acc[k] ) / 65535.0f ) * ext[k];
+				}
+			}
+		} else if ( ver == kLodOccVersionV2 ) {
 			const float ext[3] = { e.aabbMax[0] - e.aabbMin[0], e.aabbMax[1] - e.aabbMin[1], e.aabbMax[2] - e.aabbMin[2] };
 			for ( quint32 v = 0; v < nv; v++ ) {
 				const uchar * vp = vertBase + qsizetype( firstVert + v ) * 6;
@@ -459,9 +545,40 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 				e.mesh.vertices[size_t( v ) * 3 + 2] = getFloatLE( vp + 8 );
 			}
 		}
+
 		e.mesh.indices.resize( ni );
-		for ( quint32 i = 0; i < ni; i++ )
-			e.mesh.indices[i] = getLE<quint16>( idxBase + qsizetype( firstIdx + i ) * 2 );
+		if ( ver == kLodOccVersion ) {
+			qsizetype pos = qsizetype( firstIdx );
+			quint32 highWater = 0u;
+			for ( quint32 i = 0; i < ni; i++ ) {
+				quint32 code = 0u;
+				quint32 shift = 0u;
+				while ( true ) {
+					if ( pos >= idxSectionBytes || shift > 28u )
+						return fail( QStringLiteral( "%1 cell %2 truncated varint index" ).arg( path ).arg( ci ) );
+					const quint8 b = idxBase[pos++];
+					code |= quint32( b & 0x7Fu ) << shift;
+					if ( ( b & 0x80u ) == 0u ) break;
+					shift += 7u;
+				}
+				quint32 idx = 0u;
+				if ( code == 0u ) {
+					idx = highWater++;
+				} else {
+					if ( code > highWater )
+						return fail( QStringLiteral( "%1 cell %2 corrupt HWM index" ).arg( path ).arg( ci ) );
+					idx = highWater - code;
+				}
+				if ( idx >= nv )
+					return fail( QStringLiteral( "%1 cell %2 decoded index out of bounds" ).arg( path ).arg( ci ) );
+				e.mesh.indices[i] = quint16( idx );
+			}
+		} else {
+			if ( firstIdx + ni > totalIndices )
+				return fail( QStringLiteral( "%1 cell %2 idx range out of bounds" ).arg( path ).arg( ci ) );
+			for ( quint32 i = 0; i < ni; i++ )
+				e.mesh.indices[i] = getLE<quint16>( idxBase + qsizetype( firstIdx + i ) * 2 );
+		}
 	}
 	return true;
 }
