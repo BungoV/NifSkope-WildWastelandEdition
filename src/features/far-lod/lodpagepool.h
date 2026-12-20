@@ -83,5 +83,20 @@ private:
 	double m_usedUploadMs = 0.0;
 };
 
+//! Phase B (§10.2 #1/#3): deterministic 64 KiB page assignment for `.lodo` Cluster DAG nodes.
+struct LodClusterPageInput {
+	quint32 clusterBytes = 0;       //!< quantized vertex + index byte size of this cluster
+	quint32 parentCluster = 0xFFFFFFFFu; //!< parent cluster index (0xFFFFFFFF = root)
+};
+
+struct LodClusterPageAssignment {
+	std::vector<quint32> selfPageId;  //!< 64 KiB page index owning each cluster
+	std::vector<quint32> childPageId; //!< finest child page index (0xFFFFFFFF = leaf / same page)
+	int pageCount = 0;
+};
+
+LodClusterPageAssignment lodAssignClusterPages( const std::vector<LodClusterPageInput> & clusters,
+	int pageSizeBytes = LodPagePoolConfig::kPageSizeBytes );
+
 //! Self-test gate (invoked via pagepool-selftest). Returns 0 on PASS, 1 on FAIL.
 int lodPagePoolRunSelfTest( QString & logOut );

@@ -1,0 +1,72 @@
+#pragma once
+
+/* Wave 284C (Milestone 3): Native Vulkan 1.2 GPU-Driven HLOD Compute Subsystem
+ * (FO4CS LOD Plan §10.2 #1, #3, #4).
+ * Self-contained Vulkan 1.2 compute module (zero Qt / zero OpenGL):
+ *   - Compiles and dispatches `hlod_hiz_downsample_cs` (Reverse-Z Hi-Z mip pyramid)
+ *   - Compiles and dispatches `hlod_cluster_cull_cs` (4-stage DAG/frustum/cone/Hi-Z cull +
+ *     64 KiB page-pool residency fallback + atomic index compaction for vkCmdDrawIndexedIndirectCount)
+ *   - Supports both attachment to WwVkPresent's live device and headless GPU self-test execution. */
+
+#ifndef VULKAN_H_
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+#endif
+
+#include <cstdint>
+#include <string>
+
+namespace WwVkHlodCull
+{
+
+struct ClusterNodeGpu
+{
+	float sphere[4];         // xyz = local center, w = radius
+	float parentSphere[4];   // xyz = parent local center, w = parent radius
+	float cone[4];           // xyz = normal cone axis, w = sin(cutoff) (>= 1.0 disables backface cull)
+	float errorAndDraw[4];   // x = selfErr, y = parentErr, z = asfloat(firstIndex), w = asfloat(indexCount)
+	std::uint32_t pageAndFlags[4]; // x = selfPageId, y = childPageId (0xFFFFFFFF = leaf), z = flags, w = reserved
+};
+static_assert( sizeof( ClusterNodeGpu ) == 80, "ClusterNodeGpu must match hlod_cluster_cull_cs.hlsl ClusterNode" );
+
+struct TilePushGpu
+{
+	float tileOriginAndCount[4]; // xyz = world tile origin, w = asfloat(clusterCount)
+	std::uint32_t surfaceInfo[4]; // x = cmdBaseWord, y = isIndex16, z = usePagePool, w = reserved
+};
+static_assert( sizeof( TilePushGpu ) == 32, "TilePushGpu must match hlod_cluster_cull_cs.hlsl TilePush" );
+
+struct FrameCullParamsGpu
+{
+	float camPosAndProj[4];     // xyz = camera world pos, w = focalPx
+	float thresholdAndFlags[4]; // x = thresholdPx, y = reserved, z = backfaceCull, w = frustumCull
+	float planes[6][4];         // 6 inward frustum planes
+	float prevViewProj[16];     // previous-frame or frame-0 occluder view-projection
+	float hizParams[4];         // xy = hiz base resolution, z = maxMip, w = enabled (>0.5)
+};
+static_assert( sizeof( FrameCullParamsGpu ) == 208, "FrameCullParamsGpu must match hlod_cluster_cull_cs.hlsl FrameCullParams" );
+
+struct HiZPushGpu
+{
+	std::uint32_t dstW, dstH, srcW, srcH;
+};
+static_assert( sizeof( HiZPushGpu ) == 16, "HiZPushGpu must match hlod_hiz_downsample_cs.hlsl HiZPush" );
+
+struct DeviceHandles
+{
+	VkPhysicalDevice phys = VK_NULL_HANDLE;
+	VkDevice dev = VK_NULL_HANDLE;
+	VkQueue queue = VK_NULL_HANDLE;
+	VkCommandPool pool = VK_NULL_HANDLE;
+	PFN_vkGetDeviceProcAddr gpa = nullptr;
+	PFN_vkGetPhysicalDeviceMemoryProperties getMemProps = nullptr;
+};
+
+//! Execute a live Vulkan 1.2 GPU self-test on the real GPU (compiles both SPIR-V compute pipelines,
+//! runs Hi-Z downsample + 4-stage cluster culling + page-pool fallback + atomic index compaction,
+//! and verifies bit-exact GPU readback). Returns 0 on PASS, 1 on FAIL.
+int runGpuSelfTest( std::string & logOut );
+
+} // namespace WwVkHlodCull

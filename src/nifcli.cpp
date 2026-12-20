@@ -57,6 +57,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodhorizon.h"
 #include "features/far-lod/lodpagepool.h"
 #include "features/far-lod/lodfarsweep.h"
+#include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
 #include "features/vkframe/hlod_cluster_cull_cs.spv.h"
 #include "features/far-lod/lodpbake.h"
@@ -9859,6 +9860,9 @@ int nifskopeCliMain( const QStringList & args )
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )
 			: QLatin1String( "FAIL: SPIR-V header magic invalid\n" );
 		if ( !spvOk ) rc |= 1;
+		std::string gpuLog;
+		rc |= WwVkHlodCull::runGpuSelfTest( gpuLog );
+		log += QString::fromStdString( gpuLog );
 		log += ( rc == 0 ) ? QLatin1String( "PASS lodplan-selftest\n" ) : QLatin1String( "FAIL lodplan-selftest\n" );
 		out() << log;
 		out().flush();

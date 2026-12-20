@@ -2868,15 +2868,15 @@ into this plan.
   seeding, O(N) dual-hull far-shadow sweep, incremental workshop dirty-tile
   patching, and far-field DXR TLAS/BLAS ingestion.
 
-**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-283D):**
-* **Shipped & verified (`lodplan-selftest` 40/40 PASS):**
+**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-284C):**
+* **Shipped & verified (`lodplan-selftest` 51/51 PASS including live RTX 5070 Ti Vulkan GPU execution):**
   * v7 `.pbrm` canonical routing in `wwPbrmCardSources` (`src/io/pbrmfile.cpp`, `src/nifskope_ui.cpp`) — fixes the 3 tree card PBRM retarget refusals (`MapleAtlas02`, `TreeSMarsh`, `BlastedForestBurnt`).
   * §10.1 #5 seam-preserving ladder weld split (`src/features/far-lod/lodofile.cpp`) — **measured on real Sanctuary `--library near --native-ladder` (`foldcensus.py`, 6,641,066 L0 tris):** L1 folds **229.48 -> 79.76 / 1000 (-65.2%)**, L1 flips **58.46 -> 9.39 / 1000 (-83.9%)**; L2 folds **251.79 -> 121.94 (-51.6%)**, L2 flips **71.81 -> 23.18 (-67.7%)**; L3 folds **244.31 -> 135.90 (-44.4%)**, L3 flips **89.33 -> 39.67 (-55.6%)**; L0 unchanged (5.17 / 0.53).
   * §10.1 #4 calibrated AABB half-diagonal + measured symmetric p99 `LodoBaseError` + `--proxy-fallback` near-MODL fallback for modded statics missing `_LOD.nif` (`src/nativeemit.cpp`, `src/nifcli.cpp`).
-  * §10.1 #8 outer horizon ring fill + skirt generator (`src/features/far-lod/lodhorizon.h/.cpp`, `horizon-selftest` PASS).
-  * §10.2 #1 native Vulkan 1.2 4-stage compute cluster culling + Reverse-Z Hi-Z downsample shaders (`res/shaders/hlsl/far-lod/hlod_cluster_cull_cs.hlsl`, `hlod_hiz_downsample_cs.hlsl` -> `src/features/vkframe/*.spv.h`, DXC SPIR-V verified).
-  * §10.2 #3 bounded 64 KiB LRU page-pool manager (`src/features/far-lod/lodpagepool.h/.cpp`, `pagepool-selftest` PASS).
-  * §10.2 #4 conservative exterior occluder baker + `.lodocc` v1 container (`src/features/far-lod/lodoccluder.h/.cpp`, `occluder-selftest` PASS; real Commonwealth `occluder-bake` on `Fo4CS_Bakes`: **2,581 cells, 1,623,816 tris, 1,034,156 verts, 22.3 MB in 2.06 s**).
+  * §10.1 #8 outer horizon ring fill (`--horizon-fill` wired into `lodtfile.cpp` with 6-pass Laplacian smoothing & dry-cell water cleanup) + skirt generator (`src/features/far-lod/lodhorizon.h/.cpp`, `horizon-selftest` PASS; real Commonwealth `.lodl` baked in 6.5 s with 0 interior ESM mismatches and 7,620 false-sea cells eliminated, visually verified in FusionSkope Vulkan viewport).
+  * §10.2 #1 native Vulkan 1.2 4-stage compute cluster culling + Reverse-Z Hi-Z downsample shaders & runtime (`res/shaders/hlsl/far-lod/hlod_cluster_cull_cs.hlsl`, `hlod_hiz_downsample_cs.hlsl` -> `src/features/vkframe/*.spv.h`, `src/features/vkframe/vkhlodcull.h/.cpp`, **`vkHlodCullGpuSelfTest` PASS on NVIDIA GeForce RTX 5070 Ti**: frustum/backface-cone/unresident-page culling + bit-exact 16-bit atomic index compaction).
+  * §10.2 #3 & Phase B bounded 64 KiB LRU page-pool manager + deterministic 64 KiB cluster-DAG page assignment (`src/features/far-lod/lodpagepool.h/.cpp`, `pagepool-selftest` PASS).
+  * §10.2 #4 conservative exterior occluder baker + `.lodocc` v1 container (`src/features/far-lod/lodoccluder.h/.cpp`, `--exterior-occluders` wired into `lodgen`, `occluder-selftest` PASS; real Commonwealth `occluder-bake` on `Fo4CS_Bakes`: **2,581 cells, 1,623,816 tris, 1,034,156 verts, 21.2 MB in 2.06 s**).
   * §10.2 #5 O(N) dual-hull analytic far-shadow sweep with Earth curvature (`src/features/far-lod/lodfarsweep.h/.cpp`, `farsweep-selftest` PASS).
 
 **Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`

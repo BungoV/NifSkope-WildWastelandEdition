@@ -146,6 +146,38 @@ void LodPagePoolLru::beginFrameUpload( double budgetMs )
 	m_usedUploadMs = 0.0;
 }
 
+LodClusterPageAssignment lodAssignClusterPages( const std::vector<LodClusterPageInput> & clusters, int pageSizeBytes )
+{
+	LodClusterPageAssignment out;
+	const size_t n = clusters.size();
+	if ( n == 0 )
+		return out;
+	const quint32 cap = quint32( std::max( 4096, pageSizeBytes ) );
+	out.selfPageId.assign( n, 0u );
+	out.childPageId.assign( n, 0xFFFFFFFFu );
+
+	quint32 curPage = 0u;
+	quint32 curBytes = 0u;
+	for ( size_t i = 0; i < n; i++ ) {
+		const quint32 sz = std::max<quint32>( 64u, clusters[i].clusterBytes );
+		if ( curBytes > 0u && curBytes + sz > cap ) {
+			curPage++;
+			curBytes = 0u;
+		}
+		out.selfPageId[i] = curPage;
+		curBytes += sz;
+	}
+	out.pageCount = int( curPage + 1u );
+
+	// Propagate child -> parent page dependency so parent holds cut if child page is Pending/Unresident
+	for ( size_t i = 0; i < n; i++ ) {
+		const quint32 p = clusters[i].parentCluster;
+		if ( p < n && out.selfPageId[p] != out.selfPageId[i] )
+			out.childPageId[p] = out.selfPageId[i];
+	}
+	return out;
+}
+
 int lodPagePoolRunSelfTest( QString & logOut )
 {
 	int fails = 0;
@@ -181,6 +213,19 @@ int lodPagePoolRunSelfTest( QString & logOut )
 	check( pool.canUploadMore(), "upload budget open at 0 ms" );
 	pool.recordUploadMs( 2.1 );
 	check( !pool.canUploadMore(), "upload budget closes past 2.0 ms" );
+
+	// Phase B 64 KiB cluster-DAG page assignment test
+	std::vector<LodClusterPageInput> dag( 5 );
+	dag[0] = { 32000u, 0xFFFFFFFFu }; // root on page 0
+	dag[1] = { 32000u, 0u };          // fits on page 0 (64000 <= 65536)
+	dag[2] = { 32000u, 0u };          // spills to page 1 -> sets dag[0].childPageId = 1
+	dag[3] = { 40000u, 2u };          // spills to page 2 -> sets dag[2].childPageId = 2
+	dag[4] = { 16000u, 2u };          // fits on page 2
+	const LodClusterPageAssignment pa = lodAssignClusterPages( dag );
+	check( pa.pageCount == 3 && pa.selfPageId[0] == 0u && pa.selfPageId[2] == 1u && pa.selfPageId[3] == 2u,
+		"64 KiB cluster-DAG page packing splits cleanly across 3 pages" );
+	check( pa.childPageId[0] == 1u && pa.childPageId[2] == 2u && pa.childPageId[3] == 0xFFFFFFFFu,
+		"parent->child page dependency links populated for fallback cut" );
 
 	logOut += ( fails == 0 ) ? QStringLiteral( "PASS lodPagePoolRunSelfTest\n" ) : QStringLiteral( "FAIL lodPagePoolRunSelfTest\n" );
 	return fails == 0 ? 0 : 1;
