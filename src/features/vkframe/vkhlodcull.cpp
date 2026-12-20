@@ -544,6 +544,18 @@ struct PersistentVkCullSession {
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
 	VkPipeline pipeCull = VK_NULL_HANDLE;
+	VkDescriptorPool dpool = VK_NULL_HANDLE;
+	VkDescriptorSet dset = VK_NULL_HANDLE;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+
+	struct RingBuf {
+		VkBuffer buf = VK_NULL_HANDLE;
+		VkDeviceMemory mem = VK_NULL_HANDLE;
+		VkDeviceSize cap = 0;
+		void * mapped = nullptr;
+	};
+	RingBuf bUbo, bNodes, bSrcIdx, bDstIdx, bCmd, bPages;
+	bool descriptorsDirty = true;
 
 	PFN_vkDestroyInstance vkDestroyInstance = nullptr;
 	PFN_vkDestroyDevice vkDestroyDevice = nullptr;
@@ -758,7 +770,58 @@ struct PersistentVkCullSession {
 		vkQueueWaitIdle( queue );
 		vkFreeCommandBuffers( dev, pool, 1, &cmd );
 
+		// Allocate persistent descriptor pool, descriptor set, and reusable command buffer once
+		VkDescriptorPoolSize dps[4] = {
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, 1 }
+		};
+		VkDescriptorPoolCreateInfo dpci{};
+		dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		dpci.maxSets = 1; dpci.poolSizeCount = 4; dpci.pPoolSizes = dps;
+		vkCreateDescriptorPool( dev, &dpci, nullptr, &dpool );
+		VkDescriptorSetAllocateInfo dsai{};
+		dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		dsai.descriptorPool = dpool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
+		vkAllocateDescriptorSets( dev, &dsai, &dset );
+		vkAllocateCommandBuffers( dev, &cbai, &this->cmd );
+		descriptorsDirty = true;
+
 		ready = true;
+		return true;
+	}
+
+	void destroyRingBuf( RingBuf & b )
+	{
+		if ( b.mapped && b.mem ) vkUnmapMemory( dev, b.mem );
+		if ( b.buf ) vkDestroyBuffer( dev, b.buf, nullptr );
+		if ( b.mem ) vkFreeMemory( dev, b.mem, nullptr );
+		b = RingBuf{};
+	}
+
+	bool ensureRingBuf( RingBuf & b, VkDeviceSize need, VkBufferUsageFlags usage )
+	{
+		const VkDeviceSize want = ( need < 64 ) ? 64 : need;
+		if ( b.buf && b.cap >= want )
+			return false; // reused with zero allocation
+		destroyRingBuf( b );
+		b.cap = want + ( want / 4 ); // 25% headroom to avoid repeat reallocs
+		VkBufferCreateInfo bci{};
+		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bci.size = b.cap; bci.usage = usage; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		vkCreateBuffer( dev, &bci, nullptr, &b.buf );
+		VkMemoryRequirements mr{};
+		vkGetBufferMemoryRequirements( dev, b.buf, &mr );
+		VkMemoryAllocateInfo mai{};
+		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		mai.allocationSize = mr.size;
+		mai.memoryTypeIndex = findMemType( mp, mr.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		vkAllocateMemory( dev, &mai, nullptr, &b.mem );
+		vkBindBufferMemory( dev, b.buf, b.mem, 0 );
+		vkMapMemory( dev, b.mem, 0, b.cap, 0, &b.mapped );
+		descriptorsDirty = true;
 		return true;
 	}
 
@@ -766,6 +829,9 @@ struct PersistentVkCullSession {
 	{
 		if ( dev ) {
 			if ( vkQueueWaitIdle ) vkQueueWaitIdle( queue );
+			destroyRingBuf( bUbo ); destroyRingBuf( bNodes ); destroyRingBuf( bSrcIdx );
+			destroyRingBuf( bDstIdx ); destroyRingBuf( bCmd ); destroyRingBuf( bPages );
+			if ( dpool ) vkDestroyDescriptorPool( dev, dpool, nullptr );
 			if ( pipeCull ) vkDestroyPipeline( dev, pipeCull, nullptr );
 			if ( pipeLayout ) vkDestroyPipelineLayout( dev, pipeLayout, nullptr );
 			if ( dsl ) vkDestroyDescriptorSetLayout( dev, dsl, nullptr );
@@ -794,6 +860,10 @@ struct PersistentVkCullSession {
 		dsl = VK_NULL_HANDLE;
 		pipeLayout = VK_NULL_HANDLE;
 		pipeCull = VK_NULL_HANDLE;
+		dpool = VK_NULL_HANDLE;
+		dset = VK_NULL_HANDLE;
+		cmd = VK_NULL_HANDLE;
+		descriptorsDirty = true;
 	}
 
 	~PersistentVkCullSession() { shutdown(); }
@@ -835,138 +905,91 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	if ( !s.init( out.error ) )
 		return false;
 
-	struct GpuBuf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkDeviceSize size = 0; };
-	auto makeBuf = [&]( VkDeviceSize sz, VkBufferUsageFlags usage, const void * initData ) -> GpuBuf {
-		GpuBuf b;
-		b.size = ( sz < 16 ) ? 16 : sz;
-		VkBufferCreateInfo bci{};
-		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bci.size = b.size; bci.usage = usage; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		s.vkCreateBuffer( s.dev, &bci, nullptr, &b.buf );
-		VkMemoryRequirements mr{};
-		s.vkGetBufferMemoryRequirements( s.dev, b.buf, &mr );
-		VkMemoryAllocateInfo mai{};
-		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-		mai.allocationSize = mr.size;
-		mai.memoryTypeIndex = findMemType( s.mp, mr.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
-		s.vkAllocateMemory( s.dev, &mai, nullptr, &b.mem );
-		s.vkBindBufferMemory( s.dev, b.buf, b.mem, 0 );
-		if ( initData && sz > 0 ) {
-			void * ptr = nullptr;
-			s.vkMapMemory( s.dev, b.mem, 0, sz, 0, &ptr );
-			std::memcpy( ptr, initData, size_t( sz ) );
-			s.vkUnmapMemory( s.dev, b.mem );
-		}
-		return b;
-	};
-	auto destroyBuf = [&]( GpuBuf & b ) {
-		if ( b.buf ) s.vkDestroyBuffer( s.dev, b.buf, nullptr );
-		if ( b.mem ) s.vkFreeMemory( s.dev, b.mem, nullptr );
-		b = {};
-	};
-
 	std::vector<std::uint16_t> paddedSrc = srcIndices;
 	if ( ( paddedSrc.size() & 1u ) != 0u ) paddedSrc.push_back( 0u );
 	std::vector<std::uint32_t> pages = pageStates;
 	if ( pages.empty() ) pages.push_back( 1u );
 	std::uint32_t cmdInit[5] = { 0u, 1u, 0u, 0u, 0u };
 
-	GpuBuf bUbo = makeBuf( sizeof( FrameCullParamsGpu ), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &frameParams );
-	GpuBuf bNodes = makeBuf( VkDeviceSize( nodes.size() ) * sizeof( ClusterNodeGpu ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nodes.data() );
-	GpuBuf bSrcIdx = makeBuf( VkDeviceSize( paddedSrc.size() ) * sizeof( std::uint16_t ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, paddedSrc.data() );
-	GpuBuf bDstIdx = makeBuf( VkDeviceSize( paddedSrc.size() ) * sizeof( std::uint16_t ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nullptr );
-	GpuBuf bCmd = makeBuf( sizeof( cmdInit ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, cmdInit );
-	GpuBuf bPages = makeBuf( VkDeviceSize( pages.size() ) * sizeof( std::uint32_t ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, pages.data() );
+	const VkDeviceSize szUbo = sizeof( FrameCullParamsGpu );
+	const VkDeviceSize szNodes = VkDeviceSize( nodes.size() ) * sizeof( ClusterNodeGpu );
+	const VkDeviceSize szIdx = VkDeviceSize( paddedSrc.size() ) * sizeof( std::uint16_t );
+	const VkDeviceSize szCmd = sizeof( cmdInit );
+	const VkDeviceSize szPages = VkDeviceSize( pages.size() ) * sizeof( std::uint32_t );
 
-	VkDescriptorPoolSize dps[4] = {
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 },
-		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
-		{ VK_DESCRIPTOR_TYPE_SAMPLER, 1 }
-	};
-	VkDescriptorPoolCreateInfo dpci{};
-	dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	dpci.maxSets = 1; dpci.poolSizeCount = 4; dpci.pPoolSizes = dps;
-	VkDescriptorPool dpool = VK_NULL_HANDLE;
-	s.vkCreateDescriptorPool( s.dev, &dpci, nullptr, &dpool );
-	VkDescriptorSetAllocateInfo dsai{};
-	dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-	dsai.descriptorPool = dpool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &s.dsl;
-	VkDescriptorSet dset = VK_NULL_HANDLE;
-	s.vkAllocateDescriptorSets( s.dev, &dsai, &dset );
+	s.ensureRingBuf( s.bUbo, szUbo, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT );
+	s.ensureRingBuf( s.bNodes, szNodes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	s.ensureRingBuf( s.bSrcIdx, szIdx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	s.ensureRingBuf( s.bDstIdx, szIdx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	s.ensureRingBuf( s.bCmd, szCmd, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	s.ensureRingBuf( s.bPages, szPages, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
 
-	VkDescriptorBufferInfo bi0{ bUbo.buf, 0, bUbo.size };
-	VkDescriptorBufferInfo bi1{ bNodes.buf, 0, bNodes.size };
-	VkDescriptorBufferInfo bi2{ bSrcIdx.buf, 0, bSrcIdx.size };
-	VkDescriptorBufferInfo bi3{ bDstIdx.buf, 0, bDstIdx.size };
-	VkDescriptorBufferInfo bi4{ bCmd.buf, 0, bCmd.size };
-	VkDescriptorImageInfo ii5{ VK_NULL_HANDLE, s.hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-	VkDescriptorImageInfo ii6{ s.hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
-	VkDescriptorBufferInfo bi7{ bPages.buf, 0, bPages.size };
-	VkWriteDescriptorSet wds[8] = {};
-	for ( int i = 0; i < 8; i++ ) {
-		wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		wds[i].dstSet = dset; wds[i].dstBinding = std::uint32_t( i ); wds[i].descriptorCount = 1;
+	// Zero-allocation memcpy into persistently mapped host-coherent ring buffers
+	std::memcpy( s.bUbo.mapped, &frameParams, size_t( szUbo ) );
+	std::memcpy( s.bNodes.mapped, nodes.data(), size_t( szNodes ) );
+	std::memcpy( s.bSrcIdx.mapped, paddedSrc.data(), size_t( szIdx ) );
+	std::memcpy( s.bCmd.mapped, cmdInit, size_t( szCmd ) );
+	std::memcpy( s.bPages.mapped, pages.data(), size_t( szPages ) );
+
+	if ( s.descriptorsDirty ) {
+		VkDescriptorBufferInfo bi0{ s.bUbo.buf, 0, s.bUbo.cap };
+		VkDescriptorBufferInfo bi1{ s.bNodes.buf, 0, s.bNodes.cap };
+		VkDescriptorBufferInfo bi2{ s.bSrcIdx.buf, 0, s.bSrcIdx.cap };
+		VkDescriptorBufferInfo bi3{ s.bDstIdx.buf, 0, s.bDstIdx.cap };
+		VkDescriptorBufferInfo bi4{ s.bCmd.buf, 0, s.bCmd.cap };
+		VkDescriptorImageInfo ii5{ VK_NULL_HANDLE, s.hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		VkDescriptorImageInfo ii6{ s.hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+		VkDescriptorBufferInfo bi7{ s.bPages.buf, 0, s.bPages.cap };
+		VkWriteDescriptorSet wds[8] = {};
+		for ( int i = 0; i < 8; i++ ) {
+			wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			wds[i].dstSet = s.dset; wds[i].dstBinding = std::uint32_t( i ); wds[i].descriptorCount = 1;
+		}
+		wds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wds[0].pBufferInfo = &bi0;
+		wds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[1].pBufferInfo = &bi1;
+		wds[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[2].pBufferInfo = &bi2;
+		wds[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[3].pBufferInfo = &bi3;
+		wds[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[4].pBufferInfo = &bi4;
+		wds[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wds[5].pImageInfo = &ii5;
+		wds[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wds[6].pImageInfo = &ii6;
+		wds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[7].pBufferInfo = &bi7;
+		s.vkUpdateDescriptorSets( s.dev, 8, wds, 0, nullptr );
+		s.descriptorsDirty = false;
 	}
-	wds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wds[0].pBufferInfo = &bi0;
-	wds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[1].pBufferInfo = &bi1;
-	wds[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[2].pBufferInfo = &bi2;
-	wds[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[3].pBufferInfo = &bi3;
-	wds[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[4].pBufferInfo = &bi4;
-	wds[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wds[5].pImageInfo = &ii5;
-	wds[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wds[6].pImageInfo = &ii6;
-	wds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[7].pBufferInfo = &bi7;
-	s.vkUpdateDescriptorSets( s.dev, 8, wds, 0, nullptr );
 
-	VkCommandBufferAllocateInfo cbai{};
-	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	cbai.commandPool = s.pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	s.vkAllocateCommandBuffers( s.dev, &cbai, &cmd );
 	VkCommandBufferBeginInfo cbbi{};
 	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	s.vkBeginCommandBuffer( cmd, &cbbi );
+	s.vkBeginCommandBuffer( s.cmd, &cbbi );
 
 	TilePushGpu push{};
 	push.tileOriginAndCount[3] = u32AsFloat( std::uint32_t( nodes.size() ) );
 	push.surfaceInfo[0] = 0u;
 	push.surfaceInfo[1] = 1u;
 	push.surfaceInfo[2] = usePagePool ? 1u : 0u;
-	s.vkCmdBindPipeline( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeCull );
-	s.vkCmdBindDescriptorSets( cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeLayout, 0, 1, &dset, 0, nullptr );
-	s.vkCmdPushConstants( cmd, s.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+	s.vkCmdBindPipeline( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeCull );
+	s.vkCmdBindDescriptorSets( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeLayout, 0, 1, &s.dset, 0, nullptr );
+	s.vkCmdPushConstants( s.cmd, s.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
 	const std::uint32_t groups = ( std::uint32_t( nodes.size() ) + 63u ) / 64u;
-	s.vkCmdDispatch( cmd, groups, 1, 1 );
-	s.vkEndCommandBuffer( cmd );
+	s.vkCmdDispatch( s.cmd, groups, 1, 1 );
+	s.vkEndCommandBuffer( s.cmd );
 
 	const auto t0 = std::chrono::steady_clock::now();
 	VkSubmitInfo si{};
 	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+	si.commandBufferCount = 1; si.pCommandBuffers = &s.cmd;
 	s.vkQueueSubmit( s.queue, 1, &si, VK_NULL_HANDLE );
 	s.vkQueueWaitIdle( s.queue );
 	const auto t1 = std::chrono::steady_clock::now();
 	out.gpuSubmitMs = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
 
 	std::uint32_t outCmd[5] = {};
-	void * p = nullptr;
-	s.vkMapMemory( s.dev, bCmd.mem, 0, sizeof( outCmd ), 0, &p );
-	std::memcpy( outCmd, p, sizeof( outCmd ) );
-	s.vkUnmapMemory( s.dev, bCmd.mem );
+	std::memcpy( outCmd, s.bCmd.mapped, sizeof( outCmd ) );
 	out.survivingIndices = std::min<std::uint32_t>( outCmd[0], std::uint32_t( paddedSrc.size() ) );
 	if ( out.survivingIndices > 0 ) {
 		out.compactedIndices.resize( out.survivingIndices );
-		s.vkMapMemory( s.dev, bDstIdx.mem, 0, VkDeviceSize( out.survivingIndices ) * sizeof( std::uint16_t ), 0, &p );
-		std::memcpy( out.compactedIndices.data(), p, size_t( out.survivingIndices ) * sizeof( std::uint16_t ) );
-		s.vkUnmapMemory( s.dev, bDstIdx.mem );
+		std::memcpy( out.compactedIndices.data(), s.bDstIdx.mapped, size_t( out.survivingIndices ) * sizeof( std::uint16_t ) );
 	}
-
-	s.vkFreeCommandBuffers( s.dev, s.pool, 1, &cmd );
-	destroyBuf( bUbo ); destroyBuf( bNodes ); destroyBuf( bSrcIdx );
-	destroyBuf( bDstIdx ); destroyBuf( bCmd ); destroyBuf( bPages );
-	s.vkDestroyDescriptorPool( s.dev, dpool, nullptr );
 	return true;
 #endif
 }

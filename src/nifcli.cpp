@@ -58,6 +58,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodpagepool.h"
 #include "features/far-lod/lodmegabuffer.h"
 #include "features/far-lod/lodpolish.h"
+#include "features/far-lod/lodladdercache.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -9867,6 +9868,50 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return rc;
 	}
+	if ( cmd == QLatin1String( "laddercache-selftest" ) ) {
+		QString log;
+		const int rc = lodLadderCacheRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "geomorph-bake" ) ) {
+		// Usage: -no-gui geomorph-bake <in.lodo> <out.lodgeo>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: geomorph-bake <in.lodo> <out.lodgeo>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodoHeader h{}; LodoLibrary lib; QString e;
+		if ( !lodoRead( posArgs[0], &h, &lib, true, &e ) ) {
+			err() << "geomorph-bake read failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		std::vector<LodGeomorphDelta> deltas;
+		const LodGeomorphStats gst = lodBuildCollapseGeomorph( lib, deltas );
+		if ( !lodGeomorphWrite( posArgs[1], deltas, &e ) ) {
+			err() << "geomorph-bake write failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		std::vector<LodGeomorphDelta> checkD;
+		if ( !lodGeomorphRead( posArgs[1], checkD, &e ) || checkD.size() != deltas.size() ) {
+			err() << "geomorph-bake verify failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		out() << QString( "OK geomorph-bake: verts=%1 morphed=%2 root=%3 bytes=%4 elapsed=%5 ms\n" )
+			.arg( gst.totalVertices ).arg( gst.morphedVertices ).arg( gst.rootVertices )
+			.arg( qint64( deltas.size() ) * qint64( sizeof( LodGeomorphDelta ) ) + 16 )
+			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
 	if ( cmd == QLatin1String( "geomorph-stats" ) ) {
 		// Usage: -no-gui geomorph-stats <in.lodo>
 		QStringList posArgs;
@@ -10027,6 +10072,7 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodFarSweepRunSelfTest( log );
 		rc |= lodMegabufferRunSelfTest( log );
 		rc |= lodPolishRunSelfTest( log );
+		rc |= lodLadderCacheRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

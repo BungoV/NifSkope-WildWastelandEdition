@@ -50,6 +50,10 @@ struct LodGeomorphStats {
 LodGeomorphStats lodBuildCollapseGeomorph( const LodoLibrary & lib,
 	std::vector<LodGeomorphDelta> & outDeltas );
 
+//! Write/read CRC32-verified `.lodgeo` v1 geomorph sidecar beside `.lodo`.
+bool lodGeomorphWrite( const QString & outPath, const std::vector<LodGeomorphDelta> & deltas, QString * errorOut = nullptr );
+bool lodGeomorphRead( const QString & inPath, std::vector<LodGeomorphDelta> & deltasOut, QString * errorOut = nullptr );
+
 // ---- §10.1 #2: Automated impostor tone / albedo calibration ----
 struct LodImpostorToneCalib {
 	float gainR = 1.0f;

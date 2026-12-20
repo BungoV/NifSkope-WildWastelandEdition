@@ -6,10 +6,12 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <thread>
 
 namespace {
 
@@ -317,7 +319,11 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 	std::vector<quint16> flatIndices;
 
 	if ( compressPages ) {
-		compressedStream.reserve( qsizetype( nVerts * 16u ) );
+		// Precompute deterministic page vertex/index slices
+		std::vector<QByteArray> compPages( pageCount );
+		std::atomic<quint32> nextPage{ 0u };
+		std::atomic<bool> hadErr{ false };
+		QString firstErr;
 		for ( quint32 p = 0; p < pageCount; p++ ) {
 			LodoMegaPageDesc & pd = pages[p];
 			if ( pd.clusterFirst == 0xFFFFFFFFu ) pd.clusterFirst = 0;
@@ -328,27 +334,63 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 			totalVerts += pd.vertexCount;
 			totalIndices += pd.indexCount;
 			if ( pd.flags & LODO_MEGA_PAGE_ROOT_PINNED ) rootPinned++;
+			uncompressedPayloadBytes += size_t( pd.vertexCount ) * sizeof( LodoMegaVertex )
+				+ size_t( pd.indexCount ) * sizeof( quint16 );
+		}
 
-			const size_t vBytes = size_t( pd.vertexCount ) * sizeof( LodoMegaVertex );
-			const size_t iBytes = size_t( pd.indexCount ) * sizeof( quint16 );
-			const size_t rawBytes = vBytes + iBytes;
-			uncompressedPayloadBytes += rawBytes;
+		const unsigned hw = std::max( 1u, std::thread::hardware_concurrency() );
+		const unsigned nThreads = std::min<unsigned>( hw, std::max<unsigned>( 1u, pageCount ) );
+		auto worker = [&]() {
+			ZSTD_CCtx * cctx = ZSTD_createCCtx();
+			std::vector<char> rawPage;
+			for ( ;; ) {
+				const quint32 p = nextPage.fetch_add( 1u, std::memory_order_relaxed );
+				if ( p >= pageCount || hadErr.load( std::memory_order_relaxed ) )
+					break;
+				const size_t vBytes = size_t( pageVerts[p].size() ) * sizeof( LodoMegaVertex );
+				const size_t iBytes = size_t( pageIndices[p].size() ) * sizeof( quint16 );
+				const size_t rawBytes = vBytes + iBytes;
+				rawPage.resize( rawBytes );
+				if ( vBytes > 0 ) std::memcpy( rawPage.data(), pageVerts[p].data(), vBytes );
+				if ( iBytes > 0 ) std::memcpy( rawPage.data() + vBytes, pageIndices[p].data(), iBytes );
 
-			QByteArray rawPage( qsizetype( rawBytes ), Qt::Uninitialized );
-			if ( vBytes > 0 ) std::memcpy( rawPage.data(), pageVerts[p].data(), vBytes );
-			if ( iBytes > 0 ) std::memcpy( rawPage.data() + vBytes, pageIndices[p].data(), iBytes );
-
-			const size_t maxDst = ZSTD_compressBound( rawBytes );
-			QByteArray compBuf( qsizetype( maxDst ), Qt::Uninitialized );
-			const size_t csz = ZSTD_compress( compBuf.data(), maxDst, rawPage.constData(), rawBytes, 3 );
-			if ( ZSTD_isError( csz ) ) {
-				if ( errorOut ) *errorOut = QString( "ZSTD_compress failed on page %1: %2" )
-					.arg( p ).arg( QLatin1String( ZSTD_getErrorName( csz ) ) );
-				return false;
+				const size_t maxDst = ZSTD_compressBound( rawBytes );
+				QByteArray compBuf( qsizetype( maxDst ), Qt::Uninitialized );
+				const size_t csz = cctx
+					? ZSTD_compressCCtx( cctx, compBuf.data(), maxDst, rawPage.data(), rawBytes, 3 )
+					: ZSTD_compress( compBuf.data(), maxDst, rawPage.data(), rawBytes, 3 );
+				if ( ZSTD_isError( csz ) ) {
+					hadErr.store( true, std::memory_order_relaxed );
+					break;
+				}
+				compBuf.resize( qsizetype( csz ) );
+				compPages[p] = std::move( compBuf );
 			}
-			pd.byteOffset = quint32( compressedStream.size() );
-			pd.byteSize = quint32( csz );
-			compressedStream.append( compBuf.constData(), qsizetype( csz ) );
+			if ( cctx ) ZSTD_freeCCtx( cctx );
+		};
+
+		if ( nThreads <= 1u ) {
+			worker();
+		} else {
+			std::vector<std::thread> threads;
+			threads.reserve( nThreads );
+			for ( unsigned t = 0; t < nThreads; t++ )
+				threads.emplace_back( worker );
+			for ( std::thread & th : threads )
+				th.join();
+		}
+		if ( hadErr.load() ) {
+			if ( errorOut ) *errorOut = QStringLiteral( "ZSTD_compressCCtx failed during parallel page compression" );
+			return false;
+		}
+		qsizetype totalComp = 0;
+		for ( quint32 p = 0; p < pageCount; p++ )
+			totalComp += compPages[p].size();
+		compressedStream.reserve( totalComp );
+		for ( quint32 p = 0; p < pageCount; p++ ) {
+			pages[p].byteOffset = quint32( compressedStream.size() );
+			pages[p].byteSize = quint32( compPages[p].size() );
+			compressedStream.append( compPages[p] );
 		}
 	} else {
 		flatVerts.reserve( nVerts );

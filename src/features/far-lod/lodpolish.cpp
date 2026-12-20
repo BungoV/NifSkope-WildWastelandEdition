@@ -1,8 +1,12 @@
 #include "lodpolish.h"
 #include "lodofile.h"
+#include "lodvfile.h"
 
+#include <QFile>
+#include <QStandardPaths>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -171,6 +175,55 @@ LodGeomorphStats lodBuildCollapseGeomorph( const LodoLibrary & lib,
 	return st;
 }
 
+bool lodGeomorphWrite( const QString & outPath, const std::vector<LodGeomorphDelta> & deltas, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	constexpr quint32 kMagic = 0x4F45474CU; // 'L','G','E','O'
+	constexpr quint32 kVer = 1u;
+	struct GeoHdr { quint32 magic, version, count, crc32; };
+	const size_t payloadBytes = deltas.size() * sizeof( LodGeomorphDelta );
+	QByteArray buf( qsizetype( sizeof( GeoHdr ) + payloadBytes ), Qt::Uninitialized );
+	if ( payloadBytes > 0 )
+		std::memcpy( buf.data() + sizeof( GeoHdr ), deltas.data(), payloadBytes );
+	GeoHdr hdr{ kMagic, kVer, quint32( deltas.size() ),
+		lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( GeoHdr ) ), payloadBytes ) };
+	std::memcpy( buf.data(), &hdr, sizeof( GeoHdr ) );
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
+		return fail( QString( "cannot write %1" ).arg( outPath ) );
+	if ( f.write( buf ) != buf.size() )
+		return fail( QStringLiteral( "short write" ) );
+	f.close();
+	return true;
+}
+
+bool lodGeomorphRead( const QString & inPath, std::vector<LodGeomorphDelta> & deltasOut, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	QFile f( inPath );
+	if ( !f.open( QIODevice::ReadOnly ) )
+		return fail( QString( "cannot open %1" ).arg( inPath ) );
+	const QByteArray buf = f.readAll();
+	f.close();
+	struct GeoHdr { quint32 magic, version, count, crc32; };
+	if ( size_t( buf.size() ) < sizeof( GeoHdr ) )
+		return fail( QStringLiteral( "lodgeo truncated" ) );
+	GeoHdr hdr{};
+	std::memcpy( &hdr, buf.constData(), sizeof( GeoHdr ) );
+	if ( hdr.magic != 0x4F45474CU || hdr.version != 1u )
+		return fail( QStringLiteral( "lodgeo bad magic or version" ) );
+	const size_t want = size_t( hdr.count ) * sizeof( LodGeomorphDelta );
+	if ( size_t( buf.size() ) != sizeof( GeoHdr ) + want )
+		return fail( QStringLiteral( "lodgeo size mismatch" ) );
+	const quint32 crc = lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( GeoHdr ) ), want );
+	if ( crc != hdr.crc32 )
+		return fail( QStringLiteral( "lodgeo CRC32 mismatch" ) );
+	deltasOut.resize( hdr.count );
+	if ( want > 0 )
+		std::memcpy( deltasOut.data(), buf.constData() + sizeof( GeoHdr ), want );
+	return true;
+}
+
 LodImpostorToneCalib lodCalibrateImpostorTone(
 	std::vector<quint8> & rgba8Pixels,
 	float targetMeanR, float targetMeanG, float targetMeanB,
@@ -291,6 +344,13 @@ int lodPolishRunSelfTest( QString & logOut )
 		check( gst.morphedVertices == 3 && gst.rootVertices == 3, "Geomorph partitions fine vs root vertices" );
 		check( std::fabs( deltas[0].dx - 5.0f ) < 0.05f && std::fabs( deltas[2].dx - ( -5.0f ) ) < 0.05f && deltas[3].morphWeight == 0.0f,
 			"Geomorph L0->L1 deltas (+5, 0, -5) and root weight == 0" );
+		const QString geoPath = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_geotest.lodgeo" );
+		std::vector<LodGeomorphDelta> readBack;
+		QString gerr;
+		check( lodGeomorphWrite( geoPath, deltas, &gerr ) && lodGeomorphRead( geoPath, readBack, &gerr )
+			&& readBack.size() == deltas.size() && std::fabs( readBack[0].dx - deltas[0].dx ) < 1e-5f,
+			"lodgeo v1 write/read CRC32 round-trip PASS" );
+		QFile::remove( geoPath );
 	}
 
 	// 3. Automated impostor tone calibration

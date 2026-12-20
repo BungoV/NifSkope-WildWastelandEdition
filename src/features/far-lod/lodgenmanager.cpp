@@ -15,6 +15,7 @@ BSD License - see nifskope.h
 #include "nativeemit.h"
 #include "features/far-lod/lodmfile.h"
 #include "features/far-lod/lodoccluder.h"
+#include "features/far-lod/lodpolish.h"
 #include "gl/glproperty.h"
 #include "glview.h"
 #include "esmdata.h"
@@ -1961,6 +1962,10 @@ public:
 				tr( "Phase B: packs 36-byte quantized vertices with 6-byte axis-angle TBN and\n"
 					"64 KiB streaming page tables into .lodo v10 for GPU-driven culling.\n"
 					"Command line: --megabuffer" ) );
+			xB( f, "LodgenGeomorphCheck", QStringLiteral( "geomorph" ),
+				tr( "Emit geomorph sidecar (.lodgeo)" ), false,
+				tr( "Computes per-vertex collapse-map geomorph deltas across .lodo ladder\n"
+					"levels and writes a CRC32-verified .lodgeo sidecar beside .lodo." ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2261,6 +2266,7 @@ public:
 			showExtra( "exteriorOccluders", cs );
 			showExtra( "proxyFallback", cs );
 			showExtra( "megabuffer", cs );
+			showExtra( "geomorph", cs );
 			showExtra( "nativeLadder", cs );
 			showExtra( "nativeOccluders", cs );
 			showExtra( "nativeMode", cs );
@@ -3354,15 +3360,35 @@ private:
 						return lodgenStaticTops( w, QString(), cx0, cy0, cx1, cy1, want, st );
 					};
 				}
+				// Overlap read-only shadow heightmap bake concurrently with .lodl generation!
+				bool hmConcurrentOk = true;
+				QString hmWritten, hmErr;
+				std::thread hmThread;
+				const bool overlapHm = job.heightmap && !cancelFlag;
+				if ( overlapHm ) {
+					hmThread = std::thread( [&]() {
+						hmConcurrentOk = lodgenBakeHeightmap( w, job.outDir, job.heightmapSize, &hmWritten, &hmErr );
+					} );
+				}
 				QString written;
-				if ( !lodtWrite( w, job.outDir, o, &written, &err ) ) {
+				const bool lodlOk = lodtWrite( w, job.outDir, o, &written, &err );
+				if ( hmThread.joinable() )
+					hmThread.join();
+				if ( !lodlOk ) {
 					post( [this, err]() { finishWorld( false, err ); } );
 					return;
 				}
 				report += QStringLiteral( ".lodl: " ) + err.section( QChar( '\n' ), 0, 0 ) + QChar( '\n' );
+				if ( overlapHm ) {
+					if ( !hmConcurrentOk ) {
+						post( [this, hmErr]() { finishWorld( false, hmErr ); } );
+						return;
+					}
+					report += QStringLiteral( "heightmap (overlapped): " ) + QFileInfo( hmWritten ).fileName() + QChar( '\n' );
+				}
 			}
 		}
-		if ( job.heightmap && !cancelFlag ) {
+		if ( job.heightmap && ( !job.lodt || job.aoOnly ) && !cancelFlag ) {
 			post( [this]() { progress->setFormat( tr( "baking the shadow heightmap\u2026" ) ); } );
 			QString written;
 			if ( !lodgenBakeHeightmap( w, job.outDir, job.heightmapSize, &written, &err ) ) {
@@ -3959,6 +3985,21 @@ private:
 								tail += tr( ", %1" ).arg( occSummary );
 							else
 								tail += tr( ", lodocc: %1" ).arg( occErr );
+						}
+						if ( xb( "geomorph" ) ) {
+							const QString edid = world->worldspaceEdid();
+							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
+							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
+							const QString geoP  = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodgeo" );
+							LodoHeader gh{}; LodoLibrary glib; QString gerr;
+							if ( lodoRead( lodoP, &gh, &glib, false, &gerr ) ) {
+								std::vector<LodGeomorphDelta> deltas;
+								const LodGeomorphStats gst = lodBuildCollapseGeomorph( glib, deltas );
+								if ( lodGeomorphWrite( geoP, deltas, &gerr ) )
+									tail += tr( ", lodgeo: %1 morphed/%2 verts" ).arg( gst.morphedVertices ).arg( gst.totalVertices );
+								else
+									tail += tr( ", lodgeo: %1" ).arg( gerr );
+							}
 						}
 					} else
 						tail += tr( ", native: %1" ).arg( nerr );
