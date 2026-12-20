@@ -1327,6 +1327,12 @@ bool nifAppendLodiObjects( NifModel * nif, const QModelIndex & iRoot,
 							meshId = base.rep[q];
 							cnt.slotNearest++;
 						}
+				// Wave 316: the far ring's one fallback slot (LOD32 empty -> LOD16), see LodiSceneSpec::slotFallback
+				if ( meshId == LODO_NO_MESH && spec.slotFallback >= 0 && spec.slotFallback < 4
+					&& base.rep[spec.slotFallback] != LODO_NO_MESH && base.rep[spec.slotFallback] < lib.meshes.size() ) {
+					meshId = base.rep[spec.slotFallback];
+					cnt.slotNearest++;
+				}
 			} else {
 				for ( int r = 0; r < 4 && meshId == LODO_NO_MESH; r++ )
 					if ( base.rep[r] != LODO_NO_MESH && base.rep[r] < lib.meshes.size() )
@@ -1334,6 +1340,7 @@ bool nifAppendLodiObjects( NifModel * nif, const QModelIndex & iRoot,
 			}
 			if ( meshId == LODO_NO_MESH ) {
 				noMesh++;
+				cnt.noMesh++;
 				continue;
 			}
 			for ( int q = 0; q < 4; q++ )	// lane PERFLOAD1 P8: the preview's per-level census

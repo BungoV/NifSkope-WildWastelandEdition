@@ -42,7 +42,9 @@ void noteMaskLayout( ImpostorCardSet & set, bool rvaos, const QString & maskPath
 	if ( told.contains( lodmPath ) )
 		return;
 	told.insert( lodmPath );
-	std::fprintf( stderr, "impostor: stale bake %s: mask sheet %s is a pre-_rvaos _gsaos/_rmaos card sheet, drawn as before\n",
+	/* Wave 316: not "stale" -- the card arrays (layout v3) are written as _gsaos/_rmaos by every current bake
+	 * (lodgenCardMaskToRvaos has no caller), so the old wording accused all 37 Commonwealth sets of nothing. */
+	std::fprintf( stderr, "impostor: card set %s: mask sheet %s is _gsaos/_rmaos (no per-texel sky channel), drawn as such\n",
 		lodmPath.toLocal8Bit().constData(), maskPath.toLocal8Bit().constData() );
 }
 

@@ -7405,6 +7405,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	QMap<QString, ArrayClass> classes;               // "family|WxH" -> class (QMap: stable order)
 	QHash<QString, DDSTexture16 *> texCache;
 	int unreadable = 0, lodmLayers = 0, pbrmLayers = 0, ownEmitSources = 0, mergedLayers = 0, extraLayers = 0, aliasRows = 0;
+	int cardQuadSources = 0;   // impostor crossed-quad sheets, not mesh-array material (see below)
 	// lane LODSSS1: where each source's subsurface byte came from, per SOURCE (before the merge)
 	int sssFromPbrm = 0, sssFromLodm = 0, sssUnreadable = 0, sssNone = 0, sssAlphaTestedNone = 0;
 	int sssNotOptedIn = 0, glowOptIns = 0;   // lane LODOPTIN1
@@ -7463,9 +7464,25 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		const QString maskPath = ( lm.ok && !lm.mask.isEmpty() ) ? lm.mask
 			: hasPbrm ? ( ( pm.rmaos.enabled && pm.rmaos.pathValid && !pm.rmaos.lookupPath.isEmpty() ) ? pm.rmaos.lookupPath : QString() )
 			: src.tex7;
+		/* An impostor's crossed-quad card (lodgenCardShape) names its front|side sheet by its GAME path,
+		 * `Data\<card folder>\<id>_fs.DDS`, and that sheet sits in the card set's own folder, not under the
+		 * data root, until the mod is assembled. It is not mesh-array material: the card arrays (pass 3 of
+		 * lodgenWriteCardArrays) carry trees. Counted by name instead of as "unreadable" -- the Commonwealth
+		 * bake of 2026-12-20 reported "37 textures unreadable" and every one of the 37 was such a sheet. */
+		{
+			static const QString cardPrefix = QStringLiteral( "Data\\" ) + lodgenFo4csGameCardPath() + QChar( 92 );
+			if ( colorPath.startsWith( cardPrefix, Qt::CaseInsensitive )
+				&& colorPath.endsWith( QLatin1String( "_fs.DDS" ), Qt::CaseInsensitive ) ) {
+				cardQuadSources++;
+				continue;
+			}
+		}
 		const DDSTexture16 * d = lodgenLoadTexture( dataRoot, colorPath, texCache );
 		if ( !d ) {
 			unreadable++;
+			// the census counted these and named none: a source with no layer draws untextured far away, so say which
+			std::fprintf( stderr, "lodgen: arrays: unreadable colour texture '%s' (source %s, material '%s')\n",
+				colorPath.toLocal8Bit().constData(), srcKey.toLocal8Bit().constData(), src.material.toLocal8Bit().constData() );
 			continue;
 		}
 		const DDSTexture16 * nm = normalPath.isEmpty() ? nullptr : lodgenLoadTexture( dataRoot, normalPath, texCache );
@@ -7860,6 +7877,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			.arg( textures ).arg( arrays ).arg( legacyClasses ).arg( pbrClasses ).arg( lodmLayers )
 			.arg( ownEmitSources )
 			.arg( shapesWithLayer ).arg( shapesWithoutUv2 ).arg( unreadable );
+	if ( report && cardQuadSources > 0 )
+		*report += QStringLiteral( "; %1 impostor card sheet source(s) left to the card arrays" ).arg( cardQuadSources );
 	// the two clauses, only when they did something (the switches off leave the line as it was)
 	if ( report && pbrmLayers > 0 )
 		*report += QString( "; %1 layer(s) from .pbrm" ).arg( pbrmLayers );

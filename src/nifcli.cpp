@@ -9913,6 +9913,20 @@ int nifskopeCliMain( const QStringList & args )
 			err().flush();
 			return 2;
 		}
+		/* The third argument is a FOLDER: the pack writes <edid>.lodml and
+		 * <edid>.lodem inside it. A full-bake script once passed the two file
+		 * names instead, and the pack made a folder called "Commonwealth.lodml"
+		 * holding both files, so lod-consolidate found no meshlets and shipped
+		 * a 0.09 MB .geom.fslod with exit 0 everywhere (2026-12-20). */
+		if ( posArgs.size() > 3 || posArgs[2].endsWith( QLatin1String( ".lodml" ), Qt::CaseInsensitive )
+			|| posArgs[2].endsWith( QLatin1String( ".lodem" ), Qt::CaseInsensitive ) ) {
+			err() << "meshlet-pack: the third argument is the output FOLDER (the .lodml and .lodem "
+					 "are written inside it), not file names -- got '" << posArgs.mid( 2 ).join( QLatin1String( "' '" ) )
+				  << "'" << Qt::endl;
+			err() << "usage: meshlet-pack <world.lodo> <world.lodi> <outDir>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
 		QElapsedTimer t; t.start();
 		LodoHeader oh{}; LodoLibrary lib; QString e;
 		if ( !lodoRead( posArgs[0], &oh, &lib, true, &e ) ) {

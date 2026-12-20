@@ -4661,6 +4661,47 @@ bool wwLookdevDeckColour( float out[3], float horizon[3] )
 	return any;
 }
 
+/* Fusion's glowing deck (VolumetricCloudsModel.h weather table: Rad glow 0.5, Nuke 0.7; VolumetricCloudsRuntime.cpp
+ * ResolveLight inputs): the weather's Sunlight and Ambient rows and the GlowAmbient tint (Fog Near + Fog Far + Sky Upper),
+ * all as gamma 0..1, and the glow blended over the two weathers of the transition. Our classes: radstorm = Rad,
+ * smoke (a "nuke" EDID) = Nuke. false = no weather, or no glow. */
+bool wwLookdevGlowRows( float sun[3], float amb[3], float tint[3], float & glow )
+{
+	LdState & s = st();
+	glow = 0.0f;
+	if ( !s.haveWeather )
+		return false;
+	WwWeatherGen::In gin[2];
+	quint32 gid[2] = {};
+	float gpct = 1.0f;
+	const int gn = wwLookdevWeatherGen( gin, gid, gpct );
+	auto glowOf = []( const WwWeatherGen::In & w ) {
+		const char * c = WwWeatherGen::classify( w.edid, w.flags, w.precipType, w.thunder );
+		return std::strcmp( c, "radstorm" ) == 0 ? 0.5f : std::strcmp( c, "smoke" ) == 0 ? 0.7f : 0.0f;
+	};
+	if ( gn >= 1 ) {
+		glow = glowOf( gin[0] );
+		if ( gn >= 2 ) {
+			const float p = std::clamp( gpct, 0.0f, 1.0f );
+			glow = glowOf( gin[1] ) + ( glow - glowOf( gin[1] ) ) * p;
+		}
+	}
+	if ( !( glow > 0.0f ) )
+		return false;
+	const SkyFrame f = skyFrame();
+	float r[5][3];
+	const int rows[5] = { WwRowSunlight, WwRowAmbient, WwRowFogNear, WwRowFogFar, WwRowSkyUpper };
+	for ( int i = 0; i < 5; i++ )
+		EsmWeather::blendRowLab( s.w, rows[i], f.c.keys, r[i] );
+	for ( int c = 0; c < 3; c++ ) {
+		sun[c] = std::clamp( r[0][c] / 255.0f, 0.0f, 1.0f );
+		amb[c] = std::clamp( r[1][c] / 255.0f, 0.0f, 1.0f );
+		tint[c] = std::clamp( r[2][c] / 255.0f, 0.0f, 1.0f ) + std::clamp( r[3][c] / 255.0f, 0.0f, 1.0f )
+			+ std::clamp( r[4][c] / 255.0f, 0.0f, 1.0f );
+	}
+	return true;
+}
+
 // lane WATERUNDER5: the game's sky colour type 14 is this row, blended like every sky colour and kept as stored (no gamma)
 bool wwLookdevWaterMult( float rgb[3] )
 {

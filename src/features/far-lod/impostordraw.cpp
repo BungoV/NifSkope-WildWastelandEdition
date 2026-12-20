@@ -2060,7 +2060,10 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		FarCardsOff::putAt( cs.vsLoose, off.vsCardBase, &cardBase, 4 );
 		FarCardsOff::putAt( cs.vsLoose, off.vsFrameTableBase, &tabBase, 4 );
 
-		const std::int32_t iMask = haveMask ? 1 : 0, iEmiss = haveEmiss ? 1 : 0, iPbr = set.pbr ? 1 : 0;
+		// familyPbr carries two bits on this route (Wave 316): 1 = pbr family, 2 = the mask is a card _rvaos sheet,
+		// so farcards_view_ps reads gloss/specular, roughness/metallic and roughness/sky each from the right channel
+		const std::int32_t iMask = haveMask ? 1 : 0, iEmiss = haveEmiss ? 1 : 0,
+			iPbr = ( set.pbr ? 1 : 0 ) | ( set.maskRvaos ? 2 : 0 );
 		const float mipCap = float( set.mips );
 		const float covFloor = set.covOk() ? float( set.covFloor ) / 255.0f : 0.0f;
 		const float covBase = set.covOk() ? float( set.covBase ) / 255.0f : 0.0f;

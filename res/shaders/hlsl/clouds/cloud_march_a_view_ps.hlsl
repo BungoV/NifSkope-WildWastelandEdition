@@ -75,6 +75,7 @@ cbuffer LooseUniforms : register(b31, space0)
   float4 cvFus;	// Wave 282I: Fusion's VcSource: x 1 on (0 = red oursrc), y buried (near occlusion faded), z closing (deck MS), w the deck's mean column tau
   float4 cvFusDn;	// Wave 282I: rgb Fusion's L_dn (ground bounce x ambientBelow), w the deck share (no side light)
   float4 cvFusDeck;	// Wave 282I: rgb Fusion's deckC (the light under the deck, scene units); w < 0 = red noan
+  float4 cvGlow;	// Fusion's glowing deck (radstorm, blast zone): rgb the engine sun's chroma (luminance 1), w keepEngineTint; 0 = off
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -89,6 +90,12 @@ float3 cvToneFusion(float3 S)
     lu = lerp(lu, max(lu, cvDeckL.x), cvDeckHz.w);	// Wave 282H: Fusion VcSource, the reference rises to the deck's light as it closes
     float x = dot(S, float3(0.2126f, 0.7152f, 0.0722f)) / lu;
     return x > cvKnee ? S * (cvKnee * (1.0f + log(x / cvKnee)) / x) : S;
+}
+// Fusion ResolveLight under a glowing deck (keepEngineTint = clamp(2 glow)): the key keeps its luminance and takes the
+// weather's Sunlight chroma (cloudvol.cpp glowDeck); w 0 = the key as it was.
+float3 cvGlowKey(float3 k)
+{
+    return (cvGlow.w > 0.0f) ? lerp(k, cvGlow.rgb * dot(k, float3(0.2126f, 0.7152f, 0.0722f)), cvGlow.w) : k;
 }Texture2D<float4> cvMap : register(t0, space0);	// CLOUD1's map: R Low, G Mid, B Low sheet, A High coverage
 SamplerState _cvMap_sampler : register(s0, space0);
 Texture3D<float4> cvShape : register(t1, space0);	// 128^3 R8 Perlin-Worley (src/features/clouds/cloudnoise.h), period kCvShapeKm
@@ -773,7 +780,7 @@ void frag_main()
             float mu0 = dot(up, cvKeyW);
             float rArg6 = 6360.0f + p.z;
             float muArg5 = mu0;
-            float3 key = atTrans(cvTrans, _cvTrans_sampler, rArg6, muArg5) * cvKeyK;
+            float3 key = cvGlowKey(atTrans(cvTrans, _cvTrans_sampler, rArg6, muArg5) * cvKeyK);
             float cosTArg2 = cosT;
             float tauLArg2 = tauL;
             float ph = (cvFus.x > 0.5f) ? 0.0f : cvOctaveSum(cosTArg2, tauLArg2, cvPowder);	// Wave 282I: Fusion's source takes its own phase
@@ -991,7 +998,7 @@ void frag_main()
         float al = 1.0f - exp(-tau_1);
         float rArg5 = 6360.0f + p_1.z;
         float muArg4 = dot(up_1, cvKeyW);
-        float3 key_1 = atTrans(cvTrans, _cvTrans_sampler, rArg5, muArg4) * cvKeyK;
+        float3 key_1 = cvGlowKey(atTrans(cvTrans, _cvTrans_sampler, rArg5, muArg4) * cvKeyK);
         cvIceNow = cvIce.z;
         float cosTArg = cosT;
         float tauLArg = 0.5f * tau_1;
@@ -1043,7 +1050,7 @@ void frag_main()
         {
             float rArg2 = 6360.0f + o.z;
             float muArg = cvKeyW.z;
-            float3 keyH = ((atTrans(cvTrans, _cvTrans_sampler, rArg2, muArg) * cvKeyK) * max(cvKeyW.z, 0.0f)) / 3.1415927410125732421875f.xxx;
+            float3 keyH = (cvGlowKey(atTrans(cvTrans, _cvTrans_sampler, rArg2, muArg) * cvKeyK) * max(cvKeyW.z, 0.0f)) / 3.1415927410125732421875f.xxx;
             float3 clr = keyH + cvAmb;
             float3 und = (keyH * cvDeckAp.y) + (cvAmb * cvDeckAp.z);
             ap *= ((1.0f - cvDeckAp.x).xxx + (clamp(und / max(clr, 9.999999717180685365747194737196e-10f.xxx), 0.0f.xxx, 1.0f.xxx) * cvDeckAp.x));

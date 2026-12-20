@@ -106,6 +106,11 @@ struct LodiSceneSpec
 	/*! lane PERFLOAD1 P8: the LOD preview forced `slot` (lodpreview.h): a base with that slot empty draws its nearest
 	 *  authored slot (the finer on a tie) instead of nothing, counted in slotNearest */
 	bool slotNearest = false;
+	/*! Wave 316: 0..3 = when `slot` is empty on a base, draw this ONE other authored slot instead (counted in
+	 *  slotNearest); -1 = nothing. The far field's last ring asks slot 3 (LOD32), which 26 of 5165 Commonwealth
+	 *  bases author, so without it every placement past the third ring vanished; its fallback is slot 2 (LOD16),
+	 *  the coarse model the base authors for distance -- never the heavy slot 0/1 meshes. */
+	int slotFallback = -1;
 	//! > 0: when the placements come to more triangles than this, nothing is written to the document
 	//! (LodiAppendCounts::overBudget; tris = what it would have been) -- the far field's memory budget
 	qint64 maxTris = 0;
@@ -157,6 +162,8 @@ struct LodiAppendCounts
 	//! lane PERFLOAD1 P8: placements drawn per MNAM slot, and those drawn at their nearest slot (slotNearest)
 	qint64 slotRows[4] = { 0, 0, 0, 0 };
 	qint64 slotNearest = 0;
+	//! Wave 316: placements in the region and out of the hole whose base has no mesh at the asked slot (not drawn)
+	qint64 noMesh = 0;
 };
 
 /*! lane FIX1101A lodch (LATE ITEMs 11 + 16 + 20, "LOD channels on by default"): the far LOD draws the bake's AO

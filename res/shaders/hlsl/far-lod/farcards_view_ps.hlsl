@@ -204,7 +204,7 @@ cbuffer LooseUniforms : register(b31, space0)
     int cellSpecOcc;	// 0 off (the material AO alone), 1 on, 2 the hemi red (src/gl/celllights.h)
     float cellSpecSkyBase;	// the sky grid's slot 0 rides cellGi after its own slabs (6, or 12 with rooms): no new sampler
     float4 cellCubeMat;
-    bool familyPbr;	// false = legacy (gloss/specular), true = pbr
+    uint familyPbr;	// bit 0: pbr family (else legacy gloss/specular); bit 1: the mask is a card _rvaos sheet (Wave 316)
     float cardMipCap;	// spec 243: mips stop at 8 texels a side
 };
 Texture3D<float4> atApTex : register(t0, space0);
@@ -3875,9 +3875,17 @@ void frag_main()
     // Wave 241: OpenPBR v1.1.1 BRDF + thin-walled foliage subsurface scattering (parity with pbrm_default_ps.hlsl & PBRMaterialEditorQt).
     float3 cClamped = clamp(colour.xyz, 0.0f.xxx, 1.0f.xxx);
     float3 base = lerp(cClamped / 12.92f, pow((cClamped + 0.055f) / 1.055f, 2.4f.xxx), step(0.04045f.xxx, cClamped));
-    float rough = hasMaskSheet ? clamp(mask.r, OPENPBR_MIN_PERCEPTUAL_ROUGHNESS, 1.0f) : 0.78f;
+    // Wave 316: the mask's layout follows the set, as impostor_oct.frag reads it. lodgen's card arrays are per family
+    // (layout v3): legacy _gsaos = R gloss, G specular; pbr _rmaos = R roughness, G metallic -- neither carries sky
+    // visibility. Only a card _rvaos sheet (familyPbr bit 1) has R roughness and G sky. Reading every sheet as _rvaos
+    // took a legacy layer's specular (0.08..0.26 on the Commonwealth's lichen trees) as its sky visibility and its
+    // gloss as roughness.
+    bool maskPbrFam = (familyPbr & 1u) != 0u;
+    bool maskRvaosSheet = (familyPbr & 2u) != 0u;
+    float roughRaw = (maskPbrFam || maskRvaosSheet) ? mask.r : (1.0f - mask.r);
+    float rough = hasMaskSheet ? clamp(roughRaw, OPENPBR_MIN_PERCEPTUAL_ROUGHNESS, 1.0f) : 0.78f;
     float ao = (useBakedAo && hasMaskSheet) ? clamp(mask.b, 0.0f, 1.0f) : 1.0f;
-    float skyVis = (hasMaskSheet && mask.g > 0.002f) ? clamp(mask.g, 0.0f, 1.0f) : 1.0f;
+    float skyVis = (hasMaskSheet && maskRvaosSheet && mask.g > 0.002f) ? clamp(mask.g, 0.0f, 1.0f) : 1.0f;
     float combinedAo = clamp(ao * skyVis, 0.0f, 1.0f);
     float sssW = clamp(sssTex.a, 0.0f, 1.0f);
     float3 sssClamped = clamp(sssTex.rgb, 0.0f.xxx, 1.0f.xxx);

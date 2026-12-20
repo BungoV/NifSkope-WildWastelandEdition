@@ -42,6 +42,7 @@
 // lane CLOUD2: the volume clouds (cloudvol.h). The march, resolve and composite are res/shaders/cloud_*.frag.
 
 bool wwLookdevDeckColour( float out[3], float horizon[3] );	// Wave 282I: gl/lookdevstage.cpp (declared here: lookdevstage.h has many includers)
+bool wwLookdevGlowRows( float sun[3], float amb[3], float tint[3], float & glow );	// gl/lookdevstage.cpp: Fusion's glowing deck inputs
 
 namespace
 {
@@ -717,6 +718,8 @@ struct CvRedo
 	float fusDeck[4] = { 0.0f, 0.0f, 0.0f, 1.0f };	// Wave 282I: cvFusDeck (deckC; w < 0 = red noan)
 	float deckAbs[3] = { 0.0f, 0.0f, 0.0f }, hzAbs[3] = { 0.0f, 0.0f, 0.0f };	// Wave 282I: Fusion's DeckColour, Horizon (log)
 	float hazeAbs = 0.0f;	// Wave 282I: cvDeckL.z (Fusion's absolute horizon luminance for the closing haze; 0 = ap's)
+	float glow[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// cvGlow: rgb the engine sun's chroma (luminance 1), w Fusion's keepEngineTint; 0 = off
+	float glowW = 0.0f, glowGain = 1.0f;	// the weather's glow and the ambient's luminance gain (log)
 	int tier = 0, hw = 1, hh = 1, mw = 1, mh = 1, stride = 1, cur = 0, prev = 1;
 	float phase[2] = {}, frameNo = 0.0f;
 	int blueSlice = 0;	// lane CLOUD5 round 2: the blue noise slice of this 16-frame refresh cycle
@@ -1741,6 +1744,53 @@ void fusionSource( const WwAtmoFrame & f, const float keyW[3], float keyK, float
 	d.deckHaze = ( d.fus[0] > 0.5f && !red( "nohaze" ) ) ? d.deckHz[3] : 0.0f;	// VcApplyAir's ta under the closing deck
 }
 
+/* Fusion's glowing deck (radstorm glow 0.5, blast zone 0.7; VolumetricClouds.h ResolveLight, VolumetricCloudsModel.h
+ * GlowAmbient). Fusion lights such a deck with the engine's own colours: keepEngineTint = clamp(2 glow) drops the clear
+ * air's tint from the sun, which is then the weather's Sunlight row (^2.2), and the engine ambient (gamma) moves toward the
+ * weather's tint (Fog Near + Fog Far + Sky Upper) at a luminance no lower than 0.45, by glow, before its ^2.2. Our light
+ * is physical and in scene units, so units are not grafted: the key keeps its luminance and takes the Sunlight row's
+ * chroma by keepEngineTint (cvGlow, in the shader); the ambient keeps its luminance x Fusion's own luminance gain (a
+ * ratio, glowed over unglowed engine ambient, at most 16) and takes the glowed ambient's chroma. Before deckClosing,
+ * so the deck terms see it. Red noglow: none (the march as before, byte for byte). */
+void glowDeck( CvRedo & d )
+{
+	auto lum = []( const float v[3] ) { return 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2]; };
+	d.glow[0] = d.glow[1] = d.glow[2] = 1.0f;
+	d.glow[3] = 0.0f;
+	d.glowW = 0.0f;
+	d.glowGain = 1.0f;
+	float sunG[3], ambG[3], tintG[3], glow = 0.0f;
+	if ( red( "noglow" ) || !wwLookdevGlowRows( sunG, ambG, tintG, glow ) )
+		return;
+	glow = std::clamp( glow, 0.0f, 1.0f );
+	d.glowW = glow;
+	float sunL[3];
+	for ( int c = 0; c < 3; c++ )
+		sunL[c] = std::pow( sunG[c], 2.2f );
+	const float ls = lum( sunL );
+	if ( ls > 1e-6f ) {
+		for ( int c = 0; c < 3; c++ )
+			d.glow[c] = std::min( sunL[c] / ls, 8.0f );
+		d.glow[3] = std::clamp( 2.0f * glow, 0.0f, 1.0f );
+	}
+	const float lt = lum( tintG );
+	if ( !( lt > 1e-4f ) )
+		return;
+	float a0[3], a1[3];
+	const float target = std::max( lum( ambG ), 0.45f );	// Fusion kGlowLuma
+	for ( int c = 0; c < 3; c++ ) {
+		a0[c] = std::pow( ambG[c], 2.2f );
+		a1[c] = std::pow( std::max( ambG[c] + ( tintG[c] / lt * target - ambG[c] ) * glow, 0.0f ), 2.2f );
+	}
+	const float l0 = lum( a0 ), l1 = lum( a1 );
+	if ( !( l1 > 1e-6f ) )
+		return;
+	d.glowGain = l0 > 1e-6f ? std::clamp( l1 / l0, 1.0f, 16.0f ) : 1.0f;
+	const float L = lum( d.amb ) * d.glowGain;
+	for ( int c = 0; c < 3; c++ )
+		d.amb[c] = L * a1[c] / l1;
+}
+
 struct CvMarchFields
 {
 	const WwVkPresent::FxField *cvCal, *baseKm, *topKm, *density, *coverage, *sheet, *mapRect, *windKm;
@@ -1748,7 +1798,7 @@ struct CvMarchFields
 	const WwVkPresent::FxField *cam, *proj, *camKm, *histSize, *stride, *phase, *steps, *taps, *octaves, *lightKm;
 	const WwVkPresent::FxField *blueSlice, *phasePrm, *ice, *shaft, *amb, *ambOn, *apOn, *deckAp;
 	const WwVkPresent::FxField *frame, *maxKm, *slab, *probe, *msOn, *msG, *waterK, *topOn, *ambDark;
-	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee, *powder, *deckHz, *deckL, *fus, *fusDn, *fusDeck;
+	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee, *powder, *deckHz, *deckL, *fus, *fusDn, *fusDeck, *glow;
 	const WwVkPresent::FxField *atRay, *atMieS, *atMieE, *atHaze, *atOzone, *atG, *atHazeAlbedo, *atHazeSpec, *atMsOld;
 
 	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
@@ -1762,7 +1812,7 @@ struct CvMarchFields
 			F( "cvSteps" ), F( "cvTaps" ), F( "cvOctaves" ), F( "cvLightKm" ),
 			F( "cvBlueSlice" ), F( "cvPhasePrm" ), F( "cvIce" ), F( "cvShaft" ), F( "cvAmb" ), F( "cvAmbOn" ), F( "cvApOn" ), F( "cvDeckAp" ),
 			F( "cvFrame" ), F( "cvMaxKm" ), F( "cvSlab" ), F( "cvProbe" ), F( "cvMsOn" ), F( "cvMsG" ), F( "cvWaterK" ), F( "cvTopOn" ), F( "cvAmbDark" ),
-			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ), F( "cvPowder" ), F( "cvDeckHz" ), F( "cvDeckL" ), F( "cvFus" ), F( "cvFusDn" ), F( "cvFusDeck" ),
+			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ), F( "cvPowder" ), F( "cvDeckHz" ), F( "cvDeckL" ), F( "cvFus" ), F( "cvFusDn" ), F( "cvFusDeck" ), F( "cvGlow" ),
 			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" )
 		};
 	}
@@ -1912,6 +1962,7 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	mp.f4( mf.fus, d.fus[0], d.fus[1], d.fus[2], d.fus[3] );	// Wave 282I
 	mp.f4( mf.fusDn, d.fusDn[0], d.fusDn[1], d.fusDn[2], d.fusDn[3] );
 	mp.f4( mf.fusDeck, d.fusDeck[0], d.fusDeck[1], d.fusDeck[2], d.fusDeck[3] );
+	mp.f4( mf.glow, d.glow[0], d.glow[1], d.glow[2], d.glow[3] );	// Fusion's glowing deck (glowDeck)
 	mp.f1( mf.frame, d.frameNo );
 	mp.f1( mf.maxKm, pr.maxKm );
 	mp.f1( mf.slab, 0.0f );
@@ -1983,12 +2034,12 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 
 	{	// the march's bands and coverage tables, once a change (a sky that draws nothing says which input is empty)
 		static std::string lastBands;
-		char buf[1024];
+		char buf[1536];
 		std::snprintf( buf, sizeof( buf ),
 			"cloudvol: native bands low %.2f..%.2f km d %.2f cov %.3f | mid %.2f..%.2f km d %.2f cov %.3f | sheet %.3f"
 			" | cal low @.25 %.3f @.5 %.3f @.95 %.3f @1 %.3f | deckAp on %.0f cover %.3f tKey %.3f tSky %.3f | amb %.3g,%.3g,%.3g keyK %.3g"
 			" | deck closing %.2f hz %.2f,%.2f,%.2f under %.3g | low tint %.2f,%.2f,%.2f"
-			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g under %.3g\n",
+			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g under %.3g | glow %.2f key %.2f,%.2f,%.2f keep %.2f gain %.3g\n",
 			double( d.b.baseKm[0] ), double( d.b.topKm[0] ), double( d.b.density[0] ), double( d.b.coverage[0] ),
 			double( d.b.baseKm[1] ), double( d.b.topKm[1] ), double( d.b.density[1] ), double( d.b.coverage[1] ),
 			double( d.b.sheet ), double( V::calAt( cal, 0.25f ) ), double( V::calAt( cal, 0.5f ) ),
@@ -1999,7 +2050,8 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 			double( d.fus[0] ), double( d.fus[1] ), double( d.fus[2] ), double( d.fus[3] ), double( d.fusDn[0] ),
 			double( d.fusDn[1] ), double( d.fusDn[2] ), double( d.fusDeck[0] ), double( d.fusDeck[1] ), double( d.fusDeck[2] ),
 			double( d.deckAbs[0] ), double( d.deckAbs[1] ), double( d.deckAbs[2] ), double( d.hzAbs[0] ), double( d.hzAbs[1] ),
-			double( d.hzAbs[2] ), double( 0.2126f * d.fusDeck[0] + 0.7152f * d.fusDeck[1] + 0.0722f * d.fusDeck[2] ) );
+			double( d.hzAbs[2] ), double( 0.2126f * d.fusDeck[0] + 0.7152f * d.fusDeck[1] + 0.0722f * d.fusDeck[2] ),
+			double( d.glowW ), double( d.glow[0] ), double( d.glow[1] ), double( d.glow[2] ), double( d.glow[3] ), double( d.glowGain ) );
 		if ( lastBands != buf ) {
 			lastBands = buf;
 			fputs( buf, stderr );
@@ -2549,6 +2601,7 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 			d.deckAp[2] = on ? dk[2] : 1.0f;
 			d.deckAp[3] = on ? 1.0f : 0.0f;
 		}
+		glowDeck( d );	// Fusion's glowing deck: the radstorm's engine sun and glowed ambient (red noglow)
 		deckClosing( f, keyW, keyK, b.coverage[0], d );	// Wave 282H: Fusion's closing deck (red nodeck)
 		fusionSource( f, keyW, keyK, b.coverage[0], d );	// Wave 282I: Fusion's VcSource (red oursrc)
 		d.tier = s.tier;

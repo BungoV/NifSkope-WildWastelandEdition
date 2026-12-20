@@ -1388,6 +1388,13 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 			// lane PERFLOAD1 P8: the LOD preview's forced level pins every ring to its slot (nearest when empty)
 			os.slot = LodPreview::objectSlot() >= 0 ? LodPreview::objectSlot() : defs[i].slot;
 			os.slotNearest = LodPreview::objectSlot() >= 0;
+			/* Wave 316: the last ring asks MNAM slot 3 (LOD32), which almost no base authors (26 of 5165 on the
+			 * Commonwealth bake, all near the middle), so every placement past the third ring drew nothing -- 0 tris
+			 * in ring 4 on every view. The stock chunk builder never picks slot 3 either; a base's distance model
+			 * is its slot 2 (LOD16). WW_CELL_FARLOD_SLOT3_FALLBACK=0 is the way back (strict slot 3). */
+			if ( LodPreview::objectSlot() < 0 && defs[i].slot == 3
+				&& !( wwEnvIsSet( "WW_CELL_FARLOD_SLOT3_FALLBACK" ) && wwEnvInt( "WW_CELL_FARLOD_SLOT3_FALLBACK" ) == 0 ) )
+				os.slotFallback = 2;
 			os.namePrefix = QStringLiteral( "FarLOD r%1 " ).arg( int( i ) );
 			os.shift[0] = shift[0];
 			os.shift[1] = shift[1];
@@ -1435,6 +1442,11 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 					.arg( oc.tris > 0 ? ( wsA - wsR ) * 1024.0 * 1024.0 / double( oc.tris ) : 0.0, 0, 'f', 0 )
 					.arg( sideMesh ? QStringLiteral( "arrays beside the document" ) : QStringLiteral( "document rows" ) )
 					.arg( QStringLiteral( "estimate %1" ).arg( kBytesPerTri, 0, 'f', 0 ) ) ) );
+			// Wave 316: the rectangles the placements were read against, so an all-hole ring names why
+			say( QStringLiteral( "far lod: objects ring %1 region cells %2,%3..%4,%5, hole %6,%7..%8,%9; %10 with no mesh "
+				"at slot %11 (fallback slot %12)" ).arg( int( i ) )
+				.arg( os.x0 ).arg( os.y0 ).arg( os.x1 ).arg( os.y1 ).arg( os.hx0 ).arg( os.hy0 ).arg( os.hx1 ).arg( os.hy1 )
+				.arg( oc.noMesh ).arg( os.slot ).arg( os.slotFallback ) );
 			if ( oc.instanced )
 				say( QStringLiteral( "far lod: objects ring %1 instanced: %2 placements, %3 rows drawn, %4 tris drawn; "
 					"unique copy %5 verts %6 tris; geometry %7 MB + placement rows %8 MB" ).arg( int( i ) ).arg( oc.placed )
