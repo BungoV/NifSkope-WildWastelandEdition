@@ -4174,7 +4174,7 @@ private:
 								}
 								if ( haveLodi ) {
 									std::vector<FsLod::FarEmitterProxy> ems;
-									lodBuildFarEmitters( mlib, mlodi, ems, 512.0f );
+									lodBuildFarEmitters( mlib, mlodi, ems, 512.0f, &ih );
 									if ( lodFarEmittersWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodem" ), ems, &serr ) )
 										tail += tr( ", lodem: %1" ).arg( ems.size() );
 								}
@@ -4190,7 +4190,7 @@ private:
 							}
 							if ( xb( "envProbes" ) && QFileInfo::exists( lodlP ) ) {
 								LodEnvProbeGrid pgrid;
-								if ( lodEnvProbeBake( lodlP, haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, LodEnvProbeConfig(), pgrid, &serr )
+								if ( lodEnvProbeBake( lodlP, haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, LodEnvProbeConfig(), pgrid, &serr, haveLodi ? &ih : nullptr )
 									&& lodEnvProbeWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodprb" ), pgrid, &serr ) ) {
 									tail += tr( ", lodprb: %1x%2" ).arg( pgrid.header.gridW ).arg( pgrid.header.gridH );
 								} else {
@@ -4211,7 +4211,7 @@ private:
 								LodCellDepManifest oldMan, newMan;
 								const bool hadOld = QFileInfo::exists( depP ) && lodDepRead( depP, oldMan, &serr );
 								if ( lodDepBuildManifest( QFileInfo::exists( lodlP ) ? lodlP : QString(),
-										haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, newMan, &serr )
+										haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, newMan, &serr, haveLodi ? &ih : nullptr )
 									&& lodDepWrite( depP, newMan, &serr ) ) {
 									if ( hadOld ) {
 										const LodDirtyCellDiff diff = lodDepDiffCells( oldMan, newMan );

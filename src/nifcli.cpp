@@ -67,6 +67,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/loddep.h"
 #include "features/far-lod/lodgdeflate.h"
 #include "features/far-lod/lodpak.h"
+#include "features/far-lod/lodbundle.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -9940,13 +9941,13 @@ int nifskopeCliMain( const QStringList & args )
 			err() << "meshlet-pack write/verify failed: " << e << Qt::endl; err().flush(); return 1;
 		}
 
-		// #3: World-space 4x4 cell HLOD super-clusters
+		// #3: World-space 4x4 cell HLOD super-clusters (exact decoded worldspace coordinates)
 		std::vector<FsLod::SuperClusterDesc> blocks;
-		const LodSuperClusterStats scs = lodBuildWorldSuperClusters( lib, lodi, 4, blocks );
+		const LodSuperClusterStats scs = lodBuildWorldSuperClusters( lib, lodi, 4, blocks, &ih );
 
 		// #6: Distant night skyline far-emitter proxies (.lodem)
 		std::vector<FsLod::FarEmitterProxy> emitters, chkEm;
-		lodBuildFarEmitters( lib, lodi, emitters, 512.0f );
+		lodBuildFarEmitters( lib, lodi, emitters, 512.0f, &ih );
 		const QString emOut = QDir( posArgs[2] ).filePath( baseName + QStringLiteral( ".lodem" ) );
 		if ( !lodFarEmittersWrite( emOut, emitters, &e ) || !lodFarEmittersRead( emOut, chkEm, &e ) ) {
 			err() << "meshlet-pack lodem failed: " << e << Qt::endl; err().flush(); return 1;
@@ -10036,7 +10037,7 @@ int nifskopeCliMain( const QStringList & args )
 		const bool hasLodi = hasLodo && lodiRead( posArgs[2], &ih, &lodi, false, &e );
 		LodEnvProbeConfig cfg;
 		LodEnvProbeGrid grid, chk;
-		if ( !lodEnvProbeBake( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, cfg, grid, &e )
+		if ( !lodEnvProbeBake( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, cfg, grid, &e, hasLodi ? &ih : nullptr )
 			|| !lodEnvProbeWrite( posArgs[3], grid, &e )
 			|| !lodEnvProbeRead( posArgs[3], chk, &e ) ) {
 			err() << "envprobe-bake failed: " << e << Qt::endl; err().flush(); return 1;
@@ -10182,7 +10183,7 @@ int nifskopeCliMain( const QStringList & args )
 		const bool hasLodi = hasLodo && lodiRead( posArgs[2], &ih, &lodi, false, &e );
 		LodSdfConfig cfg;
 		LodClipmapSdf sdf, chk;
-		if ( !lodSdfBake( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, cfg, sdf, &e )
+		if ( !lodSdfBake( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, cfg, sdf, &e, hasLodi ? &ih : nullptr )
 			|| !lodSdfWrite( posArgs[3], sdf, &e )
 			|| !lodSdfRead( posArgs[3], chk, &e ) ) {
 			err() << "sdf-bake failed: " << e << Qt::endl; err().flush(); return 1;
@@ -10208,7 +10209,7 @@ int nifskopeCliMain( const QStringList & args )
 		const bool hasLodo = lodoRead( posArgs[1], &oh, &lib, false, &e );
 		const bool hasLodi = hasLodo && lodiRead( posArgs[2], &ih, &lodi, false, &e );
 		LodCellDepManifest man, chk;
-		if ( !lodDepBuildManifest( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, man, &e )
+		if ( !lodDepBuildManifest( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, man, &e, hasLodi ? &ih : nullptr )
 			|| !lodDepWrite( posArgs[3], man, &e )
 			|| !lodDepRead( posArgs[3], chk, &e ) ) {
 			err() << "dep-manifest failed: " << e << Qt::endl; err().flush(); return 1;
@@ -10269,6 +10270,30 @@ int nifskopeCliMain( const QStringList & args )
 			.arg( double( st.archiveBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
 			.arg( QString::number( chk.header.tocCrc32, 16 ) )
 			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "lod-consolidate" ) ) {
+		// Usage: -no-gui lod-consolidate <worldDir> <edid> <outDir> [sidecarDir]
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 3 ) {
+			err() << "usage: lod-consolidate <worldDir> <edid> <outDir> [sidecarDir]" << Qt::endl; err().flush(); return 2;
+		}
+		const QString sideDir = ( posArgs.size() >= 4 ) ? posArgs[3] : QString();
+		QElapsedTimer t; t.start();
+		LodConsolidateStats st{}; QString e;
+		if ( !lodConsolidateWorldspace( posArgs[0], posArgs[1], posArgs[2], sideDir, &st, &e ) ) {
+			err() << "lod-consolidate failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		const double legacyMB = double( st.legacyTotalBytes ) / ( 1024.0 * 1024.0 );
+		const double totalMB = double( st.worldFileBytes + st.geomFileBytes + st.placeFileBytes ) / ( 1024.0 * 1024.0 );
+		out() << QString( "OK lod-consolidate: 3 files (.world=%1 MB [%2s] | .geom=%3 MB [%4s, 0 dup 16-tri] | .place=%5 MB [%6s]) | legacy=%7 MB -> unified=%8 MB | elapsed=%9 ms\n" )
+			.arg( double( st.worldFileBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 ).arg( st.worldSections )
+			.arg( double( st.geomFileBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 ).arg( st.geomSections )
+			.arg( double( st.placeFileBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 ).arg( st.placeSections )
+			.arg( legacyMB, 0, 'f', 2 ).arg( totalMB, 0, 'f', 2 ).arg( t.elapsed() );
 		out().flush();
 		return 0;
 	}
@@ -10478,6 +10503,7 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodDepRunSelfTest( log );
 		rc |= lodGDeflateRunSelfTest( log );
 		rc |= lodPakRunSelfTest( log );
+		rc |= lodBundleRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

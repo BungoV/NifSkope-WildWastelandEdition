@@ -7,6 +7,7 @@
 #include <vector>
 
 struct LodoLibrary;
+struct LodiHeader;
 struct LodiTable;
 
 /*! Wave 294 (#2): Global / Clipmap 3D Signed Distance Field (`.lodsdf` v1)
@@ -37,7 +38,8 @@ struct LodSdfConfig {
 
 //! Bake a 3-clipmap 3D Signed Distance Field from `.lodl` terrain (+ optional `.lodo`/`.lodi` buildings/overpasses).
 bool lodSdfBake( const QString & lodlPath, const LodoLibrary * optLodo, const LodiTable * optLodi,
-	const LodSdfConfig & cfg, LodClipmapSdf & outSdf, QString * errorOut = nullptr );
+	const LodSdfConfig & cfg, LodClipmapSdf & outSdf, QString * errorOut = nullptr,
+	const LodiHeader * optLodiHdr = nullptr );
 
 //! Sample world-space signed distance (FO4 units, negative = inside solid) from the finest covering clipmap.
 float lodSdfSample( const LodClipmapSdf & sdf, float wx, float wy, float wz );

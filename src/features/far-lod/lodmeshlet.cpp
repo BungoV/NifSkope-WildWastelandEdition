@@ -920,7 +920,7 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 }
 
 LodSuperClusterStats lodBuildWorldSuperClusters( const LodoLibrary & lib, const LodiTable & lodi,
-	int blockCells, std::vector<FsLod::SuperClusterDesc> & outBlocks )
+	int blockCells, std::vector<FsLod::SuperClusterDesc> & outBlocks, const LodiHeader * lodiHdr )
 {
 	outBlocks.clear();
 	LodSuperClusterStats st{};
@@ -937,25 +937,24 @@ LodSuperClusterStats lodBuildWorldSuperClusters( const LodoLibrary & lib, const 
 	};
 	std::map<std::pair<qint16, qint16>, BlockAcc> blocks;
 
-	for ( const LodiInstance & inst : lodi.instances ) {
+	lodiForEachWorldInstance( lodiHdr, lodi, [&]( const LodiInstance & inst, const float xyz[3], float sc ) {
 		if ( inst.baseId >= lib.bases.size() )
-			continue;
+			return;
 		const LodoBase & base = lib.bases[inst.baseId];
 		// Collapse small/medium kit pieces (<= 1024 full tris) into world-space block super-clusters
 		if ( base.fullTriangles > 1024u )
-			continue;
-		const qint16 bx = qint16( std::floor( inst.pos[0] / blockSize ) );
-		const qint16 by = qint16( std::floor( inst.pos[1] / blockSize ) );
+			return;
+		const qint16 bx = qint16( std::floor( xyz[0] / blockSize ) );
+		const qint16 by = qint16( std::floor( xyz[1] / blockSize ) );
 		BlockAcc & b = blocks[{ bx, by }];
 		b.count++;
 		b.totalTris += std::max<quint32>( 4u, base.fullTriangles / 4u ); // coarse HLOD budget
-		const float sc = ( inst.scale > 0 ) ? std::max( float( inst.scale ) / 256.0f, 0.1f ) : 1.0f;
 		const float r = base.boundRadius * sc;
 		for ( int k = 0; k < 3; k++ ) {
-			b.mn[k] = std::min( b.mn[k], inst.pos[k] - r );
-			b.mx[k] = std::max( b.mx[k], inst.pos[k] + r );
+			b.mn[k] = std::min( b.mn[k], xyz[k] - r );
+			b.mx[k] = std::max( b.mx[k], xyz[k] + r );
 		}
-	}
+	} );
 
 	quint32 mFirst = 0;
 	for ( const auto & kv : blocks ) {
@@ -981,7 +980,7 @@ LodSuperClusterStats lodBuildWorldSuperClusters( const LodoLibrary & lib, const 
 }
 
 bool lodBuildFarEmitters( const LodoLibrary & lib, const LodiTable & lodi,
-	std::vector<FsLod::FarEmitterProxy> & outEmitters, float mergeCellFo4 )
+	std::vector<FsLod::FarEmitterProxy> & outEmitters, float mergeCellFo4, const LodiHeader * lodiHdr )
 {
 	outEmitters.clear();
 	if ( lib.bases.empty() || lodi.instances.empty() || mergeCellFo4 <= 0.0f )
@@ -1019,22 +1018,21 @@ bool lodBuildFarEmitters( const LodoLibrary & lib, const LodiTable & lodi,
 		int count = 0;
 	};
 	std::map<CellKey, EmitAcc> merged;
-	for ( const LodiInstance & inst : lodi.instances ) {
-		if ( inst.baseId >= baseEmitScale.size() ) continue;
+	lodiForEachWorldInstance( lodiHdr, lodi, [&]( const LodiInstance & inst, const float xyz[3], float sc ) {
+		if ( inst.baseId >= baseEmitScale.size() ) return;
 		const float es = baseEmitScale[inst.baseId];
-		if ( es <= 0.0f ) continue;
+		if ( es <= 0.0f ) return;
 		const CellKey ck{
-			qint32( std::floor( inst.pos[0] / mergeCellFo4 ) ),
-			qint32( std::floor( inst.pos[1] / mergeCellFo4 ) ),
-			qint32( std::floor( inst.pos[2] / mergeCellFo4 ) )
+			qint32( std::floor( xyz[0] / mergeCellFo4 ) ),
+			qint32( std::floor( xyz[1] / mergeCellFo4 ) ),
+			qint32( std::floor( xyz[2] / mergeCellFo4 ) )
 		};
 		EmitAcc & a = merged[ck];
-		a.px += inst.pos[0]; a.py += inst.pos[1]; a.pz += inst.pos[2];
-		const float sc = ( inst.scale > 0 ) ? std::max( float( inst.scale ) / 256.0f, 0.2f ) : 1.0f;
+		a.px += xyz[0]; a.py += xyz[1]; a.pz += xyz[2];
 		a.maxR = std::max( a.maxR, lib.bases[inst.baseId].boundRadius * sc );
 		a.intensitySum += es;
 		a.count++;
-	}
+	} );
 
 	outEmitters.reserve( merged.size() );
 	for ( const auto & kv : merged ) {

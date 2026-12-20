@@ -8,6 +8,7 @@
 #include <vector>
 
 struct LodoLibrary;
+struct LodiHeader;
 struct LodiTable;
 
 /*! Wave 291: AAA Hardware Meshlet + Nanite-Style Bit-Pack + World Super-Clusters + Far Emitters
@@ -80,11 +81,11 @@ struct LodSuperClusterStats {
 	quint32 superMeshletCount = 0;
 };
 LodSuperClusterStats lodBuildWorldSuperClusters( const LodoLibrary & lib, const LodiTable & lodi,
-	int blockCells, std::vector<FsLod::SuperClusterDesc> & outBlocks );
+	int blockCells, std::vector<FsLod::SuperClusterDesc> & outBlocks, const LodiHeader * lodiHdr = nullptr );
 
 //! #6: Extract merged distant night skyline far-emitter proxies from emissive `.lodo` materials x `.lodi` instances.
 bool lodBuildFarEmitters( const LodoLibrary & lib, const LodiTable & lodi,
-	std::vector<FsLod::FarEmitterProxy> & outEmitters, float mergeCellFo4 = 512.0f );
+	std::vector<FsLod::FarEmitterProxy> & outEmitters, float mergeCellFo4 = 512.0f, const LodiHeader * lodiHdr = nullptr );
 bool lodFarEmittersWrite( const QString & outPath, const std::vector<FsLod::FarEmitterProxy> & emitters, QString * errorOut = nullptr );
 bool lodFarEmittersRead( const QString & inPath, std::vector<FsLod::FarEmitterProxy> & outEmitters, QString * errorOut = nullptr );
 

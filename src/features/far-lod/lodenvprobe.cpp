@@ -162,7 +162,7 @@ void sampleProbeMip( const quint16 * probeBase, int probeDim, int mip, float u, 
 } // namespace
 
 bool lodEnvProbeBake( const QString & lodlPath, const LodoLibrary * optLodo, const LodiTable * optLodi,
-	const LodEnvProbeConfig & cfg, LodEnvProbeGrid & outGrid, QString * errorOut )
+	const LodEnvProbeConfig & cfg, LodEnvProbeGrid & outGrid, QString * errorOut, const LodiHeader * optLodiHdr )
 {
 	outGrid = LodEnvProbeGrid{};
 	LodtFile lodl;
@@ -214,18 +214,17 @@ bool lodEnvProbeBake( const QString & lodlPath, const LodoLibrary * optLodo, con
 	std::vector<float> skylineTopZ( size_t( hfW * hfH ), -1e30f );
 	bool hasSkyline = false;
 	if ( optLodo && optLodi && !optLodi->instances.empty() ) {
-		for ( const LodiInstance & inst : optLodi->instances ) {
-			if ( inst.baseId >= optLodo->bases.size() ) continue;
-			const float sc = ( inst.scale > 0 ) ? std::max( float( inst.scale ) / 256.0f, 0.1f ) : 1.0f;
+		lodiForEachWorldInstance( optLodiHdr, *optLodi, [&]( const LodiInstance & inst, const float xyz[3], float sc ) {
+			if ( inst.baseId >= optLodo->bases.size() ) return;
 			const float r = optLodo->bases[inst.baseId].boundRadius * sc;
-			if ( r < 512.0f ) continue;
-			const int cx = int( std::floor( ( inst.pos[0] - worldMinX ) / 4096.0f ) );
-			const int cy = int( std::floor( ( inst.pos[1] - worldMinY ) / 4096.0f ) );
-			if ( cx < 0 || cx >= hfW || cy < 0 || cy >= hfH ) continue;
-			const float top = inst.pos[2] + r * 0.85f;
+			if ( r < 512.0f ) return;
+			const int cx = int( std::floor( ( xyz[0] - worldMinX ) / 4096.0f ) );
+			const int cy = int( std::floor( ( xyz[1] - worldMinY ) / 4096.0f ) );
+			if ( cx < 0 || cx >= hfW || cy < 0 || cy >= hfH ) return;
+			const float top = xyz[2] + r * 0.85f;
 			float & slot = skylineTopZ[size_t( cy * hfW + cx )];
 			if ( top > slot ) { slot = top; hasSkyline = true; }
-		}
+		} );
 	}
 
 	const int stepCells = std::clamp( cfg.cellStep, 2, 32 );

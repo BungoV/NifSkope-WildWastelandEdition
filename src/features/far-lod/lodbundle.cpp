@@ -1,0 +1,266 @@
+#include "lodbundle.h"
+#include "lodofile.h"
+#include "lodvfile.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <cstring>
+
+namespace {
+
+inline quint64 alignUp4096( quint64 v )
+{
+	return ( v + 4095ULL ) & ~4095ULL;
+}
+
+bool readFileIfPresent( const QString & dirA, const QString & dirB, const QString & fileName,
+	QByteArray & outBytes, quint64 & legacyAcc )
+{
+	QString p = QDir( dirA ).filePath( fileName );
+	if ( !QFileInfo::exists( p ) && !dirB.isEmpty() )
+		p = QDir( dirB ).filePath( fileName );
+	if ( !QFileInfo::exists( p ) )
+		return false;
+	QFile f( p );
+	if ( !f.open( QIODevice::ReadOnly ) )
+		return false;
+	outBytes = f.readAll();
+	f.close();
+	legacyAcc += quint64( outBytes.size() );
+	return !outBytes.isEmpty();
+}
+
+// Extract compact `.lodo` metadata (materials + bases + string blob ONLY — drops redundant 16-tri vertices/clusters
+// because `MSLT` .lodml v3 already carries all self-contained 64-tri VisBuffer meshlets + DAG + BVH8!)
+bool buildCompactLodoMetadata( const QString & lodoPath, QByteArray & outBytes, quint64 & legacyLodoBytes )
+{
+	QFileInfo fi( lodoPath );
+	if ( !fi.exists() ) return false;
+	legacyLodoBytes += quint64( fi.size() );
+
+	LodoHeader oh{}; LodoLibrary lib; QString e;
+	if ( !lodoRead( lodoPath, &oh, &lib, false, &e ) )
+		return false;
+
+	const quint32 matCount = quint32( lib.materials.size() );
+	const quint32 baseCount = quint32( lib.bases.size() );
+	const quint32 strBytes = quint32( lib.strings.size() );
+	const size_t szMat = lib.materials.size() * sizeof( LodoMaterial );
+	const size_t szBase = lib.bases.size() * sizeof( LodoBase );
+	outBytes.resize( qsizetype( 12u + szMat + szBase + strBytes ) );
+	char * dst = outBytes.data();
+	std::memcpy( dst + 0, &matCount, 4 );
+	std::memcpy( dst + 4, &baseCount, 4 );
+	std::memcpy( dst + 8, &strBytes, 4 );
+	dst += 12;
+	if ( szMat )  { std::memcpy( dst, lib.materials.data(), szMat ); dst += szMat; }
+	if ( szBase ) { std::memcpy( dst, lib.bases.data(), szBase ); dst += szBase; }
+	if ( strBytes ) { std::memcpy( dst, lib.strings.constData(), strBytes ); }
+	return true;
+}
+
+} // namespace
+
+void LodTaggedBundle::clear( quint32 bundleKind )
+{
+	header = FsLod::TaggedBundleHeader{};
+	header.magic = FsLod::kBundleMagic;
+	header.version = FsLod::kBundleVersion;
+	header.bundleKind = bundleKind;
+	header.flags = 1u;
+	sections.clear();
+	m_pending.clear();
+	filePath.clear();
+}
+
+void LodTaggedBundle::addSection( quint32 tag4cc, const QByteArray & payload, quint32 flags )
+{
+	m_pending.push_back( { tag4cc, flags, payload } );
+}
+
+bool LodTaggedBundle::write( const QString & outPath, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	sections.clear();
+	sections.resize( m_pending.size() );
+
+	quint64 curOff = alignUp4096( sizeof( FsLod::TaggedBundleHeader )
+		+ quint64( sections.size() ) * sizeof( FsLod::TaggedSectionEntry ) );
+	for ( size_t i = 0; i < m_pending.size(); i++ ) {
+		FsLod::TaggedSectionEntry & se = sections[i];
+		se.tag = m_pending[i].tag;
+		se.flags = m_pending[i].flags;
+		se.dataOffset = curOff;
+		se.dataSize = quint64( m_pending[i].bytes.size() );
+		se.dataCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( m_pending[i].bytes.constData() ),
+			size_t( m_pending[i].bytes.size() ) );
+		se.reserved = 0u;
+		curOff = alignUp4096( curOff + se.dataSize );
+	}
+
+	header.magic = FsLod::kBundleMagic;
+	header.version = FsLod::kBundleVersion;
+	header.sectionCount = quint32( sections.size() );
+	header.flags = 1u;
+	header.tocCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( sections.data() ),
+		sections.size() * sizeof( FsLod::TaggedSectionEntry ) );
+
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
+		return fail( QString( "cannot write %1" ).arg( outPath ) );
+	const QByteArray zeroPad( 4096, '\0' );
+	if ( f.write( reinterpret_cast<const char *>( &header ), sizeof( header ) ) != sizeof( header ) )
+		return fail( QStringLiteral( "short header write" ) );
+	if ( !sections.empty() ) {
+		const qint64 tocBytes = qint64( sections.size() * sizeof( FsLod::TaggedSectionEntry ) );
+		if ( f.write( reinterpret_cast<const char *>( sections.data() ), tocBytes ) != tocBytes )
+			return fail( QStringLiteral( "short toc write" ) );
+	}
+	for ( size_t i = 0; i < m_pending.size(); i++ ) {
+		const qint64 pos = f.pos();
+		const qint64 want = qint64( sections[i].dataOffset );
+		if ( want > pos && f.write( zeroPad.constData(), want - pos ) != ( want - pos ) )
+			return fail( QStringLiteral( "short pad write" ) );
+		const QByteArray & b = m_pending[i].bytes;
+		if ( !b.isEmpty() && f.write( b ) != b.size() )
+			return fail( QStringLiteral( "short section write" ) );
+	}
+	f.close();
+	filePath = outPath;
+	return true;
+}
+
+bool LodTaggedBundle::open( const QString & inPath, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	QFile f( inPath );
+	if ( !f.open( QIODevice::ReadOnly ) ) return fail( QString( "cannot open %1" ).arg( inPath ) );
+	FsLod::TaggedBundleHeader hdr{};
+	if ( f.read( reinterpret_cast<char *>( &hdr ), sizeof( hdr ) ) != sizeof( hdr ) )
+		return fail( QStringLiteral( "fslod header truncated" ) );
+	if ( hdr.magic != FsLod::kBundleMagic || hdr.version != FsLod::kBundleVersion )
+		return fail( QStringLiteral( "fslod bad header" ) );
+	std::vector<FsLod::TaggedSectionEntry> secs( hdr.sectionCount );
+	const qint64 szToc = qint64( secs.size() * sizeof( FsLod::TaggedSectionEntry ) );
+	if ( szToc > 0 && f.read( reinterpret_cast<char *>( secs.data() ), szToc ) != szToc )
+		return fail( QStringLiteral( "fslod toc truncated" ) );
+	f.close();
+	if ( lodvCrc32( reinterpret_cast<const quint8 *>( secs.data() ), size_t( szToc ) ) != hdr.tocCrc32 )
+		return fail( QStringLiteral( "fslod toc CRC32 mismatch" ) );
+	filePath = inPath;
+	header = hdr;
+	sections = std::move( secs );
+	return true;
+}
+
+const FsLod::TaggedSectionEntry * LodTaggedBundle::findSection( quint32 tag4cc ) const
+{
+	for ( const FsLod::TaggedSectionEntry & s : sections )
+		if ( s.tag == tag4cc ) return &s;
+	return nullptr;
+}
+
+bool LodTaggedBundle::readSection( quint32 tag4cc, QByteArray & outBytes, QString * errorOut ) const
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	const FsLod::TaggedSectionEntry * se = findSection( tag4cc );
+	if ( !se ) return fail( QStringLiteral( "section not found" ) );
+	QFile f( filePath );
+	if ( !f.open( QIODevice::ReadOnly ) ) return fail( QStringLiteral( "cannot reopen fslod" ) );
+	if ( !f.seek( qint64( se->dataOffset ) ) ) return fail( QStringLiteral( "seek failed" ) );
+	outBytes = f.read( qint64( se->dataSize ) );
+	f.close();
+	if ( quint64( outBytes.size() ) != se->dataSize ) return fail( QStringLiteral( "short section read" ) );
+	if ( lodvCrc32( reinterpret_cast<const quint8 *>( outBytes.constData() ), size_t( outBytes.size() ) ) != se->dataCrc32 )
+		return fail( QStringLiteral( "section CRC32 mismatch" ) );
+	return true;
+}
+
+bool lodConsolidateWorldspace( const QString & worldDir, const QString & edid,
+	const QString & outDir, const QString & optSidecarDir,
+	LodConsolidateStats * statsOut, QString * errorOut )
+{
+	QDir().mkpath( outDir );
+	LodConsolidateStats st{};
+	QByteArray buf;
+
+	// 1) <edid>.world.fslod: LODL + LERR + LSDF + LPRB
+	LodTaggedBundle bWorld;
+	bWorld.clear( FsLod::kBundleKindWorld );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodl" ), buf, st.legacyTotalBytes ) )
+		bWorld.addSection( FsLod::kTagLodl, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".loderr" ), buf, st.legacyTotalBytes ) )
+		bWorld.addSection( FsLod::kTagLerr, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodsdf" ), buf, st.legacyTotalBytes ) )
+		bWorld.addSection( FsLod::kTagLsdf, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodprb" ), buf, st.legacyTotalBytes ) )
+		bWorld.addSection( FsLod::kTagLprb, buf );
+	const QString worldOut = QDir( outDir ).filePath( edid + QStringLiteral( ".world.fslod" ) );
+	if ( !bWorld.write( worldOut, errorOut ) ) return false;
+	st.worldFileBytes = quint64( QFileInfo( worldOut ).size() );
+	st.worldSections = quint32( bWorld.sections.size() );
+
+	// 2) <edid>.geom.fslod: LOMD (compact .lodo metadata ONLY, 0 dup 16-tri verts!) + MSLT (.lodml v3) + optional LGEO
+	LodTaggedBundle bGeom;
+	bGeom.clear( FsLod::kBundleKindGeom );
+	const QString lodoPath = QDir( worldDir ).filePath( edid + QStringLiteral( ".lodo" ) );
+	if ( buildCompactLodoMetadata( lodoPath, buf, st.legacyTotalBytes ) )
+		bGeom.addSection( FsLod::kTagLomd, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodml" ), buf, st.legacyTotalBytes ) )
+		bGeom.addSection( FsLod::kTagMslt, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodgeo" ), buf, st.legacyTotalBytes ) )
+		bGeom.addSection( FsLod::kTagLgeo, buf );
+	const QString geomOut = QDir( outDir ).filePath( edid + QStringLiteral( ".geom.fslod" ) );
+	if ( !bGeom.write( geomOut, errorOut ) ) return false;
+	st.geomFileBytes = quint64( QFileInfo( geomOut ).size() );
+	st.geomSections = quint32( bGeom.sections.size() );
+
+	// 3) <edid>.place.fslod: LODI + LOCC + LOEM + LDEP
+	LodTaggedBundle bPlace;
+	bPlace.clear( FsLod::kBundleKindPlace );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodi" ), buf, st.legacyTotalBytes ) )
+		bPlace.addSection( FsLod::kTagLodi, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodocc" ), buf, st.legacyTotalBytes ) )
+		bPlace.addSection( FsLod::kTagLocc, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".lodem" ), buf, st.legacyTotalBytes ) )
+		bPlace.addSection( FsLod::kTagLoem, buf );
+	if ( readFileIfPresent( worldDir, optSidecarDir, edid + QStringLiteral( ".loddep" ), buf, st.legacyTotalBytes ) )
+		bPlace.addSection( FsLod::kTagLdep, buf );
+	const QString placeOut = QDir( outDir ).filePath( edid + QStringLiteral( ".place.fslod" ) );
+	if ( !bPlace.write( placeOut, errorOut ) ) return false;
+	st.placeFileBytes = quint64( QFileInfo( placeOut ).size() );
+	st.placeSections = quint32( bPlace.sections.size() );
+
+	if ( statsOut ) *statsOut = st;
+	return true;
+}
+
+int lodBundleRunSelfTest( QString & logOut )
+{
+	int fails = 0;
+	auto check = [&]( bool cond, const char * name ) {
+		logOut += QStringLiteral( "%1: %2\n" ).arg( cond ? QLatin1String( "OK" ) : QLatin1String( "FAIL" ), QLatin1String( name ) );
+		if ( !cond ) fails++;
+	};
+
+	const QString p = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_test.geom.fslod" );
+	LodTaggedBundle w, r; QString err;
+	w.clear( FsLod::kBundleKindGeom );
+	w.addSection( FsLod::kTagLomd, QByteArray( "COMPACT_META_NO_16TRI_DUP" ) );
+	w.addSection( FsLod::kTagMslt, QByteArray( "MESHLET_V3_64TRI_DAG_BVH8" ) );
+	check( w.write( p, &err ) && r.open( p, &err ) && r.sections.size() == 2u
+		&& r.header.bundleKind == FsLod::kBundleKindGeom,
+		".fslod v1 unified tagged-section container write/open CRC32 PASS" );
+
+	bool aligned = true;
+	for ( const auto & s : r.sections )
+		if ( ( s.dataOffset % 4096u ) != 0u ) aligned = false;
+	QByteArray d1, d2;
+	check( aligned && r.readSection( FsLod::kTagLomd, d1, &err ) && d1 == "COMPACT_META_NO_16TRI_DUP"
+		&& r.readSection( FsLod::kTagMslt, d2, &err ) && d2 == "MESHLET_V3_64TRI_DAG_BVH8",
+		".fslod v1 4096-aligned section lookup & CRC32 readback PASS" );
+	QFile::remove( p );
+	return fails;
+}

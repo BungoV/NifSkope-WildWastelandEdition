@@ -2868,8 +2868,8 @@ into this plan.
   seeding, O(N) dual-hull far-shadow sweep, incremental workshop dirty-tile
   patching, and far-field DXR TLAS/BLAS ingestion.
 
-**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-296):**
-* **Shipped & verified (`lodplan-selftest` 113/113 PASS including live RTX 5070 Ti Vulkan GPU Hi-Z, cull, & zero-readback indirect-count execution):**
+**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-297):**
+* **Shipped & verified (`lodplan-selftest` 115/115 PASS including live RTX 5070 Ti Vulkan GPU Hi-Z, cull, & zero-readback indirect-count execution):**
   * v7 `.pbrm` canonical routing in `wwPbrmCardSources` (`src/io/pbrmfile.cpp`, `src/nifskope_ui.cpp`) — fixes the 3 tree card PBRM retarget refusals (`MapleAtlas02`, `TreeSMarsh`, `BlastedForestBurnt`).
   * §10.1 #2/#6/#7 FusionSkope LOD polish modules + `.lodgeo` v1 sidecar + `.lldc` content-addressed ladder cache wired directly into `lodoAppendMesh`/`lodoStageMesh` (`src/features/far-lod/lodpolish.h/.cpp`, `src/features/far-lod/lodladdercache.h/.cpp`, `src/features/far-lod/lodofile.cpp`, `polish-selftest` & `laddercache-selftest` PASS; `geomorph-bake` verified on real 327,744-vert Commonwealth `.lodo` -> 5.24 MB `.lodgeo` in 44 ms; `LodgenGeomorphCheck` UI checkbox + concurrent `.lodl` + `.HeightMap.dds` bake overlap in `lodgenmanager.cpp`).
   * §10.1 #5 seam-preserving ladder weld split (`src/features/far-lod/lodofile.cpp`) — **measured on real Sanctuary `--library near --native-ladder` (`foldcensus.py`, 6,641,066 L0 tris):** L1 folds **229.48 -> 79.76 / 1000 (-65.2%)**, L1 flips **58.46 -> 9.39 / 1000 (-83.9%)**; L2 folds **251.79 -> 121.94 (-51.6%)**, L2 flips **71.81 -> 23.18 (-67.7%)**; L3 folds **244.31 -> 135.90 (-44.4%)**, L3 flips **89.33 -> 39.67 (-55.6%)**; L0 unchanged (5.17 / 0.53).
@@ -2908,6 +2908,9 @@ into this plan.
   * **Wave 296 (Incremental `.loddep -> _Delta.lodpak`, Archive-Only `.lodpak` Mode, & Live Vulkan Debug Overlays for `.loderr`/`.lodsdf`/`.lodprb`):**
     * `src/features/far-lod/lodpak.h/.cpp` + `lodgenmanager.cpp` — added `LodgenIncrementalCheck` (auto-diffs `.loddep` and writes `<edid>_Delta.lodpak` when dirty cells > 0) and `LodgenPakCleanLooseCheck` (`lodPakMovePackedLooseToBackup` safely moves verified packed loose files to `_loose_backup/` so MO2 USVFS mounts 1 file handle, `113/113 PASS`).
     * `src/features/far-ground/btdterrain.cpp` — added live Vulkan `.lodl` viewport debug overlays `WW_LODL_ERR_HEATMAP=1` (128x128 `.loderr` heatmap, `1,205,041/2,362,369` flat verts), `WW_LODL_SDF_SHADOWS=1` (3D clipmap `.lodsdf` soft overhang shadows, `244,612/2,362,369` shadowed verts), and `WW_LODL_PROBE_TINT=1` (24x24 `.lodprb` regional bounce GI tint).
+  * **Wave 297 (Exact Worldspace `lodiDecodePosition` Fix + Unified 3-File Tagged-Section `.fslod` Container Architecture):**
+    * `src/features/far-lod/lodifile.h` — added `lodiForEachWorldInstance` decoding exact chunk-local `uint16` `LodiInstance::pos` via `lodiDecodePosition` + `lodiScaleValue` across `lodmeshlet`, `lodenvprobe`, `lodsdf`, and `loddep`. **Real Commonwealth improvements:** `superBlocks` `16 -> 339` true 4x4 worldspace blocks (`184,374/184,431` collapsed), `envprobe` skyline hits `7,995 -> 23,851` (3x), `sdf-bake` `27.7 s -> 7.49 s` (3.7x faster!).
+    * `include/fslod_format.h` + `src/features/far-lod/lodbundle.h/.cpp` + `lod-consolidate` CLI — consolidated 10+ loose sidecars into **3 clean 4096-aligned `.fslod` files** with ONE unified reader and **0 duplicate 16-tri vertices**: `Commonwealth.world.fslod` (`46.18 MB`, `LODL+LERR+LSDF+LPRB`), `Commonwealth.geom.fslod` (`4.06 MB`, compact `LOMD` + `MSLT` v3), `Commonwealth.place.fslod` (`88.08 MB`, `LODI+LOCC+LOEM+LDEP`) — **`145.44 MB -> 138.31 MB`** in `1.14 s` (`115/115 PASS`).
 
 **Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`
 (`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`, `opencw/Build/FarShadowBuild/`,

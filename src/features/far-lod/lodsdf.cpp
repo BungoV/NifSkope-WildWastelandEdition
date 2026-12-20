@@ -45,7 +45,7 @@ inline float decodeSnorm8( qint8 v, float maxDist )
 } // namespace
 
 bool lodSdfBake( const QString & lodlPath, const LodoLibrary * optLodo, const LodiTable * optLodi,
-	const LodSdfConfig & cfg, LodClipmapSdf & outSdf, QString * errorOut )
+	const LodSdfConfig & cfg, LodClipmapSdf & outSdf, QString * errorOut, const LodiHeader * optLodiHdr )
 {
 	outSdf = LodClipmapSdf{};
 	LodtFile lodl;
@@ -91,14 +91,13 @@ bool lodSdfBake( const QString & lodlPath, const LodoLibrary * optLodo, const Lo
 	// Collect major building / bridge / overpass solid proxies from .lodo + .lodi
 	std::vector<SolidBox> boxes;
 	if ( optLodo && optLodi ) {
-		for ( const LodiInstance & inst : optLodi->instances ) {
-			if ( inst.baseId >= optLodo->bases.size() ) continue;
-			const float sc = ( inst.scale > 0 ) ? std::max( float( inst.scale ) / 256.0f, 0.1f ) : 1.0f;
+		lodiForEachWorldInstance( optLodiHdr, *optLodi, [&]( const LodiInstance & inst, const float xyz[3], float sc ) {
+			if ( inst.baseId >= optLodo->bases.size() ) return;
 			const float r = optLodo->bases[inst.baseId].boundRadius * sc;
-			if ( r < 384.0f ) continue; // keep major landmarks, buildings, bridges, overpasses
+			if ( r < 384.0f ) return; // keep major landmarks, buildings, bridges, overpasses
 			const float h = r * 0.65f;
-			boxes.push_back( { inst.pos[0], inst.pos[1], inst.pos[2] + h * 0.5f, h, h, h * 0.5f } );
-		}
+			boxes.push_back( { xyz[0], xyz[1], xyz[2] + h * 0.5f, h, h, h * 0.5f } );
+		} );
 	}
 
 	const int dx = std::clamp( cfg.dimX, 16, 128 );

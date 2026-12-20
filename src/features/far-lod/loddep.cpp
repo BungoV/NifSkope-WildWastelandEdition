@@ -31,7 +31,7 @@ constexpr quint64 kFnvSeed = 14695981039346656037ULL;
 } // namespace
 
 bool lodDepBuildManifest( const QString & lodlPath, const LodoLibrary * optLodo, const LodiTable * optLodi,
-	LodCellDepManifest & outManifest, QString * errorOut )
+	LodCellDepManifest & outManifest, QString * errorOut, const LodiHeader * optLodiHdr )
 {
 	outManifest = LodCellDepManifest{};
 	std::map<std::pair<qint16, qint16>, FsLod::CellDepRecord> cellMap;
@@ -72,23 +72,23 @@ bool lodDepBuildManifest( const QString & lodlPath, const LodoLibrary * optLodo,
 	if ( optLodi && !optLodi->instances.empty() ) {
 		flags |= 2u;
 		if ( optLodo ) flags |= 4u;
-		for ( const LodiInstance & inst : optLodi->instances ) {
-			const qint16 cx = qint16( std::floor( inst.pos[0] / 4096.0f ) );
-			const qint16 cy = qint16( std::floor( inst.pos[1] / 4096.0f ) );
+		lodiForEachWorldInstance( optLodiHdr, *optLodi, [&]( const LodiInstance & inst, const float xyz[3], float sc ) {
+			const qint16 cx = qint16( std::floor( xyz[0] / 4096.0f ) );
+			const qint16 cy = qint16( std::floor( xyz[1] / 4096.0f ) );
 			FsLod::CellDepRecord & r = getCell( cx, cy );
 			r.instanceCount++;
 			r.refrHash = fnvMix( r.refrHash, inst.baseId );
-			r.refrHash = fnvFloat( r.refrHash, inst.pos[0] );
-			r.refrHash = fnvFloat( r.refrHash, inst.pos[1] );
-			r.refrHash = fnvFloat( r.refrHash, inst.pos[2] );
-			r.refrHash = fnvMix( r.refrHash, inst.scale );
+			r.refrHash = fnvFloat( r.refrHash, xyz[0] );
+			r.refrHash = fnvFloat( r.refrHash, xyz[1] );
+			r.refrHash = fnvFloat( r.refrHash, xyz[2] );
+			r.refrHash = fnvFloat( r.refrHash, sc );
 			if ( optLodo && inst.baseId < optLodo->bases.size() ) {
 				const LodoBase & b = optLodo->bases[inst.baseId];
 				r.meshHash = fnvMix( r.meshHash, b.formId );
 				r.meshHash = fnvMix( r.meshHash, b.fullTriangles );
 				r.meshHash = fnvMix( r.meshHash, b.materialSwap );
 			}
-		}
+		} );
 	}
 
 	outManifest.cells.reserve( cellMap.size() );
@@ -203,13 +203,13 @@ int lodDepRunSelfTest( QString & logOut )
 			inst.pos[0] = float( x ) * 4096.0f + 500.0f;
 			inst.pos[1] = float( y ) * 4096.0f + 500.0f;
 			inst.pos[2] = 100.0f;
-			inst.scale = 256u;
+			inst.scale = 8192u; // 1.0x in lodiScaleValue (v / 8192)
 			tA.instances.push_back( inst );
 		}
 	}
 	tB = tA;
-	tB.instances[13].pos[2] += 128.0f; // edit cell (3, 1)
-	tB.instances[77].scale = 384u;     // edit cell (7, 7)
+	tB.instances[13].pos[2] += 128;    // edit cell (3, 1)
+	tB.instances[77].scale = 12288u;   // edit cell (7, 7) -> 1.5x
 
 	LodCellDepManifest mA, mB, mRd; QString err;
 	check( lodDepBuildManifest( QString(), nullptr, &tA, mA, &err ) && mA.cells.size() == 100u,

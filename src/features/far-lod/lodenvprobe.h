@@ -7,6 +7,7 @@
 #include <vector>
 
 struct LodoLibrary;
+struct LodiHeader;
 struct LodiTable;
 
 /*! Wave 292 (#5): Coarse Worldspace 32x32 Octahedral Distant Reflection Probe Grid (`.lodprb` v1)
@@ -39,7 +40,8 @@ struct LodEnvProbeConfig {
 
 //! Bake a coarse 32x32 octahedral reflection probe grid from `.lodl` terrain (+ optional `.lodo`/`.lodi` skyline).
 bool lodEnvProbeBake( const QString & lodlPath, const LodoLibrary * optLodo, const LodiTable * optLodi,
-	const LodEnvProbeConfig & cfg, LodEnvProbeGrid & outGrid, QString * errorOut = nullptr );
+	const LodEnvProbeConfig & cfg, LodEnvProbeGrid & outGrid, QString * errorOut = nullptr,
+	const LodiHeader * optLodiHdr = nullptr );
 
 //! Sample the probe grid at `(worldX, worldY)` along unit direction `(dx, dy, dz)` with `roughness` in [0..1].
 //! Returns RGBA (RGB = horizon radiance, A = sky hit mask [0..1]) via bilinear grid + mip interpolation.

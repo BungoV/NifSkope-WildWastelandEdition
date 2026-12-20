@@ -8,6 +8,7 @@
 #include <vector>
 
 struct LodoLibrary;
+struct LodiHeader;
 struct LodiTable;
 
 /*! Wave 294 (#3): Incremental Mod-Aware Dirty-Cell Dependency Manifest (`.loddep` v1)
@@ -32,7 +33,7 @@ struct LodDirtyCellDiff {
 
 //! Build a `.loddep` v1 per-cell dependency manifest from `.lodl` + `.lodo` + `.lodi`.
 bool lodDepBuildManifest( const QString & lodlPath, const LodoLibrary * optLodo, const LodiTable * optLodi,
-	LodCellDepManifest & outManifest, QString * errorOut = nullptr );
+	LodCellDepManifest & outManifest, QString * errorOut = nullptr, const LodiHeader * optLodiHdr = nullptr );
 
 //! Diff two manifests to identify the exact dirty cells needing incremental delta rebake.
 LodDirtyCellDiff lodDepDiffCells( const LodCellDepManifest & oldMan, const LodCellDepManifest & newMan );

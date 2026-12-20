@@ -962,6 +962,35 @@ void lodiChunkAt( const LodiHeader & h, quint32 index, int * chunkX, int * chunk
 void lodiDecodePosition( const LodiHeader & h, quint32 chunkIndex, const LodiChunk & c,
 	const LodiInstance & r, float xyz[3] );
 
+//! Wave 297: Walk every placed instance in `table` with exact worldspace coordinates (`lodiDecodePosition`)
+//! and exact decoded scale (`lodiScaleValue`). Falls back to raw `inst.pos` when `hdr == nullptr` or
+//! `table.chunks.empty()` (for lightweight synthetic unit tests).
+template <typename Fn>
+inline void lodiForEachWorldInstance( const LodiHeader * hdr, const LodiTable & table, Fn && fn )
+{
+	if ( hdr && !table.chunks.empty() ) {
+		for ( quint32 ci = 0; ci < quint32( table.chunks.size() ); ci++ ) {
+			const LodiChunk & ch = table.chunks[ci];
+			if ( ch.instanceCount == 0u ) continue;
+			const size_t end = std::min( table.instances.size(), size_t( ch.instanceFirst ) + size_t( ch.instanceCount ) );
+			for ( size_t ii = ch.instanceFirst; ii < end; ii++ ) {
+				const LodiInstance & inst = table.instances[ii];
+				float xyz[3] = { 0.0f, 0.0f, 0.0f };
+				lodiDecodePosition( *hdr, ci, ch, inst, xyz );
+				const float sc = ( inst.scale > 0u || ( inst.flags & LODI_INST_SCALE_WIDE ) )
+					? std::max( lodiScaleValue( inst.scale, inst.flags ), 0.05f ) : 1.0f;
+				fn( inst, xyz, sc );
+			}
+		}
+		return;
+	}
+	for ( const LodiInstance & inst : table.instances ) {
+		const float xyz[3] = { float( inst.pos[0] ), float( inst.pos[1] ), float( inst.pos[2] ) };
+		const float sc = ( inst.scale > 0u ) ? std::max( lodiScaleValue( inst.scale, inst.flags ), 0.05f ) : 1.0f;
+		fn( inst, xyz, sc );
+	}
+}
+
 /* ---- file I/O ---- */
 
 struct LodiWriteStats

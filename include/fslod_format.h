@@ -508,4 +508,60 @@ struct LodPakEntry
 static_assert( sizeof( LodPakHeader ) == 32, "FsLod::LodPakHeader must be 32 bytes" );
 static_assert( sizeof( LodPakEntry ) == 40, "FsLod::LodPakEntry must be 40 bytes" );
 
+// ============================================================================
+// 8. Wave 297: Unified 3-File Tagged-Section Container (.fslod v1)
+//    Consolidates 12+ sidecars into 3 logical 4096-aligned files with ONE reader:
+//      1) <ws>.world.fslod  (LODL + LERR + LSDF + LPRB)
+//      2) <ws>.geom.fslod   (LOMD metadata + MSLT 64-tri meshlets/DAG/BVH8 + LGEO, 0 dup 16-tri verts)
+//      3) <ws>.place.fslod  (LODI + LOCC + LOEM + LDEP)
+// ============================================================================
+
+inline constexpr std::uint32_t kBundleMagic = 0x444C5346u;   // 'F','S','L','D'
+inline constexpr std::uint32_t kBundleVersion = 1u;
+
+inline constexpr std::uint32_t kBundleKindWorld = 0u;
+inline constexpr std::uint32_t kBundleKindGeom  = 1u;
+inline constexpr std::uint32_t kBundleKindPlace = 2u;
+
+inline constexpr std::uint32_t kTagLodl = 0x4C444F4Cu; // 'LODL'
+inline constexpr std::uint32_t kTagLerr = 0x5252454Cu; // 'LERR'
+inline constexpr std::uint32_t kTagLsdf = 0x4644534Cu; // 'LSDF'
+inline constexpr std::uint32_t kTagLprb = 0x4252504Cu; // 'LPRB'
+inline constexpr std::uint32_t kTagLomd = 0x444D4F4Cu; // 'LOMD' (compact .lodo materials+bases metadata, no dup 16-tri verts)
+inline constexpr std::uint32_t kTagMslt = 0x544C534Du; // 'MSLT' (.lodml v3 meshlets + 8B attrs + DAG + BVH8)
+inline constexpr std::uint32_t kTagLgeo = 0x4F45474Cu; // 'LGEO' (.lodgeo geomorph deltas)
+inline constexpr std::uint32_t kTagLodi = 0x49444F4Cu; // 'LODI'
+inline constexpr std::uint32_t kTagLocc = 0x43434F4Cu; // 'LOCC' (.lodocc exterior occluders)
+inline constexpr std::uint32_t kTagLoem = 0x4D454F4Cu; // 'LOEM' (.lodem distant skyline emitters)
+inline constexpr std::uint32_t kTagLdep = 0x5045444Cu; // 'LDEP' (.loddep dirty-cell dependency manifest)
+
+#pragma pack( push, 1 )
+
+//! 24-byte unified header for all 3 `.fslod` worldspace files (ONE reader for F4FS.dll).
+struct TaggedBundleHeader
+{
+	std::uint32_t magic;          //!< kBundleMagic ('FSLD')
+	std::uint32_t version;        //!< kBundleVersion (1)
+	std::uint32_t bundleKind;     //!< 0 = WorldField, 1 = Geometry, 2 = Placements
+	std::uint32_t sectionCount;   //!< number of TaggedSectionEntry records
+	std::uint32_t flags;          //!< bit 0 = 4096-byte aligned sections
+	std::uint32_t tocCrc32;       //!< CRC32 over TaggedSectionEntry[]
+};
+
+//! 32-byte tagged section entry inside a `.fslod` container.
+struct TaggedSectionEntry
+{
+	std::uint32_t tag;            //!< 4CC section identifier (e.g. 'LODL', 'MSLT', 'LOCC')
+	std::uint32_t flags;          //!< bit 0 = Zstd-64K DirectStorage compressed
+	std::uint64_t dataOffset;     //!< 4096-byte aligned offset into file
+	std::uint64_t dataSize;       //!< exact payload byte length
+	std::uint32_t dataCrc32;      //!< CRC32 of section payload
+	std::uint32_t reserved;       //!< 0
+};
+
+#pragma pack( pop )
+
+static_assert( sizeof( TaggedBundleHeader ) == 24, "FsLod::TaggedBundleHeader must be 24 bytes" );
+static_assert( sizeof( TaggedSectionEntry ) == 32, "FsLod::TaggedSectionEntry must be 32 bytes" );
+
 } // namespace FsLod
