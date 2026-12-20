@@ -2564,6 +2564,59 @@ into this plan.
    Stitch a low-cost outer horizon ring beyond the playable cell grid matched to
    border elevation and atmospheric scattering, removing the hard world edge
    visible from high vantage points (Mass Fusion, Trinity Tower, Prydwen).
+   **Measured offline, 2026-12-20 (lane HRING1).** The edge the eye can reach is
+   not the `.lodl`'s edge but the edge of the land inside it, and at player
+   height it is never in view. Measured on the deployed Commonwealth bake
+   (`.lodl` v5, 192 x 192 cells at 32 samples a cell, the `.lodi` v14
+   placements), with two controls run first: the scatter wrote all 37,748,736
+   samples once, and the per-cell table's low and high bracket their own
+   cell's samples in 300 of 300 random cells.
+
+   * **Where the land stops.** Every sample of the outer 16 cells on all four
+     sides is seabed at one height, -352 u, under the 450 u water (36,320 of
+     the 36,864 cells carry that water height). On the west, north and south
+     sides the land then starts on a straight line about 19.5 cells in. On the
+     west it starts at sample 624 on every line in the middle 60 % of the side
+     and climbs 17,700 u (median) within one cell, so the outer face is a wall.
+     On the north the same line is at sample 607; on the south it is lower and
+     cut by bays (median rise 1,300 u within one cell). The east side is the
+     real coast: first land 52 to 80 cells in, with a gentle rise.
+     Uniform -352 u looks like cells with no LAND record taking a default
+     height, but that was not checked against `WRLD DNAM`.
+   * **What can be seen from inside.** A ray march at 512 u, 720 azimuths, from
+     five vantages taken from the placements themselves (their centroid and
+     the four extreme placements). "False sea" is water within 20 cells of the
+     west, north or south edge and more than 80 cells from the east edge. A
+     control row shows a west-edge sample counted as false and an east-edge
+     sample not:
+
+     | eye above the ground there | azimuths that see false sea (of 720, across the five vantages) | nearest false sea seen |
+     |---|---|---|
+     | 2,000 u | 0, 0, 0, 0, 0 | none |
+     | 10,000 u | 1 to 129 (most from the southern hills) | 124,000 to 490,000 u, 1.3 to 9.7 deg below level |
+     | 30,000 u | 46 to 260 | 125,000 to 415,000 u, 3.6 to 18 deg below level |
+
+     The vantages are placements, not the named landmarks (Mass Fusion,
+     Trinity Tower, Prydwen), whose positions were not looked up. So the ring is
+     a fix for high views only, such as a vertibird over the southern hills,
+     where the land ends in open water that does not match the map's own
+     geography. From the ground nothing beyond the border is seen at all.
+   * **Pictures.** `notes/autorun1219/shots/hring_strip.png` (local) shows the
+     top-down map beside three FusionSkope frames of the native `.lodl`, region
+     `-96,-96,95,95` at level 2, with the camera pinned and read back from
+     `ww_camera_pin.log`: open sea from +10,000 u over the south hills; the west
+     crest hiding the sea from +30,000 u at the westmost placement; and the
+     west wall from outside. Every run's windows were at opacity 0 and none was
+     on the primary screen. Every run also exited with 0xC0000374 (heap
+     corruption) after writing its picture. That exit was not chased.
+   * **Where a fix lands.** The ring already sits inside the `.lodl`: the outer
+     19.5 cells are written, only as flat seabed. Filling them with land is a
+     source-stage change to the heights the terrain writer is fed. A runtime
+     ring past the `.lodl` is not needed for this worldspace. The terrain writer
+     (`src/features/far-lod/lodtfile.cpp`) carries another lane's uncommitted
+     hunks, so the fill would go in a new file, hooked where the default
+     height is filled. Nothing is built. Given the table above, this is the
+     lowest-value item in 10.1.
 
 ### 10.2 GPU-Driven D3D12 Sidecar Runtime (`F4FS.dll` — alongside D3D11)
 
