@@ -710,3 +710,11 @@ s4.11 (v8 RETIRED, reader-only) and s4.12 (`--scrappable`);
 identity-join clause); `docs/FO4CS_IMPROVED_LOD_PLAN.md` s9 -- the far-shadow
 contract as a **caster x receiver matrix**, marked the director's draft for
 bungo to rule.
+
+## Object-array alpha coverage (lane LODCOV1, 2026-12-20)
+
+`--array-alpha-coverage` (default OFF = the rung's bytes) rewrites the arrays' colour sheet (`_d`/`_bc`) alpha mips so
+`a > ref` keeps level 0's coverage at every mip, per layer at the chunk shape's threshold (the BGSM's alphaTestRef,
+else 128 -- the .lodo row's value). Census: `alpha coverage mips: N colour layer(s) alpha-tested, M mip level(s)
+rewritten, K threshold conflict(s)`. Gating it: skill `ww-alpha-coverage-gate` (QT_HASH_SEED=0, the exe-volatile
+`inputs` line, per-slice refs).
