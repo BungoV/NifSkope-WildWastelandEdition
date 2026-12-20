@@ -2362,6 +2362,18 @@ into this plan.
    non-manifold and boundary gates) and the HLOD remesh (`hlodremesh.cpp` ~10764,
    normals only, re-atlased). The census script is
    `notes/autorun1219/fold/foldcensus.py` (local).
+
+   **Which decimators ship in which target** (read from `nifcli.cpp`, 2026-12-20). FO4CS
+   default (`--native`, `lgLibraryNear = false`): every `.lodo` mesh is a Bethesda-authored
+   MNAM LOD model at level 0, and nothing of ours decimates it. So the shipped default has
+   no decimated proxy to fold, and item 5 has no target there today. `--native-ladder`
+   (opt-in) is the only native decimator, measured above. The BTO decimators
+   (`lodgenSimplifyFarRings` after the merge, `hlodRemeshChunkFromBto`, the
+   `--hlod-from-near` LOD4 pass) run on the `.BTO`. Under FO4CS that file is scaffolding
+   that gets deleted, so their output reaches only the STOCK-engine target. Their fold count
+   is owed and needs a `.BTO` geometry reader; `foldcensus.py` reads `.lodo` only. The
+   alpha-mesh error weight belongs with the weld repair: the ladder refuses alpha-tested
+   tree materials outright today (2890 clusters, `--native-ladder-foliage` lifts that).
 6. **Pop-free geomorphing via baked collapse maps (`CollapseMap`,
    `MorphFeasibility`):**
    Recover vertex-to-vertex collapse targets across consecutive simplification
