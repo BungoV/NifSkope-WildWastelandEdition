@@ -21,19 +21,25 @@ minutes and a lock on bungo's window for nothing.
   `._block(i)`, `.blocks_x(L)`, `.blocks_y(L)`, `.cellsX/.cellsY/.spc/.levels/
   .blockEdge/.quantum/.minX/.minY`) and `lodgen_native_decode.py` (`read_lodi`,
   `read_lodo`). `sys.path.insert` that folder.
-* **`scratchpad/water_20260909/lodl_bulk.py` is GONE.** A working bulk scatter
-  with its once-only gate and the authority spot check is `bulk_heights()` in
-  `notes/autorun1219/fold/tconform.py` (local, untracked): copy it.
+* **`scratchpad/water_20260909/lodl_bulk.py` is GONE.** Its replacement is TRACKED:
+  `tests/features/far-lod/lodl_lodi_bulk.py` -- `bulk_heights(t)` (raises unless
+  every sample is written once and 400 spot checks match `Lodt.plane_word`),
+  `heights()`, `lodi_positions()`, `surface_tri()` (the drawn level-L triangles,
+  FO4CS checker diagonal) and `surface_bilinear()`. Import it; never copy a
+  reader out of `notes/` (untracked, never staged).
 * **The level-0 grid is `cellsX*spc` by `cellsY*spc`, with NO `+1` edge.** A grid
   sized `+1` leaves exactly `2*(n+1)-1` samples unwritten (12,289 on the
   Commonwealth), and the once-only gate is what catches it.
 * `read_lodi` refuses `.lodi` v14 and above ("this reader knows 3 to 13"). For
   instance POSITIONS only, the chunk table (32 B rows at `offChunks`, 0x68) and
   the 24-byte instance records (`px,py,pz` u16 at `offInstances`, 0x78) are the
-  same in v3..v15: `lodi_positions()` in the same `tconform.py`, with a tiling
+  same in v3..v15: `lodi_positions()` in that module, with a tiling
   check. Do not assume `instanceFirst` is cumulative over empty chunks; test
   coverage per instance instead.
 * scipy IS installed now (cKDTree used 2026-12-19); numpy too.
+* A lattice known-answer must use points that are lattice points of EVERY level
+  tested: stride-8 points are not lattice points past level 3 (TCONF1's first
+  control printed 2,992 u for that reason). Use stride 2^maxLevel.
 * Placement-on-terrain control: the median `|origin z - h_0|` is ~182 u reading
   row 0 as south and ~1,464 u mirrored. Print both, so a mapping mistake shows up
   in the output.
