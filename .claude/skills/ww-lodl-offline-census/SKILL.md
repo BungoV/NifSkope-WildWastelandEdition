@@ -182,8 +182,7 @@ anything is segmented on it.
 ## Mesh-to-mesh error between two `.lodo` libraries (lane COLLAPSE1, 2026-12-20)
 
 Item 6 (collapse maps) compared every base's full model (a `--library near`
-bake) with its first MNAM slot (a `--library mnam` bake) and re-derived four
-things worth keeping:
+bake) with its first MNAM slot (a `--library mnam` bake) and re-derived these:
 
 * **`notes/autorun1219/fold/lodderr.py` is the reader** (local, untracked): class
   `Lodo` (v9 header, 32-byte base rows, variant rows where `r[10] != 0` skipped,
@@ -207,5 +206,14 @@ things worth keeping:
 * **Use the focal length item 7 used**, 1,371 px (1080p, 70° horizontal at
   16:9), so that two records' pixel figures can be compared. A first draft used
   1,029 px and every number in it had to be rescaled.
+* **On alpha-tested card meshes a surface distance measures the QUADS, not the
+  leaves.** Tree LOD4 (12 to 114 tris) against LOD8 (2 to 6) read 41 px on an elm
+  whose rendered silhouette moves 2.4 px. Render both slots under one pinned ortho
+  camera (`notes/autorun1219/fold/treeshot.ps1`, `treemask.py`: boundary p99 with
+  a shifted-mask known answer) before quoting any card mesh's pop. Pull the NIFs
+  from the archives with `lodgen <esm> --resource <ba2> --probe <rel> --probe-out <file>`.
+* **PowerShell variables ignore case.** `$d` (output folder) and `$D` (game Data)
+  in one command are ONE variable: `--probe-out "$d\x.nif"` wrote four NIFs into the
+  game's Data root. Never use two names that differ only by case.
 * The full census took 1,974 s for 2,964 bases. Run it in the background and
   write the CSV as rows land.
