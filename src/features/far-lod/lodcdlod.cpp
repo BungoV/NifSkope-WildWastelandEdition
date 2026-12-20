@@ -12,7 +12,7 @@
 std::vector<FsLod::CdlodRingDesc> lodCdlodBuildRings( const LodCdlodConfig & cfg )
 {
 	std::vector<FsLod::CdlodRingDesc> rings;
-	const int n = std::clamp( cfg.ringCount, 1, 12 );
+	const int n = std::clamp( cfg.ringCount, 1, 16 );
 	const int dim = std::max( 5, ( cfg.gridDim % 2 == 0 ) ? ( cfg.gridDim + 1 ) : cfg.gridDim );
 	rings.reserve( size_t( n ) );
 	for ( int r = 0; r < n; r++ ) {
@@ -255,9 +255,13 @@ bool lodTerrainErrorBakeFromLodl( const QString & lodlPath, LodTerrainErrorTree 
 		}
 	}
 	const float waterZ = lodl.hasDefaultWater() ? lodl.defaultWaterHeight() : -1e30f;
-	const int leafDim = nextPow2Clamped( std::max( cx, cy ) / 2, 16, 128 );
-	return lodTerrainErrorBuildFromHeightfield( heights.data(), w, h,
-		lodl.cellMinX(), lodl.cellMinY(), leafDim, outTree, waterZ );
+	const int leafDim = nextPow2Clamped( std::max( cx, cy ) / 2, 16, 256 );
+	if ( !lodTerrainErrorBuildFromHeightfield( heights.data(), w, h,
+			lodl.cellMinX(), lodl.cellMinY(), leafDim, outTree, waterZ ) )
+		return false;
+	// Wave 305: Store exact leafWorldSize so 200x200 FO76 & 512x512+ maps never assume 8192u
+	outTree.leafWorldSize = float( std::max( cx, cy ) ) * 4096.0f / float( outTree.header.gridDim );
+	return true;
 }
 
 bool lodTerrainErrorWrite( const QString & outPath, const LodTerrainErrorTree & tree, QString * errorOut )
@@ -326,7 +330,8 @@ void lodCdlodSelectAdaptivePatches( const LodTerrainErrorTree & tree,
 	// World span assumes 1 leaf ~= 2 cells (8192 u) if unspecified
 	const float worldOriginX = float( tree.header.minCellX ) * 4096.0f;
 	const float worldOriginY = float( tree.header.minCellY ) * 4096.0f;
-	const float leafWorldSize = 8192.0f;
+	const float leafWorldSize = ( std::isfinite( tree.leafWorldSize ) && tree.leafWorldSize >= 1024.0f )
+		? tree.leafWorldSize : 8192.0f;
 
 	struct StackItem { quint32 lvl, px, py; };
 	std::vector<StackItem> stack;

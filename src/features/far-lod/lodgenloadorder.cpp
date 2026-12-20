@@ -29,7 +29,10 @@ bool readLines( const QString & path, QStringList * lines )
 	QFile f( path );
 	if ( !f.open( QIODevice::ReadOnly ) )
 		return false;
-	const QString all = QString::fromUtf8( f.readAll() );
+	QString all = QString::fromUtf8( f.readAll() );
+	// Wave 305: Strip UTF-8 BOM (0xFEFF) so BOM-prefixed plugins.txt/loadorder.txt never drop line 0
+	if ( all.startsWith( QChar( 0xFEFF ) ) )
+		all.remove( 0, 1 );
 	for ( QString l : all.split( QChar( '\n' ) ) ) {
 		if ( l.endsWith( QChar( '\r' ) ) )
 			l.chop( 1 );
@@ -83,17 +86,31 @@ QStringList lodgenLoadOrderMasters( const QString & dataDir )
 {
 	QStringList out;
 	const QDir d( clean( dataDir ) );
-	// the engine's fixed order (what MO2's own loadorder.txt carries too)
-	for ( const char * n : { "Fallout4.esm", "DLCRobot.esm", "DLCworkshop01.esm", "DLCCoast.esm",
-			"DLCworkshop02.esm", "DLCworkshop03.esm", "DLCNukaWorld.esm", "DLCUltraHighResolution.esm" } ) {
-		const QString p = d.filePath( QLatin1String( n ) );
-		if ( QFileInfo( p ).isFile() )
-			out.append( QDir::cleanPath( p ) );
-	}
-	/* The Creation Club files: the game loads the ones Fallout4.ccc names that
-	 * are present in Data, in that file's order. The .ccc sits beside Data. */
+	// Wave 305: Multi-game master detection (Fallout 4, Fallout 76, Skyrim SE, Starfield)
+	const char * const fo4Masters[] = { "Fallout4.esm", "DLCRobot.esm", "DLCworkshop01.esm", "DLCCoast.esm",
+		"DLCworkshop02.esm", "DLCworkshop03.esm", "DLCNukaWorld.esm", "DLCUltraHighResolution.esm" };
+	const char * const fo76Masters[] = { "SeventySix.esm" };
+	const char * const sseMasters[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
+	const char * const sfMasters[] = { "Starfield.esm", "Constellation.esm", "OldMars.esm", "BlueprintShips-Starfield.esm", "SFBGS003.esm", "SFBGS004.esm", "SFBGS006.esm", "SFBGS007.esm", "SFBGS008.esm" };
+	const char * cccName = nullptr;
+	auto tryList = [&]( const char * const * list, int count, const char * ccc ) {
+		if ( !QFileInfo( d.filePath( QLatin1String( list[0] ) ) ).isFile() )
+			return false;
+		for ( int i = 0; i < count; i++ ) {
+			const QString p = d.filePath( QLatin1String( list[i] ) );
+			if ( QFileInfo( p ).isFile() )
+				out.append( QDir::cleanPath( p ) );
+		}
+		cccName = ccc;
+		return true;
+	};
+	if ( !tryList( fo4Masters, int( sizeof( fo4Masters ) / sizeof( fo4Masters[0] ) ), "/../Fallout4.ccc" ) )
+		if ( !tryList( fo76Masters, int( sizeof( fo76Masters ) / sizeof( fo76Masters[0] ) ), nullptr ) )
+			if ( !tryList( sseMasters, int( sizeof( sseMasters ) / sizeof( sseMasters[0] ) ), "/../Skyrim.ccc" ) )
+				tryList( sfMasters, int( sizeof( sfMasters ) / sizeof( sfMasters[0] ) ), "/../Starfield.ccc" );
+	/* Creation Club / official .ccc files beside Data (Fallout 4, Skyrim SE, Starfield). */
 	QStringList ccc;
-	if ( readLines( QDir::cleanPath( d.absolutePath() + QStringLiteral( "/../Fallout4.ccc" ) ), &ccc ) ) {
+	if ( cccName && readLines( QDir::cleanPath( d.absolutePath() + QLatin1String( cccName ) ), &ccc ) ) {
 		QSet<QString> seen;
 		for ( const QString & p : out )
 			seen.insert( lowerBase( p ) );

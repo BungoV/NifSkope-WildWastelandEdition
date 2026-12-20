@@ -1434,9 +1434,13 @@ QStringList lodgenFolderArchives( const QString & folder )
 	if ( !pr.isEmpty() ) {
 		// FIRST-WINS: the latest-loaded plugin's archive first, the later name first inside one plugin
 		auto rankOf = [&pr]( const QString & n ) {
-			const QString l = n.toLower();
+			QString l = n.toLower();
 			const int dash = l.indexOf( QLatin1String( " - " ) );
-			return pr.value( dash >= 0 ? l.left( dash ) : QString(), -1 );
+			if ( dash >= 0 )
+				l = l.left( dash );
+			else if ( l.endsWith( QLatin1String( ".ba2" ) ) || l.endsWith( QLatin1String( ".bsa" ) ) )
+				l.chop( 4 );
+			return pr.value( l, -1 );
 		};
 		std::stable_sort( names.begin(), names.end(), [&]( const QString & a, const QString & b ) {
 			const int ra = rankOf( a ), rb = rankOf( b );
@@ -15422,12 +15426,27 @@ int lodgenVtLevelsFromBounds( int worldW, int worldS, int worldE, int worldN,
 	if ( worldE < worldW || worldN < worldS )
 		return 0;
 	const int finest = qMax( 1, opts.finestDim );
+	const int spanCells = qMax( worldE - worldW + 1, worldN - worldS + 1 );
 	int coarsest = finest;
-	for ( int d = finest * 2; d <= 32; d *= 2 ) {
-		if ( lodgenVtTrueMod( worldW, d ) == 0 && lodgenVtTrueMod( worldS, d ) == 0 )
-			coarsest = d;
-		else
-			break;
+	// Wave 305: Support odd-origin worldspaces (e.g. FO76 Appalachia -101..-101) & 512x512+ mega-maps
+	// (up to dim=256) without collapsing the VT pyramid when worldW/worldS is not power-of-two aligned!
+	const bool alignedOrigin = ( lodgenVtTrueMod( worldW, 2 ) == 0 && lodgenVtTrueMod( worldS, 2 ) == 0 );
+	for ( int d = finest * 2; d <= 256; d *= 2 ) {
+		if ( alignedOrigin ) {
+			if ( lodgenVtTrueMod( worldW, d ) == 0 && lodgenVtTrueMod( worldS, d ) == 0 )
+				coarsest = d;
+			else if ( d <= 32 )
+				break;
+			else if ( d * 2 <= spanCells )
+				coarsest = d;
+			else
+				break;
+		} else {
+			if ( d <= spanCells && d <= 256 )
+				coarsest = d;
+			else
+				break;
+		}
 	}
 	const int originW = lodgenVtFloorTo( worldW, coarsest );
 	const int originN = worldN + ( coarsest - 1 - lodgenVtTrueMod( worldN, coarsest ) );

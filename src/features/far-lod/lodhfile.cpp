@@ -184,7 +184,7 @@ void lodhUnpackTangentRoll( float nx, float ny, float nz, std::uint8_t packed,
 
 bool lodhWrite( const QString & filePath, const LodhChunkData & data, QString * errorOut )
 {
-	if ( data.dim != 4 && data.dim != 8 && data.dim != 16 && data.dim != 32 )
+	if ( data.dim < 4 || data.dim > 256 || ( data.dim & ( data.dim - 1 ) ) != 0 )
 		return setErr( errorOut, QStringLiteral( "lodhWrite: invalid dim %1" ).arg( data.dim ) );
 	const QByteArray edidBytes = data.worldEdid.toLatin1();
 	if ( edidBytes.isEmpty() || edidBytes.size() >= 32 )
@@ -334,7 +334,7 @@ bool lodhRead( const QString & filePath, LodhChunkData & out, QString * errorOut
 		return setErr( errorOut, QStringLiteral( "lodhRead: payload CRC-32 mismatch (got 0x%1, expected 0x%2)" )
 			.arg( calcPayCrc, 8, 16, QChar( '0' ) ).arg( hdr.payloadCrc32, 8, 16, QChar( '0' ) ) );
 
-	if ( hdr.dim != 4 && hdr.dim != 8 && hdr.dim != 16 && hdr.dim != 32 )
+	if ( hdr.dim < 4 || hdr.dim > 256 || ( hdr.dim & ( hdr.dim - 1 ) ) != 0 )
 		return setErr( errorOut, QStringLiteral( "lodhRead: invalid dim %1" ).arg( hdr.dim ) );
 
 	// Validate worldEdid NUL termination

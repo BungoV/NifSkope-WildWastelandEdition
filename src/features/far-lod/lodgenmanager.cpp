@@ -704,9 +704,7 @@ public:
 		mo2ProfileEdit = new QLineEdit( page );
 		mo2ProfileEdit->setObjectName( QStringLiteral( "LodgenMo2ProfileEdit" ) );
 		{
-			QString p = settings.value( QStringLiteral( "LodGeneration/mo2Profile" ) ).toString();
-			if ( p.isEmpty() && QFileInfo( QStringLiteral( "E:/Projects/Fallout 4 Mods/profiles/Default/modlist.txt" ) ).isFile() )
-				p = QStringLiteral( "E:/Projects/Fallout 4 Mods/profiles/Default" );
+			const QString p = settings.value( QStringLiteral( "LodGeneration/mo2Profile" ) ).toString();
 			mo2ProfileEdit->setText( p );
 		}
 		mo2ProfileEdit->setPlaceholderText( tr( "the profile folder that holds modlist.txt" ) );
@@ -739,10 +737,17 @@ public:
 		pluginList->setMaximumHeight( 48 );
 		{
 			const QStringList saved = settings.value( QStringLiteral( "LodGeneration/plugins" ) ).toStringList();
-			if ( saved.isEmpty() )
-				pluginList->addItem( QStringLiteral( "X:/Programs/Steam/steamapps/common/Fallout 4/Data/Fallout4.esm" ) );
-			else
+			if ( !saved.isEmpty() ) {
 				pluginList->addItems( saved );
+			} else {
+				// Wave 305: Discover installed game master via GameManager instead of hardcoded developer path
+				const QString fo4Data = Game::GameManager::data( Game::FALLOUT_4 );
+				const QString fo76Data = Game::GameManager::data( Game::FALLOUT_76 );
+				if ( !fo4Data.isEmpty() && QFileInfo::exists( fo4Data + QStringLiteral( "/Fallout4.esm" ) ) )
+					pluginList->addItem( QDir::cleanPath( fo4Data + QStringLiteral( "/Fallout4.esm" ) ) );
+				else if ( !fo76Data.isEmpty() && QFileInfo::exists( fo76Data + QStringLiteral( "/SeventySix.esm" ) ) )
+					pluginList->addItem( QDir::cleanPath( fo76Data + QStringLiteral( "/SeventySix.esm" ) ) );
+			}
 		}
 		pluginList->setToolTip( tr(
 			"The .esm / .esp / .esl files that describe the world, in load order -\n"

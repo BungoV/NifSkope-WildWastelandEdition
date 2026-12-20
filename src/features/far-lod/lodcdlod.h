@@ -45,6 +45,7 @@ struct LodTerrainErrorTree {
 	std::vector<FsLod::TerrainErrorNode> nodes; //!< level 0 (finest gridDim x gridDim) .. root (1x1)
 	quint32 flatLeafCount = 0;                  //!< leaves with maxError <= 1.0 FO4 unit
 	float maxWorldError = 0.0f;
+	float leafWorldSize = 8192.0f;              //!< world units per leaf patch (scales for FO76 & 512x512+ maps)
 };
 
 struct LodAdaptivePatchStats {

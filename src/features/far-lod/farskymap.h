@@ -56,7 +56,12 @@ inline bool readTbkProbes( const std::string & path, std::vector<Probe> & out )
 	bool ok = std::fread( h, 4, 16, f ) == 16 && h[0] == kTbkMagic && h[1] >= 3 && h[1] <= 5;
 	if ( ok ) {
 		uint32_t ns = h[6], np = h[7];
-		ok = std::fseek( f, 64 + long( 32 ) * long( ns ), SEEK_SET ) == 0;
+		const int64_t off64 = 64LL + int64_t( 32 ) * int64_t( ns );
+#ifdef _WIN32
+		ok = _fseeki64( f, off64, SEEK_SET ) == 0;
+#else
+		ok = fseeko( f, off64, SEEK_SET ) == 0;
+#endif
 		unsigned char rec[144];
 		for ( uint32_t i = 0; ok && i < np; i++ ) {
 			if ( std::fread( rec, 1, 144, f ) != 144 ) { ok = false; break; }
@@ -133,8 +138,10 @@ inline Map build( const std::vector<Probe> & probes )
 			for ( int x = 0; x < nw; x++ ) {
 				float acc[8] = {};
 				int n = 0;
-				for ( int dy = 0; dy < 2; dy++ )
-					for ( int dx = 0; dx < 2; dx++ ) {
+				const int xSpan = ( x == nw - 1 && ( pw & 1 ) && pw > 1 ) ? 3 : 2;
+				const int ySpan = ( y == nh - 1 && ( ph & 1 ) && ph > 1 ) ? 3 : 2;
+				for ( int dy = 0; dy < ySpan; dy++ )
+					for ( int dx = 0; dx < xSpan; dx++ ) {
 						int sx = std::min( x * 2 + dx, pw - 1 ), sy = std::min( y * 2 + dy, ph - 1 );
 						const float * s = &m.mips[l - 1][( size_t( sy ) * pw + sx ) * 8];
 						for ( int k = 0; k < 8; k++ ) acc[k] += s[k];

@@ -277,6 +277,9 @@ public:
 		count_.clear();
 		loaded_.clear();
 		layer_.clear();
+		boxes_.clear();
+		boxCells_.clear();
+		dirty_.clear();
 		for ( const Row & r : rows ) {
 			std::vector<uint32_t> & l = lists_[key( r.gx, r.gy )];
 			if ( std::find( l.begin(), l.end(), r.ref ) == l.end() )

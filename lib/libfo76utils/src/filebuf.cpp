@@ -110,7 +110,11 @@ static bool mappedShareable(const std::string& k)
   }();
   return !red && k.size() > 4 &&
          (k.compare(k.size() - 4, 4, ".ba2") == 0 ||
-          k.compare(k.size() - 4, 4, ".bsa") == 0);
+          k.compare(k.size() - 4, 4, ".bsa") == 0 ||
+          k.compare(k.size() - 4, 4, ".esm") == 0 ||
+          k.compare(k.size() - 4, 4, ".esp") == 0 ||
+          k.compare(k.size() - 4, 4, ".esl") == 0 ||
+          k.compare(k.size() - 4, 4, ".btd") == 0);
 }
 
 // a live mapping of the same archive and size: take it (the caller's new handle is closed here)
