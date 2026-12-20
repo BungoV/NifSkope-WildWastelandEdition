@@ -2168,25 +2168,86 @@ into this plan.
    Drive LOD switch distances from measured screen-space geometric/visual error
    instead of pure heuristics, and auto-generate silhouette-preserving proxy
    meshes for modded statics that ship without authored `_LOD.nif` meshes.
+5. **Fold-checked decimation & alpha-mesh error weighting
+   (`MeshDecimatorFoldCheck`, `AlphaMeshError`):**
+   Reject edge collapses that flip triangle normals or fold UVs, and apply a
+   dedicated alpha-mesh error metric to open-lattice/foliage geometry (radio
+   towers, scaffolding, chain-link, foliage cards) so LOD8/16/32 proxies do not
+   collapse into degenerate or inside-out shards.
+6. **Pop-free geomorphing via baked collapse maps (`CollapseMap`,
+   `MorphFeasibility`):**
+   Recover vertex-to-vertex collapse targets across consecutive simplification
+   steps (with closest-surface projection fallback for non-exact meshes), gated
+   by measured `p50`/`p99` screen-space error (`delta_px`, `half_px`). Runtime
+   smoothly slides vertices along collapse vectors before the coarser LOD swaps
+   in, eliminating silhouette popping without 2x cross-fade overdraw or TAA
+   ghosting.
+7. **CDLOD terrain morphing + `TerrainConform` object ground-locking
+   (`CdlodSelector`, `TerrainConform`):**
+   Bake an 8-level per-object vertical delta (`deltas[0..7]`) evaluated in the
+   HLOD vertex shader with the exact same CDLOD morph factor as the terrain
+   shader so distant buildings, pylons, and trees never float above or sink into
+   coarser terrain quads.
+8. **True outer horizon ring (`HorizonRingBuilder`, `GeoTiff`):**
+   Stitch a low-cost outer horizon ring beyond the playable cell grid matched to
+   border elevation and atmospheric scattering, removing the hard world edge
+   visible from high vantage points (Mass Fusion, Trinity Tower, Prydwen).
 
 ### 10.2 GPU-Driven D3D12 Sidecar Runtime (`F4FS.dll` — alongside D3D11)
 
-1. **Cluster DAG + quantized megabuffer (`HlodClusterDagBuilder`,
-   `HlodTileClusterBuilder`, `HlodMegaChunker`, `HlodMegaQuantizer`):**
-   Pack far/mid HLOD geometry into quantized cluster DAG chunks inside a unified
-   megabuffer for fine-grained LOD selection without per-object vertex/index
-   buffer churn.
-2. **Two-pass GPU Hi-Z occlusion culling + count-buffered `ExecuteIndirect`
-   (`HlodTwoPassConfig`):**
-   Run two-pass compute occlusion culling against the shared depth pyramid
-   (Hi-Z) and submit via count-buffered `ExecuteIndirect` (`pCountBuffer`, or
-   Mesh Shaders where supported) on the D3D12 sidecar. This collapses the
-   Commonwealth skyline to 1-2 CPU draw calls and offloads far/mid LOD
-   submission off Fallout 4's CPU-bound D3D11 render thread.
-3. **Watertight far-field DXR proxy:**
+1. **4-stage single-dispatch GPU cluster culling + in-compute index compaction
+   (`HlodClusterCullShaders`, `HlodClusterCompactorShader`, `HlodTwoPassConfig`)
+   — primary CPU draw-call reducer:**
+   One 64-thread compute dispatch per tile runs four rejection stages per
+   cluster before vertex fetch:
+   * Continuous DAG error cut (`self_px <= threshold_px && parent_px > threshold_px`).
+   * 6-plane frustum sphere test.
+   * Normal-cone backface cluster cull (`dot(to_cluster, cone.xyz) >= cone.w * len + sphere.w`),
+     eliminating ~40-50% of closed building geometry before vertex shading.
+   * Reverse-Z 4-tap Hi-Z mip occlusion cull (8-corner AABB projection with
+     `prev_view_proj`, `mip = clamp(ceil(log2(max_span)), 0, max_mip)`, 4-tap
+     `min` farthest depth).
+   Surviving clusters `atomicAdd` into one indirect command's `index_count` and
+   compact 16-bit index pairs as 32-bit words into `dst_idx`, collapsing the
+   Commonwealth skyline to **1-2 count-buffered `ExecuteIndirect` CPU calls**
+   (or Mesh Shaders where supported) and offloading far/mid LOD submission off
+   Fallout 4's CPU-bound D3D11 render thread.
+2. **36-byte quantized megabuffer + 6-byte axis-angle TBN (`HlodClusterDagBuilder`,
+   `HlodTileClusterBuilder`, `HlodMegaChunker`, `HlodMegaQuantizer`,
+   `HlodVertexFormat`) — draw-call batching enabler:**
+   Pack tiles into a unified megabuffer (`6120 x 1530 x 6120` page span, snapped
+   origins) removing per-mesh/per-tile buffer-bind breaks:
+   * `8 B` position (`3 x unorm16` local XYZ + `1 x unorm16` TBN rotation angle).
+   * `4 B` oct-encoded TBN axis (`2 x unorm16`) — full tangent frame in `6 B`.
+   * `24 B` compressed attributes (`unorm16` UVs over +/-32 + color/custom).
+   Cuts position+normal stream bandwidth by **40%** (`12 B` vs `20 B`) for
+   depth/shadow/Hi-Z passes and total vertex VRAM by **25%** (`36 B` vs `48 B`).
+3. **Bounded 64 KiB page-pool VRAM streaming (`MeshletPageLru`):**
+   Fixed `65,536 B` pages inside a hard-capped GPU pool (default `256 MiB`,
+   configurable `16-2047 MiB`), `2.0 ms/frame` upload budget, pinned coarsest
+   root pages, and a GPU-readable `pageStateTable` (`Unresident / Resident /
+   Pending`). When a fine page is `Pending`, the cull shader holds the coarser
+   parent cut instead of popping a hole or stalling the render thread.
+4. **Baked conservative exterior occluder meshes (`ExteriorOccluderBaker`):**
+   Per-cell opaque occluder mesh (`<= 4096 tris`, `<= 8192 verts`, `0.02 m` weld,
+   excludes foliage/glass/fences/clutter/decals, `-0.15 m` terrain bias) to
+   pre-seed the D3D12 Hi-Z pyramid on frame 0, fast travel, and rapid camera
+   cuts with zero false-occlusion flicker.
+5. **O(N) dual-hull analytic far-shadow sweep (`FarShadowSweep`,
+   `FarShadowUpperHull`):**
+   Replaces `O(pixels x steps)` heightmap raymarching with a linear-time
+   sun-aligned 2D upper-hull sweep with Earth curvature (`cw^2 = w^2 / (2 R_earth)`)
+   and dual hulls (**solid hull** for terrain/buildings + **band hull**
+   `BandTop`/`BandBottom` for elevated highways, bridges, and tree canopies).
+6. **Incremental workshop / settlement dirty-tile HLOD patching
+   (`HlodSettlementDirtyTracker`):**
+   Track cell mutations as `(Level, TileX, TileY)` dirty keys with debouncing
+   and distance-prioritized batch popping so player-built settlements update in
+   far/mid HLOD without offline re-bakes.
+7. **Watertight far-field DXR proxy:**
    Feed watertight far-field HLOD geometry directly into the D3D12 sidecar's
    far-field TLAS/BLAS for ray-traced reflections, far shadows, and distant GI.
-4. **Shared format alignment with Garden Engine (`HlodBuild`, `HlodFarEmitters`):**
+8. **Shared format alignment with Garden Engine (`HlodBuild`, `HlodFarEmitters`):**
    Keep cluster DAG, quantized megabuffer, and far-emitter payloads aligned with
    `G-A-R-D-E-N/Garden-Engine` so FusionSkope's baker targets both Fusion
    Shaders (D3D12 sidecar) and Garden Engine (Vulkan) from one pipeline.
@@ -2201,16 +2262,21 @@ into this plan.
 ### 10.4 Phased Execution Order
 
 * **Phase A (FusionSkope baker — visual seam closure):** Alpha-coverage-preserving
-  mips, automated tone/impostor calibration, near-to-far AO matching, and
-  error-measured switch distances + silhouette-preserving proxy fallbacks for
-  modded statics. Zero runtime format risk.
-* **Phase B (FusionSkope baker — cluster DAG & quantized megabuffer):** Opt-in
-  emission behind a versioned contract bump so all existing `.lodo`/`.lodi`/`.lodh`
-  readers remain unbroken.
-* **Phase C (`F4FS.dll` D3D12 sidecar — GPU-driven LOD runtime):** Two-pass Hi-Z
-  compute occlusion culling, count-buffered `ExecuteIndirect` (or Mesh Shaders),
-  and far-field DXR TLAS/BLAS ingestion.
+  mips, automated tone/impostor calibration, near-to-far AO matching,
+  fold-checked + alpha-weighted decimation, error-measured switch distances +
+  silhouette-preserving proxy fallbacks, collapse-map geomorph data,
+  `TerrainConform` deltas, conservative exterior occluders, and outer horizon
+  ring. Zero runtime format risk.
+* **Phase B (FusionSkope baker — cluster DAG & quantized 36 B megabuffer):**
+  Opt-in emission behind a versioned contract bump so all existing
+  `.lodo`/`.lodi`/`.lodh` readers remain unbroken.
+* **Phase C (`F4FS.dll` D3D12 sidecar — GPU-driven LOD runtime):** 4-stage
+  cluster culling + in-compute index compaction, count-buffered `ExecuteIndirect`
+  (or Mesh Shaders), 64 KiB LRU page-pool streaming, frame-0 occluder Hi-Z
+  seeding, O(N) dual-hull far-shadow sweep, incremental workshop dirty-tile
+  patching, and far-field DXR TLAS/BLAS ingestion.
 
-**Provenance.** Ruling of 2026-12-20 comparing `G-A-R-D-E-N/Garden-Engine`
-(`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`) against FusionSkope
-`src/features/far-lod/` and `F4FS.dll`'s D3D12 sidecar architecture.
+**Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`
+(`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`, `opencw/Build/FarShadowBuild/`,
+`opencw/OpenCw.World/{Hlod,VGeo,Visibility,Terrain,FarShadow}/`) against
+FusionSkope `src/features/far-lod/` and `F4FS.dll`'s D3D12 sidecar architecture.
