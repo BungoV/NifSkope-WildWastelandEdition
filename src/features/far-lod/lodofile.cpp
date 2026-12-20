@@ -6,6 +6,7 @@ BSD License - see nifskope.h
 
 #include "lodofile.h"
 #include "lodmegabuffer.h"
+#include "lodladdercache.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 #include "lodifile.h"
 #include "lodgenao.h"
@@ -791,6 +792,69 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 	std::stable_sort( order.begin(), order.end(), [&]( size_t a, size_t b ) {
 		return shapesIn[a].materialId < shapesIn[b].materialId;
 	} );
+
+	// Wave 289: content-addressed `.lldc` mesh ladder cache lookup (skip full AO + QEM simplify on hit)
+	const QString cacheDir = !lib.ladderCacheDir.isEmpty()
+		? lib.ladderCacheDir : qEnvironmentVariable( "WW_LADDER_CACHE" );
+	quint64 ladderCacheKey = 0;
+	if ( !cacheDir.isEmpty() ) {
+		quint64 kh = Q_UINT64_C( 0xCBF29CE484222325 );
+		const QByteArray nm = name.toLower().toUtf8();
+		kh = lodoFnv1a64( nm.constData(), size_t( nm.size() ), kh );
+		kh = lodoFnv1a64( &lib.flags, sizeof( lib.flags ), kh );
+		const quint8 lf = lib.ladderFoliage ? 1u : 0u;
+		kh = lodoFnv1a64( &lf, sizeof( lf ), kh );
+		kh = lodoFnv1a64( &lib.silhouetteMin, sizeof( lib.silhouetteMin ), kh );
+		for ( size_t si : order ) {
+			const LodoSrcShape & s = shapesIn[si];
+			kh = lodoFnv1a64( &s.materialId, sizeof( s.materialId ), kh );
+			if ( !s.pos.empty() ) kh = lodoFnv1a64( s.pos.data(), s.pos.size() * sizeof( float ), kh );
+			if ( !s.nrm.empty() ) kh = lodoFnv1a64( s.nrm.data(), s.nrm.size() * sizeof( float ), kh );
+			if ( !s.uv.empty() ) kh = lodoFnv1a64( s.uv.data(), s.uv.size() * sizeof( float ), kh );
+			if ( !s.tris.empty() ) kh = lodoFnv1a64( s.tris.data(), s.tris.size() * sizeof( quint32 ), kh );
+		}
+		ladderCacheKey = kh;
+		LodLadderCacheEntry hit{};
+		if ( lodLadderCacheLoad( cacheDir, ladderCacheKey, hit ) ) {
+			const quint16 id = quint16( lib.meshes.size() );
+			const quint32 cBase = quint32( lib.clusters.size() );
+			const quint32 vBase = quint32( lib.vertices.size() );
+			LodoMesh m = hit.meshMeta;
+			m.clusterFirst = cBase;
+			m.modelStringOffset = lib.addString( name );
+			for ( LodoCluster cl : hit.clusters ) {
+				cl.vertexBase += vBase;
+				cl.meshId = id;
+				lib.clusters.push_back( cl );
+			}
+			for ( LodoClusterLod cll : hit.clusterLods ) {
+				if ( cll.parentFirst != LODO_NO_PARENT )
+					cll.parentFirst += cBase;
+				lib.clusterLods.push_back( cll );
+			}
+			lib.localIndices.insert( lib.localIndices.end(), hit.localIndices.begin(), hit.localIndices.end() );
+			lib.vertices.insert( lib.vertices.end(), hit.vertices.begin(), hit.vertices.end() );
+			if ( !hit.colours.empty() ) {
+				if ( lib.colours.size() < vBase )
+					lib.colours.resize( vBase, LODO_COLOUR_NONE );
+				lib.colours.insert( lib.colours.end(), hit.colours.begin(), hit.colours.end() );
+			} else if ( !lib.colours.empty() ) {
+				lib.colours.resize( lib.vertices.size(), LODO_COLOUR_NONE );
+			}
+			lib.meshes.push_back( m );
+			if ( stats ) {
+				stats->emittedVertices = quint32( hit.vertices.size() );
+				stats->clustersL0 = m.clusterCountL0;
+				stats->clustersLadder = quint32( hit.clusters.size() ) - m.clusterCountL0;
+				stats->levelCount = m.levelCount;
+			}
+			if ( meshId )
+				*meshId = id;
+			return true;
+		}
+	}
+	const quint32 cacheStartCluster = quint32( lib.clusters.size() );
+	const quint32 cacheStartVert = quint32( lib.vertices.size() );
 
 	// pass 1: the AABB and the UV rect over every shape, and the index checks
 	float mn[3] = { 3.4e38f, 3.4e38f, 3.4e38f }, mx[3] = { -3.4e38f, -3.4e38f, -3.4e38f };
@@ -1750,6 +1814,34 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 	}
 
 	lib.meshes.push_back( mesh );
+	if ( !cacheDir.isEmpty() && ladderCacheKey != 0 ) {
+		LodLadderCacheEntry entry{};
+		entry.contentHash = ladderCacheKey;
+		entry.meshMeta = mesh;
+		entry.meshMeta.clusterFirst = 0;
+		entry.meshMeta.modelStringOffset = 0;
+		const size_t cEnd = lib.clusters.size();
+		const size_t vEnd = lib.vertices.size();
+		entry.clusters.reserve( cEnd - cacheStartCluster );
+		entry.clusterLods.reserve( cEnd - cacheStartCluster );
+		for ( size_t ci = cacheStartCluster; ci < cEnd; ci++ ) {
+			LodoCluster cl = lib.clusters[ci];
+			cl.vertexBase -= cacheStartVert;
+			cl.meshId = 0;
+			entry.clusters.push_back( cl );
+			LodoClusterLod cll = lib.clusterLods[ci];
+			if ( cll.parentFirst != LODO_NO_PARENT )
+				cll.parentFirst -= cacheStartCluster;
+			entry.clusterLods.push_back( cll );
+		}
+		entry.localIndices.assign(
+			lib.localIndices.begin() + ptrdiff_t( size_t( cacheStartCluster ) * LODO_LOCAL_INDEX_BYTES ),
+			lib.localIndices.end() );
+		entry.vertices.assign( lib.vertices.begin() + ptrdiff_t( cacheStartVert ), lib.vertices.end() );
+		if ( lib.colours.size() == vEnd )
+			entry.colours.assign( lib.colours.begin() + ptrdiff_t( cacheStartVert ), lib.colours.end() );
+		lodLadderCacheSave( cacheDir, entry );
+	}
 	if ( meshId )
 		*meshId = id;
 	return true;
@@ -1770,6 +1862,7 @@ bool lodoStageMesh( LodoLibrary & staged, const LodoLibrary & like,
 	staged.flags = like.flags;
 	staged.ladderFoliage = like.ladderFoliage;
 	staged.silhouetteMin = like.silhouetteMin;
+	staged.ladderCacheDir = like.ladderCacheDir;
 	staged.materials = like.materials;
 	staged.worldspaceEdid = like.worldspaceEdid;
 	quint16 id = 0;

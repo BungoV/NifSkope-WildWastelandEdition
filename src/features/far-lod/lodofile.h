@@ -487,6 +487,8 @@ struct LodoLibrary
 	 *  the knobs themselves, so a reader never has to trust them. */
 	bool ladderFoliage = LODO_LADDER_FOLIAGE_DEFAULT;
 	float silhouetteMin = LODO_SILHOUETTE_MIN_DEFAULT;
+	//! Wave 289: optional content-addressed `.lldc` mesh ladder cache directory (empty = disabled).
+	QString ladderCacheDir;
 	QString worldspaceEdid;
 	std::vector<LodoBase> bases;
 	std::vector<LodoMesh> meshes;

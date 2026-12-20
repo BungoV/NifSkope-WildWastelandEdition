@@ -554,7 +554,9 @@ struct PersistentVkCullSession {
 		VkDeviceSize cap = 0;
 		void * mapped = nullptr;
 	};
-	RingBuf bUbo, bNodes, bSrcIdx, bDstIdx, bCmd, bPages;
+	RingBuf bUbo, bNodesStage, bSrcIdxStage, bDstIdxStage, bCmd, bPages;
+	RingBuf bNodesDev, bSrcIdxDev, bDstIdxDev;
+	std::uint64_t uploadedBatchHash = 0;
 	bool descriptorsDirty = true;
 
 	PFN_vkDestroyInstance vkDestroyInstance = nullptr;
@@ -600,6 +602,7 @@ struct PersistentVkCullSession {
 	PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
 	PFN_vkCmdDispatch vkCmdDispatch = nullptr;
 	PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
+	PFN_vkCmdCopyBuffer vkCmdCopyBuffer = nullptr;
 
 	bool init( std::string & err )
 	{
@@ -676,6 +679,7 @@ struct PersistentVkCullSession {
 		BIND_DEV( vkCreateSampler ); BIND_DEV( vkDestroySampler );
 		BIND_DEV( vkCmdBindPipeline ); BIND_DEV( vkCmdBindDescriptorSets );
 		BIND_DEV( vkCmdPushConstants ); BIND_DEV( vkCmdDispatch ); BIND_DEV( vkCmdPipelineBarrier );
+		BIND_DEV( vkCmdCopyBuffer );
 #undef BIND_DEV
 
 		vkGetDeviceQueue( dev, computeQf, 0, &queue );
@@ -800,13 +804,13 @@ struct PersistentVkCullSession {
 		b = RingBuf{};
 	}
 
-	bool ensureRingBuf( RingBuf & b, VkDeviceSize need, VkBufferUsageFlags usage )
+	bool ensureRingBuf( RingBuf & b, VkDeviceSize need, VkBufferUsageFlags usage, bool deviceLocal = false )
 	{
 		const VkDeviceSize want = ( need < 64 ) ? 64 : need;
 		if ( b.buf && b.cap >= want )
-			return false; // reused with zero allocation
+			return false;
 		destroyRingBuf( b );
-		b.cap = want + ( want / 4 ); // 25% headroom to avoid repeat reallocs
+		b.cap = want + ( want / 4 );
 		VkBufferCreateInfo bci{};
 		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 		bci.size = b.cap; bci.usage = usage; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -816,11 +820,14 @@ struct PersistentVkCullSession {
 		VkMemoryAllocateInfo mai{};
 		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 		mai.allocationSize = mr.size;
-		mai.memoryTypeIndex = findMemType( mp, mr.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		const VkMemoryPropertyFlags memFlags = deviceLocal
+			? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+			: ( VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		mai.memoryTypeIndex = findMemType( mp, mr.memoryTypeBits, memFlags );
 		vkAllocateMemory( dev, &mai, nullptr, &b.mem );
 		vkBindBufferMemory( dev, b.buf, b.mem, 0 );
-		vkMapMemory( dev, b.mem, 0, b.cap, 0, &b.mapped );
+		if ( !deviceLocal )
+			vkMapMemory( dev, b.mem, 0, b.cap, 0, &b.mapped );
 		descriptorsDirty = true;
 		return true;
 	}
@@ -829,8 +836,9 @@ struct PersistentVkCullSession {
 	{
 		if ( dev ) {
 			if ( vkQueueWaitIdle ) vkQueueWaitIdle( queue );
-			destroyRingBuf( bUbo ); destroyRingBuf( bNodes ); destroyRingBuf( bSrcIdx );
-			destroyRingBuf( bDstIdx ); destroyRingBuf( bCmd ); destroyRingBuf( bPages );
+			destroyRingBuf( bUbo ); destroyRingBuf( bNodesStage ); destroyRingBuf( bSrcIdxStage );
+			destroyRingBuf( bDstIdxStage ); destroyRingBuf( bCmd ); destroyRingBuf( bPages );
+			destroyRingBuf( bNodesDev ); destroyRingBuf( bSrcIdxDev ); destroyRingBuf( bDstIdxDev );
 			if ( dpool ) vkDestroyDescriptorPool( dev, dpool, nullptr );
 			if ( pipeCull ) vkDestroyPipeline( dev, pipeCull, nullptr );
 			if ( pipeLayout ) vkDestroyPipelineLayout( dev, pipeLayout, nullptr );
@@ -863,6 +871,7 @@ struct PersistentVkCullSession {
 		dpool = VK_NULL_HANDLE;
 		dset = VK_NULL_HANDLE;
 		cmd = VK_NULL_HANDLE;
+		uploadedBatchHash = 0;
 		descriptorsDirty = true;
 	}
 
@@ -917,25 +926,42 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	const VkDeviceSize szCmd = sizeof( cmdInit );
 	const VkDeviceSize szPages = VkDeviceSize( pages.size() ) * sizeof( std::uint32_t );
 
-	s.ensureRingBuf( s.bUbo, szUbo, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT );
-	s.ensureRingBuf( s.bNodes, szNodes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
-	s.ensureRingBuf( s.bSrcIdx, szIdx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
-	s.ensureRingBuf( s.bDstIdx, szIdx, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
-	s.ensureRingBuf( s.bCmd, szCmd, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
-	s.ensureRingBuf( s.bPages, szPages, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	s.ensureRingBuf( s.bUbo, szUbo, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false );
+	s.ensureRingBuf( s.bCmd, szCmd, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
+	s.ensureRingBuf( s.bPages, szPages, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
+	const bool devReallocN = s.ensureRingBuf( s.bNodesDev, szNodes,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
+	const bool devReallocS = s.ensureRingBuf( s.bSrcIdxDev, szIdx,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
+	s.ensureRingBuf( s.bDstIdxDev, szIdx,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true );
 
-	// Zero-allocation memcpy into persistently mapped host-coherent ring buffers
+	std::uint64_t bh = 0xCBF29CE484222325ULL;
+	auto mix64 = [&]( std::uint64_t v ) { bh ^= v; bh *= 0x100000001B3ULL; };
+	mix64( nodes.size() ); mix64( paddedSrc.size() );
+	if ( !nodes.empty() ) {
+		std::uint64_t a = 0, b = 0;
+		std::memcpy( &a, &nodes.front(), 8 );
+		std::memcpy( &b, &nodes.back(), 8 );
+		mix64( a ); mix64( b );
+	}
+	const bool needUpload = devReallocN || devReallocS || ( bh != s.uploadedBatchHash );
+	if ( needUpload ) {
+		s.ensureRingBuf( s.bNodesStage, szNodes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false );
+		s.ensureRingBuf( s.bSrcIdxStage, szIdx, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false );
+		std::memcpy( s.bNodesStage.mapped, nodes.data(), size_t( szNodes ) );
+		std::memcpy( s.bSrcIdxStage.mapped, paddedSrc.data(), size_t( szIdx ) );
+	}
+
 	std::memcpy( s.bUbo.mapped, &frameParams, size_t( szUbo ) );
-	std::memcpy( s.bNodes.mapped, nodes.data(), size_t( szNodes ) );
-	std::memcpy( s.bSrcIdx.mapped, paddedSrc.data(), size_t( szIdx ) );
 	std::memcpy( s.bCmd.mapped, cmdInit, size_t( szCmd ) );
 	std::memcpy( s.bPages.mapped, pages.data(), size_t( szPages ) );
 
 	if ( s.descriptorsDirty ) {
 		VkDescriptorBufferInfo bi0{ s.bUbo.buf, 0, s.bUbo.cap };
-		VkDescriptorBufferInfo bi1{ s.bNodes.buf, 0, s.bNodes.cap };
-		VkDescriptorBufferInfo bi2{ s.bSrcIdx.buf, 0, s.bSrcIdx.cap };
-		VkDescriptorBufferInfo bi3{ s.bDstIdx.buf, 0, s.bDstIdx.cap };
+		VkDescriptorBufferInfo bi1{ s.bNodesDev.buf, 0, s.bNodesDev.cap };
+		VkDescriptorBufferInfo bi2{ s.bSrcIdxDev.buf, 0, s.bSrcIdxDev.cap };
+		VkDescriptorBufferInfo bi3{ s.bDstIdxDev.buf, 0, s.bDstIdxDev.cap };
 		VkDescriptorBufferInfo bi4{ s.bCmd.buf, 0, s.bCmd.cap };
 		VkDescriptorImageInfo ii5{ VK_NULL_HANDLE, s.hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		VkDescriptorImageInfo ii6{ s.hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
@@ -962,6 +988,20 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	s.vkBeginCommandBuffer( s.cmd, &cbbi );
 
+	if ( needUpload ) {
+		VkBufferCopy cn{ 0, 0, szNodes };
+		VkBufferCopy ci{ 0, 0, szIdx };
+		s.vkCmdCopyBuffer( s.cmd, s.bNodesStage.buf, s.bNodesDev.buf, 1, &cn );
+		s.vkCmdCopyBuffer( s.cmd, s.bSrcIdxStage.buf, s.bSrcIdxDev.buf, 1, &ci );
+		VkMemoryBarrier mb{};
+		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		s.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 1, &mb, 0, nullptr, 0, nullptr );
+		s.uploadedBatchHash = bh;
+	}
+
 	TilePushGpu push{};
 	push.tileOriginAndCount[3] = u32AsFloat( std::uint32_t( nodes.size() ) );
 	push.surfaceInfo[0] = 0u;
@@ -986,10 +1026,6 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	std::uint32_t outCmd[5] = {};
 	std::memcpy( outCmd, s.bCmd.mapped, sizeof( outCmd ) );
 	out.survivingIndices = std::min<std::uint32_t>( outCmd[0], std::uint32_t( paddedSrc.size() ) );
-	if ( out.survivingIndices > 0 ) {
-		out.compactedIndices.resize( out.survivingIndices );
-		std::memcpy( out.compactedIndices.data(), s.bDstIdx.mapped, size_t( out.survivingIndices ) * sizeof( std::uint16_t ) );
-	}
 	return true;
 #endif
 }
