@@ -10524,12 +10524,32 @@ int nifskopeCliMain( const QStringList & args )
 	}
 	if ( cmd == QLatin1String( "lod-transition-bench" ) ) {
 		QStringList posArgs;
-		for ( int i = 0; i < a.size(); i++ )
-			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		QString sheetPath;
+		for ( int i = 0; i < a.size(); i++ ) {
+			if ( a[i] == QLatin1String( "--sheet" ) && i + 1 < a.size() ) {
+				sheetPath = a[++i];
+			} else if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) {
+				if ( a[i].endsWith( QLatin1String( ".png" ), Qt::CaseInsensitive ) )
+					sheetPath = a[i];
+				else
+					posArgs << a[i];
+			}
+		}
 		if ( posArgs.isEmpty() ) {
-			err() << "usage: lod-transition-bench <world.lodo> [world.lodl]" << Qt::endl;
+			err() << "usage: lod-transition-bench <world.lodo> [world.lodl] [--sheet out.png]" << Qt::endl;
 			err().flush();
 			return 1;
+		}
+		if ( !sheetPath.isEmpty() ) {
+			QString serr;
+			if ( !LodTransitionBench::renderTransitionContactSheet( posArgs[0], sheetPath, &serr ) ) {
+				err() << "FAIL: " << serr << Qt::endl;
+				err().flush();
+				return 1;
+			}
+			out() << "OK: wrote contact sheet " << sheetPath << Qt::endl;
+			out().flush();
+			return 0;
 		}
 		QString rep;
 		const int rc = LodTransitionBench::runTransitionBench(

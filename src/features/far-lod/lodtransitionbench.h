@@ -11,6 +11,9 @@ BSD License - see nifskope.h
 #include "lodtfile.h"
 #include "lodgenparallel.h"
 
+#include <QImage>
+#include <QPainter>
+#include <QFont>
 #include <QString>
 #include <QtGlobal>
 
@@ -430,6 +433,175 @@ inline int runTransitionBench( const QString & lodoPath, const QString & optLodl
 	}
 
 	return 0;
+}
+
+//! Render a labeled visual contact sheet comparing consecutive LOD levels side-by-side + 4x diff heatmap
+//! at key screen sizes (128, 64, 32, 16 px; and 64, 32, 16, 8 px for Card) so visual pop is directly inspectable.
+inline bool renderTransitionContactSheet( const QString & lodoPath, const QString & pngOutPath, QString * errOut = nullptr )
+{
+	LodoHeader hdr{};
+	LodoLibrary lib;
+	QString err;
+	if ( !lodoRead( lodoPath, &hdr, &lib, true, &err ) ) {
+		if ( errOut ) *errOut = err;
+		return false;
+	}
+
+	// Pick a rich, recognizable representative Commonwealth asset for each transition row (median-large building)
+	auto pickRepresentative = [&]( int slot ) -> std::pair<TriMesh, TriMesh> {
+		struct Cand { quint16 mA; quint16 mB; float r; quint32 tris; };
+		std::vector<Cand> cands;
+		for ( const LodoBase & b : lib.bases ) {
+			if ( b.materialSwap != 0 ) continue;
+			if ( slot < 3 ) {
+				const quint16 mA = b.rep[slot], mB = b.rep[slot + 1];
+				if ( mA != LODO_NO_MESH && mB != LODO_NO_MESH && mA != mB && b.boundRadius >= 150.0f )
+					cands.push_back( { mA, mB, b.boundRadius, b.fullTriangles } );
+			} else {
+				const quint16 mA = ( b.rep[0] != LODO_NO_MESH ) ? b.rep[0] : b.rep[1];
+				if ( mA != LODO_NO_MESH && b.boundRadius >= 200.0f && b.fullTriangles >= 150 )
+					cands.push_back( { mA, mA, b.boundRadius, b.fullTriangles } );
+			}
+		}
+		if ( cands.empty() ) return {};
+		std::sort( cands.begin(), cands.end(), []( const Cand & a, const Cand & b ) { return a.tris < b.tris; } );
+		const Cand & pick = cands[( cands.size() * 3 ) / 4]; // 75th-percentile detailed building
+		TriMesh a = extractMeshL0( lib, pick.mA );
+		TriMesh b = ( slot == 3 ) ? a : extractMeshL0( lib, pick.mB );
+		return { std::move( a ), std::move( b ) };
+	};
+
+	const auto pair01 = pickRepresentative( 0 ); // LOD4 -> LOD8
+	const auto pair12 = pickRepresentative( 1 ); // LOD8 -> LOD16
+	const auto pairCard = pickRepresentative( 3 ); // Mesh -> 8x8 Oct Card
+
+	struct RowDef {
+		const char * title;
+		const TriMesh * a;
+		const TriMesh * b;
+		bool isCard;
+		int sizes[4];
+	};
+	const RowDef rows[3] = {
+		{ "LOD4 -> LOD8 (Near -> Mid Mesh)", &pair01.first, &pair01.second, false, { 128, 64, 32, 16 } },
+		{ "LOD8 -> LOD16 (Mid -> Far Mesh)", &pair12.first, &pair12.second, false, { 128, 64, 32, 16 } },
+		{ "Mesh -> 8x8 Octahedral Card (7.5 deg step)", &pairCard.first, &pairCard.second, true, { 64, 32, 16, 8 } }
+	};
+
+	const int tilePx = 112;
+	const int subGap = 4;
+	const int groupW = tilePx * 3 + subGap * 2;
+	const int colGap = 18;
+	const int margin = 20;
+	const int headerH = 54;
+	const int rowH = 178;
+	const int imgW = margin * 2 + 4 * groupW + 3 * colGap;
+	const int imgH = headerH + 3 * rowH + margin;
+
+	QImage sheet( imgW, imgH, QImage::Format_ARGB32 );
+	sheet.fill( qRgb( 18, 20, 24 ) );
+
+	auto blitTile = [&]( int dx, int dy, const QImage & src ) {
+		for ( int y = 0; y < src.height(); y++ ) {
+			if ( dy + y < 0 || dy + y >= sheet.height() ) continue;
+			const QRgb * s = reinterpret_cast<const QRgb *>( src.constScanLine( y ) );
+			QRgb * d = reinterpret_cast<QRgb *>( sheet.scanLine( dy + y ) );
+			for ( int x = 0; x < src.width(); x++ ) {
+				if ( dx + x >= 0 && dx + x < sheet.width() )
+					d[dx + x] = s[x];
+			}
+		}
+	};
+	auto drawRect = [&]( int x0, int y0, int w, int h, QRgb col ) {
+		for ( int x = x0; x <= x0 + w; x++ ) {
+			if ( x >= 0 && x < sheet.width() ) {
+				if ( y0 >= 0 && y0 < sheet.height() ) sheet.setPixel( x, y0, col );
+				if ( y0 + h >= 0 && y0 + h < sheet.height() ) sheet.setPixel( x, y0 + h, col );
+			}
+		}
+		for ( int y = y0; y <= y0 + h; y++ ) {
+			if ( y >= 0 && y < sheet.height() ) {
+				if ( x0 >= 0 && x0 < sheet.width() ) sheet.setPixel( x0, y, col );
+				if ( x0 + w >= 0 && x0 + w < sheet.width() ) sheet.setPixel( x0 + w, y, col );
+			}
+		}
+	};
+
+	auto makeVisualTile = [&]( const FrameBuf & fb ) -> QImage {
+		QImage im( fb.size, fb.size, QImage::Format_ARGB32 );
+		for ( int y = 0; y < fb.size; y++ ) {
+			QRgb * dst = reinterpret_cast<QRgb *>( im.scanLine( y ) );
+			for ( int x = 0; x < fb.size; x++ ) {
+				const size_t o = size_t( y ) * size_t( fb.size ) + size_t( x );
+				if ( fb.cov[o] ) {
+					const int v = std::clamp( int( std::lround( fb.lum[o] ) ), 0, 255 );
+					dst[x] = qRgb( v, std::min( 255, int( v * 0.98 ) ), std::min( 255, int( v * 0.94 ) ) );
+				} else {
+					dst[x] = qRgb( 32, 38, 48 );
+				}
+			}
+		}
+		return im.scaled( tilePx, tilePx, Qt::IgnoreAspectRatio, Qt::FastTransformation );
+	};
+
+	auto makeDiffTile = [&]( const FrameBuf & a, const FrameBuf & b ) -> QImage {
+		QImage im( a.size, a.size, QImage::Format_ARGB32 );
+		for ( int y = 0; y < a.size; y++ ) {
+			QRgb * dst = reinterpret_cast<QRgb *>( im.scanLine( y ) );
+			for ( int x = 0; x < a.size; x++ ) {
+				const size_t o = size_t( y ) * size_t( a.size ) + size_t( x );
+				const bool ca = a.cov[o] != 0, cb = b.cov[o] != 0;
+				if ( !ca && !cb ) {
+					dst[x] = qRgb( 14, 16, 20 );
+				} else if ( ca != cb ) {
+					dst[x] = qRgb( 255, 70, 50 ); // silhouette pop in bright red-orange
+				} else {
+					const int d = std::clamp( int( std::fabs( a.lum[o] - b.lum[o] ) * 4.0 ), 0, 255 );
+					dst[x] = qRgb( std::min( 255, d ), std::min( 255, d / 2 + 24 ), 42 );
+				}
+			}
+		}
+		return im.scaled( tilePx, tilePx, Qt::IgnoreAspectRatio, Qt::FastTransformation );
+	};
+
+	for ( int ri = 0; ri < 3; ri++ ) {
+		const RowDef & r = rows[ri];
+		const int ry = headerH + ri * rowH;
+		std::printf( "ROW|%d|%d|%s (tris: %zu -> %zu)\n",
+			ri, ry + 6, r.title, r.a->idx.size() / 3u, r.isCard ? size_t( 2 ) : ( r.b->idx.size() / 3u ) );
+
+		const float rad = std::max( r.a->radius, r.b->radius );
+		const float az = 0.72f; // 41 deg 3/4 landmark angle
+		const float el = 0.261799f; // 15 deg
+
+		for ( int ci = 0; ci < 4; ci++ ) {
+			const int S = r.sizes[ci];
+			const int gx = margin + ci * ( groupW + colGap );
+			const int gy = ry + 24;
+
+			FrameBuf fbA, fbB;
+			rasterizeMeshView( *r.a, r.a->center, rad, az, el, S, fbA );
+			rasterizeMeshView( *r.b, r.a->center, rad, r.isCard ? ( az + 0.1308997f ) : az, el, S, fbB );
+			const PairMetric pm = compareFrames( fbA, fbB );
+			const double silPopPx = double( S ) * ( pm.silDiffPct * 0.01 );
+
+			blitTile( gx, gy, makeVisualTile( fbA ) );
+			blitTile( gx + tilePx + subGap, gy, makeVisualTile( fbB ) );
+			blitTile( gx + 2 * ( tilePx + subGap ), gy, makeDiffTile( fbA, fbB ) );
+
+			const bool imperc = ( silPopPx <= 1.5 );
+			const bool dither = ( !imperc && silPopPx <= 4.0 );
+			const QRgb badgeCol = imperc ? qRgb( 80, 225, 130 ) : dither ? qRgb( 245, 195, 75 ) : qRgb( 245, 95, 85 );
+			const char * tag = imperc ? "IMPERCEPTIBLE" : dither ? "CLEAN w/ DITHER" : "VISIBLE POP";
+
+			drawRect( gx - 1, gy - 1, groupW + 1, tilePx + 1, badgeCol );
+			std::printf( "CELL|%d|%d|%d|%d|%d px (%.2f%% 1080p) | pop %.2f px | %s\n",
+				gx, gy + tilePx + 4, imperc ? 2 : dither ? 1 : 0, S,
+				S, 100.0 * double( S ) / 1080.0, silPopPx, tag );
+		}
+	}
+	std::fflush( stdout );
+	return sheet.save( pngOutPath );
 }
 
 } // namespace LodTransitionBench
