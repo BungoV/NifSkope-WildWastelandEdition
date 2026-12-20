@@ -299,8 +299,8 @@ int runGpuSelfTest( std::string & logOut )
 	VkSampler hizSampler = VK_NULL_HANDLE;
 	vkCreateSampler( dev, &sci, nullptr, &hizSampler );
 
-	// Descriptor set layout for hlod_cluster_cull_cs (bindings 0..7)
-	VkDescriptorSetLayoutBinding bindings[8] = {};
+	// Descriptor set layout for hlod_cluster_cull_cs (bindings 0..8)
+	VkDescriptorSetLayoutBinding bindings[9] = {};
 	bindings[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 	bindings[1] = { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 	bindings[2] = { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
@@ -309,10 +309,11 @@ int runGpuSelfTest( std::string & logOut )
 	bindings[5] = { 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 	bindings[6] = { 6, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 	bindings[7] = { 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+	bindings[8] = { 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
 
 	VkDescriptorSetLayoutCreateInfo dslci {};
 	dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	dslci.bindingCount = 8;
+	dslci.bindingCount = 9;
 	dslci.pBindings = bindings;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	vkCreateDescriptorSetLayout( dev, &dslci, nullptr, &dsl );
@@ -385,16 +386,18 @@ int runGpuSelfTest( std::string & logOut )
 	fcp.planes[5][2] = -1.0f; fcp.planes[5][3] = 1000.0f;
 	fcp.hizParams[3] = 0.0f; // Hi-Z off for deterministic 4-cluster gate
 
+	std::uint32_t disoccZero[8] = {};
 	GpuBuf bUbo = makeBuf( sizeof( fcp ), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &fcp );
 	GpuBuf bNodes = makeBuf( sizeof( nodes ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nodes );
 	GpuBuf bSrcIdx = makeBuf( sizeof( srcIndices16 ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, srcIndices16 );
 	GpuBuf bDstIdx = makeBuf( sizeof( dstIndicesZero ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dstIndicesZero );
 	GpuBuf bCmd = makeBuf( sizeof( cmdZero ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, cmdZero );
 	GpuBuf bPages = makeBuf( sizeof( pageStates ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, pageStates );
+	GpuBuf bDisocc = makeBuf( sizeof( disoccZero ), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, disoccZero );
 
 	VkDescriptorPoolSize poolSizes[4] = {
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 },
 		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
 		{ VK_DESCRIPTOR_TYPE_SAMPLER, 1 }
 	};
@@ -422,9 +425,10 @@ int runGpuSelfTest( std::string & logOut )
 	VkDescriptorImageInfo ii5 { VK_NULL_HANDLE, hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo ii6 { hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
 	VkDescriptorBufferInfo bi7 { bPages.buf, 0, bPages.size };
+	VkDescriptorBufferInfo bi8 { bDisocc.buf, 0, bDisocc.size };
 
-	VkWriteDescriptorSet writes[8] = {};
-	for ( int i = 0; i < 8; i++ ) {
+	VkWriteDescriptorSet writes[9] = {};
+	for ( int i = 0; i < 9; i++ ) {
 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[i].dstSet = dset;
 		writes[i].dstBinding = std::uint32_t( i );
@@ -438,7 +442,8 @@ int runGpuSelfTest( std::string & logOut )
 	writes[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;  writes[5].pImageInfo = &ii5;
 	writes[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;        writes[6].pImageInfo = &ii6;
 	writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[7].pBufferInfo = &bi7;
-	vkUpdateDescriptorSets( dev, 8, writes, 0, nullptr );
+	writes[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[8].pBufferInfo = &bi8;
+	vkUpdateDescriptorSets( dev, 9, writes, 0, nullptr );
 
 	VkCommandBufferAllocateInfo cbai {};
 	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -504,7 +509,7 @@ int runGpuSelfTest( std::string & logOut )
 
 	// Cleanup
 	destroyBuf( bUbo ); destroyBuf( bNodes ); destroyBuf( bSrcIdx );
-	destroyBuf( bDstIdx ); destroyBuf( bCmd ); destroyBuf( bPages );
+	destroyBuf( bDstIdx ); destroyBuf( bCmd ); destroyBuf( bPages ); destroyBuf( bDisocc );
 	vkDestroyDescriptorPool( dev, dpool, nullptr );
 	vkDestroyPipeline( dev, pipeCull, nullptr );
 	vkDestroyPipelineLayout( dev, pipeLayout, nullptr );
@@ -579,7 +584,22 @@ int runGpuSelfTest( std::string & logOut )
 				check( yExact, "GPU Hi-Z top-half Y-orientation (top=6 culled, bottom=3 odd kept)" );
 			}
 
-			// 6. Wave 294 (#6): Zero-readback GPU vkCmdDrawIndexedIndirectCount path in DEVICE_LOCAL VRAM
+			// 6. Wave 312: Two-Pass Hi-Z disocclusion culling test (Pass 1 prev-HiZ records occluded -> Pass 2 curr-HiZ recovers!)
+			{
+				// Re-upload solid wall at z=0.9 as prev-frame Hi-Z
+				const bool p1Hiz = uploadAndBuildHiZGpu( revZ.data(), 256u, 128u, nullptr, nullptr );
+				BatchCullResult p1Res;
+				const bool p1Ok = p1Hiz && cullClusterBatchGpu( hnodes, hidx, hpages, fp, false, p1Res, 1u );
+				// Camera moves past wall -> current-frame Hi-Z is open sky (z=0.0)
+				std::vector<float> openZ( 256u * 128u, 0.0f );
+				const bool p2Hiz = uploadAndBuildHiZGpu( openZ.data(), 256u, 128u, nullptr, nullptr );
+				BatchCullResult p2Res;
+				const bool p2Ok = p1Ok && p2Hiz && cullClusterBatchGpu( hnodes, hidx, hpages, fp, false, p2Res, 2u );
+				check( p2Ok && p1Res.survivingIndices == 6u && p1Res.disoccQueued == 1u && p2Res.survivingIndices == 6u,
+					"GPU Two-Pass Hi-Z disocclusion (Pass 1 queued 1 occluded cluster, Pass 2 recovered 6 indices with zero 1-frame pop-in)" );
+			}
+
+			// 7. Wave 294 (#6): Zero-readback GPU vkCmdDrawIndexedIndirectCount path in DEVICE_LOCAL VRAM
 			ZeroReadbackIndirectHandles zrh{};
 			const bool zrOk = cullClusterBatchGpuZeroReadback( hnodes, hidx, hpages, fp, false, zrh );
 			check( zrOk && zrh.hasDrawIndirectCountFn && zrh.compactedIndexBuf != VK_NULL_HANDLE
@@ -631,7 +651,7 @@ struct PersistentVkCullSession {
 		VkDeviceSize cap = 0;
 		void * mapped = nullptr;
 	};
-	RingBuf bUbo, bNodesStage, bSrcIdxStage, bDstIdxStage, bCmd, bPages, bHizStage;
+	RingBuf bUbo, bNodesStage, bSrcIdxStage, bDstIdxStage, bCmd, bPages, bDisocc, bHizStage;
 	RingBuf bNodesDev, bSrcIdxDev, bDstIdxDev, bIndirectDev, bCountDev;
 	std::uint64_t uploadedBatchHash = 0;
 	bool descriptorsDirty = true;
@@ -819,7 +839,7 @@ struct PersistentVkCullSession {
 		sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 		vkCreateSampler( dev, &sci, nullptr, &hizSampler );
 
-		VkDescriptorSetLayoutBinding bindings[8] = {
+		VkDescriptorSetLayoutBinding bindings[9] = {
 			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
@@ -827,11 +847,12 @@ struct PersistentVkCullSession {
 			{ 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 6, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-			{ 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+			{ 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+			{ 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
 		};
 		VkDescriptorSetLayoutCreateInfo dslci{};
 		dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-		dslci.bindingCount = 8; dslci.pBindings = bindings;
+		dslci.bindingCount = 9; dslci.pBindings = bindings;
 		vkCreateDescriptorSetLayout( dev, &dslci, nullptr, &dsl );
 		VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( TilePushGpu ) };
 		VkPipelineLayoutCreateInfo plci{};
@@ -897,7 +918,7 @@ struct PersistentVkCullSession {
 		// Allocate persistent descriptor pool, descriptor sets (1 cull + 7 Hi-Z mips), and reusable command buffer
 		VkDescriptorPoolSize dps[5] = {
 			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 },
 			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 + ( kHizMips - 1 ) },
 			{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ( kHizMips - 1 ) },
 			{ VK_DESCRIPTOR_TYPE_SAMPLER, 1 }
@@ -984,7 +1005,7 @@ struct PersistentVkCullSession {
 			if ( vkQueueWaitIdle ) vkQueueWaitIdle( queue );
 			destroyRingBuf( bUbo ); destroyRingBuf( bNodesStage ); destroyRingBuf( bSrcIdxStage );
 			destroyRingBuf( bDstIdxStage ); destroyRingBuf( bCmd ); destroyRingBuf( bPages );
-			destroyRingBuf( bHizStage );
+			destroyRingBuf( bDisocc ); destroyRingBuf( bHizStage );
 			destroyRingBuf( bNodesDev ); destroyRingBuf( bSrcIdxDev ); destroyRingBuf( bDstIdxDev );
 			destroyRingBuf( bIndirectDev ); destroyRingBuf( bCountDev );
 			if ( dpool ) vkDestroyDescriptorPool( dev, dpool, nullptr );
@@ -1058,7 +1079,8 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	const std::vector<std::uint32_t> & pageStates,
 	const FrameCullParamsGpu & frameParams,
 	bool usePagePool,
-	BatchCullResult & out )
+	BatchCullResult & out,
+	std::uint32_t passMode )
 {
 	out = {};
 	out.inputClusters = std::uint32_t( nodes.size() );
@@ -1086,10 +1108,12 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	const VkDeviceSize szIdx = VkDeviceSize( paddedSrc.size() ) * sizeof( std::uint16_t );
 	const VkDeviceSize szCmd = sizeof( cmdInit );
 	const VkDeviceSize szPages = VkDeviceSize( pages.size() ) * sizeof( std::uint32_t );
+	const VkDeviceSize szDisocc = VkDeviceSize( nodes.size() + 1u ) * sizeof( std::uint32_t );
 
 	s.ensureRingBuf( s.bUbo, szUbo, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false );
 	s.ensureRingBuf( s.bCmd, szCmd, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
 	s.ensureRingBuf( s.bPages, szPages, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
+	s.ensureRingBuf( s.bDisocc, szDisocc, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
 	const bool devReallocN = s.ensureRingBuf( s.bNodesDev, szNodes,
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
 	const bool devReallocS = s.ensureRingBuf( s.bSrcIdxDev, szIdx,
@@ -1125,6 +1149,10 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	std::memcpy( s.bUbo.mapped, &frameParams, size_t( szUbo ) );
 	std::memcpy( s.bCmd.mapped, cmdInit, size_t( szCmd ) );
 	std::memcpy( s.bPages.mapped, pages.data(), size_t( szPages ) );
+	if ( passMode != 2u ) {
+		std::uint32_t zeroCount = 0u;
+		std::memcpy( s.bDisocc.mapped, &zeroCount, sizeof( zeroCount ) );
+	}
 
 	if ( s.descriptorsDirty ) {
 		VkDescriptorBufferInfo bi0{ s.bUbo.buf, 0, s.bUbo.cap };
@@ -1135,8 +1163,9 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 		VkDescriptorImageInfo ii5{ VK_NULL_HANDLE, s.hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		VkDescriptorImageInfo ii6{ s.hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
 		VkDescriptorBufferInfo bi7{ s.bPages.buf, 0, s.bPages.cap };
-		VkWriteDescriptorSet wds[8] = {};
-		for ( int i = 0; i < 8; i++ ) {
+		VkDescriptorBufferInfo bi8{ s.bDisocc.buf, 0, s.bDisocc.cap };
+		VkWriteDescriptorSet wds[9] = {};
+		for ( int i = 0; i < 9; i++ ) {
 			wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			wds[i].dstSet = s.dset; wds[i].dstBinding = std::uint32_t( i ); wds[i].descriptorCount = 1;
 		}
@@ -1148,7 +1177,8 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 		wds[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wds[5].pImageInfo = &ii5;
 		wds[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wds[6].pImageInfo = &ii6;
 		wds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[7].pBufferInfo = &bi7;
-		s.vkUpdateDescriptorSets( s.dev, 8, wds, 0, nullptr );
+		wds[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[8].pBufferInfo = &bi8;
+		s.vkUpdateDescriptorSets( s.dev, 9, wds, 0, nullptr );
 		s.descriptorsDirty = false;
 	}
 
@@ -1176,6 +1206,7 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	push.surfaceInfo[0] = 0u;
 	push.surfaceInfo[1] = 1u;
 	push.surfaceInfo[2] = usePagePool ? 1u : 0u;
+	push.surfaceInfo[3] = passMode;
 	s.vkCmdBindPipeline( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeCull );
 	s.vkCmdBindDescriptorSets( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeLayout, 0, 1, &s.dset, 0, nullptr );
 	s.vkCmdPushConstants( s.cmd, s.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
@@ -1195,6 +1226,9 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	std::uint32_t outCmd[5] = {};
 	std::memcpy( outCmd, s.bCmd.mapped, sizeof( outCmd ) );
 	out.survivingIndices = std::min<std::uint32_t>( outCmd[0], std::uint32_t( paddedSrc.size() ) );
+	std::uint32_t dqCount = 0u;
+	std::memcpy( &dqCount, s.bDisocc.mapped, sizeof( dqCount ) );
+	out.disoccQueued = std::min<std::uint32_t>( dqCount, std::uint32_t( nodes.size() ) );
 	return true;
 #endif
 }
@@ -1445,6 +1479,8 @@ bool cullClusterBatchGpuZeroReadback( const std::vector<ClusterNodeGpu> & nodes,
 	std::memcpy( s.bUbo.mapped, &frameParams, size_t( szUbo ) );
 	std::memcpy( s.bPages.mapped, pages.data(), size_t( szPages ) );
 
+	const VkDeviceSize szDisocc = VkDeviceSize( nodes.size() + 1u ) * sizeof( std::uint32_t );
+	s.ensureRingBuf( s.bDisocc, szDisocc, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
 	// Bind bIndirectDev directly as binding 4 (DEVICE_LOCAL indirect command buffer — zero host readback!)
 	VkDescriptorBufferInfo bi0{ s.bUbo.buf, 0, s.bUbo.cap };
 	VkDescriptorBufferInfo bi1{ s.bNodesDev.buf, 0, s.bNodesDev.cap };
@@ -1454,8 +1490,9 @@ bool cullClusterBatchGpuZeroReadback( const std::vector<ClusterNodeGpu> & nodes,
 	VkDescriptorImageInfo ii5{ VK_NULL_HANDLE, s.hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo ii6{ s.hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
 	VkDescriptorBufferInfo bi7{ s.bPages.buf, 0, s.bPages.cap };
-	VkWriteDescriptorSet wds[8] = {};
-	for ( int i = 0; i < 8; i++ ) {
+	VkDescriptorBufferInfo bi8{ s.bDisocc.buf, 0, s.bDisocc.cap };
+	VkWriteDescriptorSet wds[9] = {};
+	for ( int i = 0; i < 9; i++ ) {
 		wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		wds[i].dstSet = s.dset; wds[i].dstBinding = std::uint32_t( i ); wds[i].descriptorCount = 1;
 	}
@@ -1467,7 +1504,8 @@ bool cullClusterBatchGpuZeroReadback( const std::vector<ClusterNodeGpu> & nodes,
 	wds[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wds[5].pImageInfo = &ii5;
 	wds[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wds[6].pImageInfo = &ii6;
 	wds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[7].pBufferInfo = &bi7;
-	s.vkUpdateDescriptorSets( s.dev, 8, wds, 0, nullptr );
+	wds[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[8].pBufferInfo = &bi8;
+	s.vkUpdateDescriptorSets( s.dev, 9, wds, 0, nullptr );
 	s.descriptorsDirty = true; // restore bCmd if host-readback path is called later
 
 	VkCommandBufferBeginInfo cbbi{};

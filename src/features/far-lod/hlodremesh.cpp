@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "hlodremesh.h"
+#include "lodtonematch.h"
 #include "hlod_vk.h"
 #include "lodgenbc7.h"
 #include "features/far-lod/lodgenlayout.h"
@@ -9561,7 +9562,13 @@ bool hlodRemeshNif( const HlodRemeshOptions & opts, QString * report, QString * 
 	bakePbrAtlas( shell, bvh, materials, atlasW, atlasH, voxelSize, texelWorldSize, bsVer >= 155U,
 		diffPx, nrmX, nrmY, specPx, fo76LPx, fo76RPx, hitPct );
 	releaseMaterialTextures( materials, assets );
+	const LodToneMatch::MeanRgb preToneMean = LodToneMatch::computeMeanLinearRgb( diffPx.data(), diffPx.size() );
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
+	if ( preToneMean.valid ) {
+		const LodToneMatch::MeanRgb postMean = LodToneMatch::computeMeanLinearRgb( diffPx.data(), diffPx.size() );
+		const LodToneMatch::TintResult tint = LodToneMatch::computeTintFromMeans( preToneMean, postMean );
+		LodToneMatch::applyTintToArgbImage( diffPx, tint );
+	}
 
 	const QString dPath = opts.atlasBase + QStringLiteral( "_d.dds" );
 	const QString nPath = opts.atlasBase + QStringLiteral( "_n.dds" );
@@ -11337,7 +11344,13 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			terrFilled.swap( nextTf );
 		}
 	}
+	const LodToneMatch::MeanRgb preToneMean = LodToneMatch::computeMeanLinearRgb( diffPx.data(), diffPx.size() );
 	applyChromaPreserve( diffPx, ( tier <= 8 ) ? 1.15f : 1.22f );
+	if ( preToneMean.valid ) {
+		const LodToneMatch::MeanRgb postMean = LodToneMatch::computeMeanLinearRgb( diffPx.data(), diffPx.size() );
+		const LodToneMatch::TintResult tint = LodToneMatch::computeTintFromMeans( preToneMean, postMean );
+		LodToneMatch::applyTintToArgbImage( diffPx, tint );
+	}
 
 	// Wave 148: Shared-UV Prototype Instance Stamping — stamp N-1 extra instances for every repeated Prop/Rock
 	// prototype with exact world transform d = T_k * T_0^-1, world-rotated TBN (normal/tangent/bitangent),

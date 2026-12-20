@@ -13,6 +13,7 @@ BSD License - see nifskope.h
 #include "lodgenbc7.h"
 #include "lodgengpu.h"
 #include "lodgenao.h"
+#include "impostorcalib.h"
 #include "gl/wwalphacov.h"	// lane LODCOV1: the near renderer's coverage-preserving alpha mips
 #include "cellspeed.h"
 #include "features/near/cellpcmbload.h"	// lane PCMB1: precombined shapes' geometry from the plugin's CSG
@@ -3823,6 +3824,13 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					return auxDiv <= 1 ? img
 						: img.scaled( aw, ah, Qt::IgnoreAspectRatio, Qt::SmoothTransformation );
 				};
+				// Wave 312: if meta didn't specify an explicit alpha cutout threshold, calibrate per-asset from ground & elevated views
+				if ( card.octCovTest <= 0 ) {
+					const ImpostorCalib::CalibResult cal = ImpostorCalib::calibrateCardAlphaThreshold(
+						alb, qMax( 1, card.octCols() ), qMax( 1, card.octRows() ), card.octPadX, card.octPadY );
+					if ( cal.valid )
+						card.octCovTest = cal.thresholdByte;
+				}
 				// the one specular / metallic value, from the frame-size mask (before the halving)
 				const double cardSpec = lodgenCardSpecular( rm, alb, card.octCovTest );
 				const QImage nrmA = down( nrm ), rmA = down( rm );

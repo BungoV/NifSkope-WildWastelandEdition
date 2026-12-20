@@ -35,7 +35,7 @@ static_assert( sizeof( ClusterNodeGpu ) == 80, "ClusterNodeGpu must match hlod_c
 struct TilePushGpu
 {
 	float tileOriginAndCount[4]; // xyz = world tile origin, w = asfloat(clusterCount)
-	std::uint32_t surfaceInfo[4]; // x = cmdBaseWord, y = isIndex16, z = usePagePool, w = reserved
+	std::uint32_t surfaceInfo[4]; // x = cmdBaseWord, y = isIndex16, z = usePagePool, w = passMode (0=single, 1=pass1, 2=pass2)
 };
 static_assert( sizeof( TilePushGpu ) == 32, "TilePushGpu must match hlod_cluster_cull_cs.hlsl TilePush" );
 
@@ -70,20 +70,22 @@ struct BatchCullResult
 	std::uint32_t inputClusters = 0;
 	std::uint32_t inputIndices = 0;
 	std::uint32_t survivingIndices = 0;
+	std::uint32_t disoccQueued = 0; //!< Pass 1 count of Hi-Z-occluded clusters recorded for Pass 2 retry
 	double gpuSubmitMs = 0.0;
 	std::vector<std::uint16_t> compactedIndices;
 	std::string error;
 };
 
 //! Dispatch `hlod_cluster_cull_cs` on a live Vulkan 1.2 GPU over an arbitrary batch of `.lodo` clusters.
-//! Reuses a persistent Vulkan 1.2 compute device, pipelines, and descriptor layouts across calls
-//! (zero per-frame instance/device creation overhead).
+//! `passMode`: 0 = single-pass (default), 1 = Two-Pass Hi-Z Pass 1 (prev-frame Hi-Z + record occluded clusters),
+//! 2 = Two-Pass Hi-Z Pass 2 (re-test only Pass-1-occluded clusters against updated current-frame Hi-Z).
 bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	const std::vector<std::uint16_t> & srcIndices,
 	const std::vector<std::uint32_t> & pageStates,
 	const FrameCullParamsGpu & frameParams,
 	bool usePagePool,
-	BatchCullResult & out );
+	BatchCullResult & out,
+	std::uint32_t passMode = 0u );
 
 //! Wave 293 (Milestone 3): Upload a frame-0 `.lodocc` Reverse-Z depth buffer (default 256x128)
 //! into the persistent GPU Hi-Z image and dispatch `hlod_hiz_downsample_cs` across all mip levels

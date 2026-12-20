@@ -64,6 +64,8 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodmiptail.h"
 #include "features/far-lod/lodenvprobe.h"
 #include "features/far-lod/lodsdf.h"
+#include "features/far-lod/lodtonematch.h"
+#include "features/far-lod/impostorcalib.h"
 #include "features/far-lod/loddep.h"
 #include "features/far-lod/lodgdeflate.h"
 #include "features/far-lod/lodpak.h"
@@ -10504,6 +10506,8 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodGDeflateRunSelfTest( log );
 		rc |= lodPakRunSelfTest( log );
 		rc |= lodBundleRunSelfTest( log );
+		rc |= LodToneMatch::runToneMatchSelfTest( log );
+		rc |= ImpostorCalib::runCalibSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

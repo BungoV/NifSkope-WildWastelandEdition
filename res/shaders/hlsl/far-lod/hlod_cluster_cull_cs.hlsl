@@ -16,7 +16,7 @@ struct ClusterNode {
 
 struct TilePush {
 	float4 tileOriginAndCount; // xyz = world tile origin, w = asfloat(clusterCount)
-	uint4  surfaceInfo;        // x = cmdBaseWord (offset of indexCount in cmdBuf), y = isIndex16 (1=u16, 0=u32), z = usePagePool, w = reserved
+	uint4  surfaceInfo;        // x = cmdBaseWord, y = isIndex16 (1=u16, 0=u32), z = usePagePool, w = passMode (0=single, 1=pass1+record, 2=pass2 disocc)
 };
 
 struct FrameCullParams {
@@ -36,6 +36,7 @@ struct FrameCullParams {
 [[vk::binding(5, 0)]] Texture2D<float> hizPyramid;
 [[vk::binding(6, 0)]] SamplerState hizSampler;
 [[vk::binding(7, 0)]] StructuredBuffer<uint> pageStateTable;
+[[vk::binding(8, 0)]] RWStructuredBuffer<uint> disoccQueue; // [0] = count of Hi-Z-culled clusters from Pass 1, [1..] = cluster indices
 
 float projectedErrorPx(float worldErr, float4 sphere, float3 cam, float projScale)
 {
@@ -125,60 +126,89 @@ void writeU16Atomic(uint idx16, uint val16)
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
-	uint idx = dtid.x;
+	uint passMode = pc.surfaceInfo.w; // 0 = single-pass, 1 = pass1 prev-HiZ + record culled, 2 = pass2 curr-HiZ disocclusion retry
 	uint clusterCount = asuint(pc.tileOriginAndCount.w);
-	bool alive = (idx < clusterCount);
+	uint idx = dtid.x;
+	bool alive = false;
 	uint firstIndex = 0u;
 	uint indexCount = 0u;
 
-	if (alive) {
-		ClusterNode n = clusters[idx];
-
-		// Stage 0: 64 KiB page-pool residency check + graceful parent-cut fallback
-		bool holdAsFallback = false;
-		if (pc.surfaceInfo.z != 0u) {
-			uint selfState = pageStateTable[n.pageAndFlags.x];
-			if (selfState != 1u) alive = false;
-			else if (n.pageAndFlags.y != 0xFFFFFFFFu) {
-				uint childState = pageStateTable[n.pageAndFlags.y];
-				if (childState != 1u) holdAsFallback = true;
+	if (passMode == 2u) {
+		// Pass 2: re-test ONLY clusters recorded as Hi-Z-occluded in Pass 1 against current-frame Hi-Z
+		uint disoccCount = disoccQueue[0];
+		if (dtid.x < disoccCount) {
+			idx = disoccQueue[1u + dtid.x];
+			if (idx < clusterCount) {
+				ClusterNode n = clusters[idx];
+				float3 origin = pc.tileOriginAndCount.xyz;
+				float4 worldSphere = float4(n.sphere.xyz + origin, n.sphere.w);
+				float3 cam = frame.camPosAndProj.xyz;
+				if (!hizOccluded(worldSphere, cam)) {
+					alive = true;
+					firstIndex = asuint(n.errorAndDraw.z);
+					indexCount = asuint(n.errorAndDraw.w);
+				}
 			}
 		}
-
+	} else {
+		alive = (idx < clusterCount);
 		if (alive) {
-			float3 origin = pc.tileOriginAndCount.xyz;
-			float4 worldSphere = float4(n.sphere.xyz + origin, n.sphere.w);
-			float4 worldParent = float4(n.parentSphere.xyz + origin, n.parentSphere.w);
+			ClusterNode n = clusters[idx];
 
-			float3 cam = frame.camPosAndProj.xyz;
-			float projScale = frame.camPosAndProj.w;
-			float thresholdPx = frame.thresholdAndFlags.x;
-			bool backfaceCull = frame.thresholdAndFlags.z > 0.5f;
-			bool frustumCull = frame.thresholdAndFlags.w > 0.5f;
-
-			// Stage 1: Continuous DAG error cut
-			float selfPx = projectedErrorPx(n.errorAndDraw.x, worldSphere, cam, projScale);
-			float parentPx = projectedErrorPx(n.errorAndDraw.y, worldParent, cam, projScale);
-			bool passesCut = (selfPx <= thresholdPx && parentPx > thresholdPx) || (holdAsFallback && parentPx > thresholdPx);
-			if (!passesCut) alive = false;
-
-			// Stage 2: 6-plane frustum sphere cull
-			if (alive && frustumCull && !frustumVisible(worldSphere)) alive = false;
-
-			// Stage 3: Normal-cone backface cluster cull
-			if (alive && backfaceCull && n.cone.w < 1.0f) {
-				float3 toCluster = worldSphere.xyz - cam;
-				float len = length(toCluster);
-				if (len > 1e-4f && dot(toCluster, n.cone.xyz) >= n.cone.w * len + max(worldSphere.w, 0.0f))
-					alive = false;
+			// Stage 0: 64 KiB page-pool residency check + graceful parent-cut fallback
+			bool holdAsFallback = false;
+			if (pc.surfaceInfo.z != 0u) {
+				uint selfState = pageStateTable[n.pageAndFlags.x];
+				if (selfState != 1u) alive = false;
+				else if (n.pageAndFlags.y != 0xFFFFFFFFu) {
+					uint childState = pageStateTable[n.pageAndFlags.y];
+					if (childState != 1u) holdAsFallback = true;
+				}
 			}
 
-			// Stage 4: Reverse-Z 4-tap Hi-Z occlusion cull
-			if (alive && hizOccluded(worldSphere, cam)) alive = false;
-
 			if (alive) {
-				firstIndex = asuint(n.errorAndDraw.z);
-				indexCount = asuint(n.errorAndDraw.w);
+				float3 origin = pc.tileOriginAndCount.xyz;
+				float4 worldSphere = float4(n.sphere.xyz + origin, n.sphere.w);
+				float4 worldParent = float4(n.parentSphere.xyz + origin, n.parentSphere.w);
+
+				float3 cam = frame.camPosAndProj.xyz;
+				float projScale = frame.camPosAndProj.w;
+				float thresholdPx = frame.thresholdAndFlags.x;
+				bool backfaceCull = frame.thresholdAndFlags.z > 0.5f;
+				bool frustumCull = frame.thresholdAndFlags.w > 0.5f;
+
+				// Stage 1: Continuous DAG error cut
+				float selfPx = projectedErrorPx(n.errorAndDraw.x, worldSphere, cam, projScale);
+				float parentPx = projectedErrorPx(n.errorAndDraw.y, worldParent, cam, projScale);
+				bool passesCut = (selfPx <= thresholdPx && parentPx > thresholdPx) || (holdAsFallback && parentPx > thresholdPx);
+				if (!passesCut) alive = false;
+
+				// Stage 2: 6-plane frustum sphere cull
+				if (alive && frustumCull && !frustumVisible(worldSphere)) alive = false;
+
+				// Stage 3: Normal-cone backface cluster cull
+				if (alive && backfaceCull && n.cone.w < 1.0f) {
+					float3 toCluster = worldSphere.xyz - cam;
+					float len = length(toCluster);
+					if (len > 1e-4f && dot(toCluster, n.cone.xyz) >= n.cone.w * len + max(worldSphere.w, 0.0f))
+						alive = false;
+				}
+
+				// Stage 4: Reverse-Z 4-tap Hi-Z occlusion cull (record into disoccQueue in Pass 1)
+				if (alive && hizOccluded(worldSphere, cam)) {
+					if (passMode == 1u) {
+						uint slot = 0u;
+						InterlockedAdd(disoccQueue[0], 1u, slot);
+						if (slot < clusterCount)
+							disoccQueue[1u + slot] = idx;
+					}
+					alive = false;
+				}
+
+				if (alive) {
+					firstIndex = asuint(n.errorAndDraw.z);
+					indexCount = asuint(n.errorAndDraw.w);
+				}
 			}
 		}
 	}
