@@ -241,6 +241,45 @@ LodOccluderMesh lodOccluderBuildMesh( const std::vector<float> & triCornersXyz, 
 	if ( out.triangleCount() < cfg.minTrianglesToEmit ) {
 		out.vertices.clear();
 		out.indices.clear();
+		return out;
+	}
+
+	// Conservative inward-normal shrinking (-0.08 m default) so thin walls/parapets
+	// never peek outside the true silhouette and cause false Hi-Z occlusion at oblique angles.
+	if ( cfg.inwardShrinkFo4 > 0.0f && out.vertexCount() > 0 && out.triangleCount() > 0 ) {
+		const int nv = out.vertexCount();
+		const int nt = out.triangleCount();
+		std::vector<float> vnorm( size_t( nv ) * 3u, 0.0f );
+		for ( int t = 0; t < nt; t++ ) {
+			const int ia = int( out.indices[size_t( t ) * 3u + 0u] );
+			const int ib = int( out.indices[size_t( t ) * 3u + 1u] );
+			const int ic = int( out.indices[size_t( t ) * 3u + 2u] );
+			const float * a = out.vertices.data() + size_t( ia ) * 3u;
+			const float * b = out.vertices.data() + size_t( ib ) * 3u;
+			const float * c = out.vertices.data() + size_t( ic ) * 3u;
+			const float abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+			const float acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+			const float nx = aby * acz - abz * acy;
+			const float ny = abz * acx - abx * acz;
+			const float nz = abx * acy - aby * acx;
+			for ( int idx : { ia, ib, ic } ) {
+				vnorm[size_t( idx ) * 3u + 0u] += nx;
+				vnorm[size_t( idx ) * 3u + 1u] += ny;
+				vnorm[size_t( idx ) * 3u + 2u] += nz;
+			}
+		}
+		for ( int v = 0; v < nv; v++ ) {
+			const float nx = vnorm[size_t( v ) * 3u + 0u];
+			const float ny = vnorm[size_t( v ) * 3u + 1u];
+			const float nz = vnorm[size_t( v ) * 3u + 2u];
+			const float len = std::sqrt( nx * nx + ny * ny + nz * nz );
+			if ( len > 1e-6f ) {
+				const float s = cfg.inwardShrinkFo4 / len;
+				out.vertices[size_t( v ) * 3u + 0u] -= nx * s;
+				out.vertices[size_t( v ) * 3u + 1u] -= ny * s;
+				out.vertices[size_t( v ) * 3u + 2u] -= nz * s;
+			}
+		}
 	}
 	return out;
 }

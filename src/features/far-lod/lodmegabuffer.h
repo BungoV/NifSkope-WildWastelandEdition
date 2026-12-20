@@ -37,6 +37,11 @@ enum LodoMegaPageFlags : quint32 {
 	LODO_MEGA_PAGE_ROOT_PINNED = 1u
 };
 
+enum LodoMegaHeaderFlags : quint32 {
+	LODO_MEGA_FLAG_MORTON = 1u,     //!< clusters sorted in 3D Morton (Z-order) space per level before 64 KiB paging
+	LODO_MEGA_FLAG_ZSTD_PAGES = 2u  //!< per-page Zstd compressed vertex+index payload in offMegaVertices..EOF
+};
+
 #pragma pack( push, 1 )
 
 struct LodoMegaVertex {
@@ -90,7 +95,7 @@ struct LodoMegaHeader {
 	quint64 offMegaVertices;
 	quint64 offMegaIndices;
 	quint32 payloadCrc32;
-	quint32 reserved;
+	quint32 flags;                  //!< LodoMegaHeaderFlags (0 = raw v1, bit 0 = Morton, bit 1 = Zstd pages)
 };
 
 #pragma pack( pop )
@@ -106,8 +111,14 @@ struct LodoMegabufferStats {
 	quint32 clusterCount = 0;
 	quint32 vertexCount = 0;
 	quint32 indexCount = 0;
+	quint64 uncompressedBytes = 0;
 	quint64 totalBytes = 0;
+	bool mortonSorted = false;
+	bool zstdCompressed = false;
 };
+
+//! 3D 10-bit Morton (Z-order) spatial key for page locality.
+quint32 lodoMorton3D( quint32 x10, quint32 y10, quint32 z10 );
 
 //! Quantize/dequantize UV over [-32, +32] into unorm16.
 quint16 lodoMegaPackUv( float u );
@@ -120,8 +131,15 @@ void lodoMegaUnpackTbn( const quint16 inAxis[2], quint16 inAngle, quint8 inSign,
 	float outN[3], float outT[3], bool * outFlip );
 
 //! Build the serialized Phase B 36-byte quantized megabuffer blob from an existing LodoLibrary.
+//! By default enables 3D Morton spatial page packing + per-page Zstd compression.
 bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
-	LodoMegabufferStats * statsOut = nullptr, QString * errorOut = nullptr );
+	LodoMegabufferStats * statsOut = nullptr, QString * errorOut = nullptr,
+	bool compressPages = true );
+
+//! Decompress (or extract) a single 64 KiB streaming page's vertices and 16-bit indices on demand.
+bool lodoMegabufferDecompressPage( const QByteArray & blob, quint32 pageId,
+	std::vector<LodoMegaVertex> & outVerts, std::vector<quint16> & outIndices,
+	QString * errorOut = nullptr );
 
 //! Validate and inspect a serialized Phase B megabuffer blob (checks magic, version, stride, bounds, CRC32).
 bool lodoMegabufferValidate( const QByteArray & blob, quint32 expectedClusters, quint32 expectedVertices,

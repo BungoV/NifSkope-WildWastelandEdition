@@ -3,9 +3,13 @@
 #include "lodpagepool.h"
 #include "lodvfile.h"
 
+#include <zstd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <numeric>
 
 namespace {
 
@@ -13,7 +17,6 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 
 void megaRefTangent( const float n[3], float r[3] )
 {
-	// Deterministic orthonormal reference axis from normal alone (matches lodoPackTangent convention)
 	const float ax = std::fabs( n[0] );
 	const float ay = std::fabs( n[1] );
 	const float az = std::fabs( n[2] );
@@ -21,7 +24,6 @@ void megaRefTangent( const float n[3], float r[3] )
 	if ( ax <= ay && ax <= az ) u[0] = 1.0f;
 	else if ( ay <= az ) u[1] = 1.0f;
 	else u[2] = 1.0f;
-	// r = normalize(u - dot(u, n) * n)
 	const float d = u[0] * n[0] + u[1] * n[1] + u[2] * n[2];
 	r[0] = u[0] - d * n[0];
 	r[1] = u[1] - d * n[1];
@@ -36,7 +38,22 @@ void megaRefTangent( const float n[3], float r[3] )
 
 inline quint64 alignUp8( quint64 v ) { return ( v + 7u ) & ~quint64( 7u ); }
 
+inline quint32 expandBits10( quint32 v )
+{
+	v &= 0x3FFu;
+	v = ( v | ( v << 16 ) ) & 0x030000FFu;
+	v = ( v | ( v << 8 ) ) & 0x0300F00Fu;
+	v = ( v | ( v << 4 ) ) & 0x030C30C3u;
+	v = ( v | ( v << 2 ) ) & 0x09249249u;
+	return v;
+}
+
 } // namespace
+
+quint32 lodoMorton3D( quint32 x10, quint32 y10, quint32 z10 )
+{
+	return expandBits10( x10 ) | ( expandBits10( y10 ) << 1 ) | ( expandBits10( z10 ) << 2 );
+}
 
 quint16 lodoMegaPackUv( float u )
 {
@@ -61,13 +78,11 @@ void lodoMegaPackTbn( const float n[3], const float t[3], bool flipHanded,
 
 	float ref[3];
 	megaRefTangent( nu, ref );
-	// bitangent reference = cross(nu, ref)
 	const float bRef[3] = {
 		nu[1] * ref[2] - nu[2] * ref[1],
 		nu[2] * ref[0] - nu[0] * ref[2],
 		nu[0] * ref[1] - nu[1] * ref[0]
 	};
-	// Project t onto tangent plane of nu
 	const float td = t[0] * nu[0] + t[1] * nu[1] + t[2] * nu[2];
 	float tp[3] = { t[0] - td * nu[0], t[1] - td * nu[1], t[2] - td * nu[2] };
 	const float tlen = std::sqrt( tp[0] * tp[0] + tp[1] * tp[1] + tp[2] * tp[2] );
@@ -108,7 +123,7 @@ void lodoMegaUnpackTbn( const quint16 inAxis[2], quint16 inAngle, quint8 inSign,
 }
 
 bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
-	LodoMegabufferStats * statsOut, QString * errorOut )
+	LodoMegabufferStats * statsOut, QString * errorOut, bool compressPages )
 {
 	blobOut.clear();
 	const quint32 nClusters = quint32( lib.clusters.size() );
@@ -124,25 +139,62 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 		return false;
 	}
 
-	// 1. Assign clusters deterministically to 64 KiB streaming pages via LodPagePool planner
-	std::vector<LodClusterPageInput> pageInputs( nClusters );
+	// 1. Compute 3D Morton (Z-order) spatial ordering per LOD level for 64 KiB page locality
+	float bMin[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+	float bMax[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
 	for ( quint32 ci = 0; ci < nClusters; ci++ ) {
+		const LodoClusterLod & cl = lib.clusterLods[ci];
+		for ( int k = 0; k < 3; k++ ) {
+			bMin[k] = std::min( bMin[k], cl.centre[k] );
+			bMax[k] = std::max( bMax[k], cl.centre[k] );
+		}
+	}
+	float invSpan[3];
+	for ( int k = 0; k < 3; k++ )
+		invSpan[k] = ( bMax[k] - bMin[k] > 1e-4f ) ? ( 1023.0f / ( bMax[k] - bMin[k] ) ) : 0.0f;
+
+	std::vector<quint32> order( nClusters );
+	std::iota( order.begin(), order.end(), 0u );
+	std::vector<quint64> mortonKey( nClusters );
+	for ( quint32 ci = 0; ci < nClusters; ci++ ) {
+		const LodoClusterLod & cl = lib.clusterLods[ci];
+		const quint32 mx = quint32( std::clamp( int( ( cl.centre[0] - bMin[0] ) * invSpan[0] ), 0, 1023 ) );
+		const quint32 my = quint32( std::clamp( int( ( cl.centre[1] - bMin[1] ) * invSpan[1] ), 0, 1023 ) );
+		const quint32 mz = quint32( std::clamp( int( ( cl.centre[2] - bMin[2] ) * invSpan[2] ), 0, 1023 ) );
+		mortonKey[ci] = ( quint64( cl.level ) << 32 ) | quint64( lodoMorton3D( mx, my, mz ) );
+	}
+	std::stable_sort( order.begin(), order.end(), [&]( quint32 a, quint32 b ) {
+		return mortonKey[a] < mortonKey[b];
+	} );
+
+	// 2. Assign Morton-ordered clusters deterministically to 64 KiB streaming pages
+	std::vector<LodClusterPageInput> pageInputs( nClusters );
+	for ( quint32 oi = 0; oi < nClusters; oi++ ) {
+		const quint32 ci = order[oi];
 		const LodoCluster & c = lib.clusters[ci];
 		const LodoClusterLod & cl = lib.clusterLods[ci];
 		const quint32 vBytes = quint32( c.vertexCount ) * LODO_MEGA_VERTEX_STRIDE;
 		const quint32 iBytes = quint32( c.triangleCount ) * 3u * sizeof( quint16 );
-		pageInputs[ci].clusterBytes = vBytes + iBytes;
-		pageInputs[ci].parentCluster = cl.parentFirst;
+		pageInputs[oi].clusterBytes = vBytes + iBytes;
+		pageInputs[oi].parentCluster = cl.parentFirst;
 	}
-	const LodClusterPageAssignment pa = lodAssignClusterPages( pageInputs, int( LODO_MEGA_PAGE_BYTES ) );
-	const quint32 pageCount = quint32( std::max( 1, pa.pageCount ) );
+	const LodClusterPageAssignment paOrd = lodAssignClusterPages( pageInputs, int( LODO_MEGA_PAGE_BYTES ) );
+	const quint32 pageCount = quint32( std::max( 1, paOrd.pageCount ) );
 
-	// 2. Convert every library vertex into a 36-byte quantized LodoMegaVertex
-	std::vector<LodoMegaVertex> megaVerts( nVerts );
-	std::memset( megaVerts.data(), 0, size_t( nVerts ) * sizeof( LodoMegaVertex ) );
+	// Map page assignment back to original cluster indices
+	std::vector<quint32> clusterSelfPage( nClusters, 0u );
+	std::vector<quint32> clusterChildPage( nClusters, 0xFFFFFFFFu );
+	for ( quint32 oi = 0; oi < nClusters; oi++ ) {
+		const quint32 ci = order[oi];
+		clusterSelfPage[ci] = std::min( paOrd.selfPageId[oi], pageCount - 1u );
+		clusterChildPage[ci] = paOrd.childPageId[oi];
+	}
+
+	// 3. Convert every library vertex into a 36-byte quantized LodoMegaVertex
+	std::vector<LodoMegaVertex> rawMegaVerts( nVerts );
+	std::memset( rawMegaVerts.data(), 0, size_t( nVerts ) * sizeof( LodoMegaVertex ) );
 	const bool haveColours = ( lib.colours.size() == lib.vertices.size() );
 
-	// Map each vertex to its owning cluster/mesh/material to decode UVs and material flags cleanly
 	std::vector<quint16> vertMesh( nVerts, 0 );
 	std::vector<quint8> vertMatFlags( nVerts, 0 );
 	for ( quint32 ci = 0; ci < nClusters; ci++ ) {
@@ -163,14 +215,11 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 
 	for ( quint32 vi = 0; vi < nVerts; vi++ ) {
 		const LodoVertex & sv = lib.vertices[vi];
-		LodoMegaVertex & dv = megaVerts[vi];
-
-		// Position stays unorm16 in mesh AABB (snapped page/mesh quantization)
+		LodoMegaVertex & dv = rawMegaVerts[vi];
 		dv.pos[0] = sv.pos[0];
 		dv.pos[1] = sv.pos[1];
 		dv.pos[2] = sv.pos[2];
 
-		// Upgrade 12:12 oct normal + 7-bit tangent roll -> 6-byte high-precision axis-angle TBN
 		const quint32 packedN = quint32( sv.nrm[0] ) | ( quint32( sv.nrm[1] ) << 8 ) | ( quint32( sv.nrm[2] ) << 16 );
 		float n[3], t[3];
 		bool flip = false;
@@ -178,7 +227,6 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 		lodoUnpackTangent( n, sv.tangent, t, &flip );
 		lodoMegaPackTbn( n, t, flip, dv.tbnAxis, dv.tbnAngle, dv.tbnSign );
 
-		// Decode mesh-local UV into world-space UV and re-quantize into canonical [-32, +32] unorm16
 		float u0 = 0.0f, v0 = 0.0f;
 		const quint16 mid = vertMesh[vi];
 		if ( mid < lib.meshes.size() ) {
@@ -200,58 +248,50 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 		dv.sway = sv.sway;
 		dv.selfAO = sv.selfAO;
 		dv.matFlags = vertMatFlags[vi];
-		dv.meshOriginQ[0] = 0;
-		dv.meshOriginQ[1] = 0;
-		dv.meshOriginQ[2] = 0;
 		dv.reserved = 0;
 	}
 
-	// 3. Build 16-bit local index stream + per-cluster page descriptors + per-page descriptors
+	// 4. Pack per-page contiguous vertex + index streams (Morton page order)
+	std::vector<std::vector<LodoMegaVertex>> pageVerts( pageCount );
+	std::vector<std::vector<quint16>> pageIndices( pageCount );
 	std::vector<LodoMegaPageDesc> pages( pageCount );
 	std::memset( pages.data(), 0, size_t( pageCount ) * sizeof( LodoMegaPageDesc ) );
 	for ( quint32 p = 0; p < pageCount; p++ ) {
 		pages[p].pageId = p;
 		pages[p].clusterFirst = 0xFFFFFFFFu;
-		pages[p].vertexFirst = 0xFFFFFFFFu;
-		pages[p].indexFirst = 0xFFFFFFFFu;
 	}
-
 	std::vector<LodoMegaClusterPage> clusterPages( nClusters );
-	std::vector<quint16> megaIndices;
-	megaIndices.reserve( size_t( nClusters ) * 36u );
 
-	for ( quint32 ci = 0; ci < nClusters; ci++ ) {
+	for ( quint32 oi = 0; oi < nClusters; oi++ ) {
+		const quint32 ci = order[oi];
 		const LodoCluster & c = lib.clusters[ci];
 		const LodoClusterLod & cl = lib.clusterLods[ci];
-		const quint32 pid = std::min( pa.selfPageId[ci], pageCount - 1u );
+		const quint32 pid = clusterSelfPage[ci];
 		LodoMegaPageDesc & pd = pages[pid];
 
-		const quint32 idxStart = quint32( megaIndices.size() );
+		const quint32 pvBase = quint32( pageVerts[pid].size() );
+		const quint32 piBase = quint32( pageIndices[pid].size() );
+
+		const quint32 vEnd = std::min( nVerts, c.vertexBase + quint32( c.vertexCount ) );
+		for ( quint32 vi = c.vertexBase; vi < vEnd; vi++ )
+			pageVerts[pid].push_back( rawMegaVerts[vi] );
+
 		const size_t srcOff = size_t( ci ) * LODO_LOCAL_INDEX_BYTES;
 		for ( int t = 0; t < int( c.triangleCount ); t++ ) {
 			if ( srcOff + size_t( t ) * 3u + 2u < lib.localIndices.size() ) {
-				megaIndices.push_back( quint16( lib.localIndices[srcOff + size_t( t ) * 3u + 0u] ) );
-				megaIndices.push_back( quint16( lib.localIndices[srcOff + size_t( t ) * 3u + 1u] ) );
-				megaIndices.push_back( quint16( lib.localIndices[srcOff + size_t( t ) * 3u + 2u] ) );
+				pageIndices[pid].push_back( quint16( lib.localIndices[srcOff + size_t( t ) * 3u + 0u] ) );
+				pageIndices[pid].push_back( quint16( lib.localIndices[srcOff + size_t( t ) * 3u + 1u] ) );
+				pageIndices[pid].push_back( quint16( lib.localIndices[srcOff + size_t( t ) * 3u + 2u] ) );
 			}
 		}
-		// Pad index count to even (32-bit word pairs for hlod_cluster_cull_cs 16-bit atomic compaction)
-		if ( ( megaIndices.size() & 1u ) != 0u )
-			megaIndices.push_back( 0u );
-		const quint32 idxCount = quint32( megaIndices.size() ) - idxStart;
+		if ( ( pageIndices[pid].size() & 1u ) != 0u )
+			pageIndices[pid].push_back( 0u );
 
 		if ( pd.clusterFirst == 0xFFFFFFFFu )
 			pd.clusterFirst = ci;
 		pd.clusterCount++;
-		if ( pd.vertexFirst == 0xFFFFFFFFu )
-			pd.vertexFirst = c.vertexBase;
-		pd.vertexCount += c.vertexCount;
-		if ( pd.indexFirst == 0xFFFFFFFFu )
-			pd.indexFirst = idxStart;
-		pd.indexCount += idxCount;
 		if ( cl.parentFirst == LODO_NO_PARENT )
 			pd.flags |= LODO_MEGA_PAGE_ROOT_PINNED;
-
 		if ( c.meshId < lib.meshes.size() && pd.clusterCount == 1 ) {
 			const LodoMesh & m = lib.meshes[c.meshId];
 			for ( int k = 0; k < 3; k++ ) {
@@ -261,31 +301,84 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 		}
 
 		clusterPages[ci].selfPageId = pid;
-		clusterPages[ci].childPageId = pa.childPageId[ci];
-		clusterPages[ci].pageVertexBase = c.vertexBase;
-		clusterPages[ci].pageIndexBase = idxStart;
+		clusterPages[ci].childPageId = clusterChildPage[ci];
+		clusterPages[ci].pageVertexBase = pvBase;
+		clusterPages[ci].pageIndexBase = piBase;
 	}
 
+	// Flatten or Zstd-compress each 64 KiB page independently
 	quint32 rootPinned = 0;
-	quint32 runningByteOff = 0;
-	for ( quint32 p = 0; p < pageCount; p++ ) {
-		LodoMegaPageDesc & pd = pages[p];
-		if ( pd.clusterFirst == 0xFFFFFFFFu ) pd.clusterFirst = 0;
-		if ( pd.vertexFirst == 0xFFFFFFFFu ) pd.vertexFirst = 0;
-		if ( pd.indexFirst == 0xFFFFFFFFu ) pd.indexFirst = 0;
-		pd.byteOffset = runningByteOff;
-		pd.byteSize = pd.vertexCount * LODO_MEGA_VERTEX_STRIDE + pd.indexCount * sizeof( quint16 );
-		runningByteOff += pd.byteSize;
-		if ( pd.flags & LODO_MEGA_PAGE_ROOT_PINNED )
-			rootPinned++;
+	quint32 totalVerts = 0;
+	quint32 totalIndices = 0;
+	quint64 uncompressedPayloadBytes = 0;
+
+	QByteArray compressedStream;
+	std::vector<LodoMegaVertex> flatVerts;
+	std::vector<quint16> flatIndices;
+
+	if ( compressPages ) {
+		compressedStream.reserve( qsizetype( nVerts * 16u ) );
+		for ( quint32 p = 0; p < pageCount; p++ ) {
+			LodoMegaPageDesc & pd = pages[p];
+			if ( pd.clusterFirst == 0xFFFFFFFFu ) pd.clusterFirst = 0;
+			pd.vertexFirst = totalVerts;
+			pd.vertexCount = quint32( pageVerts[p].size() );
+			pd.indexFirst = totalIndices;
+			pd.indexCount = quint32( pageIndices[p].size() );
+			totalVerts += pd.vertexCount;
+			totalIndices += pd.indexCount;
+			if ( pd.flags & LODO_MEGA_PAGE_ROOT_PINNED ) rootPinned++;
+
+			const size_t vBytes = size_t( pd.vertexCount ) * sizeof( LodoMegaVertex );
+			const size_t iBytes = size_t( pd.indexCount ) * sizeof( quint16 );
+			const size_t rawBytes = vBytes + iBytes;
+			uncompressedPayloadBytes += rawBytes;
+
+			QByteArray rawPage( qsizetype( rawBytes ), Qt::Uninitialized );
+			if ( vBytes > 0 ) std::memcpy( rawPage.data(), pageVerts[p].data(), vBytes );
+			if ( iBytes > 0 ) std::memcpy( rawPage.data() + vBytes, pageIndices[p].data(), iBytes );
+
+			const size_t maxDst = ZSTD_compressBound( rawBytes );
+			QByteArray compBuf( qsizetype( maxDst ), Qt::Uninitialized );
+			const size_t csz = ZSTD_compress( compBuf.data(), maxDst, rawPage.constData(), rawBytes, 3 );
+			if ( ZSTD_isError( csz ) ) {
+				if ( errorOut ) *errorOut = QString( "ZSTD_compress failed on page %1: %2" )
+					.arg( p ).arg( QLatin1String( ZSTD_getErrorName( csz ) ) );
+				return false;
+			}
+			pd.byteOffset = quint32( compressedStream.size() );
+			pd.byteSize = quint32( csz );
+			compressedStream.append( compBuf.constData(), qsizetype( csz ) );
+		}
+	} else {
+		flatVerts.reserve( nVerts );
+		flatIndices.reserve( size_t( nClusters ) * 36u );
+		quint32 runningByteOff = 0;
+		for ( quint32 p = 0; p < pageCount; p++ ) {
+			LodoMegaPageDesc & pd = pages[p];
+			if ( pd.clusterFirst == 0xFFFFFFFFu ) pd.clusterFirst = 0;
+			pd.vertexFirst = totalVerts;
+			pd.vertexCount = quint32( pageVerts[p].size() );
+			pd.indexFirst = totalIndices;
+			pd.indexCount = quint32( pageIndices[p].size() );
+			flatVerts.insert( flatVerts.end(), pageVerts[p].begin(), pageVerts[p].end() );
+			flatIndices.insert( flatIndices.end(), pageIndices[p].begin(), pageIndices[p].end() );
+			totalVerts += pd.vertexCount;
+			totalIndices += pd.indexCount;
+			pd.byteOffset = runningByteOff;
+			pd.byteSize = pd.vertexCount * LODO_MEGA_VERTEX_STRIDE + pd.indexCount * sizeof( quint16 );
+			runningByteOff += pd.byteSize;
+			uncompressedPayloadBytes += pd.byteSize;
+			if ( pd.flags & LODO_MEGA_PAGE_ROOT_PINNED ) rootPinned++;
+		}
 	}
 
-	// 4. Serialize sub-header + tables + payload with CRC32
 	const quint64 szHeader = alignUp8( sizeof( LodoMegaHeader ) );
 	const quint64 szPages = alignUp8( quint64( pages.size() ) * sizeof( LodoMegaPageDesc ) );
 	const quint64 szCpages = alignUp8( quint64( clusterPages.size() ) * sizeof( LodoMegaClusterPage ) );
-	const quint64 szVerts = alignUp8( quint64( megaVerts.size() ) * sizeof( LodoMegaVertex ) );
-	const quint64 szIdx = alignUp8( quint64( megaIndices.size() ) * sizeof( quint16 ) );
+	const quint64 szVerts = compressPages ? alignUp8( quint64( compressedStream.size() ) )
+		: alignUp8( quint64( flatVerts.size() ) * sizeof( LodoMegaVertex ) );
+	const quint64 szIdx = compressPages ? 0u : alignUp8( quint64( flatIndices.size() ) * sizeof( quint16 ) );
 	const quint64 totalBytes = szHeader + szPages + szCpages + szVerts + szIdx;
 
 	blobOut.fill( '\0', qsizetype( totalBytes ) );
@@ -298,19 +391,26 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 	hdr.pageSizeBytes = LODO_MEGA_PAGE_BYTES;
 	hdr.pageCount = pageCount;
 	hdr.clusterCount = nClusters;
-	hdr.vertexCount = nVerts;
-	hdr.indexCount = quint32( megaIndices.size() );
+	hdr.vertexCount = totalVerts;
+	hdr.indexCount = totalIndices;
 	hdr.offPageDescs = szHeader;
 	hdr.offClusterPages = szHeader + szPages;
 	hdr.offMegaVertices = szHeader + szPages + szCpages;
-	hdr.offMegaIndices = szHeader + szPages + szCpages + szVerts;
+	hdr.offMegaIndices = compressPages ? totalBytes : ( szHeader + szPages + szCpages + szVerts );
 	hdr.payloadCrc32 = 0;
-	hdr.reserved = 0;
+	hdr.flags = LODO_MEGA_FLAG_MORTON | ( compressPages ? LODO_MEGA_FLAG_ZSTD_PAGES : 0u );
 
 	std::memcpy( dst + hdr.offPageDescs, pages.data(), size_t( pages.size() ) * sizeof( LodoMegaPageDesc ) );
 	std::memcpy( dst + hdr.offClusterPages, clusterPages.data(), size_t( clusterPages.size() ) * sizeof( LodoMegaClusterPage ) );
-	std::memcpy( dst + hdr.offMegaVertices, megaVerts.data(), size_t( megaVerts.size() ) * sizeof( LodoMegaVertex ) );
-	std::memcpy( dst + hdr.offMegaIndices, megaIndices.data(), size_t( megaIndices.size() ) * sizeof( quint16 ) );
+	if ( compressPages ) {
+		if ( !compressedStream.isEmpty() )
+			std::memcpy( dst + hdr.offMegaVertices, compressedStream.constData(), size_t( compressedStream.size() ) );
+	} else {
+		if ( !flatVerts.empty() )
+			std::memcpy( dst + hdr.offMegaVertices, flatVerts.data(), size_t( flatVerts.size() ) * sizeof( LodoMegaVertex ) );
+		if ( !flatIndices.empty() )
+			std::memcpy( dst + hdr.offMegaIndices, flatIndices.data(), size_t( flatIndices.size() ) * sizeof( quint16 ) );
+	}
 
 	hdr.payloadCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( dst + szHeader ), size_t( totalBytes - szHeader ) );
 	std::memcpy( dst, &hdr, sizeof( LodoMegaHeader ) );
@@ -319,9 +419,58 @@ bool lodoMegabufferBuild( const LodoLibrary & lib, QByteArray & blobOut,
 		statsOut->pageCount = pageCount;
 		statsOut->rootPinnedPages = rootPinned;
 		statsOut->clusterCount = nClusters;
-		statsOut->vertexCount = nVerts;
-		statsOut->indexCount = quint32( megaIndices.size() );
+		statsOut->vertexCount = totalVerts;
+		statsOut->indexCount = totalIndices;
+		statsOut->uncompressedBytes = szHeader + szPages + szCpages + uncompressedPayloadBytes;
 		statsOut->totalBytes = totalBytes;
+		statsOut->mortonSorted = true;
+		statsOut->zstdCompressed = compressPages;
+	}
+	return true;
+}
+
+bool lodoMegabufferDecompressPage( const QByteArray & blob, quint32 pageId,
+	std::vector<LodoMegaVertex> & outVerts, std::vector<quint16> & outIndices,
+	QString * errorOut )
+{
+	auto fail = [&]( const QString & msg ) {
+		if ( errorOut ) *errorOut = msg;
+		return false;
+	};
+	if ( quint64( blob.size() ) < sizeof( LodoMegaHeader ) )
+		return fail( QStringLiteral( "megabuffer truncated" ) );
+	LodoMegaHeader hdr{};
+	std::memcpy( &hdr, blob.constData(), sizeof( LodoMegaHeader ) );
+	if ( hdr.magic != LODO_MEGA_MAGIC || pageId >= hdr.pageCount )
+		return fail( QStringLiteral( "invalid megabuffer or pageId out of range" ) );
+
+	const auto * pages = reinterpret_cast<const LodoMegaPageDesc *>( blob.constData() + hdr.offPageDescs );
+	const LodoMegaPageDesc & pd = pages[pageId];
+	outVerts.resize( pd.vertexCount );
+	outIndices.resize( pd.indexCount );
+
+	if ( hdr.flags & LODO_MEGA_FLAG_ZSTD_PAGES ) {
+		const quint64 srcOff = hdr.offMegaVertices + quint64( pd.byteOffset );
+		if ( srcOff + quint64( pd.byteSize ) > quint64( blob.size() ) )
+			return fail( QStringLiteral( "compressed page out of bounds" ) );
+		const size_t vBytes = size_t( pd.vertexCount ) * sizeof( LodoMegaVertex );
+		const size_t iBytes = size_t( pd.indexCount ) * sizeof( quint16 );
+		const size_t wantBytes = vBytes + iBytes;
+		QByteArray raw( qsizetype( wantBytes ), Qt::Uninitialized );
+		const size_t dsz = ZSTD_decompress( raw.data(), wantBytes, blob.constData() + srcOff, size_t( pd.byteSize ) );
+		if ( ZSTD_isError( dsz ) || dsz != wantBytes )
+			return fail( QString( "ZSTD_decompress failed on page %1" ).arg( pageId ) );
+		if ( vBytes > 0 ) std::memcpy( outVerts.data(), raw.constData(), vBytes );
+		if ( iBytes > 0 ) std::memcpy( outIndices.data(), raw.constData() + vBytes, iBytes );
+	} else {
+		if ( pd.vertexCount > 0 )
+			std::memcpy( outVerts.data(),
+				blob.constData() + hdr.offMegaVertices + quint64( pd.vertexFirst ) * sizeof( LodoMegaVertex ),
+				size_t( pd.vertexCount ) * sizeof( LodoMegaVertex ) );
+		if ( pd.indexCount > 0 )
+			std::memcpy( outIndices.data(),
+				blob.constData() + hdr.offMegaIndices + quint64( pd.indexFirst ) * sizeof( quint16 ),
+				size_t( pd.indexCount ) * sizeof( quint16 ) );
 	}
 	return true;
 }
@@ -346,12 +495,12 @@ bool lodoMegabufferValidate( const QByteArray & blob, quint32 expectedClusters, 
 		return fail( QString( "megabuffer bad vertexStride %1 (expected 36)" ).arg( hdr.vertexStride ) );
 	if ( hdr.pageSizeBytes != LODO_MEGA_PAGE_BYTES )
 		return fail( QString( "megabuffer bad pageSizeBytes %1 (expected 65536)" ).arg( hdr.pageSizeBytes ) );
-	if ( hdr.reserved != 0 )
-		return fail( QStringLiteral( "megabuffer non-zero reserved header word" ) );
+	if ( hdr.flags & ~( LODO_MEGA_FLAG_MORTON | LODO_MEGA_FLAG_ZSTD_PAGES ) )
+		return fail( QStringLiteral( "megabuffer unknown header flags" ) );
 	if ( hdr.clusterCount != expectedClusters )
 		return fail( QString( "megabuffer clusterCount %1 != library %2" ).arg( hdr.clusterCount ).arg( expectedClusters ) );
-	if ( hdr.vertexCount != expectedVertices )
-		return fail( QString( "megabuffer vertexCount %1 != library %2" ).arg( hdr.vertexCount ).arg( expectedVertices ) );
+	if ( hdr.vertexCount < expectedVertices )
+		return fail( QString( "megabuffer vertexCount %1 < library %2" ).arg( hdr.vertexCount ).arg( expectedVertices ) );
 
 	const quint64 total = quint64( blob.size() );
 	const quint64 szHeader = alignUp8( sizeof( LodoMegaHeader ) );
@@ -362,13 +511,27 @@ bool lodoMegabufferValidate( const QByteArray & blob, quint32 expectedClusters, 
 	};
 	if ( !checkRange( hdr.offPageDescs, quint64( hdr.pageCount ) * sizeof( LodoMegaPageDesc ), "pageDescs" ) ) return false;
 	if ( !checkRange( hdr.offClusterPages, quint64( hdr.clusterCount ) * sizeof( LodoMegaClusterPage ), "clusterPages" ) ) return false;
-	if ( !checkRange( hdr.offMegaVertices, quint64( hdr.vertexCount ) * sizeof( LodoMegaVertex ), "megaVertices" ) ) return false;
-	if ( !checkRange( hdr.offMegaIndices, quint64( hdr.indexCount ) * sizeof( quint16 ), "megaIndices" ) ) return false;
+	if ( !( hdr.flags & LODO_MEGA_FLAG_ZSTD_PAGES ) ) {
+		if ( !checkRange( hdr.offMegaVertices, quint64( hdr.vertexCount ) * sizeof( LodoMegaVertex ), "megaVertices" ) ) return false;
+		if ( !checkRange( hdr.offMegaIndices, quint64( hdr.indexCount ) * sizeof( quint16 ), "megaIndices" ) ) return false;
+	} else {
+		if ( hdr.offMegaVertices < szHeader || hdr.offMegaVertices > total )
+			return fail( QStringLiteral( "megabuffer compressed stream offset out of bounds" ) );
+	}
 
 	const quint32 gotCrc = lodvCrc32( reinterpret_cast<const quint8 *>( blob.constData() + szHeader ), size_t( total - szHeader ) );
 	if ( gotCrc != hdr.payloadCrc32 )
 		return fail( QString( "megabuffer payload CRC32 mismatch (stored 0x%1, computed 0x%2)" )
 			.arg( hdr.payloadCrc32, 8, 16, QChar( '0' ) ).arg( gotCrc, 8, 16, QChar( '0' ) ) );
+
+	// Verify page 0 decompresses cleanly when Zstd is active
+	if ( ( hdr.flags & LODO_MEGA_FLAG_ZSTD_PAGES ) && hdr.pageCount > 0 ) {
+		std::vector<LodoMegaVertex> pv;
+		std::vector<quint16> pi;
+		QString derr;
+		if ( !lodoMegabufferDecompressPage( blob, 0u, pv, pi, &derr ) )
+			return fail( QString( "megabuffer page 0 Zstd verify failed: %1" ).arg( derr ) );
+	}
 
 	if ( statsOut ) {
 		quint32 rootPinned = 0;
@@ -382,6 +545,8 @@ bool lodoMegabufferValidate( const QByteArray & blob, quint32 expectedClusters, 
 		statsOut->vertexCount = hdr.vertexCount;
 		statsOut->indexCount = hdr.indexCount;
 		statsOut->totalBytes = total;
+		statsOut->mortonSorted = ( hdr.flags & LODO_MEGA_FLAG_MORTON ) != 0;
+		statsOut->zstdCompressed = ( hdr.flags & LODO_MEGA_FLAG_ZSTD_PAGES ) != 0;
 	}
 	return true;
 }
@@ -395,11 +560,13 @@ int lodMegabufferRunSelfTest( QString & logOut )
 	};
 
 	check( sizeof( LodoMegaVertex ) == 36, "LodoMegaVertex == 36 bytes" );
+	check( lodoMorton3D( 0, 0, 0 ) == 0u && lodoMorton3D( 1, 0, 0 ) == 1u && lodoMorton3D( 0, 1, 0 ) == 2u && lodoMorton3D( 0, 0, 1 ) == 4u,
+		"lodoMorton3D 3D bit interleaving exact" );
 
 	// 1. 6-byte axis-angle TBN round-trip accuracy
 	{
 		const float n[3] = { 0.36f, 0.48f, 0.80f };
-		const float t[3] = { -0.80f, 0.60f, 0.0f }; // orthogonal to n
+		const float t[3] = { -0.80f, 0.60f, 0.0f };
 		quint16 ax[2] = { 0, 0 }, ang = 0;
 		quint8 sgn = 0;
 		lodoMegaPackTbn( n, t, true, ax, ang, sgn );
@@ -420,7 +587,7 @@ int lodMegabufferRunSelfTest( QString & logOut )
 		check( maxErr < 0.001f, "+/-32 unorm16 UV round-trip error < 0.001" );
 	}
 
-	// 3. Synthetic LodoLibrary -> build -> validate -> CRC tamper refusal
+	// 3. Synthetic LodoLibrary -> Morton + Zstd build -> validate -> page decompress -> CRC tamper refusal
 	{
 		LodoLibrary lib;
 		lib.worldspaceEdid = QStringLiteral( "TestWorld" );
@@ -454,6 +621,7 @@ int lodMegabufferRunSelfTest( QString & logOut )
 			lib.clusters.push_back( c );
 
 			LodoClusterLod cl{};
+			cl.centre[0] = float( ci ) * 100.0f;
 			cl.radius = 64.0f;
 			cl.geometricError = ( ci == 0 ) ? 0.0f : 4.0f;
 			cl.parentError = ( ci == 0 ) ? 4.0f : LODO_ERROR_ROOT;
@@ -480,19 +648,24 @@ int lodMegabufferRunSelfTest( QString & logOut )
 		QByteArray blob;
 		LodoMegabufferStats st{};
 		QString err;
-		const bool okBuild = lodoMegabufferBuild( lib, blob, &st, &err );
-		check( okBuild && st.pageCount >= 1 && st.rootPinnedPages >= 1 && st.vertexCount == 6,
-			"lodoMegabufferBuild succeeds with root-pinned 64 KiB page" );
+		const bool okBuild = lodoMegabufferBuild( lib, blob, &st, &err, true );
+		check( okBuild && st.mortonSorted && st.zstdCompressed && st.pageCount >= 1 && st.rootPinnedPages >= 1,
+			"lodoMegabufferBuild (Morton + Zstd) succeeds with root-pinned 64 KiB page" );
 
 		LodoMegabufferStats vst{};
 		const bool okVal = lodoMegabufferValidate( blob, 2, 6, &vst, &err );
-		check( okVal && vst.totalBytes == st.totalBytes, "lodoMegabufferValidate round-trip PASS" );
+		check( okVal && vst.zstdCompressed && vst.totalBytes == st.totalBytes, "lodoMegabufferValidate Zstd round-trip PASS" );
 
-		// Flip one byte in payload -> CRC32 must refuse
+		std::vector<LodoMegaVertex> pv;
+		std::vector<quint16> pi;
+		const bool okDecomp = lodoMegabufferDecompressPage( blob, 0u, pv, pi, &err );
+		check( okDecomp && pv.size() == 6 && pi.size() == 8 && pv[5].pos[0] == 50000u,
+			"lodoMegabufferDecompressPage bit-exact Zstd page decompression" );
+
 		QByteArray tampered = blob;
 		tampered[tampered.size() - 1] = char( tampered[tampered.size() - 1] ^ 0x5Au );
 		const bool okTamper = lodoMegabufferValidate( tampered, 2, 6, nullptr, &err );
-		check( !okTamper, "lodoMegabufferValidate refuses CRC32-tampered payload" );
+		check( !okTamper, "lodoMegabufferValidate refuses CRC32-tampered Zstd payload" );
 	}
 
 	return fails;

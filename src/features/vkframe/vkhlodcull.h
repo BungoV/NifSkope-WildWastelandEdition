@@ -76,13 +76,17 @@ struct BatchCullResult
 };
 
 //! Dispatch `hlod_cluster_cull_cs` on a live Vulkan 1.2 GPU over an arbitrary batch of `.lodo` clusters.
-//! Used by both the cell-view far-LOD path (`lodinative.cpp`) and CLI verification (`vkcull-lodo`).
+//! Reuses a persistent Vulkan 1.2 compute device, pipelines, and descriptor layouts across calls
+//! (zero per-frame instance/device creation overhead).
 bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	const std::vector<std::uint16_t> & srcIndices,
 	const std::vector<std::uint32_t> & pageStates,
 	const FrameCullParamsGpu & frameParams,
 	bool usePagePool,
 	BatchCullResult & out );
+
+//! Release the cached persistent Vulkan 1.2 compute session (optional; auto-cleaned at process exit).
+void shutdownPersistentSession();
 
 //! Execute a live Vulkan 1.2 GPU self-test on the real GPU (compiles both SPIR-V compute pipelines,
 //! runs Hi-Z downsample + 4-stage cluster culling + page-pool fallback + atomic index compaction,

@@ -9953,16 +9953,17 @@ int nifskopeCliMain( const QStringList & args )
 		fp.planes[3][1] = -invS; fp.planes[3][2] = invS;
 		fp.planes[4][2] = 1.0f; fp.planes[4][3] = -1.0f;
 		fp.planes[5][2] = -1.0f; fp.planes[5][3] = 1000000.0f;
-		WwVkHlodCull::BatchCullResult res;
+		WwVkHlodCull::BatchCullResult res, resWarm;
 		if ( !WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, { 1u }, fp, true, res ) ) {
 			err() << "vkcull-lodo GPU failed: " << QString::fromStdString( res.error ) << Qt::endl;
 			err().flush();
 			return 1;
 		}
-		out() << QString( "OK vkcull-lodo: clusters=%1 inputIndices=%2 survivingIndices=%3 (culled=%4%) gpuSubmit=%5 ms\n" )
+		WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, { 1u }, fp, true, resWarm );
+		out() << QString( "OK vkcull-lodo: clusters=%1 inputIndices=%2 survivingIndices=%3 (culled=%4%) coldSubmit=%5 ms warmSubmit=%6 ms\n" )
 			.arg( res.inputClusters ).arg( res.inputIndices ).arg( res.survivingIndices )
 			.arg( res.inputIndices ? ( 100.0 * double( res.inputIndices - res.survivingIndices ) / double( res.inputIndices ) ) : 0.0, 0, 'f', 1 )
-			.arg( res.gpuSubmitMs, 0, 'f', 3 );
+			.arg( res.gpuSubmitMs, 0, 'f', 3 ).arg( resWarm.gpuSubmitMs, 0, 'f', 3 );
 		out().flush();
 		return 0;
 	}
@@ -10007,10 +10008,12 @@ int nifskopeCliMain( const QStringList & args )
 			err().flush();
 			return 1;
 		}
-		out() << QString( "OK megabuffer-pack: v%1 -> v%2 | pages=%3 (rootPinned=%4) | clusters=%5 | verts=%6 | indices=%7 | megaBytes=%8 (%9 MB) | elapsed=%10 ms\n" )
-			.arg( inH.version ).arg( checkH.version ).arg( mst.pageCount ).arg( mst.rootPinnedPages )
-			.arg( mst.clusterCount ).arg( mst.vertexCount ).arg( mst.indexCount )
-			.arg( mst.totalBytes ).arg( double( mst.totalBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+		out() << QString( "OK megabuffer-pack: v%1 -> v%2 | morton=%3 zstd=%4 | pages=%5 (rootPinned=%6) | clusters=%7 | verts=%8 | raw=%9 MB -> mega=%10 MB (%11x) | elapsed=%12 ms\n" )
+			.arg( inH.version ).arg( checkH.version ).arg( mst.mortonSorted ? 1 : 0 ).arg( mst.zstdCompressed ? 1 : 0 )
+			.arg( mst.pageCount ).arg( mst.rootPinnedPages ).arg( mst.clusterCount ).arg( mst.vertexCount )
+			.arg( double( mst.uncompressedBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( double( mst.totalBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( mst.totalBytes ? ( double( mst.uncompressedBytes ) / double( mst.totalBytes ) ) : 1.0, 0, 'f', 2 )
 			.arg( t.elapsed() );
 		out().flush();
 		return 0;

@@ -48,6 +48,7 @@ struct LodOccluderConfig {
 	static constexpr float kMinTriangleAreaSqFo4 = 0.04f * kFo4UnitsPerMetre * kFo4UnitsPerMetre;
 	static constexpr float kVertexWeldQuantumFo4 = 0.02f * kFo4UnitsPerMetre;
 	static constexpr float kTerrainVerticalBiasFo4 = -0.15f * kFo4UnitsPerMetre;
+	static constexpr float kInwardNormalShrinkFo4 = 0.08f * kFo4UnitsPerMetre;
 	static constexpr int kMaxTrianglesPerCell = 4096;
 	static constexpr int kMaxVerticesPerCell = 8192;
 	static constexpr int kMinTrianglesToEmit = 4;
@@ -56,6 +57,7 @@ struct LodOccluderConfig {
 	int maxVertices = kMaxVerticesPerCell;
 	float minTriangleAreaSqFo4 = kMinTriangleAreaSqFo4;
 	float weldQuantumFo4 = kVertexWeldQuantumFo4;
+	float inwardShrinkFo4 = kInwardNormalShrinkFo4;
 	int minTrianglesToEmit = kMinTrianglesToEmit;
 };
 
