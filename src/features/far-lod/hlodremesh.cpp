@@ -9133,7 +9133,7 @@ static void applyChromaPreserve( std::vector<quint32> & diffPx, float satBoost )
 // 9. Emit Single Clean BSTriShape NIF (FO4 bs_ver=130 or FO76 bs_ver=155)
 // ============================================================================
 // Wave 123 / 304: Write a canonical OpenPBR .pbrm v7 material via shared pbrmWriteV7()
-static bool writePbrmV6( const QString & outPath, const QString & texBase, const QString & texNorm,
+static bool writeHlodPbrmV7( const QString & outPath, const QString & texBase, const QString & texNorm,
 	const QString & texRmaos, const QString & texEmis, bool hasEmis, bool & outValid,
 	const QString & texSkyVis = QString(), bool alphaTested = false )
 {
@@ -12061,7 +12061,7 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 		const QString pbrmNormRef = isLod32 ? QString() : nifTexRef( nPath );
 		const QString pbrmRmaosRef = wantFullPbrmTex ? nifTexRef( rmaosPath ) : QString();
 		const QString pbrmSkyVisRef = wantFullPbrmTex ? nifTexRef( vPath ) : QString();
-		if ( !writePbrmV6( pbrmOutPath, nifTexRef( dPath ), pbrmNormRef, pbrmRmaosRef,
+		if ( !writeHlodPbrmV7( pbrmOutPath, nifTexRef( dPath ), pbrmNormRef, pbrmRmaosRef,
 			hasEmis ? nifTexRef( emisPath ) : QString(), hasEmis, pbrmValid, pbrmSkyVisRef ) )
 		{
 			if ( errOut ) *errOut = QString( "failed to write %1" ).arg( pbrmOutPath );

@@ -263,7 +263,7 @@ struct LodlAttachResult
 };
 
 // Wave 239 / 304: Write a canonical OpenPBR .pbrm v7 sidecar for a .lodl/.lodt terrain tile
-bool writeLodlTerrainPbrmV6( const QString & outPath, const QString & texBc, const QString & texN,
+bool writeLodlTerrainPbrmV7( const QString & outPath, const QString & texBc, const QString & texN,
 	const QString & texRmaos, bool hasRmaos, const QString & texLe, bool hasLe )
 {
 	PbrmV7WriteDesc desc;
@@ -441,7 +441,7 @@ LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex
 
 		const QString pbrmRel = QStringLiteral( "Materials\\LODLSheets\\%1.pbrm" ).arg( tileStem );
 		const QString pbrmDisk = sheetCache + QStringLiteral( "/Materials/LODLSheets/%1.pbrm" ).arg( tileStem );
-		if ( writeLodlTerrainPbrmV6( pbrmDisk, texBc, texN, texRmaos, hasRmaos, leResolved, hasLe ) ) {
+		if ( writeLodlTerrainPbrmV7( pbrmDisk, texBc, texN, texRmaos, hasRmaos, leResolved, hasLe ) ) {
 			nif->set<QString>( iSh, "Name", pbrmRel );
 			terrainPbrmBound++;
 			if ( hasLe ) {

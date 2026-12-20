@@ -19,6 +19,7 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodcdlod.h"
 #include "features/far-lod/lodmiptail.h"
 #include "features/far-lod/lodenvprobe.h"
+#include "features/far-lod/lodsdf.h"
 #include "features/far-lod/lodifile.h"
 #include "features/far-lod/lodpak.h"
 #include "features/far-lod/loddep.h"
@@ -1990,19 +1991,23 @@ public:
 				tr( "Computes per-vertex collapse-map geomorph deltas across .lodo ladder\n"
 					"levels and writes a CRC32-verified .lodgeo sidecar beside .lodo." ) );
 			xB( f, "LodgenMeshletsCheck", QStringLiteral( "meshlets" ),
-				tr( "Hardware 64-tri meshlets + DAG + emitters (.lodml/.lodem)" ), false,
+				tr( "Hardware 64-tri meshlets + DAG + BVH8 + emitters (.lodml/.lodem)" ), false,
 				tr( "Repacks .lodo clusters into 64-tri/64-vert VisBuffer meshlets with\n"
-					"self-contained 8B attributes, re-partitioned DAG (.lodml v2), and\n"
+					"self-contained 8B attributes, re-partitioned DAG + BVH8 (.lodml v3), and\n"
 					"distant night skyline far-emitter proxies (.lodem v1)." ) );
 			xB( f, "LodgenTerrainErrorCheck", QStringLiteral( "terrainError" ),
 				tr( "Adaptive CDLOD terrain error quadtree (.loderr)" ), false,
 				tr( "Bakes a per-patch geometric error quadtree (.loderr v1) from .lodl\n"
 					"so flat plains & ocean skip subdivision (-50% terrain triangles)." ) );
 			xB( f, "LodgenEnvProbesCheck", QStringLiteral( "envProbes" ),
-				tr( "Distant 32x32 octahedral reflection probes (.lodprb)" ), false,
-				tr( "Bakes a coarse 6-mip RGBA16F octahedral probe grid (.lodprb v1) for\n"
+				tr( "Distant 32x32 octahedral reflection probes (.lodprb v2)" ), false,
+				tr( "Bakes a coarse 6-mip RGBA8_UNORM octahedral probe grid (.lodprb v2) for\n"
 					"far water/puddles, SSR/DXR miss fallback, rough specular IBL, and\n"
 					"regional bounce GI (alpha = sky hit mask for live weather)." ) );
+			xB( f, "LodgenClipmapSdfCheck", QStringLiteral( "clipmapSdf" ),
+				tr( "Global 3-clipmap distance field (.lodsdf)" ), false,
+				tr( "Bakes a 3-clipmap 64x64x32 SNORM8 1-Lipschitz terrain + building SDF\n"
+					"(.lodsdf v1) for long-range ambient occlusion and distant shadows." ) );
 			xB( f, "LodgenMipTailCheck", QStringLiteral( "mipTail" ),
 				tr( "Resident <=64x64 texture mip-tail pack (.lodmt)" ), false,
 				tr( "Packs all <=64x64 mips from every LOD DDS/Texture2DArray into one\n"
@@ -2045,10 +2050,9 @@ public:
 				tr( "How many threads read and build models. 0 is one per core; 1 is the exact\n"
 					"way back to a serial run.\nCommand line: --threads" ) );
 			xI( f, "LodgenChunkThreadsSpin", QStringLiteral( "chunkThreads" ),
-				tr( "Chunk threads" ), 1, 1, 64,
-				tr( "How many chunks are baked at once. More is slower and much hungrier here\n"
-					"-- each worker owns its own plugin reader and texture cache -- which is\n"
-					"why one is the default.\nCommand line: --chunk-threads" ) );
+				tr( "Chunk threads" ), 0, 0, 64,
+				tr( "How many chunks are baked at once. 0 = auto (balanced for cores/RAM);\n"
+					"1 = serial chunk execution.\nCommand line: --chunk-threads" ) );
 			// REBAKE ONLY WHAT CHANGED: INCR1's `--incremental` as a standing row, OFF by default -- with it
 			// off the bake is byte for byte what it was.
 			xB( f, "LodgenIncrementalCheck", QStringLiteral( "incremental" ),
@@ -2058,7 +2062,7 @@ public:
 					"everything and writes the record. Another range or chunk size, a changed\n"
 					"setting, or texture arrays, the object atlas or card arrays ticked: the\n"
 					"run bakes everything again and says why. One chunk size at a time. A model\n"
-					"or texture edited while NifSkope stays open is seen after a restart.\n"
+					"or texture edited while FusionSkope stays open is seen after a restart.\n"
 					"Command line: --incremental" ) );
 			if ( wwEnvIsSet( "WW_LODGEN_INCREMENTAL" ) )
 				if ( auto * c = qobject_cast<QCheckBox *>( extras.value( QStringLiteral( "incremental" ) ).field ) )
@@ -4135,93 +4139,136 @@ private:
 					QString nrep, nerr;
 					if ( lodgenNativeWrite( &nrep, &nerr ) ) {
 						tail += tr( ", %1" ).arg( nrep.section( QChar( '\n' ), 0, 0 ) );
-						if ( xb( "exteriorOccluders" ) ) {
-							const QString edid = world->worldspaceEdid();
-							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
-							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
-							const QString lodiP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodi" );
-							const QString occP  = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodocc" );
-							QString occSummary, occErr;
-							if ( lodOccluderBakeFromFiles( lodoP, lodiP, occP, LodOccluderConfig(), &occSummary, &occErr ) )
-								tail += tr( ", %1" ).arg( occSummary );
-							else
-								tail += tr( ", lodocc: %1" ).arg( occErr );
-						}
-						if ( xb( "geomorph" ) ) {
-							const QString edid = world->worldspaceEdid();
-							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
-							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
-							const QString geoP  = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodgeo" );
-							LodoHeader gh{}; LodoLibrary glib; QString gerr;
-							if ( lodoRead( lodoP, &gh, &glib, false, &gerr ) ) {
-								std::vector<LodGeomorphDelta> deltas;
-								const LodGeomorphStats gst = lodBuildCollapseGeomorph( glib, deltas );
-								if ( lodGeomorphWrite( geoP, deltas, &gerr ) )
-									tail += tr( ", lodgeo: %1 morphed/%2 verts" ).arg( gst.morphedVertices ).arg( gst.totalVertices );
-								else
-									tail += tr( ", lodgeo: %1" ).arg( gerr );
-							}
-						}
-						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) || xb( "lodPak" ) || xb( "incrementalDelta" ) || xb( "consolidateFslod" ) ) {
+						// Wave 309: Single-load .lodo/.lodi + parallel independent post-bake passes + .lodsdf wiring
+						const bool wantOcc = xb( "exteriorOccluders" );
+						const bool wantGeo = xb( "geomorph" );
+						const bool wantMlt = xb( "meshlets" );
+						const bool wantErr = xb( "terrainError" );
+						const bool wantPrb = xb( "envProbes" );
+						const bool wantSdf = xb( "clipmapSdf" );
+						const bool wantMt  = xb( "mipTail" );
+						const bool wantDep = xb( "incrementalDelta" );
+						const bool wantPak = xb( "lodPak" );
+						const bool wantFsl = xb( "consolidateFslod" );
+						if ( wantOcc || wantGeo || wantMlt || wantErr || wantPrb || wantSdf || wantMt || wantDep || wantPak || wantFsl ) {
 							const QString edid = world->worldspaceEdid();
 							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
 							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
 							const QString lodiP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodi" );
 							const QString lodlP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodl" );
+							const bool hasLodl = QFileInfo::exists( lodlP );
+
 							LodoHeader mh{}; LodoLibrary mlib;
 							LodiHeader ih{}; LodiTable mlodi;
+							QString readErr;
+							const bool needLodo = wantGeo || wantMlt || wantPrb || wantSdf || wantDep;
+							const bool needLodi = wantMlt || wantPrb || wantSdf || wantDep;
+							const bool haveLodo = needLodo && QFileInfo::exists( lodoP ) && lodoRead( lodoP, &mh, &mlib, true, &readErr );
+							const bool haveLodi = needLodi && QFileInfo::exists( lodiP ) && lodiRead( lodiP, &ih, &mlodi, false, &readErr );
+
+							// Phase 1: Run all independent sidecar bakers in parallel (read-only shared mlib/mlodi)
+							QString sOcc, sGeo, sMlt, sErr, sPrb, sSdf, sMt;
+							std::vector<std::thread> postThreads;
+							if ( wantOcc ) {
+								postThreads.emplace_back( [&]() {
+									const QString occP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodocc" );
+									QString occSummary, occErr;
+									if ( lodOccluderBakeFromFiles( lodoP, lodiP, occP, LodOccluderConfig(), &occSummary, &occErr ) )
+										sOcc = QStringLiteral( ", %1" ).arg( occSummary );
+									else
+										sOcc = QStringLiteral( ", lodocc: %1" ).arg( occErr );
+								} );
+							}
+							if ( wantGeo && haveLodo ) {
+								postThreads.emplace_back( [&]() {
+									const QString geoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodgeo" );
+									QString gerr;
+									std::vector<LodGeomorphDelta> deltas;
+									const LodGeomorphStats gst = lodBuildCollapseGeomorph( mlib, deltas );
+									if ( lodGeomorphWrite( geoP, deltas, &gerr ) )
+										sGeo = QStringLiteral( ", lodgeo: %1 morphed/%2 verts" ).arg( gst.morphedVertices ).arg( gst.totalVertices );
+									else
+										sGeo = QStringLiteral( ", lodgeo: %1" ).arg( gerr );
+								} );
+							}
+							if ( wantMlt && haveLodo ) {
+								postThreads.emplace_back( [&]() {
+									QString merr;
+									LodMeshletPack mpack;
+									if ( lodBuildMeshlets64( mlib, mpack, 0.5f, &merr )
+										&& lodBuildMeshletDag( mpack, 4, &merr )
+										&& lodBuildMeshletBvh8( mpack, &merr )
+										&& lodMeshletsWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodml" ), mpack, &merr ) ) {
+										sMlt = QStringLiteral( ", lodml: %1 meshlets/%2 DAG" ).arg( mpack.meshlets.size() ).arg( mpack.dagGroups.size() );
+									} else {
+										sMlt = QStringLiteral( ", lodml: %1" ).arg( merr );
+									}
+									if ( haveLodi ) {
+										std::vector<FsLod::FarEmitterProxy> ems;
+										lodBuildFarEmitters( mlib, mlodi, ems, 512.0f, &ih );
+										if ( lodFarEmittersWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodem" ), ems, &merr ) )
+											sMlt += QStringLiteral( ", lodem: %1" ).arg( ems.size() );
+									}
+								} );
+							}
+							if ( wantErr && hasLodl ) {
+								postThreads.emplace_back( [&]() {
+									QString eerr;
+									LodTerrainErrorTree errTree;
+									if ( lodTerrainErrorBakeFromLodl( lodlP, errTree, &eerr )
+										&& lodTerrainErrorWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".loderr" ), errTree, &eerr ) ) {
+										sErr = QStringLiteral( ", loderr: %1x%1" ).arg( errTree.header.gridDim );
+									} else {
+										sErr = QStringLiteral( ", loderr: %1" ).arg( eerr );
+									}
+								} );
+							}
+							if ( wantPrb && hasLodl ) {
+								postThreads.emplace_back( [&]() {
+									QString perr;
+									LodEnvProbeGrid pgrid;
+									if ( lodEnvProbeBake( lodlP, haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, LodEnvProbeConfig(), pgrid, &perr, haveLodi ? &ih : nullptr )
+										&& lodEnvProbeWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodprb" ), pgrid, &perr ) ) {
+										sPrb = QStringLiteral( ", lodprb: %1x%2" ).arg( pgrid.header.gridW ).arg( pgrid.header.gridH );
+									} else {
+										sPrb = QStringLiteral( ", lodprb: %1" ).arg( perr );
+									}
+								} );
+							}
+							if ( wantSdf && hasLodl ) {
+								postThreads.emplace_back( [&]() {
+									QString ferr;
+									LodClipmapSdf sdf;
+									if ( lodSdfBake( lodlP, haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, LodSdfConfig(), sdf, &ferr, haveLodi ? &ih : nullptr )
+										&& lodSdfWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodsdf" ), sdf, &ferr ) ) {
+										sSdf = QStringLiteral( ", lodsdf: %1 clips" ).arg( sdf.header.clipCount );
+									} else {
+										sSdf = QStringLiteral( ", lodsdf: %1" ).arg( ferr );
+									}
+								} );
+							}
+							if ( wantMt ) {
+								postThreads.emplace_back( [&]() {
+									QString terr;
+									LodMipTailPack mtpack;
+									if ( lodMipTailBuildFromDir( wsDir, mtpack, 64u, &terr )
+										&& lodMipTailWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodmt" ), mtpack, &terr ) ) {
+										sMt = QStringLiteral( ", lodmt: %1 DDS" ).arg( mtpack.entries.size() );
+									} else {
+										sMt = QStringLiteral( ", lodmt: %1" ).arg( terr );
+									}
+								} );
+							}
+							for ( auto & th : postThreads ) th.join();
+							tail += sOcc + sGeo + sMlt + sErr + sPrb + sSdf + sMt;
+
+							// Phase 2: Packaging passes (depend on all Phase 1 sidecars above)
 							QString serr;
-							const bool haveLodo = ( xb( "meshlets" ) || xb( "envProbes" ) ) && lodoRead( lodoP, &mh, &mlib, true, &serr );
-							const bool haveLodi = haveLodo && lodiRead( lodiP, &ih, &mlodi, false, &serr );
-							if ( xb( "meshlets" ) && haveLodo ) {
-								LodMeshletPack mpack;
-								if ( lodBuildMeshlets64( mlib, mpack, 0.5f, &serr )
-									&& lodBuildMeshletDag( mpack, 4, &serr )
-									&& lodBuildMeshletBvh8( mpack, &serr )
-									&& lodMeshletsWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodml" ), mpack, &serr ) ) {
-									tail += tr( ", lodml: %1 meshlets/%2 DAG" ).arg( mpack.meshlets.size() ).arg( mpack.dagGroups.size() );
-								} else {
-									tail += tr( ", lodml: %1" ).arg( serr );
-								}
-								if ( haveLodi ) {
-									std::vector<FsLod::FarEmitterProxy> ems;
-									lodBuildFarEmitters( mlib, mlodi, ems, 512.0f, &ih );
-									if ( lodFarEmittersWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodem" ), ems, &serr ) )
-										tail += tr( ", lodem: %1" ).arg( ems.size() );
-								}
-							}
-							if ( xb( "terrainError" ) && QFileInfo::exists( lodlP ) ) {
-								LodTerrainErrorTree errTree;
-								if ( lodTerrainErrorBakeFromLodl( lodlP, errTree, &serr )
-									&& lodTerrainErrorWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".loderr" ), errTree, &serr ) ) {
-									tail += tr( ", loderr: %1x%1" ).arg( errTree.header.gridDim );
-								} else {
-									tail += tr( ", loderr: %1" ).arg( serr );
-								}
-							}
-							if ( xb( "envProbes" ) && QFileInfo::exists( lodlP ) ) {
-								LodEnvProbeGrid pgrid;
-								if ( lodEnvProbeBake( lodlP, haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, LodEnvProbeConfig(), pgrid, &serr, haveLodi ? &ih : nullptr )
-									&& lodEnvProbeWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodprb" ), pgrid, &serr ) ) {
-									tail += tr( ", lodprb: %1x%2" ).arg( pgrid.header.gridW ).arg( pgrid.header.gridH );
-								} else {
-									tail += tr( ", lodprb: %1" ).arg( serr );
-								}
-							}
-							if ( xb( "mipTail" ) ) {
-								LodMipTailPack mtpack;
-								if ( lodMipTailBuildFromDir( wsDir, mtpack, 64u, &serr )
-									&& lodMipTailWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodmt" ), mtpack, &serr ) ) {
-									tail += tr( ", lodmt: %1 DDS" ).arg( mtpack.entries.size() );
-								} else {
-									tail += tr( ", lodmt: %1" ).arg( serr );
-								}
-							}
-							if ( xb( "incrementalDelta" ) ) {
+							if ( wantDep ) {
 								const QString depP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".loddep" );
 								LodCellDepManifest oldMan, newMan;
 								const bool hadOld = QFileInfo::exists( depP ) && lodDepRead( depP, oldMan, &serr );
-								if ( lodDepBuildManifest( QFileInfo::exists( lodlP ) ? lodlP : QString(),
+								if ( lodDepBuildManifest( hasLodl ? lodlP : QString(),
 										haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, newMan, &serr, haveLodi ? &ih : nullptr )
 									&& lodDepWrite( depP, newMan, &serr ) ) {
 									if ( hadOld ) {
@@ -4239,7 +4286,7 @@ private:
 									}
 								}
 							}
-							if ( xb( "lodPak" ) ) {
+							if ( wantPak ) {
 								const QString pakP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodpak" );
 								LodPakBuildStats pst{};
 								if ( lodPakBuildFromDir( wsDir, pakP, LodPakFilter::GeometryAndSidecars, false, &pst, &serr ) ) {
@@ -4253,7 +4300,7 @@ private:
 									tail += tr( ", lodpak: %1" ).arg( serr );
 								}
 							}
-							if ( xb( "consolidateFslod" ) ) {
+							if ( wantFsl ) {
 								LodConsolidateStats cst{};
 								if ( lodConsolidateWorldspace( wsDir, edid, wsDir, QString(), &cst, &serr ) ) {
 									const double mb = double( cst.worldFileBytes + cst.geomFileBytes + cst.placeFileBytes ) / ( 1024.0 * 1024.0 );
