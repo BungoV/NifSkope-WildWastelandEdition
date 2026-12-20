@@ -16,6 +16,44 @@ inline quint64 alignUp4096( quint64 v )
 	return ( v + 4095ULL ) & ~4095ULL;
 }
 
+//! Lossless 16-bit byte-plane transpose: splits [b0,b1,b2,b3,...] into [b0,b2,...][b1,b3,...]
+//! so 16-bit height/position arrays group high bytes together for tighter Zstd compression.
+QByteArray transpose16Forward( const QByteArray & in )
+{
+	const size_t n = size_t( in.size() );
+	const size_t half = n / 2u;
+	const size_t oddBase = n - half; // ceil(n/2)
+	QByteArray out( in.size(), Qt::Uninitialized );
+	const uchar * src = reinterpret_cast<const uchar *>( in.constData() );
+	uchar * dstEven = reinterpret_cast<uchar *>( out.data() );
+	uchar * dstOdd = dstEven + oddBase;
+	for ( size_t i = 0; i < half; i++ ) {
+		dstEven[i] = src[i * 2u];
+		dstOdd[i] = src[i * 2u + 1u];
+	}
+	if ( n & 1u )
+		dstEven[half] = src[n - 1u];
+	return out;
+}
+
+QByteArray transpose16Inverse( const QByteArray & in )
+{
+	const size_t n = size_t( in.size() );
+	const size_t half = n / 2u;
+	const size_t oddBase = n - half;
+	QByteArray out( in.size(), Qt::Uninitialized );
+	const uchar * srcEven = reinterpret_cast<const uchar *>( in.constData() );
+	const uchar * srcOdd = srcEven + oddBase;
+	uchar * dst = reinterpret_cast<uchar *>( out.data() );
+	for ( size_t i = 0; i < half; i++ ) {
+		dst[i * 2u] = srcEven[i];
+		dst[i * 2u + 1u] = srcOdd[i];
+	}
+	if ( n & 1u )
+		dst[n - 1u] = srcEven[half];
+	return out;
+}
+
 bool readFileIfPresent( const QString & dirA, const QString & dirB, const QString & fileName,
 	QByteArray & outBytes, quint64 & legacyAcc )
 {
@@ -99,20 +137,36 @@ bool LodTaggedBundle::write( const QString & outPath, QString * errorOut )
 	for ( size_t i = 0; i < m_pending.size(); i++ ) {
 		const QByteArray & raw = m_pending[i].bytes;
 		const size_t rawLen = size_t( raw.size() );
-		quint32 secFlags = m_pending[i].flags & ~1u;
+		quint32 secFlags = m_pending[i].flags & ~3u;
 		QByteArray outPayload = raw;
 
-		// Compress section with Zstd-9 + Long-Distance Matching if it shrinks by >= 5% (same 1.5 GB/s decompress speed!)
+		// Compress section with Zstd-9 + Long-Distance Matching (and auto-test lossless 16-bit byte-plane transpose
+		// on 16-bit heavy sections like LODL/LODI/LOCC, picking whichever is smaller!)
 		if ( rawLen >= 256u ) {
 			const size_t bound = ZSTD_compressBound( rawLen );
 			QByteArray comp( qsizetype( bound ), Qt::Uninitialized );
 			const size_t csz = cctx
 				? ZSTD_compress2( cctx, comp.data(), bound, raw.constData(), rawLen )
 				: ZSTD_compress( comp.data(), bound, raw.constData(), rawLen, 9 );
-			if ( !ZSTD_isError( csz ) && csz * 100u < rawLen * 95u ) {
-				comp.resize( qsizetype( csz ) );
+			size_t bestSz = ( !ZSTD_isError( csz ) && csz * 100u < rawLen * 95u ) ? csz : 0u;
+			if ( bestSz > 0u ) {
+				comp.resize( qsizetype( bestSz ) );
 				outPayload = std::move( comp );
 				secFlags |= 1u;
+			}
+			const quint32 tag = m_pending[i].tag;
+			if ( ( tag == FsLod::kTagLodl || tag == FsLod::kTagLodi || tag == FsLod::kTagLocc ) && rawLen >= 4096u ) {
+				const QByteArray tr = transpose16Forward( raw );
+				QByteArray compT( qsizetype( bound ), Qt::Uninitialized );
+				const size_t cszT = cctx
+					? ZSTD_compress2( cctx, compT.data(), bound, tr.constData(), rawLen )
+					: ZSTD_compress( compT.data(), bound, tr.constData(), rawLen, 9 );
+				const size_t cmpAgainst = ( bestSz > 0u ) ? bestSz : ( rawLen * 95u / 100u );
+				if ( !ZSTD_isError( cszT ) && cszT < cmpAgainst ) {
+					compT.resize( qsizetype( cszT ) );
+					outPayload = std::move( compT );
+					secFlags |= 3u; // bit 0 = Zstd, bit 1 = 16-bit byte-plane transpose
+				}
 			}
 		}
 
@@ -209,6 +263,8 @@ bool LodTaggedBundle::readSection( quint32 tag4cc, QByteArray & outBytes, QStrin
 	} else {
 		outBytes = std::move( diskBytes );
 	}
+	if ( se->flags & 2u )
+		outBytes = transpose16Inverse( outBytes );
 	if ( lodvCrc32( reinterpret_cast<const quint8 *>( outBytes.constData() ), size_t( outBytes.size() ) ) != se->dataCrc32 )
 		return fail( QStringLiteral( "section CRC32 mismatch" ) );
 	return true;
@@ -270,6 +326,44 @@ bool lodConsolidateWorldspace( const QString & worldDir, const QString & edid,
 	st.placeSections = quint32( bPlace.sections.size() );
 
 	if ( statsOut ) *statsOut = st;
+	return true;
+}
+
+bool lodSweepLegacyScratchToBackup( const QString & worldDir, const QString & edid,
+	quint32 * movedCountOut, quint64 * movedBytesOut, QString * errorOut )
+{
+	if ( movedCountOut ) *movedCountOut = 0;
+	if ( movedBytesOut ) *movedBytesOut = 0;
+	QDir dir( worldDir );
+	if ( !dir.exists() ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "worldDir does not exist" );
+		return false;
+	}
+	const QString backupPath = dir.filePath( QStringLiteral( "_legacy_backup" ) );
+	const QStringList patterns = {
+		edid + QStringLiteral( ".*.lodj" ),
+		edid + QStringLiteral( ".*.BTO.manifest.txt" ),
+		edid + QStringLiteral( ".flat_objects_report.txt" )
+	};
+	const QFileInfoList files = dir.entryInfoList( patterns, QDir::Files | QDir::NoSymLinks );
+	if ( files.isEmpty() )
+		return true;
+	if ( !QDir().mkpath( backupPath ) ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "cannot create _legacy_backup" );
+		return false;
+	}
+	quint32 moved = 0;
+	quint64 bytes = 0;
+	for ( const QFileInfo & fi : files ) {
+		const QString dst = QDir( backupPath ).filePath( fi.fileName() );
+		if ( QFile::exists( dst ) ) QFile::remove( dst );
+		if ( QFile::rename( fi.absoluteFilePath(), dst ) ) {
+			moved++;
+			bytes += quint64( fi.size() );
+		}
+	}
+	if ( movedCountOut ) *movedCountOut = moved;
+	if ( movedBytesOut ) *movedBytesOut = bytes;
 	return true;
 }
 

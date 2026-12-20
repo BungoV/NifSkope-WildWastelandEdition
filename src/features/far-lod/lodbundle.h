@@ -55,5 +55,10 @@ bool lodConsolidateWorldspace( const QString & worldDir, const QString & edid,
 	const QString & outDir, const QString & optSidecarDir = QString(),
 	LodConsolidateStats * statsOut = nullptr, QString * errorOut = nullptr );
 
+//! Safely move legacy `.lodj` and `.BTO.manifest.txt` chunk scratch files out of `worldDir`
+//! into `<worldDir>/_legacy_backup/` to reduce MO2 USVFS file handles (never hard-deletes).
+bool lodSweepLegacyScratchToBackup( const QString & worldDir, const QString & edid,
+	quint32 * movedCountOut = nullptr, quint64 * movedBytesOut = nullptr, QString * errorOut = nullptr );
+
 //! Self-test gate (folded into lodplan-selftest). Returns 0 on PASS, 1 on FAIL.
 int lodBundleRunSelfTest( QString & logOut );
