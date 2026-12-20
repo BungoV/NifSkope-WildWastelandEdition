@@ -187,6 +187,31 @@ bool lodPakBuildFromDir( const QString & sourceDir, const QString & outPath,
 	return lodPakWriteEntries( outPath, items, flags, statsOut, errorOut );
 }
 
+int lodPakMovePackedLooseToBackup( const QString & sourceDir, const QString & archivePath, QString * errorOut )
+{
+	LodPakArchive arc;
+	if ( !arc.open( archivePath, errorOut ) )
+		return -1;
+	QDir root( sourceDir );
+	const QString backupRoot = root.filePath( QStringLiteral( "_loose_backup" ) );
+	int moved = 0;
+	for ( const FsLod::LodPakEntry & e : arc.entries ) {
+		if ( size_t( e.nameOffset ) + size_t( e.nameLength ) > size_t( arc.nameTable.size() ) )
+			continue;
+		const QString rel = QString::fromUtf8( arc.nameTable.constData() + e.nameOffset, qsizetype( e.nameLength ) );
+		const QString srcPath = root.filePath( rel );
+		if ( !QFileInfo::exists( srcPath ) )
+			continue;
+		const QString dstPath = QDir( backupRoot ).filePath( rel );
+		QDir().mkpath( QFileInfo( dstPath ).absolutePath() );
+		if ( QFileInfo::exists( dstPath ) )
+			QFile::remove( dstPath );
+		if ( QFile::rename( srcPath, dstPath ) )
+			moved++;
+	}
+	return moved;
+}
+
 bool LodPakArchive::open( const QString & path, QString * errorOut )
 {
 	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
@@ -350,9 +375,17 @@ int lodPakRunSelfTest( QString & logOut )
 		&& ok3 && l3 == QLatin1String( "loose" ) && d3 == "LOOSE_OVERRIDE_LODPRB",
 		"LodPakMount layered override priority (loose > delta > base) + CRC32 PASS" );
 
+	// Verify archive-only safe backup move (moves verified packed loose file into _loose_backup/)
+	const int movedCnt = lodPakMovePackedLooseToBackup( looseDir, baseP, &err );
+	const QString backedUp = looseDir + QStringLiteral( "/_loose_backup/Commonwealth.lodprb" );
+	check( movedCnt == 1 && !QFileInfo::exists( looseDir + QStringLiteral( "/Commonwealth.lodprb" ) )
+		&& QFileInfo::exists( backedUp ),
+		"lodPakMovePackedLooseToBackup moves packed loose files to _loose_backup/ cleanly" );
+
 	QFile::remove( baseP );
 	QFile::remove( deltaP );
-	QFile::remove( looseDir + QStringLiteral( "/Commonwealth.lodprb" ) );
+	QFile::remove( backedUp );
+	QDir().rmdir( looseDir + QStringLiteral( "/_loose_backup" ) );
 	QDir().rmdir( looseDir );
 	return fails;
 }

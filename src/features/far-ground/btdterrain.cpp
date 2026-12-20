@@ -19,6 +19,9 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodhorizon.h"
 #include "features/far-lod/lodoccluder.h"
 #include "features/far-lod/lodfarsweep.h"
+#include "features/far-lod/lodcdlod.h"
+#include "features/far-lod/lodsdf.h"
+#include "features/far-lod/lodenvprobe.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -3082,6 +3085,102 @@ bool nifCreateLodtTerrainScene( NifModel * nif, const QString & lodtPath,
 		}
 		note << QString( "WW_LODL_FARSHADOW_SWEEP: O(N) curved-Earth sweep (tanE=%1) shadowed %2/%3 verts in %4 ms" )
 			.arg( tanE, 0, 'f', 3 ).arg( occCount ).arg( qint64( gridW ) * gridH ).arg( swt.elapsed() );
+	}
+
+	// Wave 296: Live Vulkan viewport debug overlays for .loderr (adaptive CDLOD heatmap),
+	// .lodsdf (3D clipmap SDF soft overhang shadows), and .lodprb (regional colored bounce GI)
+	if ( wwEnvInt( "WW_LODL_ERR_HEATMAP" ) != 0 && gridW >= 4 && gridH >= 4 ) {
+		QString errPath = wwEnvStr( "WW_LODL_ERR_PATH" );
+		if ( errPath.isEmpty() ) {
+			const QFileInfo lfi( lodtPath );
+			errPath = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName() + QStringLiteral( ".loderr" );
+		}
+		LodTerrainErrorTree errTree; QString e;
+		if ( QFileInfo::exists( errPath ) && lodTerrainErrorRead( errPath, errTree, &e ) && errTree.header.gridDim > 0u ) {
+			if ( s.rgba.size() != s.z.size() )
+				s.rgba.assign( s.z.size(), packRgba( 1.0f, 1.0f, 1.0f ) );
+			const quint32 gd = errTree.header.gridDim;
+			qint64 flatVerts = 0;
+			for ( int j = 0; j < gridH; j++ ) {
+				const quint32 py = std::min<quint32>( gd - 1u, quint32( ( quint64( j ) * gd ) / quint64( gridH ) ) );
+				for ( int i = 0; i < gridW; i++ ) {
+					const quint32 px = std::min<quint32>( gd - 1u, quint32( ( quint64( i ) * gd ) / quint64( gridW ) ) );
+					const FsLod::TerrainErrorNode & nd = errTree.nodes[py * gd + px];
+					const float t = std::clamp( nd.maxError / 400.0f, 0.0f, 1.0f );
+					if ( nd.maxError <= 1.0f ) flatVerts++;
+					// Blue (flat/skipped) -> Emerald -> Amber -> Red (steep cliff)
+					const float r = std::clamp( t * 1.8f - 0.3f, 0.12f, 1.0f );
+					const float g = std::clamp( 1.0f - std::fabs( t - 0.5f ) * 1.8f, 0.22f, 0.92f );
+					const float b = std::clamp( 1.0f - t * 1.7f, 0.12f, 0.95f );
+					s.rgba[size_t( j ) * size_t( gridW ) + size_t( i )] = packRgba( r, g, b );
+				}
+			}
+			note << QString( "WW_LODL_ERR_HEATMAP: applied %1x%1 .loderr heatmap (%2/%3 flat verts)" )
+				.arg( gd ).arg( flatVerts ).arg( qint64( gridW ) * gridH );
+		}
+	}
+	if ( wwEnvInt( "WW_LODL_SDF_SHADOWS" ) != 0 && gridW >= 4 && gridH >= 4 ) {
+		QString sdfPath = wwEnvStr( "WW_LODL_SDF_PATH" );
+		if ( sdfPath.isEmpty() ) {
+			const QFileInfo lfi( lodtPath );
+			sdfPath = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName() + QStringLiteral( ".lodsdf" );
+		}
+		LodClipmapSdf sdf; QString e;
+		if ( QFileInfo::exists( sdfPath ) && lodSdfRead( sdfPath, sdf, &e ) ) {
+			if ( s.rgba.size() != s.z.size() )
+				s.rgba.assign( s.z.size(), packRgba( 1.0f, 1.0f, 1.0f ) );
+			const float ox = float( s.cellX0 ) * 4096.0f;
+			const float oy = float( s.cellY0 ) * 4096.0f;
+			qint64 shVerts = 0;
+			for ( int j = 0; j < gridH; j++ ) {
+				const float wy = oy + float( j ) * s.spacing;
+				for ( int i = 0; i < gridW; i++ ) {
+					const float wx = ox + float( i ) * s.spacing;
+					const size_t idx = size_t( j ) * size_t( gridW ) + size_t( i );
+					const float sh = lodSdfTraceSoftShadow( sdf, wx, wy, s.z[idx] + 32.0f, 0.85f, 0.25f, 0.35f, 8192.0f, 8.0f );
+					if ( sh < 0.95f ) {
+						shVerts++;
+						const float m = 0.35f + 0.65f * sh;
+						const quint32 c = s.rgba[idx];
+						s.rgba[idx] = packRgba( float( c & 0xFFu ) / 255.0f * m,
+							float( ( c >> 8 ) & 0xFFu ) / 255.0f * m,
+							float( ( c >> 16 ) & 0xFFu ) / 255.0f * m );
+					}
+				}
+			}
+			note << QString( "WW_LODL_SDF_SHADOWS: applied 3D clipmap SDF soft overhang shadows (%1/%2 verts shadowed)" )
+				.arg( shVerts ).arg( qint64( gridW ) * gridH );
+		}
+	}
+	if ( wwEnvInt( "WW_LODL_PROBE_TINT" ) != 0 && gridW >= 4 && gridH >= 4 ) {
+		QString prbPath = wwEnvStr( "WW_LODL_PROBE_PATH" );
+		if ( prbPath.isEmpty() ) {
+			const QFileInfo lfi( lodtPath );
+			prbPath = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName() + QStringLiteral( ".lodprb" );
+		}
+		LodEnvProbeGrid pgrid; QString e;
+		if ( QFileInfo::exists( prbPath ) && lodEnvProbeRead( prbPath, pgrid, &e ) ) {
+			if ( s.rgba.size() != s.z.size() )
+				s.rgba.assign( s.z.size(), packRgba( 1.0f, 1.0f, 1.0f ) );
+			const float ox = float( s.cellX0 ) * 4096.0f;
+			const float oy = float( s.cellY0 ) * 4096.0f;
+			for ( int j = 0; j < gridH; j++ ) {
+				const float wy = oy + float( j ) * s.spacing;
+				for ( int i = 0; i < gridW; i++ ) {
+					const float wx = ox + float( i ) * s.spacing;
+					float rgba[4];
+					lodEnvProbeSample( pgrid, wx, wy, 0.0f, 0.0f, 1.0f, 1.0f, rgba );
+					const size_t idx = size_t( j ) * size_t( gridW ) + size_t( i );
+					const quint32 c = s.rgba[idx];
+					const float r = std::clamp( float( c & 0xFFu ) / 255.0f * ( 0.65f + rgba[0] * 1.4f ), 0.0f, 1.0f );
+					const float g = std::clamp( float( ( c >> 8 ) & 0xFFu ) / 255.0f * ( 0.65f + rgba[1] * 1.4f ), 0.0f, 1.0f );
+					const float b = std::clamp( float( ( c >> 16 ) & 0xFFu ) / 255.0f * ( 0.65f + rgba[2] * 1.4f ), 0.0f, 1.0f );
+					s.rgba[idx] = packRgba( r, g, b );
+				}
+			}
+			note << QString( "WW_LODL_PROBE_TINT: applied %1x%2 .lodprb regional bounce GI tint" )
+				.arg( pgrid.header.gridW ).arg( pgrid.header.gridH );
+		}
 	}
 
 	const qint64 msPlane = timer.elapsed();

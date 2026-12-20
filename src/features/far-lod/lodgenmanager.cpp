@@ -21,6 +21,7 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodenvprobe.h"
 #include "features/far-lod/lodifile.h"
 #include "features/far-lod/lodpak.h"
+#include "features/far-lod/loddep.h"
 #include "features/far-lod/lodpolish.h"
 #include "gl/glproperty.h"
 #include "glview.h"
@@ -2005,6 +2006,14 @@ public:
 				tr( "Consolidates .lodl/.lodo/.lodi/.lodml/.lodocc/.loderr/.lodprb/.lodsdf\n"
 					"into one 4096-aligned .lodpak v1 file (faster MO2 USVFS; loose files & delta\n"
 					"overlays still override cleanly)." ) );
+			xB( f, "LodgenPakCleanLooseCheck", QStringLiteral( "lodPakArchiveOnly" ),
+				tr( "Archive-only mode (move packed loose files to _loose_backup/)" ), false,
+				tr( "After verifying .lodpak TOC CRC32, moves the packed loose files into\n"
+					"_loose_backup/ so MO2 USVFS only mounts 1 archive file handle." ) );
+			xB( f, "LodgenIncrementalCheck", QStringLiteral( "incrementalDelta" ),
+				tr( "Incremental dirty-cell delta (.loddep -> _Delta.lodpak)" ), false,
+				tr( "Tracks per-cell dependency hashes in .loddep; when a mod edits a few\n"
+					"cells, emits a lightweight _Delta.lodpak overlay without touching the base archive." ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2425,7 +2434,8 @@ public:
 			if ( xb( "terrainError" ) ) outs << QStringLiteral( ".loderr" );
 			if ( xb( "envProbes" ) ) outs << QStringLiteral( ".lodprb" );
 			if ( xb( "mipTail" ) ) outs << QStringLiteral( ".lodmt" );
-			if ( xb( "lodPak" ) ) outs << QStringLiteral( ".lodpak" );
+			if ( xb( "lodPak" ) ) outs << ( xb( "lodPakArchiveOnly" ) ? QStringLiteral( ".lodpak (archive-only)" ) : QStringLiteral( ".lodpak" ) );
+			if ( xb( "incrementalDelta" ) ) outs << QStringLiteral( ".loddep/_Delta.lodpak" );
 			resultLabel->setVisible( true );
 			if ( issues.isEmpty() ) {
 				resultLabel->setStyleSheet( QStringLiteral( "color: #4ade80;" ) );
@@ -4141,7 +4151,7 @@ private:
 									tail += tr( ", lodgeo: %1" ).arg( gerr );
 							}
 						}
-						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) || xb( "lodPak" ) ) {
+						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) || xb( "lodPak" ) || xb( "incrementalDelta" ) ) {
 							const QString edid = world->worldspaceEdid();
 							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
 							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
@@ -4196,12 +4206,38 @@ private:
 									tail += tr( ", lodmt: %1" ).arg( serr );
 								}
 							}
+							if ( xb( "incrementalDelta" ) ) {
+								const QString depP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".loddep" );
+								LodCellDepManifest oldMan, newMan;
+								const bool hadOld = QFileInfo::exists( depP ) && lodDepRead( depP, oldMan, &serr );
+								if ( lodDepBuildManifest( QFileInfo::exists( lodlP ) ? lodlP : QString(),
+										haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, newMan, &serr )
+									&& lodDepWrite( depP, newMan, &serr ) ) {
+									if ( hadOld ) {
+										const LodDirtyCellDiff diff = lodDepDiffCells( oldMan, newMan );
+										if ( diff.totalDirty() == 0u ) {
+											tail += tr( ", loddep: 0 dirty cells (unchanged)" );
+										} else {
+											const QString deltaP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( "_Delta.lodpak" );
+											LodPakBuildStats dst{};
+											if ( lodPakBuildFromDir( wsDir, deltaP, LodPakFilter::GeometryAndSidecars, true, &dst, &serr ) )
+												tail += tr( ", delta: %1 dirty cells -> _Delta.lodpak (%2 files)" ).arg( diff.totalDirty() ).arg( dst.fileCount );
+										}
+									} else {
+										tail += tr( ", loddep: baseline %1 cells" ).arg( newMan.cells.size() );
+									}
+								}
+							}
 							if ( xb( "lodPak" ) ) {
+								const QString pakP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodpak" );
 								LodPakBuildStats pst{};
-								if ( lodPakBuildFromDir( wsDir, wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodpak" ),
-										LodPakFilter::GeometryAndSidecars, false, &pst, &serr ) ) {
+								if ( lodPakBuildFromDir( wsDir, pakP, LodPakFilter::GeometryAndSidecars, false, &pst, &serr ) ) {
 									tail += tr( ", lodpak: %1 files (%2 MB)" ).arg( pst.fileCount )
 										.arg( double( pst.archiveBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 1 );
+									if ( xb( "lodPakArchiveOnly" ) ) {
+										const int mv = lodPakMovePackedLooseToBackup( wsDir, pakP, &serr );
+										if ( mv >= 0 ) tail += tr( " (archived %1 loose -> _loose_backup/)" ).arg( mv );
+									}
 								} else {
 									tail += tr( ", lodpak: %1" ).arg( serr );
 								}

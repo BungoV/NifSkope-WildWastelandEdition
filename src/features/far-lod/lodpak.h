@@ -34,6 +34,11 @@ bool lodPakBuildFromDir( const QString & sourceDir, const QString & outPath,
 	LodPakFilter filter, bool isDeltaOverlay = false,
 	LodPakBuildStats * statsOut = nullptr, QString * errorOut = nullptr );
 
+//! Safely move loose files that are verified present inside `archivePath` into `<sourceDir>/_loose_backup/`
+//! (never hard-deletes) so MO2 USVFS sees only the single `.lodpak` archive. Returns count moved, or -1 on error.
+int lodPakMovePackedLooseToBackup( const QString & sourceDir, const QString & archivePath,
+	QString * errorOut = nullptr );
+
 //! Build a `.lodpak` v1 archive directly from an explicit list of `(relPath, bytes)` pairs.
 bool lodPakWriteEntries( const QString & outPath,
 	const std::vector<std::pair<QString, QByteArray>> & items,
