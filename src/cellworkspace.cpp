@@ -697,7 +697,7 @@ void CellWorkspacePanel::buildUi()
 		f->setValue( wwCellSkyVisPercent() );
 		const bool pinned = wwCellSkyVisPinned();
 		const QString tip = tr( "How much the sky the GI sees is blocked: 0 % the open sky everywhere, 100 % as baked "
-			"(FO4CS Skylighting fStrength)" ) + ( pinned ? tr( " (pinned by the environment)" ) : QString() );
+			"(Fusion Shaders Skylighting fStrength)" ) + ( pinned ? tr( " (pinned by the environment)" ) : QString() );
 		l->setToolTip( tip );
 		f->setToolTip( tip );
 		gl->addWidget( l, 0, 0 );
@@ -1034,7 +1034,7 @@ void CellWorkspacePanel::buildUi()
 		QList<QWidget *> fo, gw;
 		grid( "CellWorkspaceBloomPanel", {
 			{ "threshold", "CellWorkspaceBloomThreshold", tr( "Threshold" ),
-				tr( "Exposed light below this does not bloom (FO4CS fBloomThreshold)" ), 0.0, 64.0, 0.05, 2, QString() },
+				tr( "Exposed light below this does not bloom (Fusion Shaders fBloomThreshold)" ), 0.0, 64.0, 0.05, 2, QString() },
 			{ "knee", "CellWorkspaceBloomSoftKnee", tr( "Soft knee" ),
 				tr( "How gently light crosses the threshold, as a share of it (fBloomSoftKnee)" ), 0.0, 1.0, 0.05, 2, QString() },
 			{ "intensity", "CellWorkspaceBloomIntensity", tr( "Intensity" ),

@@ -69,10 +69,10 @@ constexpr double kNukaLat = 42.45, kNukaLon = -71.85;
 inline const std::vector<Builtin> & builtins()
 {
 	static const std::vector<Builtin> t = {
-		{ "fallout4.esm", "Commonwealth", false, kBostonLat, kBostonLon, "Boston, Massachusetts", "FO4CS Places + Wikipedia Boston" },
+		{ "fallout4.esm", "Commonwealth", false, kBostonLat, kBostonLon, "Boston, Massachusetts", "Fusion Shaders Places + Wikipedia Boston" },
 		{ "fallout4.esm", "SanctuaryHillsWorld", false, kBostonLat, kBostonLon, "Boston, Massachusetts (pre-war Commonwealth)", "as Commonwealth" },
-		{ "dlccoast.esm", "DLC03FarHarbor", false, kBarHarborLat, kBarHarborLon, "Bar Harbor, Maine", "FO4CS Places + Wikipedia Bar Harbor" },
-		{ "dlcnukaworld.esm", "NukaWorld", false, kNukaLat, kNukaLon, "north of Worcester, Massachusetts", "FO4CS Places (no real site in game)" },
+		{ "dlccoast.esm", "DLC03FarHarbor", false, kBarHarborLat, kBarHarborLon, "Bar Harbor, Maine", "Fusion Shaders Places + Wikipedia Bar Harbor" },
+		{ "dlcnukaworld.esm", "NukaWorld", false, kNukaLat, kNukaLon, "north of Worcester, Massachusetts", "Fusion Shaders Places (no real site in game)" },
 		{ "fallout4.esm", "DefaultClimate", true, kBostonLat, kBostonLon, "Boston, Massachusetts", "the Commonwealth's climate" },
 		{ "fallout4.esm", "DefaultClimateBackup", true, kBostonLat, kBostonLon, "Boston, Massachusetts", "the Commonwealth's climate" },
 		{ "fallout4.esm", "ClearClimate", true, kBostonLat, kBostonLon, "Boston, Massachusetts", "a Commonwealth climate" },

@@ -1002,7 +1002,7 @@ public:
 		heightmapCheck = new QCheckBox( tr( "Shadow heightmap (.HeightMap.dds)" ), page );
 		heightmapCheck->setObjectName( QStringLiteral( "LodgenHeightmapCheck" ) );
 		heightmapCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/heightmap" ), true ).toBool() );
-		heightmapCheck->setToolTip( tr( "The map FO4CS draws far terrain shadows from, written to\n"
+		heightmapCheck->setToolTip( tr( "The map Fusion Shaders draws far terrain shadows from, written to\n"
 			"Textures\\Terrain\\<worldspace>\\ with the provenance block its loader checks." ) );
 		heightmapSection = new LodgenSection( heightmapCheck, QStringLiteral( "Heightmap" ), true, page );
 		genLay->addWidget( heightmapSection );
@@ -1048,7 +1048,7 @@ public:
 			identityCheck = new QCheckBox( tr( "Identity channels" ), page );
 			identityCheck->setObjectName( QStringLiteral( "LodgenIdentityCheck" ) );
 			identityCheck->setChecked( false );
-			identityCheck->setToolTip( tr( "A per-vertex object identity inside the chunk, which FO4CS reads to treat each\n"
+			identityCheck->setToolTip( tr( "A per-vertex object identity inside the chunk, which Fusion Shaders reads to treat each\n"
 				"distant object as itself. Off, the chunk carries vanilla's vertex layout.\n"
 				"The manifest beside the chunk is written either way.\nCommand line: --identity" ) );
 			aoCheck = new QCheckBox( tr( "Bake vertex AO" ), page );
@@ -1064,7 +1064,7 @@ public:
 			swayCheck->setObjectName( QStringLiteral( "LodgenSwayCheck" ) );
 			swayCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/treeSway" ), true ).toBool() );
 			swayCheck->setToolTip( tr( "A per-vertex sway weight in the vertex alpha: 0 at the trunk base, 1 at the branch\n"
-				"tips, for FO4CS to move distant trees. The stock engine never reads it." ) );
+				"tips, for Fusion Shaders to move distant trees. The stock engine never reads it." ) );
 			channelsCheck = new QCheckBox( tr( "Sky and ground channels" ), page );
 			channelsCheck->setObjectName( QStringLiteral( "LodgenObjectChannelsCheck" ) );
 			channelsCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/objectChannels" ), true ).toBool() );
@@ -1075,7 +1075,7 @@ public:
 			arraysCheck->setObjectName( QStringLiteral( "LodgenArraysCheck" ) );
 			arraysCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/arrays" ), true ).toBool() );
 			arraysCheck->setToolTip( tr( "One texture array per texture size over every texture the chunks use, with\n"
-				"real mips and no atlas bleed, the layer in each vertex; FO4CS draws a chunk's\n"
+				"real mips and no atlas bleed, the layer in each vertex; Fusion Shaders draws a chunk's\n"
 				"objects in one call per array. The stock engine keeps the plain textures." ) );
 			f.span( swayCheck );
 			f.span( channelsCheck );
@@ -1338,7 +1338,7 @@ public:
 		btrCheck = new QCheckBox( tr( "Legacy terrain chunks (.btr)" ), page );
 		btrCheck->setObjectName( QStringLiteral( "LodgenBtrCheck" ) );
 		btrCheck->setChecked( settings.value( QStringLiteral( "LodGeneration/btr" ), false ).toBool() );
-		btrCheck->setToolTip( tr( "The per-chunk terrain path the stock engine and older FO4CS builds read.\n"
+		btrCheck->setToolTip( tr( "The per-chunk terrain path the stock engine and older Fusion Shaders builds read.\n"
 			"The landscape file replaces it." ) );
 		// folded by default: kept for the stock engine, no longer maintained
 		btrSection = new LodgenSection( btrCheck, QStringLiteral( "Btr" ), false, page );
@@ -1359,7 +1359,7 @@ public:
 			terrainIdCheck->setObjectName( QStringLiteral( "LodgenTerrainIdentityCheck" ) );
 			// OFF since 2026-09-12
 			terrainIdCheck->setChecked( false );
-			terrainIdCheck->setToolTip( tr( "Material class and wetness in the chunk's vertex colours, for FO4CS.\n"
+			terrainIdCheck->setToolTip( tr( "Material class and wetness in the chunk's vertex colours, for Fusion Shaders.\n"
 				"Off, the .BTR carries vanilla's vertex layout.\nCommand line: --terrain-identity" ) );
 			geomorphCheck = new QCheckBox( tr( "Geomorph weights" ), page );
 			geomorphCheck->setChecked( false );
@@ -1935,7 +1935,7 @@ public:
 					"Command line: --merge / --no-merge" ) );
 			xB( f, "LodgenKeepBtoCheck", QStringLiteral( "keepBto" ),
 				tr( "Keep legacy .BTO chunks" ), false,
-				tr( "The FO4CS target builds the .BTO chunk files in a scratch folder and\n"
+				tr( "The Fusion Shaders target builds the .BTO chunk files in a scratch folder and\n"
 					"removes them once the texture arrays, the card arrays, the shape merge\n"
 					"and the far-ring cut have read them: nothing after the bake reads them.\n"
 					"On, they are left in the mod folder as bakes before 2026-09-16 left\n"
