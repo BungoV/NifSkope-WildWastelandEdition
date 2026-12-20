@@ -223,4 +223,24 @@ PbrmMaterial pbrmParseFile( const QString & path );
  */
 bool pbrmNormalisePath( const QString & authored, QString & out );
 
+//! Descriptor for writing a canonical OpenPBR .pbrm v7 material (shared by HLOD remesher & terrain preview).
+struct PbrmV7WriteDesc
+{
+	QString texBase;
+	QString texNorm;
+	QString texRmaos;
+	QString texEmis;
+	QString texSkyVis;
+	bool hlodBentNormalInNormalBA = false;
+	bool alphaTested = false;
+	float alphaThreshold = 0.5f;
+	bool overrideSpecularWeight = false;
+	float specularWeight = 0.5f;
+	float fallbackRoughness = 0.78f;
+	float emissionLuminance = 100.0f;
+};
+
+//! Write a canonical OpenPBR .pbrm v7 binary-envelope + JSON file and round-trip validate it via pbrmParse().
+bool pbrmWriteV7( const QString & outPath, const PbrmV7WriteDesc & desc, bool * outValid = nullptr );
+
 #endif // PBRMFILE_H

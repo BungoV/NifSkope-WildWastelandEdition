@@ -262,82 +262,23 @@ struct LodlAttachResult
 	int terrainPbrmCount = 0;
 };
 
-// Wave 239: Write a lightweight session .pbrm v6 sidecar for a .lodl/.lodt terrain tile so terrain
-// renders through the exact same OpenPBR shader (pbrm_default_ps.hlsl + hasModelSpaceNormals) as .lodh buildings.
+// Wave 239 / 304: Write a canonical OpenPBR .pbrm v7 sidecar for a .lodl/.lodt terrain tile
 bool writeLodlTerrainPbrmV6( const QString & outPath, const QString & texBc, const QString & texN,
 	const QString & texRmaos, bool hasRmaos, const QString & texLe, bool hasLe )
 {
-	auto makeSlot = []( bool enabled, const QString & path, const QJsonObject & vals ) {
-		QJsonObject o;
-		o.insert( QStringLiteral( "enabled" ), enabled );
-		o.insert( QStringLiteral( "path" ), path );
-		o.insert( QStringLiteral( "values" ), vals );
-		return o;
-	};
-	QJsonObject vBase;
-	vBase.insert( QStringLiteral( "base_color_override" ), false );
-	vBase.insert( QStringLiteral( "geometry_opacity_override" ), true );
-	vBase.insert( QStringLiteral( "geometry_opacity" ), 1.0 );
-
-	QJsonObject vNorm;
-	vNorm.insert( QStringLiteral( "geometry_normal_override" ), false );
-	vNorm.insert( QStringLiteral( "geometry_normal_strength" ), 1.0 );
-
-	// v2 .lodt ROLE_MASK (_rmaos) has R=roughness, G=metallic, B=skyAO, A=groundCover (NOT specular weight),
-	// so override specular_weight = 0.5 to prevent groundCover from zeroing out terrain specular!
-	QJsonObject vRmaos;
-	vRmaos.insert( QStringLiteral( "specular_roughness_override" ), !hasRmaos );
-	vRmaos.insert( QStringLiteral( "specular_roughness" ), 0.78 );
-	vRmaos.insert( QStringLiteral( "base_metalness_override" ), !hasRmaos );
-	vRmaos.insert( QStringLiteral( "base_metalness" ), 0.0 );
-	vRmaos.insert( QStringLiteral( "ambient_occlusion_override" ), !hasRmaos );
-	vRmaos.insert( QStringLiteral( "ambient_occlusion" ), 1.0 );
-	vRmaos.insert( QStringLiteral( "rmaos_alpha_carries" ), QStringLiteral( "Specular Weight" ) );
-	vRmaos.insert( QStringLiteral( "specular_weight_override" ), true );
-	vRmaos.insert( QStringLiteral( "specular_weight" ), 0.5 );
-
-	QJsonObject vEmis;
-	vEmis.insert( QStringLiteral( "emission_color_override" ), !hasLe );
-	vEmis.insert( QStringLiteral( "emission_luminance" ), hasLe ? 100.0 : 0.0 );
-	vEmis.insert( QStringLiteral( "emission_mask_override" ), true );
-	vEmis.insert( QStringLiteral( "emission_mask" ), 1.0 );
-
-	QJsonObject uv;
-	uv.insert( QStringLiteral( "primaryBaseColor" ), makeSlot( true, texBc, vBase ) );
-	uv.insert( QStringLiteral( "primaryNormal" ), makeSlot( !texN.isEmpty(), texN, vNorm ) );
-	uv.insert( QStringLiteral( "primaryRmaos" ), makeSlot( hasRmaos, hasRmaos ? texRmaos : QString(), vRmaos ) );
-	uv.insert( QStringLiteral( "primaryEmissive" ), makeSlot( hasLe, hasLe ? texLe : QString(), vEmis ) );
-
-	QJsonObject root;
-	root.insert( QStringLiteral( "schema" ), QStringLiteral( "FO4.PBRM.Material" ) );
-	root.insert( QStringLiteral( "schemaVersion" ), 6 );
-	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
-	root.insert( QStringLiteral( "primaryUv" ), uv );
-
-	const QByteArray json = QJsonDocument( root ).toJson( QJsonDocument::Compact );
-	QByteArray bytes;
-	bytes.reserve( 12 + json.size() );
-	bytes.append( "PBRM", 4 );
-	const quint32 ver = 6U;
-	const quint32 len = quint32( json.size() );
-	char hdr[8];
-	hdr[0] = char( ver & 0xFF ); hdr[1] = char( ( ver >> 8 ) & 0xFF );
-	hdr[2] = char( ( ver >> 16 ) & 0xFF ); hdr[3] = char( ( ver >> 24 ) & 0xFF );
-	hdr[4] = char( len & 0xFF ); hdr[5] = char( ( len >> 8 ) & 0xFF );
-	hdr[6] = char( ( len >> 16 ) & 0xFF ); hdr[7] = char( ( len >> 24 ) & 0xFF );
-	bytes.append( hdr, 8 );
-	bytes.append( json );
-
-	const PbrmMaterial check = pbrmParse( bytes );
-	if ( !check.ok || check.unsupported )
-		return false;
-
-	const QFileInfo fi( outPath );
-	QDir().mkpath( fi.absolutePath() );
-	QFile f( outPath );
-	if ( !f.open( QIODevice::WriteOnly ) )
-		return false;
-	return f.write( bytes ) == bytes.size();
+	PbrmV7WriteDesc desc;
+	desc.texBase = texBc;
+	desc.texNorm = texN;
+	desc.texRmaos = hasRmaos ? texRmaos : QString();
+	desc.texEmis = hasLe ? texLe : QString();
+	desc.hlodBentNormalInNormalBA = false;
+	desc.alphaTested = false;
+	// v2 .lodt ROLE_MASK (_rmaos) has A=groundCover (not specular weight), so override specular_weight = 0.5
+	desc.overrideSpecularWeight = true;
+	desc.specularWeight = 0.5f;
+	desc.fallbackRoughness = 0.78f;
+	desc.emissionLuminance = 100.0f;
+	return pbrmWriteV7( outPath, desc );
 }
 
 LodlAttachResult attachMatchingLodlAndFogGrid( NifModel * nif, const QModelIndex & iRoot,

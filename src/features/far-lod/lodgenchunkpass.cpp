@@ -1240,8 +1240,9 @@ bool lodgenRunChunkPass( const QVector<LodgenChunkJob> & jobs,
 			const QFileInfo lfi( r.btoPath );
 			const QString base = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName();
 			for ( const QString & sfx : { QStringLiteral( ".pbrm" ), QStringLiteral( "_d.dds" ),
-					QStringLiteral( "_n.dds" ), QStringLiteral( "_s.dds" ),
-					QStringLiteral( "_rmaos.dds" ), QStringLiteral( "_e.dds" ) } )
+					QStringLiteral( "_bc.dds" ), QStringLiteral( "_n.dds" ), QStringLiteral( "_s.dds" ),
+					QStringLiteral( "_rmaos.dds" ), QStringLiteral( "_e.dds" ),
+					QStringLiteral( "_v.dds" ), QStringLiteral( "_le.dds" ) } )
 			{
 				const QString side = base + sfx;
 				if ( QFileInfo::exists( side ) )
@@ -1998,8 +1999,9 @@ void lodgenIncrementalNoteRetired( LodgenIncrementalRun & run, const LodgenChunk
 				const QFileInfo lfi( p );
 				const QString base = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName();
 				for ( const QString & sfx : { QStringLiteral( ".pbrm" ), QStringLiteral( "_d.dds" ),
-						QStringLiteral( "_n.dds" ), QStringLiteral( "_s.dds" ),
-						QStringLiteral( "_rmaos.dds" ), QStringLiteral( "_e.dds" ) } )
+						QStringLiteral( "_bc.dds" ), QStringLiteral( "_n.dds" ), QStringLiteral( "_s.dds" ),
+						QStringLiteral( "_rmaos.dds" ), QStringLiteral( "_e.dds" ),
+						QStringLiteral( "_v.dds" ), QStringLiteral( "_le.dds" ) } )
 				{
 					const QString side = base + sfx;
 					if ( QFileInfo::exists( side ) )

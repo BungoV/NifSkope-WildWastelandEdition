@@ -2964,14 +2964,14 @@ bool lodgenNativeWrite( QString * report, QString * error )
 				m.loaded = s.loader( s.user, m.path, &m.shapes ) && !m.shapes.empty();
 			if ( !m.loaded )
 				return;
-			/* THE OPT-INS (lane LODOPTIN1): glow and sway only where the shape's source .lodm says so. The
-			 * stack loader's `user` is the data root; any other loader (a test harness) keeps its shapes as given
-			 * and sways every tree shape, as before. */
+			/* THE OPT-INS (lane LODOPTIN1 / Wave 304): honor authored NIF/BGSM emission by default so
+			 * emissive windows, signs, and streetlights emit into .lodo/.lodm far-emitters without
+			 * requiring hand-authored per-material .lodm overrides; .lodm opt-ins can still add glow/sway. */
 			for ( NativeSrcShape & sh : m.shapes ) {
 				if ( s.loader == lodgenNativeLoadModel && s.user ) {
 					const LodgenOptIns oi = lodgenSourceOptIns( *static_cast<const QString *>( s.user ), sh.matName, sh.tex0 );
-					sh.ownEmit = sh.ownEmit && oi.glow;
-					sh.glowFlag = sh.glowFlag && oi.glow;
+					sh.ownEmit = sh.ownEmit || oi.glow;
+					sh.glowFlag = sh.glowFlag || oi.glow;
 					sh.optSway = oi.sway;
 				} else {
 					sh.optSway = true;

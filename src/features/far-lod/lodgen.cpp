@@ -1607,25 +1607,25 @@ namespace
 
 static BA2File * lodgenMeshArchives()
 {
-	static std::unique_ptr<BA2File> index;
-	static bool tried = false;
-	if ( !tried ) {
-		tried = true;
+	// Wave 304: Thread-safe C++11 magic-static initialization (fixes data race across parallel chunk workers)
+	static const std::unique_ptr<BA2File> index = []() -> std::unique_ptr<BA2File> {
+		std::unique_ptr<BA2File> ba2;
 		if ( Game::GameManager::status( Game::FALLOUT_4 ) ) {
 			const QStringList paths = Game::GameManager::folders( Game::FALLOUT_4 );
 			if ( !paths.isEmpty() ) {
 				WwHw::IndexScope wwIx( "mesh archive index (.nif only)" );
-				index = std::make_unique<BA2File>();
+				ba2 = std::make_unique<BA2File>();
 				for ( const QString & path : paths ) {
 					try {
-						index->loadArchivePath( path.toLocal8Bit().constData(), &lodgenMeshFilter );
+						ba2->loadArchivePath( path.toLocal8Bit().constData(), &lodgenMeshFilter );
 					} catch ( ... ) {
 						// an unreadable path is skipped, as the game manager skips it
 					}
 				}
 			}
 		}
-	}
+		return ba2;
+	}();
 	return index.get();
 }
 
@@ -5586,7 +5586,7 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				objClass = "rock";
 			else if ( ml.contains( QLatin1String( "architecture" ) )
 				|| ml.contains( QLatin1String( "building" ) )
-				|| ml.contains( QLatin1String( "\shack" ) )
+				|| ml.contains( QLatin1String( "\\shack" ) )
 				|| ml.contains( QLatin1String( "/shack" ) )
 				|| ml.contains( QLatin1String( "house" ) ) )
 				objClass = "building";
@@ -5865,6 +5865,8 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 				wn.normalize();
 				bucket.nrm.append( wn );
 				Vector3 wt = xf.rotation * s.tan[v];
+				if ( mirrorU )
+					wt = -wt;
 				wt.normalize();
 				bucket.tan.append( wt );
 				bucket.uv.append( mirrorU
@@ -8232,7 +8234,7 @@ LodgenBakeCaches * lodgenCreateBakeCaches( qint64 textureBudgetBytes )
 {
 	LodgenBakeCaches * c = new LodgenBakeCaches;
 	if ( textureBudgetBytes > 0 )
-		c->texBudget = textureBudgetBytes;
+		c->texBudget = std::max<qint64>( 1, textureBudgetBytes / 8 ); // texBudget is in 8-byte DDSTexture16 texel units
 	else	// CARDMEM2: the default in real MB (WW_LODGEN_TEXBUDGET_MB); 512 Mi texel units was 4 GiB
 		c->texBudget = lodgenTexBudgetUnits( wwEnvInt( "WW_LODGEN_TEXBUDGET_MB" ), lodgenCardMemRed( "tex" ) );
 	return c;
@@ -15607,7 +15609,14 @@ QByteArray lodgenVtEncodeTile( const LodgenVtStage & st, int stored, int mips, b
 			v |= 0xFF000000U;
 		maskPx = &maskOpaque;
 	}
-	if ( !colourCarries ) {
+	if ( colourCarries ) {
+		// Wave 304: Copy ground-cover alpha from st.mask into colourPx so --vt-cover-in-color actually carries cover
+		colourOpaque = st.colour;
+		const size_t n = std::min( colourOpaque.size(), st.mask.size() );
+		for ( size_t k = 0; k < n; k++ )
+			colourOpaque[k] = ( colourOpaque[k] & 0x00FFFFFFU ) | ( st.mask[k] & 0xFF000000U );
+		colourPx = &colourOpaque;
+	} else {
 		colourOpaque = st.colour;
 		for ( quint32 & v : colourOpaque )
 			v |= 0xFF000000U;

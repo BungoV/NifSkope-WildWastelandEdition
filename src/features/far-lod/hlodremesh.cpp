@@ -8647,6 +8647,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 							const HlodVkTexelIn & c = allIn[k];
 							const int cx = int( c.pxPy & 0xFFFFu );
 							const int cy = int( c.pxPy >> 16u );
+							const int cid = texChartId[size_t( cy ) * size_t( atlasW ) + size_t( cx )];
 							float sumW = 0.0f, sumAo = 0.0f, sumBx = 0.0f, sumBy = 0.0f, sumSv = 0.0f;
 							for ( int dy = -1; dy <= 1; dy++ ) {
 								const int ny = cy + dy * step;
@@ -8656,6 +8657,7 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 								for ( int dx = -1; dx <= 1; dx++ ) {
 									const int nx = cx + dx * step;
 									if ( nx < 0 || nx >= atlasW ) continue;
+									if ( texChartId[rowOff + size_t( nx )] != cid ) continue;
 									const int nk = pixToK[rowOff + size_t( nx )];
 									if ( nk < 0 ) continue;
 									const HlodVkTexelIn & n = allIn[size_t( nk )];
@@ -8888,9 +8890,10 @@ static void bakePbrAtlas( const ShellMesh & shell, const TriBvh & bvh, const std
 	if ( outFrontRej ) *outFrontRej = frontRejCount.load( std::memory_order_relaxed );
 	if ( outMatSsaaPx ) *outMatSsaaPx = matSsaaPxCount.load( std::memory_order_relaxed );
 
-	// Wave 142A + 158: Parallel 3x3 chart-aware bilateral denoise on bent normal (BA) + AO (_RMAOS.b) BEFORE dilation!
+	// Wave 142A + 158 / 304: Parallel 3x3 chart-aware bilateral denoise on CPU-baked bent normal + AO
+	// (skipped when Vulkan RT path already ran its 2-pass chart-aware A-Trous bilateral denoise).
 	qint64 denoiseMs = 0;
-	if ( evalBent ) {
+	if ( evalBent && !usedVkBent ) {
 		QElapsedTimer tDen;
 		tDen.start();
 		std::vector<quint8> dBx = *outBentX;
@@ -9129,90 +9132,25 @@ static void applyChromaPreserve( std::vector<quint32> & diffPx, float satBoost )
 // ============================================================================
 // 9. Emit Single Clean BSTriShape NIF (FO4 bs_ver=130 or FO76 bs_ver=155)
 // ============================================================================
-// Wave 123: Write an exact .pbrm v6 binary-envelope + JSON material file and round-trip validate it
-// via pbrmParse() (matching both NifSkope pbrmfile.cpp and Fusion Shaders PBRM.cpp!).
+// Wave 123 / 304: Write a canonical OpenPBR .pbrm v7 material via shared pbrmWriteV7()
 static bool writePbrmV6( const QString & outPath, const QString & texBase, const QString & texNorm,
 	const QString & texRmaos, const QString & texEmis, bool hasEmis, bool & outValid,
-	const QString & texSkyVis = QString() )
+	const QString & texSkyVis = QString(), bool alphaTested = false )
 {
-	outValid = false;
-	auto makeSlot = []( bool enabled, const QString & path, const QJsonObject & vals ) {
-		QJsonObject o;
-		o.insert( QStringLiteral( "enabled" ), enabled );
-		o.insert( QStringLiteral( "path" ), path );
-		o.insert( QStringLiteral( "values" ), vals );
-		return o;
-	};
-	QJsonObject vBase;
-	vBase.insert( QStringLiteral( "base_color_override" ), false );
-	vBase.insert( QStringLiteral( "geometry_opacity_override" ), true );
-	vBase.insert( QStringLiteral( "geometry_opacity" ), 1.0 );
-
-	const bool hasNorm = !texNorm.isEmpty();
-	const bool hasRmaos = !texRmaos.isEmpty();
-
-	QJsonObject vNorm;
-	vNorm.insert( QStringLiteral( "geometry_normal_override" ), !hasNorm );
-	vNorm.insert( QStringLiteral( "geometry_normal_strength" ), 1.0 );
-
-	QJsonObject vRmaos;
-	vRmaos.insert( QStringLiteral( "specular_roughness_override" ), !hasRmaos );
-	if ( !hasRmaos )
-		vRmaos.insert( QStringLiteral( "specular_roughness" ), 0.78 );
-	vRmaos.insert( QStringLiteral( "base_metalness_override" ), !hasRmaos );
-	if ( !hasRmaos )
-		vRmaos.insert( QStringLiteral( "base_metalness" ), 0.0 );
-	vRmaos.insert( QStringLiteral( "ambient_occlusion_override" ), !hasRmaos );
-	if ( !hasRmaos )
-		vRmaos.insert( QStringLiteral( "ambient_occlusion" ), 1.0 );
-	vRmaos.insert( QStringLiteral( "rmaos_alpha_carries" ), QStringLiteral( "Specular Weight" ) );
-	vRmaos.insert( QStringLiteral( "specular_weight_override" ), !hasRmaos );
-	if ( !hasRmaos )
-		vRmaos.insert( QStringLiteral( "specular_weight" ), 0.5 );
-
-	QJsonObject vEmis;
-	vEmis.insert( QStringLiteral( "emission_color_override" ), !hasEmis );
-	vEmis.insert( QStringLiteral( "emission_luminance" ), hasEmis ? 100.0 : 0.0 );
-	vEmis.insert( QStringLiteral( "emission_mask_override" ), true );
-	vEmis.insert( QStringLiteral( "emission_mask" ), 1.0 );
-
-	QJsonObject uv;
-	uv.insert( QStringLiteral( "primaryBaseColor" ), makeSlot( true, texBase, vBase ) );
-	uv.insert( QStringLiteral( "primaryNormal" ), makeSlot( hasNorm, hasNorm ? texNorm : QString(), vNorm ) );
-	uv.insert( QStringLiteral( "primaryRmaos" ), makeSlot( hasRmaos, hasRmaos ? texRmaos : QString(), vRmaos ) );
-	uv.insert( QStringLiteral( "primaryEmissive" ), makeSlot( hasEmis, hasEmis ? texEmis : QString(), vEmis ) );
-
-	QJsonObject root;
-	root.insert( QStringLiteral( "schema" ), QStringLiteral( "FO4.PBRM.Material" ) );
-	root.insert( QStringLiteral( "schemaVersion" ), 6 );
-	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
-	root.insert( QStringLiteral( "hlodBentNormalInNormalBA" ), hasNorm && hasRmaos );
-	if ( !texSkyVis.isEmpty() )
-		root.insert( QStringLiteral( "hlodSkyVisPath" ), texSkyVis );
-	root.insert( QStringLiteral( "primaryUv" ), uv );
-
-	const QByteArray json = QJsonDocument( root ).toJson( QJsonDocument::Compact );
-	QByteArray bytes;
-	bytes.reserve( 12 + json.size() );
-	bytes.append( "PBRM", 4 );
-	const quint32 ver = 6U;
-	const quint32 len = quint32( json.size() );
-	char hdr[8];
-	hdr[0] = char( ver & 0xFF ); hdr[1] = char( ( ver >> 8 ) & 0xFF );
-	hdr[2] = char( ( ver >> 16 ) & 0xFF ); hdr[3] = char( ( ver >> 24 ) & 0xFF );
-	hdr[4] = char( len & 0xFF ); hdr[5] = char( ( len >> 8 ) & 0xFF );
-	hdr[6] = char( ( len >> 16 ) & 0xFF ); hdr[7] = char( ( len >> 24 ) & 0xFF );
-	bytes.append( hdr, 8 );
-	bytes.append( json );
-
-	const PbrmMaterial check = pbrmParse( bytes );
-	outValid = check.ok && !check.unsupported;
-	QFileInfo fi( outPath );
-	QDir().mkpath( fi.absolutePath() );
-	QFile f( outPath );
-	if ( !f.open( QIODevice::WriteOnly ) )
-		return false;
-	return f.write( bytes ) == bytes.size();
+	PbrmV7WriteDesc desc;
+	desc.texBase = texBase;
+	desc.texNorm = texNorm;
+	desc.texRmaos = texRmaos;
+	desc.texEmis = hasEmis ? texEmis : QString();
+	desc.texSkyVis = texSkyVis;
+	desc.hlodBentNormalInNormalBA = !texNorm.isEmpty() && !texRmaos.isEmpty();
+	desc.alphaTested = alphaTested;
+	desc.alphaThreshold = 0.5f;
+	desc.overrideSpecularWeight = false;
+	desc.specularWeight = 0.5f;
+	desc.fallbackRoughness = 0.78f;
+	desc.emissionLuminance = 100.0f;
+	return pbrmWriteV7( outPath, desc, &outValid );
 }
 
 static bool writeShellNif( const QString & outPath, const ShellMesh & m,
@@ -12198,7 +12136,10 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 			const Vector3 t = ( v < combined.tang.size() ) ? combined.tang[v] : Vector3( 0.0f, 1.0f, 0.0f );
 			const Vector3 b = ( v < combined.bitan.size() ) ? combined.bitan[v] : Vector3( 1.0f, 0.0f, 0.0f );
 			lodhPackNormalOct12( n[0], n[1], n[2], lv.nrm );
-			lv.tang = lodhPackTangentRoll( n[0], n[1], n[2], t[0], t[1], t[2], b[0], b[1], b[2] );
+			// Wave 304: Pack tangent roll against the quantized normal so pole flip cannot rotate tangent by 90 deg
+			float qnx = n[0], qny = n[1], qnz = n[2];
+			lodhUnpackNormalOct12( lv.nrm, qnx, qny, qnz );
+			lv.tang = lodhPackTangentRoll( qnx, qny, qnz, t[0], t[1], t[2], b[0], b[1], b[2] );
 			const float aoV = ( v < combined.ao.size() ) ? qBound( 0.0f, combined.ao[v], 1.0f ) : 1.0f;
 			lv.ao = std::uint8_t( qBound( 0, int( std::lround( double( aoV ) * 255.0 ) ), 255 ) );
 			// Wave 158: Pack 2-bit macro surface class (0=masonry/arch, 1=wood, 2=metal, 3=rock) into pad[0]

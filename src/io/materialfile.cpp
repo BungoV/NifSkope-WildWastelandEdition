@@ -139,9 +139,10 @@ bool ShaderMaterial::readFile( QDataStream & in )
 
 	size_t numTex = (version >= 17) ? 10 : 9;
 	for ( size_t i = 0; i < numTex; i++ ) {
-		char * str;
+		char * str = nullptr;
 		in >> str;
 		textureList << QString( str );
+		delete[] str;
 	}
 
 	in >> bEnableEditorAlphaRef;
@@ -169,9 +170,10 @@ bool ShaderMaterial::readFile( QDataStream & in )
 	if ( version >= 9 )
 		in >> bCustomPorosity >> fPorosityValue;
 
-	char * rootMaterialStr;
+	char * rootMaterialStr = nullptr;
 	in >> rootMaterialStr;
 	sRootMaterialPath = QString( rootMaterialStr );
+	delete[] rootMaterialStr;
 
 	in >> bAnisoLighting >> bEmitEnabled;
 
@@ -232,9 +234,10 @@ bool EffectMaterial::readFile( QDataStream & in )
 
 	size_t numTex = ( version >= 10 ) ? ( version <= 20 ? 8 : 10 ) : 5;
 	for ( size_t i = 0; i < numTex; i++ ) {
-		char * str;
+		char * str = nullptr;
 		in >> str;
 		textureList << QString( str );
+		delete[] str;
 	}
 
 	if ( version >= 10 ) {

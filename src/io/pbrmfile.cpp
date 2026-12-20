@@ -838,3 +838,115 @@ PbrmMaterial pbrmParseFile( const QString & path )
 	}
 	return pbrmParse( f.readAll() );
 }
+
+
+bool pbrmWriteV7( const QString & outPath, const PbrmV7WriteDesc & desc, bool * outValid )
+{
+	if ( outValid ) *outValid = false;
+
+	QJsonArray textures;
+	auto addTex = [&]( const QString & path ) -> int {
+		if ( path.isEmpty() ) return -1;
+		for ( int i = 0; i < textures.size(); i++ )
+			if ( textures.at( i ).toString().compare( path, Qt::CaseInsensitive ) == 0 )
+				return i;
+		const int idx = textures.size();
+		textures.append( path );
+		return idx;
+	};
+	auto makeBind = []( int texIdx, const char * swz, bool srgb = false ) {
+		QJsonObject o;
+		o.insert( QStringLiteral( "tex" ), texIdx );
+		o.insert( QStringLiteral( "swizzle" ), QString::fromLatin1( swz ) );
+		if ( srgb )
+			o.insert( QStringLiteral( "srgb" ), true );
+		return o;
+	};
+
+	const int idxBase = addTex( desc.texBase );
+	const int idxNorm = addTex( desc.texNorm );
+	const int idxRmaos = addTex( desc.texRmaos );
+	const int idxEmis = addTex( desc.texEmis );
+
+	QJsonObject inputs;
+	if ( idxBase >= 0 )
+		inputs.insert( QStringLiteral( "base_color" ), makeBind( idxBase, "rgb", true ) );
+	else
+		inputs.insert( QStringLiteral( "base_color" ), QJsonArray{ 1.0, 1.0, 1.0 } );
+
+	if ( desc.alphaTested && idxBase >= 0 )
+		inputs.insert( QStringLiteral( "geometry_opacity" ), makeBind( idxBase, "a" ) );
+	else
+		inputs.insert( QStringLiteral( "geometry_opacity" ), 1.0 );
+
+	if ( idxNorm >= 0 )
+		inputs.insert( QStringLiteral( "geometry_normal" ), makeBind( idxNorm, "rgb" ) );
+	inputs.insert( QStringLiteral( "geometry_normal_strength" ), 1.0 );
+
+	if ( idxRmaos >= 0 ) {
+		inputs.insert( QStringLiteral( "specular_roughness" ), makeBind( idxRmaos, "r" ) );
+		inputs.insert( QStringLiteral( "base_metalness" ), makeBind( idxRmaos, "g" ) );
+		inputs.insert( QStringLiteral( "ambient_occlusion" ), makeBind( idxRmaos, "b" ) );
+		if ( desc.overrideSpecularWeight )
+			inputs.insert( QStringLiteral( "specular_weight" ), double( desc.specularWeight ) );
+		else
+			inputs.insert( QStringLiteral( "specular_weight" ), makeBind( idxRmaos, "a" ) );
+	} else {
+		inputs.insert( QStringLiteral( "specular_roughness" ), double( desc.fallbackRoughness ) );
+		inputs.insert( QStringLiteral( "base_metalness" ), 0.0 );
+		inputs.insert( QStringLiteral( "ambient_occlusion" ), 1.0 );
+		inputs.insert( QStringLiteral( "specular_weight" ), double( desc.specularWeight ) );
+	}
+
+	if ( idxEmis >= 0 ) {
+		inputs.insert( QStringLiteral( "emission_color" ), makeBind( idxEmis, "rgb", true ) );
+		inputs.insert( QStringLiteral( "emission_luminance" ), double( desc.emissionLuminance ) );
+	} else {
+		inputs.insert( QStringLiteral( "emission_luminance" ), 0.0 );
+	}
+
+	QJsonObject root;
+	root.insert( QStringLiteral( "schema" ), QStringLiteral( "FO4.PBRM.Material" ) );
+	root.insert( QStringLiteral( "schemaVersion" ), 7 );
+	root.insert( QStringLiteral( "shader" ), QStringLiteral( "Standard" ) );
+	root.insert( QStringLiteral( "hlodBentNormalInNormalBA" ), desc.hlodBentNormalInNormalBA && idxNorm >= 0 );
+	if ( !desc.texSkyVis.isEmpty() )
+		root.insert( QStringLiteral( "hlodSkyVisPath" ), desc.texSkyVis );
+	root.insert( QStringLiteral( "textures" ), textures );
+	root.insert( QStringLiteral( "inputs" ), inputs );
+	if ( desc.alphaTested ) {
+		QJsonObject comp;
+		comp.insert( QStringLiteral( "mode" ), QStringLiteral( "Alpha Test" ) );
+		comp.insert( QStringLiteral( "threshold" ), double( desc.alphaThreshold ) );
+		QJsonObject settings;
+		settings.insert( QStringLiteral( "Transparency/Composition" ), comp );
+		root.insert( QStringLiteral( "settings" ), settings );
+	}
+
+	const QByteArray json = QJsonDocument( root ).toJson( QJsonDocument::Compact );
+	QByteArray bytes;
+	bytes.reserve( 12 + json.size() );
+	bytes.append( "PBRM", 4 );
+	const quint32 ver = 7U;
+	const quint32 len = quint32( json.size() );
+	char hdr[8];
+	hdr[0] = char( ver & 0xFF ); hdr[1] = char( ( ver >> 8 ) & 0xFF );
+	hdr[2] = char( ( ver >> 16 ) & 0xFF ); hdr[3] = char( ( ver >> 24 ) & 0xFF );
+	hdr[4] = char( len & 0xFF ); hdr[5] = char( ( len >> 8 ) & 0xFF );
+	hdr[6] = char( ( len >> 16 ) & 0xFF ); hdr[7] = char( ( len >> 24 ) & 0xFF );
+	bytes.append( hdr, 8 );
+	bytes.append( json );
+
+	const PbrmMaterial check = pbrmParse( bytes );
+	const bool valid = check.ok && !check.unsupported && check.isV7;
+	if ( outValid ) *outValid = valid;
+	if ( !valid )
+		return false;
+
+	const QFileInfo fi( outPath );
+	QDir().mkpath( fi.absolutePath() );
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly ) )
+		return false;
+	return f.write( bytes ) == bytes.size();
+}

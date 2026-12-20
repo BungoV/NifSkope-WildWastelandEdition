@@ -216,26 +216,38 @@ struct LodgenAoScene
 		return float( open ) / 9.0f;
 	}
 
+	static void buildOrthonormalBasis( const Vector3 & n, Vector3 & t, Vector3 & b )
+	{
+		// Duff/Frisvad branchless ONB so downward-facing overhangs/bridges get a valid tangent hemisphere
+		const float sign = ( n[2] >= 0.0f ) ? 1.0f : -1.0f;
+		const float a = -1.0f / ( sign + n[2] );
+		const float bb = n[0] * n[1] * a;
+		t = Vector3( 1.0f + sign * n[0] * n[0] * a, sign * bb, -sign * n[0] );
+		b = Vector3( bb, sign + n[1] * n[1] * a, -n[1] );
+	}
+
 	float ambientOcclusion( const Vector3 & p, const Vector3 & n, float maxT ) const
 	{
-		// 8 fixed hemisphere directions blended toward the normal
+		// Wave 304: 8 hemisphere directions transformed into the surface's own tangent frame (TBN)
 		static const float dirs[8][3] = {
-			{ 0.7f, 0.0f, 0.7f }, { -0.7f, 0.0f, 0.7f },
-			{ 0.0f, 0.7f, 0.7f }, { 0.0f, -0.7f, 0.7f },
-			{ 0.5f, 0.5f, 0.7f }, { -0.5f, 0.5f, 0.7f },
-			{ 0.5f, -0.5f, 0.7f }, { -0.5f, -0.5f, 0.7f } };
+			{ 0.7071f, 0.0f, 0.7071f }, { -0.7071f, 0.0f, 0.7071f },
+			{ 0.0f, 0.7071f, 0.7071f }, { 0.0f, -0.7071f, 0.7071f },
+			{ 0.5f, 0.5f, 0.7071f }, { -0.5f, 0.5f, 0.7071f },
+			{ 0.5f, -0.5f, 0.7071f }, { -0.5f, -0.5f, 0.7071f } };
+		Vector3 t, b;
+		buildOrthonormalBasis( n, t, b );
 		const Vector3 o = p + n * 2.0f;
-		int hits = 0;
+		int hits = 0, cast = 0;
 		for ( const auto & dv : dirs ) {
-			Vector3 d( dv[0], dv[1], dv[2] );
-			d = d + n * 0.6f;
+			Vector3 d = t * dv[0] + b * dv[1] + n * dv[2];
 			d.normalize();
 			if ( Vector3::dotproduct( d, n ) < 0.05f )
 				continue;
+			cast++;
 			if ( rayHit( o, d, maxT ) )
 				hits++;
 		}
-		return 1.0f - 0.85f * float( hits ) / 8.0f;
+		return cast > 0 ? ( 1.0f - 0.85f * float( hits ) / float( cast ) ) : 1.0f;
 	}
 
 	// THE FACE CASTER bungo on the Boston oblique: "isn't the vertex AO kind of strong and placed not in the
@@ -359,18 +371,17 @@ struct LodgenAoScene
 		bool fixedSum = false ) const
 	{
 		static const float dirs[8][3] = {
-			{ 0.7f, 0.0f, 0.7f }, { -0.7f, 0.0f, 0.7f },
-			{ 0.0f, 0.7f, 0.7f }, { 0.0f, -0.7f, 0.7f },
-			{ 0.5f, 0.5f, 0.7f }, { -0.5f, 0.5f, 0.7f },
-			{ 0.5f, -0.5f, 0.7f }, { -0.5f, -0.5f, 0.7f } };
+			{ 0.7071f, 0.0f, 0.7071f }, { -0.7071f, 0.0f, 0.7071f },
+			{ 0.0f, 0.7071f, 0.7071f }, { 0.0f, -0.7071f, 0.7071f },
+			{ 0.5f, 0.5f, 0.7071f }, { -0.5f, 0.5f, 0.7071f },
+			{ 0.5f, -0.5f, 0.7071f }, { -0.5f, -0.5f, 0.7071f } };
+		Vector3 t, b;
+		buildOrthonormalBasis( n, t, b );
 		const Vector3 o = p + n * 2.0f;
 		int hits = 0, cast = 0, back = 0;
 		for ( const auto & dv : dirs ) {
-			Vector3 d( dv[0], dv[1], dv[2] );
-			d = d + n * 0.6f;
+			Vector3 d = t * dv[0] + b * dv[1] + n * dv[2];
 			if ( fixedSum ) {
-				// the length summed y, x, z in a fixed order, as the serial cast compiled it;
-				// left to the compiler, an inlining can pick x, y, z and flip ties at the ULP
 				const float m = std::sqrt( std::fma( d[2], d[2], std::fma( d[0], d[0], d[1] * d[1] ) ) );
 				if ( m > 0.0f )
 					d /= m;
@@ -389,7 +400,7 @@ struct LodgenAoScene
 		}
 		if ( buried )
 			*buried = cast > 0 && back == cast;
-		return 1.0f - 0.85f * float( hits ) / 8.0f;
+		return cast > 0 ? ( 1.0f - 0.85f * float( hits ) / float( cast ) ) : 1.0f;
 	}
 
 	//! THE HORIZON-AWARE SKY LAW.
