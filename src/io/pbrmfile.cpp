@@ -407,6 +407,14 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 				break;
 			}
 		}
+		if ( rmaosIdx < 0 ) {
+			for ( const V7Bind & b : { roughBind, metalBind, aoBind, specWeightBind } ) {
+				if ( b.valid() ) {
+					rmaosIdx = b.tex;
+					break;
+				}
+			}
+		}
 		if ( rmaosIdx >= 0 )
 			m.rmaos = m.v7Textures[rmaosIdx];
 		auto legacySlot = [&]( int ti ) -> int {
@@ -435,6 +443,7 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 			pbrmColor( inputs, "specular_color", m.specularTint );
 		}
 		if ( specIorBind.valid() ) {
+			if ( !m.specularColor.enabled ) m.specularColor = m.v7Textures[specIorBind.tex];
 			m.overrideSpecularIor = false;
 			f |= PbrmMaterial::SpecularIorTexture;
 		} else {
@@ -495,6 +504,8 @@ PbrmMaterial pbrmParse( const QByteArray & bytes )
 			m.subsurfaceWeight = 1.0f;
 			f |= PbrmMaterial::SubsurfaceTexture;
 		} else {
+			if ( sssColorBind.valid() && !m.subsurface.enabled )
+				m.subsurface = m.v7Textures[sssColorBind.tex];
 			m.overrideSubsurfaceWeight = true;
 			m.subsurfaceWeight = qBound( 0.0f, pbrmNumber( inputs, "subsurface_weight", 0.0f ), 1.0f );
 		}

@@ -53,6 +53,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodifile.h"
 #include "features/far-lod/lodinative.h"	// lane FAR3: farobjcensus
 #include "features/far-lod/lodofile.h"
+#include "features/far-lod/lodoccluder.h"
 #include "features/far-lod/lodpbake.h"
 #include "features/far-lod/lodpplace.h"
 #include "features/far-lod/lodbfile.h"
@@ -9789,6 +9790,14 @@ int nifskopeCliMain( const QStringList & args )
 		const int rc = cmdArchLockProbe( file, lgDataRoot, lgProbe );
 		out().flush();
 		err().flush();
+		return rc;
+	}
+
+	if ( cmd == QLatin1String( "occluder-selftest" ) ) {
+		QString log;
+		const int rc = lodOccluderRunSelfTest( log );
+		out() << log;
+		out().flush();
 		return rc;
 	}
 

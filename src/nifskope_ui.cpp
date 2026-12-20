@@ -1968,10 +1968,37 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 	const PbrmMaterial & m = s.m;
 	const quint32 f = m.features;
 	std::unique_ptr<DDSTexture16> base, rm, sp, tint, em, sss;
-	auto need = [&]( const PbrmMaterial::Slot & slot, std::unique_ptr<DDSTexture16> & t ) {
-		t = wwPbrmLoadTexture( nif, looseRoot, slot.lookupPath, why );
-		return bool( t );
+	std::unique_ptr<DDSTexture16> v7Tex[PbrmMaterial::kV7MaxTextures];
+	bool v7Single[PbrmMaterial::kV7MaxTextures] = {};
+	auto v7Route = []( quint32 word, int byteIdx ) -> quint8 {
+		return quint8( ( word >> ( byteIdx * 8 ) ) & 0xFFu );
 	};
+	auto v7TexIdx = []( quint8 r ) -> int {
+		if ( r == PbrmMaterial::kV7RouteNone ) return -1;
+		const int ti = int( r & 0x0Fu );
+		return ( ti >= 0 && ti < PbrmMaterial::kV7MaxTextures ) ? ti : -1;
+	};
+	auto v7Mode = []( quint8 r ) -> int { return int( ( r >> 4 ) & 0x0Fu ); };
+
+	const quint8 rBaseColor  = m.isV7 ? v7Route( m.v7Routing0[1], 0 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rOpacity    = m.isV7 ? v7Route( m.v7Routing0[1], 1 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rRough      = m.isV7 ? v7Route( m.v7Routing0[2], 0 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rMetal      = m.isV7 ? v7Route( m.v7Routing0[2], 1 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rAo         = m.isV7 ? v7Route( m.v7Routing0[2], 2 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rSpecWeight = m.isV7 ? v7Route( m.v7Routing0[2], 3 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rEmisColor  = m.isV7 ? v7Route( m.v7Routing0[3], 0 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rEmisMask   = m.isV7 ? v7Route( m.v7Routing0[3], 1 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rSssColor   = m.isV7 ? v7Route( m.v7Routing0[3], 2 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rSssWeight  = m.isV7 ? v7Route( m.v7Routing0[3], 3 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rSpecColor  = m.isV7 ? v7Route( m.v7Routing1[0], 0 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rSpecIor    = m.isV7 ? v7Route( m.v7Routing1[0], 1 ) : PbrmMaterial::kV7RouteNone;
+	const quint8 rTint[4]    = {
+		m.isV7 ? v7Route( m.v7Routing1[1], 0 ) : PbrmMaterial::kV7RouteNone,
+		m.isV7 ? v7Route( m.v7Routing1[1], 1 ) : PbrmMaterial::kV7RouteNone,
+		m.isV7 ? v7Route( m.v7Routing1[1], 2 ) : PbrmMaterial::kV7RouteNone,
+		m.isV7 ? v7Route( m.v7Routing1[1], 3 ) : PbrmMaterial::kV7RouteNone
+	};
+
 	const bool rmSampled = ( f & ( PbrmMaterial::RmaosRoughness | PbrmMaterial::RmaosMetallic
 		| PbrmMaterial::RmaosAo | PbrmMaterial::RmaosSpecularWeight ) ) != 0;
 	const bool spSampled = ( f & ( PbrmMaterial::SpecularColorTexture | PbrmMaterial::SpecularIorTexture ) ) != 0;
@@ -1979,24 +2006,59 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 	for ( int c = 0; c < 4; c++ )
 		tintTex = tintTex || ( m.tintEnabled && m.tintUseTexture[c] );
 	const bool emOn = m.emissive.enabled && m.emissiveIntensity > 0.0f;
-	if ( ( f & PbrmMaterial::BaseColorTexture ) && !need( m.baseColor, base ) )
-		return false;
-	if ( rmSampled && !need( m.rmaos, rm ) )
-		return false;
-	if ( spSampled && !need( m.specularColor, sp ) )
-		return false;
-	if ( tintTex && !need( m.tintMask, tint ) )
-		return false;
-	if ( emOn && ( f & PbrmMaterial::EmissiveTexture ) && !need( m.emissive, em ) )
-		return false;
 	const bool sssWanted = m.subsurface.enabled && m.subsurface.pathValid;
 	bool sssSingle = false;
-	if ( ( f & PbrmMaterial::SubsurfaceTexture ) || sssWanted ) {
-		sss = wwPbrmLoadTexture( nif, looseRoot, m.subsurface.lookupPath, why, &sssSingle );
-		if ( !sss && ( f & PbrmMaterial::SubsurfaceTexture ) )
+
+	if ( m.isV7 ) {
+		// Load only the deduplicated v7 textures referenced by active routes (honors canonical routing table)
+		auto ensureV7 = [&]( quint8 r, bool required ) -> bool {
+			const int ti = v7TexIdx( r );
+			if ( ti < 0 ) return true;
+			if ( v7Tex[ti] ) return true;
+			if ( !m.v7Textures[ti].pathValid ) return !required;
+			v7Tex[ti] = wwPbrmLoadTexture( nif, looseRoot, m.v7Textures[ti].lookupPath, why, &v7Single[ti] );
+			return bool( v7Tex[ti] ) || !required;
+		};
+		if ( !ensureV7( rBaseColor, true ) || !ensureV7( rOpacity, true ) ) return false;
+		if ( !ensureV7( rRough, true ) || !ensureV7( rMetal, true ) || !ensureV7( rAo, true ) || !ensureV7( rSpecWeight, true ) ) return false;
+		if ( !ensureV7( rSpecColor, true ) || !ensureV7( rSpecIor, true ) ) return false;
+		for ( int c = 0; c < 4; c++ )
+			if ( m.tintEnabled && !ensureV7( rTint[c], true ) ) return false;
+		if ( m.emissiveIntensity > 0.0f && ( !ensureV7( rEmisColor, true ) || !ensureV7( rEmisMask, true ) ) ) return false;
+		if ( !ensureV7( rSssWeight, ( f & PbrmMaterial::SubsurfaceTexture ) != 0 ) ) return false;
+		ensureV7( rSssColor, false );
+		const int sssTi = v7TexIdx( rSssWeight ) >= 0 ? v7TexIdx( rSssWeight ) : v7TexIdx( rSssColor );
+		if ( sssTi >= 0 ) sssSingle = v7Single[sssTi];
+	} else {
+		auto need = [&]( const PbrmMaterial::Slot & slot, std::unique_ptr<DDSTexture16> & t ) {
+			if ( !slot.pathValid || slot.lookupPath.isEmpty() ) {
+				why = QStringLiteral( "missing texture path" );
+				return false;
+			}
+			t = wwPbrmLoadTexture( nif, looseRoot, slot.lookupPath, why );
+			return bool( t );
+		};
+		if ( ( f & PbrmMaterial::BaseColorTexture ) && !need( m.baseColor, base ) )
 			return false;
+		if ( rmSampled && !need( m.rmaos, rm ) )
+			return false;
+		if ( spSampled && !need( m.specularColor, sp ) )
+			return false;
+		if ( tintTex && m.tintMask.pathValid && !need( m.tintMask, tint ) )
+			return false;
+		if ( emOn && ( f & PbrmMaterial::EmissiveTexture ) && !need( m.emissive, em ) )
+			return false;
+		if ( ( ( f & PbrmMaterial::SubsurfaceTexture ) || sssWanted ) && m.subsurface.pathValid ) {
+			sss = wwPbrmLoadTexture( nif, looseRoot, m.subsurface.lookupPath, why, &sssSingle );
+			if ( !sss && ( f & PbrmMaterial::SubsurfaceTexture ) )
+				return false;
+		}
 	}
 
+	auto v7Ptr = [&]( quint8 r ) -> const DDSTexture16 * {
+		const int ti = v7TexIdx( r );
+		return ( ti >= 0 ) ? v7Tex[ti].get() : nullptr;
+	};
 	// a grid: the map's own, halved until neither side exceeds 2048; 4 x 4 for a constant
 	struct Grid { int w = 4, h = 4; };
 	auto gridOf = []( std::initializer_list<const DDSTexture16 *> ts ) {
@@ -2022,8 +2084,33 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 			mm += 1.0f;
 		return mm;
 	};
+	auto atPtr = [&]( const DDSTexture16 * t, float u, float v, int w ) {
+		return t ? t->getPixelT( u, v, mipOf( t, w ) ) : FloatVector4( 0.0f, 0.0f, 0.0f, 0.0f );
+	};
 	auto at = [&]( const std::unique_ptr<DDSTexture16> & t, float u, float v, int w ) {
-		return t ? t->getPixelT( u, v, mipOf( t.get(), w ) ) : FloatVector4( 0.0f, 0.0f, 0.0f, 0.0f );
+		return atPtr( t.get(), u, v, w );
+	};
+	auto sampleV7Scalar = [&]( quint8 r, float u, float v, int w, float fallback ) -> float {
+		const DDSTexture16 * t = v7Ptr( r );
+		if ( !t ) return fallback;
+		const FloatVector4 p = atPtr( t, u, v, w );
+		const int ch = v7Mode( r ) & 3;
+		return p[ch];
+	};
+	auto sampleV7Rgb = [&]( quint8 r, float u, float v, int w, bool toLinear, float outRgb[3] ) -> bool {
+		const DDSTexture16 * t = v7Ptr( r );
+		if ( !t ) return false;
+		const FloatVector4 p = atPtr( t, u, v, w );
+		const int mode = v7Mode( r );
+		if ( mode >= 1 && mode <= 4 ) {
+			const float g = p[mode - 1];
+			const float gl = toLinear ? wwSrgbToLinear( g ) : g;
+			outRgb[0] = outRgb[1] = outRgb[2] = gl;
+		} else {
+			for ( int k = 0; k < 3; k++ )
+				outRgb[k] = toLinear ? wwSrgbToLinear( p[k] ) : p[k];
+		}
+		return true;
 	};
 	auto write = [&]( const QImage & img, const QString & suffix, QString & name,
 			const std::function<QImage( int, int )> & level = std::function<QImage( int, int )>() ) {
@@ -2038,7 +2125,9 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 
 	// slot 0: the colour, tinted -- every mip level evaluated on the maps' own mip of that size
 	{
-		const Grid g = gridOf( { base.get(), tint.get() } );
+		const Grid g = m.isV7
+			? gridOf( { v7Ptr( rBaseColor ), v7Ptr( rOpacity ), v7Ptr( rTint[0] ), v7Ptr( rTint[1] ), v7Ptr( rTint[2] ), v7Ptr( rTint[3] ) } )
+			: gridOf( { base.get(), tint.get() } );
 		auto colourAt = [&]( int gw, int gh ) {
 		QImage img( gw, gh, QImage::Format_ARGB32 );
 		for ( int y = 0; y < gh; y++ ) {
@@ -2047,7 +2136,17 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 				const float u = ( float( x ) + 0.5f ) / float( gw ), v = ( float( y ) + 0.5f ) / float( gh );
 				float rgb[3] = { m.baseColorRGB[0], m.baseColorRGB[1], m.baseColorRGB[2] };
 				float a = m.opacity;
-				if ( base ) {
+				if ( m.isV7 ) {
+					float c3[3];
+					if ( sampleV7Rgb( rBaseColor, u, v, gw, true, c3 ) ) {
+						for ( int k = 0; k < 3; k++ )
+							rgb[k] = c3[k] * m.baseColorTint[k] * m.baseWeight;
+					} else {
+						for ( int k = 0; k < 3; k++ )
+							rgb[k] *= m.baseColorTint[k] * m.baseWeight;
+					}
+					a = sampleV7Scalar( rOpacity, u, v, gw, m.opacity );
+				} else if ( base ) {
 					const FloatVector4 c = at( base, u, v, gw );
 					for ( int k = 0; k < 3; k++ )
 						rgb[k] *= wwSrgbToLinear( c[k] );
@@ -2055,10 +2154,14 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 						a = c[3];
 				}
 				if ( m.tintEnabled ) {
-					const FloatVector4 tv = at( tint, u, v, gw );
+					const FloatVector4 tv = m.isV7 ? FloatVector4( 0.0f, 0.0f, 0.0f, 0.0f ) : at( tint, u, v, gw );
 					float k4[4];
-					for ( int c = 0; c < 4; c++ )
-						k4[c] = ( m.tintUseTexture[c] && tint ) ? tv[c] : m.tintMaskConst[c];
+					for ( int c = 0; c < 4; c++ ) {
+						if ( m.isV7 )
+							k4[c] = m.tintUseTexture[c] ? sampleV7Scalar( rTint[c], u, v, gw, m.tintMaskConst[c] ) : m.tintMaskConst[c];
+						else
+							k4[c] = ( m.tintUseTexture[c] && tint ) ? tv[c] : m.tintMaskConst[c];
+					}
 					float sum = k4[0] + k4[1] + k4[2] + k4[3];
 					if ( m.tintOverlap == 0 && sum > 1.0f ) {
 						for ( float & k : k4 )
@@ -2090,33 +2193,44 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 	{
 		// lane IMPOSTORSSS2: WW_IMPOSTOR_SSS_PLANT=noweight drops the weight (gates only)
 		const float sssW = wwEnvStr( "WW_IMPOSTOR_SSS_PLANT" ) == QLatin1String( "noweight" ) ? 1.0f : m.subsurfaceWeight;
-		const Grid g = gridOf( { rm.get(), sss.get() } );
+		const Grid g = m.isV7
+			? gridOf( { v7Ptr( rRough ), v7Ptr( rMetal ), v7Ptr( rAo ), v7Ptr( rSssWeight ) } )
+			: gridOf( { rm.get(), sss.get() } );
 		QImage img( g.w, g.h, QImage::Format_ARGB32 );
 		for ( int y = 0; y < g.h; y++ ) {
 			QRgb * d = reinterpret_cast<QRgb *>( img.scanLine( y ) );
 			for ( int x = 0; x < g.w; x++ ) {
 				const float u = ( float( x ) + 0.5f ) / float( g.w ), v = ( float( y ) + 0.5f ) / float( g.h );
-				const FloatVector4 r = at( rm, u, v, g.w );
-				const float sv = sss ? qBound( 0.0f, at( sss, u, v, g.w )[0] * sssW, 1.0f ) : 0.0f;
-				d[x] = qRgba( wwByte( ( f & PbrmMaterial::RmaosRoughness ) ? r[0] : m.roughness ),
-					wwByte( ( f & PbrmMaterial::RmaosMetallic ) ? r[1] : m.metallic ),
-					wwByte( ( f & PbrmMaterial::RmaosAo ) ? r[2] : m.ao ),
-					wwByte( sv ) );
+				if ( m.isV7 ) {
+					const float rv = sampleV7Scalar( rRough, u, v, g.w, m.roughness );
+					const float mv = sampleV7Scalar( rMetal, u, v, g.w, m.metallic );
+					const float av = sampleV7Scalar( rAo, u, v, g.w, m.ao );
+					const float sv = v7Ptr( rSssWeight ) ? qBound( 0.0f, sampleV7Scalar( rSssWeight, u, v, g.w, 0.0f ) * sssW, 1.0f ) : 0.0f;
+					d[x] = qRgba( wwByte( rv ), wwByte( mv ), wwByte( av ), wwByte( sv ) );
+				} else {
+					const FloatVector4 r = at( rm, u, v, g.w );
+					const float sv = sss ? qBound( 0.0f, at( sss, u, v, g.w )[0] * sssW, 1.0f ) : 0.0f;
+					d[x] = qRgba( wwByte( ( f & PbrmMaterial::RmaosRoughness ) ? r[0] : m.roughness ),
+						wwByte( ( f & PbrmMaterial::RmaosMetallic ) ? r[1] : m.metallic ),
+						wwByte( ( f & PbrmMaterial::RmaosAo ) ? r[2] : m.ao ),
+						wwByte( sv ) );
+				}
 			}
 		}
 		if ( !write( img, QStringLiteral( "rmaos" ), s.rmaos ) )
 			return false;
 	}
 	// layout v3 channel-14 raw _SSS map (RGB colour + A mask, or R mask when useBaseColor / single-channel)
-	if ( sssWanted && sss ) {
-		const Grid g = gridOf( { sss.get() } );
+	const DDSTexture16 * sssRawTex = m.isV7 ? ( v7Ptr( rSssWeight ) ? v7Ptr( rSssWeight ) : v7Ptr( rSssColor ) ) : sss.get();
+	if ( sssWanted && sssRawTex ) {
+		const Grid g = gridOf( { sssRawTex } );
 		QImage img( g.w, g.h, QImage::Format_ARGB32 );
 		for ( int y = 0; y < g.h; y++ ) {
 			QRgb * d = reinterpret_cast<QRgb *>( img.scanLine( y ) );
 			const float v = ( float( y ) + 0.5f ) / float( g.h );
 			for ( int x = 0; x < g.w; x++ ) {
 				const float u = ( float( x ) + 0.5f ) / float( g.w );
-				const FloatVector4 p = at( sss, u, v, g.w );
+				const FloatVector4 p = atPtr( sssRawTex, u, v, g.w );
 				d[x] = qRgba( wwByte( p[0] ), wwByte( p[1] ), wwByte( p[2] ), wwByte( p[3] ) );
 			}
 		}
@@ -2127,33 +2241,45 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 	}
 	// the specular: sqrt(F0') and the weight.
 	{
-		const bool wMap = ( f & PbrmMaterial::RmaosSpecularWeight ) && rm;
+		const bool wMap = m.isV7 ? ( v7Ptr( rSpecWeight ) != nullptr ) : ( ( f & PbrmMaterial::RmaosSpecularWeight ) && rm );
 		const float tintC[3] = { wwSrgbToLinear( m.specularTint[0] ), wwSrgbToLinear( m.specularTint[1] ),
 			wwSrgbToLinear( m.specularTint[2] ) };
 		const float f0c = std::min( pbrmIorF0( m.specularIor ), 1.0f );
-		s.specDefault = !spSampled && !wMap && m.specularWeight >= 1.0f
+		const bool anySpecTex = m.isV7 ? ( v7Ptr( rSpecColor ) != nullptr || v7Ptr( rSpecIor ) != nullptr ) : spSampled;
+		s.specDefault = !anySpecTex && !wMap && m.specularWeight >= 1.0f
 			&& tintC[0] >= 1.0f && tintC[1] >= 1.0f && tintC[2] >= 1.0f && std::fabs( f0c - 0.04f ) < 1.0e-4f;
 		if ( s.specDefault ) {
 			s.spec = QStringLiteral( "#ff333333" );    // sqrt(0.04) = 0.2 -> 51
 			s.weight = QStringLiteral( "#ffffffff" );
 		} else {
-			const Grid g = gridOf( { wMap ? rm.get() : nullptr, sp.get() } );
+			const Grid g = m.isV7
+				? gridOf( { v7Ptr( rSpecWeight ), v7Ptr( rSpecColor ), v7Ptr( rSpecIor ) } )
+				: gridOf( { wMap ? rm.get() : nullptr, sp.get() } );
 			QImage img( g.w, g.h, QImage::Format_ARGB32 ), wimg( g.w, g.h, QImage::Format_ARGB32 );
 			for ( int y = 0; y < g.h; y++ ) {
 				QRgb * d = reinterpret_cast<QRgb *>( img.scanLine( y ) );
 				QRgb * dw = reinterpret_cast<QRgb *>( wimg.scanLine( y ) );
 				for ( int x = 0; x < g.w; x++ ) {
 					const float u = ( float( x ) + 0.5f ) / float( g.w ), v = ( float( y ) + 0.5f ) / float( g.h );
-					const FloatVector4 r = at( rm, u, v, g.w ), sv = at( sp, u, v, g.w );
-					float w = wMap ? r[3] : m.specularWeight;
+					float w = m.isV7 ? sampleV7Scalar( rSpecWeight, u, v, g.w, m.specularWeight )
+						: ( wMap ? at( rm, u, v, g.w )[3] : m.specularWeight );
 					w = qBound( 0.0f, w, 1.0f );
 					float lvl = f0c;
-					if ( ( f & PbrmMaterial::SpecularIorTexture ) && sp )
-						lvl = std::min( pbrmIorF0( sv[3] * m.specularIorMax ), 1.0f );
 					float t3[3] = { tintC[0], tintC[1], tintC[2] };
-					if ( ( f & PbrmMaterial::SpecularColorTexture ) && sp )
-						for ( int k = 0; k < 3; k++ )
-							t3[k] = wwSrgbToLinear( sv[k] );
+					if ( m.isV7 ) {
+						if ( v7Ptr( rSpecIor ) )
+							lvl = std::min( pbrmIorF0( sampleV7Scalar( rSpecIor, u, v, g.w, m.specularIor / m.specularIorMax ) * m.specularIorMax ), 1.0f );
+						float sc3[3];
+						if ( sampleV7Rgb( rSpecColor, u, v, g.w, true, sc3 ) )
+							for ( int k = 0; k < 3; k++ ) t3[k] = sc3[k];
+					} else if ( sp ) {
+						const FloatVector4 sv = at( sp, u, v, g.w );
+						if ( f & PbrmMaterial::SpecularIorTexture )
+							lvl = std::min( pbrmIorF0( sv[3] * m.specularIorMax ), 1.0f );
+						if ( f & PbrmMaterial::SpecularColorTexture )
+							for ( int k = 0; k < 3; k++ )
+								t3[k] = wwSrgbToLinear( sv[k] );
+					}
 					int o[3];
 					for ( int k = 0; k < 3; k++ )
 						o[k] = wwByte( std::sqrt( qBound( 0.0f, w * t3[k] * lvl, 1.0f ) ) );
@@ -2166,21 +2292,34 @@ bool wwPbrmCardSources( const NifModel * nif, const QString & looseRoot, const Q
 		}
 	}
 	// slot 2: the emissive, or black
-	if ( !emOn ) {
+	const bool emActive = m.isV7 ? ( m.emissiveIntensity > 0.0f ) : emOn;
+	if ( !emActive ) {
 		s.emissive.clear();
 		s.emissiveScale = 0.0f;
 	} else {
-		const Grid g = gridOf( { em.get() } );
+		const Grid g = m.isV7 ? gridOf( { v7Ptr( rEmisColor ), v7Ptr( rEmisMask ) } ) : gridOf( { em.get() } );
 		QImage img( g.w, g.h, QImage::Format_ARGB32 );
 		for ( int y = 0; y < g.h; y++ ) {
 			QRgb * d = reinterpret_cast<QRgb *>( img.scanLine( y ) );
 			for ( int x = 0; x < g.w; x++ ) {
-				const FloatVector4 e = at( em, ( float( x ) + 0.5f ) / float( g.w ), ( float( y ) + 0.5f ) / float( g.h ), g.w );
-				const bool mapColour = em && !m.overrideEmissiveColor, mapMask = em && !m.overrideEmissiveMask;
-				const float mask = mapMask ? e[3] : m.emissiveMask;
+				const float u = ( float( x ) + 0.5f ) / float( g.w ), v = ( float( y ) + 0.5f ) / float( g.h );
+				float ec[3] = { wwSrgbToLinear( m.emissiveRGB[0] ), wwSrgbToLinear( m.emissiveRGB[1] ), wwSrgbToLinear( m.emissiveRGB[2] ) };
+				float mask = m.emissiveMask;
+				if ( m.isV7 ) {
+					float c3[3];
+					if ( sampleV7Rgb( rEmisColor, u, v, g.w, true, c3 ) )
+						for ( int k = 0; k < 3; k++ ) ec[k] = c3[k];
+					mask = sampleV7Scalar( rEmisMask, u, v, g.w, m.emissiveMask );
+				} else if ( em ) {
+					const FloatVector4 e = at( em, u, v, g.w );
+					if ( !m.overrideEmissiveColor )
+						for ( int k = 0; k < 3; k++ ) ec[k] = wwSrgbToLinear( e[k] );
+					if ( !m.overrideEmissiveMask )
+						mask = e[3];
+				}
 				int o[3];
 				for ( int k = 0; k < 3; k++ )
-					o[k] = wwByte( wwLinearToSrgb( wwSrgbToLinear( mapColour ? e[k] : m.emissiveRGB[k] ) * mask ) );
+					o[k] = wwByte( wwLinearToSrgb( ec[k] * mask ) );
 				d[x] = qRgba( o[0], o[1], o[2], 255 );
 			}
 		}
