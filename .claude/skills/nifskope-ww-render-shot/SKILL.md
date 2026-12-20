@@ -766,3 +766,31 @@ every popup, tool window, tooltip and `QMenu` the run shows. Until 55d5d3d4,
 mapped OPAQUE while the main window's line read `opacity=0.00`. The check counts
 `opacity != 0.00` over every `visible=1` record, and `onprimary=1` over all records. After
 the fix: 7 visible records, 0 opaque, 0 on the primary.
+
+## A perspective shot from a CHOSEN EYE (lane HRING1, 2026-12-20)
+
+The pin takes a look-at point and an eye DISTANCE, not an eye position. To photograph from a
+place (a map edge, a hilltop), compute the look-at from the eye, then check it against the pin log.
+
+* **Which way each view looks**, measured on the Commonwealth `.lodl`: `WW_RENDER_VIEW` 3 = Left
+  looks west (-x), 4 = Right looks east (+x), 5 = Front looks south (-y), 6 = Back looks north
+  (+y); 1 = Top, 2 = Bottom, 0 = default. Rotations: `GLView::viewRotations` (`src/glview.cpp`
+  ~269); the enum is `ViewState` (`src/glview.h` ~464).
+* **`WW_RENDER_PITCH=p`** does `Rot[0] -= p`. Positive tilts UP, negative tilts DOWN
+  (`-3` on Front logs `rot=-87,0,180`).
+* **Eye arithmetic.** For eye E, horizontal view direction h, pitch p in degrees (negative =
+  down) and eye distance D: `CENTER = E + D * (h * cos p, sin p)`, `WW_RENDER_DIST = D`. Example:
+  eye (-34816, -145408, 12288) on Front, pitch -3, D 40000 gives
+  `WW_RENDER_CENTER=-34816,-185353,10195`.
+* **Check it**: the `grab` line of `release/ww_camera_pin.log` prints `lookat=`, `eye=` (the
+  distance), `rot=`, `vp=` and `upp=`. Recompute E from them before captioning a picture with
+  "seen from X".
+* **Measure the eye's place before you caption it.** HRING1's first two "inside" frames had eyes
+  outside the playable map (WRLD MNAM). Read the ground height under E and whether E is inside
+  the map from the data (`ww-lodl-offline-census`), and caption the frame with the real eye.
+* **The docked viewport is narrow.** `WW_RENDER_SIZE=3400x1059` gave a 488 x 937 viewport on the
+  06:06 build of 2026-12-20 (387 x 855 from 1600x959). At a vertical fov of 50 that is about 25
+  degrees across, so aim within about 12 degrees of the subject.
+* **Exit 0xC0000374 after the PNG is written** (rc -1073740940) happens on EVERY headless run of
+  that build: on a 338 KB NIF as well as on the whole-worldspace `.lodl`, and on the 01:56 rung
+  exe too. The picture is fine. Read the PNG, and do not blame the crash on the subject.

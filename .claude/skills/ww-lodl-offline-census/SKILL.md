@@ -148,3 +148,33 @@ population beside every count (a count that cannot be checked against its own
 total is not reportable — lane WATER1 printed 73,728 land cells in a 36,864-cell
 worldspace by summing a bit VALUE), and the discriminator measured before
 anything is segmented on it.
+
+## World edges, the playable map, and what the eye can reach (lane HRING1, 2026-12-20)
+
+* **The ESM reader path above is stale**: `scratchpad/mountains_20260907/fo4esm.py` is gone. The
+  tracked field walker is `tools/cellexport/esm_cells.py` (`_fields`, `_cstr`).
+  `notes/autorun1219/fold/wrld.py` (local) uses it to read the Commonwealth WRLD and to list the
+  cells with a LAND record. It takes about 20 s.
+* **The Commonwealth WRLD, measured**:
+  * MNAM is 16 bytes: usable dimensions 0 x 0 (unused), NW cell (-33, 25), SE cell (28, -36).
+    So the playable map is cells x -33..28 and y -36..25.
+  * DNAM: default land 0, default water 450.
+  * NAM0/NAM9: +-393,216 u, which is the whole 192-cell `.lodl`.
+  * **All 36,864 cells carry a LAND record.** So a flat value in the outer rings (-352 u in rings
+    0-16 on all four sides) is authored, not a default fill. Check this before calling anything
+    a default.
+* **The `.lodl` per-cell table** sits at `oCell`, 16 bytes a cell, `<3f2H`: low, high, water
+  height, water type, flags. The low and high must bracket their own cell's samples; that check is
+  a cheap control on any scatter.
+* **Take vantages from MNAM, never from the `.lodi` placements.** The placement box is about
+  74 x 86 cells and reaches into the border mountains. A "seen from the ground" result taken from
+  placements was wrong in both directions, and had to be withdrawn (item 8, 14e5badf ->
+  dc6b49e4).
+* **The line-of-sight march** (`notes/autorun1219/fold/edgevis2.py`, local):
+  * the surface is max(height, water), stepped at 512 u over 720 azimuths;
+  * a sample is visible when its angle from the eye is >= every angle before it on the ray.
+  * Two known-answer controls run FIRST: a flat plane must show every sample (8,060 of 8,060),
+    and a ring wall above the eye must hide everything beyond it (0 of 6,439). Without them a
+    visibility count means nothing.
+  * "Seen" is line of sight only. FO4CS draws its terrain at every distance, so fog (weather) is
+    the only limit, and the march does not know it. Say so beside every count.
