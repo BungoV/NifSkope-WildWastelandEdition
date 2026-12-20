@@ -58,6 +58,9 @@ constexpr int H_RESERVED_CE = 0xCE, H_CARDCOUNT = 0xD0, H_RESERVED_D4 = 0xD4;
 constexpr int H_COLOURCOUNT = 0xD4, H_OFF_COLOURS = 0xD8, H_RESERVED_E0 = 0xE0;
 //! v8 (lane LODP1): the chart stream's offset takes 0xE0..0xE7; the pad is now 0xE8..0xFF.
 constexpr int H_OFF_CHARTS = 0xE0, H_RESERVED_E8 = 0xE8;
+//! v9 (Wave 101): the per-base error table offset takes 0xE8..0xEF; the pad is now 0xF0..0xFF (16 B).
+constexpr int H_OFF_BASE_ERRORS = 0xE8, H_RESERVED_F0 = 0xF0;
+static_assert( H_RESERVED_F0 + 16 == int( LODO_HEADER_BYTES ), "LodoHeader stays strictly 256 bytes" );
 
 template <typename T> void putLE( QByteArray & b, int off, T v )
 {
@@ -1426,7 +1429,7 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 					float rel = 0.0f;
 					const size_t n = meshopt_simplifyWithAttributes( dst.data(), gTris.data(), gTris.size(),
 						wpos.data(), wv.size(), sizeof( float ) * 3, nullptr, 0, nullptr, 0,
-						lockv.data(), target, 1.0f, 0, &rel );
+						lockv.data(), target, 1.0f, meshopt_SimplifyLockBorder, &rel );
 					if ( n < 3 || n >= gTris.size() ) {
 						refNoCut++;
 						continue;
@@ -1763,6 +1766,16 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 	if ( !lib.chartStream.empty() && lib.chartStream.size() != lib.clusters.size() * LODO_CHART_STRIDE )
 		return fail( QString( "the v8 chart stream has %1 bytes for %2 clusters; it is %3 a cluster" )
 			.arg( lib.chartStream.size() ).arg( lib.clusters.size() ).arg( LODO_CHART_STRIDE ) );
+	if ( !lib.baseErrors.empty() && lib.baseErrors.size() != lib.bases.size() )
+		return fail( QString( "the v9 baseErrors table has %1 rows for %2 bases; it is PARALLEL, one row a base" )
+			.arg( lib.baseErrors.size() ).arg( lib.bases.size() ) );
+	for ( size_t bi = 0; bi < lib.baseErrors.size(); bi++ ) {
+		for ( int k = 0; k < 3; k++ ) {
+			const float e = lib.baseErrors[bi].err[k];
+			if ( !std::isfinite( e ) || e < 0.0f || e > 1e6f )
+				return fail( QString( "baseErrors[%1].err[%2] = %3 is out of [0, 1e6]" ).arg( bi ).arg( k ).arg( double( e ) ) );
+		}
+	}
 	if ( !lib.colours.empty() && lib.colours.size() != lib.vertices.size() )
 		return fail( QString( "the v5 colour array has %1 entries for %2 vertices; it is PARALLEL, one a vertex" )
 			.arg( lib.colours.size() ).arg( lib.vertices.size() ) );
@@ -1823,6 +1836,9 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 	 * so a bake without `--patch-charts` writes the v6/v7 file it always did. */
 	if ( !lib.chartStream.empty() )
 		h.version = LODO_VERSION_CHARTS;
+	/* v9 (Wave 101): the parallel base-errors table raises the version to 9. */
+	if ( !lib.baseErrors.empty() )
+		h.version = LODO_VERSION_BASE_ERRORS;
 	for ( size_t i = 0; i < lib.materials.size(); i++ ) {
 		if ( lib.materials[i].features & ~LODO_MAT_FEATURES_KNOWN )
 			return fail( QString( "material %1: features 0x%2 set reserved bits" ).arg( i ).arg( lib.materials[i].features, 0, 16 ) );
@@ -1893,6 +1909,12 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 		h.offChartStream = payload( lib.chartStream.data(), quint64( lib.chartStream.size() ) );
 		crcOver( lib.chartStream.data(), quint64( lib.chartStream.size() ) );
 	}
+	/* v9: the parallel per-base geometric error table after charts, inside indexCrc32 when present. */
+	h.offBaseErrors = 0;
+	if ( !lib.baseErrors.empty() ) {
+		h.offBaseErrors = payload( lib.baseErrors.data(), quint64( lib.baseErrors.size() ) * sizeof( LodoBaseError ) );
+		crcOver( lib.baseErrors.data(), quint64( lib.baseErrors.size() ) * sizeof( LodoBaseError ) );
+	}
 	h.indexCrc32 = icrc;
 	h.fileBytes = quint64( file.size() );
 
@@ -1931,6 +1953,7 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 	putLE<quint32>( file, H_COLOURCOUNT, h.colourVertexCount );
 	putLE<quint64>( file, H_OFF_COLOURS, h.offColours );
 	putLE<quint64>( file, H_OFF_CHARTS, h.offChartStream );
+	putLE<quint64>( file, H_OFF_BASE_ERRORS, h.offBaseErrors );
 	h.headerCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( file.constData() ) + H_PLUGIN,
 		LODO_HEADER_BYTES - H_PLUGIN );
 	putLE<quint32>( file, H_HCRC, h.headerCrc32 );
@@ -1996,9 +2019,10 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 	 * names the base row's last word `materialSwap`; a v4/v5 file is read as v6
 	 * with no variant rows (that word forced to 0 below). */
 	if ( h.version != LODO_VERSION && h.version != LODO_VERSION_NO_SWAP && h.version != LODO_VERSION_NO_COLOUR
-		&& h.version != LODO_VERSION_NEAR && h.version != LODO_VERSION_CHARTS )
+		&& h.version != LODO_VERSION_NEAR && h.version != LODO_VERSION_CHARTS
+		&& h.version != LODO_VERSION_BASE_ERRORS )
 		return refuse( QString( "version %1; this reader knows %2 to %3" ).arg( h.version )
-			.arg( LODO_VERSION_NO_COLOUR ).arg( LODO_VERSION_CHARTS ) );
+			.arg( LODO_VERSION_NO_COLOUR ).arg( LODO_VERSION_BASE_ERRORS ) );
 	h.headerCrc32 = getLE<quint32>( p + H_HCRC );
 	const quint32 hcrc = lodvCrc32( p + H_PLUGIN, LODO_HEADER_BYTES - H_PLUGIN );
 	if ( hcrc != h.headerCrc32 )
@@ -2014,8 +2038,9 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 	if ( h.version == LODO_VERSION_NEAR && !( h.flags & LODO_FLAG_NEAR ) )
 		return refuse( QString( "version 7 with flags 0x%1: a version-7 file carries the NEAR flag (16)" )
 			.arg( h.flags, 0, 16 ) );
-	if ( ( h.flags & LODO_FLAG_NEAR ) && h.version != LODO_VERSION_NEAR && h.version != LODO_VERSION_CHARTS )
-		return refuse( QString( "version %1 with flags 0x%2: the NEAR flag (16) is set only on a version-7 or -8 file" )
+	if ( ( h.flags & LODO_FLAG_NEAR ) && h.version != LODO_VERSION_NEAR
+		&& h.version != LODO_VERSION_CHARTS && h.version != LODO_VERSION_BASE_ERRORS )
+		return refuse( QString( "version %1 with flags 0x%2: the NEAR flag (16) is set only on a version-7, -8, or -9 file" )
 			.arg( h.version ).arg( h.flags, 0, 16 ) );
 	h.pluginCorpusHash = getLE<quint64>( p + H_PLUGIN );
 	h.objectCorpusHash = getLE<quint64>( p + H_OBJECT );
@@ -2086,20 +2111,27 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 			return refuse( QString( "colourVertexCount %1 is above the file's %2 vertices" )
 				.arg( h.colourVertexCount ).arg( h.vertexCount ) );
 	}
-	/* v8: the chart stream's offset at 0xE0, never zero on v8 (the stream is
-	 * what makes a file v8); below v8 those bytes are pad and the sweep refuses them. */
+	/* v8/v9: chart stream offset at 0xE0 (required on v8, optional on v9); v9: base-errors offset at 0xE8. */
 	const bool v8 = h.version == LODO_VERSION_CHARTS;
-	if ( v8 ) {
+	const bool v9 = h.version == LODO_VERSION_BASE_ERRORS;
+	if ( v8 || v9 ) {
 		h.offChartStream = getLE<quint64>( p + H_OFF_CHARTS );
-		if ( h.offChartStream == 0 )
+		if ( v8 && h.offChartStream == 0 )
 			return refuse( QStringLiteral( "version 8 with no chart stream (offset 0 at 0xE0): v8 is written only with one" ) );
+	}
+	if ( v9 ) {
+		h.offBaseErrors = getLE<quint64>( p + H_OFF_BASE_ERRORS );
+		if ( h.offBaseErrors == 0 )
+			return refuse( QStringLiteral( "version 9 with no base-errors table (offset 0 at 0xE8): v9 is written only with one" ) );
 	}
 	for ( int i = H_RESERVED_CE; i < int( LODO_HEADER_BYTES ); i++ ) {
 		if ( i >= H_CARDCOUNT && i < H_RESERVED_D4 )
 			continue;
 		if ( v5 && i >= H_COLOURCOUNT && i < H_RESERVED_E0 )
 			continue;
-		if ( v8 && i >= H_OFF_CHARTS && i < H_RESERVED_E8 )
+		if ( ( v8 || v9 ) && i >= H_OFF_CHARTS && i < H_RESERVED_E8 )
+			continue;
+		if ( v9 && i >= H_OFF_BASE_ERRORS && i < H_RESERVED_F0 )
 			continue;
 		if ( p[i] != 0 )
 			return refuse( QString( "reserved header byte at 0x%1 is not zero" ).arg( i, 2, 16, QChar( '0' ) ) );
@@ -2108,9 +2140,8 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 		return refuse( QString( "fileBytes %1 but the file is %2 bytes" ).arg( h.fileBytes ).arg( file.size() ) );
 
 	struct Tab { const char * name; quint64 off; quint64 bytes; };
-	/* v8: the chart stream is the last table when present; the colour stream
-	 * keeps its place before it (an absent colour stream has no entry). */
-	Tab tabs[10] = {
+	/* v8/v9: optional chart stream + v9 base-errors table at the end, in table order. */
+	Tab tabs[11] = {
 		{ "base table", h.offBases, quint64( h.baseCount ) * sizeof( LodoBase ) },
 		{ "mesh table", h.offMeshes, quint64( h.meshCount ) * sizeof( LodoMesh ) },
 		{ "cluster table", h.offClusters, quint64( h.clusterCount ) * sizeof( LodoCluster ) },
@@ -2120,10 +2151,13 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 		{ "vertex blob", h.offVertices, quint64( h.vertexCount ) * sizeof( LodoVertex ) },
 		{ "string blob", h.offStrings, quint64( h.stringBytes ) },
 		{ "colour stream (v5)", h.offColours, quint64( h.colourVertexCount ) * LODO_COLOUR_STRIDE },
-		{ "chart stream (v8)", h.offChartStream, quint64( h.clusterCount ) * LODO_CHART_STRIDE } };
+		{ "chart stream (v8)", h.offChartStream, quint64( h.clusterCount ) * LODO_CHART_STRIDE },
+		{ "base errors (v9)", h.offBaseErrors, quint64( h.baseCount ) * sizeof( LodoBaseError ) } };
 	int nTabs = h.colourVertexCount ? 9 : 8;
-	if ( v8 )
+	if ( h.offChartStream != 0 )
 		tabs[nTabs++] = tabs[9];
+	if ( v9 && h.offBaseErrors != 0 )
+		tabs[nTabs++] = tabs[10];
 	quint64 prevEnd = LODO_HEADER_BYTES;
 	for ( int ti = 0; ti < nTabs; ti++ ) {
 		const Tab & t = tabs[ti];
@@ -2249,7 +2283,7 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 	 * (0..252), 0xFE (foliage) or 0xFF (none); and a mesh's level-0 chart ids
 	 * are DENSE from 0, since the `.lodp` gives a placement exactly that many
 	 * chart rows and the draw side indexes firstChart + id. */
-	if ( v8 ) {
+	if ( h.offChartStream != 0 ) {
 		const unsigned char * cs = p + h.offChartStream;
 		L.chartStream.assign( cs, cs + size_t( h.clusterCount ) * LODO_CHART_STRIDE );
 		for ( size_t mi = 0; mi < L.meshes.size(); mi++ ) {
@@ -2286,6 +2320,20 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 			if ( maxAny > maxL0 )
 				return refuse( QString( "chart stream: mesh %1 has a coarser-level triangle in chart %2, past its level-0 "
 					"charts (highest %3)" ).arg( mi ).arg( maxAny ).arg( maxL0 ) );
+		}
+	}
+	/* v9: parallel per-base world-unit geometric errors (`baseCount` x 12 B). */
+	if ( v9 && h.offBaseErrors != 0 ) {
+		L.baseErrors.resize( h.baseCount );
+		if ( h.baseCount )
+			std::memcpy( L.baseErrors.data(), p + h.offBaseErrors, size_t( h.baseCount ) * sizeof( LodoBaseError ) );
+		for ( size_t bi = 0; bi < L.baseErrors.size(); bi++ ) {
+			for ( int k = 0; k < 3; k++ ) {
+				const float e = L.baseErrors[bi].err[k];
+				if ( !std::isfinite( e ) || e < 0.0f || e > 1e6f )
+					return refuse( QString( "base errors (v9): base %1 tier %2 error %3 is out of [0, 1e6]" )
+						.arg( bi ).arg( k ).arg( double( e ) ) );
+			}
 		}
 	}
 
@@ -2563,8 +2611,10 @@ QStringList lodoDescribe( const LodoHeader & h, const LodoLibrary * lib )
 		<< QString( "offColours %1" ).arg( h.offColours )
 		<< QString( "indexCrc32 0x%1" ).arg( h.indexCrc32, 8, 16, QChar( '0' ) )
 		<< QString( "fileBytes %1" ).arg( h.fileBytes );
-	if ( h.version == LODO_VERSION_CHARTS )
+	if ( h.version == LODO_VERSION_CHARTS || ( h.version == LODO_VERSION_BASE_ERRORS && h.offChartStream != 0 ) )
 		out << QString( "offChartStream %1" ).arg( h.offChartStream );
+	if ( h.version == LODO_VERSION_BASE_ERRORS )
+		out << QString( "offBaseErrors %1" ).arg( h.offBaseErrors );
 	if ( lib && !lib->chartStream.empty() ) {
 		quint64 charted = 0, foliage = 0, none = 0;
 		for ( size_t c = 0; c < lib->clusters.size(); c++ )

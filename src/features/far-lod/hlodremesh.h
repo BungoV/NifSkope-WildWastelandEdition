@@ -86,6 +86,13 @@ struct HlodRawBucket
 	bool hasVCol = false;
 };
 
+struct HlodCanopyTree
+{
+	float x = 0.0f, y = 0.0f;
+	float radius = 240.0f, height = 420.0f;
+	float r = 0.22f, g = 0.24f, b = 0.12f;
+};
+
 struct HlodRawSource
 {
 	float chunkOrigin[3] = { 0.0f, 0.0f, 0.0f };
@@ -94,6 +101,7 @@ struct HlodRawSource
 	quint32 userVer = 12U;
 	quint32 bsVer = 130U;
 	std::vector<HlodRawBucket> buckets;
+	std::vector<HlodCanopyTree> canopyTrees;
 };
 
 /*! Options for the Wave 80 FO76-parity watertight outer-shell HLOD remesher

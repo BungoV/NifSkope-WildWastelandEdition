@@ -468,3 +468,19 @@ The rule, before hunting for a bake log or re-baking anything:
 * **Say the floor next to the count, always.** "impostor_draw 24/0" and
   "impostor_draw 13/0 (11 rows skipped, fixtures unset)" are different reports,
   and only the second one is honest about an unarmed gate.
+
+## 12. Re-running qmake for a new .cpp invalidates the PCH, and a forced root needs its index dropped (2026-12-19, rescan)
+
+* **qmake restamps `-DNIFSKOPE_REVISION=\"<git HEAD>\"`** into Makefile.Release. The PCH
+  (`release/ww_pch.h.gch/c++`) and every object were built at an OLDER revision, so the next
+  compile dies with `one or more PCH files were found, but they were invalid` (and a failed link
+  has already deleted the exe). Read the PCH's value out of the gch (ASCII search for
+  `NIFSKOPE_REVISION "`) and put it back in Makefile.Release (one hit), then make. This is far
+  cheaper than the full rebuild a new PCH forces.
+* **`GameManager::update_folders` only swaps the list** (`insert_folders`); the shared index built
+  at launch from the user's folders STAYS. Call `getGameResources(game).close_archives()` after
+  forcing, and prove the rebuilt index covers the root with a CONTROL file written before the first
+  lookup. Without it a "still a miss" check passes because the root was never indexed.
+* **A loose NIF's own root is its folder** (`getNIFDataPath`), and BA2File names loose files from the
+  nearest data-folder name in the path (`findPrefixLen`), so that index holds only `meshes/...`.
+  Textures resolve through the GAME folders: force a game root, never write into the NIF's folder.

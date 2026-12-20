@@ -11,6 +11,7 @@ BSD License - see nifskope.h
 #include <QStringList>
 
 #include <cmath>
+#include <string_view>
 #include <vector>
 
 /*! `.lodi` v1 -- the FO4CS-native INSTANCE TABLE: one 24-byte quantised record
@@ -368,6 +369,12 @@ constexpr quint32 LODI_VERSION_VERTEX_GROUND = 12;
  *  ids offset by the groups of the chunks before it), so every consumer sees
  *  one kind of id; a group cut by a chunk line in such a file stays two. */
 constexpr quint32 LODI_VERSION_GROUP_FILE = 13;
+/*! VERSION 14 (lane objectlod1, opt-in alternate `"Object-based"` bake mode):
+ *  Exact precombine -> `.lodi` mapping (`PCMB` table) + shared whole-building
+ *  cluster bounding spheres (`LodiClusterBound`, one 16-byte sphere per
+ *  file-wide group). With `"Cell-based"` (default / opted out), `.lodi` stays
+ *  at v3..v13 unchanged, bit-for-bit identical. */
+constexpr quint32 LODI_VERSION_OBJECT_BASED = 14;
 /*! WHAT A VERSION-8 FILE'S BYTES MEAN (contract s4.11). No writer in this tree
  *  produces such a file any more (see LODI_VERSION_HORIZON above) and there is
  *  no longer a switch that moves these; they stay because a reader that meets
@@ -388,10 +395,31 @@ constexpr float LODI_HORIZON_DEG_PER_STEP = 90.0f / 255.0f;
 constexpr quint32 LODI_HEADER_BYTES = 256;
 constexpr quint32 LODI_HEADER_BYTES_V7 = 512;
 constexpr quint16 LODI_GROUP_STRIDE = 2;         //!< v7..v12: u16, dense per chunk
-constexpr quint16 LODI_GROUP_STRIDE_FILE = 4;    //!< v13: u32, dense over the file
+constexpr quint16 LODI_GROUP_STRIDE_FILE = 4;    //!< v13+: u32, dense over the file
 //! The emitter's "this placement is its own group" key; never written to a file.
 constexpr quint32 LODI_GROUP_ALONE = 0xFFFFFFFFu;
+constexpr quint16 LODI_CLUSTER_BOUND_STRIDE = 16; //!< v14: centre[3] + radius f32 per cluster
+constexpr quint16 LODI_PCMB_STRIDE = 56;          //!< v14: LodiPcmbEntry
+constexpr quint32 LODI_PCMB_MULTI_CLUSTER = 0xFFFFFFFFu;
 constexpr quint32 LODI_PAYLOAD_ALIGN = 4096;
+
+enum LodiPcmbFlags
+{
+	LODI_PCMB_OWN_SHAPE_NAME = 1 //!< shapeNameHash came from the shape's own non-empty name (else ancestor NiNode/stem)
+};
+
+//! Canonical FNV-1a 64 hash over ASCII-lowercased shape/node name for PCMB runtime lookup.
+inline quint64 lodiShapeNameHash( std::string_view name )
+{
+	quint64 h = 0xCBF29CE484222325ull;
+	for ( char ch : name ) {
+		const unsigned char uc = static_cast<unsigned char>( ch );
+		const unsigned char lo = ( uc >= 'A' && uc <= 'Z' ) ? static_cast<unsigned char>( uc + 32 ) : uc;
+		h ^= lo;
+		h *= 0x100000001B3ull;
+	}
+	return h;
+}
 
 //! The header BLOCK for a version word. The one place 256 and 512 meet.
 inline quint32 lodiHeaderBytes( quint32 version )
@@ -403,9 +431,11 @@ enum LodiHeaderFlags
 {
 	LODI_FLAG_ROW_ORDER_NORTH_UP = 1,   //!< clear = refusal
 	LODI_FLAG_PARTIAL = 2,              //!< a region bake; merge by chunk key, last wins
-	LODI_FLAG_NOLIB = 4                 //!< written before a .lodo exists; lodoIdentity must be 0
+	LODI_FLAG_NOLIB = 4,                //!< written before a .lodo exists; lodoIdentity must be 0
+	LODI_FLAG_OBJECT_BASED = 8          //!< v14 `"Object-based"` bake: cluster bounds + optional PCMB table
 };
 constexpr quint32 LODI_FLAGS_KNOWN = LODI_FLAG_ROW_ORDER_NORTH_UP | LODI_FLAG_PARTIAL | LODI_FLAG_NOLIB;
+constexpr quint32 LODI_FLAGS_KNOWN_V14 = LODI_FLAGS_KNOWN | LODI_FLAG_OBJECT_BASED;
 
 constexpr quint16 LODI_CHUNK_CELLS = 4;
 constexpr quint16 LODI_INSTANCE_STRIDE = 24;
@@ -623,6 +653,29 @@ struct LodiCold
 	quint16 identity;
 };
 
+//! v14: Shared whole-building bounding sphere for one file-wide cluster (`0 .. groupCount - 1`), 16 bytes.
+struct LodiClusterBound
+{
+	float centre[3];
+	float radius;
+};
+
+//! v14: Exact O(1) mapping from one PreCombined\*_oc.nif shape `(cellX, cellY, shapeNameHash)` to `.lodi` instances, 56 bytes.
+struct LodiPcmbEntry
+{
+	qint16 cellX;
+	qint16 cellY;
+	quint32 meshKey;       //!< XCRI hex key matching <cellForm8>_<meshKey8>_OC.nif
+	quint64 shapeNameHash; //!< lodiShapeNameHash of canonical shape or ancestor node name
+	float aabbMin[3];
+	float aabbMax[3];
+	quint32 clusterId;     //!< file-wide group id if unique across slice, else LODI_PCMB_MULTI_CLUSTER
+	quint32 instanceFirst; //!< start index into pcmbInstances[]
+	quint32 instanceCount; //!< number of instance indices in pcmbInstances[]
+	quint16 shapeIndex;    //!< 0-based shape ordinal within the _oc.nif
+	quint16 flags;         //!< LodiPcmbFlags (reserved bits must be 0)
+};
+
 #pragma pack( pop )
 
 static_assert( sizeof( LodiInstance ) == 24, "LodiInstance is 24 bytes" );
@@ -632,6 +685,8 @@ static_assert( sizeof( LodiCold ) == 8, "LodiCold is 8 bytes" );
 static_assert( sizeof( LodiOccluder ) == LODI_OCCLUDER_STRIDE, "LodiOccluder is 40 bytes" );
 static_assert( sizeof( LodiOccluderRange ) == 8, "LodiOccluderRange is 8 bytes" );
 static_assert( sizeof( LodiAggregate ) == LODI_AGGREGATE_STRIDE, "LodiAggregate is 48 bytes" );
+static_assert( sizeof( LodiClusterBound ) == LODI_CLUSTER_BOUND_STRIDE, "LodiClusterBound is 16 bytes" );
+static_assert( sizeof( LodiPcmbEntry ) == LODI_PCMB_STRIDE, "LodiPcmbEntry is 56 bytes" );
 
 struct LodiHeader
 {
@@ -691,6 +746,13 @@ struct LodiHeader
 	float horizonReach = 0.0f;              //!< v8, 0x12C: the march reach in WORLD units
 	quint64 offVertexGround = 0;            //!< v12, 0x130: the per-vertex ground-contact stream, s4.10's layout
 	quint32 vertexGroundBytes = 0;          //!< v12, 0x138: the whole stream's size, offsets included
+	quint16 clusterBoundStride = 0;         //!< v14, 0x13C: 16 when cluster bounds are present
+	quint16 pcmbStride = 0;                 //!< v14, 0x13E: 56 when the PCMB mapping table is present
+	quint64 offClusterBounds = 0;           //!< v14, 0x140: groupCount * 16 bytes (LodiClusterBound)
+	quint64 offPcmb = 0;                    //!< v14, 0x148: pcmbCount * 56 bytes (LodiPcmbEntry)
+	quint64 offPcmbInstances = 0;           //!< v14, 0x150: pcmbInstanceCount * 4 bytes (u32 instance indices)
+	quint32 pcmbCount = 0;                  //!< v14, 0x158: LodiPcmbEntry count
+	quint32 pcmbInstanceCount = 0;          //!< v14, 0x15C: u32 instance indices referenced by PCMB entries
 };
 
 //! What the writer takes: one unquantised placement.
@@ -815,6 +877,22 @@ struct LodiSrcSet
 	 *  v7..v12 did, a u16 dense per chunk, and leave the version to the v12
 	 *  rules -- the file byte for byte what the tree wrote before v13. */
 	bool groupPerChunk = false;
+	/*! v14 `"Object-based"` opt-in mode. False keeps v3..v13 unchanged, byte-for-bit identical. */
+	bool objectBased = false;
+	struct LodiSrcPcmbEntry
+	{
+		qint16 cellX = 0;
+		qint16 cellY = 0;
+		quint32 meshKey = 0;
+		quint16 shapeIndex = 0;
+		quint16 flags = 0;
+		quint64 shapeNameHash = 0;
+		float aabbMin[3] = { 0.0f, 0.0f, 0.0f };
+		float aabbMax[3] = { 0.0f, 0.0f, 0.0f };
+		//! Pre-sort caller indices into LodiSrcSet::instances[]; writer remaps to sorted file indices.
+		std::vector<quint32> sourceInstances;
+	};
+	std::vector<LodiSrcPcmbEntry> pcmb;
 };
 
 //! The whole table in memory, as the reader gives it.
@@ -836,6 +914,9 @@ struct LodiTable
 	std::vector<quint8> vertexSky;                  //!< v7, one byte a library vertex an instance
 	std::vector<quint32> vertexGroundFirst;         //!< v12, instanceCount + 1 entries into `vertexGround`
 	std::vector<quint8> vertexGround;               //!< v12, one byte a library vertex an instance
+	std::vector<LodiClusterBound> clusterBounds;    //!< v14, one shared sphere per file-wide cluster
+	std::vector<LodiPcmbEntry> pcmbEntries;         //!< v14, sorted by (cellX, cellY, shapeNameHash, shapeIndex, meshKey)
+	std::vector<quint32> pcmbInstances;             //!< v14, dense sorted slices of instance indices
 	/* v8's per-vertex horizon stream is NOT read into this table (lane
 	 * HORIZONOUT, 2026-09-19). A v8 file still opens and its stream is still
 	 * bounds-checked, but the payload is skipped by its length: nothing in this
@@ -916,6 +997,10 @@ struct LodiWriteStats
 	quint32 vertexGroundPlacements = 0; //!< v12: placements with a non-empty ground slice
 	quint32 version = LODI_VERSION;     //!< the version word actually written
 	quint32 wideScaleInstances = 0;     //!< v10: instances written with bit 7 (scale above 7.99988)
+	bool objectBased = false;           //!< v14 `"Object-based"` payloads written
+	quint32 clusterBounds = 0;          //!< v14: shared cluster spheres written (= groupCount)
+	quint32 pcmbEntries = 0;            //!< v14: PreCombined shape -> instance mapping entries written
+	quint32 pcmbInstances = 0;          //!< v14: total mapped instance indices written
 };
 
 /*! Write the table. Refuses BEFORE writing a byte on: a scale above
@@ -934,6 +1019,43 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 	bool payloadCheck, QString * error );
 
 QStringList lodiDescribe( const LodiHeader & h, const LodiTable * table );
+
+/* ---- v14+ HLOD & complementary cross-fade contract (docs/LODGEN_HLOD_CROSSFADE_DESIGN.md) ---- */
+
+//! Complementary IGN dither handover band around unity screen-size ratio (enterFrac * 1.0).
+constexpr float LODI_CROSSFADE_BAND_LO = 0.85f;
+constexpr float LODI_CROSSFADE_BAND_HI = 1.15f;
+
+/*! Map cluster screen fraction / enterFrac into normalized cross-fade weight t in [0, 1].
+ *  t = 0 means full near cell/PCMB draw; t = 1 means full far LOD/HLOD draw;
+ *  t in (0, 1) drives complementary IGN alpha clip (ign <= 1 - t real vs ign > 1 - t proxy). */
+inline float lodiCrossFadeWeight( float screenFrac, float enterFrac )
+{
+	if ( enterFrac <= 0.0f )
+		return 1.0f;
+	const float ratio = screenFrac / enterFrac;
+	if ( ratio <= LODI_CROSSFADE_BAND_LO )
+		return 0.0f;
+	if ( ratio >= LODI_CROSSFADE_BAND_HI )
+		return 1.0f;
+	return ( ratio - LODI_CROSSFADE_BAND_LO ) / ( LODI_CROSSFADE_BAND_HI - LODI_CROSSFADE_BAND_LO );
+}
+
+//! Bake-time HLOD merge candidate planned per connected building cluster (non-tree, >= 2 members).
+struct LodiHlodClusterCandidate
+{
+	quint32 clusterId = 0;
+	quint32 memberCount = 0;
+	quint64 sourceTriangles = 0;
+	quint64 distinctMeshes = 0;
+	float centre[3] = { 0.0f, 0.0f, 0.0f };
+	float radius = 0.0f;
+	float spanX = 0.0f;
+	float spanY = 0.0f;
+	float spanZ = 0.0f;
+	quint32 estDrawCallsSaved = 0;
+	quint32 suggestedQemTargetTris = 0;
+};
 
 /*! The KNOWN-ANSWER control: a synthetic three-instance worldspace whose
  *  records are written by hand here -- one tree (mirrored, rotated about all

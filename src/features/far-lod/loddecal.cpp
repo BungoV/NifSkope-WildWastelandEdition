@@ -166,6 +166,11 @@ bool loddWrite( const QString & path, const QString & worldEdid, float unitsPerT
 		put<quint32>( table, o + 0x40, nameAt[i] );
 		put<quint32>( table, o + 0x44, nameLen[i] );
 		put<quint32>( table, o + 0x48, p.covered );
+		const float dx = p.x1 - p.x0, dy = p.y1 - p.y0, dz = p.z1 - p.z0;
+		const float pr = ( std::isfinite( p.parentRadius ) && p.parentRadius > 0.0f )
+			? p.parentRadius
+			: 0.5f * std::sqrt( dx * dx + dy * dy + dz * dz );
+		put<float>( table, o + 0x4C, pr );
 	}
 	const quint32 tcrc = lodvCrc32( reinterpret_cast<const unsigned char *>( names.constData() ),
 		names.size(), crcOf( table ) );
@@ -365,6 +370,8 @@ bool LoddFile::open( const QString & path, QString * error )
 			return fail( QString( "piece %1's name leaves the name blob" ).arg( i ) );
 		p.name = QString::fromUtf8( names.constData() + na, int( nl ) );
 		p.covered = get<quint32>( t, o + 0x48 );
+		const float pr = get<float>( t, o + 0x4C );
+		p.parentRadius = ( std::isfinite( pr ) && pr > 0.0f ) ? pr : 0.0f;
 		const qint64 want = loddChainBytes( p.width, p.height, p.mips );
 		if ( p.width <= 0 || p.height <= 0 || ( p.width & 3 ) || ( p.height & 3 ) || p.mips < 1
 			|| p.colourBytes != want || p.normalBytes != want

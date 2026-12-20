@@ -9931,6 +9931,9 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	QElapsedTimer tLoad;
 	tLoad.start();
 	const bool usedRawHandoff = ( rawSource != nullptr );
+	std::vector<HlodCanopyTree> canopyTrees;
+	if ( rawSource && !rawSource->canopyTrees.empty() )
+		canopyTrees = std::move( rawSource->canopyTrees );
 	const bool loadedOk = usedRawHandoff
 		? loadSourceFromRaw( *rawSource, assets, materials, bvh, hdrVer, usrVer, bsVer, errOut, &chunkOrigin, &sidecarPbrmCount )
 		: loadSourceNif( btoPath, assets, materials, bvh, hdrVer, usrVer, bsVer, errOut, &chunkOrigin, &sidecarPbrmCount );
@@ -10961,15 +10964,90 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 	}
 	std::vector<ClusterOut>().swap( clusterOuts );
 
-	// Wave 242B: LOD32 merged coarse 64x64 quad terrain grid (4,225 verts, 8,192 tris) with finite-difference
-	// vertex normals, packed directly into the same static LOD32 atlas & draw call (kLodhFlagMergedTerrain)!
+	// Wave 276: Splat LOD32 forest tree positions onto a 256x256 canopy density/height/RGB grid
+	// (0 extra draw calls, 1x overdraw: raises organic woodland ridge mounds and tints terrain atlas!).
+	constexpr int kCanopyN = 256;
+	std::vector<float> canopyCov, canopyH, canopyR, canopyG, canopyB;
+	bool hasCanopyGrid = false;
+	if ( isLod32 && !canopyTrees.empty() && chunkSpan > 1.0f ) {
+		const size_t cn2 = size_t( kCanopyN ) * size_t( kCanopyN );
+		canopyCov.assign( cn2, 0.0f );
+		canopyH.assign( cn2, 0.0f );
+		canopyR.assign( cn2, 0.0f );
+		canopyG.assign( cn2, 0.0f );
+		canopyB.assign( cn2, 0.0f );
+		const float cellWorld = chunkSpan / float( kCanopyN );
+		const float invCell = 1.0f / cellWorld;
+		for ( const HlodCanopyTree & ct : canopyTrees ) {
+			const float gx = ( ct.x - chunkOrigin[0] ) * invCell;
+			const float gy = ( ct.y - chunkOrigin[1] ) * invCell;
+			const float radCells = std::max( 0.85f, ( ct.radius * 1.65f ) * invCell );
+			const int x0 = std::max( 0, int( std::floor( gx - radCells ) ) );
+			const int x1 = std::min( kCanopyN - 1, int( std::ceil( gx + radCells ) ) );
+			const int y0 = std::max( 0, int( std::floor( gy - radCells ) ) );
+			const int y1 = std::min( kCanopyN - 1, int( std::ceil( gy + radCells ) ) );
+			const float invR2 = 1.0f / std::max( 0.25f, radCells * radCells );
+			for ( int cy = y0; cy <= y1; cy++ ) {
+				const float dy = ( float( cy ) + 0.5f ) - gy;
+				for ( int cx = x0; cx <= x1; cx++ ) {
+					const float dx = ( float( cx ) + 0.5f ) - gx;
+					const float d2 = ( dx * dx + dy * dy ) * invR2;
+					if ( d2 >= 1.0f ) continue;
+					const float w = ( 1.0f - d2 ) * ( 1.0f - d2 );
+					const size_t ci = size_t( cy ) * size_t( kCanopyN ) + size_t( cx );
+					canopyCov[ci] += w;
+					canopyH[ci] += w * ct.height;
+					canopyR[ci] += w * ct.r;
+					canopyG[ci] += w * ct.g;
+					canopyB[ci] += w * ct.b;
+				}
+			}
+		}
+		for ( size_t i = 0; i < cn2; i++ ) {
+			const float w = canopyCov[i];
+			if ( w > 1e-4f ) {
+				const float invW = 1.0f / w;
+				canopyH[i] *= invW;
+				canopyR[i] *= invW;
+				canopyG[i] *= invW;
+				canopyB[i] *= invW;
+				// Smooth saturation curve: 1-2 trees -> soft canopy, 4+ trees -> full forest cover
+				canopyCov[i] = 1.0f - std::exp( -w * 0.85f );
+			}
+		}
+		hasCanopyGrid = true;
+	}
+	auto sampleCanopy = [&]( float wx, float wy, float & outCov, float & outH, float & outR, float & outG, float & outB ) {
+		outCov = outH = outR = outG = outB = 0.0f;
+		if ( !hasCanopyGrid ) return;
+		const float fx = qBound( 0.0f, ( wx - chunkOrigin[0] ) / chunkSpan * float( kCanopyN ) - 0.5f, float( kCanopyN - 1 ) );
+		const float fy = qBound( 0.0f, ( wy - chunkOrigin[1] ) / chunkSpan * float( kCanopyN ) - 0.5f, float( kCanopyN - 1 ) );
+		const int x0 = int( std::floor( fx ) ), x1 = std::min( kCanopyN - 1, x0 + 1 );
+		const int y0 = int( std::floor( fy ) ), y1 = std::min( kCanopyN - 1, y0 + 1 );
+		const float tx = fx - float( x0 ), ty = fy - float( y0 );
+		const size_t i00 = size_t( y0 ) * kCanopyN + x0, i10 = size_t( y0 ) * kCanopyN + x1;
+		const size_t i01 = size_t( y1 ) * kCanopyN + x0, i11 = size_t( y1 ) * kCanopyN + x1;
+		auto bilerp = [&]( const std::vector<float> & a ) -> float {
+			const float a0 = a[i00] * ( 1.0f - tx ) + a[i10] * tx;
+			const float a1 = a[i01] * ( 1.0f - tx ) + a[i11] * tx;
+			return a0 * ( 1.0f - ty ) + a1 * ty;
+		};
+		outCov = bilerp( canopyCov );
+		outH = bilerp( canopyH );
+		outR = bilerp( canopyR );
+		outG = bilerp( canopyG );
+		outB = bilerp( canopyB );
+	};
+
+	// Wave 242B: LOD32 merged coarse 96x96 quad terrain grid (with optional forest canopy mounds)
+	// packed directly into the same static LOD32 atlas & draw call (kLodhFlagMergedTerrain)!
 	bool mergedTerrain = false;
 	int mergedTerrTris = 0;
 	size_t mergedTerrVertBase = 0;
 	std::vector<Vector3> mergedTerrNormals;
 	if ( isLod32 && terrainZFn ) {
-		constexpr int kGridN = 64;
-		constexpr int kGridV = kGridN + 1; // 65x65 = 4,225 verts
+		constexpr int kGridN = 96;
+		constexpr int kGridV = kGridN + 1;
 		const float stepX = chunkSpan / float( kGridN );
 		const float stepY = chunkSpan / float( kGridN );
 		std::vector<float> zGrid( size_t( kGridV ) * size_t( kGridV ), 0.0f );
@@ -10981,6 +11059,12 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 				float wz = ( waterZ > -1e20f ) ? waterZ : 0.0f;
 				if ( terrainZFn( wx, wy, wz ) )
 					anyValidZ = true;
+				if ( hasCanopyGrid && ( waterZ <= -1e20f || wz > waterZ + 32.0f ) ) {
+					float cCov, cH, cR, cG, cB;
+					sampleCanopy( wx, wy, cCov, cH, cR, cG, cB );
+					const float mound = qBound( 0.0f, ( cCov - 0.12f ) / 0.75f, 1.0f );
+					wz += mound * cH * 0.55f;
+				}
 				zGrid[size_t( gy ) * size_t( kGridV ) + size_t( gx )] = wz;
 			}
 		}
@@ -11242,6 +11326,18 @@ bool hlodRemeshChunkFromBto( const QString & btoPath, const QString & atlasBaseO
 						tr = tr * ( 1.0f - 0.20f * shore );
 						tg = tg * ( 1.0f - 0.16f * shore );
 						tb = tb * ( 1.0f - 0.12f * shore );
+					}
+					if ( hasCanopyGrid && ( waterZ <= -1e20f || P[2] > waterZ + 32.0f ) ) {
+						float cCov, cH, cR, cG, cB;
+						sampleCanopy( P[0], P[1], cCov, cH, cR, cG, cB );
+						if ( cCov > 0.04f ) {
+							const float dapple = 0.84f + 0.16f * std::sin( P[0] * 0.0043f + P[1] * 0.0029f )
+								* std::cos( P[1] * 0.0051f - P[0] * 0.0017f );
+							const float blend = qBound( 0.0f, cCov * 0.88f, 0.88f );
+							tr = tr * ( 1.0f - blend ) + ( cR * dapple ) * blend;
+							tg = tg * ( 1.0f - blend ) + ( cG * dapple ) * blend;
+							tb = tb * ( 1.0f - blend ) + ( cB * dapple ) * blend;
+						}
 					}
 					const quint8 cr = quint8( qBound( 0, int( tr * 255.0f + 0.5f ), 255 ) );
 					const quint8 cg = quint8( qBound( 0, int( tg * 255.0f + 0.5f ), 255 ) );

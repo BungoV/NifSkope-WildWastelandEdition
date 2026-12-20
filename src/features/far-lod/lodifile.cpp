@@ -16,6 +16,7 @@ BSD License - see nifskope.h
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <tuple>
 #include <unordered_map>
@@ -81,6 +82,18 @@ constexpr int H_HORSTEPS = 0x12A, H_HORREACH = 0x12C, H_RESERVED_130 = 0x130;
  *  v8's retired words rather than on top of them, so no header offset ever means
  *  two things across versions. */
 constexpr int H_OFF_VGND = 0x130, H_VGNDBYTES = 0x138, H_RESERVED_13C = 0x13C;
+/*! v14 (lane objectlod1, `"Object-based"` opt-in):
+ *  0x13C: clusterBoundStride (u16, 16)
+ *  0x13E: pcmbStride (u16, 56)
+ *  0x140: offClusterBounds (u64, groupCount * 16)
+ *  0x148: offPcmb (u64, pcmbCount * 56)
+ *  0x150: offPcmbInstances (u64, pcmbInstanceCount * 4)
+ *  0x158: pcmbCount (u32)
+ *  0x15C: pcmbInstanceCount (u32)
+ *  0x160..0x1FF: reserved zero */
+constexpr int H_CLUSTERBOUND_STRIDE = 0x13C, H_PCMB_STRIDE = 0x13E;
+constexpr int H_OFF_CLUSTERBOUNDS = 0x140, H_OFF_PCMB = 0x148, H_OFF_PCMB_INST = 0x150;
+constexpr int H_PCMB_COUNT = 0x158, H_PCMB_INST_COUNT = 0x15C, H_RESERVED_160 = 0x160;
 constexpr float SQRT_HALF = 0.70710678118654752f;
 
 //! Bit pattern of a float, for the header's two f32 words.
@@ -112,6 +125,165 @@ template <typename T> T getLE( const unsigned char * p )
 quint64 alignUp( quint64 v, quint64 a )
 {
 	return ( v + a - 1 ) / a * a;
+}
+
+struct SphereD
+{
+	double x = 0.0, y = 0.0, z = 0.0, r = 0.0;
+};
+
+LodiClusterBound enclosingSphereOf( const std::vector<SphereD> & spheres )
+{
+	LodiClusterBound b {};
+	if ( spheres.empty() )
+		return b;
+	if ( spheres.size() == 1 ) {
+		b.centre[0] = float( spheres[0].x );
+		b.centre[1] = float( spheres[0].y );
+		b.centre[2] = float( spheres[0].z );
+		b.radius = std::max( 0.01f, float( spheres[0].r ) );
+		return b;
+	}
+	auto mergeTwo = []( SphereD & a, const SphereD & s ) {
+		const double dx = s.x - a.x, dy = s.y - a.y, dz = s.z - a.z;
+		const double d = std::sqrt( dx * dx + dy * dy + dz * dz );
+		if ( d + s.r <= a.r )
+			return;
+		if ( d + a.r <= s.r ) {
+			a = s;
+			return;
+		}
+		const double nr = 0.5 * ( d + a.r + s.r );
+		if ( d > 1e-12 ) {
+			const double t = ( nr - a.r ) / d;
+			a.x += dx * t;
+			a.y += dy * t;
+			a.z += dz * t;
+		}
+		a.r = nr;
+	};
+	static constexpr double dirs[7][3] = {
+		{ 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 },
+		{ 0.577350269, 0.577350269, 0.577350269 }, { 0.577350269, 0.577350269, -0.577350269 },
+		{ 0.577350269, -0.577350269, 0.577350269 }, { -0.577350269, 0.577350269, 0.577350269 }
+	};
+	double bestSpan = -1.0;
+	size_t bestLo = 0, bestHi = 0;
+	for ( int di = 0; di < 7; di++ ) {
+		size_t lo = 0, hi = 0;
+		double loV = 1e300, hiV = -1e300;
+		const double * u = dirs[di];
+		for ( size_t i = 0; i < spheres.size(); i++ ) {
+			const double p = spheres[i].x * u[0] + spheres[i].y * u[1] + spheres[i].z * u[2];
+			if ( p - spheres[i].r < loV ) { loV = p - spheres[i].r; lo = i; }
+			if ( p + spheres[i].r > hiV ) { hiV = p + spheres[i].r; hi = i; }
+		}
+		const double dx = spheres[hi].x - spheres[lo].x;
+		const double dy = spheres[hi].y - spheres[lo].y;
+		const double dz = spheres[hi].z - spheres[lo].z;
+		const double span = std::sqrt( dx * dx + dy * dy + dz * dz ) + spheres[hi].r + spheres[lo].r;
+		if ( span > bestSpan ) {
+			bestSpan = span;
+			bestLo = lo;
+			bestHi = hi;
+		}
+	}
+	SphereD cur = spheres[bestLo];
+	mergeTwo( cur, spheres[bestHi] );
+	for ( const SphereD & s : spheres )
+		mergeTwo( cur, s );
+	b.centre[0] = float( cur.x );
+	b.centre[1] = float( cur.y );
+	b.centre[2] = float( cur.z );
+	double maxNeed = 0.01;
+	for ( const SphereD & s : spheres ) {
+		const double dx = double( b.centre[0] ) - s.x;
+		const double dy = double( b.centre[1] ) - s.y;
+		const double dz = double( b.centre[2] ) - s.z;
+		maxNeed = std::max( maxNeed, std::sqrt( dx * dx + dy * dy + dz * dz ) + s.r );
+	}
+	float rf = float( maxNeed );
+	for ( const SphereD & s : spheres ) {
+		const double dx = double( b.centre[0] ) - s.x;
+		const double dy = double( b.centre[1] ) - s.y;
+		const double dz = double( b.centre[2] ) - s.z;
+		const float need = float( std::sqrt( dx * dx + dy * dy + dz * dz ) + s.r );
+		if ( need > rf )
+			rf = std::nextafter( need, std::numeric_limits<float>::infinity() );
+	}
+	b.radius = rf;
+	return b;
+}
+
+bool decodePcmbSliceCheck( const LodiTable & T, const LodiHeader & h, QString * error )
+{
+	auto refuse = [&]( const QString & m ) {
+		if ( error )
+			*error = m;
+		return false;
+	};
+	quint64 instCursor = 0;
+	for ( size_t pi = 0; pi < T.pcmbEntries.size(); pi++ ) {
+		const LodiPcmbEntry & e = T.pcmbEntries[pi];
+		if ( e.flags & ~LODI_PCMB_OWN_SHAPE_NAME )
+			return refuse( QString( "PCMB entry %1 sets reserved flag bits 0x%2" ).arg( pi ).arg( e.flags, 0, 16 ) );
+		for ( int k = 0; k < 3; k++ ) {
+			if ( !std::isfinite( e.aabbMin[k] ) || !std::isfinite( e.aabbMax[k] ) || e.aabbMin[k] > e.aabbMax[k] )
+				return refuse( QString( "PCMB entry %1 has invalid AABB axis %2" ).arg( pi ).arg( k ) );
+		}
+		if ( e.instanceCount == 0 )
+			return refuse( QString( "PCMB entry %1 has instanceCount 0" ).arg( pi ) );
+		if ( e.instanceFirst != instCursor )
+			return refuse( QString( "PCMB entry %1 instanceFirst %2, expected %3" )
+				.arg( pi ).arg( e.instanceFirst ).arg( instCursor ) );
+		instCursor += e.instanceCount;
+		if ( instCursor > h.pcmbInstanceCount )
+			return refuse( QString( "PCMB entry %1 instance slice past pcmbInstanceCount %2" )
+				.arg( pi ).arg( h.pcmbInstanceCount ) );
+		if ( pi > 0 ) {
+			const LodiPcmbEntry & prev = T.pcmbEntries[pi - 1];
+			const auto kPrev = std::tie( prev.cellX, prev.cellY, prev.shapeNameHash, prev.shapeIndex, prev.meshKey );
+			const auto kCur = std::tie( e.cellX, e.cellY, e.shapeNameHash, e.shapeIndex, e.meshKey );
+			if ( !( kPrev < kCur ) )
+				return refuse( QString( "PCMB entry %1 (%2,%3 key 0x%4 hash 0x%5 shape %6) is not strictly after previous entry" )
+					.arg( pi ).arg( e.cellX ).arg( e.cellY ).arg( e.meshKey, 8, 16, QChar( '0' ) )
+					.arg( e.shapeNameHash, 16, 16, QChar( '0' ) ).arg( e.shapeIndex ) );
+		}
+		quint32 prevIdx = 0;
+		quint32 firstGroup = 0;
+		bool distinctGroups = false;
+		for ( quint32 j = 0; j < e.instanceCount; j++ ) {
+			const quint32 idx = T.pcmbInstances[size_t( e.instanceFirst ) + j];
+			if ( idx >= h.instanceCount )
+				return refuse( QString( "PCMB entry %1 references out-of-range instance %2 (instanceCount %3)" )
+					.arg( pi ).arg( idx ).arg( h.instanceCount ) );
+			if ( j > 0 && idx <= prevIdx )
+				return refuse( QString( "PCMB entry %1 instance slice is not strictly ascending (%2 after %3)" )
+					.arg( pi ).arg( idx ).arg( prevIdx ) );
+			prevIdx = idx;
+			const quint32 g = idx < T.group.size() ? T.group[idx] : LODI_PCMB_MULTI_CLUSTER;
+			if ( j == 0 )
+				firstGroup = g;
+			else if ( g != firstGroup )
+				distinctGroups = true;
+		}
+		if ( e.clusterId == LODI_PCMB_MULTI_CLUSTER ) {
+			if ( !distinctGroups )
+				return refuse( QString( "PCMB entry %1 claims MULTI_CLUSTER but all instances share cluster %2" )
+					.arg( pi ).arg( firstGroup ) );
+		} else {
+			if ( e.clusterId >= h.groupCount )
+				return refuse( QString( "PCMB entry %1 clusterId %2 is past groupCount %3" )
+					.arg( pi ).arg( e.clusterId ).arg( h.groupCount ) );
+			if ( distinctGroups || firstGroup != e.clusterId )
+				return refuse( QString( "PCMB entry %1 clusterId %2 disagrees with its instance groups (first %3, multi=%4)" )
+					.arg( pi ).arg( e.clusterId ).arg( firstGroup ).arg( distinctGroups ? 1 : 0 ) );
+		}
+	}
+	if ( instCursor != h.pcmbInstanceCount )
+		return refuse( QString( "PCMB entries consume %1 instances, but header pcmbInstanceCount is %2" )
+			.arg( instCursor ).arg( h.pcmbInstanceCount ) );
+	return true;
 }
 
 QString nameOtherMagic( quint32 m )
@@ -297,8 +469,11 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 			.arg( set.worldspaceEdid ).arg( edid.size() ) );
 	if ( !( set.flags & LODI_FLAG_ROW_ORDER_NORTH_UP ) )
 		return fail( QStringLiteral( "flags: ROW_ORDER_NORTH_UP is clear; no other row order is defined" ) );
-	if ( set.flags & ~LODI_FLAGS_KNOWN )
+	const quint32 knownFlags = set.objectBased ? LODI_FLAGS_KNOWN_V14 : LODI_FLAGS_KNOWN;
+	if ( set.flags & ~knownFlags )
 		return fail( QString( "flags 0x%1 has reserved bits set" ).arg( set.flags, 0, 16 ) );
+	if ( !set.objectBased && !set.pcmb.empty() )
+		return fail( QStringLiteral( "PCMB mapping table supplied without objectBased mode" ) );
 	if ( set.lodoIdentity == 0 && !( set.flags & LODI_FLAG_NOLIB ) )
 		return fail( QStringLiteral( "lodoIdentity is 0 without the NOLIB flag" ) );
 	if ( set.lodoIdentity != 0 && ( set.flags & LODI_FLAG_NOLIB ) )
@@ -672,12 +847,13 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 	 * (`groupPerChunk`, WW_LODI_GROUPS_PER_CHUNK=1) is v7..v12's table: a u16
 	 * dense PER CHUNK, a straddling group two ids, one a side. */
 	std::vector<quint8> grpBytes;       // the table exactly as written: u16 or u32 an instance
+	std::vector<quint32> grp;           // final-order cluster id per instance (0 .. groupsTotal - 1)
 	quint32 groupsTotal = 0, groupedPlacements = 0, largestGroup = 0, singletonGroups = 0;
 	if ( set.group ) {
 		if ( !set.vertexAo )
 			return fail( QStringLiteral( "group table without vertex AO: version 7 is a superset of version 6" ) );
 		const bool perChunk = set.groupPerChunk;
-		std::vector<quint32> grp( n, 0 );
+		grp.assign( n, 0 );
 		std::unordered_map<quint32, quint32> dense;     // v13: one map for the whole file
 		std::vector<quint32> members;
 		for ( size_t ci = 0; ci < chunks.size(); ci++ ) {
@@ -915,6 +1091,127 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 		h.version = LODI_VERSION_GROUP_FILE;
 		h.groupStride = LODI_GROUP_STRIDE_FILE;
 	}
+	/* v14, OBJECT-BASED MODE (lane objectlod1, opt-in):
+	 * Builds shared whole-building cluster bounding spheres (`clusterBounds`)
+	 * and optional exact PreCombined -> instance mapping (`PCMB`) table.
+	 * When set.objectBased is false, NONE of this runs and v3..v13 output
+	 * remains bit-for-bit identical. */
+	std::vector<LodiClusterBound> clusterBounds;
+	std::vector<LodiPcmbEntry> pcmbRows;
+	std::vector<quint32> pcmbInst;
+	if ( set.objectBased ) {
+		if ( !set.group || set.groupPerChunk || h.version < LODI_VERSION_GROUP_SKY )
+			return fail( QStringLiteral( "Object-based .lodi requires the file-wide group table (v13+ rules)" ) );
+		h.version = LODI_VERSION_OBJECT_BASED;
+		h.flags |= LODI_FLAG_OBJECT_BASED;
+		h.groupStride = LODI_GROUP_STRIDE_FILE;
+
+		if ( groupsTotal > 0 ) {
+			std::vector<std::vector<SphereD>> clusterSpheres( groupsTotal );
+			for ( size_t i = 0; i < n; i++ ) {
+				const LodiSrcInstance & src = set.instances[order[i]];
+				const quint32 ci = chunkIdx[order[i]];
+				float upos[3] = {};
+				lodiDecodePosition( h, ci, chunks[ci], inst[i], upos );
+				const float qs = lodiScaleQuantised( src.scale );
+				const float ur = std::max( 0.01f, src.boundRadius * qs );
+				clusterSpheres[grp[i]].push_back( SphereD {
+					double( upos[0] ), double( upos[1] ), double( upos[2] ), double( ur )
+				} );
+			}
+			clusterBounds.resize( groupsTotal );
+			for ( quint32 cid = 0; cid < groupsTotal; cid++ ) {
+				if ( clusterSpheres[cid].empty() )
+					return fail( QString( "cluster %1 has zero member instances" ).arg( cid ) );
+				clusterBounds[cid] = enclosingSphereOf( clusterSpheres[cid] );
+			}
+			h.clusterBoundStride = LODI_CLUSTER_BOUND_STRIDE;
+		}
+
+		if ( !set.pcmb.empty() ) {
+			std::vector<quint32> invOrder( n );
+			for ( size_t i = 0; i < n; i++ )
+				invOrder[order[i]] = quint32( i );
+			struct MappedPcmb
+			{
+				LodiPcmbEntry row {};
+				std::vector<quint32> dstInsts;
+			};
+			std::vector<MappedPcmb> mapped;
+			mapped.reserve( set.pcmb.size() );
+			for ( size_t pi = 0; pi < set.pcmb.size(); pi++ ) {
+				const LodiSrcSet::LodiSrcPcmbEntry & se = set.pcmb[pi];
+				if ( se.flags & ~LODI_PCMB_OWN_SHAPE_NAME )
+					return fail( QString( "source PCMB entry %1 sets reserved flag bits 0x%2" ).arg( pi ).arg( se.flags, 0, 16 ) );
+				for ( int k = 0; k < 3; k++ ) {
+					if ( !std::isfinite( se.aabbMin[k] ) || !std::isfinite( se.aabbMax[k] ) || se.aabbMin[k] > se.aabbMax[k] )
+						return fail( QString( "source PCMB entry %1 has invalid AABB axis %2" ).arg( pi ).arg( k ) );
+				}
+				std::vector<quint32> dst;
+				dst.reserve( se.sourceInstances.size() );
+				for ( quint32 sidx : se.sourceInstances ) {
+					if ( sidx >= n )
+						return fail( QString( "source PCMB entry %1 references out-of-range instance %2 (count %3)" )
+							.arg( pi ).arg( sidx ).arg( n ) );
+					dst.push_back( invOrder[sidx] );
+				}
+				if ( dst.empty() )
+					continue;
+				std::sort( dst.begin(), dst.end() );
+				dst.erase( std::unique( dst.begin(), dst.end() ), dst.end() );
+
+				MappedPcmb m;
+				m.row.cellX = se.cellX;
+				m.row.cellY = se.cellY;
+				m.row.meshKey = se.meshKey;
+				m.row.shapeNameHash = se.shapeNameHash;
+				for ( int k = 0; k < 3; k++ ) {
+					m.row.aabbMin[k] = se.aabbMin[k];
+					m.row.aabbMax[k] = se.aabbMax[k];
+				}
+				const quint32 firstGrp = grp[dst[0]];
+				bool sameGrp = true;
+				for ( size_t j = 1; j < dst.size(); j++ )
+					if ( grp[dst[j]] != firstGrp ) {
+						sameGrp = false;
+						break;
+					}
+				m.row.clusterId = sameGrp ? firstGrp : LODI_PCMB_MULTI_CLUSTER;
+				m.row.shapeIndex = se.shapeIndex;
+				m.row.flags = se.flags;
+				m.dstInsts = std::move( dst );
+				mapped.push_back( std::move( m ) );
+			}
+			std::sort( mapped.begin(), mapped.end(), []( const MappedPcmb & a, const MappedPcmb & b ) {
+				return std::tie( a.row.cellX, a.row.cellY, a.row.shapeNameHash, a.row.shapeIndex, a.row.meshKey )
+					< std::tie( b.row.cellX, b.row.cellY, b.row.shapeNameHash, b.row.shapeIndex, b.row.meshKey );
+			} );
+			for ( size_t i = 1; i < mapped.size(); i++ ) {
+				const LodiPcmbEntry & p = mapped[i - 1].row;
+				const LodiPcmbEntry & c = mapped[i].row;
+				if ( p.cellX == c.cellX && p.cellY == c.cellY && p.meshKey == c.meshKey && p.shapeIndex == c.shapeIndex )
+					return fail( QString( "duplicate PCMB shape (%1,%2 key 0x%3 shape %4)" )
+						.arg( c.cellX ).arg( c.cellY ).arg( c.meshKey, 8, 16, QChar( '0' ) ).arg( c.shapeIndex ) );
+			}
+			if ( mapped.size() > 0xFFFFFFFFull )
+				return fail( QStringLiteral( "PCMB table exceeds 2^32 entries" ) );
+			pcmbRows.reserve( mapped.size() );
+			for ( const MappedPcmb & m : mapped ) {
+				if ( pcmbInst.size() + m.dstInsts.size() > 0xFFFFFFFFull )
+					return fail( QStringLiteral( "PCMB instance blob exceeds 2^32 entries" ) );
+				LodiPcmbEntry r = m.row;
+				r.instanceFirst = quint32( pcmbInst.size() );
+				r.instanceCount = quint32( m.dstInsts.size() );
+				pcmbRows.push_back( r );
+				pcmbInst.insert( pcmbInst.end(), m.dstInsts.begin(), m.dstInsts.end() );
+			}
+			if ( !pcmbRows.empty() ) {
+				h.pcmbStride = LODI_PCMB_STRIDE;
+				h.pcmbCount = quint32( pcmbRows.size() );
+				h.pcmbInstanceCount = quint32( pcmbInst.size() );
+			}
+		}
+	}
 	const quint32 headerBytes = lodiHeaderBytes( h.version );
 	QByteArray file;
 	file.resize( qsizetype( headerBytes ) );
@@ -955,6 +1252,13 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 	// v12: the ground stream after everything, so nothing moves
 	if ( !vgnd.empty() )
 		h.offVertexGround = payload( vgnd.data(), quint64( vgnd.size() ) );
+	// v14: shared cluster bounds then PCMB mapping tables, after everything prior
+	if ( !clusterBounds.empty() )
+		h.offClusterBounds = payload( clusterBounds.data(), clusterBounds.size() * sizeof( LodiClusterBound ) );
+	if ( !pcmbRows.empty() ) {
+		h.offPcmb = payload( pcmbRows.data(), pcmbRows.size() * sizeof( LodiPcmbEntry ) );
+		h.offPcmbInstances = payload( pcmbInst.data(), pcmbInst.size() * sizeof( quint32 ) );
+	}
 	h.fileBytes = quint64( file.size() );
 	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( chunks.data() ), qsizetype( chunks.size() * sizeof( LodiChunk ) ) );
 	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( cells.data() ), qsizetype( cells.size() * sizeof( LodiCellRange ) ), h.indexCrc32 );
@@ -977,6 +1281,10 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( vsky.data() ), qsizetype( vsky.size() ), h.indexCrc32 );
 	// v12: the ground stream joins after the sky stream; absent, zero bytes fold in
 	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( vgnd.data() ), qsizetype( vgnd.size() ), h.indexCrc32 );
+	// v14: cluster bounds + PCMB tables join last; absent, zero bytes fold in
+	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( clusterBounds.data() ), qsizetype( clusterBounds.size() * sizeof( LodiClusterBound ) ), h.indexCrc32 );
+	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( pcmbRows.data() ), qsizetype( pcmbRows.size() * sizeof( LodiPcmbEntry ) ), h.indexCrc32 );
+	h.indexCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( pcmbInst.data() ), qsizetype( pcmbInst.size() * sizeof( quint32 ) ), h.indexCrc32 );
 
 	putLE<quint32>( file, H_MAGIC, LODI_MAGIC );
 	putLE<quint32>( file, H_VERSION, h.version );
@@ -1042,6 +1350,17 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 		putLE<quint64>( file, H_OFF_VGND, h.offVertexGround );
 		putLE<quint32>( file, H_VGNDBYTES, h.vertexGroundBytes );
 	}
+	if ( !clusterBounds.empty() ) {
+		putLE<quint16>( file, H_CLUSTERBOUND_STRIDE, h.clusterBoundStride );
+		putLE<quint64>( file, H_OFF_CLUSTERBOUNDS, h.offClusterBounds );
+	}
+	if ( !pcmbRows.empty() ) {
+		putLE<quint16>( file, H_PCMB_STRIDE, h.pcmbStride );
+		putLE<quint64>( file, H_OFF_PCMB, h.offPcmb );
+		putLE<quint64>( file, H_OFF_PCMB_INST, h.offPcmbInstances );
+		putLE<quint32>( file, H_PCMB_COUNT, h.pcmbCount );
+		putLE<quint32>( file, H_PCMB_INST_COUNT, h.pcmbInstanceCount );
+	}
 	/* The crc window is 0x10 .. headerBytes - 1. On a v3..v6 file headerBytes is
 	 * 256 and the window is the one it always was, which is what keeps a v6
 	 * bake byte-identical across this lane. */
@@ -1088,6 +1407,10 @@ bool lodiWrite( const QString & path, const LodiSrcSet & set, LodiHeader * heade
 			if ( !set.instances[i].vertexGround.empty() )
 				stats->vertexGroundPlacements++;
 		stats->version = h.version;
+		stats->objectBased = set.objectBased;
+		stats->clusterBounds = quint32( clusterBounds.size() );
+		stats->pcmbEntries = h.pcmbCount;
+		stats->pcmbInstances = h.pcmbInstanceCount;
 	}
 	return true;
 }
@@ -1135,9 +1458,9 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 		&& h.version != LODI_VERSION_GROUP_SKY && h.version != LODI_VERSION_HORIZON
 		&& h.version != LODI_VERSION_SCRAPPABLE && h.version != LODI_VERSION_WIDE_SCALE
 		&& h.version != LODI_VERSION_INITIALLY_DISABLED && h.version != LODI_VERSION_VERTEX_GROUND
-		&& h.version != LODI_VERSION_GROUP_FILE )
+		&& h.version != LODI_VERSION_GROUP_FILE && h.version != LODI_VERSION_OBJECT_BASED )
 		return refuse( QString( "version %1; this reader knows %2 to %3" )
-			.arg( h.version ).arg( LODI_VERSION ).arg( LODI_VERSION_GROUP_FILE ) );
+			.arg( h.version ).arg( LODI_VERSION ).arg( LODI_VERSION_OBJECT_BASED ) );
 	/* v7's header BLOCK is 512 bytes. On every older version this is still 256
 	 * and the crc window below is the one it always was. */
 	const quint32 headerBytes = lodiHeaderBytes( h.version );
@@ -1152,8 +1475,15 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 	h.flags = getLE<quint32>( p + H_FLAGS );
 	if ( !( h.flags & LODI_FLAG_ROW_ORDER_NORTH_UP ) )
 		return refuse( QStringLiteral( "flags: ROW_ORDER_NORTH_UP is clear (the .lodl mirror trap)" ) );
-	if ( h.flags & ~LODI_FLAGS_KNOWN )
+	const bool isV14 = ( h.version == LODI_VERSION_OBJECT_BASED );
+	if ( h.flags & ~( isV14 ? LODI_FLAGS_KNOWN_V14 : LODI_FLAGS_KNOWN ) ) {
+		if ( !isV14 && ( h.flags & LODI_FLAG_OBJECT_BASED ) )
+			return refuse( QString( "version %1 sets LODI_FLAG_OBJECT_BASED (0x8), which is reserved below version %2" )
+				.arg( h.version ).arg( LODI_VERSION_OBJECT_BASED ) );
 		return refuse( QString( "flags 0x%1 has reserved bits set" ).arg( h.flags, 0, 16 ) );
+	}
+	if ( isV14 && !( h.flags & LODI_FLAG_OBJECT_BASED ) )
+		return refuse( QStringLiteral( "version 14 without LODI_FLAG_OBJECT_BASED (0x8)" ) );
 	h.pluginCorpusHash = getLE<quint64>( p + H_PLUGIN );
 	h.objectCorpusHash = getLE<quint64>( p + H_OBJECT );
 	h.lodoIdentity = getLE<quint64>( p + H_IDENTITY );
@@ -1210,8 +1540,10 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 	 * carries the stream (lane HORIZONOUT, 2026-09-19). v9 is the v7 layout plus
 	 * the scrappable flag bit and carries no stream, so it is v7-shaped here. */
 	const bool v8 = ( h.version == LODI_VERSION_HORIZON );
+	// v14 = v13 layout + shared cluster bounds + optional PCMB table
+	const bool v14 = ( h.version == LODI_VERSION_OBJECT_BASED );
 	// v13 = the v12 layout with the group word a file-wide u32; its ground stream is OPTIONAL
-	const bool v13 = ( h.version == LODI_VERSION_GROUP_FILE );
+	const bool v13 = ( h.version == LODI_VERSION_GROUP_FILE ) || v14;
 	// v12 = the v11 layout + the ground-contact stream at 0x130 (NOT a superset of the retired v8)
 	const bool v12 = ( h.version == LODI_VERSION_VERTEX_GROUND ) || v13;
 	const bool v7 = ( h.version == LODI_VERSION_GROUP_SKY ) || v8
@@ -1258,7 +1590,7 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 				return refuse( QStringLiteral( "version 7 carrying neither a group table (header 0x100) nor a "
 					"vertex-sky stream (header 0x110). Version 7 IS one of the two; a bake with neither is "
 					"written at version 6, which is what makes the way back byte-identical" ) );
-			if ( v13 && h.offGroup == 0 )
+			if ( v13 && ( h.instanceCount > 0 || !v14 ) && h.offGroup == 0 )
 				return refuse( QStringLiteral( "version 13 with no group table (header 0x100 is 0). The file-wide "
 					"group word is what version 13 IS: a bake without a group table is written at 7 to 12" ) );
 			if ( h.offGroup ) {
@@ -1341,6 +1673,36 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 					"%3 bytes at 0x138). The ground-contact stream is a version-12 payload" )
 					.arg( h.version ).arg( getLE<quint64>( p + H_OFF_VGND ) ).arg( getLE<quint32>( p + H_VGNDBYTES ) ) );
 			}
+			if ( v14 ) {
+				h.clusterBoundStride = getLE<quint16>( p + H_CLUSTERBOUND_STRIDE );
+				h.pcmbStride = getLE<quint16>( p + H_PCMB_STRIDE );
+				h.offClusterBounds = getLE<quint64>( p + H_OFF_CLUSTERBOUNDS );
+				h.offPcmb = getLE<quint64>( p + H_OFF_PCMB );
+				h.offPcmbInstances = getLE<quint64>( p + H_OFF_PCMB_INST );
+				h.pcmbCount = getLE<quint32>( p + H_PCMB_COUNT );
+				h.pcmbInstanceCount = getLE<quint32>( p + H_PCMB_INST_COUNT );
+				if ( h.groupCount ) {
+					if ( h.offClusterBounds == 0 || h.clusterBoundStride != LODI_CLUSTER_BOUND_STRIDE )
+						return refuse( QString( "version 14 with %1 groups requires cluster bounds (offset 0x140 = %2, stride 0x13C = %3)" )
+							.arg( h.groupCount ).arg( h.offClusterBounds ).arg( h.clusterBoundStride ) );
+				} else if ( h.offClusterBounds != 0 || h.clusterBoundStride != 0 ) {
+					return refuse( QString( "groupCount is 0 but v14 cluster-bound header words are non-zero (offset %1, stride %2)" )
+						.arg( h.offClusterBounds ).arg( h.clusterBoundStride ) );
+				}
+				if ( h.pcmbCount == 0 ) {
+					if ( h.pcmbStride != 0 || h.offPcmb != 0 || h.offPcmbInstances != 0 || h.pcmbInstanceCount != 0 )
+						return refuse( QString( "pcmbCount is 0 but v14 PCMB header words are non-zero (stride %1, pcmb %2, insts %3, count %4)" )
+							.arg( h.pcmbStride ).arg( h.offPcmb ).arg( h.offPcmbInstances ).arg( h.pcmbInstanceCount ) );
+				} else if ( h.pcmbStride != LODI_PCMB_STRIDE || h.offPcmb == 0 || h.offPcmbInstances == 0 || h.pcmbInstanceCount < h.pcmbCount ) {
+					return refuse( QString( "version 14 PCMB table (entries %1): bad header words (stride %2, offPcmb %3, offPcmbInst %4, instCount %5)" )
+						.arg( h.pcmbCount ).arg( h.pcmbStride ).arg( h.offPcmb ).arg( h.offPcmbInstances ).arg( h.pcmbInstanceCount ) );
+				}
+			} else {
+				for ( int i = H_CLUSTERBOUND_STRIDE; i < H_RESERVED_160; i++ )
+					if ( p[i] != 0 )
+						return refuse( QString( "version %1 carrying version-14 header words at 0x%2; object-based payloads are a version-14 field" )
+							.arg( h.version ).arg( i, 3, 16, QChar( '0' ) ) );
+			}
 		} else if ( getLE<quint64>( p + H_OFF_GROUP ) != 0 || getLE<quint64>( p + H_OFF_VSKY ) != 0 ) {
 			/* A v5 or v6 file whose header block ends at 0x100 cannot be
 			 * carrying these words. Named, not left to the pad sweep, for the
@@ -1416,7 +1778,9 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 			return refuse( QString( "reserved header byte at 0x%1 is not zero" ).arg( i, 2, 16, QChar( '0' ) ) );
 	if ( v7 )
 		for ( int i = v8 ? H_RESERVED_130 : H_RESERVED_11C; i < int( LODI_HEADER_BYTES_V7 ); i++ )
-			if ( !( v12 && i >= H_OFF_VGND && i < H_RESERVED_13C ) && p[i] != 0 )   // v12: 0x130..0x13B are its words
+			if ( !( v12 && i >= H_OFF_VGND && i < H_RESERVED_13C )
+				&& !( v14 && i >= H_CLUSTERBOUND_STRIDE && i < H_RESERVED_160 )
+				&& p[i] != 0 )   // v12: 0x130..0x13B; v14: 0x13C..0x15F
 				return refuse( QString( "reserved header byte at 0x%1 is not zero" ).arg( i, 3, 16, QChar( '0' ) ) );
 	if ( h.fileBytes != quint64( file.size() ) )
 		return refuse( QString( "fileBytes %1 but the file is %2 bytes" ).arg( h.fileBytes ).arg( file.size() ) );
@@ -1444,7 +1808,7 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 		{ "cold blob", h.offCold, quint64( h.instanceCount ) * sizeof( LodiCold ) },
 		{ "occluder table", h.offOccluders, quint64( h.occluderCount ) * sizeof( LodiOccluder ) },
 		{ "occluder range blob", h.offOccluderRanges, occRangeBytes } };
-	int iAgg = -1, iPao = -1, iVao = -1, iGrp = -1, iVsky = -1, iVhor = -1, iVgnd = -1;   //!< where the optional payloads landed in `tabs`, or -1
+	int iAgg = -1, iPao = -1, iVao = -1, iGrp = -1, iVsky = -1, iVhor = -1, iVgnd = -1, iCb = -1, iPcmb = -1, iPcmbInst = -1;   //!< where the optional payloads landed in `tabs`, or -1
 	if ( h.version == LODI_VERSION_AGGREGATE || ( v5 && h.aggregateCount ) ) {
 		iAgg = int( tabs.size() );
 		tabs.push_back( { "aggregate table", h.offAggregates,
@@ -1479,6 +1843,17 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 	if ( v12 && h.offVertexGround ) {
 		iVgnd = int( tabs.size() );
 		tabs.push_back( { "vertex-ground stream", h.offVertexGround, quint64( h.vertexGroundBytes ) } );
+	}
+	// v14: shared cluster bounds then PCMB mapping tables
+	if ( v14 && h.offClusterBounds ) {
+		iCb = int( tabs.size() );
+		tabs.push_back( { "cluster bound table", h.offClusterBounds, quint64( h.groupCount ) * sizeof( LodiClusterBound ) } );
+	}
+	if ( v14 && h.offPcmb ) {
+		iPcmb = int( tabs.size() );
+		tabs.push_back( { "PCMB mapping table", h.offPcmb, quint64( h.pcmbCount ) * sizeof( LodiPcmbEntry ) } );
+		iPcmbInst = int( tabs.size() );
+		tabs.push_back( { "PCMB instance table", h.offPcmbInstances, quint64( h.pcmbInstanceCount ) * sizeof( quint32 ) } );
 	}
 	quint64 prevEnd = headerBytes;
 	for ( const Tab & t : tabs ) {
@@ -1525,6 +1900,12 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 		// v12: the ground stream joins after the sky stream, as the writer folds it
 		if ( iVgnd >= 0 )
 			icrc = lodvCrc32( p + tabs[iVgnd].off, qsizetype( tabs[iVgnd].bytes ), icrc );
+		if ( iCb >= 0 )
+			icrc = lodvCrc32( p + tabs[iCb].off, qsizetype( tabs[iCb].bytes ), icrc );
+		if ( iPcmb >= 0 )
+			icrc = lodvCrc32( p + tabs[iPcmb].off, qsizetype( tabs[iPcmb].bytes ), icrc );
+		if ( iPcmbInst >= 0 )
+			icrc = lodvCrc32( p + tabs[iPcmbInst].off, qsizetype( tabs[iPcmbInst].bytes ), icrc );
 		if ( icrc != h.indexCrc32 )
 			return refuse( QString( "indexCrc32 0x%1 does not match the chunk table + cell ranges + occluders%2%3 (0x%4)" )
 				.arg( h.indexCrc32, 8, 16, QChar( '0' ) )
@@ -1731,6 +2112,29 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 						"the two streams are one vertex population" ).arg( i ).arg( hn ).arg( an )
 						.arg( h.horizonAzimuths ).arg( an * quint32( h.horizonAzimuths ) ) );
 			}
+	}
+	if ( iCb >= 0 ) {
+		T.clusterBounds.resize( h.groupCount );
+		if ( h.groupCount )
+			std::memcpy( T.clusterBounds.data(), p + h.offClusterBounds, size_t( h.groupCount ) * sizeof( LodiClusterBound ) );
+		for ( size_t ci = 0; ci < T.clusterBounds.size(); ci++ ) {
+			const LodiClusterBound & cb = T.clusterBounds[ci];
+			if ( !std::isfinite( cb.centre[0] ) || !std::isfinite( cb.centre[1] ) || !std::isfinite( cb.centre[2] )
+				|| !std::isfinite( cb.radius ) || cb.radius <= 0.0f )
+				return refuse( QString( "cluster bound %1 has invalid sphere (%2,%3,%4 r=%5)" )
+					.arg( ci ).arg( double( cb.centre[0] ) ).arg( double( cb.centre[1] ) )
+					.arg( double( cb.centre[2] ) ).arg( double( cb.radius ) ) );
+		}
+	}
+	if ( iPcmb >= 0 ) {
+		T.pcmbEntries.resize( h.pcmbCount );
+		T.pcmbInstances.resize( h.pcmbInstanceCount );
+		if ( h.pcmbCount )
+			std::memcpy( T.pcmbEntries.data(), p + h.offPcmb, size_t( h.pcmbCount ) * sizeof( LodiPcmbEntry ) );
+		if ( h.pcmbInstanceCount )
+			std::memcpy( T.pcmbInstances.data(), p + h.offPcmbInstances, size_t( h.pcmbInstanceCount ) * sizeof( quint32 ) );
+		if ( !decodePcmbSliceCheck( T, h, error ) )
+			return false;
 	}
 
 	if ( payloadCheck ) {
@@ -1998,6 +2402,27 @@ bool lodiRead( const QString & path, LodiHeader * header, LodiTable * table,
 			if ( cursor != h.coveredCount )
 				return refuse( QString( "the aggregates cover %1 entries of the blob's %2" ).arg( cursor ).arg( h.coveredCount ) );
 		}
+		if ( v14 && !T.clusterBounds.empty() ) {
+			for ( size_t ci = 0; ci < T.chunks.size(); ci++ ) {
+				const LodiChunk & c = T.chunks[ci];
+				for ( quint32 i = c.instanceFirst; i < c.instanceFirst + c.instanceCount; i++ ) {
+					const quint32 gid = T.group[i];
+					const LodiClusterBound & cb = T.clusterBounds[gid];
+					float upos[3] = {};
+					lodiDecodePosition( h, quint32( ci ), c, T.instances[i], upos );
+					const float dx = upos[0] - cb.centre[0];
+					const float dy = upos[1] - cb.centre[1];
+					const float dz = upos[2] - cb.centre[2];
+					const float dist = std::sqrt( dx * dx + dy * dy + dz * dz );
+					if ( dist > cb.radius + 0.01f )
+						return refuse( QString( "cluster %1 sphere (%2,%3,%4 r=%5) does not cover member instance %6 at (%7,%8,%9), dist %10" )
+							.arg( gid ).arg( double( cb.centre[0] ) ).arg( double( cb.centre[1] ) )
+							.arg( double( cb.centre[2] ) ).arg( double( cb.radius ) ).arg( i )
+							.arg( double( upos[0] ) ).arg( double( upos[1] ) ).arg( double( upos[2] ) )
+							.arg( double( dist ) ) );
+				}
+			}
+		}
 	}
 	if ( header )
 		*header = h;
@@ -2067,6 +2492,14 @@ QStringList lodiDescribe( const LodiHeader & h, const LodiTable * table )
 		<< QString( "aggSwitchPx %1" ).arg( double( h.aggSwitchPx ), 0, 'f', 3 )
 		<< QString( "aggBandRatio %1" ).arg( double( h.aggBandRatio ), 0, 'f', 3 )
 		<< QString( "fileBytes %1" ).arg( h.fileBytes );
+	if ( h.version >= LODI_VERSION_OBJECT_BASED )
+		out << QString( "clusterBoundStride %1" ).arg( h.clusterBoundStride )
+			<< QString( "pcmbStride %1" ).arg( h.pcmbStride )
+			<< QString( "offClusterBounds %1" ).arg( h.offClusterBounds )
+			<< QString( "offPcmb %1" ).arg( h.offPcmb )
+			<< QString( "offPcmbInstances %1" ).arg( h.offPcmbInstances )
+			<< QString( "pcmbCount %1" ).arg( h.pcmbCount )
+			<< QString( "pcmbInstanceCount %1" ).arg( h.pcmbInstanceCount );
 	if ( table ) {
 		quint32 scol = 0, trees = 0;
 		for ( size_t i = 0; i < table->cold.size(); i++ ) {
@@ -2224,6 +2657,26 @@ QStringList lodiDescribe( const LodiHeader & h, const LodiTable * table )
 		 * HORIZONOUT), so there is nothing here to read back. The five header
 		 * words above still print, which is what tells a person a v8 file in
 		 * front of them carries one. */
+		if ( !table->clusterBounds.empty() ) {
+			double rSum = 0.0;
+			float rMax = 0.0f;
+			for ( const LodiClusterBound & cb : table->clusterBounds ) {
+				rSum += double( cb.radius );
+				rMax = std::max( rMax, cb.radius );
+			}
+			out << QString( "clusterBounds %1" ).arg( table->clusterBounds.size() )
+				<< QString( "clusterRadiusMean %1" ).arg( rSum / double( table->clusterBounds.size() ), 0, 'f', 1 )
+				<< QString( "clusterRadiusMax %1" ).arg( double( rMax ), 0, 'f', 1 );
+		}
+		if ( !table->pcmbEntries.empty() ) {
+			quint32 multi = 0;
+			for ( const LodiPcmbEntry & pe : table->pcmbEntries )
+				if ( pe.clusterId == LODI_PCMB_MULTI_CLUSTER )
+					multi++;
+			out << QString( "pcmbEntries %1" ).arg( table->pcmbEntries.size() )
+				<< QString( "pcmbMultiCluster %1" ).arg( multi )
+				<< QString( "pcmbInstances %1" ).arg( table->pcmbInstances.size() );
+		}
 	}
 	return out;
 }

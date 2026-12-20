@@ -60,6 +60,7 @@ namespace
  * reader uses still sits where it did; only the first section moved, and it is
  * addressed by an offset in the header. The writer emits 2; both are read. */
 constexpr quint32 LODL_VERSION = 4;
+constexpr quint32 LODL_VERSION_MAX_READ = 5;
 constexpr quint32 LODL_VERSION_MIN = 1;
 constexpr qsizetype LODL_HEADER_V1 = 0x98;
 constexpr qsizetype LODL_HEADER_V2 = 0xA0;
@@ -80,6 +81,8 @@ constexpr qsizetype LODL_HEADER_V3_OLD = 0xF8;
 /* Version 4 (lane WATERSKYVISFAR1) = version 3 + the sky plane's u64 offset at 0x100, its u32 rate at 0x108 and a
  * reserved u32. Written only when the sky plane is; a file without it stays version 3, byte for byte. */
 constexpr qsizetype LODL_HEADER_V4 = 0x110;
+/* Version 5 extends the header to 0x120; bytes 0x00..0x10F match version 4 and oLtex >= 0x120. */
+constexpr qsizetype LODL_HEADER_V5 = 0x120;
 
 /*! Header size by version -- a TABLE, not a ternary.
  *
@@ -97,6 +100,7 @@ static inline qsizetype lodtHeaderBytes( int version )
 	case 2:  return LODL_HEADER_V2;
 	case 3:  return LODL_HEADER_V3;
 	case 4:  return LODL_HEADER_V4;
+	case 5:  return LODL_HEADER_V5;
 	default: return 0;
 	}
 }
@@ -1806,51 +1810,153 @@ static bool lodtBuildWater( const WaterInput & in, quint64 baseOffset,
 	// the shore sweep, on the full grid, before any subsampling
 	std::vector<quint16> shore;
 	qint64 seamEdges = 0;
+	const bool shoreUseEdt = in.opt.shore && !in.opt.shorePerBody;
 	if ( in.opt.shore ) {
-		/* A 3-4 chamfer of each wet texel's distance to land through water. With
-		 * opt.shorePerBody (the old rule) a neighbour of a different body counts
-		 * as a shore at distance zero, so each body has a shore along a seam. */
-		const quint16 BIG = 60000;
-		/* Lane WATERWETBAKE1: with shoreLand the same sweep runs on the dry side too, so a land texel
-		 * carries its distance to the nearest wet texel; the wet rule never reads a dry value. */
 		const bool land = in.opt.shoreLand;
-		shore.assign( size_t( samples ), 0 );
-		for ( size_t i = 0; i < grid.size(); i++ )
-			shore[i] = ( grid[i] || land ) ? BIG : 0;
-		auto step = [&]( qint64 y, qint64 x, qint64 ny, qint64 nx, int w ) {
-			if ( ny < 0 || ny >= gh || nx < 0 || nx >= gw )
-				return;
-			const size_t at = size_t( y * gw + x ), nat = size_t( ny * gw + nx );
-			if ( !grid[at] ) {
-				if ( !land )
+		if ( shoreUseEdt ) {
+			/* Exact 2D separable Euclidean Distance Transform (Felzenszwalb-Huttenlocher 2012) at 1/16-texel
+			 * internal precision (same 2-byte/sample peak RAM as the legacy 3-4 chamfer, zero 45-degree kinks).
+			 * Wet and dry sets are disjoint, so both sides share `shore` in-place without overwriting each other. */
+			const int INF_DY = 32000;
+			const float INF_F = 1.0e20f;
+			shore.assign( size_t( samples ), quint16( 0 ) );
+			std::vector<float> f( static_cast<size_t>( gw ) );
+			std::vector<float> d2( static_cast<size_t>( gw ) );
+			std::vector<int> v( static_cast<size_t>( gw ) );
+			std::vector<float> z( static_cast<size_t>( gw ) + 1 );
+
+			auto edt1d = [&]( int n ) {
+				int k = 0;
+				v[0] = 0;
+				z[0] = -INF_F;
+				z[1] = +INF_F;
+				for ( int q = 1; q < n; q++ ) {
+					if ( f[size_t( q )] >= INF_F * 0.5f )
+						continue;
+					if ( k == 0 && f[size_t( v[0] )] >= INF_F * 0.5f ) {
+						v[0] = q;
+						z[0] = -INF_F;
+						z[1] = +INF_F;
+						continue;
+					}
+					float s = 0.0f;
+					while ( true ) {
+						const int r = v[size_t( k )];
+						s = ( ( f[size_t( q )] + float( q ) * float( q ) )
+							- ( f[size_t( r )] + float( r ) * float( r ) ) ) / ( 2.0f * float( q - r ) );
+						if ( s > z[size_t( k )] || k == 0 )
+							break;
+						k--;
+					}
+					k++;
+					v[size_t( k )] = q;
+					z[size_t( k )] = s;
+					z[size_t( k + 1 )] = +INF_F;
+				}
+				if ( k == 0 && f[size_t( v[0] )] >= INF_F * 0.5f ) {
+					for ( int q = 0; q < n; q++ )
+						d2[size_t( q )] = INF_F;
 					return;
-				const quint16 dcand = grid[nat] ? quint16( w )
-					: quint16( qMin( int( shore[nat] ) + w, int( BIG ) ) );
-				if ( dcand < shore[at] )
-					shore[at] = dcand;
-				return;
-			}
-			// Lane WATERBODYSEAM1: another body's water is still water, so only land seeds the distance.
-			const quint16 cand = ( grid[nat] == grid[at] || ( grid[nat] && !in.opt.shorePerBody ) )
-				? quint16( qMin( int( shore[nat] ) + w, int( BIG ) ) )
-				: quint16( w );
-			if ( cand < shore[at] )
-				shore[at] = cand;
-		};
-		for ( qint64 y = 0; y < gh; y++ )
-			for ( qint64 x = 0; x < gw; x++ ) {
-				step( y, x, y - 1, x, 3 );
-				step( y, x, y - 1, x - 1, 4 );
-				step( y, x, y - 1, x + 1, 4 );
-				step( y, x, y, x - 1, 3 );
-			}
-		for ( qint64 y = gh - 1; y >= 0; y-- )
-			for ( qint64 x = gw - 1; x >= 0; x-- ) {
-				step( y, x, y + 1, x, 3 );
-				step( y, x, y + 1, x - 1, 4 );
-				step( y, x, y + 1, x + 1, 4 );
-				step( y, x, y, x + 1, 3 );
-			}
+				}
+				k = 0;
+				for ( int q = 0; q < n; q++ ) {
+					while ( z[size_t( k + 1 )] < float( q ) )
+						k++;
+					const float dx = float( q - v[size_t( k )] );
+					d2[size_t( q )] = dx * dx + f[size_t( v[size_t( k )] )];
+				}
+			};
+
+			auto runEdtSide = [&]( bool targetWet ) {
+				for ( qint64 x = 0; x < gw; x++ ) {
+					int d = INF_DY;
+					for ( qint64 y = 0; y < gh; y++ ) {
+						const size_t at = size_t( y * gw + x );
+						if ( ( grid[at] != 0 ) != targetWet ) {
+							d = 0;
+						} else {
+							if ( d < INF_DY )
+								d++;
+							shore[at] = quint16( d );
+						}
+					}
+					d = INF_DY;
+					for ( qint64 y = gh - 1; y >= 0; y-- ) {
+						const size_t at = size_t( y * gw + x );
+						if ( ( grid[at] != 0 ) != targetWet ) {
+							d = 0;
+						} else {
+							if ( d < INF_DY )
+								d++;
+							if ( d < int( shore[at] ) )
+								shore[at] = quint16( d );
+						}
+					}
+				}
+				for ( qint64 y = 0; y < gh; y++ ) {
+					for ( qint64 x = 0; x < gw; x++ ) {
+						const size_t at = size_t( y * gw + x );
+						if ( ( grid[at] != 0 ) != targetWet ) {
+							f[size_t( x )] = 0.0f;
+						} else {
+							const int dy = int( shore[at] );
+							f[size_t( x )] = dy < INF_DY ? float( dy ) * float( dy ) : INF_F;
+						}
+					}
+					edt1d( int( gw ) );
+					for ( qint64 x = 0; x < gw; x++ ) {
+						const size_t at = size_t( y * gw + x );
+						if ( ( grid[at] != 0 ) != targetWet )
+							continue;
+						const double dist = d2[size_t( x )] < INF_F * 0.5f ? std::sqrt( double( d2[size_t( x )] ) ) : 3750.0;
+						shore[at] = quint16( qMin( 60000.0, dist * 16.0 + 0.5 ) );
+					}
+				}
+			};
+
+			runEdtSide( true );
+			if ( land )
+				runEdtSide( false );
+		} else {
+			/* Legacy 3-4 chamfer for --shore-per-body (body seams act as shore). */
+			const quint16 BIG = 60000;
+			shore.assign( size_t( samples ), 0 );
+			for ( size_t i = 0; i < grid.size(); i++ )
+				shore[i] = ( grid[i] || land ) ? BIG : 0;
+			auto step = [&]( qint64 y, qint64 x, qint64 ny, qint64 nx, int w ) {
+				if ( ny < 0 || ny >= gh || nx < 0 || nx >= gw )
+					return;
+				const size_t at = size_t( y * gw + x ), nat = size_t( ny * gw + nx );
+				if ( !grid[at] ) {
+					if ( !land )
+						return;
+					const quint16 dcand = grid[nat] ? quint16( w )
+						: quint16( qMin( int( shore[nat] ) + w, int( BIG ) ) );
+					if ( dcand < shore[at] )
+						shore[at] = dcand;
+					return;
+				}
+				const quint16 cand = ( grid[nat] == grid[at] || ( grid[nat] && !in.opt.shorePerBody ) )
+					? quint16( qMin( int( shore[nat] ) + w, int( BIG ) ) )
+					: quint16( w );
+				if ( cand < shore[at] )
+					shore[at] = cand;
+			};
+			for ( qint64 y = 0; y < gh; y++ )
+				for ( qint64 x = 0; x < gw; x++ ) {
+					step( y, x, y - 1, x, 3 );
+					step( y, x, y - 1, x - 1, 4 );
+					step( y, x, y - 1, x + 1, 4 );
+					step( y, x, y, x - 1, 3 );
+				}
+			for ( qint64 y = gh - 1; y >= 0; y-- )
+				for ( qint64 x = gw - 1; x >= 0; x-- ) {
+					step( y, x, y + 1, x, 3 );
+					step( y, x, y + 1, x - 1, 4 );
+					step( y, x, y + 1, x + 1, 4 );
+					step( y, x, y, x + 1, 3 );
+				}
+		}
 		if ( !in.opt.shorePerBody )
 			for ( qint64 y = 0; y < gh; y++ )
 				for ( qint64 x = 0; x < gw; x++ ) {
@@ -1921,9 +2027,9 @@ static bool lodtBuildWater( const WaterInput & in, quint64 baseOffset,
 					for ( int i = 0; i < bodyS; i++ ) {
 						const qint64 gx = qint64( tx ) * spc + qint64( i ) * stepB;
 						const size_t at = size_t( gy * gw + gx );
-						/* chamfer units are thirds of a texel; a texel is
+						/* EDT units are 1/16 of a texel (legacy 3-4 chamfer is 1/3); a texel is
 						 * 4096/spc world units and a step is 32 of them. */
-						const double texels = double( shore[at] ) / 3.0;
+						const double texels = double( shore[at] ) / ( shoreUseEdt ? 16.0 : 3.0 );
 						const double units = texels * ( 4096.0 / double( spc ) );
 						const int v = ( grid[at] || in.opt.shoreLand )
 							? int( qMin( 255.0, units / double( LODL_SHORE_QUANTUM ) + 0.5 ) )
@@ -4155,9 +4261,9 @@ bool LodtFile::open( const QString & path, QString * error )
 		/* And the version refusal comes FIRST now, not after the prefix read:
 		 * an unknown version has no header size, so there is nothing honest to
 		 * measure the offsets against. */
-		if ( !hdrBytes || quint32( ver ) < LODL_VERSION_MIN || quint32( ver ) > LODL_VERSION )
+		if ( !hdrBytes || quint32( ver ) < LODL_VERSION_MIN || quint32( ver ) > LODL_VERSION_MAX_READ )
 			return fail( QStringLiteral( "unsupported version %1 (this reader knows %2..%3)" )
-				.arg( ver ).arg( LODL_VERSION_MIN ).arg( LODL_VERSION ) );
+				.arg( ver ).arg( LODL_VERSION_MIN ).arg( LODL_VERSION_MAX_READ ) );
 		const quint64 dataAt = rd<quint64>( buf, 0x88 );
 		const quint64 total = rd<quint64>( buf, 0x90 );
 		/* Version 3's floor is the pre-WATER1 0xF8 header (see LODL_HEADER_V3):

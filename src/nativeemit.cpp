@@ -10,6 +10,8 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodifile.h"
 #include "features/far-lod/lodpplace.h"
 #include "features/far-lod/lodgen.h"
+#include "features/near/cellpcmb.h"
+#include "features/near/cellprevisrule.h"
 #include "esmdata.h"
 #include "features/far-lod/lodgenlayout.h"
 #include "features/far-lod/lodgenparallel.h"
@@ -29,6 +31,7 @@ BSD License - see nifskope.h
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
 #include <QSet>
@@ -136,6 +139,8 @@ struct State
 	 *  and `--occluders piece` are the exact ways back. */
 	bool identityJoinContact = true;
 	bool occluderBuilding = true;
+	bool objectBased = true;         //!< v14 `"Object-based"` mode (PCMB + building clusters, default ON)
+	QString hlodPlanPath;            //!< optional HLOD cluster merge-plan JSON output (`--hlod-plan`)
 	QHash<QPair<quint32, int>, int> byKey;        //!< (ref, part) -> arrival index
 	std::vector<Arrival> arrivals;
 	std::map<std::tuple<int, int, int, int>, int> byObject;   //!< (chunkX, chunkY, dim, objectIndex) -> arrival
@@ -186,6 +191,8 @@ struct NativeLadderOptions
 	float identityJoinGap = 64.0f;      //!< v7 grouping: the MESH-to-MESH gap two placements join at
 	bool identityJoinContact = true;    //!< IDENT1: the contact join (off = the proximity rule above)
 	bool occluderBuilding = true;       //!< IDENT1: one occluder a building group (off = one a piece)
+	bool objectBased = true;            //!< `"Object-based"` bake mode (`--lod-mode object`, default ON; `--lod-mode cell` opts out)
+	QString hlodPlanPath;               //!< optional HLOD cluster merge-plan JSON output (`--hlod-plan`)
 };
 
 NativeLadderOptions & ladderOpts()
@@ -1102,6 +1109,8 @@ void lodgenNativeBegin( const EsmWorld * world, const QString & outDir, NativeMo
 	s.identityJoinGap = o.identityJoinGap;
 	s.identityJoinContact = o.identityJoinContact && !o.identityJoinLegacy;
 	s.occluderBuilding = o.occluderBuilding;
+	s.objectBased = o.objectBased;
+	s.hlodPlanPath = o.hlodPlanPath;
 }
 
 void lodgenNativeLadderOptions( bool libraryNear, bool ladderFoliage, float silhouetteMin, bool placementAo )
@@ -1154,6 +1163,16 @@ void lodgenNativeIdentityContactOption( bool contact, bool occluderBuilding )
 {
 	ladderOpts().identityJoinContact = contact;
 	ladderOpts().occluderBuilding = occluderBuilding;
+}
+
+void lodgenNativeObjectBasedOption( bool objectBased )
+{
+	ladderOpts().objectBased = objectBased;
+}
+
+void lodgenNativeHlodPlanOption( const QString & jsonPath )
+{
+	ladderOpts().hlodPlanPath = jsonPath;
 }
 
 bool lodgenNativeActive()
@@ -2250,6 +2269,360 @@ QString lodgenNativeLandmarksDigest()
 }
 
 
+namespace
+{
+
+struct ParsedPcmbPoint
+{
+	float t[3] = { 0.0f, 0.0f, 0.0f };
+	float centre[3] = { 0.0f, 0.0f, 0.0f };
+	float radius = 0.0f;
+};
+
+struct ParsedPcmbShape
+{
+	quint16 shapeIndex = 0;
+	quint16 flags = 0;
+	quint64 shapeNameHash = 0;
+	float aabbMin[3] = { 0.0f, 0.0f, 0.0f };
+	float aabbMax[3] = { 0.0f, 0.0f, 0.0f };
+	std::vector<ParsedPcmbPoint> pcd;
+};
+
+struct ObjectModeStats
+{
+	quint64 kitJoins = 0;
+	quint64 pcmbJoins = 0;
+	quint32 xcriCells = 0;
+	quint32 xcriMeshes = 0;
+	quint32 nifLoaded = 0;
+	quint32 nifStale = 0;
+	quint32 nifMissing = 0;
+};
+
+bool readNifStrings( const std::uint8_t * d, std::size_t n, std::vector<std::string> & strings, std::uint32_t & bsVer )
+{
+	strings.clear();
+	bsVer = 0;
+	std::size_t nl = 0;
+	while ( nl < n && nl < 64 && d[nl] != '\n' )
+		nl++;
+	if ( nl >= n || d[nl] != '\n' )
+		return false;
+	WwPcmb::detail::Rd r{ d, n, nl + 1 };
+	r.u32(); // version
+	r.skip( 1 ); // endian
+	r.u32(); // user version
+	const std::uint32_t nb = r.u32();
+	bsVer = r.u32();
+	r.shortString();
+	r.shortString();
+	r.shortString();
+	if ( bsVer >= 130 )
+		r.shortString();
+	const std::uint16_t nt = r.u16();
+	for ( std::uint16_t k = 0; k < nt && r.ok; k++ )
+		r.skip( r.u32() );
+	if ( !r.ok || nb > n )
+		return false;
+	r.skip( std::size_t( nb ) * 2 ); // block type indices
+	r.skip( std::size_t( nb ) * 4 ); // block sizes
+	const std::uint32_t ns = r.u32();
+	r.u32(); // max string length
+	if ( !r.ok || ns > n )
+		return false;
+	strings.resize( ns );
+	for ( std::uint32_t k = 0; k < ns && r.ok; k++ ) {
+		const std::uint32_t len = r.u32();
+		if ( !r.need( len ) )
+			return false;
+		strings[k].assign( reinterpret_cast<const char *>( d + r.o ), len );
+		r.o += len;
+	}
+	return r.ok;
+}
+
+bool isNifNodeType( const std::string & t )
+{
+	return t == "NiNode" || t == "BSFadeNode" || t == "BSMultiBoundNode"
+		|| t == "BSOrderedNode" || t == "NiSwitchNode"
+		|| t == "BSLeafAnimNode" || t == "BSTreeNode";
+}
+
+bool isNifTriShapeType( const std::string & t )
+{
+	return t == "BSTriShape" || t == "BSMeshLODTriShape" || t == "BSSubIndexTriShape";
+}
+
+void mulMat3Vec3( const float R[9], const float v[3], float out[3] )
+{
+	out[0] = R[0] * v[0] + R[1] * v[1] + R[2] * v[2];
+	out[1] = R[3] * v[0] + R[4] * v[1] + R[5] * v[2];
+	out[2] = R[6] * v[0] + R[7] * v[1] + R[8] * v[2];
+}
+
+void composeTransform( const float pt[3], const float pR[9], float ps,
+	const float lt[3], const float lR[9], float ls,
+	float wt[3], float wR[9], float & ws )
+{
+	float rlt[3] = {};
+	mulMat3Vec3( pR, lt, rlt );
+	for ( int k = 0; k < 3; k++ )
+		wt[k] = pt[k] + ps * rlt[k];
+	for ( int r = 0; r < 3; r++ )
+		for ( int c = 0; c < 3; c++ )
+			wR[r * 3 + c] = pR[r * 3 + 0] * lR[0 * 3 + c]
+				+ pR[r * 3 + 1] * lR[1 * 3 + c]
+				+ pR[r * 3 + 2] * lR[2 * 3 + c];
+	ws = ps * ls;
+}
+
+bool parsePcmbNifShapes( const QByteArray & nifBytes, quint32 cellForm24, quint32 meshKey,
+	std::vector<ParsedPcmbShape> & out )
+{
+	out.clear();
+	if ( nifBytes.isEmpty() )
+		return false;
+	const std::uint8_t * d = reinterpret_cast<const std::uint8_t *>( nifBytes.constData() );
+	const std::size_t n = std::size_t( nifBytes.size() );
+	std::vector<WwPcmb::BlockSpan> spans;
+	if ( !WwPcmb::nifBlockSpans( d, n, spans ) || spans.empty() )
+		return false;
+	std::vector<std::string> strings;
+	std::uint32_t bsVer = 0;
+	if ( !readNifStrings( d, n, strings, bsVer ) || bsVer < 130 )
+		return false;
+
+	auto strAt = [&]( qint32 idx ) -> std::string_view {
+		return ( idx >= 0 && std::size_t( idx ) < strings.size() )
+			? std::string_view( strings[std::size_t( idx )] )
+			: std::string_view();
+	};
+	const std::string fallbackStem = QStringLiteral( "%1_%2_oc" )
+		.arg( cellForm24, 8, 16, QLatin1Char( '0' ) )
+		.arg( meshKey, 8, 16, QLatin1Char( '0' ) ).toLower().toStdString();
+
+	struct NodeInfo
+	{
+		qint32 nameIdx = -1;
+		float t[3] = { 0.0f, 0.0f, 0.0f };
+		float R[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+		float scale = 1.0f;
+		std::vector<qint32> children;
+		bool valid = false;
+	};
+	const size_t nb = spans.size();
+	std::vector<NodeInfo> nodes( nb );
+	std::vector<bool> hasParent( nb, false );
+	for ( size_t bi = 0; bi < nb; bi++ ) {
+		if ( !isNifNodeType( spans[bi].type ) )
+			continue;
+		WwPcmb::detail::Rd r{ d, spans[bi].off + spans[bi].size, spans[bi].off };
+		NodeInfo & ni = nodes[bi];
+		ni.nameIdx = qint32( r.u32() );
+		const std::uint32_t numExtra = r.u32();
+		r.skip( std::size_t( numExtra ) * 4 );
+		r.u32(); // controller
+		r.u32(); // flags (FO4 u32)
+		for ( int k = 0; k < 3; k++ ) ni.t[k] = r.f32();
+		for ( int k = 0; k < 9; k++ ) ni.R[k] = r.f32();
+		ni.scale = r.f32();
+		r.u32(); // collision object
+		const std::uint32_t nc = r.u32();
+		if ( !r.ok || std::size_t( nc ) * 4 > spans[bi].size )
+			continue;
+		ni.children.reserve( nc );
+		for ( std::uint32_t c = 0; c < nc; c++ ) {
+			const qint32 child = qint32( r.u32() );
+			ni.children.push_back( child );
+			if ( child >= 0 && std::size_t( child ) < nb )
+				hasParent[std::size_t( child )] = true;
+		}
+		ni.valid = r.ok;
+	}
+
+	auto readShape = [&]( size_t bi, const float pt[3], const float pR[9], float ps, std::string_view inheritedName ) {
+		if ( out.size() >= 65535 )
+			return;
+		WwPcmb::detail::Rd r{ d, spans[bi].off + spans[bi].size, spans[bi].off };
+		const qint32 nameIdx = qint32( r.u32() );
+		const std::uint32_t numExtra = r.u32();
+		if ( !r.ok || std::size_t( numExtra ) * 4 > spans[bi].size )
+			return;
+		std::vector<qint32> extras;
+		extras.reserve( numExtra );
+		for ( std::uint32_t e = 0; e < numExtra; e++ )
+			extras.push_back( qint32( r.u32() ) );
+		r.u32(); // controller
+		r.u32(); // flags
+		float lt[3] = {}, lR[9] = {};
+		for ( int k = 0; k < 3; k++ ) lt[k] = r.f32();
+		for ( int k = 0; k < 9; k++ ) lR[k] = r.f32();
+		const float lS = r.f32();
+		r.u32(); // collision
+		float bCenter[3] = {};
+		for ( int k = 0; k < 3; k++ ) bCenter[k] = r.f32();
+		const float bRad = r.f32();
+		r.u32(); // skin
+		r.u32(); // shader
+		r.u32(); // alpha
+		const std::uint64_t vdesc = r.u64();
+		const std::uint32_t numTris = r.u32();
+		(void) numTris;
+		const std::uint16_t numVerts = r.u16();
+		const std::uint32_t dataSize = r.u32();
+		if ( !r.ok )
+			return;
+
+		float wt[3] = {}, wR[9] = {};
+		float ws = 1.0f;
+		composeTransform( pt, pR, ps, lt, lR, lS, wt, wR, ws );
+
+		ParsedPcmbShape sh;
+		sh.shapeIndex = quint16( out.size() );
+		const std::string_view ownName = strAt( nameIdx );
+		if ( !ownName.empty() ) {
+			sh.flags = LODI_PCMB_OWN_SHAPE_NAME;
+			sh.shapeNameHash = lodiShapeNameHash( ownName );
+		} else if ( !inheritedName.empty() ) {
+			sh.flags = 0;
+			sh.shapeNameHash = lodiShapeNameHash( inheritedName );
+		} else {
+			sh.flags = 0;
+			sh.shapeNameHash = lodiShapeNameHash( fallbackStem );
+		}
+
+		bool hasBounds = false;
+		auto expandPoint = [&]( float x, float y, float z, float pad ) {
+			if ( !std::isfinite( x ) || !std::isfinite( y ) || !std::isfinite( z ) || !std::isfinite( pad ) )
+				return;
+			const float p = std::max( 0.0f, pad );
+			if ( !hasBounds ) {
+				sh.aabbMin[0] = x - p; sh.aabbMin[1] = y - p; sh.aabbMin[2] = z - p;
+				sh.aabbMax[0] = x + p; sh.aabbMax[1] = y + p; sh.aabbMax[2] = z + p;
+				hasBounds = true;
+			} else {
+				sh.aabbMin[0] = std::min( sh.aabbMin[0], x - p );
+				sh.aabbMin[1] = std::min( sh.aabbMin[1], y - p );
+				sh.aabbMin[2] = std::min( sh.aabbMin[2], z - p );
+				sh.aabbMax[0] = std::max( sh.aabbMax[0], x + p );
+				sh.aabbMax[1] = std::max( sh.aabbMax[1], y + p );
+				sh.aabbMax[2] = std::max( sh.aabbMax[2], z + p );
+			}
+		};
+
+		for ( qint32 eb : extras ) {
+			if ( eb < 0 || std::size_t( eb ) >= nb )
+				continue;
+			if ( spans[std::size_t( eb )].type != "BSPackedCombinedSharedGeomDataExtra" )
+				continue;
+			WwPcmb::Packed packed;
+			if ( !WwPcmb::parsePackedShared( d, n, spans[std::size_t( eb )].off, spans[std::size_t( eb )].size, packed ) )
+				continue;
+			for ( const WwPcmb::Object & ob : packed.objs ) {
+				for ( const WwPcmb::Instance & inst : ob.inst ) {
+					ParsedPcmbPoint pp;
+					for ( int k = 0; k < 3; k++ ) {
+						pp.t[k] = inst.t[k];
+						pp.centre[k] = inst.centre[k];
+					}
+					pp.radius = std::max( 0.0f, inst.radius );
+					sh.pcd.push_back( pp );
+					if ( pp.radius > 0.0f )
+						expandPoint( pp.centre[0], pp.centre[1], pp.centre[2], pp.radius );
+					else
+						expandPoint( pp.t[0], pp.t[1], pp.t[2], 0.0f );
+				}
+			}
+		}
+
+		if ( dataSize > 0 && numVerts > 0 ) {
+			const std::size_t stride = std::size_t( ( vdesc & 0xFu ) * 4u );
+			const bool full = ( ( vdesc >> 44 ) & 0x400u ) != 0;
+			const std::size_t posBytes = full ? 12u : 6u;
+			if ( stride >= posBytes && r.need( std::size_t( numVerts ) * stride ) ) {
+				for ( std::uint16_t v = 0; v < numVerts; v++ ) {
+					const std::uint8_t * vp = d + r.o + std::size_t( v ) * stride;
+					float lp[3] = {};
+					if ( full ) {
+						for ( int k = 0; k < 3; k++ )
+							std::memcpy( &lp[k], vp + k * 4, 4 );
+					} else {
+						for ( int k = 0; k < 3; k++ ) {
+							std::uint16_t h = 0;
+							std::memcpy( &h, vp + k * 2, 2 );
+							lp[k] = WwPcmb::detail::half( h );
+						}
+					}
+					float rp[3] = {};
+					mulMat3Vec3( wR, lp, rp );
+					expandPoint( wt[0] + ws * rp[0], wt[1] + ws * rp[1], wt[2] + ws * rp[2], 0.0f );
+				}
+			}
+		}
+
+		if ( !hasBounds && std::isfinite( bRad ) && bRad > 0.0f ) {
+			float rb[3] = {};
+			mulMat3Vec3( wR, bCenter, rb );
+			expandPoint( wt[0] + ws * rb[0], wt[1] + ws * rb[1], wt[2] + ws * rb[2], bRad * std::fabs( ws ) );
+		}
+		if ( !hasBounds )
+			return;
+		out.push_back( std::move( sh ) );
+	};
+
+	std::vector<bool> visited( nb, false );
+	std::function<void( size_t, const float[3], const float[9], float, std::string_view )> dfs =
+		[&]( size_t bi, const float pt[3], const float pR[9], float ps, std::string_view inheritedName ) {
+		if ( bi >= nb || visited[bi] )
+			return;
+		visited[bi] = true;
+		if ( isNifTriShapeType( spans[bi].type ) ) {
+			readShape( bi, pt, pR, ps, inheritedName );
+			return;
+		}
+		if ( !nodes[bi].valid )
+			return;
+		const NodeInfo & ni = nodes[bi];
+		const std::string_view ownName = strAt( ni.nameIdx );
+		const std::string_view nextName = ownName.empty() ? inheritedName : ownName;
+		float wt[3] = {}, wR[9] = {};
+		float ws = 1.0f;
+		composeTransform( pt, pR, ps, ni.t, ni.R, ni.scale, wt, wR, ws );
+		for ( qint32 child : ni.children )
+			if ( child >= 0 && std::size_t( child ) < nb )
+				dfs( std::size_t( child ), wt, wR, ws, nextName );
+	};
+
+	const float idT[3] = { 0.0f, 0.0f, 0.0f };
+	const float idR[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+	for ( size_t bi = 0; bi < nb; bi++ ) {
+		if ( !hasParent[bi] && ( nodes[bi].valid || isNifTriShapeType( spans[bi].type ) ) )
+			dfs( bi, idT, idR, 1.0f, std::string_view() );
+	}
+	return !out.empty();
+}
+
+bool isModularBuildingKit( const QString & baseName )
+{
+	const QString lo = baseName.toLower();
+	return lo.contains( QStringLiteral( "architecture" ) )
+		|| lo.contains( QStringLiteral( "\\buildings\\" ) )
+		|| lo.contains( QStringLiteral( "/buildings/" ) )
+		|| lo.contains( QStringLiteral( "\\interiors\\" ) )
+		|| lo.contains( QStringLiteral( "/interiors/" ) )
+		|| lo.contains( QStringLiteral( "\\bld" ) )
+		|| lo.contains( QStringLiteral( "/bld" ) )
+		|| lo.contains( QStringLiteral( "\\shack" ) )
+		|| lo.contains( QStringLiteral( "/shack" ) )
+		|| lo.contains( QStringLiteral( "\\warehouse" ) )
+		|| lo.contains( QStringLiteral( "/warehouse" ) )
+		|| lo.contains( QStringLiteral( "\\skyline" ) )
+		|| lo.contains( QStringLiteral( "/skyline" ) );
+}
+
+} // namespace
+
 bool lodgenNativeWrite( QString * report, QString * error )
 {
 	State & s = st();
@@ -2260,6 +2633,8 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	};
 	if ( !s.active || !s.world )
 		return fail( QStringLiteral( "not armed" ) );
+	if ( s.objectBased && !s.lodiV7 )
+		return fail( QStringLiteral( "Object-based mode (--lod-mode object) requires the v7+ group table (cannot combine with --lodi-v6)" ) );
 	const EsmWorld & world = *s.world;
 	g_nativeStage = NativeStageMs();
 	{
@@ -3271,6 +3646,37 @@ bool lodgenNativeWrite( QString * report, QString * error )
 				pcTreeMeshes++;
 		}
 	}
+	/* Wave 101 (.lodo v9): populate parallel per-base world-unit geometric errors
+	 * (`errorWorld[3]` for LOD4/LOD8/LOD16) from measured cluster-ladder geometricError
+	 * when available, else clean monotone boundRadius proxy so ImprovedLODPixelError.h
+	 * has real non-zero errorWorld[3] on every v9 bake. */
+	if ( !libraryReused ) {
+		lib.baseErrors.resize( lib.bases.size() );
+		static const float kProxyFrac[3] = { 0.015f, 0.045f, 0.120f };
+		static const float kProxyMin[3] = { 0.5f, 1.5f, 4.0f };
+		for ( size_t bi = 0; bi < lib.bases.size(); bi++ ) {
+			const LodoBase & b = lib.bases[bi];
+			LodoBaseError & be = lib.baseErrors[bi];
+			float prev = 0.0f;
+			for ( int k = 0; k < 3; k++ ) {
+				float errW = 0.0f;
+				const quint16 mid = b.rep[k + 1] != LODO_NO_MESH ? b.rep[k + 1] : b.rep[k];
+				if ( mid != LODO_NO_MESH && mid < lib.meshes.size() ) {
+					const LodoMesh & m = lib.meshes[mid];
+					for ( quint32 c = m.clusterFirst; c < m.clusterFirst + m.clusterCount && c < lib.clusterLods.size(); c++ ) {
+						const float ge = lib.clusterLods[c].geometricError;
+						if ( std::isfinite( ge ) && ge > errW )
+							errW = ge;
+					}
+				}
+				if ( !( errW > 0.0f ) )
+					errW = std::max( kProxyMin[k], b.boundRadius * kProxyFrac[k] );
+				errW = std::min( 1e5f, std::max( errW, prev ) );
+				be.err[k] = errW;
+				prev = errW;
+			}
+		}
+	}
 	if ( !libraryReused && !lodoWrite( lodoPath, lib, &lh, &err ) )
 		return fail( err );
 	g_nativeStage.lodo = stageTimer.restart();
@@ -3311,6 +3717,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	quint32 landmarkRules = 0, landmarkPieces = 0, landmarkConflicts = 0, landmarkFootprint = 0;
 	//! IDENT2: building boxes the seam-aware probe moved off a seam (asymmetric inset) to pass
 	quint32 bldOccNudged = 0;
+	ObjectModeStats objModeStats;
 	set.placementAo = s.placementAo;
 	QVector<LodgenAggTree> aggTrees;
 	/* SWAP1 census over the placements this write is given (docs 3.9):
@@ -4597,6 +5004,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	 * group is a SECOND word beside it (docs s4.9). */
 	if ( s.lodiV7 ) {
 		set.group = true;
+		set.objectBased = s.objectBased;
 		/* v13 (lane IDENT2, 2026-09-29): the writer makes the group ids FILE-WIDE
 		 * (a u32 a placement), so a group cut by a chunk line keeps one id.
 		 * WW_LODI_GROUPS_PER_CHUNK=1 is the exact way back: v7..v12's u16 per chunk. */
@@ -5454,6 +5862,387 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			}
 			joinMs = joinClock.elapsed();
 		}
+		if ( s.objectBased ) {
+			/* v14 OBJECT-BASED MODE (lane objectlod1, opt-in):
+			 * 1) Group touching modular building-kit pieces within 64 u (bridging
+			 *    modular kit seams / simplified LOD0 gaps) capped by KNOB.groupCap.
+			 * 2) Collect each cell's XCRI PreCombined refs + _oc.nif shape hashes & AABBs,
+			 *    match exact instances into set.pcmb, and group co-combined building parts
+			 *    within 96..128 u under KNOB.groupCap so buildings swap 100% atomically. */
+			const QString dataRoot = ( s.loader == lodgenNativeLoadModel && s.user )
+				? *static_cast<const QString *>( s.user ) : QString();
+			std::vector<Box> pbox( ni );
+			std::vector<bool> instTree( ni, false );
+			std::vector<bool> instEligibleKit( ni, false );
+			std::vector<float> gb( ni * 4, 0.0f );
+			for ( size_t i = 0; i < ni; i++ ) {
+				const LodiSrcInstance & r = set.instances[i];
+				const LodoBase * bp = r.baseId < lib.bases.size() ? &lib.bases[r.baseId] : nullptr;
+				const bool isTree = bp && ( bp->flags & LODO_BASE_TREE ) != 0;
+				instTree[i] = isTree;
+				if ( ptCount[i] != 0 ) {
+					pbox[i] = tbox[i];
+				} else if ( box[i].hi[0] > box[i].lo[0] || box[i].hi[1] > box[i].lo[1] || box[i].hi[2] > box[i].lo[2] ) {
+					pbox[i] = box[i];
+				} else {
+					const float hr = std::max( 1.0f, r.boundRadius * lodiScaleQuantised( r.scale ) );
+					for ( int k = 0; k < 3; k++ ) {
+						pbox[i].lo[k] = r.pos[k] - hr;
+						pbox[i].hi[k] = r.pos[k] + hr;
+					}
+				}
+				const bool hasMesh = bp && ( ( r.mnamSlot < 4 && bp->rep[r.mnamSlot] != LODO_NO_MESH )
+					|| bp->rep[0] != LODO_NO_MESH || bp->rep[1] != LODO_NO_MESH
+					|| bp->rep[2] != LODO_NO_MESH || bp->rep[3] != LODO_NO_MESH );
+				const bool isKit = !isTree && hasMesh && ( ( i < instArch.size() && instArch[i] != 0 )
+					|| isModularBuildingKit( r.baseName ) || r.scolPart >= 0 );
+				instEligibleKit[i] = isKit;
+				gb[i * 4 + 0] = pbox[i].lo[0];
+				gb[i * 4 + 1] = pbox[i].lo[1];
+				gb[i * 4 + 2] = pbox[i].hi[0];
+				gb[i * 4 + 3] = pbox[i].hi[1];
+			}
+			for ( size_t i = 0; i < ni; i++ ) {
+				const quint32 rt = find( quint32( i ) );
+				if ( rt == i )
+					continue;
+				gb[rt * 4 + 0] = std::min( gb[rt * 4 + 0], gb[i * 4 + 0] );
+				gb[rt * 4 + 1] = std::min( gb[rt * 4 + 1], gb[i * 4 + 1] );
+				gb[rt * 4 + 2] = std::max( gb[rt * 4 + 2], gb[i * 4 + 2] );
+				gb[rt * 4 + 3] = std::max( gb[rt * 4 + 3], gb[i * 4 + 3] );
+			}
+			const float CAP = KNOB.groupCap;
+			auto boxGapSq = []( const Box & a, const Box & b ) -> float {
+				float d2 = 0.0f;
+				for ( int k = 0; k < 3; k++ ) {
+					const float g = std::max( { 0.0f, a.lo[k] - b.hi[k], b.lo[k] - a.hi[k] } );
+					d2 += g * g;
+				}
+				return d2;
+			};
+			auto tryJoinCapped = [&]( quint32 a, quint32 b ) -> bool {
+				const quint32 ra = find( a ), rb = find( b );
+				if ( ra == rb )
+					return false;
+				const float x0 = std::min( gb[ra * 4 + 0], gb[rb * 4 + 0] );
+				const float y0 = std::min( gb[ra * 4 + 1], gb[rb * 4 + 1] );
+				const float x1 = std::max( gb[ra * 4 + 2], gb[rb * 4 + 2] );
+				const float y1 = std::max( gb[ra * 4 + 3], gb[rb * 4 + 3] );
+				if ( CAP > 0.0f && ( x1 - x0 > CAP || y1 - y0 > CAP ) )
+					return false;
+				join( ra, rb );
+				const quint32 nr = std::min( ra, rb );
+				gb[nr * 4 + 0] = x0; gb[nr * 4 + 1] = y0; gb[nr * 4 + 2] = x1; gb[nr * 4 + 3] = y1;
+				return true;
+			};
+
+			// (1) Modular building-kit seam bridge (up to 64 u between building kit pieces)
+			{
+				constexpr float KIT_GAP = 64.0f;
+				constexpr float KIT_GRID = 128.0f;
+				std::unordered_map<qint64, std::vector<quint32>> grid;
+				auto cellKey = []( int gx, int gy ) -> qint64 {
+					return ( qint64( gx ) << 32 ) ^ quint32( gy );
+				};
+				for ( size_t i = 0; i < ni; i++ ) {
+					if ( !instEligibleKit[i] )
+						continue;
+					const int x0 = int( std::floor( ( pbox[i].lo[0] - KIT_GAP ) / KIT_GRID ) );
+					const int x1 = int( std::floor( ( pbox[i].hi[0] + KIT_GAP ) / KIT_GRID ) );
+					const int y0 = int( std::floor( ( pbox[i].lo[1] - KIT_GAP ) / KIT_GRID ) );
+					const int y1 = int( std::floor( ( pbox[i].hi[1] + KIT_GAP ) / KIT_GRID ) );
+					for ( int gx = x0; gx <= x1; gx++ )
+						for ( int gy = y0; gy <= y1; gy++ )
+							grid[cellKey( gx, gy )].push_back( quint32( i ) );
+				}
+				struct CandPair { float d2; quint32 a, b; };
+				std::vector<CandPair> pairs;
+				std::set<quint64> seenPair;
+				const float maxD2 = KIT_GAP * KIT_GAP;
+				for ( const auto & kv : grid ) {
+					const std::vector<quint32> & v = kv.second;
+					if ( v.size() < 2 )
+						continue;
+					for ( size_t a = 0; a < v.size(); a++ ) {
+						for ( size_t b = a + 1; b < v.size(); b++ ) {
+							const quint32 ia = std::min( v[a], v[b] ), ib = std::max( v[a], v[b] );
+							if ( ia == ib || find( ia ) == find( ib ) )
+								continue;
+							const float d2 = boxGapSq( pbox[ia], pbox[ib] );
+							if ( d2 > maxD2 )
+								continue;
+							const quint64 pk = ( quint64( ia ) << 32 ) | ib;
+							if ( seenPair.insert( pk ).second )
+								pairs.push_back( { d2, ia, ib } );
+						}
+					}
+				}
+				std::sort( pairs.begin(), pairs.end(), []( const CandPair & x, const CandPair & y ) {
+					return std::tie( x.d2, x.a, x.b ) < std::tie( y.d2, y.a, y.b );
+				} );
+				for ( const CandPair & cp : pairs )
+					if ( tryJoinCapped( cp.a, cp.b ) )
+						objModeStats.kitJoins++;
+			}
+
+			// (2) XCRI PreCombined -> .lodi mapping (PCMB) + precombined cluster grouping
+			{
+				std::unordered_map<quint32, std::vector<quint32>> refToInsts;
+				refToInsts.reserve( ni );
+				std::set<std::pair<int, int>> activeCells;
+				for ( size_t i = 0; i < ni; i++ ) {
+					const quint32 rf = set.instances[i].refFormId;
+					if ( !rf )
+						continue;
+					refToInsts[rf].push_back( quint32( i ) );
+					const int cx = int( std::floor( set.instances[i].pos[0] / LODI_CELL_UNITS ) );
+					const int cy = int( std::floor( set.instances[i].pos[1] / LODI_CELL_UNITS ) );
+					for ( int dx = -1; dx <= 1; dx++ )
+						for ( int dy = -1; dy <= 1; dy++ )
+							activeCells.insert( { cx + dx, cy + dy } );
+				}
+
+				struct PcmbMeshJob
+				{
+					qint16 cellX = 0, cellY = 0;
+					quint32 cellForm24 = 0, meshKey = 0;
+					QString relPath;
+					std::vector<quint32> candInsts;
+					std::vector<ParsedPcmbShape> shapes;
+					bool nifOk = false;
+				};
+				std::vector<PcmbMeshJob> jobs;
+				for ( const auto & cc : activeCells ) {
+					const quint32 cellForm = world.cellForm( cc.first, cc.second );
+					if ( !cellForm )
+						continue;
+					const EsmCellPrevis cp = world.cellPrevis( cellForm );
+					if ( !cp.exists || cp.combinedMeshKeys.isEmpty()
+						|| cp.combinedRefKeys.size() != cp.combinedRefIds.size() )
+						continue;
+					bool anyRefHit = false;
+					for ( quint32 rid : cp.combinedRefIds ) {
+						if ( refToInsts.find( rid ) != refToInsts.end() ) {
+							anyRefHit = true;
+							break;
+						}
+					}
+					if ( !anyRefHit )
+						continue;
+
+					objModeStats.xcriCells++;
+					const QVector<EsmRefSource> rs = world.refSources( world.cellChildGroups( cc.first, cc.second ) );
+					QHash<quint32, EsmRefSource> srcOf;
+					srcOf.reserve( rs.size() );
+					for ( const EsmRefSource & r : rs )
+						srcOf.insert( r.form, r );
+
+					const std::vector<std::uint32_t> keys( cp.combinedMeshKeys.begin(), cp.combinedMeshKeys.end() );
+					const std::vector<std::uint32_t> pairKey( cp.combinedRefKeys.begin(), cp.combinedRefKeys.end() );
+					std::vector<bool> pairStale( pairKey.size(), false );
+					const std::vector<bool> fileOk( keys.size(), true );
+					for ( int k = 0; k < cp.combinedRefIds.size(); k++ ) {
+						const auto it = srcOf.constFind( cp.combinedRefIds[k] );
+						if ( it == srcOf.constEnd() )
+							continue;
+						const quint32 settled = it->settled == WwPrevisRule::RefSrc::kUnknown ? it->src : it->settled;
+						pairStale[size_t( k )] = it->owner <= cp.srcFile && settled > cp.srcFile;
+					}
+					const WwPcmb::Plan pl = WwPcmb::plan( keys, pairKey, pairStale, fileOk, false );
+					objModeStats.xcriMeshes += quint32( keys.size() );
+					objModeStats.nifStale += quint32( pl.staleMeshes );
+
+					std::vector<std::vector<quint32>> perMesh( keys.size() );
+					for ( size_t k = 0; k < pairKey.size(); k++ ) {
+						if ( !pl.skipRef[k] )
+							continue;
+						const auto rit = refToInsts.find( cp.combinedRefIds[int( k )] );
+						if ( rit == refToInsts.end() )
+							continue;
+						for ( size_t m = 0; m < keys.size(); m++ ) {
+							if ( keys[m] == pairKey[k] ) {
+								perMesh[m].insert( perMesh[m].end(), rit->second.begin(), rit->second.end() );
+								break;
+							}
+						}
+					}
+
+					for ( size_t m = 0; m < keys.size(); m++ ) {
+						if ( !pl.meshDrawn[m] || perMesh[m].empty() )
+							continue;
+						std::sort( perMesh[m].begin(), perMesh[m].end() );
+						perMesh[m].erase( std::unique( perMesh[m].begin(), perMesh[m].end() ), perMesh[m].end() );
+						PcmbMeshJob job;
+						job.cellX = qint16( cc.first );
+						job.cellY = qint16( cc.second );
+						job.cellForm24 = cellForm & 0xFFFFFFu;
+						job.meshKey = quint32( keys[m] );
+						job.relPath = QStringLiteral( "meshes/precombined/%1_%2_oc.nif" )
+							.arg( job.cellForm24, 8, 16, QLatin1Char( '0' ) )
+							.arg( job.meshKey, 8, 16, QLatin1Char( '0' ) );
+						job.candInsts = std::move( perMesh[m] );
+						jobs.push_back( std::move( job ) );
+					}
+				}
+
+				if ( !jobs.empty() ) {
+					QMutex readMutex;
+					auto runJob = [&]( int ji ) {
+						PcmbMeshJob & job = jobs[size_t( ji )];
+						QByteArray bytes;
+						{
+							QMutexLocker l( &readMutex );
+							if ( !lodgenReadModelBytes( dataRoot, job.relPath, bytes ) )
+								return;
+						}
+						job.nifOk = parsePcmbNifShapes( bytes, job.cellForm24, job.meshKey, job.shapes );
+					};
+					// Pre-warm archive handles single-threaded on job 0 before fanning out remaining jobs
+					runJob( 0 );
+					if ( jobs.size() > 1 ) {
+						lodgenParallelFor( int( jobs.size() ) - 1, [&]( int idx ) {
+							runJob( idx + 1 );
+						} );
+					}
+				}
+
+				struct CandPair { float d2; quint32 a, b; };
+				std::vector<CandPair> pcmbEdges;
+				std::set<quint64> seenEdge;
+				auto addPcmbEdge = [&]( quint32 ia, quint32 ib, float maxDist ) {
+					if ( ia == ib || instTree[ia] || instTree[ib] || find( ia ) == find( ib ) )
+						return;
+					const float d2 = boxGapSq( pbox[ia], pbox[ib] );
+					if ( d2 > maxDist * maxDist )
+						return;
+					const quint32 a = std::min( ia, ib ), b = std::max( ia, ib );
+					if ( seenEdge.insert( ( quint64( a ) << 32 ) | b ).second )
+						pcmbEdges.push_back( { d2, a, b } );
+				};
+
+				for ( const PcmbMeshJob & job : jobs ) {
+					if ( !job.nifOk || job.shapes.empty() ) {
+						objModeStats.nifMissing++;
+						for ( size_t a = 0; a < job.candInsts.size(); a++ )
+							for ( size_t b = a + 1; b < job.candInsts.size(); b++ )
+								addPcmbEdge( job.candInsts[a], job.candInsts[b], 96.0f );
+						continue;
+					}
+					objModeStats.nifLoaded++;
+					const size_t ns = job.shapes.size();
+					std::vector<std::vector<quint32>> matched( ns );
+					std::vector<bool> anyMatched( job.candInsts.size(), false );
+
+					for ( size_t ci = 0; ci < job.candInsts.size(); ci++ ) {
+						const quint32 sidx = job.candInsts[ci];
+						const LodiSrcInstance & inst = set.instances[sidx];
+						const float ir = std::max( 1.0f, inst.boundRadius * lodiScaleQuantised( inst.scale ) );
+						for ( size_t si = 0; si < ns; si++ ) {
+							const ParsedPcmbShape & sh = job.shapes[si];
+							bool hit = false;
+							if ( !sh.pcd.empty() ) {
+								for ( const ParsedPcmbPoint & pp : sh.pcd ) {
+									const float dtx = inst.pos[0] - pp.t[0];
+									const float dty = inst.pos[1] - pp.t[1];
+									const float dtz = inst.pos[2] - pp.t[2];
+									if ( dtx * dtx + dty * dty + dtz * dtz <= 4.0f ) {
+										hit = true;
+										break;
+									}
+									if ( pp.radius > 0.0f ) {
+										const float dcx = inst.pos[0] - pp.centre[0];
+										const float dcy = inst.pos[1] - pp.centre[1];
+										const float dcz = inst.pos[2] - pp.centre[2];
+										const float lim = pp.radius + ir + 2.0f;
+										if ( dcx * dcx + dcy * dcy + dcz * dcz <= lim * lim ) {
+											hit = true;
+											break;
+										}
+									}
+								}
+							} else if ( ns == 1 ) {
+								hit = true;
+							} else {
+								const float pad = std::max( 16.0f, ir );
+								if ( inst.pos[0] >= sh.aabbMin[0] - pad && inst.pos[0] <= sh.aabbMax[0] + pad
+									&& inst.pos[1] >= sh.aabbMin[1] - pad && inst.pos[1] <= sh.aabbMax[1] + pad
+									&& inst.pos[2] >= sh.aabbMin[2] - pad && inst.pos[2] <= sh.aabbMax[2] + pad )
+									hit = true;
+							}
+							if ( hit ) {
+								matched[si].push_back( sidx );
+								anyMatched[ci] = true;
+							}
+						}
+					}
+					// Rescue any unplaced candidate (e.g. pivot offset outside sub-shape) onto nearest shape AABB
+					for ( size_t ci = 0; ci < job.candInsts.size(); ci++ ) {
+						if ( anyMatched[ci] )
+							continue;
+						const quint32 sidx = job.candInsts[ci];
+						const LodiSrcInstance & inst = set.instances[sidx];
+						const float ir = std::max( 1.0f, inst.boundRadius * lodiScaleQuantised( inst.scale ) );
+						size_t bestSi = 0;
+						float bestD2 = std::numeric_limits<float>::max();
+						for ( size_t si = 0; si < ns; si++ ) {
+							const ParsedPcmbShape & sh = job.shapes[si];
+							float d2 = 0.0f;
+							for ( int k = 0; k < 3; k++ ) {
+								const float g = std::max( { 0.0f, sh.aabbMin[k] - inst.pos[k], inst.pos[k] - sh.aabbMax[k] } );
+								d2 += g * g;
+							}
+							if ( d2 < bestD2 ) {
+								bestD2 = d2;
+								bestSi = si;
+							}
+						}
+						const float rescueLim = ir + 64.0f;
+						if ( ns == 1 || bestD2 <= rescueLim * rescueLim )
+							matched[bestSi].push_back( sidx );
+					}
+
+					for ( size_t si = 0; si < ns; si++ ) {
+						std::vector<quint32> & sl = matched[si];
+						if ( sl.empty() )
+							continue;
+						std::sort( sl.begin(), sl.end() );
+						sl.erase( std::unique( sl.begin(), sl.end() ), sl.end() );
+
+						LodiSrcSet::LodiSrcPcmbEntry pe;
+						pe.cellX = job.cellX;
+						pe.cellY = job.cellY;
+						pe.meshKey = job.meshKey;
+						pe.shapeIndex = job.shapes[si].shapeIndex;
+						pe.flags = job.shapes[si].flags;
+						pe.shapeNameHash = job.shapes[si].shapeNameHash;
+						for ( int k = 0; k < 3; k++ ) {
+							pe.aabbMin[k] = job.shapes[si].aabbMin[k];
+							pe.aabbMax[k] = job.shapes[si].aabbMax[k];
+						}
+						pe.sourceInstances = sl;
+						set.pcmb.push_back( std::move( pe ) );
+
+						const ParsedPcmbShape & sh = job.shapes[si];
+						const bool compactShape = ( sh.aabbMax[0] - sh.aabbMin[0] <= 512.0f )
+							&& ( sh.aabbMax[1] - sh.aabbMin[1] <= 512.0f );
+						const float intraTol = compactShape ? 512.0f : 128.0f;
+						for ( size_t a = 0; a < sl.size(); a++ )
+							for ( size_t b = a + 1; b < sl.size(); b++ )
+								addPcmbEdge( sl[a], sl[b], intraTol );
+					}
+					for ( size_t a = 0; a < job.candInsts.size(); a++ )
+						for ( size_t b = a + 1; b < job.candInsts.size(); b++ )
+							addPcmbEdge( job.candInsts[a], job.candInsts[b], 96.0f );
+				}
+
+				std::sort( pcmbEdges.begin(), pcmbEdges.end(), []( const CandPair & x, const CandPair & y ) {
+					return std::tie( x.d2, x.a, x.b ) < std::tie( y.d2, y.a, y.b );
+				} );
+				for ( const CandPair & cp : pcmbEdges )
+					if ( tryJoinCapped( cp.a, cp.b ) )
+						objModeStats.pcmbJoins++;
+			}
+		}
 		/* The key the writer sees. A placement that ended up alone gets the
 		 * SENTINEL rather than its own index, so "alone" is a stated state and
 		 * not a coincidence of numbering. */
@@ -5632,6 +6421,190 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	LodiWriteStats stats;
 	if ( !lodiWrite( lodiPath, set, &ih, &stats, &err ) )
 		return fail( err );
+
+	std::vector<LodiHlodClusterCandidate> hlodCandidates;
+	quint32 hlodTotalClusters = 0;
+	quint32 hlodSingletons = 0;
+	quint32 hlodTreeExcluded = 0;
+	quint64 hlodSourceTris = 0;
+	quint64 hlodTargetTris = 0;
+	quint64 hlodPlacements = 0;
+	quint64 hlodDrawCallsSaved = 0;
+	QString hlodPlanWrittenPath;
+	if ( s.objectBased ) {
+		LodiHeader hlodHdr;
+		LodiTable hlodTab;
+		QString hlodErr;
+		if ( !lodiRead( lodiPath, &hlodHdr, &hlodTab, false, &hlodErr ) )
+			return fail( hlodErr );
+		const size_t ng = hlodTab.clusterBounds.size();
+		hlodTotalClusters = quint32( ng );
+		struct ClusterAccum
+		{
+			quint32 memberCount = 0;
+			quint32 meshMembers = 0;
+			quint32 treeMembers = 0;
+			quint64 srcTris = 0;
+			float lo[3] = { 3.4e38f, 3.4e38f, 3.4e38f };
+			float hi[3] = { -3.4e38f, -3.4e38f, -3.4e38f };
+			std::vector<quint16> meshIds;
+		};
+		// Under --incremental (libraryReused == true), meshStats is empty; recover exact L0 triangle counts
+		// from lib.meshes/lib.clusters so HLOD candidates and --hlod-plan match a fresh build identically.
+		std::vector<quint32> meshTriCounts( lib.meshes.size(), 0u );
+		for ( size_t mi = 0; mi < lib.meshes.size(); mi++ ) {
+			if ( mi < meshStats.size() ) {
+				meshTriCounts[mi] = meshStats[mi].triangles;
+			} else {
+				const LodoMesh & lm = lib.meshes[mi];
+				const quint32 cEnd = std::min<quint32>( quint32( lib.clusters.size() ),
+					lm.clusterFirst + quint32( lm.clusterCountL0 ) );
+				quint32 tris = 0;
+				for ( quint32 ci = lm.clusterFirst; ci < cEnd; ci++ )
+					tris += lib.clusters[ci].triangleCount;
+				meshTriCounts[mi] = tris;
+			}
+		}
+		std::vector<ClusterAccum> acc( ng );
+		for ( size_t ci = 0; ci < hlodTab.chunks.size(); ci++ ) {
+			const LodiChunk & ch = hlodTab.chunks[ci];
+			for ( quint32 ii = ch.instanceFirst; ii < ch.instanceFirst + ch.instanceCount; ii++ ) {
+				const quint32 gid = hlodTab.group[ii];
+				if ( gid == LODI_GROUP_ALONE || gid >= ng )
+					continue;
+				ClusterAccum & ca = acc[gid];
+				ca.memberCount++;
+				const LodiInstance & inst = hlodTab.instances[ii];
+				const LodoBase * bp = inst.baseId < lib.bases.size() ? &lib.bases[inst.baseId] : nullptr;
+				if ( bp && ( bp->flags & LODO_BASE_TREE ) )
+					ca.treeMembers++;
+				quint16 bestMid = LODO_NO_MESH;
+				if ( bp ) {
+					for ( int k = 0; k < 4; k++ ) {
+						if ( bp->rep[k] != LODO_NO_MESH ) {
+							bestMid = bp->rep[k];
+							break;
+						}
+					}
+				}
+				if ( bestMid != LODO_NO_MESH && bestMid < meshTriCounts.size() ) {
+					ca.meshMembers++;
+					ca.srcTris += meshTriCounts[bestMid];
+					ca.meshIds.push_back( bestMid );
+				}
+				float upos[3] = {};
+				lodiDecodePosition( hlodHdr, quint32( ci ), ch, inst, upos );
+				const float br = bp ? bp->boundRadius : 0.0f;
+				const float ur = std::max( 1.0f, br * lodiScaleValue( inst.scale, inst.flags ) );
+				for ( int k = 0; k < 3; k++ ) {
+					ca.lo[k] = std::min( ca.lo[k], upos[k] - ur );
+					ca.hi[k] = std::max( ca.hi[k], upos[k] + ur );
+				}
+			}
+		}
+		for ( size_t gid = 0; gid < ng; gid++ ) {
+			ClusterAccum & ca = acc[gid];
+			if ( ca.memberCount < 2 ) {
+				hlodSingletons++;
+				continue;
+			}
+			if ( ca.treeMembers > 0 || ca.meshMembers < 2 ) {
+				hlodTreeExcluded++;
+				continue;
+			}
+			const float sx = ca.hi[0] - ca.lo[0];
+			const float sy = ca.hi[1] - ca.lo[1];
+			const float sz = ca.hi[2] - ca.lo[2];
+			if ( ca.srcTris < 32 || ( KNOB.groupCap > 0.0f && ( sx > KNOB.groupCap || sy > KNOB.groupCap ) ) )
+				continue;
+			std::sort( ca.meshIds.begin(), ca.meshIds.end() );
+			ca.meshIds.erase( std::unique( ca.meshIds.begin(), ca.meshIds.end() ), ca.meshIds.end() );
+
+			LodiHlodClusterCandidate cand;
+			cand.clusterId = quint32( gid );
+			cand.memberCount = ca.memberCount;
+			cand.sourceTriangles = ca.srcTris;
+			cand.distinctMeshes = quint64( ca.meshIds.size() );
+			const LodiClusterBound & cb = hlodTab.clusterBounds[gid];
+			for ( int k = 0; k < 3; k++ )
+				cand.centre[k] = cb.centre[k];
+			cand.radius = cb.radius;
+			cand.spanX = sx;
+			cand.spanY = sy;
+			cand.spanZ = sz;
+			cand.estDrawCallsSaved = ca.memberCount - 1;
+			cand.suggestedQemTargetTris = quint32( std::clamp<quint64>( ca.srcTris / 4, 64, std::min<quint64>( ca.srcTris, 512 ) ) );
+			hlodSourceTris += cand.sourceTriangles;
+			hlodTargetTris += cand.suggestedQemTargetTris;
+			hlodPlacements += cand.memberCount;
+			hlodDrawCallsSaved += cand.estDrawCallsSaved;
+			hlodCandidates.push_back( cand );
+		}
+		std::sort( hlodCandidates.begin(), hlodCandidates.end(),
+			[]( const LodiHlodClusterCandidate & a, const LodiHlodClusterCandidate & b ) {
+				return std::tie( b.estDrawCallsSaved, b.sourceTriangles, a.clusterId )
+					< std::tie( a.estDrawCallsSaved, a.sourceTriangles, b.clusterId );
+			} );
+
+		QString planOut = s.hlodPlanPath;
+		if ( planOut.isEmpty() )
+			planOut = wwEnvStr( "WW_LOD_HLOD_PLAN" );
+		if ( !planOut.isEmpty() ) {
+			const QFileInfo pfi( planOut );
+			if ( !pfi.dir().exists() )
+				QDir().mkpath( pfi.dir().path() );
+			QJsonObject root;
+			root.insert( QStringLiteral( "worldspace" ), ws );
+			root.insert( QStringLiteral( "planVersion" ), 1 );
+			root.insert( QStringLiteral( "lodiVersion" ), int( ih.version ) );
+			root.insert( QStringLiteral( "pcmbEntries" ), qint64( ih.pcmbCount ) );
+			QJsonObject cf;
+			cf.insert( QStringLiteral( "bandLo" ), double( LODI_CROSSFADE_BAND_LO ) );
+			cf.insert( QStringLiteral( "bandHi" ), double( LODI_CROSSFADE_BAND_HI ) );
+			cf.insert( QStringLiteral( "shaderFunction" ), QStringLiteral( "FarFadeClip" ) );
+			cf.insert( QStringLiteral( "pattern" ), QStringLiteral( "IGN_complementary" ) );
+			root.insert( QStringLiteral( "crossFade" ), cf );
+			QJsonObject sum;
+			sum.insert( QStringLiteral( "totalClusters" ), qint64( hlodTotalClusters ) );
+			sum.insert( QStringLiteral( "eligibleClusters" ), qint64( hlodCandidates.size() ) );
+			sum.insert( QStringLiteral( "singletonsExcluded" ), qint64( hlodSingletons ) );
+			sum.insert( QStringLiteral( "treeOrNonMeshExcluded" ), qint64( hlodTreeExcluded ) );
+			sum.insert( QStringLiteral( "coveredPlacements" ), qint64( hlodPlacements ) );
+			sum.insert( QStringLiteral( "sourceTriangles" ), qint64( hlodSourceTris ) );
+			sum.insert( QStringLiteral( "suggestedHlodTriangles" ), qint64( hlodTargetTris ) );
+			sum.insert( QStringLiteral( "estDrawCallsSaved" ), qint64( hlodDrawCallsSaved ) );
+			root.insert( QStringLiteral( "summary" ), sum );
+			QJsonArray cands;
+			for ( const LodiHlodClusterCandidate & cand : hlodCandidates ) {
+				QJsonObject o;
+				o.insert( QStringLiteral( "clusterId" ), qint64( cand.clusterId ) );
+				o.insert( QStringLiteral( "memberCount" ), qint64( cand.memberCount ) );
+				o.insert( QStringLiteral( "distinctMeshes" ), qint64( cand.distinctMeshes ) );
+				o.insert( QStringLiteral( "sourceTriangles" ), qint64( cand.sourceTriangles ) );
+				o.insert( QStringLiteral( "suggestedQemTargetTris" ), qint64( cand.suggestedQemTargetTris ) );
+				o.insert( QStringLiteral( "estDrawCallsSaved" ), qint64( cand.estDrawCallsSaved ) );
+				o.insert( QStringLiteral( "radius" ), double( cand.radius ) );
+				o.insert( QStringLiteral( "spanX" ), double( cand.spanX ) );
+				o.insert( QStringLiteral( "spanY" ), double( cand.spanY ) );
+				o.insert( QStringLiteral( "spanZ" ), double( cand.spanZ ) );
+				QJsonArray ctr;
+				ctr.append( double( cand.centre[0] ) );
+				ctr.append( double( cand.centre[1] ) );
+				ctr.append( double( cand.centre[2] ) );
+				o.insert( QStringLiteral( "centre" ), ctr );
+				cands.append( o );
+			}
+			root.insert( QStringLiteral( "candidates" ), cands );
+			QFile pf( planOut );
+			if ( !pf.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
+				return fail( QString( "cannot write HLOD plan JSON %1" ).arg( planOut ) );
+			const QByteArray bytes = QJsonDocument( root ).toJson( QJsonDocument::Indented );
+			if ( pf.write( bytes ) != bytes.size() )
+				return fail( QString( "short write to HLOD plan JSON %1" ).arg( planOut ) );
+			pf.close();
+			hlodPlanWrittenPath = planOut;
+		}
+	}
 	g_nativeStage.lodi = stageTimer.restart();
 	{
 		QMutexLocker lock( &g_nativeWorkerMutex );
@@ -5994,6 +6967,25 @@ bool lodgenNativeWrite( QString * report, QString * error )
 				.arg( landmarkSource, landmarkDigest ).arg( landmarkRules ).arg( landmarkPieces ).arg( landmarkConflicts ).arg( landmarkFootprint );
 			for ( const QString & l : landmarkLog )
 				ladderLine += QStringLiteral( "\n  native-landmark: " ) + l;
+		}
+		if ( s.objectBased ) {
+			// Note: stats counts total entries/instances written into v14 .lodi
+			ladderLine += QString( "\n  native-object-mode: ON (Object-based, .lodi v%1); "
+				"modular-kit joins %2, xcri-pcmb joins %3; XCRI cells %4, meshes %5 "
+				"(%6 loaded, %7 stale, %8 missing); PCMB entries %9, mapped instances %10; "
+				"cluster bounds %11" )
+				.arg( stats.version )
+				.arg( objModeStats.kitJoins ).arg( objModeStats.pcmbJoins )
+				.arg( objModeStats.xcriCells ).arg( objModeStats.xcriMeshes )
+				.arg( objModeStats.nifLoaded ).arg( objModeStats.nifStale ).arg( objModeStats.nifMissing )
+				.arg( stats.pcmbEntries ).arg( stats.pcmbInstances )
+				.arg( stats.clusterBounds );
+			ladderLine += QString( "\n  native-hlod-plan: clusters %1 eligible of %2 (%3 source triangles across %4 placements -> "
+				"%5 est draw calls saved, %6 est HLOD triangles; %7 singleton, %8 tree/non-mesh excluded); crossFade [%9..%10]; json %11" )
+				.arg( hlodCandidates.size() ).arg( hlodTotalClusters ).arg( hlodSourceTris ).arg( hlodPlacements )
+				.arg( hlodDrawCallsSaved ).arg( hlodTargetTris ).arg( hlodSingletons ).arg( hlodTreeExcluded )
+				.arg( double( LODI_CROSSFADE_BAND_LO ), 0, 'f', 2 ).arg( double( LODI_CROSSFADE_BAND_HI ), 0, 'f', 2 )
+				.arg( hlodPlanWrittenPath.isEmpty() ? QStringLiteral( "OFF (--hlod-plan)" ) : hlodPlanWrittenPath );
 		}
 		/* v6 .lodo (lane SWAP1, 2026-09-25): the material-swap census. The gate
 		 * number is `tower1Rule`: 21,064 on the whole Commonwealth (TOWER1's
@@ -6382,6 +7374,36 @@ bool lodgenNativeVerify( const QString & lodoPath, const QString & lodiPath, QSt
 		if ( r.occluderCount )
 			occInCell++;
 
+	if ( ih.version >= LODI_VERSION_OBJECT_BASED ) {
+		if ( tab.clusterBounds.size() != ih.groupCount )
+			return fail( QString( "v14 .lodi clusterBounds count %1 != groupCount %2" )
+				.arg( tab.clusterBounds.size() ).arg( ih.groupCount ) );
+		for ( size_t ci = 0; ci < tab.chunks.size(); ci++ ) {
+			const LodiChunk & c = tab.chunks[ci];
+			for ( quint32 i = c.instanceFirst; i < c.instanceFirst + c.instanceCount; i++ ) {
+				const LodiInstance & inst = tab.instances[i];
+				const quint32 gid = tab.group[i];
+				const LodiClusterBound & cb = tab.clusterBounds[gid];
+				float upos[3] = {};
+				lodiDecodePosition( ih, quint32( ci ), c, inst, upos );
+				const float br = inst.baseId < lib.bases.size() ? lib.bases[inst.baseId].boundRadius : 0.0f;
+				const float ur = std::max( 0.01f, br * lodiScaleValue( inst.scale, inst.flags ) );
+				const float dx = upos[0] - cb.centre[0];
+				const float dy = upos[1] - cb.centre[1];
+				const float dz = upos[2] - cb.centre[2];
+				const float dist = std::sqrt( dx * dx + dy * dy + dz * dz );
+				if ( dist + ur > cb.radius + 0.05f )
+					return fail( QString( "v14 cluster %1 sphere (%2,%3,%4 r=%5) fails to enclose member %6 at (%7,%8,%9) r=%10 (dist+r=%11)" )
+						.arg( gid ).arg( double( cb.centre[0] ) ).arg( double( cb.centre[1] ) )
+						.arg( double( cb.centre[2] ) ).arg( double( cb.radius ) ).arg( i )
+						.arg( double( upos[0] ) ).arg( double( upos[1] ) ).arg( double( upos[2] ) )
+						.arg( double( ur ) ).arg( double( dist + ur ) ) );
+			}
+		}
+		out << QString( "clusterBounds %1" ).arg( tab.clusterBounds.size() )
+			<< QString( "pcmbEntries %1" ).arg( tab.pcmbEntries.size() )
+			<< QString( "pcmbInstances %1" ).arg( tab.pcmbInstances.size() );
+	}
 	out << QString( "pair identity ok" ) << QString( "instancesWithGeometry %1" ).arg( withGeometry )
 		<< QString( "instancesWithNeitherGeometryNorCard %1" ).arg( noGeometryNoCard )
 		<< QString( "distinctStockIdentities %1" ).arg( identitySeen.size() )

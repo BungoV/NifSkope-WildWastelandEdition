@@ -79,6 +79,7 @@ struct LoddPiece
 	int cls = LODD_CLASS_ROAD;
 	quint32 flags = 0;                      //!< bit 0: the normal sheet carries a stamp
 	quint32 covered = 0;                    //!< mip-0 texels with coverage > 0
+	float parentRadius = 0.0f;              //!< parent object/road bounding radius (piece-local units; stored at 0x4C, 0 in legacy v1)
 	QString name;                           //!< "<model path>|<mswp form, 8 hex>"
 	// file layout (filled by the writer / read by the reader)
 	quint64 colourOffset = 0, normalOffset = 0;

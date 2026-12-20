@@ -191,6 +191,10 @@ void lodgenNativeVertexAoOption( bool on );
  *  to a version-6 `.lodi` -- no group table, no sky stream, a 256-byte header
  *  block, byte for byte what the bake wrote before this lane. Default ON. */
 void lodgenNativeLodiV7Option( bool on );
+//! `"Object-based"` bake mode (`.lodi` v14 cluster bounds + XCRI PCMB map). Default true (`--lod-mode cell` opts out).
+void lodgenNativeObjectBasedOption( bool objectBased );
+//! Optional HLOD merge-plan JSON output path emitted when Object-based mode is active (`--hlod-plan`).
+void lodgenNativeHlodPlanOption( const QString & jsonPath );
 /*! v9 (lane HORIZON3, 2026-09-19; the one piece of that lane which lane
  *  HORIZONOUT kept when the baked-horizon route was dropped the same day):
  *  mark the placements a player can scrap at a workshop,

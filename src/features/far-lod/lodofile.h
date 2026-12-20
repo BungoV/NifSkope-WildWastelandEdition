@@ -132,6 +132,11 @@ constexpr quint32 LODO_VERSION_NEAR = 7;
 constexpr quint32 LODO_VERSION_CHARTS = 8;
 //! v8: chart-stream bytes a cluster.
 constexpr quint32 LODO_CHART_STRIDE = 16;
+/*! v9 (Wave 101): optional parallel per-base geometric error table (`baseCount` x 12 bytes:
+ *  `LodoBaseError { float err[3] }` for LOD4/LOD8/LOD16 world-unit geometric error), 4096-aligned
+ *  after `offChartStream` with its 64-bit offset at header `0xE8` (0 below v9 or when absent).
+ *  100% backward-compatible: reinterprets 0 existing bytes and keeps `LodoBase` stride at 32 B. */
+constexpr quint32 LODO_VERSION_BASE_ERRORS = 9;
 //! v5: the layout with the colour stream and no variant rows (read as v6 without swaps).
 constexpr quint32 LODO_VERSION_NO_SWAP = 5;
 //! The earliest version this reader accepts: v5's layout with no colour stream.
@@ -395,6 +400,12 @@ struct LodoBase
 	quint32 materialSwap;
 };
 
+//! v9: parallel per-base geometric error row, 12 bytes (world-unit error for LOD4, LOD8, LOD16).
+struct LodoBaseError
+{
+	float err[3] = { 0.0f, 0.0f, 0.0f };
+};
+
 #pragma pack( pop )
 
 static_assert( sizeof( LodoVertex ) == 16, "LodoVertex is 16 bytes" );
@@ -403,6 +414,7 @@ static_assert( sizeof( LodoCluster ) == 16, "LodoCluster is 16 bytes" );
 static_assert( sizeof( LodoClusterLod ) == 48, "LodoClusterLod is 48 bytes" );
 static_assert( sizeof( LodoMaterial ) == 16, "LodoMaterial is 16 bytes" );
 static_assert( sizeof( LodoBase ) == 32, "LodoBase is 32 bytes" );
+static_assert( sizeof( LodoBaseError ) == 12, "LodoBaseError is 12 bytes" );
 
 //! The 256-byte header, decoded. Offsets are the file's (docs 3).
 struct LodoHeader
@@ -441,6 +453,8 @@ struct LodoHeader
 	quint64 offColours = 0;
 	//! v8, 0xE0: offset of the chart stream (clusterCount x 16 bytes, after the colours); 0 below v8.
 	quint64 offChartStream = 0;
+	//! v9, 0xE8: offset of the parallel per-base error table (baseCount x 12 bytes, after charts); 0 below v9.
+	quint64 offBaseErrors = 0;
 	quint32 indexCrc32 = 0;
 	quint64 fileBytes = 0;
 	/*! v2, file offset 0xB8. FNV-1a 64 over the LOAD ORDER that produced this
@@ -483,6 +497,9 @@ struct LodoLibrary
 	 *  empty is the exact way back (no stream, the v6/v7 file). Filled by
 	 *  lodpChartStream (src/features/far-lod/lodpplace.h) when the bake asks for it. */
 	std::vector<quint8> chartStream;
+	/*! v9: parallel per-base world-unit geometric errors (`bases.size()` x 12 B), or EMPTY.
+	 *  Empty on v4-v8 files (consumers treat empty as `{0, 0, 0}` and fall back to radius law). */
+	std::vector<LodoBaseError> baseErrors;
 	QByteArray strings;                 //!< NUL-terminated UTF-8, offset 0 = ""
 
 	//! Append a string, returning its offset; "" is always offset 0.

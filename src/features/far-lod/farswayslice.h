@@ -61,6 +61,14 @@ inline int parts( int set, bool dynamic )
 	return set == 0 ? Both : set == 1 ? ( dynamic ? None : Still ) : ( dynamic ? Both : Sway );
 }
 
+//! Quadratic cantilever wind-stiffness curve for tree cards: 0 at trunk base (normHeight = 0), 0.25 at mid-trunk,
+//! 1 at canopy crown top (normHeight = 1), keeping thick trunks planted while upper foliage sways smoothly.
+inline float canopyStiffness( float normHeight )
+{
+	const float h = normHeight < 0.0f ? 0.0f : ( normHeight > 1.0f ? 1.0f : normHeight );
+	return h * h;
+}
+
 } // namespace WwFarSwaySlice
 
 #endif

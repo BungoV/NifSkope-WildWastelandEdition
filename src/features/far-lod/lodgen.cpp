@@ -5294,6 +5294,28 @@ bool lodgenBuildObjectChunk( NifModel * nif, const EsmWorld & world,
 					|| lo32.contains( QLatin1String( "\\critters\\" ) ) || lo32.startsWith( QLatin1String( "critters\\" ) );
 			}
 			if ( hlodRemeshActive && ( baseIsTree || isFoliage || isThinProp || isLod32SkipProp ) ) {
+				if ( baseIsTree && isLod32 && rawOut != nullptr && std::isfinite( r.scale ) && r.scale > 0.05f ) {
+					const QString mlo = base.model.toLower();
+					float rad = 240.0f, hgt = 420.0f, cr = 0.22f, cg = 0.24f, cb = 0.12f;
+					if ( mlo.contains( QLatin1String( "dead" ) ) || mlo.contains( QLatin1String( "blasted" ) )
+						|| mlo.contains( QLatin1String( "charred" ) ) || mlo.contains( QLatin1String( "burned" ) )
+						|| mlo.contains( QLatin1String( "withered" ) ) )
+					{
+						rad = 180.0f; hgt = 320.0f; cr = 0.20f; cg = 0.17f; cb = 0.13f;
+					} else if ( mlo.contains( QLatin1String( "pine" ) ) || mlo.contains( QLatin1String( "spruce" ) )
+						|| mlo.contains( QLatin1String( "cedar" ) ) || mlo.contains( QLatin1String( "evergreen" ) )
+						|| mlo.contains( QLatin1String( "fir" ) ) )
+					{
+						rad = 240.0f; hgt = 520.0f; cr = 0.14f; cg = 0.22f; cb = 0.10f;
+					} else if ( mlo.contains( QLatin1String( "maple" ) ) || mlo.contains( QLatin1String( "birch" ) )
+						|| mlo.contains( QLatin1String( "elm" ) ) || mlo.contains( QLatin1String( "autumn" ) )
+						|| mlo.contains( QLatin1String( "yellow" ) ) || mlo.contains( QLatin1String( "orange" ) ) )
+					{
+						rad = 260.0f; hgt = 460.0f; cr = 0.34f; cg = 0.25f; cb = 0.10f;
+					}
+					const float sc = qBound( 0.25f, r.scale, 3.0f );
+					rawOut->canopyTrees.push_back( HlodCanopyTree{ r.pos[0], r.pos[1], rad * sc, hgt * sc, cr, cg, cb } );
+				}
 				if ( !baseIsTree ) {
 					if ( isFoliage ) nearFoliageSkipped++;
 					else nearThinPropSkipped++;
