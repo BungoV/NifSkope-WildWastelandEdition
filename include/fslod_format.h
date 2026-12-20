@@ -468,4 +468,44 @@ static_assert( sizeof( CellDepRecord ) == 32, "FsLod::CellDepRecord must be 32 b
 static_assert( sizeof( GDeflateStreamHeader ) == 32, "FsLod::GDeflateStreamHeader must be 32 bytes" );
 static_assert( sizeof( GDeflateChunkDesc ) == 24, "FsLod::GDeflateChunkDesc must be 24 bytes" );
 
+// ============================================================================
+// 7. Wave 295: Single-File 4096-Aligned LOD Archive (.lodpak v1)
+//    Base + Delta Overlay + Loose-File Override (MO2 USVFS & DirectStorage ready)
+// ============================================================================
+
+inline constexpr std::uint32_t kLodPakMagic = 0x4B41504Cu;   // 'L','P','A','K'
+inline constexpr std::uint32_t kLodPakVersion = 1u;
+inline constexpr std::uint32_t kLodPakPageAlign = 4096u;
+
+#pragma pack( push, 1 )
+
+//! 32-byte header for `.lodpak` v1 (4096-byte page-aligned entries for zero-copy mmap / DirectStorage).
+struct LodPakHeader
+{
+	std::uint32_t magic;          //!< kLodPakMagic ('LPAK')
+	std::uint32_t version;        //!< kLodPakVersion (1)
+	std::uint32_t entryCount;     //!< number of LodPakEntry records (sorted by pathHash)
+	std::uint32_t flags;          //!< bit 0 = geometry/sidecars, bit 1 = textures, bit 2 = deltaOverlay
+	std::uint64_t namesOffset;    //!< byte offset to UTF-8 relative path name table
+	std::uint32_t namesBytes;     //!< byte length of UTF-8 name table
+	std::uint32_t tocCrc32;       //!< CRC32 over LodPakEntry[] + name table
+};
+
+//! 40-byte entry in `.lodpak` v1 (4096-byte aligned dataOffset for OS page-cache / DirectStorage).
+struct LodPakEntry
+{
+	std::uint64_t pathHash;       //!< FNV-1a 64-bit hash of lowercased forward-slash relative path
+	std::uint64_t dataOffset;     //!< 4096-byte aligned offset into file
+	std::uint64_t dataSize;       //!< exact byte length of entry payload
+	std::uint32_t dataCrc32;      //!< CRC32 of entry payload
+	std::uint32_t nameOffset;     //!< offset into UTF-8 name table
+	std::uint32_t nameLength;     //!< byte length of UTF-8 relative path
+	std::uint32_t flags;          //!< bit 0 = compressed, bit 1 = tombstone (deleted in delta overlay)
+};
+
+#pragma pack( pop )
+
+static_assert( sizeof( LodPakHeader ) == 32, "FsLod::LodPakHeader must be 32 bytes" );
+static_assert( sizeof( LodPakEntry ) == 40, "FsLod::LodPakEntry must be 40 bytes" );
+
 } // namespace FsLod

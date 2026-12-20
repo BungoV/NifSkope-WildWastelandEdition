@@ -66,6 +66,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodsdf.h"
 #include "features/far-lod/loddep.h"
 #include "features/far-lod/lodgdeflate.h"
+#include "features/far-lod/lodpak.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -10241,6 +10242,36 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return 0;
 	}
+	if ( cmd == QLatin1String( "lodpak-pack" ) ) {
+		// Usage: -no-gui lodpak-pack <worldDir> <out.lodpak> [--geom|--tex|--all] [--delta]
+		QStringList posArgs;
+		LodPakFilter filt = LodPakFilter::GeometryAndSidecars;
+		bool isDelta = false;
+		for ( int i = 0; i < a.size(); i++ ) {
+			if ( a[i] == QLatin1String( "--geom" ) ) filt = LodPakFilter::GeometryAndSidecars;
+			else if ( a[i] == QLatin1String( "--tex" ) ) filt = LodPakFilter::TexturesOnly;
+			else if ( a[i] == QLatin1String( "--all" ) ) filt = LodPakFilter::AllFiles;
+			else if ( a[i] == QLatin1String( "--delta" ) ) isDelta = true;
+			else if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		}
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: lodpak-pack <worldDir> <out.lodpak> [--geom|--tex|--all] [--delta]" << Qt::endl; err().flush(); return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodPakBuildStats st{}; LodPakArchive chk; QString e;
+		if ( !lodPakBuildFromDir( posArgs[0], posArgs[1], filt, isDelta, &st, &e )
+			|| !chk.open( posArgs[1], &e ) ) {
+			err() << "lodpak-pack failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		out() << QString( "OK lodpak-pack: files=%1 | payload=%2 MB | archive=%3 MB (4096-aligned, tocCRC=0x%4) | elapsed=%5 ms\n" )
+			.arg( chk.entries.size() )
+			.arg( double( st.rawPayloadBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( double( st.archiveBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( QString::number( chk.header.tocCrc32, 16 ) )
+			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
 	if ( cmd == QLatin1String( "geomorph-bake" ) ) {
 		// Usage: -no-gui geomorph-bake <in.lodo> <out.lodgeo>
 		QStringList posArgs;
@@ -10446,6 +10477,7 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodSdfRunSelfTest( log );
 		rc |= lodDepRunSelfTest( log );
 		rc |= lodGDeflateRunSelfTest( log );
+		rc |= lodPakRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

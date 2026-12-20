@@ -20,6 +20,7 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodmiptail.h"
 #include "features/far-lod/lodenvprobe.h"
 #include "features/far-lod/lodifile.h"
+#include "features/far-lod/lodpak.h"
 #include "features/far-lod/lodpolish.h"
 #include "gl/glproperty.h"
 #include "glview.h"
@@ -1999,6 +2000,11 @@ public:
 				tr( "Resident <=64x64 texture mip-tail pack (.lodmt)" ), false,
 				tr( "Packs all <=64x64 mips from every LOD DDS/Texture2DArray into one\n"
 					"always-resident .lodmt v1 file for zero-pop-in fast travel." ) );
+			xB( f, "LodgenPakCheck", QStringLiteral( "lodPak" ),
+				tr( "Pack geometry & sidecars into single archive (.lodpak)" ), false,
+				tr( "Consolidates .lodl/.lodo/.lodi/.lodml/.lodocc/.loderr/.lodprb/.lodsdf\n"
+					"into one 4096-aligned .lodpak v1 file (faster MO2 USVFS; loose files & delta\n"
+					"overlays still override cleanly)." ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2419,6 +2425,7 @@ public:
 			if ( xb( "terrainError" ) ) outs << QStringLiteral( ".loderr" );
 			if ( xb( "envProbes" ) ) outs << QStringLiteral( ".lodprb" );
 			if ( xb( "mipTail" ) ) outs << QStringLiteral( ".lodmt" );
+			if ( xb( "lodPak" ) ) outs << QStringLiteral( ".lodpak" );
 			resultLabel->setVisible( true );
 			if ( issues.isEmpty() ) {
 				resultLabel->setStyleSheet( QStringLiteral( "color: #4ade80;" ) );
@@ -4134,7 +4141,7 @@ private:
 									tail += tr( ", lodgeo: %1" ).arg( gerr );
 							}
 						}
-						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) ) {
+						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) || xb( "lodPak" ) ) {
 							const QString edid = world->worldspaceEdid();
 							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
 							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
@@ -4187,6 +4194,16 @@ private:
 									tail += tr( ", lodmt: %1 DDS" ).arg( mtpack.entries.size() );
 								} else {
 									tail += tr( ", lodmt: %1" ).arg( serr );
+								}
+							}
+							if ( xb( "lodPak" ) ) {
+								LodPakBuildStats pst{};
+								if ( lodPakBuildFromDir( wsDir, wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodpak" ),
+										LodPakFilter::GeometryAndSidecars, false, &pst, &serr ) ) {
+									tail += tr( ", lodpak: %1 files (%2 MB)" ).arg( pst.fileCount )
+										.arg( double( pst.archiveBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 1 );
+								} else {
+									tail += tr( ", lodpak: %1" ).arg( serr );
 								}
 							}
 						}
