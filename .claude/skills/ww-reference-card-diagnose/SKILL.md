@@ -415,3 +415,19 @@ near the 4 a BC block boundary would give. The edge is texel-shaped, so it is
 frame RESOLUTION and not compression, and the deviation figure would have said
 the opposite on blast_n4 (card 1.84 texels against the mesh's 2.33 -- the
 card's edge is SMOOTHER by that measure, because the mesh's edge is real bark).
+
+## The shading arm in practice: what lane TONECAL1 had to re-derive (2026-12-20)
+
+* **Orbit/known-answer runs of `impostorpreviewtest.cpp`:** set `WW_VKVIEW=0` (the GL view is what is
+  grabbed), `WW_WINDOW_VISIBLE=0` (or the strobe is visible on the second monitor), `WW_IMPOSTOR_MESH_PBRM=1`
+  with `WW_LODGEN_RESOURCES=<the bake's resources_used.txt, ';'-joined>` (or the mesh shades with the wrong
+  textures), and `WW_IMPOSTOR_ORBIT_VIEWS=<impostor_bake_views.py <id>_oct.lodm>` for the 64 bake directions.
+  `WW_IMPOSTOR_SHUFFLE=1` is the red control (IoU must collapse). The harness waits for `completeLoading`
+  since aa165fc0; an older exe grabs a half-loaded scene.
+* **Exclude magenta texels** (the missing-texture fill) before any colour statistic, and report the share:
+  a PBRM retarget that refuses with "unreadable textures/" (empty `lookupPath` in `wwPbrmCardSources`)
+  leaves 2-5% magenta, which reads as a hue error in the card.
+* **The encode is a stage of its own:** PNG photograph vs BC3 DDS on fully covered blocks only. On the CW
+  cards it was 0.999-1.003, i.e. neutral. Measure it before blaming the bake.
+* Result to start from: card/mesh luma 0.95-1.00 at the bake directions = the orbit, so no angle term;
+  calibration was not owed. Chase texture identity (the refused retargets) before tone.

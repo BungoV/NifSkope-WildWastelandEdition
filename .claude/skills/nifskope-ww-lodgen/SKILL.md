@@ -718,3 +718,24 @@ bungo to rule.
 else 128 -- the .lodo row's value). Census: `alpha coverage mips: N colour layer(s) alpha-tested, M mip level(s)
 rewritten, K threshold conflict(s)`. Gating it: skill `ww-alpha-coverage-gate` (QT_HASH_SEED=0, the exe-volatile
 `inputs` line, per-slice refs).
+
+## The atlas tone match, and baking an atlas at all (lane TONECAL1/2, 2026-12-20)
+
+* **An atlas needs `--terrain-region X0 Y0 X1 Y1`.** A single `--objects X Y ... --atlas` writes no sheet,
+  because `writtenBto` is only filled by the region pass. The sheet lands at
+  `<tex-dir>\Objects\Commonwealth.LodgenObjects.DDS` (BC3, 4096x2048, 16x8 cells of 256), and the log line
+  `atlas: N textures in cells (M tone-matched)` is the census.
+* **A mod-stack `--resource` list must start with the vanilla archives** (Meshes, MeshesExtra, Materials,
+  Textures*.ba2). A bake's `resources_used.txt` lists only the mod roots; given alone, every shape refuses
+  `would-not-load`, the bake exits 0 and writes no atlas line. The LAST entry wins, so vanilla goes FIRST.
+* **`lodgenHlodToneMatch` is the only tone matcher in the tree** (what the plan calls `HlodToneMatcher`).
+  Its stock reference is a 32x32 grid of mip-0 samples. On a 256-wide source, the cell IS that source's mip 0,
+  so whatever it "corrects" is sampling noise. **After BC3 re-encode a scale within ~3% snaps R and B (5-bit)
+  back to the same endpoints and only G (6-bit) keeps it: the stock match ships a magenta tint.** Measure
+  per channel, never luma alone, or you will read the tint as a small luma fix.
+* **`--hlod-tone-ref full`** (aa165fc0, off by default) averages every mip-0 texel at alpha >= 0.5. `grid`
+  and no switch are the rung's bytes. Gate scripts: `tonecal_gate.ps1` (rung / off / full / grid + red),
+  `tree_cmp.py`, `atlas_pair.py` (per-cell B/A linear gain), `cell_truth.py` (true source mean vs cell).
+  Pull a source out of the stack with `--probe <relpath> --probe-out <file>`.
+* **Committing from PowerShell 5.1:** `git commit -F -` with a piped here-string does NOT work (the message
+  becomes a pathspec). Write the message to a file and use `git commit -F <file>`.

@@ -738,3 +738,10 @@ the same scene**: one `WW_UI_SHOT=1 WW_UI_SHOT_DOCK=<dock>` for the panel's
 rows, one `WW_RENDER_SHOT=<png>` for the viewport, and the report says which
 half came from which. Never try to get the viewport out of the widget grab, and
 never describe a black viewport as "the scene had not loaded".
+
+## `WW_WINDOW_AT` alone is NOT opacity 0 for every driver (lane TONECAL1, 2026-12-20)
+
+Fifteen impostor orbit runs set `WW_WINDOW_AT=1960,40` and no `WW_WINDOW_VISIBLE`, and
+`release/ww_headless_windows.log` recorded `opacity=1.00` on the second monitor: bungo saw the windows
+(one with a missing texture, purple). **Every headless driver sets `WW_WINDOW_VISIBLE=0` explicitly**, and
+reads the last lines of `ww_headless_windows.log` for `opacity=0.00` after the first run, before looping.
