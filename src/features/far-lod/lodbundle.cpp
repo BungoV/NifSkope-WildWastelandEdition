@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <cstring>
+#include <zstd.h>
 
 namespace {
 
@@ -85,19 +86,37 @@ bool LodTaggedBundle::write( const QString & outPath, QString * errorOut )
 	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
 	sections.clear();
 	sections.resize( m_pending.size() );
+	std::vector<QByteArray> stored( m_pending.size() );
 
 	quint64 curOff = alignUp4096( sizeof( FsLod::TaggedBundleHeader )
 		+ quint64( sections.size() ) * sizeof( FsLod::TaggedSectionEntry ) );
 	for ( size_t i = 0; i < m_pending.size(); i++ ) {
+		const QByteArray & raw = m_pending[i].bytes;
+		const size_t rawLen = size_t( raw.size() );
+		quint32 secFlags = m_pending[i].flags & ~1u;
+		QByteArray outPayload = raw;
+
+		// Compress section with Zstd level 3 if it shrinks by >= 5%
+		if ( rawLen >= 256u ) {
+			const size_t bound = ZSTD_compressBound( rawLen );
+			QByteArray comp( qsizetype( bound ), Qt::Uninitialized );
+			const size_t csz = ZSTD_compress( comp.data(), bound, raw.constData(), rawLen, 3 );
+			if ( !ZSTD_isError( csz ) && csz * 100u < rawLen * 95u ) {
+				comp.resize( qsizetype( csz ) );
+				outPayload = std::move( comp );
+				secFlags |= 1u;
+			}
+		}
+
 		FsLod::TaggedSectionEntry & se = sections[i];
 		se.tag = m_pending[i].tag;
-		se.flags = m_pending[i].flags;
+		se.flags = secFlags;
 		se.dataOffset = curOff;
-		se.dataSize = quint64( m_pending[i].bytes.size() );
-		se.dataCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( m_pending[i].bytes.constData() ),
-			size_t( m_pending[i].bytes.size() ) );
-		se.reserved = 0u;
+		se.dataSize = quint64( outPayload.size() );
+		se.dataCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( raw.constData() ), rawLen );
+		se.rawSize = quint32( rawLen );
 		curOff = alignUp4096( curOff + se.dataSize );
+		stored[i] = std::move( outPayload );
 	}
 
 	header.magic = FsLod::kBundleMagic;
@@ -118,12 +137,12 @@ bool LodTaggedBundle::write( const QString & outPath, QString * errorOut )
 		if ( f.write( reinterpret_cast<const char *>( sections.data() ), tocBytes ) != tocBytes )
 			return fail( QStringLiteral( "short toc write" ) );
 	}
-	for ( size_t i = 0; i < m_pending.size(); i++ ) {
+	for ( size_t i = 0; i < stored.size(); i++ ) {
 		const qint64 pos = f.pos();
 		const qint64 want = qint64( sections[i].dataOffset );
 		if ( want > pos && f.write( zeroPad.constData(), want - pos ) != ( want - pos ) )
 			return fail( QStringLiteral( "short pad write" ) );
-		const QByteArray & b = m_pending[i].bytes;
+		const QByteArray & b = stored[i];
 		if ( !b.isEmpty() && f.write( b ) != b.size() )
 			return fail( QStringLiteral( "short section write" ) );
 	}
@@ -170,9 +189,17 @@ bool LodTaggedBundle::readSection( quint32 tag4cc, QByteArray & outBytes, QStrin
 	QFile f( filePath );
 	if ( !f.open( QIODevice::ReadOnly ) ) return fail( QStringLiteral( "cannot reopen fslod" ) );
 	if ( !f.seek( qint64( se->dataOffset ) ) ) return fail( QStringLiteral( "seek failed" ) );
-	outBytes = f.read( qint64( se->dataSize ) );
+	QByteArray diskBytes = f.read( qint64( se->dataSize ) );
 	f.close();
-	if ( quint64( outBytes.size() ) != se->dataSize ) return fail( QStringLiteral( "short section read" ) );
+	if ( quint64( diskBytes.size() ) != se->dataSize ) return fail( QStringLiteral( "short section read" ) );
+	if ( se->flags & 1u ) {
+		outBytes.resize( qsizetype( se->rawSize ) );
+		const size_t res = ZSTD_decompress( outBytes.data(), se->rawSize, diskBytes.constData(), size_t( diskBytes.size() ) );
+		if ( ZSTD_isError( res ) || res != se->rawSize )
+			return fail( QStringLiteral( "section Zstd decompress failed" ) );
+	} else {
+		outBytes = std::move( diskBytes );
+	}
 	if ( lodvCrc32( reinterpret_cast<const quint8 *>( outBytes.constData() ), size_t( outBytes.size() ) ) != se->dataCrc32 )
 		return fail( QStringLiteral( "section CRC32 mismatch" ) );
 	return true;
@@ -249,7 +276,9 @@ int lodBundleRunSelfTest( QString & logOut )
 	LodTaggedBundle w, r; QString err;
 	w.clear( FsLod::kBundleKindGeom );
 	w.addSection( FsLod::kTagLomd, QByteArray( "COMPACT_META_NO_16TRI_DUP" ) );
-	w.addSection( FsLod::kTagMslt, QByteArray( "MESHLET_V3_64TRI_DAG_BVH8" ) );
+	QByteArray bigMeshlet( 32768, 'M' );
+	for ( int i = 0; i < bigMeshlet.size(); i++ ) bigMeshlet[i] = char( ( i / 32 ) & 0x7F );
+	w.addSection( FsLod::kTagMslt, bigMeshlet );
 	check( w.write( p, &err ) && r.open( p, &err ) && r.sections.size() == 2u
 		&& r.header.bundleKind == FsLod::kBundleKindGeom,
 		".fslod v1 unified tagged-section container write/open CRC32 PASS" );
@@ -257,10 +286,12 @@ int lodBundleRunSelfTest( QString & logOut )
 	bool aligned = true;
 	for ( const auto & s : r.sections )
 		if ( ( s.dataOffset % 4096u ) != 0u ) aligned = false;
+	const auto * msltSec = r.findSection( FsLod::kTagMslt );
 	QByteArray d1, d2;
-	check( aligned && r.readSection( FsLod::kTagLomd, d1, &err ) && d1 == "COMPACT_META_NO_16TRI_DUP"
-		&& r.readSection( FsLod::kTagMslt, d2, &err ) && d2 == "MESHLET_V3_64TRI_DAG_BVH8",
-		".fslod v1 4096-aligned section lookup & CRC32 readback PASS" );
+	check( aligned && msltSec && ( msltSec->flags & 1u ) && msltSec->dataSize < quint64( bigMeshlet.size() ) / 4u
+		&& r.readSection( FsLod::kTagLomd, d1, &err ) && d1 == "COMPACT_META_NO_16TRI_DUP"
+		&& r.readSection( FsLod::kTagMslt, d2, &err ) && d2 == bigMeshlet,
+		".fslod v1 per-section Zstd compression (>4x) + 4096-aligned CRC32 readback PASS" );
 	QFile::remove( p );
 	return fails;
 }

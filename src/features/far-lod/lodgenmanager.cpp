@@ -22,6 +22,7 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodifile.h"
 #include "features/far-lod/lodpak.h"
 #include "features/far-lod/loddep.h"
+#include "features/far-lod/lodbundle.h"
 #include "features/far-lod/lodpolish.h"
 #include "gl/glproperty.h"
 #include "glview.h"
@@ -2014,6 +2015,10 @@ public:
 				tr( "Incremental dirty-cell delta (.loddep -> _Delta.lodpak)" ), false,
 				tr( "Tracks per-cell dependency hashes in .loddep; when a mod edits a few\n"
 					"cells, emits a lightweight _Delta.lodpak overlay without touching the base archive." ) );
+			xB( f, "LodgenConsolidateCheck", QStringLiteral( "consolidateFslod" ),
+				tr( "Emit unified 3-file .fslod bundles (Zstd compressed)" ), false,
+				tr( "Consolidates all sidecars into 3 Zstd-compressed, 4096-aligned .fslod\n"
+					"files (.world.fslod, .geom.fslod, .place.fslod) with 0 duplicate 16-tri verts." ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2436,6 +2441,7 @@ public:
 			if ( xb( "mipTail" ) ) outs << QStringLiteral( ".lodmt" );
 			if ( xb( "lodPak" ) ) outs << ( xb( "lodPakArchiveOnly" ) ? QStringLiteral( ".lodpak (archive-only)" ) : QStringLiteral( ".lodpak" ) );
 			if ( xb( "incrementalDelta" ) ) outs << QStringLiteral( ".loddep/_Delta.lodpak" );
+			if ( xb( "consolidateFslod" ) ) outs << QStringLiteral( "3x .fslod (Zstd)" );
 			resultLabel->setVisible( true );
 			if ( issues.isEmpty() ) {
 				resultLabel->setStyleSheet( QStringLiteral( "color: #4ade80;" ) );
@@ -4151,7 +4157,7 @@ private:
 									tail += tr( ", lodgeo: %1" ).arg( gerr );
 							}
 						}
-						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) || xb( "lodPak" ) || xb( "incrementalDelta" ) ) {
+						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) || xb( "lodPak" ) || xb( "incrementalDelta" ) || xb( "consolidateFslod" ) ) {
 							const QString edid = world->worldspaceEdid();
 							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
 							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
@@ -4240,6 +4246,15 @@ private:
 									}
 								} else {
 									tail += tr( ", lodpak: %1" ).arg( serr );
+								}
+							}
+							if ( xb( "consolidateFslod" ) ) {
+								LodConsolidateStats cst{};
+								if ( lodConsolidateWorldspace( wsDir, edid, wsDir, QString(), &cst, &serr ) ) {
+									const double mb = double( cst.worldFileBytes + cst.geomFileBytes + cst.placeFileBytes ) / ( 1024.0 * 1024.0 );
+									tail += tr( ", 3x .fslod: %1 MB (Zstd)" ).arg( mb, 0, 'f', 1 );
+								} else {
+									tail += tr( ", fslod: %1" ).arg( serr );
 								}
 							}
 						}

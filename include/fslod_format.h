@@ -552,11 +552,11 @@ struct TaggedBundleHeader
 struct TaggedSectionEntry
 {
 	std::uint32_t tag;            //!< 4CC section identifier (e.g. 'LODL', 'MSLT', 'LOCC')
-	std::uint32_t flags;          //!< bit 0 = Zstd-64K DirectStorage compressed
+	std::uint32_t flags;          //!< bit 0 = Zstd compressed (decompress to rawSize)
 	std::uint64_t dataOffset;     //!< 4096-byte aligned offset into file
-	std::uint64_t dataSize;       //!< exact payload byte length
-	std::uint32_t dataCrc32;      //!< CRC32 of section payload
-	std::uint32_t reserved;       //!< 0
+	std::uint64_t dataSize;       //!< stored byte length on disk (compressed if bit 0 set)
+	std::uint32_t dataCrc32;      //!< CRC32 of uncompressed raw section payload
+	std::uint32_t rawSize;        //!< uncompressed byte length (== dataSize when uncompressed)
 };
 
 #pragma pack( pop )
