@@ -745,3 +745,15 @@ Fifteen impostor orbit runs set `WW_WINDOW_AT=1960,40` and no `WW_WINDOW_VISIBLE
 `release/ww_headless_windows.log` recorded `opacity=1.00` on the second monitor: bungo saw the windows
 (one with a missing texture, purple). **Every headless driver sets `WW_WINDOW_VISIBLE=0` explicitly**, and
 reads the last lines of `ww_headless_windows.log` for `opacity=0.00` after the first run, before looping.
+
+## The default CELL view is pure Vulkan: five things a shot there cannot do (lane AONEAR1, 2026-12-20)
+
+The cell view's default path is `vkcell_scene.inc` (log `vk pure cell ... (0 GL calls)`). Measured on it:
+
+* **`WW_DEBUG_VIEW` frames do not draw there.** An `ao` or `farowner` debug frame comes out as a few KB of nothing. Measure with LIT frames and pinned switches instead.
+* **`WW_VKVIEW=0` is not a fallback to measure with.** The GL path renders magenta with no near cells or terrain. Numbers from it describe a scene nobody sees, so use them as estimates at most.
+* **GL-only switches reach nothing.** `WW_LODL_AO_MAX` and `WW_LODL_SKY_MAX` are read only by the GL far-ring draw (`CellFarInst::draw` returns early on the native view). An A/B on them is identical at the determinism floor, and that reads exactly like "the AO does not matter". Use the build-time pins `WW_LODL_AO=0` / `WW_LODL_SKY=0`. Before any A/B, grep that the switch is read on the path the shot takes.
+* **`WW_CELL_NEAR_GRID=off` does not leave a clean hole.** The far LOD fills the near footprint, the sky moves (×0.78 at hour 14), and far terrain beside the footprint changes too. A diff against it is no footprint mask. Use it only as "the same pixels drawn by far LOD", with the sky change stated.
+* **The frame is the pane size** (1118x251 here), whatever `WW_RENDER_SIZE` asks for. Pick boxes per run.
+
+The determinism floor of one camera is two shipping runs against each other: identical fraction about 0.88, linear 0.998–1.001. An arm sitting on that floor is NOT WIRED until shown otherwise. The box tool is `aonear_box.py` (linear mean per box, N/A and the identical fraction). Every headless cell run there exits 0xC0000005 after writing its PNG, and has since at least 2026-12-20 05:08. Read the PNG and the log line, not the exit code.
