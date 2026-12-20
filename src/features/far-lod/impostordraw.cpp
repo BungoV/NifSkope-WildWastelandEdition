@@ -21,6 +21,7 @@ BSD License - see nifskope.h
 #include "gl/gltex.h"
 #include "gl/wwuploadcap.h"	// lane EMPTY240 R6-5: array-layer sheets in the paint's upload budget
 #include "features/far-lod/impostorpick.h"
+#include "features/far-lod/lodgenparallel.h"
 #include "features/far-lod/lodpreview.h"
 #include "gl/renderer.h"
 #include "impostorcard.h"
@@ -2259,9 +2260,15 @@ bool ImpostorDraw::drawCardsInstanced( Scene * scene, const QVector< InstCard > 
 			st.bytes += qint64( listFloats * sizeof( float ) );
 		}
 	} else {
-	// ---- every card's values: drawCard's own arithmetic (pickCard), into the buffer ----
+	// ---- every card's values: drawCard's own arithmetic (pickCard), into the buffer (parallel across cores!) ----
+	// Hoist frameTableBase once per set (not per card) so the worker loop is 100% read-only on `g`.
+	for ( int s = 0; s < sets.size(); s++ )
+		frameTableBase( *sets.at( s ), opt, g );
+	QVector<int> writeSlot( cards.size() );
+	for ( int i = 0; i < cards.size(); i++ )
+		writeSlot[i] = fill[groupOfCard.at( i )]++;
 	g.data.resize( size_t( cards.size() ) * kInstTexels * 4 );
-	for ( int i = 0; i < cards.size(); i++ ) {
+	lodgenParallelFor( cards.size(), [&]( int i ) {
 		const InstCard & c = cards.at( i );
 		const ImpostorCardSet & set = *c.set;
 		Options o = opt;
@@ -2269,16 +2276,15 @@ bool ImpostorDraw::drawCardsInstanced( Scene * scene, const QVector< InstCard > 
 		o.swayPhase = c.swayPhase;
 		CardPick pk;
 		pickCard( scene, set, Vector3( c.offset[0], c.offset[1], c.offset[2] ), o, rs, &eye, pk );
-		frameTableBase( set, opt, g );
 		const float sc = pk.sc;
-		float * d = g.data.data() + size_t( fill[groupOfCard.at( i )]++ ) * kInstTexels * 4;
+		float * d = g.data.data() + size_t( writeSlot.at( i ) ) * kInstTexels * 4;
 		d[0] = pk.centre[0]; d[1] = pk.centre[1]; d[2] = pk.centre[2]; d[3] = set.depthSpan * sc;
 		d[4] = set.halfW * sc; d[5] = set.halfH * sc; d[6] = o.swayPhase; d[7] = sc;
 		d[8] = pk.rightV[0]; d[9] = pk.rightV[1]; d[10] = pk.rightV[2]; d[11] = float( pk.frameCount );
 		d[12] = pk.upV[0]; d[13] = pk.upV[1]; d[14] = pk.upV[2]; d[15] = float( pk.idx[0] );
 		d[16] = pk.fwdV[0]; d[17] = pk.fwdV[1]; d[18] = pk.fwdV[2]; d[19] = float( pk.idx[1] );
 		d[20] = pk.w[0]; d[21] = pk.w[1]; d[22] = pk.w[2]; d[23] = float( pk.idx[2] );
-	}
+	} );
 
 	// ---- one upload a pass; the frame table only when a set was added ----
 	st.bytes = qint64( g.data.size() * sizeof( float ) );
