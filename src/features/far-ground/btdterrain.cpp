@@ -17,6 +17,7 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodtfile.h"
 #include "features/far-lod/lodtsheets.h"
 #include "features/far-lod/lodhorizon.h"
+#include "features/far-lod/lodoccluder.h"
 #include "features/far-lod/lodfarsweep.h"
 
 #include <QCoreApplication>
@@ -3192,6 +3193,101 @@ bool nifCreateLodtTerrainScene( NifModel * nif, const QString & lodtPath,
 				nif->updateModel();
 				note << QString( "WW_LODL_HORIZON_SKIRT: stitched %1 verts, %2 tris (+262,144 u outer ring)" )
 					.arg( sk.vertexCount() ).arg( tris.size() );
+			}
+		}
+	}
+
+	// Combined Worldspace QA Preview: optional `.lodocc` exterior occluder overlay on live `.lodl` scene
+	if ( wwEnvInt( "WW_LODL_OCCLUDER_OVERLAY" ) != 0 ) {
+		QString occPath = wwEnvStr( "WW_LODL_OCCLUDER_PATH" );
+		if ( occPath.isEmpty() ) {
+			const QFileInfo lfi( lodtPath );
+			occPath = lfi.absolutePath() + QChar( '/' ) + lfi.completeBaseName() + QStringLiteral( ".lodocc" );
+		}
+		std::vector<LodOccluderCellEntry> occCells;
+		QString occErr;
+		if ( QFileInfo::exists( occPath ) && lodOccluderRead( occPath, occCells, &occErr ) && !occCells.empty() ) {
+			QModelIndex iRoot = nif->getBlockIndex( 0 );
+			if ( iRoot.isValid() ) {
+				// Batch up to 60,000 verts into one amber-tinted overlay BSTriShape for instant visual QA
+				std::vector<Vector3> verts;
+				QVector<Triangle> tris;
+				for ( const LodOccluderCellEntry & ce : occCells ) {
+					const int nv = ce.mesh.vertexCount();
+					const int nt = ce.mesh.triangleCount();
+					if ( nv <= 0 || nt <= 0 ) continue;
+					if ( int( verts.size() ) + nv > 60000 ) break;
+					const quint16 vbase = quint16( verts.size() );
+					for ( int vi = 0; vi < nv; vi++ )
+						verts.emplace_back( ce.mesh.vertices[size_t( vi ) * 3],
+							ce.mesh.vertices[size_t( vi ) * 3 + 1],
+							ce.mesh.vertices[size_t( vi ) * 3 + 2] + 32.0f );
+					for ( int ti = 0; ti < nt; ti++ )
+						tris.append( Triangle(
+							quint16( vbase + ce.mesh.indices[size_t( ti ) * 3] ),
+							quint16( vbase + ce.mesh.indices[size_t( ti ) * 3 + 1] ),
+							quint16( vbase + ce.mesh.indices[size_t( ti ) * 3 + 2] ) ) );
+				}
+				if ( !verts.empty() && !tris.isEmpty() ) {
+					BSVertexDesc vd( 0x0041B00000650407ULL );
+					vd.SetFlag( VertexFlags::VF_COLORS );
+					vd.ResetAttributeOffsets( 130 );
+					const quint32 vstride = vd.GetVertexSize();
+					nif->holdUpdates( true );
+					QModelIndex iShape = nif->insertNiBlock( QStringLiteral( "BSTriShape" ) );
+					nif->set<QString>( iShape, "Name", QStringLiteral( "ExteriorOccludersOverlay" ) );
+					nif->set<quint32>( iShape, "Flags", 14 );
+					nif->set<float>( iShape, "Scale", 1.0f );
+					nif->set<Vector3>( iShape, "Translation", Vector3( 0.0f, 0.0f, 0.0f ) );
+					nif->set<BSVertexDesc>( iShape, "Vertex Desc", vd );
+					nif->set<quint32>( iShape, "Num Vertices", quint32( verts.size() ) );
+					nif->set<quint32>( iShape, "Num Triangles", quint32( tris.size() ) );
+					nif->set<quint32>( iShape, "Data Size", quint32( verts.size() * vstride + size_t( tris.size() ) * 6u ) );
+					nif->setState( BaseModel::Processing );
+					QModelIndex iVertexData = nif->getIndex( iShape, "Vertex Data" );
+					nif->updateArraySize( iVertexData );
+					const Vector3 nrm( 0.0f, 0.0f, 1.0f ), tan( 1.0f, 0.0f, 0.0f ), bit( 0.0f, 1.0f, 0.0f );
+					Vector3 lo( 3.4e38f, 3.4e38f, 3.4e38f ), hi( -3.4e38f, -3.4e38f, -3.4e38f );
+					for ( size_t vi = 0; vi < verts.size(); vi++ ) {
+						const Vector3 & p = verts[vi];
+						lo = Vector3( qMin( lo[0], p[0] ), qMin( lo[1], p[1] ), qMin( lo[2], p[2] ) );
+						hi = Vector3( qMax( hi[0], p[0] ), qMax( hi[1], p[1] ), qMax( hi[2], p[2] ) );
+						QModelIndex row = nif->index( int( vi ), 0, iVertexData );
+						nif->set<Vector3>( row, "Vertex", p );
+						nif->set<HalfVector2>( row, "UV", HalfVector2( Vector2( 0.5f, 0.5f ) ) );
+						nif->set<ByteVector3>( row, "Normal", ByteVector3( nrm ) );
+						nif->set<ByteVector3>( row, "Tangent", tan );
+						nif->set<float>( row, "Bitangent X", bit[0] );
+						nif->set<float>( row, "Bitangent Y", bit[1] );
+						nif->set<float>( row, "Bitangent Z", bit[2] );
+						nif->set<ByteColor4>( row, "Vertex Colors", ByteColor4( FloatVector4( 0.96f, 0.62f, 0.14f, 1.0f ) ) );
+					}
+					QModelIndex iTriangles = nif->getIndex( iShape, "Triangles" );
+					nif->updateArraySize( iTriangles );
+					nif->setArray<Triangle>( iTriangles, tris );
+					QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
+					if ( iBound.isValid() ) {
+						nif->set<Vector3>( iBound, "Center", ( lo + hi ) / 2.0f );
+						nif->set<float>( iBound, "Radius", ( ( hi - lo ) / 2.0f ).length() );
+					}
+					nif->restoreState();
+					QModelIndex iShader = nif->insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
+					QModelIndex iTextures = nif->insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
+					nif->setLink( iShader, "Texture Set", nif->getBlockNumber( iTextures ) );
+					nif->set<uint>( iTextures, "Num Textures", 10 );
+					nif->updateArraySize( iTextures, "Textures" );
+					QModelIndex iTexArray = nif->getIndex( iTextures, "Textures" );
+					nif->set<QString>( nif->getIndex( iTexArray, 0 ), QStringLiteral( "#FFFFFFFF" ) );
+					nif->set<QString>( nif->getIndex( iTexArray, 1 ), QStringLiteral( "#FFFF8080" ) );
+					const quint32 sf2 = nif->get<quint32>( iShader, "Shader Flags 2" );
+					nif->set<quint32>( iShader, "Shader Flags 2", sf2 | 0x20u );
+					nif->setLink( iShape, "Shader Property", nif->getBlockNumber( iShader ) );
+					addLink( nif, iRoot, QStringLiteral( "Children" ), nif->getBlockNumber( iShape ) );
+					nif->holdUpdates( false );
+					nif->updateModel();
+					note << QString( "WW_LODL_OCCLUDER_OVERLAY: loaded %1 verts, %2 tris from %3 (%4 cells)" )
+						.arg( verts.size() ).arg( tris.size() ).arg( QFileInfo( occPath ).fileName() ).arg( occCells.size() );
+				}
 			}
 		}
 	}

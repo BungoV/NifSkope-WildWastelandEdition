@@ -50,6 +50,7 @@ BSD License - see nifskope.h
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStorageInfo>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QButtonGroup>
@@ -934,21 +935,30 @@ public:
 
 		// ---- What to generate -----------------------------------------------
 		QVBoxLayout * genLay = nullptr;
-		makeCard( tr( "What to generate" ), genLay );
+		makeCard( tr( "What to generate (Fusion Shaders)" ), genLay );
 		{
-			// One choice a user can make without knowing the formats: what will read the files.
 			Form f = form( 0 );
+			// Fusion Shaders ONLY: targetBox stays as a hidden 1-item widget for settings compatibility.
 			targetBox = new QComboBox( page );
 			targetBox->setObjectName( QStringLiteral( "LodgenTargetBox" ) );
 			targetBox->addItem( tr( "Fusion Shaders" ), 0 );
-			targetBox->addItem( tr( "Stock engine" ), 1 );
-			targetBox->setToolTip( tr( "What will read the files. Fusion Shaders takes the landscape file, the\n"
-				"shadow heightmap and the identity channels; the stock engine reads only the\n"
-				"object and legacy terrain chunks. Choosing sets the outputs below." ) );
-			targetBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/target" ), 0 ).toInt() == 1 ? 1 : 0 );
-			targetBox->setMinimumHeight( 24 );
-			wwGuardWheel( targetBox );
-			f.add( page, tr( "Target" ), targetBox );
+			targetBox->setCurrentIndex( 0 );
+			targetBox->setVisible( false );
+
+			presetBox = new QComboBox( page );
+			presetBox->setObjectName( QStringLiteral( "LodgenPresetBox" ) );
+			presetBox->addItem( tr( "Fusion Shaders — Recommended" ), 0 );
+			presetBox->addItem( tr( "Fusion Shaders — Fast Preview" ), 1 );
+			presetBox->addItem( tr( "Fusion Shaders — Ultra" ), 2 );
+			presetBox->addItem( tr( "Custom" ), 3 );
+			presetBox->setToolTip( tr( "One-click Fusion Shaders LOD presets:\n"
+				"• Recommended: .lodl + horizon fill, heightmap, .lodo v10 megabuffer, .lodocc occluders, proxy fallback\n"
+				"• Fast Preview: lower AO/overview samples, skips occluders & ladder\n"
+				"• Ultra: high AO, native cluster ladder, and .lodgeo geomorph sidecar" ) );
+			presetBox->setCurrentIndex( settings.value( QStringLiteral( "LodGeneration/preset" ), 0 ).toInt() );
+			presetBox->setMinimumHeight( 24 );
+			wwGuardWheel( presetBox );
+			f.add( page, tr( "Preset" ), presetBox );
 			genLay->addLayout( f.g );
 		}
 
@@ -2210,6 +2220,12 @@ public:
 			auto * btnRow = new QHBoxLayout();
 			btnRow->setContentsMargins( 0, 0, 0, 0 );
 			btnRow->setSpacing( 6 );
+			preflightButton = new QPushButton( tr( "Pre-Flight Check" ), actionBar );
+			preflightButton->setObjectName( QStringLiteral( "LodgenPreflightButton" ) );
+			preflightButton->setToolTip( tr( "Validates plugins, worldspace, output folder, free disk space, and active Fusion Shaders LOD outputs." ) );
+			preflightButton->setMinimumHeight( 24 );
+			preflightButton->setMaximumHeight( 24 );
+			btnRow->addWidget( preflightButton, 0 );
 			btnRow->addStretch( 1 );
 			startButton = new QPushButton( tr( "Generate" ), actionBar );
 			startButton->setObjectName( QStringLiteral( "LodgenGenerateButton" ) );
@@ -2239,29 +2255,25 @@ public:
 			const bool cs = fo4cs();
 			lodtSection->setVisible( cs );
 			heightmapSection->setVisible( cs );
-			identityCheck->setVisible( cs );
+			// Fusion Shaders ONLY: hide legacy .bto/.btr controls from clutter
+			identityCheck->setVisible( false );
+			identityCheck->setChecked( false );
 			swayCheck->setVisible( cs );
 			channelsCheck->setVisible( cs );
 			arraysCheck->setVisible( cs );
 			impostorLevelBox->setVisible( cs );
 			impostorLevelLabel->setVisible( cs );
-			terrainIdCheck->setVisible( cs );
-			// the object pass has two heads and exactly one is offered
-			objectsCheck->setVisible( !cs );
-			nativeCheck->setVisible( cs );
-			// legacy, and hidden whole under FO4CS
-			btrSection->setVisible( !cs );
-			atlasCheck->setVisible( !cs );
-			vtBtrCheck->setVisible( !cs );
-			// the stock engine has no .lodt texture-pyramid reader and no VT sampler
+			terrainIdCheck->setVisible( false );
+			terrainIdCheck->setChecked( false );
+			objectsCheck->setVisible( false );
+			nativeCheck->setVisible( true );
+			btrSection->setVisible( false );
+			atlasCheck->setVisible( false );
+			vtBtrCheck->setVisible( false );
 			vtSection->setVisible( cs );
-			// the one root is the FO4CS target's; the stock tree did not move
 			if ( outRootLabel ) outRootLabel->setVisible( cs );
 			if ( outRootName ) outRootName->setVisible( cs );
-			/* The two native-pair modules belong to the FO4CS head and the two
-			 * legacy chunk steps to the stock one; each pair is hidden under
-			 * the other target, and a hidden row reads as its default. */
-			showExtra( "keepBto", cs );
+			showExtra( "keepBto", false );
 			showExtra( "horizonFill", cs );
 			showExtra( "exteriorOccluders", cs );
 			showExtra( "proxyFallback", cs );
@@ -2270,8 +2282,8 @@ public:
 			showExtra( "nativeLadder", cs );
 			showExtra( "nativeOccluders", cs );
 			showExtra( "nativeMode", cs );
-			showExtra( "merge", !cs );
-			showExtra( "atlasFormat", !cs );
+			showExtra( "merge", false );
+			showExtra( "atlasFormat", false );
 			if ( chosen ) {
 				lodtCheck->setChecked( cs );
 				heightmapCheck->setChecked( cs );
@@ -2295,6 +2307,88 @@ public:
 		connect( targetBox, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
 			[applyTarget]( int ) { applyTarget( true ); } );
 		applyTarget( false );
+
+		auto setObjCheck = [this]( const char * objName, bool v ) {
+			if ( auto * cb = findChild<QCheckBox *>( QString::fromLatin1( objName ) ) )
+				cb->setChecked( v );
+		};
+		auto applyPreset = [this, setObjCheck]( int idx ) {
+			if ( idx == 3 ) return; // Custom
+			lodtCheck->setChecked( true );
+			heightmapCheck->setChecked( true );
+			nativeCheck->setChecked( true );
+			swayCheck->setChecked( true );
+			arraysCheck->setChecked( true );
+			setObjCheck( "LodgenHorizonFillCheck", true );
+			setObjCheck( "LodgenMegabufferCheck", true );
+			if ( idx == 0 ) { // Recommended
+				aoSpin->setValue( 8 );
+				ovSpin->setValue( 8 );
+				setObjCheck( "LodgenExteriorOccludersCheck", true );
+				setObjCheck( "LodgenProxyFallbackCheck", true );
+				setObjCheck( "LodgenNativeLadderCheck", false );
+				setObjCheck( "LodgenGeomorphCheck", false );
+			} else if ( idx == 1 ) { // Fast Preview
+				aoSpin->setValue( 4 );
+				ovSpin->setValue( 4 );
+				setObjCheck( "LodgenExteriorOccludersCheck", false );
+				setObjCheck( "LodgenProxyFallbackCheck", false );
+				setObjCheck( "LodgenNativeLadderCheck", false );
+				setObjCheck( "LodgenGeomorphCheck", false );
+			} else if ( idx == 2 ) { // Ultra
+				aoSpin->setValue( 16 );
+				ovSpin->setValue( 16 );
+				setObjCheck( "LodgenExteriorOccludersCheck", true );
+				setObjCheck( "LodgenProxyFallbackCheck", true );
+				setObjCheck( "LodgenNativeLadderCheck", true );
+				setObjCheck( "LodgenGeomorphCheck", true );
+			}
+			refreshSummary();
+		};
+		connect( presetBox, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
+			[this, applyPreset]( int i ) {
+				QSettings().setValue( QStringLiteral( "LodGeneration/preset" ), i );
+				applyPreset( i );
+			} );
+		connect( preflightButton, &QPushButton::clicked, this, [this]() {
+			QStringList issues, okItems;
+			const int plugCount = pluginList ? pluginList->count() : 0;
+			if ( plugCount <= 0 )
+				issues << tr( "No plugins selected" );
+			else
+				okItems << tr( "%1 plugin(s)" ).arg( plugCount );
+			const QString ws = wsBox->currentText().trimmed();
+			if ( ws.isEmpty() )
+				issues << tr( "No worldspace selected" );
+			else
+				okItems << ws;
+			const QString out = outputDir();
+			if ( out.isEmpty() ) {
+				issues << tr( "Output mod folder is empty" );
+			} else {
+				QStorageInfo si( QFileInfo( out ).exists() ? out : QFileInfo( out ).absolutePath() );
+				if ( si.isValid() && si.isReady() ) {
+					const double freeGb = double( si.bytesAvailable() ) / ( 1024.0 * 1024.0 * 1024.0 );
+					okItems << tr( "%1 GB free" ).arg( freeGb, 0, 'f', 1 );
+					if ( freeGb < 2.0 )
+						issues << tr( "Low disk space (< 2 GB)" );
+				}
+			}
+			QStringList outs;
+			if ( lodtCheck->isChecked() ) outs << ( xb( "horizonFill" ) ? QStringLiteral( ".lodl+horizon" ) : QStringLiteral( ".lodl" ) );
+			if ( heightmapCheck->isChecked() ) outs << QStringLiteral( ".HeightMap.dds" );
+			if ( nativeCheck->isChecked() ) outs << ( xb( "megabuffer" ) ? QStringLiteral( ".lodo v10 (36B+Zstd)" ) : QStringLiteral( ".lodo/.lodi" ) );
+			if ( xb( "exteriorOccluders" ) ) outs << QStringLiteral( ".lodocc" );
+			if ( xb( "geomorph" ) ) outs << QStringLiteral( ".lodgeo" );
+			resultLabel->setVisible( true );
+			if ( issues.isEmpty() ) {
+				resultLabel->setStyleSheet( QStringLiteral( "color: #4ade80;" ) );
+				resultLabel->setText( tr( "Pre-flight READY: %1 | Outputs: %2" ).arg( okItems.join( QStringLiteral( ", " ) ), outs.join( QStringLiteral( ", " ) ) ) );
+			} else {
+				resultLabel->setStyleSheet( QStringLiteral( "color: #fbbf24;" ) );
+				resultLabel->setText( tr( "Pre-flight WARN: %1" ).arg( issues.join( QStringLiteral( "; " ) ) ) );
+			}
+		} );
 
 		connect( sourceBox, QOverload<int>::of( &QComboBox::currentIndexChanged ), this,
 			[this]( int ) { applySource( true ); } );
@@ -2711,7 +2805,7 @@ private:
 		return out.isEmpty() ? QString() : QDir::cleanPath( out );
 	}
 
-	bool fo4cs() const { return targetBox->currentData().toInt() == 0; }
+	bool fo4cs() const { return true; }
 	/* An output counts only when its reader can use it: a tick under a hidden
 	 * section is a setting saved under the other target, not a request. */
 	bool wantLodt() const { return lodtCheck->isChecked() && !lodtSection->isHidden(); }
@@ -4169,6 +4263,8 @@ private:
 	}
 	QLabel * impostorLevelLabel = nullptr;
 	QComboBox * wsBox, * dimBox, * heightmapSizeBox;
+	QComboBox * presetBox = nullptr;
+	QPushButton * preflightButton = nullptr;
 	QComboBox * previewBox = nullptr;
 	QLabel * previewLabel = nullptr;
 	QSpinBox * x0Spin, * y0Spin, * x1Spin, * y1Spin, * trisSpin, * aoSpin, * ovSpin, * shoreDensitySpin;

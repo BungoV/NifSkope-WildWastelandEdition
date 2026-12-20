@@ -10086,6 +10086,125 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return rc;
 	}
+	if ( cmd == QLatin1String( "lod-qa-slice" ) ) {
+		// One-command vertical-slice release gate:
+		// Usage: -no-gui lod-qa-slice <worldspaceDir> [scratchDir]
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.isEmpty() ) {
+			err() << "usage: lod-qa-slice <worldspaceDir> [scratchDir]" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		const QDir wsDir( posArgs[0] );
+		const QString wsName = wsDir.dirName();
+		const QString scratch = ( posArgs.size() >= 2 ) ? posArgs[1]
+			: ( QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_qa_slice" ) );
+		QDir().mkpath( scratch );
+		QElapsedTimer totalT; totalT.start();
+		int fails = 0;
+		auto step = [&]( bool ok, const QString & msg ) {
+			out() << ( ok ? "PASS " : "FAIL " ) << msg << Qt::endl;
+			if ( !ok ) fails++;
+		};
+
+		// 1. Full unit + live Vulkan GPU selftest
+		QString stLog;
+		int stRc = 0;
+		stRc |= lodOccluderRunSelfTest( stLog );
+		stRc |= lodHorizonRunSelfTest( stLog );
+		stRc |= lodPagePoolRunSelfTest( stLog );
+		stRc |= lodFarSweepRunSelfTest( stLog );
+		stRc |= lodMegabufferRunSelfTest( stLog );
+		stRc |= lodPolishRunSelfTest( stLog );
+		stRc |= lodLadderCacheRunSelfTest( stLog );
+		std::string gpuLog;
+		stRc |= WwVkHlodCull::runGpuSelfTest( gpuLog );
+		step( stRc == 0, QStringLiteral( "[1/4] lodplan-selftest (unit + live GPU)" ) );
+
+		const QString lodoP = wsDir.filePath( wsName + QStringLiteral( ".lodo" ) );
+		const QString lodiP = wsDir.filePath( wsName + QStringLiteral( ".lodi" ) );
+		LodoHeader lh{}; LodoLibrary lib; QString e;
+		const bool okRead = lodoRead( lodoP, &lh, &lib, true, &e );
+		if ( !okRead ) {
+			step( false, QString( "[2/4] read %1: %2" ).arg( lodoP, e ) );
+		} else {
+			// 2. Pack & CRC32-verify .lodo v10 Morton+Zstd megabuffer + .lodgeo
+			LodoMegabufferStats mst{};
+			const QString v10Out = QDir( scratch ).filePath( wsName + QStringLiteral( "_v10.lodo" ) );
+			const QString geoOut = QDir( scratch ).filePath( wsName + QStringLiteral( ".lodgeo" ) );
+			LodoHeader outH{}, chkH{}; LodoLibrary chkLib;
+			const bool okMega = lodoMegabufferBuild( lib, lib.megabuffer, &mst, &e, true )
+				&& lodoWrite( v10Out, lib, &outH, &e )
+				&& lodoRead( v10Out, &chkH, &chkLib, true, &e );
+			std::vector<LodGeomorphDelta> deltas, chkDeltas;
+			lodBuildCollapseGeomorph( lib, deltas );
+			const bool okGeo = lodGeomorphWrite( geoOut, deltas, &e ) && lodGeomorphRead( geoOut, chkDeltas, &e )
+				&& chkDeltas.size() == deltas.size();
+			step( okMega && okGeo, QString( "[2/4] .lodo v10 (%1 -> %2 MB, %3x, %4 pages) + .lodgeo (%5 verts)" )
+				.arg( double( mst.uncompressedBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+				.arg( double( mst.totalBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+				.arg( mst.totalBytes ? double( mst.uncompressedBytes ) / double( mst.totalBytes ) : 1.0, 0, 'f', 2 )
+				.arg( mst.pageCount ).arg( deltas.size() ) );
+
+			// 3. Live RTX GDDR7 GPU cluster culling
+			std::vector<WwVkHlodCull::ClusterNodeGpu> nodes;
+			std::vector<std::uint16_t> srcIdx;
+			nodes.reserve( lib.clusters.size() );
+			srcIdx.reserve( lib.clusters.size() * 36u );
+			auto u32f = []( std::uint32_t u ) { float f; std::memcpy( &f, &u, 4 ); return f; };
+			for ( size_t ci = 0; ci < lib.clusters.size(); ci++ ) {
+				const LodoCluster & c = lib.clusters[ci];
+				const LodoClusterLod & cl = lib.clusterLods[ci];
+				const std::uint32_t firstI = std::uint32_t( srcIdx.size() );
+				const size_t loff = ci * LODO_LOCAL_INDEX_BYTES;
+				for ( int ti = 0; ti < int( c.triangleCount ); ti++ ) {
+					srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 0u] ) );
+					srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 1u] ) );
+					srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 2u] ) );
+				}
+				if ( ( srcIdx.size() & 1u ) != 0u ) srcIdx.push_back( 0u );
+				WwVkHlodCull::ClusterNodeGpu gn{};
+				gn.sphere[0] = cl.centre[0]; gn.sphere[1] = cl.centre[1]; gn.sphere[2] = cl.centre[2] + 4096.0f;
+				gn.sphere[3] = std::max( cl.radius, 1.0f );
+				gn.parentSphere[0] = gn.sphere[0]; gn.parentSphere[1] = gn.sphere[1]; gn.parentSphere[2] = gn.sphere[2];
+				gn.parentSphere[3] = gn.sphere[3] * 1.5f;
+				float ax[3] = { 0.0f, 0.0f, -1.0f };
+				if ( !( c.flags & LODO_CLUSTER_CONE_OPEN ) ) lodoUnpackOct16( cl.coneAxis, ax );
+				gn.cone[0] = ax[0]; gn.cone[1] = ax[1]; gn.cone[2] = ax[2];
+				gn.cone[3] = ( c.flags & LODO_CLUSTER_CONE_OPEN ) ? 1.5f
+					: std::clamp( std::sqrt( std::max( 0.0f, 1.0f - cl.coneCos * cl.coneCos ) ), 0.0f, 1.0f );
+				gn.errorAndDraw[0] = cl.geometricError; gn.errorAndDraw[1] = cl.parentError;
+				gn.errorAndDraw[2] = u32f( firstI ); gn.errorAndDraw[3] = u32f( std::uint32_t( srcIdx.size() ) - firstI );
+				gn.pageAndFlags[0] = 0u; gn.pageAndFlags[1] = 0xFFFFFFFFu;
+				nodes.push_back( gn );
+			}
+			WwVkHlodCull::FrameCullParamsGpu fp{};
+			fp.camPosAndProj[3] = 1000.0f; fp.thresholdAndFlags[0] = 1.5f;
+			fp.thresholdAndFlags[2] = 1.0f; fp.thresholdAndFlags[3] = 1.0f;
+			const float invS = 0.70710678f;
+			fp.planes[0][0] = invS; fp.planes[0][2] = invS; fp.planes[1][0] = -invS; fp.planes[1][2] = invS;
+			fp.planes[2][1] = invS; fp.planes[2][2] = invS; fp.planes[3][1] = -invS; fp.planes[3][2] = invS;
+			fp.planes[4][2] = 1.0f; fp.planes[4][3] = -1.0f; fp.planes[5][2] = -1.0f; fp.planes[5][3] = 1000000.0f;
+			WwVkHlodCull::BatchCullResult c1, c2;
+			const bool okCull = WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, { 1u }, fp, true, c1 )
+				&& WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, { 1u }, fp, true, c2 );
+			step( okCull && c2.gpuSubmitMs < 2.0, QString( "[3/4] live GPU cull (%1 clusters, warm=%2 ms)" )
+				.arg( c2.inputClusters ).arg( c2.gpuSubmitMs, 0, 'f', 3 ) );
+
+			// 4. Exterior occluders (.lodocc) bake + CRC32 verify
+			const QString occOut = QDir( scratch ).filePath( wsName + QStringLiteral( ".lodocc" ) );
+			QString occSum;
+			std::vector<LodOccluderCellEntry> occCells;
+			const bool okOcc = lodOccluderBakeFromFiles( lodoP, lodiP, occOut, LodOccluderConfig(), &occSum, &e )
+				&& lodOccluderRead( occOut, occCells, &e ) && !occCells.empty();
+			step( okOcc, QString( "[4/4] .lodocc bake & CRC32 readback (%1 cells)" ).arg( occCells.size() ) );
+		}
+		out() << ( fails == 0 ? "PASS" : "FAIL" ) << " lod-qa-slice (" << totalT.elapsed() << " ms)" << Qt::endl;
+		out().flush();
+		return fails == 0 ? 0 : 1;
+	}
 	if ( cmd == QLatin1String( "occluder-bake" ) ) {
 		// Usage: -no-gui occluder-bake <world.lodo> <world.lodi> <out.lodocc>
 		QStringList posArgs;
