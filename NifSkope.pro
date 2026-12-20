@@ -448,6 +448,8 @@ HEADERS += \
 	src/features/far-lod/lodladdercache.h \
 	src/features/far-lod/lodmeshlet.h \
 	src/features/far-lod/lodcdlod.h \
+	src/features/far-lod/lodmiptail.h \
+	src/features/far-lod/lodenvprobe.h \
 	src/features/far-lod/lodfarsweep.h \
 	src/features/vkframe/vkhlodcull.h \
 	src/features/far-lod/lodifile.h \
@@ -849,6 +851,8 @@ SOURCES += \
 	src/features/far-lod/lodladdercache.cpp \
 	src/features/far-lod/lodmeshlet.cpp \
 	src/features/far-lod/lodcdlod.cpp \
+	src/features/far-lod/lodmiptail.cpp \
+	src/features/far-lod/lodenvprobe.cpp \
 	src/features/far-lod/lodfarsweep.cpp \
 	src/features/vkframe/vkhlodcull.cpp \
 	src/features/far-lod/lodifile.cpp \

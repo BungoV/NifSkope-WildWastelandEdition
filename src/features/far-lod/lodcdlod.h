@@ -35,3 +35,39 @@ void lodCdlodMorphGridVertex( int gx, int gy, float ringOriginX, float ringOrigi
 
 //! Self-test gate (folded into lodplan-selftest). Returns 0 on PASS, 1 on FAIL.
 int lodCdlodRunSelfTest( QString & logOut );
+
+// ============================================================================
+// Wave 292 (#3): Adaptive Terrain Geometric Error Quadtree (.loderr v1)
+// ============================================================================
+
+struct LodTerrainErrorTree {
+	FsLod::TerrainErrorHeader header{};
+	std::vector<FsLod::TerrainErrorNode> nodes; //!< level 0 (finest gridDim x gridDim) .. root (1x1)
+	quint32 flatLeafCount = 0;                  //!< leaves with maxError <= 1.0 FO4 unit
+	float maxWorldError = 0.0f;
+};
+
+struct LodAdaptivePatchStats {
+	quint32 uniformLeafPatches = 0;   //!< total leaves if subdivided uniformly
+	quint32 adaptivePatches = 0;      //!< patches actually emitted by error-guided quadtree
+	quint32 flatSkippedPatches = 0;   //!< leaves collapsed because maxError <= tolerance
+	float triangleSavingsPct = 0.0f;  //!< 100 * (1 - adaptive / uniform)
+};
+
+//! Build an adaptive CDLOD terrain error quadtree from a row-major heightfield `heights[w * h]`.
+bool lodTerrainErrorBuildFromHeightfield( const float * heights, int w, int h,
+	int minCellX, int minCellY, int leafGridDim, LodTerrainErrorTree & outTree,
+	float flatWaterZ = -1e30f );
+
+//! Bake an adaptive `.loderr` v1 terrain error quadtree directly from a Fusion Shaders `.lodl` file.
+bool lodTerrainErrorBakeFromLodl( const QString & lodlPath, LodTerrainErrorTree & outTree,
+	QString * errorOut = nullptr );
+
+//! Serialize / validate CRC32-verified `.loderr` v1 container.
+bool lodTerrainErrorWrite( const QString & outPath, const LodTerrainErrorTree & tree, QString * errorOut = nullptr );
+bool lodTerrainErrorRead( const QString & inPath, LodTerrainErrorTree & outTree, QString * errorOut = nullptr );
+
+//! Evaluate an adaptive error-bounded quadtree cut from camera `(camX, camY, camZ)`.
+void lodCdlodSelectAdaptivePatches( const LodTerrainErrorTree & tree,
+	float camX, float camY, float camZ, float screenErrorPx, float focalPx,
+	LodAdaptivePatchStats & statsOut );

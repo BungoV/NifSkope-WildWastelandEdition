@@ -61,6 +61,8 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodladdercache.h"
 #include "features/far-lod/lodmeshlet.h"
 #include "features/far-lod/lodcdlod.h"
+#include "features/far-lod/lodmiptail.h"
+#include "features/far-lod/lodenvprobe.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -9913,11 +9915,19 @@ int nifskopeCliMain( const QStringList & args )
 		QDir().mkpath( posArgs[2] );
 		const QString baseName = QFileInfo( posArgs[0] ).completeBaseName();
 
-		// #1, #2, #4: 64-tri/64-vert VisBuffer hardware meshlets + variable bit-pack
+		// #1, #2, #4 + Wave 292 DAG & self-contained attrs: 64-tri/64-vert VisBuffer hardware meshlets
 		LodMeshletPack pack, chkPack;
 		if ( !lodBuildMeshlets64( lib, pack, 0.5f, &e ) ) {
 			err() << "meshlet-pack build failed: " << e << Qt::endl; err().flush(); return 1;
 		}
+		const size_t leafMeshletCount = pack.meshlets.size();
+		if ( !lodBuildMeshletDag( pack, 4, &e ) ) {
+			err() << "meshlet-pack DAG failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		std::vector<quint32> cut0, cutRoot;
+		quint32 ov0 = 0, gap0 = 0, ovR = 0, gapR = 0;
+		lodDagSelectCut( pack, 0.0f, cut0, &ov0, &gap0 );
+		lodDagSelectCut( pack, 1e12f, cutRoot, &ovR, &gapR );
 		const QString mlOut = QDir( posArgs[2] ).filePath( baseName + QStringLiteral( ".lodml" ) );
 		if ( !lodMeshletsWrite( mlOut, pack, &e ) || !lodMeshletsRead( mlOut, chkPack, &e ) ) {
 			err() << "meshlet-pack write/verify failed: " << e << Qt::endl; err().flush(); return 1;
@@ -9935,15 +9945,102 @@ int nifskopeCliMain( const QStringList & args )
 			err() << "meshlet-pack lodem failed: " << e << Qt::endl; err().flush(); return 1;
 		}
 
-		out() << QString( "OK meshlet-pack: clusters %1 -> %2 meshlets (%3x fewer) | verts %4 -> %5 welded | VRAM %6 MB -> %7 MB (%8x) | superBlocks=%9 (collapsed %10/%11 insts) | farEmitters=%12 | elapsed=%13 ms\n" )
-			.arg( pack.sourceClusters ).arg( pack.meshlets.size() )
-			.arg( pack.meshlets.empty() ? 0.0 : double( pack.sourceClusters ) / double( pack.meshlets.size() ), 0, 'f', 2 )
+		out() << QString( "OK meshlet-pack: clusters %1 -> %2 leaf meshlets (%3x fewer) | DAG %4 groups (%5 levels, cut0=%6/root=%7, ov=%8) | verts %9 -> %10 welded | self-contained VRAM %11 MB -> %12 MB (%13x) | superBlocks=%14 (collapsed %15/%16 insts) | farEmitters=%17 | elapsed=%18 ms\n" )
+			.arg( pack.sourceClusters ).arg( leafMeshletCount )
+			.arg( leafMeshletCount ? double( pack.sourceClusters ) / double( leafMeshletCount ) : 0.0, 0, 'f', 2 )
+			.arg( pack.dagGroups.size() ).arg( pack.dagLevels )
+			.arg( cut0.size() ).arg( cutRoot.size() ).arg( ov0 + ovR )
 			.arg( pack.sourceVerts ).arg( pack.packedVerts )
 			.arg( double( pack.legacyVramBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
 			.arg( double( pack.bitPackedVramBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
 			.arg( pack.bitPackedVramBytes ? double( pack.legacyVramBytes ) / double( pack.bitPackedVramBytes ) : 1.0, 0, 'f', 2 )
 			.arg( scs.blockCount ).arg( scs.collapsedInstances ).arg( scs.totalInstances )
 			.arg( emitters.size() ).arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "terrain-error-bake" ) ) {
+		// Usage: -no-gui terrain-error-bake <world.lodl> <out.loderr>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: terrain-error-bake <world.lodl> <out.loderr>" << Qt::endl; err().flush(); return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodTerrainErrorTree tree, chk; QString e;
+		if ( !lodTerrainErrorBakeFromLodl( posArgs[0], tree, &e )
+			|| !lodTerrainErrorWrite( posArgs[1], tree, &e )
+			|| !lodTerrainErrorRead( posArgs[1], chk, &e ) ) {
+			err() << "terrain-error-bake failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		LodAdaptivePatchStats aps{};
+		lodCdlodSelectAdaptivePatches( chk, 0.0f, 0.0f, 1024.0f, 2.0f, 1371.0f, aps );
+		out() << QString( "OK terrain-error-bake: grid=%1x%1 (%2 levels, %3 nodes, %4 KB) | flatLeaves=%5/%6 | adaptiveCut=%7/%8 patches (-%9% tris) | maxErr=%10 u | elapsed=%11 ms\n" )
+			.arg( chk.header.gridDim ).arg( chk.header.levelCount ).arg( chk.nodes.size() )
+			.arg( double( sizeof( FsLod::TerrainErrorHeader ) + chk.nodes.size() * sizeof( FsLod::TerrainErrorNode ) ) / 1024.0, 0, 'f', 1 )
+			.arg( tree.flatLeafCount ).arg( chk.header.gridDim * chk.header.gridDim )
+			.arg( aps.adaptivePatches ).arg( aps.uniformLeafPatches )
+			.arg( double( aps.triangleSavingsPct ), 0, 'f', 1 )
+			.arg( double( tree.maxWorldError ), 0, 'f', 1 )
+			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "miptail-pack" ) ) {
+		// Usage: -no-gui miptail-pack <lodDir> <out.lodmt> [maxTailDim]
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: miptail-pack <lodDir> <out.lodmt> [maxTailDim]" << Qt::endl; err().flush(); return 2;
+		}
+		const quint32 maxDim = ( posArgs.size() >= 3 ) ? std::clamp<quint32>( posArgs[2].toUInt(), 16u, 256u ) : 64u;
+		QElapsedTimer t; t.start();
+		LodMipTailPack pack, chk; QString e;
+		if ( !lodMipTailBuildFromDir( posArgs[0], pack, maxDim, &e )
+			|| !lodMipTailWrite( posArgs[1], pack, &e )
+			|| !lodMipTailRead( posArgs[1], chk, &e ) ) {
+			err() << "miptail-pack failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		const double srcMB = double( pack.sourceTotalBytes ) / ( 1024.0 * 1024.0 );
+		const double tailMB = double( chk.payload.size() + chk.entries.size() * sizeof( FsLod::MipTailEntry ) ) / ( 1024.0 * 1024.0 );
+		out() << QString( "OK miptail-pack: entries=%1 (skipped=%2) | maxTailDim=%3 | fullDDS=%4 MB -> residentMipTail=%5 MB (%6x smaller) | elapsed=%7 ms\n" )
+			.arg( chk.entries.size() ).arg( pack.skippedFiles ).arg( maxDim )
+			.arg( srcMB, 0, 'f', 2 ).arg( tailMB, 0, 'f', 2 )
+			.arg( tailMB > 1e-6 ? srcMB / tailMB : 1.0, 0, 'f', 1 )
+			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "envprobe-bake" ) ) {
+		// Usage: -no-gui envprobe-bake <world.lodl> <world.lodo> <world.lodi> <out.lodprb>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 4 ) {
+			err() << "usage: envprobe-bake <world.lodl> <world.lodo> <world.lodi> <out.lodprb>" << Qt::endl; err().flush(); return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodoHeader oh{}; LodoLibrary lib; QString e;
+		LodiHeader ih{}; LodiTable lodi;
+		const bool hasLodo = lodoRead( posArgs[1], &oh, &lib, false, &e );
+		const bool hasLodi = hasLodo && lodiRead( posArgs[2], &ih, &lodi, false, &e );
+		LodEnvProbeConfig cfg;
+		LodEnvProbeGrid grid, chk;
+		if ( !lodEnvProbeBake( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, cfg, grid, &e )
+			|| !lodEnvProbeWrite( posArgs[3], grid, &e )
+			|| !lodEnvProbeRead( posArgs[3], chk, &e ) ) {
+			err() << "envprobe-bake failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		const double mb = double( sizeof( FsLod::EnvProbeGridHeader ) + chk.header.payloadBytes ) / ( 1024.0 * 1024.0 );
+		out() << QString( "OK envprobe-bake: grid=%1x%2 (%3 probes @ %4x%4 RGBA16F, %5 mips) | size=%6 MB | sky=%7 terrain=%8 skyline=%9 | elapsed=%10 ms\n" )
+			.arg( chk.header.gridW ).arg( chk.header.gridH )
+			.arg( chk.header.gridW * chk.header.gridH )
+			.arg( chk.header.probeDim ).arg( chk.header.mipCount )
+			.arg( mb, 0, 'f', 2 )
+			.arg( grid.skyTexels ).arg( grid.terrainHitTexels ).arg( grid.skylineHitTexels )
+			.arg( t.elapsed() );
 		out().flush();
 		return 0;
 	}
@@ -10147,6 +10244,8 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodLadderCacheRunSelfTest( log );
 		rc |= lodMeshletRunSelfTest( log );
 		rc |= lodCdlodRunSelfTest( log );
+		rc |= lodMipTailRunSelfTest( log );
+		rc |= lodEnvProbeRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

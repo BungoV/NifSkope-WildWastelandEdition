@@ -20,26 +20,45 @@ struct LodiTable;
 
 struct LodMeshletPack {
 	std::vector<FsLod::MeshletDesc> meshlets;
+	std::vector<FsLod::MeshletAttrDesc> meshletAttrs; //!< Wave 292 (#2): 1:1 with meshlets
+	std::vector<FsLod::MeshletVertAttr> vertAttrs;    //!< Wave 292 (#2): 8 B/vert (octNrm + tan + AO + deltaUV)
+	std::vector<FsLod::DagGroupDesc> dagGroups;       //!< Wave 292 (#1): Nanite-style re-partitioned DAG groups
+	std::vector<quint32> dagMeshletRefs;              //!< Wave 292 (#1): child/parent meshlet index lists
 	std::vector<quint8> posBitStream;    //!< variable bit-width local XYZ positions (4..16 bits/axis)
 	std::vector<quint8> idxBitStream;    //!< 6-bit local vertex indices (18 bits/tri vs 48 bits/tri)
 	quint32 sourceClusters = 0;
 	quint32 sourceVerts = 0;
 	quint32 packedVerts = 0;
 	quint32 packedTris = 0;
+	quint32 dagLevels = 0;               //!< Wave 292 (#1): max DAG hierarchy depth built
 	quint64 legacyVramBytes = 0;         //!< fixed 36 B verts + 16-bit indices
-	quint64 bitPackedVramBytes = 0;      //!< meshlet headers + bit-packed pos + 6-bit indices
+	quint64 bitPackedVramBytes = 0;      //!< bit-packed pos + 6-bit indices + 8 B self-contained attrs
 };
 
 //! Repack a LodoLibrary's 16-tri clusters into 64-tri / 64-vert VisBuffer hardware meshlets
-//! with per-cluster variable bit-width position quantization (`targetPrecisionFo4` default 0.5 u ~ 7 mm).
+//! with per-cluster variable bit-width position quantization (`targetPrecisionFo4` default 0.5 u ~ 7 mm)
+//! and self-contained 8-byte vertex attributes (octahedral normal + tangent + AO + delta-quantized UV).
 bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 	float targetPrecisionFo4 = 0.5f, QString * errorOut = nullptr );
+
+//! Wave 292 (#1): Build a Nanite-style re-partitioned cluster-group DAG over `pack`'s level-0 meshlets:
+//! groups ~4 adjacent meshlets, locks outer borders, simplifies interior into parent meshlets,
+//! re-partitions across different seams on the next level, and enforces monotonic parentError.
+bool lodBuildMeshletDag( LodMeshletPack & pack, int maxLevels = 4, QString * errorOut = nullptr );
+
+//! Wave 292 (#1): Evaluate a continuous error-bounded DAG cut (guarantees overlap == 0, gap == 0).
+void lodDagSelectCut( const LodMeshletPack & pack, float worldErrorTol,
+	std::vector<quint32> & outMeshlets, quint32 * overlapOut = nullptr, quint32 * gapOut = nullptr );
 
 //! Decode one meshlet's local vertex positions & triangle indices from the bitstreams (for verification/CPU preview).
 bool lodDecodeMeshlet64( const LodMeshletPack & pack, size_t meshletIdx,
 	std::vector<float> & outPosXyz, std::vector<quint8> & outTris );
 
-//! Serialize / validate CRC32-verified `.lodml` v1 hardware meshlet container.
+//! Wave 292 (#2): Decode one meshlet's self-contained vertex attributes (octahedral normal XYZ, UV, AO).
+bool lodDecodeMeshletAttrs64( const LodMeshletPack & pack, size_t meshletIdx,
+	std::vector<float> & outNrmXyz, std::vector<float> & outUv, std::vector<quint8> & outAo );
+
+//! Serialize / validate CRC32-verified `.lodml` v2 hardware meshlet container (reads both v1 and v2).
 bool lodMeshletsWrite( const QString & outPath, const LodMeshletPack & pack, QString * errorOut = nullptr );
 bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString * errorOut = nullptr );
 

@@ -170,7 +170,8 @@ static_assert( sizeof( LodGeoDelta ) == 16, "FsLod::LodGeoDelta must be 16 bytes
 // ============================================================================
 
 inline constexpr std::uint32_t kMeshletMagic = 0x544C534Du; // 'M','S','L','T'
-inline constexpr std::uint32_t kMeshletVersion = 1u;
+inline constexpr std::uint32_t kMeshletVersion = 2u;      // v2: adds MeshletAttrDesc + MeshletVertAttr + DagGroupDesc
+inline constexpr std::uint32_t kMeshletVersionV1 = 1u;
 inline constexpr std::uint32_t kMeshletMaxVerts = 64u;
 inline constexpr std::uint32_t kMeshletMaxTris = 64u;
 
@@ -234,5 +235,136 @@ static_assert( sizeof( MeshletDesc ) == 80, "FsLod::MeshletDesc must be 80 bytes
 static_assert( sizeof( SuperClusterDesc ) == 32, "FsLod::SuperClusterDesc must be 32 bytes" );
 static_assert( sizeof( FarEmitterProxy ) == 32, "FsLod::FarEmitterProxy must be 32 bytes" );
 static_assert( sizeof( CdlodRingDesc ) == 32, "FsLod::CdlodRingDesc must be 32 bytes" );
+
+// ============================================================================
+// 5. Wave 292: Re-Partitioned Cluster DAG, Self-Contained Meshlet Attrs,
+//    Terrain Error Quadtree (.loderr), Resident Mip-Tail Pack (.lodmt),
+//    and 32x32 Octahedral Distant Reflection Probe Grid (.lodprb)
+// ============================================================================
+
+inline constexpr std::uint32_t kTerrainErrorMagic = 0x5252454Cu; // 'L','E','R','R'
+inline constexpr std::uint32_t kTerrainErrorVersion = 1u;
+
+inline constexpr std::uint32_t kMipTailMagic = 0x50494D4Cu;      // 'L','M','I','P'
+inline constexpr std::uint32_t kMipTailVersion = 1u;
+
+inline constexpr std::uint32_t kEnvProbeMagic = 0x4252504Cu;     // 'L','P','R','B'
+inline constexpr std::uint32_t kEnvProbeVersion = 1u;
+
+#pragma pack( push, 1 )
+
+//! 8-byte self-contained meshlet vertex attribute (octahedral normal + tangent angle + AO + delta-quantized UV).
+struct MeshletVertAttr
+{
+	std::int8_t octNormal[2];   //!< octahedral-encoded unit normal in [-127..127]
+	std::uint8_t tangentAngle;  //!< 0..255 tangent frame rotation around normal (bit 0 = bitangent sign)
+	std::uint8_t ao;            //!< 0..255 baked vertex ambient occlusion
+	std::uint16_t deltaU;       //!< unorm16 relative to MeshletAttrDesc::uvMin[0] + uvScale[0]
+	std::uint16_t deltaV;       //!< unorm16 relative to MeshletAttrDesc::uvMin[1] + uvScale[1]
+};
+
+//! 24-byte per-meshlet attribute & DAG linkage descriptor (1:1 with MeshletDesc in `.lodml` v2).
+struct MeshletAttrDesc
+{
+	float uvMin[2];             //!< per-meshlet tight UV min
+	float uvScale[2];           //!< per-meshlet UV extent / 65535.0
+	std::uint32_t attrFirst;    //!< starting index in MeshletVertAttr[]
+	std::uint32_t dagGroupId;   //!< owning DagGroupDesc index (0xFFFFFFFF if leaf/unassigned)
+};
+
+//! 32-byte Nanite-style re-partitioned cluster-group DAG node (`.lodml` v2).
+//! Groups ~4 child meshlets, locks outer border, simplifies to ~2 parent meshlets,
+//! then re-partitions across different seams on the next level for crack-free continuous cuts.
+struct DagGroupDesc
+{
+	std::uint32_t groupId;
+	std::uint32_t level;        //!< 0 = finest group, increases toward coarsest root
+	std::uint32_t childFirst;   //!< first meshlet index in group's child list (into dagMeshletRefs[])
+	std::uint32_t childCount;   //!< number of child meshlets (typically 1..4)
+	std::uint32_t parentFirst;  //!< first meshlet index in group's simplified parent list
+	std::uint32_t parentCount;  //!< number of parent meshlets (typically 1..2; 0 at root)
+	float maxError;             //!< monotonic world-space geometric error (FO4 units)
+	float parentError;          //!< parent group error (FLT_MAX at root; guarantees partition cut)
+};
+
+//! 32-byte header for `.loderr` v1 adaptive CDLOD terrain geometric error quadtree.
+struct TerrainErrorHeader
+{
+	std::uint32_t magic;        //!< kTerrainErrorMagic ('LERR')
+	std::uint32_t version;      //!< kTerrainErrorVersion (1)
+	std::int32_t minCellX;      //!< worldspace min cell X
+	std::int32_t minCellY;      //!< worldspace min cell Y
+	std::uint32_t gridDim;      //!< leaf patch grid dimension (power of 2, e.g. 64 or 128)
+	std::uint32_t levelCount;   //!< quadtree mip levels (0 = finest leaf, levelCount-1 = 1x1 root)
+	std::uint32_t nodeCount;    //!< total TerrainErrorNode count across all levels
+	std::uint32_t crc32;        //!< CRC32 over all TerrainErrorNode bytes
+};
+
+//! 16-byte adaptive CDLOD terrain quadtree node (flat patches have maxError ~ 0 and skip subdivision).
+struct TerrainErrorNode
+{
+	float minZ;                 //!< minimum terrain Z inside patch (FO4 units)
+	float maxZ;                 //!< maximum terrain Z inside patch (FO4 units)
+	float maxError;             //!< exact max vertical deviation if patch skips 1 subdivision level
+	std::uint32_t flags;        //!< bit 0 = flat/water-only, bit 1 = has-water
+};
+
+//! 24-byte header for `.lodmt` v1 always-resident LOD texture mip-tail pack (all mips <= maxTailDim).
+struct MipTailHeader
+{
+	std::uint32_t magic;        //!< kMipTailMagic ('LMIP')
+	std::uint32_t version;      //!< kMipTailVersion (1)
+	std::uint32_t entryCount;   //!< number of MipTailEntry records
+	std::uint32_t maxTailDim;   //!< maximum mip dimension included (default 64)
+	std::uint32_t payloadBytes; //!< total packed DDS mip-tail payload bytes
+	std::uint32_t crc32;        //!< CRC32 over entries + payload
+};
+
+//! 32-byte entry in `.lodmt` v1 for O(1) path-hash lookup of a texture's resident mip tail.
+struct MipTailEntry
+{
+	std::uint64_t pathHash;     //!< FNV-1a 64-bit hash of lowercased relative texture path
+	std::uint32_t dataOffset;   //!< byte offset into payload blob
+	std::uint32_t dataSize;     //!< byte size of packed low-mip chain
+	std::uint16_t width;        //!< width of largest mip in this tail (<= maxTailDim)
+	std::uint16_t height;       //!< height of largest mip in this tail (<= maxTailDim)
+	std::uint16_t mipCount;     //!< number of mips stored in this tail
+	std::uint16_t arrayLayers;  //!< 1 for 2D texture, N for texture2DArray
+	std::uint32_t dxgiFormat;   //!< DXGI_FORMAT (e.g. 71=BC1, 77=BC3, 80=BC4, 98=BC7)
+	std::uint32_t flags;        //!< bit 0 = sRGB, bit 1 = hasAlpha
+};
+
+//! 48-byte header for `.lodprb` v1 coarse worldspace 32x32 octahedral distant reflection probe grid.
+//! Stores RGBA16F octahedral probes (RGB = horizon terrain/skyline radiance, A = sky hit mask 1=sky, 0=blocked)
+//! with full mip chain (32->16->8->4->2->1) for far water, rain puddles, SSR/DXR miss fallback,
+//! regional colored bounce GI, and rough specular IBL.
+struct EnvProbeGridHeader
+{
+	std::uint32_t magic;        //!< kEnvProbeMagic ('LPRB')
+	std::uint32_t version;      //!< kEnvProbeVersion (1)
+	float originWorldX;         //!< world X of probe (0,0) center (FO4 units)
+	float originWorldY;         //!< world Y of probe (0,0) center (FO4 units)
+	float spacingWorld;         //!< world units between adjacent probes (e.g. 8 cells = 32768.0)
+	float probeHeightOffset;    //!< height above local terrain Z where probe was sampled (FO4 units)
+	std::uint16_t gridW;        //!< probe count along X
+	std::uint16_t gridH;        //!< probe count along Y
+	std::uint16_t probeDim;     //!< base octahedral width/height (default 32)
+	std::uint16_t mipCount;     //!< mip levels per probe (default 6: 32,16,8,4,2,1)
+	std::uint32_t texelsPerProbe; //!< sum of dim*dim across all mips (for 32x32 = 1365)
+	std::uint32_t flags;        //!< bit 0 = alphaIsSkyMask, bit 1 = hasSkylineSilhouettes
+	std::uint32_t payloadBytes; //!< gridW * gridH * texelsPerProbe * 8 (RGBA16F)
+	std::uint32_t crc32;        //!< CRC32 over RGBA16F payload
+};
+
+#pragma pack( pop )
+
+static_assert( sizeof( MeshletVertAttr ) == 8, "FsLod::MeshletVertAttr must be 8 bytes" );
+static_assert( sizeof( MeshletAttrDesc ) == 24, "FsLod::MeshletAttrDesc must be 24 bytes" );
+static_assert( sizeof( DagGroupDesc ) == 32, "FsLod::DagGroupDesc must be 32 bytes" );
+static_assert( sizeof( TerrainErrorHeader ) == 32, "FsLod::TerrainErrorHeader must be 32 bytes" );
+static_assert( sizeof( TerrainErrorNode ) == 16, "FsLod::TerrainErrorNode must be 16 bytes" );
+static_assert( sizeof( MipTailHeader ) == 24, "FsLod::MipTailHeader must be 24 bytes" );
+static_assert( sizeof( MipTailEntry ) == 32, "FsLod::MipTailEntry must be 32 bytes" );
+static_assert( sizeof( EnvProbeGridHeader ) == 48, "FsLod::EnvProbeGridHeader must be 48 bytes" );
 
 } // namespace FsLod

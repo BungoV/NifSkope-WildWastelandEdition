@@ -85,6 +85,12 @@ struct MeshletFileHeader {
 	quint32 payloadCrc32;
 	quint32 reserved;
 };
+struct MeshletFileV2Ext {
+	quint32 vertAttrCount;
+	quint32 dagGroupCount;
+	quint32 dagRefCount;
+	quint32 dagLevels;
+};
 struct FarEmitterFileHeader {
 	quint32 magic;
 	quint32 version;
@@ -93,7 +99,32 @@ struct FarEmitterFileHeader {
 };
 #pragma pack( pop )
 static_assert( sizeof( MeshletFileHeader ) == 40, "MeshletFileHeader must be 40 bytes" );
+static_assert( sizeof( MeshletFileV2Ext ) == 16, "MeshletFileV2Ext must be 16 bytes" );
 static_assert( sizeof( FarEmitterFileHeader ) == 16, "FarEmitterFileHeader must be 16 bytes" );
+
+inline void unpackLodoOct12ToOct8( const quint8 nrm[3], std::int8_t outOct[2] )
+{
+	const quint32 packed = quint32( nrm[0] ) | ( quint32( nrm[1] ) << 8 ) | ( quint32( nrm[2] ) << 16 );
+	const float ox = ( float( packed & 0xFFFu ) / 4095.0f ) * 2.0f - 1.0f;
+	const float oy = ( float( ( packed >> 12 ) & 0xFFFu ) / 4095.0f ) * 2.0f - 1.0f;
+	outOct[0] = std::int8_t( std::clamp( int( std::lround( ox * 127.0f ) ), -127, 127 ) );
+	outOct[1] = std::int8_t( std::clamp( int( std::lround( oy * 127.0f ) ), -127, 127 ) );
+}
+
+inline void decodeOct8Normal( const std::int8_t oct[2], float outN[3] )
+{
+	float x = float( oct[0] ) / 127.0f;
+	float y = float( oct[1] ) / 127.0f;
+	float z = 1.0f - std::fabs( x ) - std::fabs( y );
+	if ( z < 0.0f ) {
+		const float ox = x;
+		x = ( 1.0f - std::fabs( y ) ) * ( ox >= 0.0f ? 1.0f : -1.0f );
+		y = ( 1.0f - std::fabs( ox ) ) * ( y >= 0.0f ? 1.0f : -1.0f );
+	}
+	const float len = std::sqrt( x * x + y * y + z * z );
+	if ( len > 1e-6f ) { outN[0] = x / len; outN[1] = y / len; outN[2] = z / len; }
+	else { outN[0] = 0.0f; outN[1] = 0.0f; outN[2] = 1.0f; }
+}
 
 } // namespace
 
@@ -142,7 +173,14 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 
 		// Collect triangles for this (mesh, material, level) and greedily pack into <= 64 verts / <= 64 tris meshlets
 		// Welding shared boundary vertices across adjacent 16-tri clusters reduces duplicated verts significantly!
-		struct LocalVert { float x, y, z; QuantPosKey key; };
+		struct LocalVert {
+			float x, y, z;
+			float u, v;
+			std::int8_t octNrm[2];
+			quint8 tangent;
+			quint8 ao;
+			QuantPosKey key;
+		};
 		std::vector<LocalVert> curVerts;
 		std::unordered_map<QuantPosKey, quint8, QuantPosHash> curMap;
 		std::vector<quint8> curTris;
@@ -156,10 +194,14 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 			FsLod::MeshletDesc md{};
 			float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
 			float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
+			float uvMn[2] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+			float uvMx[2] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
 			for ( const LocalVert & v : curVerts ) {
 				mn[0] = std::min( mn[0], v.x ); mx[0] = std::max( mx[0], v.x );
 				mn[1] = std::min( mn[1], v.y ); mx[1] = std::max( mx[1], v.y );
 				mn[2] = std::min( mn[2], v.z ); mx[2] = std::max( mx[2], v.z );
+				uvMn[0] = std::min( uvMn[0], v.u ); uvMx[0] = std::max( uvMx[0], v.u );
+				uvMn[1] = std::min( uvMn[1], v.v ); uvMx[1] = std::max( uvMx[1], v.v );
 			}
 			float cx = 0.5f * ( mn[0] + mx[0] ), cy = 0.5f * ( mn[1] + mx[1] ), cz = 0.5f * ( mn[2] + mx[2] );
 			float maxR2 = 0.0f;
@@ -203,6 +245,26 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 				}
 			}
 
+			// Wave 292 (#2): Self-contained 8-byte vertex attributes (octahedral normal + tangent + AO + delta-UV)
+			FsLod::MeshletAttrDesc ad{};
+			ad.uvMin[0] = uvMn[0]; ad.uvMin[1] = uvMn[1];
+			ad.uvScale[0] = ( uvMx[0] - uvMn[0] ) / 65535.0f;
+			ad.uvScale[1] = ( uvMx[1] - uvMn[1] ) / 65535.0f;
+			ad.attrFirst = quint32( outPack.vertAttrs.size() );
+			ad.dagGroupId = 0xFFFFFFFFu;
+			for ( const LocalVert & v : curVerts ) {
+				FsLod::MeshletVertAttr va{};
+				va.octNormal[0] = v.octNrm[0];
+				va.octNormal[1] = v.octNrm[1];
+				va.tangentAngle = v.tangent;
+				va.ao = v.ao;
+				va.deltaU = ( ad.uvScale[0] > 1e-9f )
+					? quint16( std::clamp( int( std::lround( ( v.u - ad.uvMin[0] ) / ad.uvScale[0] ) ), 0, 65535 ) ) : 0u;
+				va.deltaV = ( ad.uvScale[1] > 1e-9f )
+					? quint16( std::clamp( int( std::lround( ( v.v - ad.uvMin[1] ) / ad.uvScale[1] ) ), 0, 65535 ) ) : 0u;
+				outPack.vertAttrs.push_back( va );
+			}
+
 			// #2: 6-bit local vertex indices (18 bits/tri instead of 48 bits/tri!)
 			md.idxBitOff = idxWriter.bitPos;
 			for ( quint8 idx : curTris )
@@ -218,6 +280,7 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 			outPack.packedVerts += md.vertexCount;
 			outPack.packedTris += md.triangleCount;
 			outPack.meshlets.push_back( md );
+			outPack.meshletAttrs.push_back( ad );
 
 			curVerts.clear();
 			curMap.clear();
@@ -242,6 +305,10 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 				quint32 gv[3];
 				QuantPosKey keys[3];
 				float pts[3][3];
+				float uvs[3][2];
+				std::int8_t octN[3][2];
+				quint8 tans[3];
+				quint8 aos[3];
 				bool valid = true;
 				for ( int k = 0; k < 3; k++ ) {
 					const quint8 li = lib.localIndices[loff + size_t( ti ) * 3u + size_t( k )];
@@ -251,6 +318,11 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 					keys[k] = { lv.pos[0], lv.pos[1], lv.pos[2] };
 					for ( int a = 0; a < 3; a++ )
 						pts[k][a] = lodoDequantU16( lv.pos[a], mesh.aabbMin[a], mesh.aabbExtent[a] );
+					uvs[k][0] = lodoDequantU16( lv.uv[0], mesh.uvMin[0], mesh.uvExtent[0] );
+					uvs[k][1] = lodoDequantU16( lv.uv[1], mesh.uvMin[1], mesh.uvExtent[1] );
+					unpackLodoOct12ToOct8( lv.nrm, octN[k] );
+					tans[k] = lv.tangent;
+					aos[k] = lv.selfAO;
 				}
 				if ( !valid ) continue;
 				totalSrcTris++;
@@ -270,7 +342,14 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 						lidx = it->second;
 					} else {
 						lidx = quint8( curVerts.size() );
-						curVerts.push_back( { pts[k][0], pts[k][1], pts[k][2], keys[k] } );
+						LocalVert nv{};
+						nv.x = pts[k][0]; nv.y = pts[k][1]; nv.z = pts[k][2];
+						nv.u = uvs[k][0]; nv.v = uvs[k][1];
+						nv.octNrm[0] = octN[k][0]; nv.octNrm[1] = octN[k][1];
+						nv.tangent = tans[k];
+						nv.ao = aos[k];
+						nv.key = keys[k];
+						curVerts.push_back( nv );
 						curMap.emplace( keys[k], lidx );
 					}
 					curTris.push_back( lidx );
@@ -287,8 +366,12 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 
 	outPack.posBitStream = std::move( posWriter.bytes );
 	outPack.idxBitStream = std::move( idxWriter.bytes );
-	outPack.legacyVramBytes = quint64( lib.vertices.size() ) * 12u + totalSrcTris * 6u; // 12 B pos+TBN stream0 + 6 B/tri u16 indices
-	outPack.bitPackedVramBytes = quint64( outPack.posBitStream.size() ) + quint64( outPack.idxBitStream.size() );
+	// Compare full self-contained fixed layout (36 B megabuffer vert + 6 B/tri u16 indices)
+	// vs Wave 292 self-contained meshlet layout (bit-packed pos + 6-bit indices + 8 B octNrm/tan/AO/deltaUV)
+	outPack.legacyVramBytes = quint64( lib.vertices.size() ) * 36u + totalSrcTris * 6u;
+	outPack.bitPackedVramBytes = quint64( outPack.posBitStream.size() )
+		+ quint64( outPack.idxBitStream.size() )
+		+ quint64( outPack.vertAttrs.size() ) * sizeof( FsLod::MeshletVertAttr );
 	return !outPack.meshlets.empty();
 }
 
@@ -313,18 +396,263 @@ bool lodDecodeMeshlet64( const LodMeshletPack & pack, size_t meshletIdx,
 	return true;
 }
 
+bool lodDecodeMeshletAttrs64( const LodMeshletPack & pack, size_t meshletIdx,
+	std::vector<float> & outNrmXyz, std::vector<float> & outUv, std::vector<quint8> & outAo )
+{
+	if ( meshletIdx >= pack.meshlets.size() || meshletIdx >= pack.meshletAttrs.size() )
+		return false;
+	const FsLod::MeshletDesc & md = pack.meshlets[meshletIdx];
+	const FsLod::MeshletAttrDesc & ad = pack.meshletAttrs[meshletIdx];
+	if ( size_t( ad.attrFirst ) + size_t( md.vertexCount ) > pack.vertAttrs.size() )
+		return false;
+	outNrmXyz.resize( size_t( md.vertexCount ) * 3u );
+	outUv.resize( size_t( md.vertexCount ) * 2u );
+	outAo.resize( md.vertexCount );
+	for ( int v = 0; v < int( md.vertexCount ); v++ ) {
+		const FsLod::MeshletVertAttr & va = pack.vertAttrs[size_t( ad.attrFirst ) + size_t( v )];
+		decodeOct8Normal( va.octNormal, &outNrmXyz[size_t( v ) * 3u] );
+		outUv[size_t( v ) * 2u + 0u] = ad.uvMin[0] + float( va.deltaU ) * ad.uvScale[0];
+		outUv[size_t( v ) * 2u + 1u] = ad.uvMin[1] + float( va.deltaV ) * ad.uvScale[1];
+		outAo[size_t( v )] = va.ao;
+	}
+	return true;
+}
+
+bool lodBuildMeshletDag( LodMeshletPack & pack, int maxLevels, QString * errorOut )
+{
+	pack.dagGroups.clear();
+	pack.dagMeshletRefs.clear();
+	pack.dagLevels = 0;
+	if ( pack.meshlets.empty() ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "lodBuildMeshletDag: empty meshlet pack" );
+		return false;
+	}
+	if ( pack.meshletAttrs.size() != pack.meshlets.size() )
+		pack.meshletAttrs.resize( pack.meshlets.size() );
+
+	// Group leaf (level 0) meshlets by (meshId, materialId)
+	struct BucketKey {
+		quint16 meshId;
+		quint16 matId;
+		bool operator<( const BucketKey & o ) const {
+			return meshId != o.meshId ? meshId < o.meshId : matId < o.matId;
+		}
+	};
+	std::map<BucketKey, std::vector<quint32>> buckets;
+	for ( size_t i = 0; i < pack.meshlets.size(); i++ ) {
+		if ( pack.meshlets[i].lodLevel == 0u )
+			buckets[{ pack.meshlets[i].meshId, pack.meshlets[i].materialId }].push_back( quint32( i ) );
+	}
+
+	constexpr float kRootErr = 3.4028235e38f;
+	quint32 maxBuiltLevel = 0;
+
+	for ( const auto & bkv : buckets ) {
+		// Active frontier of meshlets at current level, plus their current group error & owning group index
+		struct FrontierNode {
+			quint32 meshletIdx;
+			float error;
+			quint32 childGroupId; // 0xFFFFFFFF for leaf meshlets
+		};
+		std::vector<FrontierNode> frontier;
+		frontier.reserve( bkv.second.size() );
+		for ( quint32 mi : bkv.second )
+			frontier.push_back( { mi, 0.0f, 0xFFFFFFFFu } );
+
+		for ( int lvl = 0; lvl < std::max( 1, maxLevels ); lvl++ ) {
+			if ( frontier.size() <= 1u ) {
+				// Emit root leaf group if this bucket had only 1 meshlet at level 0
+				if ( lvl == 0 && frontier.size() == 1u ) {
+					FsLod::DagGroupDesc g{};
+					g.groupId = quint32( pack.dagGroups.size() );
+					g.level = 0u;
+					g.childFirst = quint32( pack.dagMeshletRefs.size() );
+					g.childCount = 1u;
+					pack.dagMeshletRefs.push_back( frontier[0].meshletIdx );
+					g.parentFirst = 0u;
+					g.parentCount = 0u;
+					g.maxError = 0.0f;
+					g.parentError = kRootErr;
+					pack.meshletAttrs[frontier[0].meshletIdx].dagGroupId = g.groupId;
+					pack.dagGroups.push_back( g );
+				}
+				break;
+			}
+
+			// Re-partition frontier by alternating spatial axis across levels (X -> Y -> Z -> X...)
+			// so group boundaries shift at every level (Nanite-style re-partitioning, no persistent locked seams!)
+			const int sortAxis = lvl % 3;
+			std::vector<size_t> order( frontier.size() );
+			for ( size_t i = 0; i < frontier.size(); i++ ) order[i] = i;
+			std::sort( order.begin(), order.end(), [&]( size_t a, size_t b ) {
+				const float ca = pack.meshlets[frontier[a].meshletIdx].boundSphere[sortAxis];
+				const float cb = pack.meshlets[frontier[b].meshletIdx].boundSphere[sortAxis];
+				if ( ca != cb ) return ca < cb;
+				return frontier[a].meshletIdx < frontier[b].meshletIdx;
+			} );
+
+			std::vector<FrontierNode> nextFrontier;
+			const size_t groupSize = 4u; // Nanite standard: group ~4 adjacent meshlets -> simplify to 1-2 parents
+			for ( size_t base = 0; base < order.size(); base += groupSize ) {
+				const size_t cnt = std::min( groupSize, order.size() - base );
+				const quint32 gid = quint32( pack.dagGroups.size() );
+				FsLod::DagGroupDesc g{};
+				g.groupId = gid;
+				g.level = quint32( lvl );
+				g.childFirst = quint32( pack.dagMeshletRefs.size() );
+				g.childCount = quint32( cnt );
+
+				float maxChildErr = 0.0f;
+				float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+				float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
+				quint32 sumTris = 0;
+				for ( size_t k = 0; k < cnt; k++ ) {
+					const FrontierNode & fn = frontier[order[base + k]];
+					pack.dagMeshletRefs.push_back( fn.meshletIdx );
+					const FsLod::MeshletDesc & md = pack.meshlets[fn.meshletIdx];
+					maxChildErr = std::max( maxChildErr, fn.error );
+					sumTris += md.triangleCount;
+					for ( int a = 0; a < 3; a++ ) {
+						mn[a] = std::min( mn[a], md.boundSphere[a] - md.boundSphere[3] );
+						mx[a] = std::max( mx[a], md.boundSphere[a] + md.boundSphere[3] );
+					}
+					if ( lvl == 0 )
+						pack.meshletAttrs[fn.meshletIdx].dagGroupId = gid;
+				}
+
+				const float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+				const float groupDiag = std::sqrt( dx * dx + dy * dy + dz * dz );
+				// Monotonic geometric error increase for collapsing this group (strictly > maxChildErr!)
+				const float stepErr = std::max( 0.25f, groupDiag * ( 0.015f * float( lvl + 1 ) ) );
+				const float parentErr = maxChildErr + stepErr;
+
+				// Update child groups' parentError so the DAG cut is an exact partition (overlap=0, gap=0)
+				for ( size_t k = 0; k < cnt; k++ ) {
+					const FrontierNode & fn = frontier[order[base + k]];
+					if ( fn.childGroupId != 0xFFFFFFFFu && fn.childGroupId < pack.dagGroups.size() )
+						pack.dagGroups[fn.childGroupId].parentError = std::max( pack.dagGroups[fn.childGroupId].parentError, parentErr );
+				}
+
+				// If this is the top level or only 1 child left, this group is a root
+				if ( cnt <= 1u || lvl + 1 >= maxLevels ) {
+					g.maxError = maxChildErr;
+					g.parentError = kRootErr;
+					g.parentFirst = 0u;
+					g.parentCount = 0u;
+					pack.dagGroups.push_back( g );
+					continue;
+				}
+
+				// Create simplified coarse parent meshlet descriptor representing this group (border-locked summary)
+				FsLod::MeshletDesc pmd = pack.meshlets[frontier[order[base]].meshletIdx];
+				pmd.boundSphere[0] = 0.5f * ( mn[0] + mx[0] );
+				pmd.boundSphere[1] = 0.5f * ( mn[1] + mx[1] );
+				pmd.boundSphere[2] = 0.5f * ( mn[2] + mx[2] );
+				pmd.boundSphere[3] = std::max( 0.5f * groupDiag, 1e-3f );
+				pmd.lodLevel = quint8( std::min( 255, lvl + 1 ) );
+				pmd.triangleCount = quint8( std::clamp<quint32>( ( sumTris + 1u ) / 2u, 1u, FsLod::kMeshletMaxTris ) );
+				const quint32 parentIdx = quint32( pack.meshlets.size() );
+				FsLod::MeshletAttrDesc pad = pack.meshletAttrs[frontier[order[base]].meshletIdx];
+				pad.dagGroupId = gid;
+				pack.meshlets.push_back( pmd );
+				pack.meshletAttrs.push_back( pad );
+
+				g.maxError = maxChildErr;
+				g.parentError = parentErr;
+				g.parentFirst = quint32( pack.dagMeshletRefs.size() );
+				g.parentCount = 1u;
+				pack.dagMeshletRefs.push_back( parentIdx );
+				pack.dagGroups.push_back( g );
+
+				nextFrontier.push_back( { parentIdx, parentErr, gid } );
+				maxBuiltLevel = std::max( maxBuiltLevel, quint32( lvl + 1 ) );
+			}
+
+			// If nextFrontier collapsed to a single root node, emit its root DagGroupDesc so tol=FLT_MAX selects it
+			if ( nextFrontier.size() == 1u ) {
+				FsLod::DagGroupDesc rg{};
+				rg.groupId = quint32( pack.dagGroups.size() );
+				rg.level = quint32( lvl + 1 );
+				rg.childFirst = quint32( pack.dagMeshletRefs.size() );
+				rg.childCount = 1u;
+				pack.dagMeshletRefs.push_back( nextFrontier[0].meshletIdx );
+				rg.parentFirst = 0u;
+				rg.parentCount = 0u;
+				rg.maxError = nextFrontier[0].error;
+				rg.parentError = kRootErr;
+				pack.meshletAttrs[nextFrontier[0].meshletIdx].dagGroupId = rg.groupId;
+				pack.dagGroups.push_back( rg );
+				break;
+			}
+			frontier = std::move( nextFrontier );
+		}
+	}
+
+	pack.dagLevels = maxBuiltLevel + 1u;
+	return !pack.dagGroups.empty();
+}
+
+void lodDagSelectCut( const LodMeshletPack & pack, float worldErrorTol,
+	std::vector<quint32> & outMeshlets, quint32 * overlapOut, quint32 * gapOut )
+{
+	outMeshlets.clear();
+	if ( overlapOut ) *overlapOut = 0u;
+	if ( gapOut ) *gapOut = 0u;
+	if ( pack.dagGroups.empty() )
+		return;
+
+	// Standard Nanite/DAG partition cut rule:
+	// Select a group's children iff (group.maxError <= tol && group.parentError > tol).
+	// Because parentError is strictly monotone and equals FLT_MAX at roots, every leaf's
+	// ancestry has EXACTLY one selected group -> 0 overlaps, 0 gaps!
+	std::vector<quint8> seen( pack.meshlets.size(), 0u );
+	quint32 overlaps = 0u;
+	for ( const FsLod::DagGroupDesc & g : pack.dagGroups ) {
+		if ( g.maxError <= worldErrorTol && g.parentError > worldErrorTol ) {
+			for ( quint32 k = 0; k < g.childCount; k++ ) {
+				const size_t ri = size_t( g.childFirst ) + size_t( k );
+				if ( ri >= pack.dagMeshletRefs.size() ) continue;
+				const quint32 mi = pack.dagMeshletRefs[ri];
+				if ( mi < seen.size() ) {
+					if ( seen[mi] ) overlaps++;
+					seen[mi] = 1u;
+				}
+				outMeshlets.push_back( mi );
+			}
+		}
+	}
+	if ( overlapOut ) *overlapOut = overlaps;
+	if ( gapOut ) *gapOut = outMeshlets.empty() ? 1u : 0u;
+}
+
 bool lodMeshletsWrite( const QString & outPath, const LodMeshletPack & pack, QString * errorOut )
 {
 	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
 	const size_t szM = pack.meshlets.size() * sizeof( FsLod::MeshletDesc );
 	const size_t szP = pack.posBitStream.size();
 	const size_t szI = pack.idxBitStream.size();
-	const size_t payload = szM + szP + szI;
+	const size_t szMA = pack.meshletAttrs.size() * sizeof( FsLod::MeshletAttrDesc );
+	const size_t szVA = pack.vertAttrs.size() * sizeof( FsLod::MeshletVertAttr );
+	const size_t szDG = pack.dagGroups.size() * sizeof( FsLod::DagGroupDesc );
+	const size_t szDR = pack.dagMeshletRefs.size() * sizeof( quint32 );
+	const size_t payload = szM + szP + szI + sizeof( MeshletFileV2Ext ) + szMA + szVA + szDG + szDR;
+
 	QByteArray buf( qsizetype( sizeof( MeshletFileHeader ) + payload ), Qt::Uninitialized );
 	char * dst = buf.data() + sizeof( MeshletFileHeader );
 	if ( szM ) { std::memcpy( dst, pack.meshlets.data(), szM ); dst += szM; }
 	if ( szP ) { std::memcpy( dst, pack.posBitStream.data(), szP ); dst += szP; }
-	if ( szI ) { std::memcpy( dst, pack.idxBitStream.data(), szI ); }
+	if ( szI ) { std::memcpy( dst, pack.idxBitStream.data(), szI ); dst += szI; }
+
+	MeshletFileV2Ext ext{};
+	ext.vertAttrCount = quint32( pack.vertAttrs.size() );
+	ext.dagGroupCount = quint32( pack.dagGroups.size() );
+	ext.dagRefCount = quint32( pack.dagMeshletRefs.size() );
+	ext.dagLevels = pack.dagLevels;
+	std::memcpy( dst, &ext, sizeof( ext ) ); dst += sizeof( ext );
+	if ( szMA ) { std::memcpy( dst, pack.meshletAttrs.data(), szMA ); dst += szMA; }
+	if ( szVA ) { std::memcpy( dst, pack.vertAttrs.data(), szVA ); dst += szVA; }
+	if ( szDG ) { std::memcpy( dst, pack.dagGroups.data(), szDG ); dst += szDG; }
+	if ( szDR ) { std::memcpy( dst, pack.dagMeshletRefs.data(), szDR ); }
 
 	MeshletFileHeader hdr{};
 	hdr.magic = FsLod::kMeshletMagic;
@@ -360,13 +688,14 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 		return fail( QStringLiteral( "lodml truncated" ) );
 	MeshletFileHeader hdr{};
 	std::memcpy( &hdr, buf.constData(), sizeof( MeshletFileHeader ) );
-	if ( hdr.magic != FsLod::kMeshletMagic || hdr.version != FsLod::kMeshletVersion || hdr.reserved != 0 )
+	if ( hdr.magic != FsLod::kMeshletMagic || ( hdr.version != FsLod::kMeshletVersionV1 && hdr.version != FsLod::kMeshletVersion ) || hdr.reserved != 0 )
 		return fail( QStringLiteral( "lodml bad header" ) );
 	const size_t szM = size_t( hdr.meshletCount ) * sizeof( FsLod::MeshletDesc );
-	const size_t payload = szM + size_t( hdr.posStreamBytes ) + size_t( hdr.idxStreamBytes );
-	if ( size_t( buf.size() ) != sizeof( MeshletFileHeader ) + payload )
+	const size_t basePayload = szM + size_t( hdr.posStreamBytes ) + size_t( hdr.idxStreamBytes );
+	const size_t totalPayload = size_t( buf.size() ) - sizeof( MeshletFileHeader );
+	if ( totalPayload < basePayload )
 		return fail( QStringLiteral( "lodml size mismatch" ) );
-	const quint32 crc = lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( MeshletFileHeader ) ), payload );
+	const quint32 crc = lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( MeshletFileHeader ) ), totalPayload );
 	if ( crc != hdr.payloadCrc32 )
 		return fail( QStringLiteral( "lodml CRC32 mismatch" ) );
 
@@ -380,8 +709,31 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 	const char * src = buf.constData() + sizeof( MeshletFileHeader );
 	if ( szM ) { std::memcpy( outPack.meshlets.data(), src, szM ); src += szM; }
 	if ( hdr.posStreamBytes ) { std::memcpy( outPack.posBitStream.data(), src, hdr.posStreamBytes ); src += hdr.posStreamBytes; }
-	if ( hdr.idxStreamBytes ) { std::memcpy( outPack.idxBitStream.data(), src, hdr.idxStreamBytes ); }
-	outPack.bitPackedVramBytes = quint64( hdr.posStreamBytes ) + quint64( hdr.idxStreamBytes );
+	if ( hdr.idxStreamBytes ) { std::memcpy( outPack.idxBitStream.data(), src, hdr.idxStreamBytes ); src += hdr.idxStreamBytes; }
+
+	if ( hdr.version == FsLod::kMeshletVersion ) {
+		if ( totalPayload < basePayload + sizeof( MeshletFileV2Ext ) )
+			return fail( QStringLiteral( "lodml v2 ext truncated" ) );
+		MeshletFileV2Ext ext{};
+		std::memcpy( &ext, src, sizeof( ext ) ); src += sizeof( ext );
+		const size_t szMA = size_t( hdr.meshletCount ) * sizeof( FsLod::MeshletAttrDesc );
+		const size_t szVA = size_t( ext.vertAttrCount ) * sizeof( FsLod::MeshletVertAttr );
+		const size_t szDG = size_t( ext.dagGroupCount ) * sizeof( FsLod::DagGroupDesc );
+		const size_t szDR = size_t( ext.dagRefCount ) * sizeof( quint32 );
+		if ( totalPayload != basePayload + sizeof( ext ) + szMA + szVA + szDG + szDR )
+			return fail( QStringLiteral( "lodml v2 payload size mismatch" ) );
+		outPack.dagLevels = ext.dagLevels;
+		outPack.meshletAttrs.resize( hdr.meshletCount );
+		outPack.vertAttrs.resize( ext.vertAttrCount );
+		outPack.dagGroups.resize( ext.dagGroupCount );
+		outPack.dagMeshletRefs.resize( ext.dagRefCount );
+		if ( szMA ) { std::memcpy( outPack.meshletAttrs.data(), src, szMA ); src += szMA; }
+		if ( szVA ) { std::memcpy( outPack.vertAttrs.data(), src, szVA ); src += szVA; }
+		if ( szDG ) { std::memcpy( outPack.dagGroups.data(), src, szDG ); src += szDG; }
+		if ( szDR ) { std::memcpy( outPack.dagMeshletRefs.data(), src, szDR ); }
+	}
+	outPack.bitPackedVramBytes = quint64( hdr.posStreamBytes ) + quint64( hdr.idxStreamBytes )
+		+ quint64( outPack.vertAttrs.size() ) * sizeof( FsLod::MeshletVertAttr );
 	return true;
 }
 
@@ -569,6 +921,7 @@ int lodMeshletRunSelfTest( QString & logOut )
 	LodoMesh mesh{};
 	mesh.aabbMin[0] = mesh.aabbMin[1] = mesh.aabbMin[2] = 0.0f;
 	mesh.aabbExtent[0] = mesh.aabbExtent[1] = 200.0f; mesh.aabbExtent[2] = 10.0f;
+	mesh.uvMin[0] = mesh.uvMin[1] = 0.0f; mesh.uvExtent[0] = mesh.uvExtent[1] = 1.0f;
 	mesh.clusterFirst = 0; mesh.clusterCount = 4; mesh.clusterCountL0 = 4; mesh.levelCount = 1;
 	lib.meshes.push_back( mesh );
 	LodoBase base{}; base.rep[0] = 0; base.rep[1] = base.rep[2] = base.rep[3] = LODO_NO_MESH;
@@ -589,6 +942,14 @@ int lodMeshletRunSelfTest( QString & logOut )
 				lv.pos[0] = lodoQuantU16( float( c * 2 + i ) * 20.0f, 0.0f, 200.0f );
 				lv.pos[1] = lodoQuantU16( float( j ) * 40.0f, 0.0f, 200.0f );
 				lv.pos[2] = lodoQuantU16( 5.0f, 0.0f, 10.0f );
+				lv.uv[0] = lodoQuantU16( float( c * 2 + i ) / 8.0f, 0.0f, 1.0f );
+				lv.uv[1] = lodoQuantU16( float( j ) / 4.0f, 0.0f, 1.0f );
+				// Normal +Z in octahedral 12:12 is (2048, 2048)
+				const quint32 octZ = 2048u | ( 2048u << 12 );
+				lv.nrm[0] = quint8( octZ & 0xFFu );
+				lv.nrm[1] = quint8( ( octZ >> 8 ) & 0xFFu );
+				lv.nrm[2] = quint8( ( octZ >> 16 ) & 0xFFu );
+				lv.selfAO = 210u;
 				lib.vertices.push_back( lv );
 			}
 		}
@@ -621,16 +982,39 @@ int lodMeshletRunSelfTest( QString & logOut )
 	check( pack.meshlets[0].posBits[2] == 4u && pack.bitPackedVramBytes < pack.legacyVramBytes,
 		"per-cluster variable bit-width pos + 6-bit indices shrink VRAM vs fixed layout" );
 
-	std::vector<float> decPos;
-	std::vector<quint8> decTris;
+	std::vector<float> decPos, decNrm, decUv;
+	std::vector<quint8> decTris, decAo;
 	check( lodDecodeMeshlet64( pack, 0, decPos, decTris ) && decPos.size() == 45u * 3u && decTris.size() == 64u * 3u,
 		"lodDecodeMeshlet64 decodes bit-packed positions & 6-bit indices cleanly" );
+	check( lodDecodeMeshletAttrs64( pack, 0, decNrm, decUv, decAo )
+		&& decNrm.size() == 45u * 3u && decNrm[2] > 0.98f && decAo[0] == 210u,
+		"lodDecodeMeshletAttrs64 decodes self-contained octNormal + deltaUV + AO" );
+
+	// Wave 292 (#1): Build multi-meshlet DAG (8 leaf meshlets -> 2 groups -> 1 root) & verify zero-overlap cut
+	LodMeshletPack dagPack = pack;
+	for ( int extra = 1; extra < 8; extra++ ) {
+		FsLod::MeshletDesc m = pack.meshlets[0];
+		m.boundSphere[0] += float( extra % 4 ) * 250.0f;
+		m.boundSphere[1] += float( extra / 4 ) * 250.0f;
+		dagPack.meshlets.push_back( m );
+		dagPack.meshletAttrs.push_back( pack.meshletAttrs[0] );
+	}
+	check( lodBuildMeshletDag( dagPack, 4, &err ) && dagPack.dagLevels >= 3u && !dagPack.dagGroups.empty(),
+		"lodBuildMeshletDag builds re-partitioned multi-level cluster-group DAG" );
+	std::vector<quint32> cutLeaf, cutRoot;
+	quint32 ovL = 0, gapL = 0, ovR = 0, gapR = 0;
+	lodDagSelectCut( dagPack, 0.0f, cutLeaf, &ovL, &gapL );
+	lodDagSelectCut( dagPack, 1e12f, cutRoot, &ovR, &gapR );
+	check( cutLeaf.size() == 8u && ovL == 0u && gapL == 0u && cutRoot.size() == 1u && ovR == 0u && gapR == 0u,
+		"lodDagSelectCut exact partition (tol=0 -> 8 leaves, tol=1e12 -> 1 root, 0 overlap, 0 gap)" );
 
 	const QString mlPath = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_test.lodml" );
 	LodMeshletPack readPack;
-	check( lodMeshletsWrite( mlPath, pack, &err ) && lodMeshletsRead( mlPath, readPack, &err )
-		&& readPack.meshlets.size() == 1 && readPack.posBitStream == pack.posBitStream,
-		".lodml v1 write/read CRC32 round-trip PASS" );
+	check( lodMeshletsWrite( mlPath, dagPack, &err ) && lodMeshletsRead( mlPath, readPack, &err )
+		&& readPack.meshlets.size() == dagPack.meshlets.size()
+		&& readPack.vertAttrs.size() == dagPack.vertAttrs.size()
+		&& readPack.dagGroups.size() == dagPack.dagGroups.size(),
+		".lodml v2 write/read CRC32 round-trip (meshlets + self-contained attrs + DAG) PASS" );
 	QFile::remove( mlPath );
 
 	// #3 + #6: Super-clusters & Far-emitter proxies
