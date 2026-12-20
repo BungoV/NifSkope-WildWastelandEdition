@@ -2155,6 +2155,30 @@ into this plan.
 1. **Alpha-coverage-preserving mips (`HlodAlphaCoverage` / `HlodTextureMips`):**
    Preserve alpha-test screen coverage across mip levels for foliage, chain-link
    fences, grates, and railings so distant silhouettes do not thin out or pop.
+   *Status 2026-12-20, measured per frame per mip:*
+   * **Object texture arrays (fences, grates, railings):** done in lane LODCOV1
+     (45b82396). `--array-alpha-coverage` holds each alpha-tested layer's
+     coverage at its `.lodo` threshold, within 1% at every mip; it is off by
+     default, and OFF is byte-identical to the rung.
+   * **HLOD remesh atlas:** already preserved by Wave 158B
+     (`hlodremesh.cpp`, the 1.0..1.45x coverage scale on mips 1..2).
+   * **Impostor card arrays (`LodgenCards`, CW bake 2026-12-12, 1,664
+     frame-mips):** counting texels at alpha >= 128, the median ratio is 1.005,
+     1.014 and 1.005 at mips 1, 2 and 3. Under the shaders' own decode
+     (`coverageOf`, 0 below base 160), the mean coverage ratio is 1.06, 0.88
+     and 0.71.
+   * **Forest aggregates (`--aggregate`, Sanctuary -20,24..-13,31, 59 cells,
+     280 frames):** mip 1 keeps a median of 0.73 by texel count and 0.68 by
+     decoded mass. The 2x2 box filter averages the ENCODED alpha across the
+     contract's 0->160 jump, the defect `impostor_oct.frag` §"COVERAGE, DECODED
+     THEN FILTERED" fixed at mip 0. The fix is decode -> box -> encode per mip.
+   * **Not built:** every coverage read in this repo
+     (`impostor_oct.frag`/`_ps.hlsl` `covAt`, `farcards_view_ps.hlsl`) fetches
+     mip 0 only, and nothing in the viewer draws `kind: "aggregate"`. A
+     card or aggregate mip rewrite therefore cannot change a pixel here or be
+     checked by eye. It is owed only once a consumer samples those mips. Bake
+     `--aggregate` against the rung both ways, since the LODCOV1 byte gate
+     never ran it.
 2. **Automated tone & impostor calibration (`HlodToneMatcher`, `ImpostorCalibration`):**
    Calibrate baked HLOD proxy and octahedral impostor luminance, saturation, and
    hue against shaded full-detail reference renders so the loaded-cell to
