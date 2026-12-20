@@ -4623,6 +4623,44 @@ bool wwLookdevWaterSky( float horizon[3], float lower[3], float upper[3] )
 	return true;
 }
 
+/* Wave 282I: Fusion's DeckColour (VolumetricClouds.h, Round 7), the overhead deck as the game draws it: the upper sky row,
+ * then each live cloud layer over it in index order at its alpha x 0.75 (the mean texture alpha) with its colour x 0.9
+ * (the mean texture rgb); the FogRing (layer 12), disabled layers and black ones are skipped; at most 16 layers, as
+ * Fusion reads them. Absolute, as Fusion's: x the weather's sky scale (skyFrame's, which carries the light's units
+ * with Physical Light Units on), so in the cloud march's scene units. horizon (optional): Fusion's Horizon, the
+ * horizon row x the same sky scale (VcApplyAir's haze colour). false = no weather, or no live layer (deck.w 0). */
+bool wwLookdevDeckColour( float out[3], float horizon[3] )
+{
+	LdState & s = st();
+	if ( !s.haveWeather )
+		return false;
+	const SkyFrame f = skyFrame();
+	float up[3];
+	EsmWeather::blendRowLab( s.w, WwRowSkyUpper, f.c.keys, up );
+	for ( int c = 0; c < 3; c++ )
+		out[c] = lin( up[c] );
+	bool any = false;
+	const int n = std::min( int( s.w.cloudLayers ), 16 );
+	for ( int i = 0; i < n; i++ ) {
+		if ( i == 12 || ( s.w.cloudDisabled & ( 1u << i ) ) || s.w.cloudTex[i].isEmpty() )
+			continue;
+		float rgb[3], a = 0.0f;
+		EsmWeather::blendCloud( s.w, i, f.c.keys, rgb, &a );
+		if ( !( a > 0.01f ) || !( rgb[0] + rgb[1] + rgb[2] > 1e-3f ) )
+			continue;
+		const float k = std::min( a, 1.0f ) * 0.75f;
+		for ( int c = 0; c < 3; c++ )
+			out[c] += ( lin( rgb[c] ) * 0.9f - out[c] ) * k;
+		any = true;
+	}
+	for ( int c = 0; c < 3; c++ ) {
+		out[c] *= f.skyScale;
+		if ( horizon )
+			horizon[c] = f.hz[c] * f.skyScale;
+	}
+	return any;
+}
+
 // lane WATERUNDER5: the game's sky colour type 14 is this row, blended like every sky colour and kept as stored (no gamma)
 bool wwLookdevWaterMult( float rgb[3] )
 {

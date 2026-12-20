@@ -70,7 +70,10 @@ cbuffer LooseUniforms : register(b31, space0)
   float cvKnee;	// Wave 282A: Fusion's cloud tone knee (VcSource step 7); 0 = off
   float cvPowder;	// Wave 282C: Fusion's powder weight (VcSource, Light1.z); 0 = off
   float4 cvDeckHz;	// Wave 282H: Fusion's closing deck (VcDeckClosing): rgb the weather's horizon chroma (luminance 1), w the closing share
-  float4 cvDeckL;	// Wave 282H: x the light under the deck (luminance, scene units), the tone reference as the deck closes; yzw 0
+  float4 cvDeckL;	// Wave 282H: x the light under the deck (luminance, scene units), the tone reference as the deck closes; Wave 282I: y the closing haze share, z Fusion's absolute horizon luminance for the haze (0 = the in-scatter's); w 0
+  float4 cvFus;	// Wave 282I: Fusion's VcSource: x 1 on (0 = red oursrc), y buried (near occlusion faded), z closing (deck MS), w the deck's mean column tau
+  float4 cvFusDn;	// Wave 282I: rgb Fusion's L_dn (ground bounce x ambientBelow), w the deck share (no side light)
+  float4 cvFusDeck;	// Wave 282I: rgb Fusion's deckC (the light under the deck, scene units); w < 0 = red noan
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -283,6 +286,139 @@ float cvOctaveSum(float cosT, float tauL, float pw)
         k *= 0.5f;
     }
     return s;
+}
+
+// Wave 282I: Fusion Shaders' cloud source, transcribed (VolumetricCloudsCommon.hlsli VcHG, VcCloudPhase, VcIcePhase,
+// VcMultiScatter, VcLightDepths' kAmb, VcSource; notes/autorun1219/fusion). notes/autorun1219/oracle/cloud_oracle.cpp is
+// the CPU copy that measured it against the march's own source. cvFus.x 0 (WW_CLOUDVOL_RED=oursrc) = the 282H march.
+float fusHG(float g, float mu)
+{
+    return (1.0f - g * g) / (12.5663706f * pow(max(1e-4f, 1.0f + g * g - 2.0f * g * mu), 1.5f));
+}
+float fusCloudPhase(float g, float mu, float sunZ)
+{
+    // the forward lobe, a back lobe and a glow whose g falls from forward at a low sun to backward at a high one
+    float gGlow = lerp(0.45f, -0.35f, saturate(sunZ));
+    return 0.78f * fusHG(g, mu) + 0.12f * fusHG(-0.25f, mu) + 0.10f * fusHG(gGlow, mu);
+}
+float fusIcePhase(float mu)
+{
+    float dTheta = (acos(clamp(mu, -1.0f, 1.0f)) - 0.38397244f) / 0.0087266f;
+    float halo = exp(-0.5f * dTheta * dTheta) / (6.2831853f * 0.37460659f * 0.0087266f * 2.5066283f);
+    return 0.87f * fusHG(0.75f, mu) + 0.10f * fusHG(0.98f, mu) + 0.03f * halo;
+}
+// delta-Eddington slab lit from above + the TMS correction, per unit sun irradiance (Fusion's own comment block has the refs)
+float fusMultiScatter(float tauS, float tauA, float m, float dz, float g, float hgMu, float directT)
+{
+    float Q = 0.0795774715f;
+    float f = g * g;
+    float s = 1.0f - f;
+    float gp = g / (1.0f + g);
+    float m0 = clamp(m, 0.02f, 1.0f);
+    float t = s * tauS * m0;
+    float T = t + s * tauA * m0;
+    float x = exp(-s * tauS);
+    float xT = exp(-s * (tauS + tauA));
+    float A = Q * m0 * (1.5f * m0 * (1.0f - xT) + 1.0f + xT) / (2.0f / 3.0f + 0.5f * (1.0f - gp) * T);
+    float B = 2.0f * Q * m0 * (1.5f * m0 + 1.0f) - (2.0f / 3.0f) * A;
+    float I1 = A - 3.0f * Q * m0 * x;
+    float I0 = B - (1.0f - gp) * A * t - 3.0f * Q * m0 * m0 * x;
+    float c0 = B + gp * A * dz;
+    float c1 = -(1.0f - gp) * A;
+    float K = hgMu / s - 3.0f * Q * m0 * (m0 + gp * dz);
+    float nu = max(abs(dz), 0.05f);
+    float L;
+    if (dz >= 0.0f)
+    {
+        float e = exp(-t / nu);
+        float z = t * abs(1.0f / m0 - 1.0f / nu);
+        float phi = z < 1e-4f ? 1.0f : (1.0f - exp(-z)) / z;
+        L = c0 * (1.0f - e) + c1 * (t - nu * (1.0f - e)) + K * max(x, e) * (t / nu) * phi;
+    }
+    else
+    {
+        float D = T - t;
+        float eps = exp(-D / nu);
+        L = c0 * (1.0f - eps) + c1 * (t * (1.0f - eps) + nu - (D + nu) * eps) + K * x * (1.0f - exp(-D * (1.0f / m0 + 1.0f / nu))) / (1.0f + nu / m0);
+    }
+    float diffuse = max(f * max(L, 0.0f) + s * (I0 + gp * I1 * dz), 0.0f);
+    return (diffuse + max(x - directT, 0.0f) * hgMu) * saturate(m / 0.02f);
+}
+// VcLightDepths' seven ambient samples, km: up 0.15 x 0.3, 0.6 x 0.6; down 0.08 x 0.16, 0.24 x 0.24; away from the sun
+// 0.2 x 0.4, 0.7 x 0.6, 1.5 x 1.0 (x: along the key, z: straight up; w: the length each stands for)
+static const float4 kFusAmb[7] = { float4(0.0f, 0.0f, 0.15f, 0.3f), float4(0.0f, 0.0f, 0.6f, 0.6f), float4(0.0f, 0.0f, -0.08f, 0.16f),
+    float4(0.0f, 0.0f, -0.24f, 0.24f), float4(-0.2f, 0.0f, 0.0f, 0.4f), float4(-0.7f, 0.0f, 0.0f, 0.6f), float4(-1.5f, 0.0f, 0.0f, 1.0f) };
+// Fusion's VcSource on our depths: tauS = our taps (+ the rest of the band's column past their reach, VcRestTau's role),
+// tauN = the taps' first 90 m, tauUp / tauDn / tauA = kAmb; tauRun = the view ray's depth before this sample.
+// key = Fusion's E (the sun at the sample; B = 1: our key carries no overcast boost), cvAmb = Lup, cvFusDn = L_dn,
+// cvFusDeck = deckC (our light under the deck, as 282H's cvDeckL). Sub-reds: nobury (cvFus.y 0), nodeckms (cvFus.z 0),
+// noground (cvFusDn 0), noan (an 1).
+float3 cvFusSource(float3 p, float3 up, float3 d, float cosT, float mu0, float hf, float3 key, float tauL, float tauN, float dLast, float tauRun)
+{
+    float topZ = (p.z < cvBands.topKm.x) ? cvBands.topKm.x : cvBands.topKm.y;
+    float restKm = max((topZ - p.z) / max(mu0, 0.02f) - cvLightKm, 0.0f);
+    float tauS = tauL + max(smoothstep(0.06f, 0.25f, mu0), cvFus.z) * (dLast * 40.0f) * restKm;
+    float tauUp = 0.0f;
+    float tauDn = 0.0f;
+    float tauA = 0.0f;
+    for (int k = 0; k < 7; k++)
+    {
+        float4 a4 = kFusAmb[k];
+        float3 q = p;
+        if (a4.x != 0.0f)
+        {
+            q = p + (cvKeyW * a4.x);
+            q.z = p.z + (mu0 * a4.x);
+        }
+        else
+        {
+            q = p + (up * a4.z);
+            q.z = p.z + a4.z;
+        }
+        float3 qArg = q;
+        float ta = (cvDens(qArg) * 40.0f) * a4.w;
+        if (k < 2)
+        {
+            tauUp += ta;
+        }
+        else if (k < 4)
+        {
+            tauDn += ta;
+        }
+        else
+        {
+            tauA += ta;
+        }
+    }
+    float g = 0.75f;
+    float phase = fusCloudPhase(g, cosT, mu0);
+    if (cvIceNow > 0.0f)
+    {
+        phase = lerp(phase, fusIcePhase(cosT), cvIceNow);
+    }
+    float pss = phase * exp(-tauS);
+    float m = saturate(mu0) + 0.6f * (1.0f - cvFusDn.w) * sqrt(saturate(1.0f - mu0 * mu0)) * smoothstep(-0.04f, 0.0f, mu0);
+    float kk = max(saturate(cosT), saturate(d.z) / max(mu0, 0.1f));
+    tauA = lerp(tauA, min(tauA, tauRun * kk), saturate(kk / 0.15f));
+    float hgMu = fusHG(g, cosT);
+    float ms = fusMultiScatter(tauS, tauA, m, d.z, g, hgMu, exp(-tauS));
+    float msDeck = 0.0f;
+    float msBase = 1.0f;
+    if (cvFus.z > 0.0f)
+    {
+        float mD = max(m, 0.02f);
+        float tauM = max(cvFus.w, 0.0f);
+        msDeck = fusMultiScatter(tauS, tauA, mD, d.z, g, hgMu, exp(-tauS));
+        msBase = max(fusMultiScatter(tauM / mD, 0.0f, mD, d.z, g, hgMu, exp(-tauM / mD)), 1e-6f);
+    }
+    float powder = lerp(1.0f, 1.0f - exp(-2.0f * tauS), cvPowder);
+    float an = (cvFusDeck.w < 0.0f) ? 1.0f : lerp(exp(-0.6f * 2.0f * tauN), 1.0f, cvFus.y);
+    float3 Lup = cvAmb * cvAmbOn;
+    float hA = max(lerp(hf, (tauDn / 400.0f) / (tauUp / 900.0f + tauDn / 400.0f + 1e-4f), 0.5f), 0.2f);
+    float3 dn = cvFusDn.rgb / (1.0f + 0.12f * tauDn);
+    float3 upL = Lup / (1.0f + 0.15f * tauUp);
+    float3 amb = lerp(dn, upL, hA.xxx) * an;
+    return (key * (pss * powder)) + (lerp(key * ms, cvFusDeck.rgb * min(msDeck / msBase, 2.0f), cvFus.z.xxx) * an) + amb;
 }
 
 float cvTdif(float tau, inout float mu0, float g, float w)
@@ -540,6 +676,7 @@ void frag_main()
         float3 phCPick;
         float3 tintPick;
         float topZPick;
+        float tauRun = 0.0f;	// Wave 282I: the view ray's optical depth before the sample (Fusion's tauRun)
         for (int i = 0; i < cvSteps; i++)
         {
             float t = t0 + ((float(i) + j) * dt);
@@ -583,6 +720,8 @@ void frag_main()
             }
             cvIceNow = cvIceNowPick;
             float tauL = 0.0f;
+            float tauN = 0.0f;	// Wave 282I: Fusion's near occlusion depth, the taps' first 90 m toward the key
+            float dLast = 0.0f;	// Wave 282I: the farthest tap's density (the rest of the column past the reach)
             for (int k_1 = 0; k_1 < cvTaps; k_1++)
             {
                 float a = float(k_1) / float(cvTaps);
@@ -592,7 +731,10 @@ void frag_main()
                 float3 pl = p + (cvKeyW * tk);
                 pl.z = p.z + (dot(up, cvKeyW) * tk);
                 float3 pArg4 = pl;
-                tauL += ((cvDens(pArg4) * 40.0f) * dk);
+                float dl = cvDens(pArg4);
+                tauL += ((dl * 40.0f) * dk);
+                tauN += (((dl * 40.0f) * dk) * clamp((0.09f - ((a * a) * cvLightKm)) / max(dk, 1e-6f), 0.0f, 1.0f));
+                dLast = dl;
             }
             float hf = clamp((p.z - lo) / max(hi - lo, 0.001000000047497451305389404296875f), 0.0f, 1.0f);
             float mu0 = dot(up, cvKeyW);
@@ -601,12 +743,12 @@ void frag_main()
             float3 key = atTrans(cvTrans, _cvTrans_sampler, rArg6, muArg5) * cvKeyK;
             float cosTArg2 = cosT;
             float tauLArg2 = tauL;
-            float ph = cvOctaveSum(cosTArg2, tauLArg2, cvPowder);
+            float ph = (cvFus.x > 0.5f) ? 0.0f : cvOctaveSum(cosTArg2, tauLArg2, cvPowder);	// Wave 282I: Fusion's source takes its own phase
             // lane NIGHTHAZE1: the two-stream floor per colour when clouds.albedo is not grey
             float3 phC = ph.xxx;
             bool alC = any(bool3(cvAlbedoD.x != 0.0f.xxx.x, cvAlbedoD.y != 0.0f.xxx.y, cvAlbedoD.z != 0.0f.xxx.z));
             // lane CLOUD2B: the octaves' floor: the diffuse light through the cloud above, as a slab of tauL mu0 (gate C)
-            if ((cvMsOn > 0.5f) && (mu0 > 0.00999999977648258209228515625f))
+            if (((cvMsOn > 0.5f) && (mu0 > 0.00999999977648258209228515625f)) && (cvFus.x < 0.5f))
             {
                 float tauArg6 = tauL * mu0;
                 float mu0Arg6 = mu0;
@@ -715,7 +857,7 @@ void frag_main()
             // Off keeps the 0.5 .. 1 height ramp (a dense deck's base kept half the sky: 7.9x the Monte Carlo at tau 40).
             // lane MODULES1: also the sky light's water path (0 with cvAmbDark off)
             float tauU = 0.0f;
-            if (cvAmbDark > 0.5f)
+            if ((cvAmbDark > 0.5f) && (cvFus.x < 0.5f))
             {
                 if (p.z < cvBands.topKm.x)
                 {
@@ -758,9 +900,19 @@ void frag_main()
                 }
             }
             // lane MODULES1: the light the droplets passed on, red absorbed by the water on its way in (cloudvolmath.h waterAbsorbK)
-            float3 S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * (((key * phC) * exp((-cvWaterK) * tauL)) + (((cvAmb * cvAmbOn) * ambC) * exp((-cvWaterK) * tauU)));
+            float3 S;
+            if (cvFus.x > 0.5f)
+            {
+                // Wave 282I: Fusion's VcSource (cvFusSource); the band tint and albedo as before, no water path (Fusion has none)
+                S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * cvFusSource(p, up, d, cosT, mu0, hf, key, tauL, tauN, dLast, tauRun);
+            }
+            else
+            {
+                S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * (((key * phC) * exp((-cvWaterK) * tauL)) + (((cvAmb * cvAmbOn) * ambC) * exp((-cvWaterK) * tauU)));
+            }
             S = cvToneFusion(S);
             float tr = exp(((-dens) * 40.0f) * dt);
+            tauRun += ((dens * 40.0f) * dt);
             float w = T * (1.0f - tr);
             // Frostbite: S (1 - e^(-sigma dt)) / sigma x sigma_s, sigma_s = albedo sigma
             L += (S * w);
@@ -866,7 +1018,17 @@ void frag_main()
         // Wave 282H: Fusion VcApplyAir lerps the air in front to the weather's horizon colour by the closing share (a closed
         // deck: no blue Rayleigh sky in front of it); here the horizon's chroma at the in-scatter's own luminance (our units)
         ap = lerp(ap, cvDeckHz.rgb * dot(ap, float3(0.2126f, 0.7152f, 0.0722f)), cvDeckHz.w);
-        L = (L * tair) + ((ap * (1.0f.xxx - tair)) * (1.0f - T));
+        // Wave 282I: VcApplyAir under a closing deck, lerp(ap.T S + (1 - T) ap.S, S ta + (1 - T)(1 - ta) Horizon, closing):
+        // the air's transmission becomes the grey haze's ta = exp(-D / 30 km) (VolumetricCloudsRuntime.cpp kHazeLengthM)
+        // in place of the clear sky's Rayleigh one; the in-scatter keeps our luminance (the horizon's chroma, above).
+        // cvDeckL.y = the closing share with Fusion's source on (0 = red oursrc / nohaze).
+        // cvDeckL.z > 0 (opt-in hazeabs): the haze's colour is Fusion's Horizon itself (absolute luminance), not ap's.
+        // lerp(L tair + ap (1 - tair)(1 - T), L taH + apH (1 - taH)(1 - T), y) == the 282I form when apH = ap.
+        float taH = exp((-dm) / 30.0f);
+        float3 apH = (cvDeckL.z > 0.0f) ? (cvDeckHz.rgb * cvDeckL.z) : ap;
+        float3 Lc = (L * tair) + ((ap * (1.0f.xxx - tair)) * (1.0f - T));
+        float3 Lh = (L * taH) + ((apH * (1.0f - taH)) * (1.0f - T));
+        L = lerp(Lc, Lh, cvDeckL.y);
     }
     cvOut = float4(L, T);
     cvDepth = dm.xxxx;

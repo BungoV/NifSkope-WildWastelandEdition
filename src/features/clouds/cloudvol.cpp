@@ -41,6 +41,8 @@
 
 // lane CLOUD2: the volume clouds (cloudvol.h). The march, resolve and composite are res/shaders/cloud_*.frag.
 
+bool wwLookdevDeckColour( float out[3], float horizon[3] );	// Wave 282I: gl/lookdevstage.cpp (declared here: lookdevstage.h has many includers)
+
 namespace
 {
 
@@ -709,6 +711,12 @@ struct CvRedo
 	float deckAp[4] = { 0.0f, 1.0f, 1.0f, 0.0f };	// SKYLIGHT1 round 2: cloud_march.frag cvDeckAp
 	float deckHz[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// Wave 282H: cvDeckHz (horizon chroma, closing share)
 	float deckL = 0.0f;	// Wave 282H: cvDeckL.x (the light under the deck, luminance)
+	float deckHaze = 0.0f;	// Wave 282I: cvDeckL.y (VcApplyAir's closing haze share)
+	float fus[4] = { 0.0f, 0.0f, 0.0f, 0.0f };	// Wave 282I: cvFus (on, buried, closing, deck mean tau)
+	float fusDn[4] = { 0.0f, 0.0f, 0.0f, 0.0f };	// Wave 282I: cvFusDn (L_dn, deck share)
+	float fusDeck[4] = { 0.0f, 0.0f, 0.0f, 1.0f };	// Wave 282I: cvFusDeck (deckC; w < 0 = red noan)
+	float deckAbs[3] = { 0.0f, 0.0f, 0.0f }, hzAbs[3] = { 0.0f, 0.0f, 0.0f };	// Wave 282I: Fusion's DeckColour, Horizon (log)
+	float hazeAbs = 0.0f;	// Wave 282I: cvDeckL.z (Fusion's absolute horizon luminance for the closing haze; 0 = ap's)
 	int tier = 0, hw = 1, hh = 1, mw = 1, mh = 1, stride = 1, cur = 0, prev = 1;
 	float phase[2] = {}, frameNo = 0.0f;
 	int blueSlice = 0;	// lane CLOUD5 round 2: the blue noise slice of this 16-frame refresh cycle
@@ -1685,6 +1693,54 @@ void deckClosing( const WwAtmoFrame & f, const float keyW[3], float keyK, float 
 	}
 }
 
+/* Wave 282I: Fusion's VcSource in the march (VolumetricCloudsCommon.hlsli 991-1067; the shader's cvFusSource). The march's
+ * per-sample light becomes Fusion's: its phase (0.78 HG 0.75 + back lobe + glow), its delta-Eddington multiple scatter,
+ * the near occlusion an = exp(-1.2 tauN) (faded out as the main cover buries the sample, smoothstep(0.93, 0.98, cover)),
+ * the sky light up and the ground bounce down blended by height and by the depths above and below, and under a closing
+ * deck the multiple scatter toward the deck's own light, deckC min(msDeck / msBase, 2), where msBase is the model's light
+ * at the base of the deck's mean column (Fusion: ring texel 261; ours: wwCloudDeckThrough's tauMean, the same 16-column
+ * mean). Units: deckC = the light under the deck as 282H builds it (keyH tKey + amb tSky) in the upper sky's chroma;
+ * L_dn = Fusion's ground bounce, 0.15 / pi x (pi L_sky + E mu0) under the deck x ambientBelow 0.7 (VanillaSkyLightOf).
+ * Fusion's main-layer type (LayerType.w, the side light's off switch) is taken as the closing share.
+ * Reds: oursrc (the 282H march), nobury, nodeckms, noground, noan. Measured: notes/autorun1219/oracle/cloud_oracle.cpp. */
+void fusionSource( const WwAtmoFrame & f, const float keyW[3], float keyK, float cover, CvRedo & d )
+{
+	auto sstep = []( float a, float b, float x ) { const float t = std::clamp( ( x - a ) / ( b - a ), 0.0f, 1.0f ); return t * t * ( 3.0f - 2.0f * t ); };
+	auto lum = []( const float v[3] ) { return 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2]; };
+	d.fus[0] = red( "oursrc" ) ? 0.0f : 1.0f;
+	d.fus[1] = red( "nobury" ) ? 0.0f : sstep( 0.93f, 0.98f, cover );
+	float dk[4];
+	const bool deck = keyW[2] > 0.0f && wwCloudDeckThrough( keyW[2], dk );
+	d.fus[2] = ( deck && !red( "nodeckms" ) ) ? d.deckHz[3] : 0.0f;	// VcDeckClosing x (deckRing.x > 0)
+	d.fus[3] = deck ? dk[3] : 0.0f;
+	float tk[3], und[3];
+	WwAtmoMath::cpuTrans( std::max( d.cam.km[2], 0.0f ), keyW[2], f.haze, false, tk );
+	for ( int c = 0; c < 3; c++ ) {
+		const float keyH = tk[c] * keyK * std::max( keyW[2], 0.0f ) / 3.14159265f;
+		und[c] = d.deckAp[3] > 0.5f ? keyH * d.deckAp[1] + d.amb[c] * d.deckAp[2] : keyH + d.amb[c];
+		d.fusDn[c] = red( "noground" ) ? 0.0f : 0.7f * 0.15f * und[c];
+	}
+	d.fusDn[3] = d.deckHz[3];
+	// deckC: grey at the light under the deck (default). Fusion's is DeckColour, the upper sky with every live cloud
+	// layer's colour blended over it at 0.75 (VolumetricClouds.h; lookdevstage wwLookdevDeckColour), absolute
+	// (colour^2.2 x sky scale): the Overcast's layers are steel blue (PNAM day 99,129,160), the Radstorm's green.
+	// Its chroma grafted on our luminance drew the Overcast deck sky-blue (2026-12-20 p_Ov hi 121,177,227).
+	// Opt-in words: deckabs = Fusion's absolute DeckColour; deckchroma = its chroma at our luminance. Both logged.
+	const float L = lum( und );
+	float dc[3], hzA[3];
+	const bool dcOk = wwLookdevDeckColour( dc, hzA ) && lum( dc ) > 1e-6f;
+	const int mode = !dcOk ? 0 : red( "deckabs" ) ? 2 : red( "deckchroma" ) ? 1 : 0;
+	for ( int c = 0; c < 3; c++ ) {
+		d.fusDeck[c] = mode == 2 ? dc[c] : mode == 1 ? L * dc[c] / lum( dc ) : L;
+		d.deckAbs[c] = dcOk ? dc[c] : 0.0f;
+		d.hzAbs[c] = dcOk ? hzA[c] : 0.0f;
+	}
+	// VcApplyAir's haze colour is Horizon (absolute); opt-in hazeabs: its luminance in place of the in-scatter's
+	d.hazeAbs = red( "hazeabs" ) ? lum( d.hzAbs ) : 0.0f;
+	d.fusDeck[3] = red( "noan" ) ? -1.0f : 1.0f;
+	d.deckHaze = ( d.fus[0] > 0.5f && !red( "nohaze" ) ) ? d.deckHz[3] : 0.0f;	// VcApplyAir's ta under the closing deck
+}
+
 struct CvMarchFields
 {
 	const WwVkPresent::FxField *cvCal, *baseKm, *topKm, *density, *coverage, *sheet, *mapRect, *windKm;
@@ -1692,7 +1748,7 @@ struct CvMarchFields
 	const WwVkPresent::FxField *cam, *proj, *camKm, *histSize, *stride, *phase, *steps, *taps, *octaves, *lightKm;
 	const WwVkPresent::FxField *blueSlice, *phasePrm, *ice, *shaft, *amb, *ambOn, *apOn, *deckAp;
 	const WwVkPresent::FxField *frame, *maxKm, *slab, *probe, *msOn, *msG, *waterK, *topOn, *ambDark;
-	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee, *powder, *deckHz, *deckL;
+	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee, *powder, *deckHz, *deckL, *fus, *fusDn, *fusDeck;
 	const WwVkPresent::FxField *atRay, *atMieS, *atMieE, *atHaze, *atOzone, *atG, *atHazeAlbedo, *atHazeSpec, *atMsOld;
 
 	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
@@ -1706,7 +1762,7 @@ struct CvMarchFields
 			F( "cvSteps" ), F( "cvTaps" ), F( "cvOctaves" ), F( "cvLightKm" ),
 			F( "cvBlueSlice" ), F( "cvPhasePrm" ), F( "cvIce" ), F( "cvShaft" ), F( "cvAmb" ), F( "cvAmbOn" ), F( "cvApOn" ), F( "cvDeckAp" ),
 			F( "cvFrame" ), F( "cvMaxKm" ), F( "cvSlab" ), F( "cvProbe" ), F( "cvMsOn" ), F( "cvMsG" ), F( "cvWaterK" ), F( "cvTopOn" ), F( "cvAmbDark" ),
-			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ), F( "cvPowder" ), F( "cvDeckHz" ), F( "cvDeckL" ),
+			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ), F( "cvPowder" ), F( "cvDeckHz" ), F( "cvDeckL" ), F( "cvFus" ), F( "cvFusDn" ), F( "cvFusDeck" ),
 			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" )
 		};
 	}
@@ -1852,7 +1908,10 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	mp.f1( mf.apOn, red( "noap" ) ? 0.0f : 1.0f );	// Wave 282H: red noap, no air in front of the clouds
 	mp.f4( mf.deckAp, d.deckAp[0], d.deckAp[1], d.deckAp[2], d.deckAp[3] );
 	mp.f4( mf.deckHz, d.deckHz[0], d.deckHz[1], d.deckHz[2], d.deckHz[3] );	// Wave 282H
-	mp.f4( mf.deckL, d.deckL, 0.0f, 0.0f, 0.0f );
+	mp.f4( mf.deckL, d.deckL, d.deckHaze, d.hazeAbs, 0.0f );
+	mp.f4( mf.fus, d.fus[0], d.fus[1], d.fus[2], d.fus[3] );	// Wave 282I
+	mp.f4( mf.fusDn, d.fusDn[0], d.fusDn[1], d.fusDn[2], d.fusDn[3] );
+	mp.f4( mf.fusDeck, d.fusDeck[0], d.fusDeck[1], d.fusDeck[2], d.fusDeck[3] );
 	mp.f1( mf.frame, d.frameNo );
 	mp.f1( mf.maxKm, pr.maxKm );
 	mp.f1( mf.slab, 0.0f );
@@ -1924,18 +1983,23 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 
 	{	// the march's bands and coverage tables, once a change (a sky that draws nothing says which input is empty)
 		static std::string lastBands;
-		char buf[512];
+		char buf[1024];
 		std::snprintf( buf, sizeof( buf ),
 			"cloudvol: native bands low %.2f..%.2f km d %.2f cov %.3f | mid %.2f..%.2f km d %.2f cov %.3f | sheet %.3f"
 			" | cal low @.25 %.3f @.5 %.3f @.95 %.3f @1 %.3f | deckAp on %.0f cover %.3f tKey %.3f tSky %.3f | amb %.3g,%.3g,%.3g keyK %.3g"
-			" | deck closing %.2f hz %.2f,%.2f,%.2f under %.3g | low tint %.2f,%.2f,%.2f\n",
+			" | deck closing %.2f hz %.2f,%.2f,%.2f under %.3g | low tint %.2f,%.2f,%.2f"
+			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g under %.3g\n",
 			double( d.b.baseKm[0] ), double( d.b.topKm[0] ), double( d.b.density[0] ), double( d.b.coverage[0] ),
 			double( d.b.baseKm[1] ), double( d.b.topKm[1] ), double( d.b.density[1] ), double( d.b.coverage[1] ),
 			double( d.b.sheet ), double( V::calAt( cal, 0.25f ) ), double( V::calAt( cal, 0.5f ) ),
 			double( V::calAt( cal, 0.95f ) ), double( V::calAt( cal, 1.0f ) ), double( d.deckAp[3] ), double( d.deckAp[0] ),
 			double( d.deckAp[1] ), double( d.deckAp[2] ), double( d.amb[0] ), double( d.amb[1] ), double( d.amb[2] ),
 			double( d.keyK ), double( d.deckHz[3] ), double( d.deckHz[0] ), double( d.deckHz[1] ), double( d.deckHz[2] ),
-			double( d.deckL ), double( d.b.tint[0][0] ), double( d.b.tint[0][1] ), double( d.b.tint[0][2] ) );
+			double( d.deckL ), double( d.b.tint[0][0] ), double( d.b.tint[0][1] ), double( d.b.tint[0][2] ),
+			double( d.fus[0] ), double( d.fus[1] ), double( d.fus[2] ), double( d.fus[3] ), double( d.fusDn[0] ),
+			double( d.fusDn[1] ), double( d.fusDn[2] ), double( d.fusDeck[0] ), double( d.fusDeck[1] ), double( d.fusDeck[2] ),
+			double( d.deckAbs[0] ), double( d.deckAbs[1] ), double( d.deckAbs[2] ), double( d.hzAbs[0] ), double( d.hzAbs[1] ),
+			double( d.hzAbs[2] ), double( 0.2126f * d.fusDeck[0] + 0.7152f * d.fusDeck[1] + 0.0722f * d.fusDeck[2] ) );
 		if ( lastBands != buf ) {
 			lastBands = buf;
 			fputs( buf, stderr );
@@ -2486,6 +2550,7 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 			d.deckAp[3] = on ? 1.0f : 0.0f;
 		}
 		deckClosing( f, keyW, keyK, b.coverage[0], d );	// Wave 282H: Fusion's closing deck (red nodeck)
+		fusionSource( f, keyW, keyK, b.coverage[0], d );	// Wave 282I: Fusion's VcSource (red oursrc)
 		d.tier = s.tier;
 		d.hw = hw;
 		d.hh = hh;
