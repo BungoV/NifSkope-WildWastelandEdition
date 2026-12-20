@@ -2467,78 +2467,99 @@ into this plan.
    shader so distant buildings, pylons, and trees never float above or sink into
    coarser terrain quads.
 
-   **Measured 2026-12-20 (lane TCONF1, offline, no build): the float/sink is under
-   one pixel at the 90th percentile, and the shader already holds what a bake
-   would carry.** Script `notes/autorun1219/fold/tconform.py` (local), output
-   `E:\trash\fold1\tconform.txt`. Inputs: the deployed
+   **Measured 2026-12-20 (lane TCONF1, offline, no build): about 0.9 mrad at the
+   90th percentile, which is 1.2 to 2.5 px from 1080p to 2160p, and the shader
+   already holds what a bake would carry.** Script
+   `notes/autorun1219/fold/tconform.py` (local) over the tracked bulk readers
+   `tests/features/far-lod/lodl_lodi_bulk.py`; output
+   `E:\trash\fold1\tconform2.txt`. Inputs: the deployed
    `Fo4CS_Bakes\FO4CSLOD\Commonwealth\Commonwealth.lodl` (v5, cells -96..95 both
-   ways, 32 samples a cell = 128 u, 4 stored levels, quantum 8 u) and the
-   `.lodi` beside it (v14, 184,431 placements, all inside the `.lodl`).
-   `delta_L = h_L - h_0` at each placement origin, where `h_L` is the level-0
-   grid sampled at stride 2^L and interpolated between (the CDLOD morph's own
-   target, FO4CS `FarTerrainQuadtree.hlsli` `QtCoarseHeight`). The script
-   interpolates bilinearly; the drawn mesh is two triangles a quad, and the two
-   agree at the kept samples and along the edges.
+   ways, 32 samples a cell = 128 u, 4 stored levels, quantum 8 u), the `.lodi`
+   beside it (v14, 184,431 placements, all inside the `.lodl`) and the `.lodo`
+   (base radii). `delta_L = h_L - h_0` at each placement origin, where `h_L` is
+   the level-0 grid sampled at stride 2^L and triangulated as drawn: a quad whose
+   index `(x>>L)+(y>>L)` is odd splits on the anti-diagonal (FO4CS
+   `FarTerrainQuadtree.hlsli` `QtCoarseHeight`, the CDLOD morph's own target).
+   A bilinear patch is computed beside it as a cross-check; it reads 2 to 6 %
+   lower at p90 and p99 and changes no conclusion.
 
    Controls, printed above the numbers:
    * the bulk scatter wrote 37,748,736 of 37,748,736 level-0 samples exactly
      once, and 400 random samples match the independent decoder
      (`lodl_open_authority.py`) with 0 mismatches;
-   * known answer: `|h_L - h_0|` at 40,000 stride-8 lattice points is 0.0000 u
-     at every level;
+   * known answers: both interpolants return the sample itself at 22,500
+     stride-32 lattice points for levels 0 to 5 (0.0000 u), and reproduce the
+     plane `z = 3x - 2y + 7` at 5,000 random points (0.000000). The first run used
+     stride-8 points, which are not lattice points past level 3, and printed
+     2,992 u;
    * mapping refuter: the median `|origin z - ground|` is 182 u reading row 0
      as south (the format) and 1,464 u reading it mirrored. The placements sit on
-     the ground as read (signed median -2.5 u).
+     the ground as read (signed median -2.3 u).
 
-   | level | stride | p50 | p90 | p99 | max | > 32 u | > 128 u |
-   |---|---|---|---|---|---|---|---|
-   | 1 | 256 u | 3.6 | 16.6 | 50.9 | 389 | 2.8 % | 0.1 % |
-   | 2 | 512 u | 9.9 | 40.8 | 123.5 | 1,170 | 14.9 % | 0.9 % |
-   | 3 | 1,024 u | 22.7 | 86.2 | 239.1 | 2,054 | 38.4 % | 4.4 % |
-   | 4 | 2,048 u | 46.3 | 168.3 | 421.0 | 3,367 | 62.0 % | 16.2 % |
-   | 5 | 4,096 u | 87.4 | 308.5 | 757.0 | 3,880 | 77.9 % | 36.4 % |
+   | level | stride | p50 | p90 | p99 | max | > 32 u | > 128 u | sinks > 8 u | floats > 8 u |
+   |---|---|---|---|---|---|---|---|---|---|
+   | 1 | 256 u | 3.7 | 17.6 | 55.6 | 468 | 3.2 % | 0.1 % | 12.2 % | 15.3 % |
+   | 2 | 512 u | 10.2 | 42.5 | 127.4 | 1,428 | 15.8 % | 1.0 % | 25.1 % | 32.3 % |
+   | 3 | 1,024 u | 23.1 | 89.9 | 246.0 | 2,528 | 39.1 % | 4.9 % | 33.1 % | 44.6 % |
+   | 4 | 2,048 u | 46.8 | 172.6 | 429.2 | 3,077 | 62.2 % | 16.9 % | 38.2 % | 50.7 % |
+   | 5 | 4,096 u | 87.8 | 318.3 | 795.1 | 3,773 | 78.0 % | 37.3 % | 40.0 % | 54.1 % |
 
-   (`|delta_L|` in game units, population 184,431 every row. Sinking is a little
-   more common than floating: at level 3, 44.8 % sink more than 8 u and 32.8 %
-   float more than 8 u.)
+   (`|delta_L|` in game units, population 184,431 every row. "Sinks" is
+   `delta > 8 u`: the drawn ground is higher than the authored ground. Floating
+   is more common than sinking at every level. The coarse surface falls below
+   the true one on convex ground and rises above it in hollows, so this says more
+   placements stand on convex ground than in hollows; that reading is not
+   checked further.)
 
-   **On screen it nearly cancels.** FO4CS serves level L out to
-   `range0 * 2^L` (`ImprovedLODTerrainQuadtree.h`, `kDefaultRange0` = 24,576 u)
-   and morphs fully onto level L+1 at the band's far edge (`QtMorphK`). Both the
-   delta and the distance double per level. In pixels at a focal length of
-   1,000 px (1080p at a 70° vertical field is about 771 px; scale linearly), the
-   delta at each band's near edge and at its far edge (already morphed to L+1) is:
+   **On screen the doubling cancels, so one angle describes every band.** FO4CS
+   serves level L out to `range0 * 2^L` (`ImprovedLODTerrainQuadtree.h`,
+   `kDefaultRange0` = 24,576 u) and morphs fully onto level L+1 at the band's
+   far edge (`QtMorphK`). The delta and the distance both double per level, so
+   `delta / distance` stays about the same. Worst band edge (L1 to L7, near edge
+   unmorphed, far edge fully morphed) in milliradians, which equals pixels at a
+   focal length of 1,000 px:
 
-   | band | p50 | p90 | p99 |
-   |---|---|---|---|
-   | L1 near / far | 0.15 / 0.20 | 0.67 / 0.83 | 2.07 / 2.51 |
-   | L2 near / far | 0.20 / 0.23 | 0.83 / 0.88 | 2.51 / 2.43 |
-   | L3 near / far | 0.23 / 0.24 | 0.88 / 0.86 | 2.43 / 2.14 |
-   | L4 near / far | 0.24 / 0.22 | 0.86 / 0.78 | 2.14 / 1.93 |
-   | L5 to L7 | 0.11 to 0.22 | 0.44 to 0.78 | 1.18 to 1.93 |
+   | population | n | p50 | p90 | p99 |
+   |---|---|---|---|---|
+   | all | 184,431 | 0.24 | 0.91 | 2.59 |
+   | trees (`seed` != 0) | 85,243 | 0.26 | 0.84 | 1.72 |
+   | non-trees | 99,188 | 0.24 | 1.11 | 3.41 |
+   | radius >= 512 u | 103,249 | 0.26 | 0.88 | 1.95 |
+   | radius < 512 u | 81,182 | 0.23 | 1.07 | 3.42 |
 
-   That is the default `range0`, the worst case: a larger split-distance
-   multiplier raises `range0` (up to 60,000 u) and scales every pixel figure down
-   by the same factor. The visible defect is the 1 % tail (2 to 2.5 px), on
-   cliffs and steep sites. What this does not measure: the footprint of a large
-   building (only its pivot is measured, so a building on a slope can still
-   tilt against the terrain at its corners), and whether the near/far
-   terrain seam adds its own step.
+   FO4CS sets `focalPx = viewportHeight / 2 * proj[1][1]`
+   (`ImprovedLODPixelError.h` `FocalPx`). Assuming the game's 70° FOV is
+   horizontal at 16:9 (43.0° vertical), that is 1,371 px at 1080p, 1,828 at 1440p
+   and 2,742 at 2160p. So the all-placements p90 is 1.25 / 1.66 / 2.5 px and the
+   p99 is 3.6 / 4.7 / 7.1 px. The objects that are actually drawn far (trees and
+   large bases) sit at the better end; the small non-tree objects in the worst
+   rows are the ones screen-size culling removes first. This is the default
+   `range0`, the worst case: a larger split-distance multiplier raises `range0`
+   (up to 60,000 u) and divides every figure by the same factor.
+
+   What this does not measure: the footprint of a large building (only its pivot
+   is measured, so a building on a slope can still show a gap or a buried corner
+   while its origin is right), and any step at the near/far terrain seam. It
+   is also not on the same scale as item 4's mesh-deviation figure, so it cannot
+   be ranked against item 4 from these numbers; at 2160p it is a visible
+   multi-pixel gap on the 1 % tail.
 
    **Where the fix lands, and the cheaper route.** The baked `deltas[0..7]`
    repeat what the runtime can compute exactly. FarDraw.hlsl already defines
    `F4FSQuadtreeHeight` (the resident `.lodl` heightmap, `Load`, never filtered)
-   and includes the same `QtCoarseHeight` and `QtMorphK` the terrain draws with,
-   so an object vertex shader can evaluate the terrain's own morphed height at
-   its placement origin and subtract `h_0`. That keeps the object and the terrain
-   on one formula, with no bake field, no `.lodi` version bump and no
-   staleness when the `.lodl` is rebaked alone. Its cost is binding `Heightmap`,
-   `HeightRange` and the `FarTerrainQuadtreeConstants` (`QtOrigin`, `QtRange0`,
-   `QtMapSize`) in the object pass, in the FO4CS repo. The baked route would go
-   in the `.lodi` writer (`src/features/far-lod/lodifile.*`), which carries
-   another lane's uncommitted v14 (`objectlod1`) hunks and cannot be built on
-   until they land. Neither route is built; at under 1 px for 90 % of placements
-   this ranks below items 4 and 6.
+   and includes the same `QtCoarseHeight` and `QtMorphK` the terrain draws with.
+   An object vertex shader would reproduce the terrain under its origin as
+   drawn: take the band's level from the eye distance, find the triangle of that
+   level's quad containing the origin (the same checker diagonal), place each of
+   its three vertices with its own morph factor (as `QtPlace` does, eval level one
+   up on a stitched edge), interpolate, and subtract `h_0`. That keeps the object
+   and the terrain on one formula, with no bake field, no `.lodi` version bump
+   and no staleness when the `.lodl` is rebaked alone. Its cost is binding
+   `Heightmap`, `HeightRange` and the `FarTerrainQuadtreeConstants` (`QtOrigin`,
+   `QtRange0`, `QtMapSize`) in the object pass, in the FO4CS repo. The baked
+   route would go in the `.lodi` writer (`src/features/far-lod/lodifile.*`),
+   which carries another lane's uncommitted v14 (`objectlod1`) hunks and cannot
+   be built on until they land. Neither route is built.
 8. **True outer horizon ring (`HorizonRingBuilder`, `GeoTiff`):**
    Stitch a low-cost outer horizon ring beyond the playable cell grid matched to
    border elevation and atmospheric scattering, removing the hard world edge
