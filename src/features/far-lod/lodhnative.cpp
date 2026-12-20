@@ -152,6 +152,7 @@ QString findMatchingLodl( const QString & dataRoot, const QString & lodhDir, con
 	if ( wsLabel.isEmpty() )
 		return QString();
 	const QString fileLodl = wsLabel + QStringLiteral( ".lodl" );
+	const QString relUnderFs = QStringLiteral( "FSLOD/%1/%2" ).arg( wsLabel, fileLodl );
 	const QString relUnderFo4cs = QStringLiteral( "FO4CSLOD/%1/%2" ).arg( wsLabel, fileLodl );
 
 	auto tryFile = []( const QString & path ) -> QString {
@@ -165,12 +166,15 @@ QString findMatchingLodl( const QString & dataRoot, const QString & lodhDir, con
 	auto tryRoot = [&]( const QString & root ) -> QString {
 		if ( root.isEmpty() )
 			return QString();
+		if ( const QString hit = tryFile( QDir( root ).filePath( relUnderFs ) ); !hit.isEmpty() )
+			return hit;
 		return tryFile( QDir( root ).filePath( relUnderFo4cs ) );
 	};
 
-	// (a) dataRoot/FO4CSLOD/<wsLabel>/<wsLabel>.lodl
+	// (a) dataRoot/FSLOD/<wsLabel>/<wsLabel>.lodl (and legacy FO4CSLOD fallback)
 	// (b) <lodhDir>/../<wsLabel>.lodl and <lodhDir>/<wsLabel>.lodl
-	const QString directCandidates[3] = {
+	const QString directCandidates[4] = {
+		QDir( dataRoot ).filePath( relUnderFs ),
 		QDir( dataRoot ).filePath( relUnderFo4cs ),
 		QDir( lodhDir ).filePath( QStringLiteral( "../%1" ).arg( fileLodl ) ),
 		QDir( lodhDir ).filePath( fileLodl ),

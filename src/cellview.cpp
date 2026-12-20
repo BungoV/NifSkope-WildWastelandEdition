@@ -1816,17 +1816,22 @@ static QString cellLodWs( const QString & ws, const EsmWorld * w )
  * every mod of the Mod Organizer mods folder the panel uses. `searched` names where it looked. */
 static QString cellFarLodl( const QString & ws, const QString & dataRoot, QStringList & searched )
 {
-	const QString rel = QStringLiteral( "FO4CSLOD/%1/%1.lodl" ).arg( ws );
+	const QString rel = QStringLiteral( "FSLOD/%1/%1.lodl" ).arg( ws );
+	const QString relLegacy = QStringLiteral( "FO4CSLOD/%1/%1.lodl" ).arg( ws );
 	auto hit = [&]( const QString & root, const QString & r ) {
 		searched << root;
 		const QString p = QDir( root ).filePath( r );
 		return QFileInfo( p ).isFile() ? QDir::cleanPath( p ) : QString();
 	};
+	auto hitAny = [&]( const QString & root ) {
+		const QString p = hit( root, rel );
+		return !p.isEmpty() ? p : hit( root, relLegacy );
+	};
 	const QString env = wwEnvStr( "WW_CELL_FAR_LOD" );
 	if ( !env.isEmpty() ) {
 		if ( QFileInfo( env ).isFile() )
 			return QDir::cleanPath( env );
-		for ( const QString & r : { QStringLiteral( "%1.lodl" ).arg( ws ), rel } ) {
+		for ( const QString & r : { QStringLiteral( "%1.lodl" ).arg( ws ), rel, relLegacy } ) {
 			const QString p = hit( env, r );
 			if ( !p.isEmpty() )
 				return p;
@@ -1836,7 +1841,7 @@ static QString cellFarLodl( const QString & ws, const QString & dataRoot, QStrin
 	QStringList roots { dataRoot };
 	roots << lodgenResources() << cfg.value( QStringLiteral( "LodGeneration/output" ) ).toString();
 	for ( const QString & r : roots ) {
-		const QString p = r.isEmpty() ? QString() : hit( r, rel );
+		const QString p = r.isEmpty() ? QString() : hitAny( r );
 		if ( !p.isEmpty() )
 			return p;
 	}
@@ -1846,11 +1851,14 @@ static QString cellFarLodl( const QString & ws, const QString & dataRoot, QStrin
 	QStringList names = QDir( mods ).entryList( QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name );
 	if ( names.removeAll( QStringLiteral( "FO4CSLOD" ) ) )
 		names.prepend( QStringLiteral( "FO4CSLOD" ) );
+	if ( names.removeAll( QStringLiteral( "FSLOD" ) ) )
+		names.prepend( QStringLiteral( "FSLOD" ) );
 	for ( const QString & m : names ) {
-		const QString p = QFileInfo( QDir( mods ).filePath( m + QLatin1Char( '/' ) + rel ) ).isFile()
-			? QDir::cleanPath( QDir( mods ).filePath( m + QLatin1Char( '/' ) + rel ) ) : QString();
-		if ( !p.isEmpty() )
-			return p;
+		for ( const QString & r : { rel, relLegacy } ) {
+			const QString cand = QDir( mods ).filePath( m + QLatin1Char( '/' ) + r );
+			if ( QFileInfo( cand ).isFile() )
+				return QDir::cleanPath( cand );
+		}
 	}
 	searched << mods + QStringLiteral( "/*" );
 	return QString();
@@ -1875,7 +1883,7 @@ static QString cellBakeFarSoup( const CellSceneSpec & spec, const QString & data
 	const QString lodWs = cellLodWs( spec.world, world );	// lane LANDSPEC5: a "Use LOD Data" child bakes its parent's
 	const QString lodl = cellFarLodl( lodWs, dataRoot, searched );
 	if ( lodl.isEmpty() ) {
-		const QString why = QStringLiteral( "far soup: NONE -- no FO4CSLOD/%1/%1.lodl in %2" )
+		const QString why = QStringLiteral( "far soup: NONE -- no FSLOD/%1/%1.lodl in %2" )
 			.arg( lodWs, searched.join( QLatin1String( "; " ) ) );
 		qWarning() << qPrintable( why );
 		return why;

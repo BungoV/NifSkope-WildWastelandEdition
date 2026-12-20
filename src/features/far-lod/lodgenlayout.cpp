@@ -7,11 +7,11 @@
 
 // THE FOLDER NAME EXISTS ONCE, HERE. Everything else in this file is composed from it, and every writer in the
 // generator composes its directory from one of the four functions below.
-static const char * const FO4CSLOD = "FO4CSLOD";
+static const char * const FSLOD_FOLDER = "FSLOD";
 
 QString lodgenFo4csFolderName()
 {
-	return QString::fromLatin1( FO4CSLOD );
+	return QString::fromLatin1( FSLOD_FOLDER );
 }
 
 QString lodgenFo4csRoot( const QString & modFolder )
@@ -114,7 +114,7 @@ QString lodgenLayoutCensusRoot()
 QString lodgenLayoutCensusLine()
 {
 	if ( g_layoutUnder == 0 && g_layoutOutside == 0 )
-		return QStringLiteral( "layout n/a (no FO4CS-target file written)" );
+		return QStringLiteral( "layout n/a (no FSLOD-target file written)" );
 	QString s = QStringLiteral( "layout %1, %2 file(s), %3 outside" )
 		.arg( g_layoutRoot.isEmpty() ? QStringLiteral( "(none)" ) : g_layoutRoot )
 		.arg( g_layoutUnder ).arg( g_layoutOutside );

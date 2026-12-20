@@ -284,7 +284,7 @@ int farlod1TypeFor( bool oursFound, QString * why )
 		*why = QStringLiteral( "setting" );
 		return pinned;
 	}
-	*why = oursFound ? QStringLiteral( "auto, our files found" ) : QStringLiteral( "auto, no FO4CSLOD files" );
+	*why = oursFound ? QStringLiteral( "auto, our files found" ) : QStringLiteral( "auto, no FSLOD files" );
 	return oursFound ? WwFarLodFo4cs : WwFarLodVanilla;
 }
 
@@ -518,7 +518,7 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 	const bool ours = type == WwFarLodFo4cs && !lodlPath.isEmpty();
 	const QString typeName = type == WwFarLodVanilla ? QStringLiteral( "vanilla" ) : QStringLiteral( "fo4cs" );
 	say( QStringLiteral( "far lod: source type %1 (%2): %3" ).arg( typeName ).arg( typeWhy )
-		.arg( lodlPath.isEmpty() ? QStringLiteral( "no FO4CSLOD/%1/%1.lodl found, the game's LOD everywhere" ).arg( ws )
+		.arg( lodlPath.isEmpty() ? QStringLiteral( "no FSLOD/%1/%1.lodl found, the game's LOD everywhere" ).arg( ws )
 			: ours ? QStringLiteral( "ours from %1, the game's where we have no chunk" ).arg( QDir::toNativeSeparators( lodlPath ) )
 				: QStringLiteral( "our files found and NOT used" ) ) );
 	if ( !nif || !iRoot.isValid() ) {

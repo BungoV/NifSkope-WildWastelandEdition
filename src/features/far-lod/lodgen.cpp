@@ -3132,10 +3132,12 @@ namespace
 bool lodgenWriteDds( const QString & path, int w, int h,
 	const std::vector<quint32> & bgra, bool bc3 = false, int maxMips = 0,
 	bool bc1Alpha = false, quint32 stamp0 = 0, quint32 stamp1 = 0,
-	bool mipsToOne = false, bool bc7 = false );
-// the card mask `_rvaos` (RGBA8) helpers, defined beside lodgenWriteDdsArray below
-static bool lodgenWriteDdsArrayRgba8( const QString & path, int w, int h,
-	const std::vector<std::vector<quint32>> & layers, int maxMips );
+	bool mipsToOne = false, bool bc7 = false, const int * bc7Weights = nullptr );
+bool lodgenWriteDdsArray( const QString & path, int w, int h,
+	const std::vector<std::vector<quint32>> & layers, bool bc3, int maxMips = 0, bool bc7 = false,
+	const std::vector<int> * covRefs = nullptr, int * covLevels = nullptr,
+	const int * bc7Weights = nullptr );
+static const int kCardBalancedBc7Weights[4] = { 1, 1, 1, 1 };
 static void lodgenCardMaskToRvaos( std::vector<quint32> & px, bool pbr );
 
 /*! The ONE specular (legacy) or metallic (pbr) value of a card layer: the mask's G, the mean over
@@ -3835,9 +3837,10 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					if ( QFile::exists( path ) )
 						continue;
 					if ( s.suffix == maskSfx ) {
-						// layout v3: per-family mask (_rmaos / _gsaos) RGBA8, A = sky visibility
+						// Wave 311: card mask (_rvaos / _rmaos / _gsaos) uses balanced BC7 {1,1,1,1} (4x smaller than RGBA8)
 						std::vector<quint32> rv = pixels( *s.img );
-						ok = lodgenWriteDdsArrayRgba8( path, aw, ah, std::vector<std::vector<quint32>>{ rv }, auxMips ) && ok;
+						ok = lodgenWriteDdsArray( path, aw, ah, std::vector<std::vector<quint32>>{ rv }, true, auxMips,
+								true, nullptr, nullptr, kCardBalancedBc7Weights ) && ok;
 					} else {
 						ok = lodgenWriteDds( path, aw, ah, pixels( *s.img ), true, auxMips,
 								false, 0, 0, false, s.bc7 ) && ok;
@@ -3849,11 +3852,11 @@ const LodgenCard & lodgenCard( const QString & dir, quint32 formID,
 					const QImage emiA = down( emi );
 					ok = lodgenWriteDds( base + emSfx, aw, ah, pixels( emiA ), false, auxMips ) && ok;
 				}
-				// the specular sheet is BC7 with its alpha (the weight), the `_n` sheet's codec
+				// the specular sheet is BC7 with balanced {1,1,1,1} weights (RGB specular + A weight)
 				if ( !spc.isNull() && !QFile::exists( base + QStringLiteral( "_s.DDS" ) ) ) {
 					const QImage spcA = down( spc );
 					ok = lodgenWriteDds( base + QStringLiteral( "_s.DDS" ), aw, ah, pixels( spcA ), true, auxMips,
-							false, 0, 0, false, true ) && ok;
+							false, 0, 0, false, true, kCardBalancedBc7Weights ) && ok;
 				}
 				if ( !sssImg.isNull() && !QFile::exists( base + QStringLiteral( "_sss.DDS" ) ) ) {
 					const QImage sssA = down( sssImg );
@@ -6602,7 +6605,8 @@ void lodgenEncodeBC1Block( const quint32 * img, int w, int h, int bx, int by,
 static const int kCardNormalBc7Weights[4] = { 1, 1, 32, 1 };
 
 //! One BC7 block of a 0xAARRGGBB image, edge texels clamped as BC1/BC3 do.
-static void lodgenEncodeBC7Block( const quint32 * px, int w, int h, int bx, int by, quint8 * out )
+static void lodgenEncodeBC7Block( const quint32 * px, int w, int h, int bx, int by, quint8 * out,
+	const int * bc7Weights = nullptr )
 {
 	uint8_t rgba[16][4];
 	for ( int i = 0; i < 16; i++ ) {
@@ -6614,14 +6618,14 @@ static void lodgenEncodeBC7Block( const quint32 * px, int w, int h, int bx, int 
 		rgba[i][2] = uint8_t( p );
 		rgba[i][3] = uint8_t( p >> 24 );
 	}
-	LodgenBc7::encodeBlock( rgba, kCardNormalBc7Weights, out );
+	LodgenBc7::encodeBlock( rgba, bc7Weights ? bc7Weights : kCardNormalBc7Weights, out );
 }
 
 } // namespace
 
 bool lodgenWriteDds( const QString & path, int w, int h,
 	const std::vector<quint32> & bgra, bool bc3, int maxMips, bool bc1Alpha,
-	quint32 stamp0, quint32 stamp1, bool mipsToOne, bool bc7 )
+	quint32 stamp0, quint32 stamp1, bool mipsToOne, bool bc7, const int * bc7Weights )
 {
 	// bc7: the same mip chain with alpha kept, every block BC7 (src/features/far-lod/lodgenbc7.h, weighted for a card `_n`: see
 	// kCardNormalBc7Weights), behind a DX10 header with DXGI 98 and an array size of 1.
@@ -6702,7 +6706,8 @@ bool lodgenWriteDds( const QString & path, int w, int h,
 		const int bw = ( mw + 3 ) / 4, bh = ( mh + 3 ) / 4;
 		std::vector<quint8> block( size_t( bw ) * bh * blockBytes );
 		// BC7 on the GPU when it is on (no worse on the CPU's error measure, not its bytes; src/features/far-lod/lodgengpu.h), else the loop below
-		if ( bc7 && lodgenGpuEncodeBc7( mip.data(), mw, mh, kCardNormalBc7Weights, block.data() ) ) {
+		const int * wt = bc7Weights ? bc7Weights : kCardNormalBc7Weights;
+		if ( bc7 && lodgenGpuEncodeBc7( mip.data(), mw, mh, wt, block.data() ) ) {
 			f.write( reinterpret_cast<const char *>( block.data() ), qint64( block.size() ) );
 			continue;
 		}
@@ -6712,7 +6717,7 @@ bool lodgenWriteDds( const QString & path, int w, int h,
 			for ( int bx = 0; bx < bw; bx++ ) {
 				quint8 * out = block.data() + ( size_t( by ) * bw + bx ) * blockBytes;
 				if ( bc7 ) {
-					lodgenEncodeBC7Block( mip.data(), mw, mh, bx, by, out );
+					lodgenEncodeBC7Block( mip.data(), mw, mh, bx, by, out, wt );
 					continue;
 				}
 				if ( bc3 ) {
@@ -6854,7 +6859,8 @@ namespace
 //! One layer of a DX10 texture array: the full mip chain, BC1 or BC3, appended to `out`.
 //! `covRef` 0..254 (BC3 only): WwAlphaCov::preserve over the chain at that ref; -1 = off, the bytes unchanged.
 static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int h, bool bc3,
-	std::vector<quint8> & out, int maxMips = 0, bool bc7 = false, int covRef = -1, int * covLevels = nullptr )
+	std::vector<quint8> & out, int maxMips = 0, bool bc7 = false, int covRef = -1, int * covLevels = nullptr,
+	const int * bc7Weights = nullptr )
 {
 	if ( bc7 )
 		bc3 = true;   // alpha rides the mip chain; blocks are 16 bytes
@@ -6896,7 +6902,8 @@ static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int
 		levelAt.push_back( at );
 		out.resize( at + size_t( bw ) * bh * blockBytes );
 		// BC7 on the GPU when it is on (no worse on the CPU's error measure, not its bytes; src/features/far-lod/lodgengpu.h), else the loop below
-		const bool onGpu = bc7 && lodgenGpuEncodeBc7( mip.data(), mw, mh, kCardNormalBc7Weights, out.data() + at );
+		const int * wt = bc7Weights ? bc7Weights : kCardNormalBc7Weights;
+		const bool onGpu = bc7 && lodgenGpuEncodeBc7( mip.data(), mw, mh, wt, out.data() + at );
 		// BLOCK ROWS IN PARALLEL: disjoint writes into `out`, `mip` read-only.
 		LodgenBcTimer bcTimer;
 		if ( !onGpu )
@@ -6904,7 +6911,7 @@ static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int
 			for ( int bx = 0; bx < bw; bx++ ) {
 				quint8 * o = out.data() + at + ( size_t( by ) * bw + bx ) * blockBytes;
 				if ( bc7 ) {
-					lodgenEncodeBC7Block( mip.data(), mw, mh, bx, by, o );
+					lodgenEncodeBC7Block( mip.data(), mw, mh, bx, by, o, wt );
 					continue;
 				}
 				if ( bc3 ) {
@@ -6960,8 +6967,8 @@ static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int
  *  layer after layer, behind a DDS header whose fourCC is DX10 and whose
  *  extension header carries the DXGI format and the array size. */
 bool lodgenWriteDdsArray( const QString & path, int w, int h,
-	const std::vector<std::vector<quint32>> & layers, bool bc3, int maxMips = 0, bool bc7 = false,
-	const std::vector<int> * covRefs = nullptr, int * covLevels = nullptr )
+	const std::vector<std::vector<quint32>> & layers, bool bc3, int maxMips, bool bc7,
+	const std::vector<int> * covRefs, int * covLevels, const int * bc7Weights )
 {
 	if ( bc7 )
 		bc3 = true;
@@ -6974,7 +6981,7 @@ bool lodgenWriteDdsArray( const QString & path, int w, int h,
 	int mips = 0;
 	for ( size_t li = 0; li < layers.size(); li++ )
 		mips = lodgenEncodeArrayLayer( layers[li], w, h, bc3, data, maxMips, bc7,
-			( covRefs && li < covRefs->size() ) ? ( *covRefs )[li] : -1, covLevels );
+			( covRefs && li < covRefs->size() ) ? ( *covRefs )[li] : -1, covLevels, bc7Weights );
 	const quint32 blockBytes = bc3 ? 16 : 8;
 	quint32 hdr[32] = { 0 };
 	hdr[0] = 0x20534444;            // 'DDS '
@@ -6990,75 +6997,6 @@ bool lodgenWriteDdsArray( const QString & path, int w, int h,
 	hdr[27] = 0x401008;             // caps: complex|texture|mipmap
 	// dxgiFormat, resourceDimension (3 = 2D), miscFlag, arraySize, miscFlags2
 	const quint32 dx10[5] = { bc7 ? 98U : bc3 ? 77U : 71U, 3U, 0U, quint32( layers.size() ), 0U };
-	f.write( reinterpret_cast<const char *>( hdr ), 128 );
-	f.write( reinterpret_cast<const char *>( dx10 ), 20 );
-	return f.write( reinterpret_cast<const char *>( data.data() ), qint64( data.size() ) ) == qint64( data.size() );
-}
-
-/*! The card mask array `_rvaos`: DX10, DXGI 28 (R8G8B8A8_UNORM, linear), uncompressed, every
- *  layer with its full mip chain (box filter, round to nearest, as the block writers' chain).
- *  Texels are written R, G, B, A (the input words are BGRA, as everywhere in this file). A block
- *  codec cannot hold four independent channels on a sheet with a subsurface mask (BC7 measured
- *  max error 167), so the sheet stays exact (SKYVIS1127C). */
-static bool lodgenWriteDdsArrayRgba8( const QString & path, int w, int h,
-	const std::vector<std::vector<quint32>> & layers, int maxMips )
-{
-	if ( layers.empty() )
-		return false;
-	QFile f( path );
-	if ( !f.open( QIODevice::WriteOnly ) )
-		return false;
-	std::vector<quint8> data;
-	int mips = 0;
-	for ( const std::vector<quint32> & layer : layers ) {
-		std::vector<std::vector<quint32>> chain;
-		chain.push_back( layer );
-		int mw = w, mh = h;
-		while ( mw > 4 && mh > 4 && ( maxMips <= 0 || int( chain.size() ) < maxMips ) ) {
-			const std::vector<quint32> & prev = chain.back();
-			const int nw = mw / 2, nh = mh / 2;
-			std::vector<quint32> next( size_t( nw ) * nh );
-			for ( int y = 0; y < nh; y++ )
-				for ( int x = 0; x < nw; x++ ) {
-					quint32 acc[4] = { 0, 0, 0, 0 };
-					for ( int sy = 0; sy < 2; sy++ )
-						for ( int sx = 0; sx < 2; sx++ ) {
-							const quint32 p = prev[size_t( y * 2 + sy ) * mw + ( x * 2 + sx )];
-							acc[0] += ( p >> 16 ) & 0xFF;
-							acc[1] += ( p >> 8 ) & 0xFF;
-							acc[2] += p & 0xFF;
-							acc[3] += ( p >> 24 ) & 0xFF;
-						}
-					next[size_t( y ) * nw + x] = ( ( ( acc[3] + 2 ) >> 2 ) << 24 )
-						| ( ( ( acc[0] + 2 ) >> 2 ) << 16 ) | ( ( ( acc[1] + 2 ) >> 2 ) << 8 )
-						| ( ( acc[2] + 2 ) >> 2 );
-				}
-			chain.push_back( std::move( next ) );
-			mw = nw;
-			mh = nh;
-		}
-		mips = int( chain.size() );
-		for ( const std::vector<quint32> & mip : chain )
-			for ( quint32 p : mip ) {
-				data.push_back( quint8( p >> 16 ) );
-				data.push_back( quint8( p >> 8 ) );
-				data.push_back( quint8( p ) );
-				data.push_back( quint8( p >> 24 ) );
-			}
-	}
-	quint32 hdr[32] = { 0 };
-	hdr[0] = 0x20534444;            // 'DDS '
-	hdr[1] = 124;
-	hdr[2] = 0x0002100F;            // caps|height|width|pitch|pf|mipcount
-	hdr[3] = quint32( h );
-	hdr[4] = quint32( w );
-	hdr[5] = quint32( w ) * 4;      // pitch of mip 0
-	hdr[7] = quint32( mips );
-	hdr[19] = 32;
-	hdr[20] = 0x4;                  // fourCC
-	hdr[21] = 0x30315844U;          // 'DX10'
-	hdr[27] = 0x401008;             // caps: complex|texture|mipmap
-	const quint32 dx10[5] = { 28U, 3U, 0U, quint32( layers.size() ), 0U };
 	f.write( reinterpret_cast<const char *>( hdr ), 128 );
 	f.write( reinterpret_cast<const char *>( dx10 ), 20 );
 	return f.write( reinterpret_cast<const char *>( data.data() ), qint64( data.size() ) ) == qint64( data.size() );
@@ -22428,9 +22366,9 @@ bool lodgenBuildCardArrays( const QStringList & btoPaths, const QString & cardDi
 					continue;
 				const int sw = s.aux ? c->aw : c->w, sh = s.aux ? c->ah : c->h;
 				const int sm = s.aux ? c->auxMips : c->mips;
-				// the mask is RGBA8 (_rmaos / _gsaos), the other two stay block-coded
+				// Wave 311: card mask (_rvaos / _rmaos / _gsaos) uses balanced BC7 {1,1,1,1} (4x smaller than RGBA8)
 				const bool wrote = s.isMask
-					? lodgenWriteDdsArrayRgba8( fileBase + s.suffix, sw, sh, *s.px, sm )
+					? lodgenWriteDdsArray( fileBase + s.suffix, sw, sh, *s.px, true, sm, true, nullptr, nullptr, kCardBalancedBc7Weights )
 					: lodgenWriteDdsArray( fileBase + s.suffix, sw, sh, *s.px, s.bc3, sm, false );
 				if ( !wrote )
 					return fail( QString( "could not write %1" ).arg( fileBase + s.suffix ) );
