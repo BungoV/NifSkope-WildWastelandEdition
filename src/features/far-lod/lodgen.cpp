@@ -12417,6 +12417,12 @@ private:
 		std::iota( order.begin(), order.end(), 0 );
 		std::stable_sort( order.begin(), order.end(), [&keyOf]( int a, int b ) { return keyOf[size_t( a )] < keyOf[size_t( b )]; } );
 		const int keysPerBatch = red ? INT_MAX : 256;
+		// Wave 315: Build the road grid and load flat override rules ONCE per worldspace instead of per 256-key batch.
+		flatDataRoot = dataRoot;
+		flatRules.clear();
+		flatProblems.clear();
+		lodgenFlatLoadOverrides( flatFile, flatRules, &flatFileResolved, &flatProblems );
+		buildRoadGrid();
 		int oi = 0;
 		do {
 			int keys = 0;
@@ -12592,15 +12598,39 @@ private:
 
 	void evaluateFlatBatch( const EsmWorld & world, const QString & dataRoot )
 	{
-		flatDataRoot = dataRoot;
-		flatRules.clear();
-		flatProblems.clear();
-		lodgenFlatLoadOverrides( flatFile, flatRules, &flatFileResolved, &flatProblems );
-		buildRoadGrid();
-		/* in blocks of candidates -- the models load in turn (the loads contend, BAKESPEED1),
-		 * the measurements run on all cores, and the records and shapes are made in candidate order as before.
+		/* in blocks of candidates -- preload unique (model, mswp) NIFs for the batch in parallel (up to 8 threads,
+		 * matching the object height-field loader), then measure on all cores and emit records/shapes in candidate order.
 		 * WW_LODGEN_BAKESPEED_RED=1: one candidate at a time, all three steps, as before BAKESPEED3. */
 		const bool red = lodgenBakeSpeedRed();
+		if ( !red && !flatCands.isEmpty() ) {
+			struct UniqueModel {
+				QString key;
+				QString model;
+				const LodgenMaterialSubst * sw = nullptr;
+			};
+			QSet<QString> queued;
+			std::vector<UniqueModel> toLoad;
+			for ( const LodgenFlatCand & c : flatCands ) {
+				const QString & mdl = world.lodBase( c.base ).model;
+				const LodgenMaterialSubst * sw = swapFor( world, c.mswp );
+				const QString k = lodgenLoadModelKey( mdl, sw );
+				if ( modelCache.contains( k ) || queued.contains( k ) )
+					continue;
+				queued.insert( k );
+				toLoad.push_back( { k, mdl, sw } );
+			}
+			if ( toLoad.size() >= 8 ) {
+				lodgenWarmSharedIndices();
+				std::vector<QVector<LodSrcShape>> loaded( toLoad.size() );
+				lodgenParallelFor( int( toLoad.size() ), [&]( int i ) {
+					NifItemThreadCache ownItems;
+					QHash<QString, QVector<LodSrcShape>> once;
+					loaded[size_t( i )] = lodgenLoadModel( dataRoot, toLoad[size_t( i )].model, once, toLoad[size_t( i )].sw );
+				}, 8 );
+				for ( size_t i = 0; i < toLoad.size(); i++ )
+					modelCache.insert( toLoad[i].key, std::move( loaded[i] ) );
+			}
+		}
 		const int block = red ? 1 : 4096;
 		QElapsedTimer tm;
 		for ( int b0 = 0; b0 < flatCands.size(); b0 += block ) {

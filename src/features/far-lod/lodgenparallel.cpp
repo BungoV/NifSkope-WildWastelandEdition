@@ -169,11 +169,11 @@ int lodgenChunkThreadCount()
 {
 	int n = g_chunkThreads;
 	if ( !g_chunkThreadsAsked && !lodgenBakeSpeedRed() ) {
-		/* eight by default (a worker measured ~0.5 GB in the chunk pass; the workers' inner
-		 * loops share the pool), never past what free memory holds; red keeps the old one */
+		/* Wave 315: auto-scale default chunk workers to all hardware threads bounded by free RAM cap. */
+		const int cores = qMax( 1, QThread::idealThreadCount() );
 		const int cap = lodgenChunkThreadMemoryCap( g_chunkTexBudgetBytes );
-		g_chunkBoundBy = ( cap < 8 ) ? QStringLiteral( "memory" ) : QStringLiteral( "default" );
-		return qMax( 1, qMin( 8, cap ) );
+		g_chunkBoundBy = ( cap < cores ) ? QStringLiteral( "memory" ) : QStringLiteral( "cores" );
+		return qMax( 1, qMin( cores, cap ) );
 	}
 	if ( n > 0 ) {
 		g_chunkBoundBy = g_chunkThreadsAsked ? QStringLiteral( "asked" )

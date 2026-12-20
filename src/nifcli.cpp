@@ -4257,7 +4257,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		if ( vtEstimate )
 			return 0;
 		LodgenVtOptions vo = vtOpts;
-		if ( vtBtr != 0 && !texDir.isEmpty() ) {
+		const bool wantVtBtr = ( vtBtr > 0 ) || ( vtBtr < 0 && nativeDir.isEmpty() );
+		if ( wantVtBtr && !texDir.isEmpty() ) {
 			QDir().mkpath( texDir );
 			vo.btrTexDir = texDir;
 			vo.btrDims = QVector<int>{ 4, 8, 16, 32 };
@@ -4424,7 +4425,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		/* The sheets-from-the-pyramid decision is made HERE, before the pyramid
 		 * runs, because the identity word below reads it; the pyramid itself now
 		 * runs after the incremental diff (lane INCR2), which may skip it. */
-		const bool texFromVt = !vtDir.isEmpty() && vtBtr != 0 && !texDir.isEmpty();
+		const bool wantVtBtr = ( vtBtr > 0 ) || ( vtBtr < 0 && nativeDir.isEmpty() );
+		const bool texFromVt = !vtDir.isEmpty() && wantVtBtr && !texDir.isEmpty();
 		if ( !vtDir.isEmpty() || vtEstimate ) {
 			if ( !cmdLodgenVtEstimate( world, vtOpts, !texDir.isEmpty() ) )
 				return 1;
@@ -4495,7 +4497,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		pass.worldEdid = world.worldspaceEdid();
 		pass.wantBtr = true;
 		pass.wantBto = true;
-		pass.wantTex = !texDir.isEmpty() && !texFromVt;
+		pass.wantTex = !texDir.isEmpty() && !texFromVt && ( vtBtr > 0 || nativeDir.isEmpty() );
 		pass.terrain = opts;
 		pass.cover = coverOpts;
 		pass.texDataRoot = dataRoot.isEmpty()
@@ -4694,7 +4696,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			vo.haveRegion = true;
 			for ( int r = 0; r < 4; r++ )
 				vo.region[r] = region[r];
-			if ( vtBtr != 0 && !texDir.isEmpty() ) {
+			if ( wantVtBtr && !texDir.isEmpty() ) {
 				QDir().mkpath( texDir );
 				vo.btrTexDir = texDir;
 				vo.btrDims = QVector<int>{ 4, 8, 16, 32 };
@@ -10033,6 +10035,13 @@ int nifskopeCliMain( const QStringList & args )
 		if ( posArgs.size() < 4 ) {
 			err() << "usage: envprobe-bake <world.lodl> <world.lodo> <world.lodi> <out.lodprb>" << Qt::endl; err().flush(); return 2;
 		}
+		if ( posArgs[3].endsWith( QLatin1String( ".lodi" ), Qt::CaseInsensitive )
+			|| posArgs[3].endsWith( QLatin1String( ".lodo" ), Qt::CaseInsensitive )
+			|| posArgs[3].endsWith( QLatin1String( ".lodl" ), Qt::CaseInsensitive ) ) {
+			err() << "refused: envprobe-bake output path '" << posArgs[3]
+				  << "' looks like a primary .lodl/.lodo/.lodi input (usage: envprobe-bake <world.lodl> <world.lodo> <world.lodi> <out.lodprb>)" << Qt::endl;
+			err().flush(); return 2;
+		}
 		QElapsedTimer t; t.start();
 		LodoHeader oh{}; LodoLibrary lib; QString e;
 		LodiHeader ih{}; LodiTable lodi;
@@ -10179,6 +10188,13 @@ int nifskopeCliMain( const QStringList & args )
 		if ( posArgs.size() < 4 ) {
 			err() << "usage: sdf-bake <world.lodl> <world.lodo> <world.lodi> <out.lodsdf>" << Qt::endl; err().flush(); return 2;
 		}
+		if ( posArgs[3].endsWith( QLatin1String( ".lodi" ), Qt::CaseInsensitive )
+			|| posArgs[3].endsWith( QLatin1String( ".lodo" ), Qt::CaseInsensitive )
+			|| posArgs[3].endsWith( QLatin1String( ".lodl" ), Qt::CaseInsensitive ) ) {
+			err() << "refused: sdf-bake output path '" << posArgs[3]
+				  << "' looks like a primary .lodl/.lodo/.lodi input (usage: sdf-bake <world.lodl> <world.lodo> <world.lodi> <out.lodsdf>)" << Qt::endl;
+			err().flush(); return 2;
+		}
 		QElapsedTimer t; t.start();
 		LodoHeader oh{}; LodoLibrary lib; QString e;
 		LodiHeader ih{}; LodiTable lodi;
@@ -10205,6 +10221,13 @@ int nifskopeCliMain( const QStringList & args )
 			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
 		if ( posArgs.size() < 4 ) {
 			err() << "usage: dep-manifest <world.lodl> <world.lodo> <world.lodi> <out.loddep>" << Qt::endl; err().flush(); return 2;
+		}
+		if ( posArgs[3].endsWith( QLatin1String( ".lodi" ), Qt::CaseInsensitive )
+			|| posArgs[3].endsWith( QLatin1String( ".lodo" ), Qt::CaseInsensitive )
+			|| posArgs[3].endsWith( QLatin1String( ".lodl" ), Qt::CaseInsensitive ) ) {
+			err() << "refused: dep-manifest output path '" << posArgs[3]
+				  << "' looks like a primary .lodl/.lodo/.lodi input (usage: dep-manifest <world.lodl> <world.lodo> <world.lodi> <out.loddep>)" << Qt::endl;
+			err().flush(); return 2;
 		}
 		QElapsedTimer t; t.start();
 		LodoHeader oh{}; LodoLibrary lib; QString e;
