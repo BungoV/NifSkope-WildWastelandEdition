@@ -2315,6 +2315,50 @@ into this plan.
    Drive LOD switch distances from measured screen-space geometric/visual error
    instead of pure heuristics, and auto-generate silhouette-preserving proxy
    meshes for modded statics that ship without authored `_LOD.nif` meshes.
+   **Measured 2026-12-20 (lane FOLD1), before any code.** The writer half already exists,
+   UNCOMMITTED, in another lane's dirty hunks: "Wave 101", `.lodo` v9, last touched
+   2026-12-14. It adds a per-base `LodoBaseError { float err[3] }` table (LOD4/8/16,
+   world units) at header 0xE8, filled in `nativeemit.cpp`. The fill takes the largest
+   cluster-ladder `geometricError` of the slot's mesh, and when there is none falls back to
+   `max(kProxyMin[k], boundRadius * kProxyFrac[k])` with fractions 0.015 / 0.045 / 0.120.
+   In the DEFAULT bake there is no ladder, so **all 15,213 stored errors are that radius
+   law** (5,071 base rows × 3; `notes/autorun1219/fold/baseerr.py`). In
+   `--library near --native-ladder`, 27 % of LOD4 rows are "measured", but by the ladder's
+   own maximum, not by that slot mesh against the full model.
+
+   The check: two bakes of one region (-20 24 -13 31, dim 4, same exe), one with
+   `--library near` (each base's full near model) and one default (its authored MNAM LOD
+   meshes). For every base in both, each slot mesh was compared against the full model by
+   a symmetric surface-sample nearest-neighbour p99. Sample spacing is the half-diagonal
+   over 120, and a row counts as resolved when its deviation is above twice the spacing.
+   The script is `notes/autorun1219/fold/lodderr.py`, 429 s for 2970 bases, with 74 skipped
+   because their LOD mesh sits more than a quarter radius off the full model's centre.
+
+   | slot | rows (resolved) | measured p99 deviation p10 / p50 / p90 | stored ÷ measured p10 / p50 / p90 | within ×2 | understated ×2+ |
+   |---|---|---|---|---|---|
+   | LOD4 | 2873 (2494) | 12.1 / 31.7 / 125.5 u | 0.06 / **0.18** / 0.49 | 9.1 % | **90.8 %** |
+   | LOD8 | 2558 (2201) | 13.4 / 32.0 / 135.3 u | 0.19 / 0.51 / 1.35 | 48.9 % | 47.5 % |
+   | LOD16 | 302 (219) | 19.5 / 58.0 / 239.8 u | 0.37 / 1.67 / 5.48 | 39.3 % | 16.4 % |
+
+   The radius law assumes LOD4 is finer than LOD8. The authored data says otherwise: in
+   4063 of 5071 base rows the LOD4 and LOD8 slots name ONE mesh, so their true errors are
+   EQUAL. The law then understates LOD4 about 5.5× at the median, and a pixel-error switch
+   fed by it brings the LOD mesh in about 5× too close. `boundRadius` is also not the
+   mesh's size: it runs 1.43× the full mesh's half-diagonal at the median, and up to 11.5×
+   (`BunExtMidTowerUp01.nif`, radius 1615 against a 141 u half-diagonal). So a law on it
+   scales with the wrong number as well.
+
+   **The repair is to write the measured deviation**: lodderr.py's method in the bake, one
+   KD-tree a base, on meshes the bake has already loaded. **NOT BUILT:** the table and its
+   fill exist only in the other lane's uncommitted hunks in `lodofile.*` and
+   `nativeemit.cpp`, and the consumer (`ImprovedLODPixelError.h`) lives in the FO4CS
+   runtime. Building on top would mean committing that lane's work. Silhouette proxies for
+   statics with no MNAM: such a base never enters the native census today (2970 of 2974
+   bases here had a loadable LOD model, and the 4 that did not were refused). The existing
+   tool for them is `--library near --native-ladder`, whose ladder refuses any level that
+   loses more than 30 % of level 0's horizon outline. A per-base fallback (MNAM where
+   authored, near model plus ladder where not) is the missing piece, and it waits on the
+   weld repair in item 5.
 5. **Fold-checked decimation & alpha-mesh error weighting
    (`MeshDecimatorFoldCheck`, `AlphaMeshError`):**
    Reject edge collapses that flip triangle normals or fold UVs, and apply a
