@@ -238,6 +238,9 @@ struct LodtOptions
 	//! Water bodies, flow and shore -- off in the struct, on in both front ends.
 	LodtWaterOptions water;
 
+	//! §10.1 #8: fill the authored -352 u false-sea rim on W/N/S while preserving East coast (opt-in, off by default).
+	bool horizonFill = false;
+
 	/*! THE LANDLESS-CELL HEIGHT FILL (lane FIX1, 2026-09-26). Empty by default,
 	 *  and then every byte is the one this writer wrote before it existed. Set,
 	 *  it is asked once per cell that has NO LAND record, for that cell's 33x33

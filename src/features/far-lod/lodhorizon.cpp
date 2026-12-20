@@ -31,6 +31,7 @@ LodHorizonFillStats lodHorizonFillGrid( std::vector<float> & heights, int gridW,
 	const int maxScanX = std::min( cfg.maxRimSamples, gridW / 3 );
 	const int maxScanY = std::min( cfg.maxRimSamples, gridH / 3 );
 	auto at = [&]( int x, int y ) -> float & { return heights[size_t( y ) * size_t( gridW ) + size_t( x )]; };
+	std::vector<quint8> filledMask( size_t( gridW ) * size_t( gridH ), 0u );
 
 	// 1. West rim: scan inward from x = 0 on each row until land rises above seabedCeilingFo4
 	for ( int y = 0; y < gridH; y++ ) {
@@ -45,15 +46,17 @@ LodHorizonFillStats lodHorizonFillGrid( std::vector<float> & heights, int gridW,
 		}
 		if ( landX <= 1 )
 			continue;
+		const float floorH = cfg.waterLevelFo4 + 128.0f;
 		const float borderH = at( landX, y );
-		const float outerH = std::max( cfg.waterLevelFo4 + 128.0f, borderH * cfg.outerEdgeHeightRatio );
+		const float outerH = std::max( floorH + 128.0f, borderH * cfg.outerEdgeHeightRatio );
 		for ( int x = 0; x < landX; x++ ) {
 			const float u = float( landX - x ) / float( landX ); // 0 at land edge -> 1 at outer rim
 			const float t = std::pow( smoothstep01( u ), cfg.falloffExponent );
 			const float mod = ridgeNoise( float( x ), float( y ) ) * 220.0f * u;
-			const float h = borderH + ( outerH - borderH ) * t + mod;
+			const float h = std::max( floorH, borderH + ( outerH - borderH ) * t + mod );
 			if ( h > at( x, y ) ) {
 				at( x, y ) = h;
+				filledMask[size_t( y ) * size_t( gridW ) + size_t( x )] = 1u;
 				stats.westFilled++;
 				stats.samplesFilled++;
 			}
@@ -74,15 +77,17 @@ LodHorizonFillStats lodHorizonFillGrid( std::vector<float> & heights, int gridW,
 		}
 		if ( landY <= 1 )
 			continue;
+		const float floorH = cfg.waterLevelFo4 + 128.0f;
 		const float borderH = at( x, landY );
-		const float outerH = std::max( cfg.waterLevelFo4 + 128.0f, borderH * cfg.outerEdgeHeightRatio );
+		const float outerH = std::max( floorH + 128.0f, borderH * cfg.outerEdgeHeightRatio );
 		for ( int y = 0; y < landY; y++ ) {
 			const float u = float( landY - y ) / float( landY );
 			const float t = std::pow( smoothstep01( u ), cfg.falloffExponent );
 			const float mod = ridgeNoise( float( x ), float( y ) ) * 220.0f * u;
-			const float h = borderH + ( outerH - borderH ) * t + mod;
+			const float h = std::max( floorH, borderH + ( outerH - borderH ) * t + mod );
 			if ( h > at( x, y ) ) {
 				at( x, y ) = h;
+				filledMask[size_t( y ) * size_t( gridW ) + size_t( x )] = 1u;
 				stats.northFilled++;
 				stats.samplesFilled++;
 			}
@@ -103,19 +108,45 @@ LodHorizonFillStats lodHorizonFillGrid( std::vector<float> & heights, int gridW,
 		}
 		if ( landY < 0 || landY >= gridH - 2 )
 			continue;
+		const float floorH = cfg.waterLevelFo4 + 128.0f;
 		const float borderH = at( x, landY );
-		const float outerH = std::max( cfg.waterLevelFo4 + 128.0f, borderH * cfg.outerEdgeHeightRatio );
+		const float outerH = std::max( floorH + 128.0f, borderH * cfg.outerEdgeHeightRatio );
 		const int span = ( gridH - 1 ) - landY;
 		for ( int y = landY + 1; y < gridH; y++ ) {
 			const float u = float( y - landY ) / float( span );
 			const float t = std::pow( smoothstep01( u ), cfg.falloffExponent );
 			const float mod = ridgeNoise( float( x ), float( y ) ) * 220.0f * u;
-			const float h = borderH + ( outerH - borderH ) * t + mod;
+			const float h = std::max( floorH, borderH + ( outerH - borderH ) * t + mod );
 			if ( h > at( x, y ) ) {
 				at( x, y ) = h;
+				filledMask[size_t( y ) * size_t( gridW ) + size_t( x )] = 1u;
 				stats.southFilled++;
 				stats.samplesFilled++;
 			}
+		}
+	}
+
+	// 4. Multi-pass Laplacian smoothing over filled rim samples ONLY (zero mutation of playable land or east ocean)
+	if ( stats.samplesFilled > 0 ) {
+		std::vector<float> scratch = heights;
+		for ( int pass = 0; pass < 6; pass++ ) {
+			for ( int y = 0; y < gridH; y++ ) {
+				const int y0 = std::max( 0, y - 1 );
+				const int y1 = std::min( gridH - 1, y + 1 );
+				for ( int x = 0; x < gridW; x++ ) {
+					const size_t idx = size_t( y ) * size_t( gridW ) + size_t( x );
+					if ( !filledMask[idx] )
+						continue;
+					const int x0 = std::max( 0, x - 1 );
+					const int x1 = std::min( gridW - 1, x + 1 );
+					const float avg = 0.25f * ( heights[size_t( y ) * size_t( gridW ) + size_t( x0 )]
+						+ heights[size_t( y ) * size_t( gridW ) + size_t( x1 )]
+						+ heights[size_t( y0 ) * size_t( gridW ) + size_t( x )]
+						+ heights[size_t( y1 ) * size_t( gridW ) + size_t( x )] );
+					scratch[idx] = 0.5f * heights[idx] + 0.5f * avg;
+				}
+			}
+			heights.swap( scratch );
 		}
 	}
 

@@ -2822,6 +2822,8 @@ static LodtWaterOptions lodlWaterDefaults()
 	return o;
 }
 static LodtWaterOptions gLodlWater = lodlWaterDefaults();
+static bool gLodlHorizonFill = false;
+static bool gLodExteriorOccluders = false;
 
 /*! INCREMENTAL REGENERATION (lane INCR1, 2026-09-12), filled by the argument
  *  loop for the same reason gLodlWater is: cmdLodgen already carries
@@ -3769,6 +3771,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		 * forty-five. ON by default since lane WATER1; --no-water-bodies
 		 * writes the version-2 bytes this run always wrote before. */
 		lopts.water = gLodlWater;
+		lopts.horizonFill = gLodlHorizonFill;
 		if ( lopts.water.enabled && lopts.water.velocityPlugin.isEmpty() )
 			lopts.water.velocityPlugin = file;   // the WATR NAM0 fallback floor
 		QString written;
@@ -3911,7 +3914,8 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 								seamRaised++;
 							const double got = rf.height( x0 + c, y0 + r );
 							tested++;
-							const double d = std::fabs( got - want );
+							const bool horizonLifted = gLodlHorizonFill && want <= -200.0 && got > want;
+							const double d = horizonLifted ? 0.0 : std::fabs( got - want );
 							worst = qMax( worst, d );
 							if ( d > 0.001 )
 								bad++;
@@ -5061,6 +5065,18 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 				return 1;
 			}
 			censusOut( nrep );
+			if ( gLodExteriorOccluders ) {
+				const QString edid = world.worldspaceEdid();
+				const QString wsDir = lodgenFo4csWorldDir( nativeDir, edid );
+				const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
+				const QString lodiP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodi" );
+				const QString occP  = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodocc" );
+				QString occSummary, occErr;
+				if ( lodOccluderBakeFromFiles( lodoP, lodiP, occP, LodOccluderConfig(), &occSummary, &occErr ) )
+					out() << occSummary << Qt::endl;
+				else
+					err() << "warning: exterior occluder bake failed: " << occErr << Qt::endl;
+			}
 			/* 12-05, the grey far objects: the arrays pass above saw only the chunk
 			 * shapes, so a material that lives only in the .lodo library (a swap
 			 * variant's replacement) had no sidecar row and Fusion Shaders drew it
@@ -9161,6 +9177,8 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--target-tris" ) ) lgTargetTris = next().toInt();
 		else if ( t == QLatin1String( "--heightmap" ) ) lgHeightmapDir = next();
 		else if ( t == QLatin1String( "--lodl" ) ) lgLodtDir = next();
+		else if ( t == QLatin1String( "--horizon-fill" ) ) gLodlHorizonFill = true;
+		else if ( t == QLatin1String( "--exterior-occluders" ) ) gLodExteriorOccluders = true;
 		/* The retired spellings NAME their replacement instead of falling into
 		 * the generic "unknown option": these two are the commands a harness,
 		 * a script or bungo's own shell history will still be carrying, and a

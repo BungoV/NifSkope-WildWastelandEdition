@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "lodtfile.h"
+#include "lodhorizon.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 #include "watermark.h"	// lane WATERFLOWBAKE1: WaterFlowGrid, the per-texel river solve
 #include "esmdata.h"
@@ -2650,9 +2651,12 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 	};
 
 	//! plane 0 heights, 1 alphas, 2 colour, 3 ground cover; full-rate sample
+	std::vector<quint16> horizonHeights;
 	auto sampleAt = [&]( int plane, int gx, int gy ) -> quint16 {
 		gx = qBound( 0, gx, gw - 1 );
 		gy = qBound( 0, gy, gh - 1 );
+		if ( plane == 0 && !horizonHeights.empty() )
+			return horizonHeights[size_t( gy ) * size_t( gw ) + size_t( gx )];
 		const CellPlanes * cp = planesFor( minX + gx / spc, minY + gy / spc );
 		if ( !cp )
 			return plane == 0 ? lodtHeightWord( src.defaultLand, quantum )
@@ -2775,6 +2779,53 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 	}
 	if ( !landCells )
 		return fail( QStringLiteral( "worldspace has no LAND records" ) );
+	if ( opts.horizonFill ) {
+		// §10.1 #8: lift authored -352 u false-sea rim on W/N/S into continuous land while preserving East coast.
+		std::vector<float> hNorthUp( size_t( gw ) * size_t( gh ), src.defaultLand );
+		for ( int gy = 0; gy < gh; gy++ ) {
+			const int ny = gh - 1 - gy;
+			for ( int gx = 0; gx < gw; gx++ ) {
+				const quint16 w = sampleAt( 0, gx, gy );
+				hNorthUp[size_t( ny ) * size_t( gw ) + size_t( gx )] = float( ( double( w ) - 32767.0 ) * double( quantum ) );
+			}
+		}
+		LodHorizonFillConfig hcfg;
+		if ( std::isfinite( src.defaultWaterHeight ) && src.defaultWaterHeight > -1e6f )
+			hcfg.waterLevelFo4 = src.defaultWaterHeight;
+		lodHorizonFillGrid( hNorthUp, gw, gh, hcfg );
+		horizonHeights.resize( size_t( gw ) * size_t( gh ) );
+		for ( int gy = 0; gy < gh; gy++ ) {
+			const int ny = gh - 1 - gy;
+			for ( int gx = 0; gx < gw; gx++ ) {
+				const float hf = hNorthUp[size_t( ny ) * size_t( gw ) + size_t( gx )];
+				horizonHeights[size_t( gy ) * size_t( gw ) + size_t( gx )] = lodtHeightWord( double( hf ), double( quantum ) );
+				const size_t cs = size_t( gy / spc ) * size_t( cellsX ) + size_t( gx / spc );
+				if ( hf < cellMinH[cs] ) cellMinH[cs] = hf;
+				if ( hf > cellMaxH[cs] ) cellMaxH[cs] = hf;
+				if ( hf < worldMin ) worldMin = hf;
+				if ( hf > worldMax ) worldMax = hf;
+			}
+		}
+		// Recompute per-cell min/max for filled rim cells and drop dry water flags
+		for ( int cy = minY; cy <= maxY; cy++ ) {
+			for ( int cx = minX; cx <= maxX; cx++ ) {
+				const size_t cs = size_t( cy - minY ) * size_t( cellsX ) + size_t( cx - minX );
+				float cLo = 3.4e38f, cHi = -3.4e38f;
+				const int bx = ( cx - minX ) * spc, by = ( cy - minY ) * spc;
+				for ( int j = 0; j < spc; j++ ) {
+					for ( int i = 0; i < spc; i++ ) {
+						const float hf = float( ( double( horizonHeights[size_t( by + j ) * size_t( gw ) + size_t( bx + i )] ) - 32767.0 ) * double( quantum ) );
+						if ( hf < cLo ) cLo = hf;
+						if ( hf > cHi ) cHi = hf;
+					}
+				}
+				cellMinH[cs] = cLo;
+				cellMaxH[cs] = cHi;
+				if ( ( cellFlags[cs] & CELL_HAS_WATER ) && cLo > cellWaterH[cs] + 16.0f )
+					cellFlags[cs] &= ~CELL_HAS_WATER;
+			}
+		}
+	}
 	tPass1 = tm.restart();
 
 	/* A coarse height grid at k samples a cell, filled cell by cell so each
