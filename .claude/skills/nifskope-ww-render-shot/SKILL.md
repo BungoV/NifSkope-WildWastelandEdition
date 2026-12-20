@@ -757,3 +757,12 @@ The cell view's default path is `vkcell_scene.inc` (log `vk pure cell ... (0 GL 
 * **The frame is the pane size** (1118x251 here), whatever `WW_RENDER_SIZE` asks for. Pick boxes per run.
 
 The determinism floor of one camera is two shipping runs against each other: identical fraction about 0.88, linear 0.998–1.001. An arm sitting on that floor is NOT WIRED until shown otherwise. The box tool is `aonear_box.py` (linear mean per box, N/A and the identical fraction). Every headless cell run there exits 0xC0000005 after writing its PNG, and has since at least 2026-12-20 05:08. Read the PNG and the log line, not the exit code.
+
+## Read every visible=1 record of the window log, not one (lane AONEAR1, 2026-12-20)
+
+`release/ww_headless_windows.log` has one line per TOP-LEVEL window: the main window, and also
+every popup, tool window, tooltip and `QMenu` the run shows. Until 55d5d3d4,
+`wwPlaceHeadlessWindow` returned early for those without setting opacity 0, so they were
+mapped OPAQUE while the main window's line read `opacity=0.00`. The check counts
+`opacity != 0.00` over every `visible=1` record, and `onprimary=1` over all records. After
+the fix: 7 visible records, 0 opaque, 0 on the primary.

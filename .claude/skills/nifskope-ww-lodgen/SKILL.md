@@ -739,3 +739,35 @@ rewritten, K threshold conflict(s)`. Gating it: skill `ww-alpha-coverage-gate` (
   Pull a source out of the stack with `--probe <relpath> --probe-out <file>`.
 * **Committing from PowerShell 5.1:** `git commit -F -` with a piped here-string does NOT work (the message
   becomes a pathspec). Write the message to a file and use `git commit -F <file>`.
+
+## Running a bake from PowerShell, and the ladder's weld (lane FOLD1 (2026-12-20))
+
+* **The exe is GUI-subsystem**: `& release/FusionSkope.exe -no-gui lodgen ... > log` returns
+  at once with nothing in the log. Use
+  `Start-Process -FilePath <exe> -ArgumentList $a -Wait -PassThru -NoNewWindow
+  -RedirectStandardOutput <log> -RedirectStandardError <err>`. Quote paths with spaces INSIDE
+  `$a`. Set `$env:WW_WINDOW_VISIBLE='0'` first.
+* **`E:/Tools/Fallout 4/DataUnpacked/Data` is GONE (2026-12-20).** A bake given it as
+  `--data-root` reports every model `not found ... (0 bytes)` and ends
+  `error: native: no base of the census loaded a LOD model; nothing to write`. Feed the vanilla
+  archives instead: `--resource "<Data>/Fallout4 - Materials.ba2" --resource "<Data>/Fallout4
+  - Meshes.ba2" --resource "<Data>/Fallout4 - MeshesExtra.ba2"`, with
+  `<Data>` = `X:/Programs/Steam/steamapps/common/Fallout 4/Data`.
+* **A ladder bake that works** (181 s, 383 MB `.lodo`, levels 0..8, 5933 meshes laddered):
+  `-no-gui lodgen "<Data>/Fallout4.esm" --worldspace 3C --terrain-region -20 24 -13 31 --dim 4
+  --road-detail 1 <the three --resource> --out-dir <d> --native <d>/Native
+  --native-mesh-report <d>/mesh_report.txt --library near --native-ladder`. Without
+  `--native-ladder` the `.lodo` holds level 0 only, so there is no decimator output to measure.
+* **The ladder's UV folds come from its WELD, not its collapses.** `lodofile.cpp` "THE WELD"
+  (~1154) merges each material by quantised position and keeps the FIRST contributor's UV,
+  normal and tangent. Measured: level 0 has 5.2 folds and 0.5 flips per 1000. Level 0
+  re-welded that way, with no collapse, has 183.5 and 44.4. Level 1 has 229.5 and 58.5. Any
+  fold or flip work on the ladder starts at the weld/emit (docs/FO4CS_IMPROVED_LOD_PLAN.md
+  §10.1 item 5). meshoptimizer 1.0 already refuses collapses that flip a normal, on every
+  call site.
+* **Offline census of a `.lodo`**: `notes/autorun1219/fold/foldcensus.py <file.lodo>
+  [--worst N] [--reweld0]` (local). It prints per-level folds, flips and UV-degenerate
+  triangles, and with `--reweld0` the known-answer control as level -1. The `.lodo` layout it
+  reads: mesh row 56 B, cluster row 16 B `<IBBH>` (vertexBase, vertexCount, triangleCount,
+  materialId), ClusterLod row 48 B with the level byte at +30, vertex 16 B.
+  `tests/features/far-lod/lodgen_native_decode.py` refuses v9.
