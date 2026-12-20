@@ -14,6 +14,7 @@ BSD License - see nifskope.h
 #include "lodgenloadorder.h"
 #include "nativeemit.h"
 #include "features/far-lod/lodmfile.h"
+#include "features/far-lod/lodoccluder.h"
 #include "gl/glproperty.h"
 #include "glview.h"
 #include "esmdata.h"
@@ -1940,6 +1941,21 @@ public:
 					"On, they are left in the mod folder as bakes before 2026-09-16 left\n"
 					"them, byte for byte. The manifest sidecar is kept either way, and the\n"
 					"stock engine target is not affected.\nCommand line: --keep-bto" ) );
+			xB( f, "LodgenHorizonFillCheck", QStringLiteral( "horizonFill" ),
+				tr( "Fill W/N/S false-sea horizon rim" ), false,
+				tr( "Lifts the authored -352 u flat seabed rim along the west, north and south\n"
+					"edges of the .lodl into smooth rolling hills while keeping the real east\n"
+					"coast untouched.\nCommand line: --horizon-fill" ) );
+			xB( f, "LodgenExteriorOccludersCheck", QStringLiteral( "exteriorOccluders" ),
+				tr( "Bake exterior occluders (.lodocc)" ), false,
+				tr( "Emits conservative per-cell opaque building occluder meshes (.lodocc v1)\n"
+					"beside .lodo/.lodi for frame-0 Reverse-Z Hi-Z pre-seeding.\n"
+					"Command line: --exterior-occluders" ) );
+			xB( f, "LodgenProxyFallbackCheck", QStringLiteral( "proxyFallback" ),
+				tr( "Proxy fallback for modded statics" ), false,
+				tr( "For modded statics that ship without authored _LOD.nif meshes, falls back\n"
+					"to their near MODL simplified through the seam-preserving ladder.\n"
+					"Command line: --proxy-fallback" ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2236,6 +2252,9 @@ public:
 			 * legacy chunk steps to the stock one; each pair is hidden under
 			 * the other target, and a hidden row reads as its default. */
 			showExtra( "keepBto", cs );
+			showExtra( "horizonFill", cs );
+			showExtra( "exteriorOccluders", cs );
+			showExtra( "proxyFallback", cs );
 			showExtra( "nativeLadder", cs );
 			showExtra( "nativeOccluders", cs );
 			showExtra( "nativeMode", cs );
@@ -3261,6 +3280,7 @@ private:
 				// file is the version-2 one this bake wrote before.
 				o.water.enabled = xb( "waterBodies" );
 				o.water.fallbackV2 = true;
+				o.horizonFill = xb( "horizonFill" );
 				o.water.bridgeGap = xi( "waterBridge" );
 				o.water.nearTexels = xi( "waterNear" );
 				o.water.bodySamples = xi( "waterBodySamples" );
@@ -3555,6 +3575,7 @@ private:
 			// The two modules of the pair, from their rows: the ladder is the several-levels-per-mesh library
 			// and the occluders are the .lodi's box table. The ladder defaults OFF, the occluders ON.
 			lodgenNativeObjectBasedOption( xi( "nativeMode" ) == 1 );
+			lodgenNativeProxyFallback( xb( "proxyFallback" ) );
 			lodgenNativeBegin( world.get(), nativeDir, lodgenNativeLoadModel, &nativeDataRoot,
 				QString(), xb( "nativeLadder" ), xb( "nativeOccluders" ) );
 			// AGGREGATE RING-3 IMPOSTORS, armed the same way the command line arms them and refusing in the
@@ -3918,9 +3939,21 @@ private:
 					QElapsedTimer t;
 					t.start();
 					QString nrep, nerr;
-					if ( lodgenNativeWrite( &nrep, &nerr ) )
+					if ( lodgenNativeWrite( &nrep, &nerr ) ) {
 						tail += tr( ", %1" ).arg( nrep.section( QChar( '\n' ), 0, 0 ) );
-					else
+						if ( xb( "exteriorOccluders" ) ) {
+							const QString edid = world->worldspaceEdid();
+							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
+							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
+							const QString lodiP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodi" );
+							const QString occP  = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodocc" );
+							QString occSummary, occErr;
+							if ( lodOccluderBakeFromFiles( lodoP, lodiP, occP, LodOccluderConfig(), &occSummary, &occErr ) )
+								tail += tr( ", %1" ).arg( occSummary );
+							else
+								tail += tr( ", lodocc: %1" ).arg( occErr );
+						}
+					} else
 						tail += tr( ", native: %1" ).arg( nerr );
 					msMeshes += t.elapsed();
 					// The aggregate SHEETS, written after the pair because the compositor runs inside the

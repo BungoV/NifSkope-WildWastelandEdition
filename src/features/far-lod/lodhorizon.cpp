@@ -216,6 +216,8 @@ LodHorizonSkirtMesh lodHorizonBuildSkirt( const std::vector<float> & heights, in
 		}
 	}
 
+	// Perimeter walks clockwise (N: W->E, E: N->S, S: E->W, W: S->N), so
+	// (r0+i -> r0+j) x (r0+i -> r1+i) = (+X) x (+Y) = +Z (CCW upward-facing).
 	mesh.indices.reserve( size_t( ringSubdiv * nPerim ) * 6u );
 	for ( int r = 0; r < ringSubdiv; r++ ) {
 		const quint32 r0 = quint32( r * nPerim );
@@ -223,12 +225,12 @@ LodHorizonSkirtMesh lodHorizonBuildSkirt( const std::vector<float> & heights, in
 		for ( int i = 0; i < nPerim; i++ ) {
 			const quint32 j = quint32( ( i + 1 ) % nPerim );
 			mesh.indices.push_back( r0 + quint32( i ) );
-			mesh.indices.push_back( r1 + quint32( i ) );
 			mesh.indices.push_back( r1 + j );
+			mesh.indices.push_back( r1 + quint32( i ) );
 
 			mesh.indices.push_back( r0 + quint32( i ) );
-			mesh.indices.push_back( r1 + j );
 			mesh.indices.push_back( r0 + j );
+			mesh.indices.push_back( r1 + j );
 		}
 	}
 	return mesh;

@@ -16,6 +16,8 @@ BSD License - see nifskope.h
 #include "features/far-lod/lodinative.h"
 #include "features/far-lod/lodtfile.h"
 #include "features/far-lod/lodtsheets.h"
+#include "features/far-lod/lodhorizon.h"
+#include "features/far-lod/lodfarsweep.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -3041,6 +3043,46 @@ bool nifCreateLodtTerrainScene( NifModel * nif, const QString & lodtPath,
 		}
 	}
 
+	if ( wwEnvInt( "WW_LODL_FARSHADOW_SWEEP" ) != 0 && gridW >= 4 && gridH >= 4 ) {
+		QElapsedTimer swt;
+		swt.start();
+		double tanE = 0.25;
+		if ( wwEnvIsSet( "WW_LODL_FARSHADOW_TAN" ) ) {
+			bool ok = false;
+			const double v = wwEnvStr( "WW_LODL_FARSHADOW_TAN" ).toDouble( &ok );
+			if ( ok && v > 0.0 )
+				tanE = v;
+		}
+		if ( s.rgba.size() != s.z.size() )
+			s.rgba.assign( s.z.size(), packRgba( 1.0f, 1.0f, 1.0f ) );
+		const size_t gwU = size_t( gridW );
+		std::vector<LodFarSweepSample> rowS( gwU );
+		std::vector<LodFarSweepQuery> rowQ( gwU );
+		qint64 occCount = 0;
+		for ( int j = 0; j < gridH; j++ ) {
+			const size_t rowOff = size_t( j ) * size_t( gridW );
+			for ( int i = 0; i < gridW; i++ ) {
+				const double w = double( i ) * double( s.spacing );
+				const double z = double( s.z[rowOff + size_t( i )] );
+				rowS[size_t( i )] = { w, z, 0.0, 0.0, true, false, false };
+				rowQ[size_t( i )] = { i + 1, w, z };
+			}
+			const auto res = lodFarSweepSolveRow( rowS, rowQ, tanE, true, 8 );
+			for ( int i = 0; i < gridW; i++ ) {
+				if ( !res[size_t( i )].solidOccluded )
+					continue;
+				occCount++;
+				const quint32 c = s.rgba[rowOff + size_t( i )];
+				const float r = float( c & 0xFFu ) / 255.0f * 0.36f;
+				const float g = float( ( c >> 8 ) & 0xFFu ) / 255.0f * 0.38f;
+				const float b = float( ( c >> 16 ) & 0xFFu ) / 255.0f * 0.44f;
+				s.rgba[rowOff + size_t( i )] = packRgba( r, g, b );
+			}
+		}
+		note << QString( "WW_LODL_FARSHADOW_SWEEP: O(N) curved-Earth sweep (tanE=%1) shadowed %2/%3 verts in %4 ms" )
+			.arg( tanE, 0, 'f', 3 ).arg( occCount ).arg( qint64( gridW ) * gridH ).arg( swt.elapsed() );
+	}
+
 	const qint64 msPlane = timer.elapsed();
 	qint64 shapeCount = 0, vertCount = 0;
 	/* With sheets the mesh tile shrinks to a divisor of the sheet tile, so the
@@ -3068,6 +3110,91 @@ bool nifCreateLodtTerrainScene( NifModel * nif, const QString & lodtPath,
 
 	if ( drawWater )
 		addLodlWater( nif, f, spec, s, waterPlane, note );
+
+	// §10.1 #8: live outer horizon ring skirt mesh stitched to the .lodl perimeter (WW_LODL_HORIZON_SKIRT=1)
+	if ( wwEnvInt( "WW_LODL_HORIZON_SKIRT" ) != 0 && gridW >= 8 && gridH >= 8 ) {
+		std::vector<float> hNorthUp( size_t( gridW ) * size_t( gridH ) );
+		for ( int j = 0; j < gridH; j++ ) {
+			const int ny = gridH - 1 - j;
+			std::copy( s.z.begin() + ptrdiff_t( j ) * gridW, s.z.begin() + ptrdiff_t( j + 1 ) * gridW,
+				hNorthUp.begin() + ptrdiff_t( ny ) * gridW );
+		}
+		const float ox = float( s.cellX0 ) * 4096.0f;
+		const float oy = float( s.cellY0 ) * 4096.0f;
+		const int stride = qMax( 1, gridW / 128 );
+		const LodHorizonSkirtMesh sk = lodHorizonBuildSkirt( hNorthUp, gridW, gridH, ox, oy, s.spacing,
+			262144.0f, 0.0f, 4, stride );
+		if ( sk.vertexCount() > 0 && sk.triangleCount() > 0 && sk.vertexCount() <= 65535 ) {
+			QModelIndex iRoot = nif->getBlockIndex( 0 );
+			if ( iRoot.isValid() ) {
+				BSVertexDesc vd( 0x0041B00000650407ULL );
+				vd.SetFlag( VertexFlags::VF_COLORS );
+				vd.ResetAttributeOffsets( 130 );
+				const quint32 vstride = vd.GetVertexSize();
+				QVector<Triangle> tris;
+				tris.reserve( sk.triangleCount() );
+				for ( int ti = 0; ti < sk.triangleCount(); ti++ )
+					tris.append( Triangle( quint16( sk.indices[size_t( ti ) * 3] ),
+						quint16( sk.indices[size_t( ti ) * 3 + 1] ),
+						quint16( sk.indices[size_t( ti ) * 3 + 2] ) ) );
+
+				nif->holdUpdates( true );
+				QModelIndex iShape = nif->insertNiBlock( QStringLiteral( "BSTriShape" ) );
+				nif->set<QString>( iShape, "Name", QStringLiteral( "HorizonRingSkirt" ) );
+				nif->set<quint32>( iShape, "Flags", 14 );
+				nif->set<float>( iShape, "Scale", 1.0f );
+				nif->set<Vector3>( iShape, "Translation", Vector3( 0.0f, 0.0f, 0.0f ) );
+				nif->set<BSVertexDesc>( iShape, "Vertex Desc", vd );
+				nif->set<quint32>( iShape, "Num Vertices", quint32( sk.vertexCount() ) );
+				nif->set<quint32>( iShape, "Num Triangles", quint32( tris.size() ) );
+				nif->set<quint32>( iShape, "Data Size", quint32( sk.vertexCount() * int( vstride ) + tris.size() * 6 ) );
+				nif->setState( BaseModel::Processing );
+				QModelIndex iVertexData = nif->getIndex( iShape, "Vertex Data" );
+				nif->updateArraySize( iVertexData );
+				const Vector3 nrm( 0.0f, 0.0f, 1.0f ), tan( 1.0f, 0.0f, 0.0f ), bit( 0.0f, 1.0f, 0.0f );
+				Vector3 lo( 3.4e38f, 3.4e38f, 3.4e38f ), hi( -3.4e38f, -3.4e38f, -3.4e38f );
+				for ( int vi = 0; vi < sk.vertexCount(); vi++ ) {
+					const Vector3 p( sk.vertices[size_t( vi ) * 3], sk.vertices[size_t( vi ) * 3 + 1], sk.vertices[size_t( vi ) * 3 + 2] );
+					lo = Vector3( qMin( lo[0], p[0] ), qMin( lo[1], p[1] ), qMin( lo[2], p[2] ) );
+					hi = Vector3( qMax( hi[0], p[0] ), qMax( hi[1], p[1] ), qMax( hi[2], p[2] ) );
+					QModelIndex row = nif->index( vi, 0, iVertexData );
+					nif->set<Vector3>( row, "Vertex", p );
+					nif->set<HalfVector2>( row, "UV", HalfVector2( Vector2( 0.5f, 0.5f ) ) );
+					nif->set<ByteVector3>( row, "Normal", ByteVector3( nrm ) );
+					nif->set<ByteVector3>( row, "Tangent", tan );
+					nif->set<float>( row, "Bitangent X", bit[0] );
+					nif->set<float>( row, "Bitangent Y", bit[1] );
+					nif->set<float>( row, "Bitangent Z", bit[2] );
+					nif->set<ByteColor4>( row, "Vertex Colors", ByteColor4( FloatVector4( 0.42f, 0.46f, 0.43f, 1.0f ) ) );
+				}
+				QModelIndex iTriangles = nif->getIndex( iShape, "Triangles" );
+				nif->updateArraySize( iTriangles );
+				nif->setArray<Triangle>( iTriangles, tris );
+				QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
+				if ( iBound.isValid() ) {
+					nif->set<Vector3>( iBound, "Center", ( lo + hi ) / 2.0f );
+					nif->set<float>( iBound, "Radius", ( ( hi - lo ) / 2.0f ).length() );
+				}
+				nif->restoreState();
+				QModelIndex iShader = nif->insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
+				QModelIndex iTextures = nif->insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
+				nif->setLink( iShader, "Texture Set", nif->getBlockNumber( iTextures ) );
+				nif->set<uint>( iTextures, "Num Textures", 10 );
+				nif->updateArraySize( iTextures, "Textures" );
+				QModelIndex iTexArray = nif->getIndex( iTextures, "Textures" );
+				nif->set<QString>( nif->getIndex( iTexArray, 0 ), QStringLiteral( "#FFFFFFFF" ) );
+				nif->set<QString>( nif->getIndex( iTexArray, 1 ), QStringLiteral( "#FFFF8080" ) );
+				const quint32 sf2 = nif->get<quint32>( iShader, "Shader Flags 2" );
+				nif->set<quint32>( iShader, "Shader Flags 2", sf2 | 0x20u );
+				nif->setLink( iShape, "Shader Property", nif->getBlockNumber( iShader ) );
+				addLink( nif, iRoot, QStringLiteral( "Children" ), nif->getBlockNumber( iShape ) );
+				nif->holdUpdates( false );
+				nif->updateModel();
+				note << QString( "WW_LODL_HORIZON_SKIRT: stitched %1 verts, %2 tris (+262,144 u outer ring)" )
+					.arg( sk.vertexCount() ).arg( tris.size() );
+			}
+		}
+	}
 
 	note << QString( "meshed and built at %1 ms" ).arg( timer.elapsed() );
 	if ( notes )
