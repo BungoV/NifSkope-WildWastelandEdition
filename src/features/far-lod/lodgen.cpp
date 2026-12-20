@@ -16179,17 +16179,24 @@ static bool lodgenBakeVtTile( const EsmWorld & world, const QString & dataRoot,
 					const DDSTexture16 * tex = lodgenCachedTexture( bc, dataRoot, path );
 					if ( !tex )
 						return 0.0f;
-					float u = std::fmod( wx / TILE, 1.0f );
-					float v = std::fmod( wy / TILE, 1.0f );
+					// Wave 308: Apply the exact same guided warp + hex tiling as sampleLtex so roughness/metal/AO align 1:1 with diffuse
+					float swx = wx, swy = wy;
+					lodgenLandGuidedWarp( lguide, wx, wy, mgx, mgy, &swx, &swy );
+					float u = std::fmod( swx / TILE, 1.0f );
+					float v = std::fmod( swy / TILE, 1.0f );
 					if ( u < 0.0f ) u += 1.0f;
 					if ( v < 0.0f ) v += 1.0f;
 					const float texelWorld = TILE / float( tex->getWidth() );
-					const float mip = qBound( 0.0f,
-						std::log2( qMax( 1.0f, upt / texelWorld ) ),
-						float( tex->getMaxMipLevel() ) );
+					const float maxMip = float( tex->getMaxMipLevel() );
+					float mipRaw = std::log2( qMax( 1.0f, upt / texelWorld ) );
+					const float mipBias = lodgenLandMipBias();
+					if ( mipBias != 0.0f )
+						mipRaw += mipBias;
+					const float mip = qBound( 0.0f, mipRaw, maxMip );
 					if ( got )
 						*got = true;
-					return tex->getPixelT( u, v, mip )[channel];
+					return lodgenLandHexTap( tex, swx, swy, TILE, u, v, mip, maxMip,
+						&lguide, nullptr, nullptr, nullptr, nullptr )[channel];
 				};
 				auto layerRough = [&]( const LodgenMaterialMask & m ) -> float {
 					if ( !m.haveRoughnessMap )

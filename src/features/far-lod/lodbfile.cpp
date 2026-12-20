@@ -192,7 +192,10 @@ QString lodbExeStamp()
 
 qint64 lodbExeSize()
 {
-	return QFileInfo( QCoreApplication::applicationFilePath() ).size();
+	// Wave 308: Use an explicit bake-schema version constant instead of raw FusionSkope.exe byte size
+	// so unrelated UI/viewer rebuilds never invalidate incremental .lodb chunk caches!
+	static constexpr qint64 kLodBakeSchemaVersion = 308;
+	return kLodBakeSchemaVersion;
 }
 
 

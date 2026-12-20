@@ -4275,6 +4275,18 @@ bool lodgenNativeWrite( QString * report, QString * error )
 		std::array<std::atomic<quint64>, 8> aSkyHist;
 		for ( auto & h : aSkyHist )
 			h = 0;
+		// Wave 308: Spatial 2D cell grid for all instances (replaces O(Chunks*Slots*AllInstances) ~270M-check loop!)
+		auto cellGridKey = []( int gx, int gy ) -> quint64 {
+			return ( quint64( quint32( gx ) ) << 32 ) | quint64( quint32( gy ) );
+		};
+		std::unordered_map<quint64, std::vector<quint32>> instByCell;
+		instByCell.reserve( ni / 8u + 64u );
+		for ( size_t i = 0; i < ni; i++ ) {
+			const LodiSrcInstance & r = set.instances[i];
+			const int gx = int( std::floor( r.pos[0] / 4096.0f ) );
+			const int gy = int( std::floor( r.pos[1] / 4096.0f ) );
+			instByCell[cellGridKey( gx, gy )].push_back( quint32( i ) );
+		}
 		QElapsedTimer castClock;
 		castClock.start();
 		// lane BAKESPEED2: the chunks on a pool whose threads may fan their receivers out (red: as before)
@@ -4350,7 +4362,20 @@ bool lodgenNativeWrite( QString * report, QString * error )
 				aScenes++;
 				std::vector<quint32> triOwner;   // WW_AO_PROBE only
 				std::vector<Vector3> wp;
-				for ( size_t i = 0; i < ni; i++ ) {
+				const int cellX0 = int( std::floor( ( x0 * float( dim ) ) / 4096.0f ) );
+				const int cellX1 = int( std::floor( ( x1 * float( dim ) ) / 4096.0f ) );
+				const int cellY0 = int( std::floor( ( y0 * float( dim ) ) / 4096.0f ) );
+				const int cellY1 = int( std::floor( ( y1 * float( dim ) ) / 4096.0f ) );
+				std::vector<quint32> candInst;
+				for ( int gy = cellY0; gy <= cellY1; gy++ ) {
+					for ( int gx = cellX0; gx <= cellX1; gx++ ) {
+						const auto cit = instByCell.find( cellGridKey( gx, gy ) );
+						if ( cit != instByCell.end() )
+							candInst.insert( candInst.end(), cit->second.begin(), cit->second.end() );
+					}
+				}
+				std::sort( candInst.begin(), candInst.end() );
+				for ( quint32 i : candInst ) {
 					const LodiSrcInstance & r = set.instances[i];
 					if ( r.pos[0] * inv < x0 || r.pos[0] * inv >= x1 || r.pos[1] * inv < y0 || r.pos[1] * inv >= y1 )
 						continue;
@@ -6254,46 +6279,59 @@ bool lodgenNativeWrite( QString * report, QString * error )
 					std::vector<std::vector<quint32>> matched( ns );
 					std::vector<bool> anyMatched( job.candInsts.size(), false );
 
+					// Wave 308: 1-to-1 best sub-shape match per instance (eliminates 5-20x PCMB fan-out in .lodi!)
 					for ( size_t ci = 0; ci < job.candInsts.size(); ci++ ) {
 						const quint32 sidx = job.candInsts[ci];
 						const LodiSrcInstance & inst = set.instances[sidx];
 						const float ir = std::max( 1.0f, inst.boundRadius * lodiScaleQuantised( inst.scale ) );
+						size_t bestSi = ns;
+						int bestTier = 3; // 0 = exact pivot <= 4u, 1 = pcd sphere, 2 = AABB
+						float bestDist2 = std::numeric_limits<float>::max();
 						for ( size_t si = 0; si < ns; si++ ) {
 							const ParsedPcmbShape & sh = job.shapes[si];
-							bool hit = false;
 							if ( !sh.pcd.empty() ) {
 								for ( const ParsedPcmbPoint & pp : sh.pcd ) {
 									const float dtx = inst.pos[0] - pp.t[0];
 									const float dty = inst.pos[1] - pp.t[1];
 									const float dtz = inst.pos[2] - pp.t[2];
-									if ( dtx * dtx + dty * dty + dtz * dtz <= 4.0f ) {
-										hit = true;
+									const float dt2 = dtx * dtx + dty * dty + dtz * dtz;
+									if ( dt2 <= 4.0f ) {
+										if ( bestTier > 0 || dt2 < bestDist2 ) {
+											bestTier = 0; bestDist2 = dt2; bestSi = si;
+										}
 										break;
 									}
-									if ( pp.radius > 0.0f ) {
+									if ( pp.radius > 0.0f && bestTier >= 1 ) {
 										const float dcx = inst.pos[0] - pp.centre[0];
 										const float dcy = inst.pos[1] - pp.centre[1];
 										const float dcz = inst.pos[2] - pp.centre[2];
+										const float dc2 = dcx * dcx + dcy * dcy + dcz * dcz;
 										const float lim = pp.radius + ir + 2.0f;
-										if ( dcx * dcx + dcy * dcy + dcz * dcz <= lim * lim ) {
-											hit = true;
-											break;
+										if ( dc2 <= lim * lim && ( bestTier > 1 || dc2 < bestDist2 ) ) {
+											bestTier = 1; bestDist2 = dc2; bestSi = si;
 										}
 									}
 								}
 							} else if ( ns == 1 ) {
-								hit = true;
-							} else {
+								bestTier = 0; bestDist2 = 0.0f; bestSi = 0;
+							} else if ( bestTier >= 2 ) {
 								const float pad = std::max( 16.0f, ir );
 								if ( inst.pos[0] >= sh.aabbMin[0] - pad && inst.pos[0] <= sh.aabbMax[0] + pad
 									&& inst.pos[1] >= sh.aabbMin[1] - pad && inst.pos[1] <= sh.aabbMax[1] + pad
-									&& inst.pos[2] >= sh.aabbMin[2] - pad && inst.pos[2] <= sh.aabbMax[2] + pad )
-									hit = true;
+									&& inst.pos[2] >= sh.aabbMin[2] - pad && inst.pos[2] <= sh.aabbMax[2] + pad ) {
+									const float mx = 0.5f * ( sh.aabbMin[0] + sh.aabbMax[0] ) - inst.pos[0];
+									const float my = 0.5f * ( sh.aabbMin[1] + sh.aabbMax[1] ) - inst.pos[1];
+									const float mz = 0.5f * ( sh.aabbMin[2] + sh.aabbMax[2] ) - inst.pos[2];
+									const float d2 = mx * mx + my * my + mz * mz;
+									if ( bestTier > 2 || d2 < bestDist2 ) {
+										bestTier = 2; bestDist2 = d2; bestSi = si;
+									}
+								}
 							}
-							if ( hit ) {
-								matched[si].push_back( sidx );
-								anyMatched[ci] = true;
-							}
+						}
+						if ( bestSi < ns ) {
+							matched[bestSi].push_back( sidx );
+							anyMatched[ci] = true;
 						}
 					}
 					// Rescue any unplaced candidate (e.g. pivot offset outside sub-shape) onto nearest shape AABB
