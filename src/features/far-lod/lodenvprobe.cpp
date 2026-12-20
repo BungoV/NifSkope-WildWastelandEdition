@@ -7,8 +7,10 @@
 #include <QFile>
 #include <QStandardPaths>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace {
 
@@ -168,6 +170,7 @@ bool lodEnvProbeBake( const QString & lodlPath, const LodoLibrary * optLodo, con
 	LodtFile lodl;
 	if ( !lodl.open( lodlPath, errorOut ) )
 		return false;
+	lodl.setBlockCacheSize( 64 );
 
 	const int cellsX = lodl.cellsX();
 	const int cellsY = lodl.cellsY();
@@ -262,87 +265,108 @@ bool lodEnvProbeBake( const QString & lodlPath, const LodoLibrary * optLodo, con
 		stepDist[size_t( s )] = 2048.0f + ( cfg.maxRayDistFo4 - 2048.0f ) * ( t * t );
 	}
 
-	for ( int py = 0; py < gridH; py++ ) {
-		const float wy = outGrid.header.originWorldY + float( py ) * outGrid.header.spacingWorld;
-		for ( int px = 0; px < gridW; px++ ) {
-			const float wx = outGrid.header.originWorldX + float( px ) * outGrid.header.spacingWorld;
-			const float groundZ = std::max( sampleTerrainZ( wx, wy ), waterZ );
-			const float wz = groundZ + cfg.probeHeightOffset;
-			quint16 * probeBase = outGrid.rgba16f.data() + ( size_t( py * gridW + px ) * size_t( texelsPerProbe ) ) * 4u;
+	// Wave 306: Parallelize probe rows across hardware threads
+	std::atomic<quint64> totSky{ 0u }, totTerr{ 0u }, totSkyline{ 0u };
+	auto bakeRows = [&]( int yBegin, int yEnd ) {
+		quint64 locSky = 0u, locTerr = 0u, locSkyline = 0u;
+		for ( int py = yBegin; py < yEnd; py++ ) {
+			const float wy = outGrid.header.originWorldY + float( py ) * outGrid.header.spacingWorld;
+			for ( int px = 0; px < gridW; px++ ) {
+				const float wx = outGrid.header.originWorldX + float( px ) * outGrid.header.spacingWorld;
+				const float groundZ = std::max( sampleTerrainZ( wx, wy ), waterZ );
+				const float wz = groundZ + cfg.probeHeightOffset;
+				quint16 * probeBase = outGrid.rgba16f.data() + ( size_t( py * gridW + px ) * size_t( texelsPerProbe ) ) * 4u;
 
-			for ( int ty = 0; ty < probeDim; ty++ ) {
-				const float v = ( float( ty ) + 0.5f ) / float( probeDim );
-				for ( int tx = 0; tx < probeDim; tx++ ) {
-					const float u = ( float( tx ) + 0.5f ) / float( probeDim );
-					float dx, dy, dz;
-					octUvToDir( u, v, dx, dy, dz );
+				for ( int ty = 0; ty < probeDim; ty++ ) {
+					const float v = ( float( ty ) + 0.5f ) / float( probeDim );
+					for ( int tx = 0; tx < probeDim; tx++ ) {
+						const float u = ( float( tx ) + 0.5f ) / float( probeDim );
+						float dx, dy, dz;
+						octUvToDir( u, v, dx, dy, dz );
 
-					float rgb[3] = { 0.0f, 0.0f, 0.0f };
-					float skyMask = 1.0f;
+						float rgb[3] = { 0.0f, 0.0f, 0.0f };
+						float skyMask = 1.0f;
 
-					if ( dz < -0.02f ) {
-						// Downward hemisphere -> regional ground / water bounce albedo
-						const bool isWater = ( sampleTerrainZ( wx, wy ) <= waterZ + 8.0f );
-						if ( isWater ) { rgb[0] = 0.09f; rgb[1] = 0.14f; rgb[2] = 0.17f; }
-						else           { rgb[0] = 0.18f; rgb[1] = 0.16f; rgb[2] = 0.13f; }
-						skyMask = 0.0f;
-						outGrid.terrainHitTexels++;
-					} else {
-						// March outward against terrain heightfield + skyline column tops
-						bool hit = false;
-						for ( int s = 0; s < nSteps; s++ ) {
-							const float d = stepDist[size_t( s )];
-							const float rx = wx + dx * d;
-							const float ry = wy + dy * d;
-							const float rz = wz + dz * d;
-							const float tz = sampleTerrainZ( rx, ry );
+						if ( dz < -0.02f ) {
+							const bool isWater = ( sampleTerrainZ( wx, wy ) <= waterZ + 8.0f );
+							if ( isWater ) { rgb[0] = 0.09f; rgb[1] = 0.14f; rgb[2] = 0.17f; }
+							else           { rgb[0] = 0.18f; rgb[1] = 0.16f; rgb[2] = 0.13f; }
+							skyMask = 0.0f;
+							locTerr++;
+						} else {
+							bool hit = false;
+							for ( int s = 0; s < nSteps; s++ ) {
+								const float d = stepDist[size_t( s )];
+								const float rx = wx + dx * d;
+								const float ry = wy + dy * d;
+								const float rz = wz + dz * d;
+								const float tz = sampleTerrainZ( rx, ry );
 
-							const int icx = std::clamp( int( std::floor( ( rx - worldMinX ) / 4096.0f ) ), 0, hfW - 1 );
-							const int icy = std::clamp( int( std::floor( ( ry - worldMinY ) / 4096.0f ) ), 0, hfH - 1 );
-							const float bTop = skylineTopZ[size_t( icy * hfW + icx )];
+								const int icx = std::clamp( int( std::floor( ( rx - worldMinX ) / 4096.0f ) ), 0, hfW - 1 );
+								const int icy = std::clamp( int( std::floor( ( ry - worldMinY ) / 4096.0f ) ), 0, hfH - 1 );
+								const float bTop = skylineTopZ[size_t( icy * hfW + icx )];
 
-							if ( bTop > tz && rz <= bTop ) {
-								// Skyline building silhouette hit (warm concrete/steel urban radiance)
-								const float atten = 1.0f - 0.35f * ( d / cfg.maxRayDistFo4 );
-								rgb[0] = 0.24f * atten; rgb[1] = 0.22f * atten; rgb[2] = 0.20f * atten;
-								skyMask = 0.0f;
-								outGrid.skylineHitTexels++;
-								hit = true;
-								break;
-							}
-							if ( rz <= std::max( tz, waterZ ) ) {
-								const bool isWater = ( tz <= waterZ + 8.0f );
-								const float atten = 1.0f - 0.35f * ( d / cfg.maxRayDistFo4 );
-								if ( isWater ) {
-									rgb[0] = 0.10f * atten; rgb[1] = 0.15f * atten; rgb[2] = 0.18f * atten;
-								} else {
-									rgb[0] = 0.20f * atten; rgb[1] = 0.18f * atten; rgb[2] = 0.14f * atten;
+								if ( bTop > tz && rz <= bTop ) {
+									const float atten = 1.0f - 0.35f * ( d / cfg.maxRayDistFo4 );
+									rgb[0] = 0.24f * atten; rgb[1] = 0.22f * atten; rgb[2] = 0.20f * atten;
+									skyMask = 0.0f;
+									locSkyline++;
+									hit = true;
+									break;
 								}
-								skyMask = 0.0f;
-								outGrid.terrainHitTexels++;
-								hit = true;
-								break;
+								if ( rz <= std::max( tz, waterZ ) ) {
+									const bool isWater = ( tz <= waterZ + 8.0f );
+									const float atten = 1.0f - 0.35f * ( d / cfg.maxRayDistFo4 );
+									if ( isWater ) {
+										rgb[0] = 0.10f * atten; rgb[1] = 0.15f * atten; rgb[2] = 0.18f * atten;
+									} else {
+										rgb[0] = 0.20f * atten; rgb[1] = 0.18f * atten; rgb[2] = 0.14f * atten;
+									}
+									skyMask = 0.0f;
+									locTerr++;
+									hit = true;
+									break;
+								}
+							}
+							if ( !hit ) {
+								rgb[0] = 0.45f; rgb[1] = 0.58f; rgb[2] = 0.72f;
+								skyMask = 1.0f;
+								locSky++;
 							}
 						}
-						if ( !hit ) {
-							// Open sky: store neutral unit sky gradient in RGB + alpha=1.0 so runtime swaps live sky!
-							rgb[0] = 0.45f; rgb[1] = 0.58f; rgb[2] = 0.72f;
-							skyMask = 1.0f;
-							outGrid.skyTexels++;
-						}
+
+						const size_t dstIdx = size_t( ty * probeDim + tx ) * 4u;
+						probeBase[dstIdx + 0u] = floatToHalf( rgb[0] );
+						probeBase[dstIdx + 1u] = floatToHalf( rgb[1] );
+						probeBase[dstIdx + 2u] = floatToHalf( rgb[2] );
+						probeBase[dstIdx + 3u] = floatToHalf( skyMask );
 					}
-
-					const size_t dstIdx = size_t( ty * probeDim + tx ) * 4u;
-					probeBase[dstIdx + 0u] = floatToHalf( rgb[0] );
-					probeBase[dstIdx + 1u] = floatToHalf( rgb[1] );
-					probeBase[dstIdx + 2u] = floatToHalf( rgb[2] );
-					probeBase[dstIdx + 3u] = floatToHalf( skyMask );
 				}
-			}
 
-			buildMipChainForProbe( probeBase, probeDim, mipCount );
+				buildMipChainForProbe( probeBase, probeDim, mipCount );
+			}
 		}
+		totSky.fetch_add( locSky, std::memory_order_relaxed );
+		totTerr.fetch_add( locTerr, std::memory_order_relaxed );
+		totSkyline.fetch_add( locSkyline, std::memory_order_relaxed );
+	};
+	const unsigned int hwThreads = std::max( 1u, std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( gridH ) ) );
+	if ( hwThreads <= 1u || gridH < 2 ) {
+		bakeRows( 0, gridH );
+	} else {
+		std::vector<std::thread> threads;
+		threads.reserve( hwThreads );
+		for ( unsigned int t = 0; t < hwThreads; t++ ) {
+			const int y0 = int( ( size_t( gridH ) * t ) / hwThreads );
+			const int y1 = int( ( size_t( gridH ) * ( t + 1u ) ) / hwThreads );
+			if ( y0 < y1 )
+				threads.emplace_back( bakeRows, y0, y1 );
+		}
+		for ( auto & th : threads ) th.join();
 	}
+	outGrid.skyTexels = totSky.load( std::memory_order_relaxed );
+	outGrid.terrainHitTexels = totTerr.load( std::memory_order_relaxed );
+	outGrid.skylineHitTexels = totSkyline.load( std::memory_order_relaxed );
 
 	outGrid.header.payloadBytes = quint32( outGrid.rgba16f.size() * sizeof( quint16 ) );
 	outGrid.header.crc32 = lodvCrc32( reinterpret_cast<const quint8 *>( outGrid.rgba16f.data() ), outGrid.header.payloadBytes );

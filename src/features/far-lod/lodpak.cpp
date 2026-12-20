@@ -163,28 +163,137 @@ bool lodPakBuildFromDir( const QString & sourceDir, const QString & outPath,
 	LodPakFilter filter, bool isDeltaOverlay,
 	LodPakBuildStats * statsOut, QString * errorOut )
 {
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
 	QDir root( sourceDir );
-	if ( !root.exists() ) {
-		if ( errorOut ) *errorOut = QString( "lodPakBuildFromDir: directory not found: %1" ).arg( sourceDir );
-		return false;
-	}
-	std::vector<std::pair<QString, QByteArray>> items;
+	if ( !root.exists() )
+		return fail( QString( "lodPakBuildFromDir: directory not found: %1" ).arg( sourceDir ) );
+
+	// Wave 306: 2-pass streaming writer (peak RAM ~4 MB instead of loading 4..12 GB of files into RAM!)
+	struct FileItem {
+		quint64 hash;
+		QByteArray nameUtf8;
+		QString fullPath;
+		quint64 size;
+	};
+	std::vector<FileItem> items;
 	QDirIterator it( sourceDir, QDir::Files, QDirIterator::Subdirectories );
 	while ( it.hasNext() ) {
 		const QString full = it.next();
-		const QString rel = root.relativeFilePath( full );
+		QString rel = root.relativeFilePath( full );
 		if ( !matchesFilter( rel.toLower(), filter ) )
 			continue;
-		QFile f( full );
-		if ( !f.open( QIODevice::ReadOnly ) ) continue;
-		items.emplace_back( rel, f.readAll() );
-		f.close();
+		rel.replace( QLatin1Char( '\\' ), QLatin1Char( '/' ) );
+		const qint64 sz = QFileInfo( full ).size();
+		if ( sz < 0 ) continue;
+		items.push_back( { lodPakHashPath( rel ), rel.toUtf8(), full, quint64( sz ) } );
 	}
-	quint32 flags = 0u;
-	if ( filter == LodPakFilter::GeometryAndSidecars || filter == LodPakFilter::AllFiles ) flags |= 1u;
-	if ( filter == LodPakFilter::TexturesOnly || filter == LodPakFilter::AllFiles ) flags |= 2u;
-	if ( isDeltaOverlay ) flags |= 4u;
-	return lodPakWriteEntries( outPath, items, flags, statsOut, errorOut );
+	std::sort( items.begin(), items.end(), []( const FileItem & a, const FileItem & b ) {
+		return a.hash < b.hash;
+	} );
+
+	quint32 headerFlags = 0u;
+	if ( filter == LodPakFilter::GeometryAndSidecars || filter == LodPakFilter::AllFiles ) headerFlags |= 1u;
+	if ( filter == LodPakFilter::TexturesOnly || filter == LodPakFilter::AllFiles ) headerFlags |= 2u;
+	if ( isDeltaOverlay ) headerFlags |= 4u;
+
+	QByteArray nameTable;
+	std::vector<FsLod::LodPakEntry> entries( items.size() );
+	for ( size_t i = 0; i < items.size(); i++ ) {
+		entries[i].pathHash = items[i].hash;
+		entries[i].nameOffset = quint32( nameTable.size() );
+		entries[i].nameLength = quint32( items[i].nameUtf8.size() );
+		entries[i].flags = 0u;
+		nameTable.append( items[i].nameUtf8 );
+		nameTable.append( '\0' );
+	}
+
+	const quint64 entriesOff = sizeof( FsLod::LodPakHeader );
+	const quint64 namesOff = entriesOff + quint64( entries.size() ) * sizeof( FsLod::LodPakEntry );
+	quint64 curDataOff = alignUp4096( namesOff + quint64( nameTable.size() ) );
+	quint64 rawTotal = 0;
+	for ( size_t i = 0; i < items.size(); i++ ) {
+		entries[i].dataOffset = curDataOff;
+		entries[i].dataSize = items[i].size;
+		entries[i].dataCrc32 = 0u;
+		rawTotal += items[i].size;
+		curDataOff = alignUp4096( curDataOff + items[i].size );
+	}
+
+	QFile out( outPath );
+	if ( !out.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
+		return fail( QString( "cannot write %1" ).arg( outPath ) );
+
+	// Reserve header + TOC space up front; back-filled once streaming CRCs finish
+	const QByteArray zeroPad( FsLod::kLodPakPageAlign, '\0' );
+	const quint64 tocSize = entries.size() * sizeof( FsLod::LodPakEntry ) + quint64( nameTable.size() );
+	const quint64 firstDataOff = alignUp4096( sizeof( FsLod::LodPakHeader ) + tocSize );
+	{
+		quint64 rem = firstDataOff;
+		while ( rem > 0 ) {
+			const qint64 chunk = qint64( std::min<quint64>( rem, FsLod::kLodPakPageAlign ) );
+			if ( out.write( zeroPad.constData(), chunk ) != chunk )
+				return fail( QStringLiteral( "short placeholder write" ) );
+			rem -= quint64( chunk );
+		}
+	}
+
+	QByteArray copyBuf( 4 * 1024 * 1024, Qt::Uninitialized );
+	for ( size_t i = 0; i < items.size(); i++ ) {
+		const qint64 pos = out.pos();
+		const qint64 want = qint64( entries[i].dataOffset );
+		if ( want > pos ) {
+			const qint64 pad = want - pos;
+			if ( out.write( zeroPad.constData(), pad ) != pad )
+				return fail( QStringLiteral( "short align pad write" ) );
+		}
+		QFile in( items[i].fullPath );
+		if ( !in.open( QIODevice::ReadOnly ) )
+			return fail( QString( "cannot read %1" ).arg( items[i].fullPath ) );
+		quint32 crc = 0u;
+		quint64 written = 0;
+		while ( written < items[i].size ) {
+			const qint64 wantRead = qint64( std::min<quint64>( items[i].size - written, quint64( copyBuf.size() ) ) );
+			const qint64 got = in.read( copyBuf.data(), wantRead );
+			if ( got <= 0 ) break;
+			crc = lodvCrc32( reinterpret_cast<const quint8 *>( copyBuf.constData() ), size_t( got ), crc );
+			if ( out.write( copyBuf.constData(), got ) != got )
+				return fail( QStringLiteral( "short entry data write" ) );
+			written += quint64( got );
+		}
+		in.close();
+		if ( written != items[i].size )
+			return fail( QString( "short read on %1" ).arg( items[i].fullPath ) );
+		entries[i].dataCrc32 = crc;
+	}
+	const quint64 finalSize = quint64( out.pos() );
+
+	QByteArray tocBuf( qsizetype( tocSize ), Qt::Uninitialized );
+	if ( !entries.empty() )
+		std::memcpy( tocBuf.data(), entries.data(), entries.size() * sizeof( FsLod::LodPakEntry ) );
+	if ( !nameTable.isEmpty() )
+		std::memcpy( tocBuf.data() + entries.size() * sizeof( FsLod::LodPakEntry ), nameTable.constData(), size_t( nameTable.size() ) );
+
+	FsLod::LodPakHeader hdr{};
+	hdr.magic = FsLod::kLodPakMagic;
+	hdr.version = FsLod::kLodPakVersion;
+	hdr.entryCount = quint32( entries.size() );
+	hdr.flags = headerFlags;
+	hdr.namesOffset = namesOff;
+	hdr.namesBytes = quint32( nameTable.size() );
+	hdr.tocCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( tocBuf.constData() ), size_t( tocBuf.size() ) );
+
+	if ( !out.seek( 0 )
+		|| out.write( reinterpret_cast<const char *>( &hdr ), sizeof( hdr ) ) != sizeof( hdr )
+		|| ( !tocBuf.isEmpty() && out.write( tocBuf ) != tocBuf.size() ) )
+		return fail( QStringLiteral( "short final header/toc write" ) );
+	out.close();
+
+	if ( statsOut ) {
+		statsOut->fileCount = quint32( entries.size() );
+		statsOut->rawPayloadBytes = rawTotal;
+		statsOut->archiveBytes = finalSize;
+	}
+	return true;
 }
 
 int lodPakMovePackedLooseToBackup( const QString & sourceDir, const QString & archivePath, QString * errorOut )

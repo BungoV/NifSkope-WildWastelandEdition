@@ -211,13 +211,76 @@ bool lodMipTailBuildFromDir( const QString & lodDir, LodMipTailPack & outPack,
 			outPack.skippedFiles++;
 			continue;
 		}
-		const QByteArray bytes = f.readAll();
-		f.close();
-		const QString rel = root.relativeFilePath( full );
-		if ( !lodMipTailAppendDds( outPack, rel, reinterpret_cast<const quint8 *>( bytes.constData() ),
-				size_t( bytes.size() ), maxTailDim ) ) {
+		// Wave 306: Seek-only header + mip-tail read (avoids reading 4+ GB of mip 0..N from disk!)
+		const qint64 fileSize = f.size();
+		quint8 hdrBuf[148];
+		const qint64 hdrRead = f.read( reinterpret_cast<char *>( hdrBuf ), sizeof( hdrBuf ) );
+		DdsInfo info;
+		if ( hdrRead < 128 || !parseDdsHeader( hdrBuf, size_t( hdrRead ), info ) ) {
 			outPack.skippedFiles++;
+			continue;
 		}
+		std::vector<size_t> mipSize( info.mipCount );
+		quint32 firstTailMip = info.mipCount - 1u;
+		bool foundTail = false;
+		quint32 mw = info.width, mh = info.height;
+		size_t sliceBytes = 0;
+		for ( quint32 m = 0; m < info.mipCount; m++ ) {
+			mipSize[m] = mipSurfaceBytes( mw, mh, info );
+			if ( !foundTail && mw <= maxTailDim && mh <= maxTailDim ) {
+				firstTailMip = m;
+				foundTail = true;
+			}
+			sliceBytes += mipSize[m];
+			mw = std::max<quint32>( 1u, mw >> 1 );
+			mh = std::max<quint32>( 1u, mh >> 1 );
+		}
+		if ( info.dataOffset + sliceBytes * size_t( info.arraySize ) > size_t( fileSize ) ) {
+			outPack.skippedFiles++;
+			continue;
+		}
+		size_t skipBytesInSlice = 0;
+		for ( quint32 m = 0; m < firstTailMip; m++ )
+			skipBytesInSlice += mipSize[m];
+		const size_t tailBytesPerSlice = sliceBytes - skipBytesInSlice;
+		const size_t totalTailBytes = tailBytesPerSlice * size_t( info.arraySize );
+		if ( totalTailBytes == 0u ) {
+			outPack.skippedFiles++;
+			continue;
+		}
+		const size_t baseOff = outPack.payload.size();
+		outPack.payload.resize( baseOff + totalTailBytes );
+		bool readOk = true;
+		for ( quint32 a = 0; a < info.arraySize; a++ ) {
+			const qint64 srcOff = qint64( info.dataOffset + size_t( a ) * sliceBytes + skipBytesInSlice );
+			if ( !f.seek( srcOff )
+				|| f.read( reinterpret_cast<char *>( outPack.payload.data() + baseOff + size_t( a ) * tailBytesPerSlice ),
+					qint64( tailBytesPerSlice ) ) != qint64( tailBytesPerSlice ) ) {
+				readOk = false;
+				break;
+			}
+		}
+		f.close();
+		if ( !readOk ) {
+			outPack.payload.resize( baseOff );
+			outPack.skippedFiles++;
+			continue;
+		}
+		const QString rel = root.relativeFilePath( full );
+		const quint32 tailW = std::max<quint32>( 1u, info.width >> firstTailMip );
+		const quint32 tailH = std::max<quint32>( 1u, info.height >> firstTailMip );
+		FsLod::MipTailEntry e{};
+		e.pathHash = lodMipTailHashPath( rel );
+		e.dataOffset = quint32( baseOff );
+		e.dataSize = quint32( totalTailBytes );
+		e.width = quint16( std::min<quint32>( 65535u, tailW ) );
+		e.height = quint16( std::min<quint32>( 65535u, tailH ) );
+		e.mipCount = quint16( info.mipCount - firstTailMip );
+		e.arrayLayers = quint16( std::min<quint32>( 65535u, info.arraySize ) );
+		e.dxgiFormat = info.dxgiFormat;
+		e.flags = info.flags;
+		outPack.entries.push_back( e );
+		outPack.sourceTotalBytes += quint64( fileSize );
 	}
 
 	// Sort entries by pathHash for O(log N) binary search at runtime

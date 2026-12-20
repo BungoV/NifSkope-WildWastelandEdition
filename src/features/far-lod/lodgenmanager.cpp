@@ -2016,7 +2016,7 @@ public:
 				tr( "Archive-only mode (move packed loose files to _loose_backup/)" ), false,
 				tr( "After verifying .lodpak TOC CRC32, moves the packed loose files into\n"
 					"_loose_backup/ so MO2 USVFS only mounts 1 archive file handle." ) );
-			xB( f, "LodgenIncrementalCheck", QStringLiteral( "incrementalDelta" ),
+			xB( f, "LodgenIncrementalDeltaCheck", QStringLiteral( "incrementalDelta" ),
 				tr( "Incremental dirty-cell delta (.loddep -> _Delta.lodpak)" ), false,
 				tr( "Tracks per-cell dependency hashes in .loddep; when a mod edits a few\n"
 					"cells, emits a lightweight _Delta.lodpak overlay without touching the base archive." ) );

@@ -49,6 +49,7 @@ bool lodDepBuildManifest( const QString & lodlPath, const LodoLibrary * optLodo,
 		LodtFile lodl;
 		if ( !lodl.open( lodlPath, errorOut ) )
 			return false;
+		lodl.setBlockCacheSize( 64 );
 		flags |= 1u;
 		const int spc = lodl.samplesPerCell();
 		for ( int cy = lodl.cellMinY(); cy <= lodl.cellMaxY(); cy++ ) {

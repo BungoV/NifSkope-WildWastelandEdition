@@ -235,6 +235,7 @@ bool lodTerrainErrorBakeFromLodl( const QString & lodlPath, LodTerrainErrorTree 
 	LodtFile lodl;
 	if ( !lodl.open( lodlPath, errorOut ) )
 		return false;
+	lodl.setBlockCacheSize( 64 );
 	const int cx = lodl.cellsX();
 	const int cy = lodl.cellsY();
 	const int spc = lodl.samplesPerCell();

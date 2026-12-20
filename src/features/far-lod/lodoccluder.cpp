@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -716,19 +717,48 @@ bool lodOccluderBakeFromFiles( const QString & lodoPath, const QString & lodiPat
 		}
 	}
 
+	// Wave 306: Parallelize per-cell occluder mesh building across hardware threads
+	struct CellWork {
+		CellKey key;
+		std::vector<float> * tris;
+		LodOccluderMesh built;
+	};
+	std::vector<CellWork> work;
+	work.reserve( cellTris.size() );
+	for ( auto & kv : cellTris )
+		work.push_back( { kv.first, &kv.second, {} } );
+
+	const unsigned int hwThreads = std::max( 1u, std::min<unsigned int>( std::thread::hardware_concurrency(), unsigned( work.size() ) ) );
+	auto runRange = [&]( size_t i0, size_t i1 ) {
+		for ( size_t i = i0; i < i1; i++ )
+			work[i].built = lodOccluderBuildMesh( *work[i].tris, cfg );
+	};
+	if ( hwThreads <= 1u || work.size() < 4u ) {
+		runRange( 0, work.size() );
+	} else {
+		std::vector<std::thread> threads;
+		threads.reserve( hwThreads );
+		for ( unsigned int t = 0; t < hwThreads; t++ ) {
+			const size_t i0 = ( work.size() * t ) / hwThreads;
+			const size_t i1 = ( work.size() * ( t + 1u ) ) / hwThreads;
+			if ( i0 < i1 )
+				threads.emplace_back( runRange, i0, i1 );
+		}
+		for ( auto & th : threads ) th.join();
+	}
+
 	std::vector<LodOccluderCellEntry> cells;
-	cells.reserve( cellTris.size() );
+	cells.reserve( work.size() );
 	quint64 totalTris = 0, totalVerts = 0;
-	for ( auto & kv : cellTris ) {
-		LodOccluderMesh built = lodOccluderBuildMesh( kv.second, cfg );
-		if ( built.empty() )
+	for ( auto & w : work ) {
+		if ( w.built.empty() )
 			continue;
-		totalTris += quint64( built.triangleCount() );
-		totalVerts += quint64( built.vertexCount() );
+		totalTris += quint64( w.built.triangleCount() );
+		totalVerts += quint64( w.built.vertexCount() );
 		LodOccluderCellEntry e;
-		e.cellX = kv.first.x;
-		e.cellY = kv.first.y;
-		e.mesh = std::move( built );
+		e.cellX = w.key.x;
+		e.cellY = w.key.y;
+		e.mesh = std::move( w.built );
 		cells.push_back( std::move( e ) );
 	}
 	std::sort( cells.begin(), cells.end(), []( const LodOccluderCellEntry & a, const LodOccluderCellEntry & b ) {
