@@ -66,6 +66,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodsdf.h"
 #include "features/far-lod/lodtonematch.h"
 #include "features/far-lod/impostorcalib.h"
+#include "features/far-lod/lodtransitionbench.h"
 #include "features/far-lod/loddep.h"
 #include "features/far-lod/lodgdeflate.h"
 #include "features/far-lod/lodpak.h"
@@ -10518,6 +10519,22 @@ int nifskopeCliMain( const QStringList & args )
 		log += QString::fromStdString( gpuLog );
 		log += ( rc == 0 ) ? QLatin1String( "PASS lodplan-selftest\n" ) : QLatin1String( "FAIL lodplan-selftest\n" );
 		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "lod-transition-bench" ) ) {
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.isEmpty() ) {
+			err() << "usage: lod-transition-bench <world.lodo> [world.lodl]" << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		QString rep;
+		const int rc = LodTransitionBench::runTransitionBench(
+			posArgs[0], posArgs.size() > 1 ? posArgs[1] : QString(), rep );
+		out() << rep;
 		out().flush();
 		return rc;
 	}

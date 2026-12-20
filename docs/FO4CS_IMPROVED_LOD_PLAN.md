@@ -2941,6 +2941,16 @@ When implementing the live consumer in `F4FS.dll` (reading `FSLOD/<ws>/` with `F
 4. **Terrain Shadows & Far 3D Soft Shadows:** Upload `.lodl`'s lossless 16-bit heightfield/overview directly to Terrain Shadows (zero `.btr`/`HeightMap.dds` parsing) and sample the `384 KB` 3D `.lodsdf` for overpass/bridge soft shadows + volumetric fog occlusion, backed by `.lodprb` distant SH GI probes.
 5. **Bindless, Mesh Shaders, & DirectStorage (D3D12):** Use SM 6.6 bindless descriptors across `.lodo`/`.lodh`/card arrays (balanced BC7 `_rvaos.DDS`, tone-matched `_bc.dds`, calibrated `.lodm` `coverage.test`), optional SM 6.5 Amplification+Mesh Shaders for `.lodmesh` (`64v/124t` + normal cones), and DirectStorage GDeflate streaming for `.lodpak`/`.lodds`.
 
+### 10.6 Empirical LOD Transition Screen-Size Thresholds (Wave 313)
+Measured directly via `FusionSkope.exe -no-gui lod-transition-bench` on live `Commonwealth.lodo` (`5,165` bases, `13,801` clusters) and `Commonwealth.lodl` (`-96..95 x -96..95` cells) at `1920x1080`, `FOV = 70 deg` (`projScale = 1371.0 px`), 6 views per asset across 11 screen heights (`256 px -> 8 px`):
+
+| Transition | Avg Tris | Clean w/ Dither Cross-Fade | Imperceptible (Zero Pop) | Notes |
+|---|---:|---|---|---|
+| **LOD4 -> LOD8** *(near -> mid mesh)* | `183 -> 60` (`-66.7%`) | **`<= 32 px`** (`2.96%` of 1080p) | **`<= 16 px`** (`1.48%`) | `silPop = 2.36 px` @ 32px, `1.08 px` @ 16px (med sil diff ~7-8%) |
+| **LOD8 -> LOD16** *(mid -> far mesh)* | `45 -> 17` (`-61.0%`) | **`<= 64 px`** (`5.93%` of 1080p) | **`<= 32 px`** (`2.96%`) | `silPop = 3.00 px` @ 64px, `0.89 px` @ 32px, `0.00 px` @ 12px |
+| **Mesh -> 8x8 Octahedral Card** *(7.5 deg max half-step)* | `54 -> 2` (`-96.3%`) | **`<= 16 px`** (`1.48%` of 1080p) | **`<= 8 px`** (`0.74%`) | Interior shading matches (`IntL1 = 0.49-2.23/255`); rigid buildings switch `<= 16 px`, foliage trees `<= 24-32 px` w/ parallax height `_n.b` |
+| **Terrain CDLOD 256 / 512 / 1024 / 2048 u** | adaptive `.loderr` | **2-px morph:** `63k / 101k / 137k / 214k u` | **1-px morph:** `126k / 203k / 274k / 428k u` | Driven per-patch by `.loderr` p90 error (`92 / 148 / 200 / 312 u`); flat plains (`51%`) coarsen immediately |
+
 **Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`
 (`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`, `opencw/Build/FarShadowBuild/`,
 `opencw/OpenCw.World/{Hlod,VGeo,Visibility,Terrain,FarShadow}/`) against
