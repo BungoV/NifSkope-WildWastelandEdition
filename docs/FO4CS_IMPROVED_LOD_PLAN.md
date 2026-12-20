@@ -2321,6 +2321,47 @@ into this plan.
    dedicated alpha-mesh error metric to open-lattice/foliage geometry (radio
    towers, scaffolding, chain-link, foliage cards) so LOD8/16/32 proxies do not
    collapse into degenerate or inside-out shards.
+   **Measured 2026-12-20 (lane FOLD1), before any code.** The cluster ladder only
+   (`--native-ladder`, opt-in since 2026-09-17; the default bake writes level 0 alone,
+   and `bake_cw_20261212_79`'s `.lodo` holds no level above 0). Bake: region
+   -20 24 -13 31, dim 4, `--library near --native-ladder`, vanilla archives through
+   `--resource`, release exe 06:06:57 (it carries another lane's uncommitted `.lodo` v9).
+   Instrument: an offline census over the `.lodo` alone. A fold is two triangles of one
+   level sharing an edge by (position, UV) whose geometric normals agree but whose UV
+   windings are opposite. A flip is a triangle facing against its corners' mean
+   authored normal.
+
+   | level | tris | folds / 1000 UV-continuous pairs | flips / 1000 tris |
+   |---|---|---|---|
+   | 0 (authored) | 6,641,066 | 5.17 | 0.53 |
+   | **0 re-welded, no collapse** | 6,641,066 | **183.51** | **44.37** |
+   | 1 | 3,163,325 | 229.48 | 58.46 |
+   | 2 | 1,488,784 | 251.79 | 71.81 |
+   | 3 | 274,759 | 244.31 | 89.33 |
+
+   Most of it is not the decimator. The ladder welds every material by quantised position
+   and gives the welded vertex the FIRST contributor's UV, normal and tangent
+   (`lodofile.cpp`, "THE WELD", ~1154). The bake's own census counts the cost
+   (`welded verts 4308195, uv conflicts 3218748`). The re-welded row is the known-answer
+   control: level 0's own triangles, re-welded the same way with no collapse at all, show
+   80 % of level 1's folds and 76 % of its flips. Collapses add at most the remaining
+   ~46 folds and ~14 flips per 1000. meshoptimizer 1.0 already refuses any collapse that
+   flips a neighbouring triangle (`simplifier.cpp:1554`, and the vertex-update pass at
+   1739), on every call site in this tree.
+
+   **So the repair is at the weld, not a collapse gate.** Simplify on the welded topology,
+   but emit each output corner with the attributes of a split vertex whose UV chart
+   matches the triangle's own. meshoptimizer's own seam handling (an unwelded vertex
+   buffer, where seam edges are kept consistent by `vertex_kind`) is the other route. A
+   "reject folded collapses" gate built first would only refuse groups and leave the
+   weld's 183 per 1000 in place. **NOT BUILT:** the ladder's simplify call and the
+   `.lodo` writer carry another lane's uncommitted hunks today (LockBorder at the call,
+   the v9 base-error table). This is a Phase B prerequisite, since the cluster DAG is
+   this ladder. The proxies item 5 names for the DEFAULT bake have not been measured:
+   the far-ring simplify (`lodgen.cpp` ~21860, UV and normal as attributes plus
+   non-manifold and boundary gates) and the HLOD remesh (`hlodremesh.cpp` ~10764,
+   normals only, re-atlased). The census script is
+   `notes/autorun1219/fold/foldcensus.py` (local).
 6. **Pop-free geomorphing via baked collapse maps (`CollapseMap`,
    `MorphFeasibility`):**
    Recover vertex-to-vertex collapse targets across consecutive simplification
