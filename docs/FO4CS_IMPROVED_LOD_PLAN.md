@@ -2331,19 +2331,46 @@ into this plan.
    meshes). For every base in both, each slot mesh was compared against the full model by
    a symmetric surface-sample nearest-neighbour p99. Sample spacing is the half-diagonal
    over 120, and a row counts as resolved when its deviation is above twice the spacing.
-   The script is `notes/autorun1219/fold/lodderr.py`, 429 s for 2970 bases, with 74 skipped
-   because their LOD mesh sits more than a quarter radius off the full model's centre.
+   The script is `notes/autorun1219/fold/lodderr.py`. A slot mesh whose bounding-box centre
+   sits more than a quarter of the full mesh's half-diagonal off the full model's is
+   skipped (124 of them).
 
-   | slot | rows (resolved) | measured p99 deviation p10 / p50 / p90 | stored ÷ measured p10 / p50 / p90 | within ×2 | understated ×2+ |
-   |---|---|---|---|---|---|
-   | LOD4 | 2873 (2494) | 12.1 / 31.7 / 125.5 u | 0.06 / **0.18** / 0.49 | 9.1 % | **90.8 %** |
-   | LOD8 | 2558 (2201) | 13.4 / 32.0 / 135.3 u | 0.19 / 0.51 / 1.35 | 48.9 % | 47.5 % |
-   | LOD16 | 302 (219) | 19.5 / 58.0 / 239.8 u | 0.37 / 1.67 / 5.48 | 39.3 % | 16.4 % |
+   **Controls (re-run with them, same day).** The instrument comes first. The full mesh
+   against itself, with independent samples, reads p99 7.8 u at the median (max 19.7),
+   which is the sampling floor (spacing 6.6 u). Moved 10 u along x, it reads 12.3 u
+   (p10 11.4, p90 14.8). So a deviation reads as itself plus a floor of about 8 u, and
+   anything under about 15 u is near that floor. The first run's frame filter was a
+   quarter of `boundRadius`, which is up to 11.5× the mesh's real size, so it let shifted
+   meshes through. The ALIGNED rows below (centre shift under 5 % of the half-diagonal)
+   are the table to quote; ALL rows are kept beside them. Run time was about 20 minutes for
+   2970 bases.
+
+   | slot | rows | rows (resolved) | measured p99 p10 / p50 / p90 | stored ÷ measured p10 / p50 / p90 | within ×2 | understated ×2+ |
+   |---|---|---|---|---|---|---|
+   | LOD4 | aligned | 1711 (1331) | 8.8 / 23.5 / 110.7 u | 0.08 / **0.27** / 0.61 | 16.5 % | **83.3 %** |
+   | LOD8 | aligned | 1475 (1117) | 10.1 / 24.8 / 116.2 u | 0.24 / 0.74 / 1.71 | 59.4 % | 33.9 % |
+   | LOD16 | aligned | 229 (146) | 17.7 / 46.0 / 218.9 u | 0.43 / 2.24 / 5.60 | 32.2 % | 11.0 % |
+   | LOD4 | all | 2822 (2442) | 12.1 / 31.4 / 120.4 u | 0.06 / 0.18 / 0.49 | 9.3 % | 90.7 % |
+   | LOD8 | all | 2507 (2149) | 13.2 / 32.0 / 126.5 u | 0.20 / 0.52 / 1.37 | 50.1 % | 46.3 % |
+   | LOD16 | all | 297 (214) | 19.5 / 56.5 / 236.3 u | 0.39 / 1.73 / 5.50 | 39.3 % | 15.4 % |
+
+   Read in two directions on the aligned rows, LOD4's p99 LOD→full is 16.3 u at the median
+   and full→LOD is 22.8 u (p90 73.5 and 96.0). The larger number is the full mesh's
+   surface that the LOD mesh drops, so the deviation is lost detail and not a frame
+   offset. The first run's headline, LOD4 understated 5.5×, was inflated by shifted
+   meshes. Controlled, it is **3.7× at the median, and 83 % of rows understated 2× or
+   more**.
 
    The radius law assumes LOD4 is finer than LOD8. The authored data says otherwise: in
-   4063 of 5071 base rows the LOD4 and LOD8 slots name ONE mesh, so their true errors are
-   EQUAL. The law then understates LOD4 about 5.5× at the median, and a pixel-error switch
-   fed by it brings the LOD mesh in about 5× too close. `boundRadius` is also not the
+   4,623 of 5,071 base rows (4,625 where both resolve to a mesh) the LOD4 and LOD8 errors
+   describe ONE mesh, so their true errors are EQUAL (`baseerr.py`). **The consumer, read
+   2026-12-20:** FO4CS Wave 103 (`b9d2e0318`, branch `bungo1`, `FarDraw.hlsl` `LevelAtErr`,
+   twin in `CullCardsCS.hlsl`) takes tier k when `err[k] × focalPx / distance ≤ tau`
+   (1 px ÷ detail scale). That is linear in the stored error, so an error understated
+   3.7× takes the coarser tier at about 1/3.7 of the distance the measured deviation
+   allows. It applies only when the runtime's screen-size mode is on and the file carries
+   non-zero errors (`useBaseErrors` in `ImprovedLODFarDrawRuntime.cpp`). Otherwise the
+   radius/distance starts decide, and the table is unused. `boundRadius` is also not the
    mesh's size: it runs 1.43× the full mesh's half-diagonal at the median, and up to 11.5×
    (`BunExtMidTowerUp01.nif`, radius 1615 against a 141 u half-diagonal). So a law on it
    scales with the wrong number as well.
@@ -2351,8 +2378,8 @@ into this plan.
    **The repair is to write the measured deviation**: lodderr.py's method in the bake, one
    KD-tree a base, on meshes the bake has already loaded. **NOT BUILT:** the table and its
    fill exist only in the other lane's uncommitted hunks in `lodofile.*` and
-   `nativeemit.cpp`, and the consumer (`ImprovedLODPixelError.h`) lives in the FO4CS
-   runtime. Building on top would mean committing that lane's work. Silhouette proxies for
+   `nativeemit.cpp`. The consumer (Waves 102/103) is already committed in the FO4CS repo,
+   on branch `bungo1`. Building on top would mean committing that lane's work. Silhouette proxies for
    statics with no MNAM: such a base never enters the native census today (2970 of 2974
    bases here had a loadable LOD model, and the 4 that did not were refused). The existing
    tool for them is `--library near --native-ladder`, whose ladder refuses any level that
@@ -2414,7 +2441,14 @@ into this plan.
    (opt-in) is the only native decimator, measured above. The BTO decimators
    (`lodgenSimplifyFarRings` after the merge, `hlodRemeshChunkFromBto`, the
    `--hlod-from-near` LOD4 pass) run on the `.BTO`. Under FO4CS that file is scaffolding
-   that gets deleted, so their output reaches only the STOCK-engine target. Their fold count
+   that gets deleted, so their output reaches only the STOCK-engine target. Checked on
+   bungo's own bake, `bake_cw_20261212_79` (its `.lodb`): `--library mnam`,
+   `--native-no-ladder`, levels 0..0. Its far-ring pass did run (5 shapes cut in 41
+   chunks, 10,501 → 10,113 triangles), but only on the scratch chunks: "485 chunk(s), 485
+   dropped". The 485 `.BTO` files still on disk are the incremental cache
+   (`scr/lodgen_chunk_cache`), not output. `lodgenNativeWrite` builds the `.lodo` from
+   its own library and reads the chunks only for the card links. Its `.loda` (AO) and
+   `.lodd` (decals) carry no decimated mesh. Their fold count
    is owed and needs a `.BTO` geometry reader; `foldcensus.py` reads `.lodo` only. The
    alpha-mesh error weight belongs with the weld repair: the ladder refuses alpha-tested
    tree materials outright today (2890 clusters, `--native-ladder-foliage` lifts that).
