@@ -13,6 +13,7 @@ BSD License - see nifskope.h
 #include "lodgenbc7.h"
 #include "lodgengpu.h"
 #include "lodgenao.h"
+#include "gl/wwalphacov.h"	// lane LODCOV1: the near renderer's coverage-preserving alpha mips
 #include "cellspeed.h"
 #include "features/near/cellpcmbload.h"	// lane PCMB1: precombined shapes' geometry from the plugin's CSG
 
@@ -6805,12 +6806,24 @@ const LodgenAoAlpha * lodgenAoAlphaMap( const QString & dataRoot, const QString 
 	return m;
 }
 
+/* lane LODCOV1 (docs/FO4CS_IMPROVED_LOD_PLAN.md s10, alpha-coverage mips): the object texture arrays'
+ * colour sheet keeps, at every mip, level 0's share of texels passing the layer's alpha test. A box-filtered
+ * chain drifts (measured on a Commonwealth bake's _d arrays at 128: one slice down to 0.73 / 0.45 / 0.32 of
+ * level 0 at mips 2-4; at 192 the mean falls to 0.80 by mip 6), and the far field's leaves and fences thin
+ * out or blob with distance. OFF by default: every byte as the rung wrote it. */
+static bool g_lodgenArrayAlphaCov = false;
+void lodgenSetArrayAlphaCoverage( bool on )
+{
+	g_lodgenArrayAlphaCov = on;
+}
+
 namespace
 {
 
 //! One layer of a DX10 texture array: the full mip chain, BC1 or BC3, appended to `out`.
+//! `covRef` 0..254 (BC3 only): WwAlphaCov::preserve over the chain at that ref; -1 = off, the bytes unchanged.
 static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int h, bool bc3,
-	std::vector<quint8> & out, int maxMips = 0, bool bc7 = false )
+	std::vector<quint8> & out, int maxMips = 0, bool bc7 = false, int covRef = -1, int * covLevels = nullptr )
 {
 	if ( bc7 )
 		bc3 = true;   // alpha rides the mip chain; blocks are 16 bytes
@@ -6845,9 +6858,11 @@ static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int
 	const quint32 blockBytes = bc3 ? 16 : 8;
 	mw = w;
 	mh = h;
+	std::vector<size_t> levelAt;	// lane LODCOV1: each level's offset in `out` (pointers only after the last resize)
 	for ( const std::vector<quint32> & mip : mips ) {
 		const int bw = ( mw + 3 ) / 4, bh = ( mh + 3 ) / 4;
 		const size_t at = out.size();
+		levelAt.push_back( at );
 		out.resize( at + size_t( bw ) * bh * blockBytes );
 		// BC7 on the GPU when it is on (no worse on the CPU's error measure, not its bytes; src/features/far-lod/lodgengpu.h), else the loop below
 		const bool onGpu = bc7 && lodgenGpuEncodeBc7( mip.data(), mw, mh, kCardNormalBc7Weights, out.data() + at );
@@ -6897,6 +6912,16 @@ static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int
 		mw = qMax( 4, mw / 2 );
 		mh = qMax( 4, mh / 2 );
 	}
+	// lane LODCOV1: level 0 untouched; each later level scaled, tie-broken and its alpha half re-encoded to
+	// level 0's coverage at `covRef` (the colour half of every block is never touched)
+	if ( covRef >= 0 && covRef <= 254 && bc3 && !bc7 && levelAt.size() > 1 ) {
+		std::vector<std::uint8_t *> lv( levelAt.size() );
+		for ( size_t i = 0; i < levelAt.size(); i++ )
+			lv[i] = out.data() + levelAt[i];
+		const int n = WwAlphaCov::preserve( lv.data(), int( lv.size() ), w, h, covRef );
+		if ( covLevels )
+			*covLevels += n;
+	}
 	return int( mips.size() );
 }
 
@@ -6904,7 +6929,8 @@ static int lodgenEncodeArrayLayer( const std::vector<quint32> & bgra, int w, int
  *  layer after layer, behind a DDS header whose fourCC is DX10 and whose
  *  extension header carries the DXGI format and the array size. */
 bool lodgenWriteDdsArray( const QString & path, int w, int h,
-	const std::vector<std::vector<quint32>> & layers, bool bc3, int maxMips = 0, bool bc7 = false )
+	const std::vector<std::vector<quint32>> & layers, bool bc3, int maxMips = 0, bool bc7 = false,
+	const std::vector<int> * covRefs = nullptr, int * covLevels = nullptr )
 {
 	if ( bc7 )
 		bc3 = true;
@@ -6915,8 +6941,9 @@ bool lodgenWriteDdsArray( const QString & path, int w, int h,
 		return false;
 	std::vector<quint8> data;
 	int mips = 0;
-	for ( const std::vector<quint32> & layer : layers )
-		mips = lodgenEncodeArrayLayer( layer, w, h, bc3, data, maxMips, bc7 );
+	for ( size_t li = 0; li < layers.size(); li++ )
+		mips = lodgenEncodeArrayLayer( layers[li], w, h, bc3, data, maxMips, bc7,
+			( covRefs && li < covRefs->size() ) ? ( *covRefs )[li] : -1, covLevels );
 	const quint32 blockBytes = bc3 ? 16 : 8;
 	quint32 hdr[32] = { 0 };
 	hdr[0] = 0x20534444;            // 'DDS '
@@ -7262,7 +7289,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	};
 	struct ShapeSrc { QString tex0, tex1, tex7, material; float smoothness = 1.0f, specMult = 1.0f;
 		Color3 emitColor = Color3( 0.0f, 0.0f, 0.0f ); float emitMult = 1.0f;
-		bool ownEmit = false; bool alphaTested = false; };
+		bool ownEmit = false; bool alphaTested = false;
+		int alphaRef = -1; };	// lane LODCOV1: the alpha property's threshold, -1 = none
 	auto shapeTextures = []( NifModel & nif, const QModelIndex & iShape, ShapeSrc & s ) {
 		QModelIndex iShader = nif.getBlockIndex( nif.getLink( iShape, "Shader Property" ) );
 		if ( !iShader.isValid() )
@@ -7284,7 +7312,13 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 		s.emitMult = nif.get<float>( iShader, "Emissive Multiple" );
 		s.ownEmit = ( nif.get<quint32>( iShader, "Shader Flags 1" )
 			& LOD_OWN_EMIT ) != 0;
-		s.alphaTested = nif.getBlockIndex( nif.getLink( iShape, "Alpha Property" ) ).isValid();
+		{
+			const QModelIndex iAlpha = nif.getBlockIndex( nif.getLink( iShape, "Alpha Property" ) );
+			s.alphaTested = iAlpha.isValid();
+			// the ref the far field tests this material at: the .lodo row carries the chunk shape's threshold
+			// wherever it has an alpha property (nativeemit.cpp row.alphaThreshold), so the same rule here
+			s.alphaRef = s.alphaTested ? qBound( 0, nif.get<int>( iAlpha, "Threshold" ), 255 ) : -1;
+		}
 		return !s.tex0.isEmpty();
 	};
 	// the chunk's manifest names each shape's SOURCE material (`M <block> <material>`);
@@ -7307,6 +7341,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	auto sourceKey = []( const ShapeSrc & s ) {
 		return ( s.material.isEmpty() ? s.tex0 : s.material ).toLower();
 	};
+	int covRefConflicts = 0;	// lane LODCOV1: one source key (or one merged layer) seen at two thresholds
 
 	// pass 1: every distinct source, keyed by material (else diffuse), lower-case
 	QMap<QString, ShapeSrc> sources;     // QMap for a stable order
@@ -7333,8 +7368,12 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			s.material = mats.value( b );
 			ShapeSrc & keep = sources[sourceKey( s )];
 			const bool at = keep.alphaTested || s.alphaTested;
+			const int ref = keep.alphaRef >= 0 ? keep.alphaRef : s.alphaRef;
+			if ( keep.alphaRef >= 0 && s.alphaRef >= 0 && keep.alphaRef != s.alphaRef )
+				covRefConflicts++;
 			keep = s;
 			keep.alphaTested = at;
+			keep.alphaRef = ref;
 		}
 	}
 	if ( sources.isEmpty() )
@@ -7356,6 +7395,9 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			s.smoothness = e.smoothness; s.specMult = e.specMult;
 			s.emitColor = Color3( e.emitColor[0], e.emitColor[1], e.emitColor[2] );
 			s.emitMult = e.emitMult; s.ownEmit = e.ownEmit; s.alphaTested = e.alphaTested;
+			// a library row's threshold is the chunk builder's LOD law (every LOD material at 128, the
+			// bucket's alphaThreshold), which is what its .lodo row carries
+			s.alphaRef = e.alphaTested ? 128 : -1;
 			if ( s.tex0.isEmpty() && s.material.isEmpty() )
 				continue;
 			const QString k = sourceKey( s );
@@ -7377,7 +7419,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	 * sidecar: a source .lodm's emissive texture where one was named, the
 	 * COLOUR texture where the vanilla glow rule composed it (colour x its own
 	 * alpha), and empty where the layer emits nothing. */
-	struct Layer { QString key, color, normal, mask, emissiveFrom, lodm; float emissiveScale = 0.0f; bool extra = false; };
+	struct Layer { QString key, color, normal, mask, emissiveFrom, lodm; float emissiveScale = 0.0f; bool extra = false;
+		int covRef = -1; };	// lane LODCOV1: the source's alpha ref, for the colour sheet's coverage mips
 	// `alias`: a source key whose composed texels are IDENTICAL to a layer already in the class (all four
 	// sheets, bit for bit, and the same emissive multiple) -> that layer.
 	struct ArrayClass { bool pbr = false; int w = 0, h = 0; QVector<Layer> layers; std::vector<std::vector<quint32>> bc, n, rm, em;
@@ -7610,6 +7653,8 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			}
 			if ( same >= 0 ) {
 				// the same texels under another spelling: its placements take that layer
+				if ( cls.layers[same].covRef != src.alphaRef )
+					covRefConflicts++;
 				cls.alias.insert( srcKey, same );
 				mergedLayers++;
 				fprintf( stderr, "lodgen: arrays: %s = layer %d (%s), identical texels\n",
@@ -7619,6 +7664,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			cls.byHash[hv].append( cls.layers.size() );
 		}
 		cls.layers.append( Layer{ srcKey, colorPath, normalPath, maskPath, emissiveFrom, lodmPath, emissiveScale, extraSources.contains( srcKey ) } );
+		cls.layers.last().covRef = src.alphaRef;
 		if ( cls.layers.last().extra )
 			extraLayers++;
 		cls.bc.push_back( std::move( bc ) );
@@ -7645,6 +7691,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	// familyLayer, appended on the END, the slice of the family's own colour/mask sheets
 	ss << "# lodgen texture arrays 6: family class layer lodm color normal mask emissive source emissiveScale familyLayer (docs/LODGEN_IMPOSTOR_SPEC.md)\n";
 	int arrays = 0, textures = 0, legacyClasses = 0, pbrClasses = 0, blackEmissiveDropped = 0;
+	int covLayers = 0, covLevels = 0;	// lane LODCOV1: colour layers given coverage mips, levels rewritten
 	// A BLACK EMISSIVE IS NOT WRITTEN.
 	const bool keepBlackEmissive = !wwEnv( "WW_LODGEN_KEEP_BLACK_EMISSIVE" ).isEmpty();
 	// ONE SET PER SIZE: `<ws>.LodgenArrays.<WxH>`, no family in the name.
@@ -7691,10 +7738,20 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 				{ colorSfx, &cls.bc, true }, { maskSfx, &cls.rm, true },
 				// the emissive is BC1: three channels and no alpha to carry
 				{ emSfx, &cls.em, false } };
+			std::vector<int> covRefs;	// lane LODCOV1: the colour sheet's per-layer refs, only with the switch on
+			if ( g_lodgenArrayAlphaCov ) {
+				covRefs.reserve( size_t( cls.layers.size() ) );
+				for ( const Layer & L : cls.layers ) {
+					covRefs.push_back( L.covRef );
+					if ( L.covRef >= 0 && L.covRef <= 254 )
+						covLayers++;
+				}
+			}
 			for ( const auto & s : sheets ) {
 				if ( s.px == &cls.em && !writeEmissive )
 					continue;
-				if ( !lodgenWriteDdsArray( fileBase + s.suffix, cls.w, cls.h, *s.px, s.bc3 ) )
+				const std::vector<int> * refs = ( s.px == &cls.bc && !covRefs.empty() ) ? &covRefs : nullptr;
+				if ( !lodgenWriteDdsArray( fileBase + s.suffix, cls.w, cls.h, *s.px, s.bc3, 0, false, refs, &covLevels ) )
 					return fail( QString( "could not write %1" ).arg( fileBase + s.suffix ) );
 				arrays++;
 			}
@@ -7844,6 +7901,14 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	if ( report )
 		*report += QString( "; opt-ins (source .lodm): %1 subsurface map(s) not opted in (0), %2 source(s) opted into glow" )
 			.arg( sssNotOptedIn ).arg( glowOptIns );
+	// lane LODCOV1: only with the switch on, so the line stays the rung's without it
+	if ( g_lodgenArrayAlphaCov ) {
+		const QString cov = QString( "alpha coverage mips: %1 colour layer(s) alpha-tested, %2 mip level(s) rewritten, %3 threshold conflict(s)" )
+			.arg( covLayers ).arg( covLevels ).arg( covRefConflicts );
+		fprintf( stderr, "lodgen: arrays: %s\n", cov.toLocal8Bit().constData() );
+		if ( report )
+			*report += QStringLiteral( "; " ) + cov;
+	}
 	return true;
 }
 

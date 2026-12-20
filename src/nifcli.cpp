@@ -7387,6 +7387,8 @@ int usage()
 		  << "  lodgen <file.esm> --worldspace HEX --terrain-region X0 Y0 X1 Y1\n"
 		  << "         --list-impostor-candidates [--candidates missing|trees]\n"
 		  << "         --card-half-aux                 impostor normal, mask and emissive\n"
+		  << "         --array-alpha-coverage          object texture arrays: the colour sheet's\n"
+		  << "                                         mips keep level 0's alpha-test coverage\n"
 		  << "                                         sheets at half the base colour's side\n"
 		  << "                                         (54% off a card; the silhouette is in\n"
 		  << "                                         the base colour's alpha and never divides)\n"
@@ -9621,6 +9623,7 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--atlas" ) ) lgAtlas = true;
 		else if ( t == QLatin1String( "--no-atlas" ) ) lgAtlas = false;
 		else if ( t == QLatin1String( "--arrays" ) ) lgArrays = true;
+		else if ( t == QLatin1String( "--array-alpha-coverage" ) ) lodgenSetArrayAlphaCoverage( true );
 		else if ( t == QLatin1String( "--no-arrays" ) ) lgArrays = false;
 		else if ( t == QLatin1String( "--merge" ) ) lgMerge = true;
 		else if ( t == QLatin1String( "--no-merge" ) ) lgMerge = false;

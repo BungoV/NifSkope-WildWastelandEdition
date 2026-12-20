@@ -1057,6 +1057,10 @@ struct LodgenArraySource
 bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dataRoot,
 	const QString & arrayFileBase, const QString & arrayGameBase, QString * report, QString * error,
 	const std::vector<LodgenArraySource> * extras = nullptr, bool writeAssignments = true );
+/*! Lane LODCOV1: the arrays' colour sheet (`_d` / `_bc`) keeps level 0's alpha-test coverage at every mip,
+ * per layer at the chunk shape's threshold -- the BGSM's cutoff where it tests alpha, else 128, the value the
+ * .lodo row carries (WwAlphaCov, src/gl/wwalphacov.h). CLI `--array-alpha-coverage`. */
+void lodgenSetArrayAlphaCoverage( bool on );     // false = off = the rung's bytes
 
 /*! The mesh-LOD sheets' subsurface byte, alone (lane LODSSS1): for every line
  * `<w> <h> <name> <tex0|-> <source key>` of listPath (tex0 = the source's diffuse,
