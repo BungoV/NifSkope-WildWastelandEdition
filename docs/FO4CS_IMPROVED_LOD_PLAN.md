@@ -2220,9 +2220,16 @@ into this plan.
      source's true mean. `full` lands it at 1.019, and the trunk goes from
      0.923 to 0.995. Pictures (local, not committed):
      `notes/autorun1219/shots/tonecal2_trunk_cells.png` and
-     `tonecal2_modstack_elm.png`. Not the default yet: the switch has
-     been measured on one region, and the 1.019 shows the BC3 re-encode
-     still adds about 2% on sparse alpha.
+     `tonecal2_modstack_elm.png`. Per channel, the elm cells against their
+     sources' true linear means are: branch R 0.868 / G 0.846 / B 0.684
+     with the grid, and 1.040 / 1.010 / 0.914 with `full`; trunk
+     0.955 / 0.910 / 0.946 with the grid, and 0.988 / 0.997 / 0.993 with
+     `full`. The branch's leftover is not a uniform gain. Its true blue is
+     nearly black (0.027 linear, yellow leaves), and this cell is a 512 →
+     256 resample. Whether the resample or the BC3 encode causes the blue
+     loss is NOT measured. `full` still tone-matched one of these two cells;
+     the log does not say which. Not the default yet: the switch has been
+     measured on one region.
 3. **Near-to-far AO transition matching (`HlodNearAo`, `HlodProxyAo`, `HlodAoSelfBake`):**
    Match ambient occlusion response across the loaded-cell <-> HLOD boundary so
    distant structures and terrain seams do not brighten or darken abruptly on
