@@ -184,6 +184,7 @@ bool lodgenNativeActive();
  *  of level 0; `placementAo` false is `--native-no-placement-ao`, the exact way
  *  back to a `.lodi` with no AO blob and no version 5. */
 void lodgenNativeLadderOptions( bool libraryNear, bool ladderFoliage, float silhouetteMin, bool placementAo );
+void lodgenNativeProxyFallback( bool enabled );
 //! v6 (2026-09-18): the per-instance vertex-AO stream; false is `--native-no-vertex-ao`, the .lodi stays v5.
 void lodgenNativeVertexAoOption( bool on );
 /*! v7 (2026-09-18): the group table and the per-vertex sky stream, one switch

@@ -2824,6 +2824,7 @@ static LodtWaterOptions lodlWaterDefaults()
 static LodtWaterOptions gLodlWater = lodlWaterDefaults();
 static bool gLodlHorizonFill = false;
 static bool gLodExteriorOccluders = false;
+static bool gLodProxyFallback = false;
 
 /*! INCREMENTAL REGENERATION (lane INCR1, 2026-09-12), filled by the argument
  *  loop for the same reason gLodlWater is: cmdLodgen already carries
@@ -4341,6 +4342,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 		if ( !nativeDir.isEmpty() && !skipRedundantLodo ) {
 			// the v4/v5 knobs are sticky and read by Begin; set them first
 			lodgenNativeLadderOptions( libraryNear, ladderFoliage, silhouetteMin, placementAo );
+			lodgenNativeProxyFallback( gLodProxyFallback );
 			lodgenNativeVertexAoOption( vertexAo );
 			lodgenNativeLodiV7Option( lodiV7 );
 			lodgenNativeScrappableOption( scrappable );
@@ -9179,6 +9181,7 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--lodl" ) ) lgLodtDir = next();
 		else if ( t == QLatin1String( "--horizon-fill" ) ) gLodlHorizonFill = true;
 		else if ( t == QLatin1String( "--exterior-occluders" ) ) gLodExteriorOccluders = true;
+		else if ( t == QLatin1String( "--proxy-fallback" ) ) gLodProxyFallback = true;
 		/* The retired spellings NAME their replacement instead of falling into
 		 * the generic "unknown option": these two are the commands a harness,
 		 * a script or bungo's own shell history will still be carrying, and a

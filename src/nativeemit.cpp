@@ -107,6 +107,7 @@ struct State
 	 *  a behaviour change). `ladderFoliage` and `silhouetteMin` are the other
 	 *  two knobs; they travel to `LodoLibrary` unchanged. */
 	bool libraryNear = false;   // bungo 2026-09-17: authored LODs only
+	bool proxyFallback = false; // §10.1 #4: near MODL fallback for modded statics missing MNAM _LOD.nif
 	bool ladderFoliage = LODO_LADDER_FOLIAGE_DEFAULT;
 	float silhouetteMin = LODO_SILHOUETTE_MIN_DEFAULT;
 	/*! v5 (lane NATIVE1c), the placement-AO module. `--native-no-placement-ao`
@@ -180,6 +181,7 @@ State & st()
 struct NativeLadderOptions
 {
 	bool libraryNear = false;   // bungo 2026-09-17: authored LODs only
+	bool proxyFallback = false; // §10.1 #4: near MODL fallback for modded statics missing MNAM _LOD.nif
 	bool ladderFoliage = LODO_LADDER_FOLIAGE_DEFAULT;
 	float silhouetteMin = LODO_SILHOUETTE_MIN_DEFAULT;
 	bool placementAo = true;
@@ -1098,6 +1100,7 @@ void lodgenNativeBegin( const EsmWorld * world, const QString & outDir, NativeMo
 	s.occluders = buildOccluders;
 	const NativeLadderOptions & o = ladderOpts();
 	s.libraryNear = o.libraryNear;
+	s.proxyFallback = o.proxyFallback;
 	s.ladderFoliage = o.ladderFoliage;
 	s.silhouetteMin = o.silhouetteMin;
 	s.placementAo = o.placementAo;
@@ -1120,6 +1123,11 @@ void lodgenNativeLadderOptions( bool libraryNear, bool ladderFoliage, float silh
 	o.ladderFoliage = ladderFoliage;
 	o.silhouetteMin = silhouetteMin;
 	o.placementAo = placementAo;
+}
+
+void lodgenNativeProxyFallback( bool enabled )
+{
+	ladderOpts().proxyFallback = enabled;
 }
 
 void lodgenNativeVertexAoOption( bool on )
@@ -2840,8 +2848,15 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			for ( int k = 1; k < 4; k++ )
 				out[k] = lb.models[k - 1];
 		} else {
-			for ( int k = 0; k < 4; k++ )
+			bool anyMnam = false;
+			for ( int k = 0; k < 4; k++ ) {
 				out[k] = lb.models[k];
+				if ( !out[k].isEmpty() ) anyMnam = true;
+			}
+			if ( !anyMnam && s.proxyFallback && !lb.model.isEmpty() ) {
+				out[0] = lb.model;
+				return true;
+			}
 		}
 		return haveNear;
 	};
