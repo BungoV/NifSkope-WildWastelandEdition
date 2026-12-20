@@ -35,9 +35,13 @@ const unsigned char * ESMFile::uncompressRecord(ESMRecord& r)
   compressedSize = compressedSize - 4;
   buf.setPosition(offs);
   unsigned int  uncompressedSize = buf.readUInt32();
-  zlibBufRecord = 0xFFFFFFFFU;
-  zlibBuf.back().resize(size_t(offs) + uncompressedSize);
-  unsigned char *p = zlibBuf.back().data();
+  const bool cacheSlot = (zlibBuf.size() < zlibBuf.capacity());
+  static thread_local std::vector< unsigned char > tlsZlibBuf;
+  std::vector< unsigned char >& dstBuf = cacheSlot ? zlibBuf.back() : tlsZlibBuf;
+  if (cacheSlot)
+    zlibBufRecord = 0xFFFFFFFFU;
+  dstBuf.resize(size_t(offs) + uncompressedSize);
+  unsigned char *p = dstBuf.data();
   std::memcpy(p, buf.data(), offs);
   p[4] = (unsigned char) (uncompressedSize & 0xFF);
   p[5] = (unsigned char) ((uncompressedSize >> 8) & 0xFF);
@@ -50,13 +54,13 @@ const unsigned char * ESMFile::uncompressRecord(ESMRecord& r)
                          buf.data() + (offs + 4), compressedSize);
   if (recordSize != uncompressedSize)
     errorMessage("invalid compressed record size");
-  if (zlibBuf.size() < zlibBuf.capacity())
+  if (cacheSlot)
   {
     zlibBuf.emplace_back();
     r.flags = r.flags & ~0x00040000U;
     r.fileData = p;
+    zlibBufRecord = r.formID;
   }
-  zlibBufRecord = r.formID;
   return p;
 }
 
@@ -271,6 +275,9 @@ ESMFile::ESMFile(
     std::vector< unsigned char >  ownBeyondMasters(esmFiles.size(), 0);
     // input index -> light slot | 0x80000000 (0 = full plugin)
     std::vector< std::uint32_t >  lightTag(esmFiles.size(), 0U);
+    // Wave 307: Track full-plugin slots separately from esmFiles index so light plugins never consume 0x00..0xFD
+    std::vector< std::uint32_t >  fullSlot(esmFiles.size(), 0U);
+    std::uint32_t nextFullSlot = 0U;
     std::vector< std::string > baseNames(tmpFileNames.size());
     for (size_t i = 0; i < tmpFileNames.size(); i++)
     {
@@ -305,15 +312,12 @@ ESMFile::ESMFile(
       if (recordHdrSize >= 24 && buf.size() >= 24)
         fileFormVersion = FileBuffer::readUInt16Fast(buf.data() + 20);
       ownBeyondMasters[i] = (unsigned char) (fileFormVersion < 0xC0U);
-      // light plugin (.esl, or TES4 flag 0x200), Skyrim SE / Fallout 4
-      // only: the game numbers it FE + slot in load order among light
-      // plugins; WW_ESM_LIGHT_RED=full brings back the full-slot numbering
-      if (ownBeyondMasters[i] && recordHdrSize >= 24 && !lightRed &&
-          lightFiles.size() < 0x1000)
+      // Wave 307: Allow light plugins (.esl / TES4 flag 0x200) across FO4, FO76, SSE, & Starfield
+      bool isLight = false;
+      if (recordHdrSize >= 24 && !lightRed && lightFiles.size() < 0x1000)
       {
         const std::string&  b = baseNames[i];
-        bool  isLight = (FileBuffer::readUInt32Fast(buf.data() + 8) & 0x200U)
-                        != 0U;
+        isLight = (FileBuffer::readUInt32Fast(buf.data() + 8) & 0x200U) != 0U;
         if (b.length() > 4 && b.compare(b.length() - 4, 4, ".esl") == 0)
           isLight = true;
         if (isLight)
@@ -322,6 +326,8 @@ ESMFile::ESMFile(
           lightFiles.push_back(std::uint32_t(i));
         }
       }
+      if (!isLight)
+        fullSlot[i] = nextFullSlot++;
       while ((buf.getPosition() + 6) <= endPos)
       {
         unsigned int  tag = buf.readUInt32Fast();
@@ -342,7 +348,7 @@ ESMFile::ESMFile(
           {
             if (baseNames[k] == name)
             {
-              m[masterCnt] = (lightTag[k] ? lightTag[k] : std::uint32_t(k));
+              m[masterCnt] = (lightTag[k] ? lightTag[k] : fullSlot[k]);
               break;
             }
           }
@@ -353,11 +359,11 @@ ESMFile::ESMFile(
       if (ownBeyondMasters[i])
       {
         for (size_t k = masterCnt; k < 256; k++)
-          m[k] = (lightTag[i] ? lightTag[i] : std::uint32_t(i));
+          m[k] = (lightTag[i] ? lightTag[i] : fullSlot[i]);
       }
       else if (masterCnt < 256)
       {
-        m[masterCnt] = std::uint32_t(i);
+        m[masterCnt] = (lightTag[i] ? lightTag[i] : fullSlot[i]);
       }
     }
 

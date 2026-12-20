@@ -471,7 +471,7 @@ BTDFile::BTDFile(const char *fileName)
   zlibBlocksDataOffs = filePos;
   nCompressedBlocks = (filePos - zlibBlocksTableOffs) >> 3;
   (void) readUInt8();
-  setTileCacheSize(2);
+  setTileCacheSize(32);
 }
 
 BTDFile::~BTDFile()

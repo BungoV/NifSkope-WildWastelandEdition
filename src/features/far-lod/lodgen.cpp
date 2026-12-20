@@ -2704,13 +2704,16 @@ const QVector<LodSrcShape> & lodgenLoadModel( const QString & dataRoot,
 				if ( iTexSet.isValid() ) {
 					QModelIndex iArr = src.getIndex( iTexSet, "Textures" );
 					if ( iArr.isValid() ) {
-						s.tex0 = src.get<QString>( src.getIndex( iArr, 0 ) );
-						s.tex1 = src.get<QString>( src.getIndex( iArr, 1 ) );
-						if ( src.get<int>( iTexSet, "Num Textures" ) > 7 )
-							s.tex7 = src.get<QString>( src.getIndex( iArr, 7 ) );
-						if ( src.get<int>( iTexSet, "Num Textures" ) > 3 )
-							s.g2pTex = src.get<QString>( src.getIndex( iArr, 3 ) );
 						const int nTex = src.get<int>( iTexSet, "Num Textures" );
+						if ( nTex > 0 ) s.tex0 = src.get<QString>( src.getIndex( iArr, 0 ) );
+						if ( nTex > 1 ) s.tex1 = src.get<QString>( src.getIndex( iArr, 1 ) );
+						// Wave 307: FO76 BSVersion 155 places Reflectance/Lighting in slots 8/9 when slot 7 is empty
+						if ( nTex > 7 )
+							s.tex7 = src.get<QString>( src.getIndex( iArr, 7 ) );
+						if ( s.tex7.isEmpty() && nTex > 9 )
+							s.tex7 = src.get<QString>( src.getIndex( iArr, 9 ) );
+						if ( nTex > 3 )
+							s.g2pTex = src.get<QString>( src.getIndex( iArr, 3 ) );
 						for ( int t = 0; t < nTex; t++ )
 							nf.textures.append( src.get<QString>( src.getIndex( iArr, t ) ) );
 					}

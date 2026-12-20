@@ -170,7 +170,23 @@ bool lodgenLoadOrderFromMo2( const QString & profileDir, const QString & modsDir
 	};
 	lo.profileDir = clean( profileDir );
 	const QString instance = QDir::cleanPath( lo.profileDir + QStringLiteral( "/../.." ) );
-	lo.modsDir = modsDir.isEmpty() ? instance + QStringLiteral( "/mods" ) : clean( modsDir );
+	// Wave 307: Read custom mods_directory / overwrite_directory from ModOrganizer.ini if present
+	QString iniModsDir, iniOverwriteDir;
+	{
+		QStringList iniLines;
+		if ( readLines( instance + QStringLiteral( "/ModOrganizer.ini" ), &iniLines ) ) {
+			auto expandBase = [&]( QString p ) {
+				p.replace( QLatin1String( "%BASE_DIR%" ), instance, Qt::CaseInsensitive );
+				return clean( p );
+			};
+			const QString md = iniValue( iniLines, QStringLiteral( "mods_directory" ) );
+			if ( !md.isEmpty() ) iniModsDir = expandBase( md );
+			const QString ow = iniValue( iniLines, QStringLiteral( "overwrite_directory" ) );
+			if ( !ow.isEmpty() ) iniOverwriteDir = expandBase( ow );
+		}
+	}
+	lo.modsDir = !modsDir.isEmpty() ? clean( modsDir )
+		: ( !iniModsDir.isEmpty() ? iniModsDir : ( instance + QStringLiteral( "/mods" ) ) );
 	if ( !dataDir.isEmpty() ) {
 		lo.dataDir = clean( dataDir );
 		lo.dataFrom = QStringLiteral( "--data-root" );
@@ -186,10 +202,10 @@ bool lodgenLoadOrderFromMo2( const QString & profileDir, const QString & modsDir
 	if ( !QFileInfo( lo.modsDir ).isDir() )
 		return refuse( QStringLiteral( "no mods folder at %1 (name it with --mo2-mods)" ).arg( lo.modsDir ) );
 	if ( lo.dataDir.isEmpty() )
-		return refuse( QStringLiteral( "no game Data folder: no ModOrganizer.ini names one for %1; pass --data-root <Fallout 4/Data>" ).arg( instance ) );
+		return refuse( QStringLiteral( "no game Data folder: no ModOrganizer.ini names one for %1; pass --data-root <Game/Data>" ).arg( instance ) );
 	if ( !QFileInfo( lo.dataDir ).isDir() )
 		return refuse( QStringLiteral( "the game Data folder %1 (from %2) is not a folder" ).arg( lo.dataDir, lo.dataFrom ) );
-	const QString ow = instance + QStringLiteral( "/overwrite" );
+	const QString ow = !iniOverwriteDir.isEmpty() ? iniOverwriteDir : ( instance + QStringLiteral( "/overwrite" ) );
 	if ( QFileInfo( ow ).isDir() )
 		lo.overwriteDir = ow;
 
@@ -222,14 +238,32 @@ bool lodgenLoadOrderFromMo2( const QString & profileDir, const QString & modsDir
 
 	// the plugins: masters from Data, then plugins.txt's `*` lines
 	lo.plugins = lodgenLoadOrderMasters( lo.dataDir );
-	if ( lo.plugins.isEmpty() || lowerBase( lo.plugins.first() ) != QLatin1String( "fallout4.esm" ) )
-		return refuse( QStringLiteral( "Fallout4.esm is not in %1" ).arg( lo.dataDir ) );
+	if ( lo.plugins.isEmpty() )
+		return refuse( QStringLiteral( "no supported base master (Fallout4.esm / SeventySix.esm / Skyrim.esm / Starfield.esm) found in %1" ).arg( lo.dataDir ) );
 	lo.masters = int( lo.plugins.size() );
 	for ( int i = 0; i < lo.plugins.size(); i++ )
 		lo.pluginFrom << QStringLiteral( "data" );
 	QSet<QString> have;
 	for ( const QString & p : lo.plugins )
 		have.insert( lowerBase( p ) );
+
+	// Wave 307: O(M) single-pass plugin lookup index (overwrite -> enabled mods in priority order -> Data)
+	QHash<QString, std::pair<QString, QString>> pluginIndex;
+	const QStringList plugFilters = { QStringLiteral( "*.esm" ), QStringLiteral( "*.esp" ), QStringLiteral( "*.esl" ) };
+	auto indexFolder = [&]( const QString & dirPath, const QString & sourceLabel ) {
+		const QDir d( dirPath );
+		for ( const QString & fn : d.entryList( plugFilters, QDir::Files ) ) {
+			const QString key = fn.toLower();
+			if ( !pluginIndex.contains( key ) )
+				pluginIndex.insert( key, { d.filePath( fn ), sourceLabel } );
+		}
+	};
+	if ( !lo.overwriteDir.isEmpty() )
+		indexFolder( lo.overwriteDir, QStringLiteral( "overwrite" ) );
+	for ( const QString & modName : enabled )
+		indexFolder( lo.modsDir + QChar( '/' ) + modName, modName );
+	indexFolder( lo.dataDir, QStringLiteral( "data" ) );
+
 	int lineNo = 0;
 	for ( const QString & raw : pluginsTxt ) {
 		lineNo++;
@@ -239,25 +273,12 @@ bool lodgenLoadOrderFromMo2( const QString & profileDir, const QString & modsDir
 		const QString name = l.mid( 1 ).trimmed();
 		if ( name.isEmpty() || have.contains( name.toLower() ) )
 			continue;
-		QString found, from;
-		if ( !lo.overwriteDir.isEmpty() && QFileInfo( lo.overwriteDir + QChar( '/' ) + name ).isFile() ) {
-			found = lo.overwriteDir + QChar( '/' ) + name;
-			from = QStringLiteral( "overwrite" );
-		}
-		for ( int m = 0; found.isEmpty() && m < enabled.size(); m++ ) {
-			const QString p = lo.modsDir + QChar( '/' ) + enabled.at( m ) + QChar( '/' ) + name;
-			if ( QFileInfo( p ).isFile() ) {
-				found = p;
-				from = enabled.at( m );
-			}
-		}
-		if ( found.isEmpty() && QFileInfo( lo.dataDir + QChar( '/' ) + name ).isFile() ) {
-			found = lo.dataDir + QChar( '/' ) + name;
-			from = QStringLiteral( "data" );
-		}
-		if ( found.isEmpty() )
+		const auto hit = pluginIndex.constFind( name.toLower() );
+		if ( hit == pluginIndex.constEnd() )
 			return refuse( QStringLiteral( "plugin '%1' (plugins.txt line %2) is in no enabled mod folder, "
 				"not in overwrite and not in %3" ).arg( name ).arg( lineNo ).arg( lo.dataDir ) );
+		const QString found = hit->first;
+		const QString from = hit->second;
 		/* The plugin list travels as ONE comma-joined string (EsmWorld, the
 		 * load-order hash, the bake record all split it on ','), so a comma
 		 * inside a path would cut it in two somewhere downstream. */

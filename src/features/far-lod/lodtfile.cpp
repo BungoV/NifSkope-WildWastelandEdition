@@ -4034,7 +4034,7 @@ bool lodtWriteBtd( const QString & btdPath, const QString & outDir,
 	 * the cap is what keeps a very wide worldspace from trading this for
 	 * swapping. */
 	const int tilesPerRow = ( btd->getCellMaxX() - btd->getCellMinX() + 8 ) / 8;
-	btd->setTileCacheSize( size_t( qBound( 16, tilesPerRow + 2, 96 ) ) );
+	btd->setTileCacheSize( size_t( qBound( 16, tilesPerRow + 2, 128 ) ) );
 
 	const float hMin = btd->getMinHeight();
 	const float hMax = btd->getMaxHeight();
