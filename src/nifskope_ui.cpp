@@ -1739,8 +1739,14 @@ void NifSkope::wwPlaceHeadlessWindow( QWidget * w )
 	// Wave 216: NEVER teleport/resize/sink popups, menus, combo dropdowns, tooltips, or tool overlays
 	// (previously this moved every QMenu to monitor 2 at 1024x993 behind all windows on click #1!).
 	const Qt::WindowType wt = w->windowType();
-	if ( wt == Qt::Popup || wt == Qt::ToolTip || wt == Qt::Tool || qobject_cast<QMenu *>( w ) )
+	if ( wt == Qt::Popup || wt == Qt::ToolTip || wt == Qt::Tool || qobject_cast<QMenu *>( w ) ) {
+		// 2026-12-20 (lane AONEAR1): not moved, but still invisible when the run asked for it. These windows
+		// (26 px strips, 284..1106 wide) were logged visible at opacity 1.00 on the second monitor in every
+		// WW_WINDOW_VISIBLE=0 cell shot. Opacity only: a widget grab renders regardless of window opacity.
+		if ( wwHeadlessOpacity0() )
+			w->setWindowOpacity( 0.0 );
 		return;
+	}
 	w->setWindowState( w->windowState() & ~( Qt::WindowMaximized | Qt::WindowFullScreen ) );
 	// A WINDOW THAT REMEMBERS ITS OWN GEOMETRY KEEPS IT when that geometry lies wholly on a screen that is not
 	// the primary one.
