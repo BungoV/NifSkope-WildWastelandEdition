@@ -2466,6 +2466,79 @@ into this plan.
    HLOD vertex shader with the exact same CDLOD morph factor as the terrain
    shader so distant buildings, pylons, and trees never float above or sink into
    coarser terrain quads.
+
+   **Measured 2026-12-20 (lane TCONF1, offline, no build): the float/sink is under
+   one pixel at the 90th percentile, and the shader already holds what a bake
+   would carry.** Script `notes/autorun1219/fold/tconform.py` (local), output
+   `E:\trash\fold1\tconform.txt`. Inputs: the deployed
+   `Fo4CS_Bakes\FO4CSLOD\Commonwealth\Commonwealth.lodl` (v5, cells -96..95 both
+   ways, 32 samples a cell = 128 u, 4 stored levels, quantum 8 u) and the
+   `.lodi` beside it (v14, 184,431 placements, all inside the `.lodl`).
+   `delta_L = h_L - h_0` at each placement origin, where `h_L` is the level-0
+   grid sampled at stride 2^L and interpolated between (the CDLOD morph's own
+   target, FO4CS `FarTerrainQuadtree.hlsli` `QtCoarseHeight`). The script
+   interpolates bilinearly; the drawn mesh is two triangles a quad, and the two
+   agree at the kept samples and along the edges.
+
+   Controls, printed above the numbers:
+   * the bulk scatter wrote 37,748,736 of 37,748,736 level-0 samples exactly
+     once, and 400 random samples match the independent decoder
+     (`lodl_open_authority.py`) with 0 mismatches;
+   * known answer: `|h_L - h_0|` at 40,000 stride-8 lattice points is 0.0000 u
+     at every level;
+   * mapping refuter: the median `|origin z - ground|` is 182 u reading row 0
+     as south (the format) and 1,464 u reading it mirrored. The placements sit on
+     the ground as read (signed median -2.5 u).
+
+   | level | stride | p50 | p90 | p99 | max | > 32 u | > 128 u |
+   |---|---|---|---|---|---|---|---|
+   | 1 | 256 u | 3.6 | 16.6 | 50.9 | 389 | 2.8 % | 0.1 % |
+   | 2 | 512 u | 9.9 | 40.8 | 123.5 | 1,170 | 14.9 % | 0.9 % |
+   | 3 | 1,024 u | 22.7 | 86.2 | 239.1 | 2,054 | 38.4 % | 4.4 % |
+   | 4 | 2,048 u | 46.3 | 168.3 | 421.0 | 3,367 | 62.0 % | 16.2 % |
+   | 5 | 4,096 u | 87.4 | 308.5 | 757.0 | 3,880 | 77.9 % | 36.4 % |
+
+   (`|delta_L|` in game units, population 184,431 every row. Sinking is a little
+   more common than floating: at level 3, 44.8 % sink more than 8 u and 32.8 %
+   float more than 8 u.)
+
+   **On screen it nearly cancels.** FO4CS serves level L out to
+   `range0 * 2^L` (`ImprovedLODTerrainQuadtree.h`, `kDefaultRange0` = 24,576 u)
+   and morphs fully onto level L+1 at the band's far edge (`QtMorphK`). Both the
+   delta and the distance double per level. In pixels at a focal length of
+   1,000 px (1080p at a 70° vertical field is about 771 px; scale linearly), the
+   delta at each band's near edge and at its far edge (already morphed to L+1) is:
+
+   | band | p50 | p90 | p99 |
+   |---|---|---|---|
+   | L1 near / far | 0.15 / 0.20 | 0.67 / 0.83 | 2.07 / 2.51 |
+   | L2 near / far | 0.20 / 0.23 | 0.83 / 0.88 | 2.51 / 2.43 |
+   | L3 near / far | 0.23 / 0.24 | 0.88 / 0.86 | 2.43 / 2.14 |
+   | L4 near / far | 0.24 / 0.22 | 0.86 / 0.78 | 2.14 / 1.93 |
+   | L5 to L7 | 0.11 to 0.22 | 0.44 to 0.78 | 1.18 to 1.93 |
+
+   That is the default `range0`, the worst case: a larger split-distance
+   multiplier raises `range0` (up to 60,000 u) and scales every pixel figure down
+   by the same factor. The visible defect is the 1 % tail (2 to 2.5 px), on
+   cliffs and steep sites. What this does not measure: the footprint of a large
+   building (only its pivot is measured, so a building on a slope can still
+   tilt against the terrain at its corners), and whether the near/far
+   terrain seam adds its own step.
+
+   **Where the fix lands, and the cheaper route.** The baked `deltas[0..7]`
+   repeat what the runtime can compute exactly. FarDraw.hlsl already defines
+   `F4FSQuadtreeHeight` (the resident `.lodl` heightmap, `Load`, never filtered)
+   and includes the same `QtCoarseHeight` and `QtMorphK` the terrain draws with,
+   so an object vertex shader can evaluate the terrain's own morphed height at
+   its placement origin and subtract `h_0`. That keeps the object and the terrain
+   on one formula, with no bake field, no `.lodi` version bump and no
+   staleness when the `.lodl` is rebaked alone. Its cost is binding `Heightmap`,
+   `HeightRange` and the `FarTerrainQuadtreeConstants` (`QtOrigin`, `QtRange0`,
+   `QtMapSize`) in the object pass, in the FO4CS repo. The baked route would go
+   in the `.lodi` writer (`src/features/far-lod/lodifile.*`), which carries
+   another lane's uncommitted v14 (`objectlod1`) hunks and cannot be built on
+   until they land. Neither route is built; at under 1 px for 90 % of placements
+   this ranks below items 4 and 6.
 8. **True outer horizon ring (`HorizonRingBuilder`, `GeoTiff`):**
    Stitch a low-cost outer horizon ring beyond the playable cell grid matched to
    border elevation and atmospheric scattering, removing the hard world edge
