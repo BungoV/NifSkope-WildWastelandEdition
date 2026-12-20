@@ -1956,6 +1956,11 @@ public:
 				tr( "For modded statics that ship without authored _LOD.nif meshes, falls back\n"
 					"to their near MODL simplified through the seam-preserving ladder.\n"
 					"Command line: --proxy-fallback" ) );
+			xB( f, "LodgenMegabufferCheck", QStringLiteral( "megabuffer" ),
+				tr( "Quantized 36B megabuffer (.lodo v10)" ), false,
+				tr( "Phase B: packs 36-byte quantized vertices with 6-byte axis-angle TBN and\n"
+					"64 KiB streaming page tables into .lodo v10 for GPU-driven culling.\n"
+					"Command line: --megabuffer" ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2255,6 +2260,7 @@ public:
 			showExtra( "horizonFill", cs );
 			showExtra( "exteriorOccluders", cs );
 			showExtra( "proxyFallback", cs );
+			showExtra( "megabuffer", cs );
 			showExtra( "nativeLadder", cs );
 			showExtra( "nativeOccluders", cs );
 			showExtra( "nativeMode", cs );
@@ -3576,6 +3582,7 @@ private:
 			// and the occluders are the .lodi's box table. The ladder defaults OFF, the occluders ON.
 			lodgenNativeObjectBasedOption( xi( "nativeMode" ) == 1 );
 			lodgenNativeProxyFallback( xb( "proxyFallback" ) );
+	lodgenNativeMegabuffer( xb( "megabuffer" ) );
 			lodgenNativeBegin( world.get(), nativeDir, lodgenNativeLoadModel, &nativeDataRoot,
 				QString(), xb( "nativeLadder" ), xb( "nativeOccluders" ) );
 			// AGGREGATE RING-3 IMPOSTORS, armed the same way the command line arms them and refusing in the

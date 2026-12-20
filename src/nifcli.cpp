@@ -56,6 +56,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodoccluder.h"
 #include "features/far-lod/lodhorizon.h"
 #include "features/far-lod/lodpagepool.h"
+#include "features/far-lod/lodmegabuffer.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -2826,6 +2827,7 @@ static LodtWaterOptions gLodlWater = lodlWaterDefaults();
 static bool gLodlHorizonFill = false;
 static bool gLodExteriorOccluders = false;
 static bool gLodProxyFallback = false;
+static bool gLodMegabuffer = false;
 
 /*! INCREMENTAL REGENERATION (lane INCR1, 2026-09-12), filled by the argument
  *  loop for the same reason gLodlWater is: cmdLodgen already carries
@@ -4344,6 +4346,7 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 			// the v4/v5 knobs are sticky and read by Begin; set them first
 			lodgenNativeLadderOptions( libraryNear, ladderFoliage, silhouetteMin, placementAo );
 			lodgenNativeProxyFallback( gLodProxyFallback );
+	lodgenNativeMegabuffer( gLodMegabuffer );
 			lodgenNativeVertexAoOption( vertexAo );
 			lodgenNativeLodiV7Option( lodiV7 );
 			lodgenNativeScrappableOption( scrappable );
@@ -9183,6 +9186,7 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--horizon-fill" ) ) gLodlHorizonFill = true;
 		else if ( t == QLatin1String( "--exterior-occluders" ) ) gLodExteriorOccluders = true;
 		else if ( t == QLatin1String( "--proxy-fallback" ) ) gLodProxyFallback = true;
+		else if ( t == QLatin1String( "--megabuffer" ) ) gLodMegabuffer = true;
 		/* The retired spellings NAME their replacement instead of falling into
 		 * the generic "unknown option": these two are the commands a harness,
 		 * a script or bungo's own shell history will still be carrying, and a
@@ -9848,6 +9852,62 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return rc;
 	}
+	if ( cmd == QLatin1String( "megabuffer-selftest" ) ) {
+		QString log;
+		const int rc = lodMegabufferRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "megabuffer-pack" ) ) {
+		// Usage: -no-gui megabuffer-pack <in.lodo> <out.lodo>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ ) {
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) )
+				posArgs << a[i];
+		}
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: megabuffer-pack <in.lodo> <out.lodo>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		QElapsedTimer t;
+		t.start();
+		LodoHeader inH{};
+		LodoLibrary lib;
+		QString e;
+		if ( !lodoRead( posArgs[0], &inH, &lib, true, &e ) ) {
+			err() << "megabuffer-pack read failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		LodoMegabufferStats mst{};
+		if ( !lodoMegabufferBuild( lib, lib.megabuffer, &mst, &e ) ) {
+			err() << "megabuffer-pack build failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		LodoHeader outH{};
+		if ( !lodoWrite( posArgs[1], lib, &outH, &e ) ) {
+			err() << "megabuffer-pack write failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		LodoHeader checkH{};
+		LodoLibrary checkLib;
+		if ( !lodoRead( posArgs[1], &checkH, &checkLib, true, &e ) ) {
+			err() << "megabuffer-pack verify readback failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		out() << QString( "OK megabuffer-pack: v%1 -> v%2 | pages=%3 (rootPinned=%4) | clusters=%5 | verts=%6 | indices=%7 | megaBytes=%8 (%9 MB) | elapsed=%10 ms\n" )
+			.arg( inH.version ).arg( checkH.version ).arg( mst.pageCount ).arg( mst.rootPinnedPages )
+			.arg( mst.clusterCount ).arg( mst.vertexCount ).arg( mst.indexCount )
+			.arg( mst.totalBytes ).arg( double( mst.totalBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
 	if ( cmd == QLatin1String( "lodplan-selftest" ) ) {
 		QString log;
 		int rc = 0;
@@ -9855,6 +9915,7 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodHorizonRunSelfTest( log );
 		rc |= lodPagePoolRunSelfTest( log );
 		rc |= lodFarSweepRunSelfTest( log );
+		rc |= lodMegabufferRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

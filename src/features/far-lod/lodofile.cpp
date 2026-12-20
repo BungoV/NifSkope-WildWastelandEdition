@@ -5,6 +5,7 @@ BSD License - see nifskope.h
 ***** END LICENCE BLOCK *****/
 
 #include "lodofile.h"
+#include "lodmegabuffer.h"
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 #include "lodifile.h"
 #include "lodgenao.h"
@@ -60,6 +61,8 @@ constexpr int H_COLOURCOUNT = 0xD4, H_OFF_COLOURS = 0xD8, H_RESERVED_E0 = 0xE0;
 constexpr int H_OFF_CHARTS = 0xE0, H_RESERVED_E8 = 0xE8;
 //! v9 (Wave 101): the per-base error table offset takes 0xE8..0xEF; the pad is now 0xF0..0xFF (16 B).
 constexpr int H_OFF_BASE_ERRORS = 0xE8, H_RESERVED_F0 = 0xF0;
+//! v10 (Phase B): the quantized 36B megabuffer offset + byte length take 0xF0..0xFF.
+constexpr int H_OFF_MEGABUFFER = 0xF0, H_MEGABUFFER_BYTES = 0xF8;
 static_assert( H_RESERVED_F0 + 16 == int( LODO_HEADER_BYTES ), "LodoHeader stays strictly 256 bytes" );
 
 template <typename T> void putLE( QByteArray & b, int off, T v )
@@ -1922,6 +1925,9 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 	/* v9 (Wave 101): the parallel base-errors table raises the version to 9. */
 	if ( !lib.baseErrors.empty() )
 		h.version = LODO_VERSION_BASE_ERRORS;
+	/* v10 (Phase B): the quantized 36B megabuffer blob raises the version to 10. */
+	if ( !lib.megabuffer.isEmpty() )
+		h.version = LODO_VERSION_MEGABUFFER;
 	for ( size_t i = 0; i < lib.materials.size(); i++ ) {
 		if ( lib.materials[i].features & ~LODO_MAT_FEATURES_KNOWN )
 			return fail( QString( "material %1: features 0x%2 set reserved bits" ).arg( i ).arg( lib.materials[i].features, 0, 16 ) );
@@ -1998,6 +2004,14 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 		h.offBaseErrors = payload( lib.baseErrors.data(), quint64( lib.baseErrors.size() ) * sizeof( LodoBaseError ) );
 		crcOver( lib.baseErrors.data(), quint64( lib.baseErrors.size() ) * sizeof( LodoBaseError ) );
 	}
+	/* v10 (Phase B): 36-byte quantized megabuffer + 64 KiB page table after baseErrors, inside indexCrc32. */
+	h.offMegabuffer = 0;
+	h.megabufferBytes = 0;
+	if ( !lib.megabuffer.isEmpty() ) {
+		h.megabufferBytes = quint64( lib.megabuffer.size() );
+		h.offMegabuffer = payload( lib.megabuffer.constData(), h.megabufferBytes );
+		crcOver( lib.megabuffer.constData(), h.megabufferBytes );
+	}
 	h.indexCrc32 = icrc;
 	h.fileBytes = quint64( file.size() );
 
@@ -2037,6 +2051,8 @@ bool lodoWrite( const QString & path, const LodoLibrary & lib, LodoHeader * head
 	putLE<quint64>( file, H_OFF_COLOURS, h.offColours );
 	putLE<quint64>( file, H_OFF_CHARTS, h.offChartStream );
 	putLE<quint64>( file, H_OFF_BASE_ERRORS, h.offBaseErrors );
+	putLE<quint64>( file, H_OFF_MEGABUFFER, h.offMegabuffer );
+	putLE<quint64>( file, H_MEGABUFFER_BYTES, h.megabufferBytes );
 	h.headerCrc32 = lodvCrc32( reinterpret_cast<const unsigned char *>( file.constData() ) + H_PLUGIN,
 		LODO_HEADER_BYTES - H_PLUGIN );
 	putLE<quint32>( file, H_HCRC, h.headerCrc32 );
@@ -2103,9 +2119,9 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 	 * with no variant rows (that word forced to 0 below). */
 	if ( h.version != LODO_VERSION && h.version != LODO_VERSION_NO_SWAP && h.version != LODO_VERSION_NO_COLOUR
 		&& h.version != LODO_VERSION_NEAR && h.version != LODO_VERSION_CHARTS
-		&& h.version != LODO_VERSION_BASE_ERRORS )
+		&& h.version != LODO_VERSION_BASE_ERRORS && h.version != LODO_VERSION_MEGABUFFER )
 		return refuse( QString( "version %1; this reader knows %2 to %3" ).arg( h.version )
-			.arg( LODO_VERSION_NO_COLOUR ).arg( LODO_VERSION_BASE_ERRORS ) );
+			.arg( LODO_VERSION_NO_COLOUR ).arg( LODO_VERSION_MEGABUFFER ) );
 	h.headerCrc32 = getLE<quint32>( p + H_HCRC );
 	const quint32 hcrc = lodvCrc32( p + H_PLUGIN, LODO_HEADER_BYTES - H_PLUGIN );
 	if ( hcrc != h.headerCrc32 )
@@ -2122,8 +2138,9 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 		return refuse( QString( "version 7 with flags 0x%1: a version-7 file carries the NEAR flag (16)" )
 			.arg( h.flags, 0, 16 ) );
 	if ( ( h.flags & LODO_FLAG_NEAR ) && h.version != LODO_VERSION_NEAR
-		&& h.version != LODO_VERSION_CHARTS && h.version != LODO_VERSION_BASE_ERRORS )
-		return refuse( QString( "version %1 with flags 0x%2: the NEAR flag (16) is set only on a version-7, -8, or -9 file" )
+		&& h.version != LODO_VERSION_CHARTS && h.version != LODO_VERSION_BASE_ERRORS
+		&& h.version != LODO_VERSION_MEGABUFFER )
+		return refuse( QString( "version %1 with flags 0x%2: the NEAR flag (16) is set only on a version-7..10 file" )
 			.arg( h.version ).arg( h.flags, 0, 16 ) );
 	h.pluginCorpusHash = getLE<quint64>( p + H_PLUGIN );
 	h.objectCorpusHash = getLE<quint64>( p + H_OBJECT );
@@ -2194,27 +2211,36 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 			return refuse( QString( "colourVertexCount %1 is above the file's %2 vertices" )
 				.arg( h.colourVertexCount ).arg( h.vertexCount ) );
 	}
-	/* v8/v9: chart stream offset at 0xE0 (required on v8, optional on v9); v9: base-errors offset at 0xE8. */
+	/* v8/v9/v10: chart stream at 0xE0, base-errors at 0xE8, Phase B megabuffer at 0xF0/0xF8. */
 	const bool v8 = h.version == LODO_VERSION_CHARTS;
 	const bool v9 = h.version == LODO_VERSION_BASE_ERRORS;
-	if ( v8 || v9 ) {
+	const bool v10 = h.version == LODO_VERSION_MEGABUFFER;
+	if ( v8 || v9 || v10 ) {
 		h.offChartStream = getLE<quint64>( p + H_OFF_CHARTS );
 		if ( v8 && h.offChartStream == 0 )
 			return refuse( QStringLiteral( "version 8 with no chart stream (offset 0 at 0xE0): v8 is written only with one" ) );
 	}
-	if ( v9 ) {
+	if ( v9 || v10 ) {
 		h.offBaseErrors = getLE<quint64>( p + H_OFF_BASE_ERRORS );
-		if ( h.offBaseErrors == 0 )
+		if ( v9 && h.offBaseErrors == 0 )
 			return refuse( QStringLiteral( "version 9 with no base-errors table (offset 0 at 0xE8): v9 is written only with one" ) );
+	}
+	if ( v10 ) {
+		h.offMegabuffer = getLE<quint64>( p + H_OFF_MEGABUFFER );
+		h.megabufferBytes = getLE<quint64>( p + H_MEGABUFFER_BYTES );
+		if ( h.offMegabuffer == 0 || h.megabufferBytes == 0 )
+			return refuse( QStringLiteral( "version 10 with no megabuffer blob (offset/size 0 at 0xF0/0xF8)" ) );
 	}
 	for ( int i = H_RESERVED_CE; i < int( LODO_HEADER_BYTES ); i++ ) {
 		if ( i >= H_CARDCOUNT && i < H_RESERVED_D4 )
 			continue;
 		if ( v5 && i >= H_COLOURCOUNT && i < H_RESERVED_E0 )
 			continue;
-		if ( ( v8 || v9 ) && i >= H_OFF_CHARTS && i < H_RESERVED_E8 )
+		if ( ( v8 || v9 || v10 ) && i >= H_OFF_CHARTS && i < H_RESERVED_E8 )
 			continue;
-		if ( v9 && i >= H_OFF_BASE_ERRORS && i < H_RESERVED_F0 )
+		if ( ( v9 || v10 ) && i >= H_OFF_BASE_ERRORS && i < H_RESERVED_F0 )
+			continue;
+		if ( v10 && i >= H_OFF_MEGABUFFER )
 			continue;
 		if ( p[i] != 0 )
 			return refuse( QString( "reserved header byte at 0x%1 is not zero" ).arg( i, 2, 16, QChar( '0' ) ) );
@@ -2223,8 +2249,8 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 		return refuse( QString( "fileBytes %1 but the file is %2 bytes" ).arg( h.fileBytes ).arg( file.size() ) );
 
 	struct Tab { const char * name; quint64 off; quint64 bytes; };
-	/* v8/v9: optional chart stream + v9 base-errors table at the end, in table order. */
-	Tab tabs[11] = {
+	/* v8/v9/v10: optional chart stream, base-errors table, and Phase B megabuffer at the end, in table order. */
+	Tab tabs[12] = {
 		{ "base table", h.offBases, quint64( h.baseCount ) * sizeof( LodoBase ) },
 		{ "mesh table", h.offMeshes, quint64( h.meshCount ) * sizeof( LodoMesh ) },
 		{ "cluster table", h.offClusters, quint64( h.clusterCount ) * sizeof( LodoCluster ) },
@@ -2235,12 +2261,15 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 		{ "string blob", h.offStrings, quint64( h.stringBytes ) },
 		{ "colour stream (v5)", h.offColours, quint64( h.colourVertexCount ) * LODO_COLOUR_STRIDE },
 		{ "chart stream (v8)", h.offChartStream, quint64( h.clusterCount ) * LODO_CHART_STRIDE },
-		{ "base errors (v9)", h.offBaseErrors, quint64( h.baseCount ) * sizeof( LodoBaseError ) } };
+		{ "base errors (v9)", h.offBaseErrors, quint64( h.baseCount ) * sizeof( LodoBaseError ) },
+		{ "megabuffer (v10)", h.offMegabuffer, h.megabufferBytes } };
 	int nTabs = h.colourVertexCount ? 9 : 8;
 	if ( h.offChartStream != 0 )
 		tabs[nTabs++] = tabs[9];
-	if ( v9 && h.offBaseErrors != 0 )
+	if ( ( v9 || v10 ) && h.offBaseErrors != 0 )
 		tabs[nTabs++] = tabs[10];
+	if ( v10 && h.offMegabuffer != 0 )
+		tabs[nTabs++] = tabs[11];
 	quint64 prevEnd = LODO_HEADER_BYTES;
 	for ( int ti = 0; ti < nTabs; ti++ ) {
 		const Tab & t = tabs[ti];
@@ -2405,8 +2434,8 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 					"charts (highest %3)" ).arg( mi ).arg( maxAny ).arg( maxL0 ) );
 		}
 	}
-	/* v9: parallel per-base world-unit geometric errors (`baseCount` x 12 B). */
-	if ( v9 && h.offBaseErrors != 0 ) {
+	/* v9/v10: parallel per-base world-unit geometric errors (`baseCount` x 12 B). */
+	if ( ( v9 || v10 ) && h.offBaseErrors != 0 ) {
 		L.baseErrors.resize( h.baseCount );
 		if ( h.baseCount )
 			std::memcpy( L.baseErrors.data(), p + h.offBaseErrors, size_t( h.baseCount ) * sizeof( LodoBaseError ) );
@@ -2417,6 +2446,15 @@ bool lodoRead( const QString & path, LodoHeader * header, LodoLibrary * lib,
 					return refuse( QString( "base errors (v9): base %1 tier %2 error %3 is out of [0, 1e6]" )
 						.arg( bi ).arg( k ).arg( double( e ) ) );
 			}
+		}
+	}
+	/* v10 (Phase B): validate and copy the 36-byte quantized megabuffer blob. */
+	if ( v10 && h.offMegabuffer != 0 ) {
+		L.megabuffer = QByteArray( reinterpret_cast<const char *>( p + h.offMegabuffer ), qsizetype( h.megabufferBytes ) );
+		if ( payloadCheck ) {
+			QString megaErr;
+			if ( !lodoMegabufferValidate( L.megabuffer, h.clusterCount, h.vertexCount, nullptr, &megaErr ) )
+				return refuse( QString( "megabuffer (v10): %1" ).arg( megaErr ) );
 		}
 	}
 
@@ -2694,10 +2732,12 @@ QStringList lodoDescribe( const LodoHeader & h, const LodoLibrary * lib )
 		<< QString( "offColours %1" ).arg( h.offColours )
 		<< QString( "indexCrc32 0x%1" ).arg( h.indexCrc32, 8, 16, QChar( '0' ) )
 		<< QString( "fileBytes %1" ).arg( h.fileBytes );
-	if ( h.version == LODO_VERSION_CHARTS || ( h.version == LODO_VERSION_BASE_ERRORS && h.offChartStream != 0 ) )
+	if ( h.version == LODO_VERSION_CHARTS || ( ( h.version == LODO_VERSION_BASE_ERRORS || h.version == LODO_VERSION_MEGABUFFER ) && h.offChartStream != 0 ) )
 		out << QString( "offChartStream %1" ).arg( h.offChartStream );
-	if ( h.version == LODO_VERSION_BASE_ERRORS )
+	if ( ( h.version == LODO_VERSION_BASE_ERRORS || h.version == LODO_VERSION_MEGABUFFER ) && h.offBaseErrors != 0 )
 		out << QString( "offBaseErrors %1" ).arg( h.offBaseErrors );
+	if ( h.version == LODO_VERSION_MEGABUFFER )
+		out << QString( "offMegabuffer %1 (%2 bytes)" ).arg( h.offMegabuffer ).arg( h.megabufferBytes );
 	if ( lib && !lib->chartStream.empty() ) {
 		quint64 charted = 0, foliage = 0, none = 0;
 		for ( size_t c = 0; c < lib->clusters.size(); c++ )

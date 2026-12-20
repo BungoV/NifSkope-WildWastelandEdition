@@ -8,6 +8,7 @@ BSD License - see nifskope.h
 #include "wwswitch.h"	// lane TESTDRIVER1: the WW_* switch store
 #include "features/far-lod/lodbfile.h"
 #include "features/far-lod/lodifile.h"
+#include "features/far-lod/lodmegabuffer.h"
 #include "features/far-lod/lodpplace.h"
 #include "features/far-lod/lodgen.h"
 #include "features/near/cellpcmb.h"
@@ -108,6 +109,7 @@ struct State
 	 *  two knobs; they travel to `LodoLibrary` unchanged. */
 	bool libraryNear = false;   // bungo 2026-09-17: authored LODs only
 	bool proxyFallback = false; // §10.1 #4: near MODL fallback for modded statics missing MNAM _LOD.nif
+	bool megabuffer = false; // §10.2 #2/#3 Phase B: 36B quantized megabuffer + 64 KiB page-pool `.lodo` v10
 	bool ladderFoliage = LODO_LADDER_FOLIAGE_DEFAULT;
 	float silhouetteMin = LODO_SILHOUETTE_MIN_DEFAULT;
 	/*! v5 (lane NATIVE1c), the placement-AO module. `--native-no-placement-ao`
@@ -182,6 +184,7 @@ struct NativeLadderOptions
 {
 	bool libraryNear = false;   // bungo 2026-09-17: authored LODs only
 	bool proxyFallback = false; // §10.1 #4: near MODL fallback for modded statics missing MNAM _LOD.nif
+	bool megabuffer = false; // §10.2 #2/#3 Phase B: 36B quantized megabuffer + 64 KiB page-pool `.lodo` v10
 	bool ladderFoliage = LODO_LADDER_FOLIAGE_DEFAULT;
 	float silhouetteMin = LODO_SILHOUETTE_MIN_DEFAULT;
 	bool placementAo = true;
@@ -1128,6 +1131,11 @@ void lodgenNativeLadderOptions( bool libraryNear, bool ladderFoliage, float silh
 void lodgenNativeProxyFallback( bool enabled )
 {
 	ladderOpts().proxyFallback = enabled;
+}
+
+void lodgenNativeMegabuffer( bool enabled )
+{
+	ladderOpts().megabuffer = enabled;
 }
 
 void lodgenNativeVertexAoOption( bool on )
@@ -3783,6 +3791,12 @@ bool lodgenNativeWrite( QString * report, QString * error )
 				prevMid = mid;
 			}
 		}
+	}
+	if ( !libraryReused && ladderOpts().megabuffer ) {
+		LodoMegabufferStats mst{};
+		QString megaErr;
+		if ( !lodoMegabufferBuild( lib, lib.megabuffer, &mst, &megaErr ) )
+			return fail( QString( "megabuffer build failed: %1" ).arg( megaErr ) );
 	}
 	if ( !libraryReused && !lodoWrite( lodoPath, lib, &lh, &err ) )
 		return fail( err );

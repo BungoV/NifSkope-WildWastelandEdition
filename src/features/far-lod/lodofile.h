@@ -137,6 +137,11 @@ constexpr quint32 LODO_CHART_STRIDE = 16;
  *  after `offChartStream` with its 64-bit offset at header `0xE8` (0 below v9 or when absent).
  *  100% backward-compatible: reinterprets 0 existing bytes and keeps `LodoBase` stride at 32 B. */
 constexpr quint32 LODO_VERSION_BASE_ERRORS = 9;
+/*! v10 (Phase B, §10.2 #2/#3): opt-in 36-byte quantized megabuffer + 6-byte axis-angle TBN
+ *  + 64 KiB LRU page-aligned cluster stream (`lodmegabuffer.h`), 4096-aligned after `offBaseErrors`
+ *  with 64-bit offset at header `0xF0` and exact byte length at header `0xF8` (0 below v10).
+ *  100% backward-compatible: when `megabuffer.isEmpty()`, v6/v7/v8/v9 files are byte-identical. */
+constexpr quint32 LODO_VERSION_MEGABUFFER = 10;
 //! v5: the layout with the colour stream and no variant rows (read as v6 without swaps).
 constexpr quint32 LODO_VERSION_NO_SWAP = 5;
 //! The earliest version this reader accepts: v5's layout with no colour stream.
@@ -455,6 +460,9 @@ struct LodoHeader
 	quint64 offChartStream = 0;
 	//! v9, 0xE8: offset of the parallel per-base error table (baseCount x 12 bytes, after charts); 0 below v9.
 	quint64 offBaseErrors = 0;
+	//! v10, 0xF0/0xF8: offset and byte size of the Phase B 36B quantized megabuffer blob; 0 below v10.
+	quint64 offMegabuffer = 0;
+	quint64 megabufferBytes = 0;
 	quint32 indexCrc32 = 0;
 	quint64 fileBytes = 0;
 	/*! v2, file offset 0xB8. FNV-1a 64 over the LOAD ORDER that produced this
@@ -500,6 +508,9 @@ struct LodoLibrary
 	/*! v9: parallel per-base world-unit geometric errors (`bases.size()` x 12 B), or EMPTY.
 	 *  Empty on v4-v8 files (consumers treat empty as `{0, 0, 0}` and fall back to radius law). */
 	std::vector<LodoBaseError> baseErrors;
+	/*! v10 (Phase B): serialized 36-byte quantized megabuffer + 64 KiB page-table blob (`lodmegabuffer.h`),
+	 *  or EMPTY (default; keeps v6-v9 output byte-identical). */
+	QByteArray megabuffer;
 	QByteArray strings;                 //!< NUL-terminated UTF-8, offset 0 = ""
 
 	//! Append a string, returning its offset; "" is always offset 0.
