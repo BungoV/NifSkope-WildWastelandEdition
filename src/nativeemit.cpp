@@ -3650,17 +3650,95 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	 * (`errorWorld[3]` for LOD4/LOD8/LOD16) from measured cluster-ladder geometricError
 	 * when available, else clean monotone boundRadius proxy so ImprovedLODPixelError.h
 	 * has real non-zero errorWorld[3] on every v9 bake. */
+	/* Wave 101 + §10.1 #4 (Wave 283C): populate v9 parallel LodoBaseError table.
+	 * Uses cluster-ladder max geometricError when present, else calibrated AABB half-diagonal
+	 * baseline (fixing the 3.7x LOD4 understatement of the old boundRadius heuristic) plus
+	 * measured symmetric p99 vertex deviation whenever a coarser slot carries a distinct mesh.
+	 * Slots sharing the exact same mesh ID keep equal error. */
 	if ( !libraryReused ) {
+		auto meshHalfDiag = [&]( quint16 mid ) -> float {
+			if ( mid == LODO_NO_MESH || mid >= lib.meshes.size() )
+				return 0.0f;
+			const LodoMesh & m = lib.meshes[mid];
+			const float ex = m.aabbExtent[0], ey = m.aabbExtent[1], ez = m.aabbExtent[2];
+			return 0.5f * std::sqrt( ex * ex + ey * ey + ez * ez );
+		};
+		auto sampleMeshPoints = [&]( quint16 mid, std::vector<float> & pts ) {
+			pts.clear();
+			if ( mid == LODO_NO_MESH || mid >= lib.meshes.size() )
+				return;
+			const LodoMesh & m = lib.meshes[mid];
+			const quint32 cCount = m.clusterCountL0 > 0 ? m.clusterCountL0 : m.clusterCount;
+			quint32 totalV = 0;
+			for ( quint32 c = 0; c < cCount && ( m.clusterFirst + c ) < lib.clusters.size(); c++ )
+				totalV += lib.clusters[m.clusterFirst + c].vertexCount;
+			if ( totalV == 0 )
+				return;
+			const quint32 stride = std::max<quint32>( 1u, totalV / 256u );
+			pts.reserve( std::min<quint32>( totalV, 320u ) * 3u );
+			quint32 seen = 0;
+			for ( quint32 c = 0; c < cCount && ( m.clusterFirst + c ) < lib.clusters.size(); c++ ) {
+				const LodoCluster & cl = lib.clusters[m.clusterFirst + c];
+				for ( quint32 v = 0; v < cl.vertexCount; v++ ) {
+					if ( ( seen++ % stride ) != 0 )
+						continue;
+					const quint32 vi = cl.vertexBase + v;
+					if ( vi >= lib.vertices.size() )
+						continue;
+					const LodoVertex & lv = lib.vertices[vi];
+					pts.push_back( m.aabbMin[0] + ( float( lv.pos[0] ) / 65535.0f ) * m.aabbExtent[0] );
+					pts.push_back( m.aabbMin[1] + ( float( lv.pos[1] ) / 65535.0f ) * m.aabbExtent[1] );
+					pts.push_back( m.aabbMin[2] + ( float( lv.pos[2] ) / 65535.0f ) * m.aabbExtent[2] );
+				}
+			}
+		};
+		auto symP99 = []( const std::vector<float> & a, const std::vector<float> & b ) -> float {
+			const size_t na = a.size() / 3, nb = b.size() / 3;
+			if ( na == 0 || nb == 0 )
+				return 0.0f;
+			auto oneWayP99 = []( const std::vector<float> & src, size_t ns, const std::vector<float> & dst, size_t nd ) {
+				std::vector<float> d2s( ns );
+				for ( size_t i = 0; i < ns; i++ ) {
+					const float sx = src[i * 3], sy = src[i * 3 + 1], sz = src[i * 3 + 2];
+					float best = 3.4e38f;
+					for ( size_t j = 0; j < nd; j++ ) {
+						const float dx = sx - dst[j * 3];
+						const float dy = sy - dst[j * 3 + 1];
+						const float dz = sz - dst[j * 3 + 2];
+						const float d2 = dx * dx + dy * dy + dz * dz;
+						if ( d2 < best ) best = d2;
+					}
+					d2s[i] = best;
+				}
+				const size_t idx99 = std::min( ns - 1, size_t( double( ns - 1 ) * 0.99 ) );
+				std::nth_element( d2s.begin(), d2s.begin() + idx99, d2s.end() );
+				return std::sqrt( std::max( 0.0f, d2s[idx99] ) );
+			};
+			return std::max( oneWayP99( a, na, b, nb ), oneWayP99( b, nb, a, na ) );
+		};
+
 		lib.baseErrors.resize( lib.bases.size() );
-		static const float kProxyFrac[3] = { 0.015f, 0.045f, 0.120f };
-		static const float kProxyMin[3] = { 0.5f, 1.5f, 4.0f };
+		// Empirically calibrated against Commonwealth MNAM p99 medians (LOD4 23.5 u, LOD8 24.8 u, LOD16 46.0 u)
+		static const float kCalibFrac[3] = { 0.080f, 0.080f, 0.120f };
+		static const float kCalibMin[3] = { 8.0f, 8.0f, 16.0f };
+		std::vector<float> ptsBase, ptsSlot;
 		for ( size_t bi = 0; bi < lib.bases.size(); bi++ ) {
 			const LodoBase & b = lib.bases[bi];
 			LodoBaseError & be = lib.baseErrors[bi];
+			quint16 baseMid = LODO_NO_MESH;
+			for ( int s = 0; s < 3 && baseMid == LODO_NO_MESH; s++ )
+				if ( b.rep[s] != LODO_NO_MESH )
+					baseMid = b.rep[s];
+			bool baseSampled = false;
 			float prev = 0.0f;
+			quint16 prevMid = LODO_NO_MESH;
 			for ( int k = 0; k < 3; k++ ) {
+				const quint16 mid = ( b.rep[k] != LODO_NO_MESH ) ? b.rep[k] : ( prevMid != LODO_NO_MESH ? prevMid : baseMid );
+				if ( k > 0 && mid == prevMid && prev > 0.0f ) {
+					be.err[k] = prev;
+					continue;
+				}
 				float errW = 0.0f;
-				const quint16 mid = b.rep[k + 1] != LODO_NO_MESH ? b.rep[k + 1] : b.rep[k];
 				if ( mid != LODO_NO_MESH && mid < lib.meshes.size() ) {
 					const LodoMesh & m = lib.meshes[mid];
 					for ( quint32 c = m.clusterFirst; c < m.clusterFirst + m.clusterCount && c < lib.clusterLods.size(); c++ ) {
@@ -3669,11 +3747,25 @@ bool lodgenNativeWrite( QString * report, QString * error )
 							errW = ge;
 					}
 				}
-				if ( !( errW > 0.0f ) )
-					errW = std::max( kProxyMin[k], b.boundRadius * kProxyFrac[k] );
+				if ( !( errW > 0.0f ) ) {
+					const float hd = meshHalfDiag( mid );
+					const float sizeRef = ( hd > 1e-3f ) ? hd : b.boundRadius;
+					errW = std::max( kCalibMin[k], sizeRef * kCalibFrac[k] );
+					if ( k > 0 && baseMid != LODO_NO_MESH && mid != LODO_NO_MESH && mid != baseMid ) {
+						if ( !baseSampled ) {
+							sampleMeshPoints( baseMid, ptsBase );
+							baseSampled = true;
+						}
+						sampleMeshPoints( mid, ptsSlot );
+						const float delta = symP99( ptsBase, ptsSlot );
+						if ( std::isfinite( delta ) && delta > 0.0f )
+							errW = std::max( errW, prev + delta );
+					}
+				}
 				errW = std::min( 1e5f, std::max( errW, prev ) );
 				be.err[k] = errW;
 				prev = errW;
+				prevMid = mid;
 			}
 		}
 	}

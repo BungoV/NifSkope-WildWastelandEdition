@@ -1161,6 +1161,10 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 		 * levels 1 and up -- level 0 never uses this array. */
 		std::vector<float> wpos;
 		std::vector<LodoEmitVert> wv;
+		// Seam-preserving attribute variants per welded vertex (FO4CS LOD Plan §10.1 #5):
+		// topology simplifies on `wpos`, while output ladder corners pick the variant whose
+		// normal and UV chart match the emitted triangle (capped at 4 distinct variants/weld).
+		std::vector<std::vector<LodoEmitVert>> wVariants;
 		std::unordered_map<quint64, quint32> wmap;
 		std::vector<std::vector<quint32>> weldOf( oiEnd - oiRun );
 		for ( size_t k = oiRun; k < oiEnd; k++ ) {
@@ -1172,15 +1176,6 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 					lodoQuantU16( s.pos[v * 3], mesh.aabbMin[0], mesh.aabbExtent[0] ),
 					lodoQuantU16( s.pos[v * 3 + 1], mesh.aabbMin[1], mesh.aabbExtent[1] ),
 					lodoQuantU16( s.pos[v * 3 + 2], mesh.aabbMin[2], mesh.aabbExtent[2] ) );
-				auto it = wmap.find( key );
-				if ( it != wmap.end() ) {
-					const quint32 w = it->second;
-					if ( std::fabs( wv[w].uv[0] - s.uv[v * 2] ) > ( 1.0f / 256.0f )
-						|| std::fabs( wv[w].uv[1] - s.uv[v * 2 + 1] ) > ( 1.0f / 256.0f ) )
-						uvConflicts++;
-					weldOf[k - oiRun][v] = w;
-					continue;
-				}
 				LodoEmitVert e;
 				for ( int c2 = 0; c2 < 3; c2++ ) {
 					e.pos[c2] = s.pos[v * 3 + c2];
@@ -1192,8 +1187,33 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 				e.sway = s.sway.empty() ? 0 : s.sway[v];
 				e.ao = s.ao.empty() ? 255 : s.ao[v];
 				e.rgba = lodoSrcRgba( s, v );
+				auto it = wmap.find( key );
+				if ( it != wmap.end() ) {
+					const quint32 w = it->second;
+					if ( std::fabs( wv[w].uv[0] - e.uv[0] ) > ( 1.0f / 256.0f )
+						|| std::fabs( wv[w].uv[1] - e.uv[1] ) > ( 1.0f / 256.0f ) )
+						uvConflicts++;
+					auto & vars = wVariants[w];
+					if ( vars.size() < 4 ) {
+						bool dup = false;
+						for ( const LodoEmitVert & ev : vars ) {
+							const float ndot = ev.nrm[0] * e.nrm[0] + ev.nrm[1] * e.nrm[1] + ev.nrm[2] * e.nrm[2];
+							if ( std::fabs( ev.uv[0] - e.uv[0] ) <= ( 1.0f / 256.0f )
+								&& std::fabs( ev.uv[1] - e.uv[1] ) <= ( 1.0f / 256.0f )
+								&& ndot >= 0.90f ) {
+								dup = true;
+								break;
+							}
+						}
+						if ( !dup )
+							vars.push_back( e );
+					}
+					weldOf[k - oiRun][v] = w;
+					continue;
+				}
 				const quint32 w = quint32( wv.size() );
 				wv.push_back( e );
+				wVariants.push_back( { e } );
 				for ( int c2 = 0; c2 < 3; c2++ )
 					wpos.push_back( e.pos[c2] );
 				wmap.emplace( key, w );
@@ -1302,42 +1322,105 @@ bool lodoAppendMesh( LodoLibrary & lib, const std::vector<LodoSrcShape> & shapes
 			auto splitClusters = [&]( const std::vector<quint32> & tris, quint16 mat2, quint8 lvl,
 				std::vector<quint32> * outIdxs, std::vector<std::vector<quint32>> * outTris )
 			{
-				std::vector<int> lc( wv.size(), -1 );
-				std::vector<quint32> mem2, tri2;
+				std::unordered_map<quint64, quint8> lc;
+				lc.reserve( LODO_CLUSTER_MAX_VERTS * 2 );
+				std::vector<LodoEmitVert> cv;
+				cv.reserve( LODO_CLUSTER_MAX_VERTS );
+				std::vector<quint32> tri2;
 				std::vector<quint8> idx2;
 				auto flush2 = [&]() {
 					if ( idx2.empty() )
 						return;
-					std::vector<LodoEmitVert> cv;
-					cv.reserve( mem2.size() );
-					for ( quint32 v : mem2 )
-						cv.push_back( wv[v] );
 					outIdxs->push_back( lodoEmitCluster( lib, mesh, meshRadius, id, mat2, lvl, cv, idx2 ) );
 					outTris->push_back( tri2 );
-					for ( quint32 v : mem2 )
-						lc[v] = -1;
-					mem2.clear();
+					lc.clear();
+					cv.clear();
 					idx2.clear();
 					tri2.clear();
 				};
+				auto pickVariants = [&]( const quint32 tri[3], quint8 outVar[3] ) {
+					const auto & v0 = wVariants[tri[0]];
+					const auto & v1 = wVariants[tri[1]];
+					const auto & v2 = wVariants[tri[2]];
+					if ( v0.size() <= 1 && v1.size() <= 1 && v2.size() <= 1 ) {
+						outVar[0] = outVar[1] = outVar[2] = 0;
+						return;
+					}
+					// Face normal from welded positions
+					const float * p0 = wpos.data() + size_t( tri[0] ) * 3;
+					const float * p1 = wpos.data() + size_t( tri[1] ) * 3;
+					const float * p2 = wpos.data() + size_t( tri[2] ) * 3;
+					const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+					const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+					float fnx = e1y * e2z - e1z * e2y;
+					float fny = e1z * e2x - e1x * e2z;
+					float fnz = e1x * e2y - e1y * e2x;
+					const float fnLen = std::sqrt( fnx * fnx + fny * fny + fnz * fnz );
+					if ( fnLen > 1e-8f ) {
+						fnx /= fnLen; fny /= fnLen; fnz /= fnLen;
+					} else {
+						fnx = fny = fnz = 0.0f;
+					}
+					float bestScore = -1e30f;
+					outVar[0] = outVar[1] = outVar[2] = 0;
+					for ( size_t i0 = 0; i0 < v0.size(); i0++ ) {
+						const LodoEmitVert & a = v0[i0];
+						const float d0 = a.nrm[0] * fnx + a.nrm[1] * fny + a.nrm[2] * fnz;
+						for ( size_t i1 = 0; i1 < v1.size(); i1++ ) {
+							const LodoEmitVert & b = v1[i1];
+							const float d1 = b.nrm[0] * fnx + b.nrm[1] * fny + b.nrm[2] * fnz;
+							const float uv01 = std::fabs( a.uv[0] - b.uv[0] ) + std::fabs( a.uv[1] - b.uv[1] );
+							for ( size_t i2 = 0; i2 < v2.size(); i2++ ) {
+								const LodoEmitVert & c = v2[i2];
+								const float d2 = c.nrm[0] * fnx + c.nrm[1] * fny + c.nrm[2] * fnz;
+								const float uvSpan = uv01
+									+ std::fabs( b.uv[0] - c.uv[0] ) + std::fabs( b.uv[1] - c.uv[1] )
+									+ std::fabs( c.uv[0] - a.uv[0] ) + std::fabs( c.uv[1] - a.uv[1] );
+								// Strongly prefer same-facing normals + tightest UV chart perimeter
+								const float flipPen = ( ( d0 < 0.0f ) ? 4.0f : 0.0f )
+									+ ( ( d1 < 0.0f ) ? 4.0f : 0.0f )
+									+ ( ( d2 < 0.0f ) ? 4.0f : 0.0f );
+								const float score = ( d0 + d1 + d2 ) - flipPen - 2.0f * uvSpan;
+								if ( score > bestScore ) {
+									bestScore = score;
+									outVar[0] = quint8( i0 );
+									outVar[1] = quint8( i1 );
+									outVar[2] = quint8( i2 );
+								}
+							}
+						}
+					}
+				};
 				for ( size_t t = 0; t + 2 < tris.size(); t += 3 ) {
 					const quint32 tri[3] = { tris[t], tris[t + 1], tris[t + 2] };
+					quint8 var[3] = { 0, 0, 0 };
+					pickVariants( tri, var );
+					const quint64 vkey[3] = {
+						( quint64( tri[0] ) << 8 ) | var[0],
+						( quint64( tri[1] ) << 8 ) | var[1],
+						( quint64( tri[2] ) << 8 ) | var[2]
+					};
 					int fresh = 0;
 					for ( int k2 = 0; k2 < 3; k2++ ) {
-						bool seen = lc[tri[k2]] >= 0;
+						bool seen = lc.find( vkey[k2] ) != lc.end();
 						for ( int j = 0; j < k2 && !seen; j++ )
-							seen = tri[j] == tri[k2];
+							seen = vkey[j] == vkey[k2];
 						if ( !seen )
 							fresh++;
 					}
-					if ( idx2.size() / 3 >= LODO_CLUSTER_MAX_TRIS || mem2.size() + size_t( fresh ) > LODO_CLUSTER_MAX_VERTS )
+					if ( idx2.size() / 3 >= LODO_CLUSTER_MAX_TRIS || cv.size() + size_t( fresh ) > LODO_CLUSTER_MAX_VERTS )
 						flush2();
 					for ( int k2 = 0; k2 < 3; k2++ ) {
-						if ( lc[tri[k2]] < 0 ) {
-							lc[tri[k2]] = int( mem2.size() );
-							mem2.push_back( tri[k2] );
+						auto it = lc.find( vkey[k2] );
+						quint8 li = 0;
+						if ( it == lc.end() ) {
+							li = quint8( cv.size() );
+							lc.emplace( vkey[k2], li );
+							cv.push_back( wVariants[tri[k2]][var[k2]] );
+						} else {
+							li = it->second;
 						}
-						idx2.push_back( quint8( lc[tri[k2]] ) );
+						idx2.push_back( li );
 						tri2.push_back( tri[k2] );
 					}
 				}
