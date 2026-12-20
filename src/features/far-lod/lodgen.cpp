@@ -20331,6 +20331,14 @@ bool lodgenBakeTerrainVt( const EsmWorld & world, const QString & dataRoot,
 }
 
 
+static int gLodgenHlodToneRef = 0;	// lodgen.h: 0 the rung's 32x32 grid, 1 every mip-0 texel
+
+void lodgenSetHlodToneRef( int mode )
+{
+	gLodgenHlodToneRef = mode == 1 ? 1 : 0;
+}
+
+
 bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 	const QString & atlasFileBase, const QString & atlasGameBase,
 	const QString & looseRoot, bool bc1, QString * error )
@@ -20449,6 +20457,27 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 		double srcLumaSum = 0.0;
 		int srcCount = 0;
 		constexpr int kGrid = 32;
+		/* `--hlod-tone-ref full` (TONECAL1): every mip-0 texel instead of the grid. Measured offline on 209
+		 * vanilla LOD/tree sources: the grid applied a scale to 106 (helped 31, HURT 74: |error| mean 0.0208
+		 * against 0.0159 for no match at all), and a real bake of cells (-20,24)..(-19,25) moved the three
+		 * trunk cells although each is a 256 source whose cell is its own mip 0. Every texel hurt none. */
+		if ( gLodgenHlodToneRef == 1 ) {
+			const int sw = qMax( 1, int( srcTex->getWidth() ) );
+			const int sh = qMax( 1, int( srcTex->getHeight() ) );
+			for ( int ty = 0; ty < sh; ty++ ) {
+				const float v = ( float( ty ) + 0.5f ) / float( sh );
+				for ( int tx = 0; tx < sw; tx++ ) {
+					const float u = ( float( tx ) + 0.5f ) / float( sw );
+					const FloatVector4 c = srcTex->getPixelT( u, v, 0.0f );
+					if ( c[3] < 0.5f )
+						continue;
+					srcLumaSum += double( 0.2126f * srgbToLin( c[0] ) + 0.7152f * srgbToLin( c[1] )
+						+ 0.0722f * srgbToLin( c[2] ) );
+					srcCount++;
+				}
+			}
+		}
+		else
 		for ( int gy = 0; gy < kGrid; gy++ ) {
 			const float v = ( float( gy ) + 0.5f ) / float( kGrid );
 			for ( int gx = 0; gx < kGrid; gx++ ) {
@@ -20754,6 +20783,8 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 		"%d tiling shapes kept direct (%d source textures copied loose, "
 		"%d unavailable), %d textures past capacity\n",
 		cellOf.size(), toneMatchedCells, movedShapes, tilingShapes, copied, uncopyable, overflow );
+	if ( gLodgenHlodToneRef == 1 )
+		fprintf( stderr, "atlas: tone reference = every mip-0 texel (--hlod-tone-ref full), not the 32x32 grid\n" );
 	if ( error )
 		error->clear();
 	return true;

@@ -9624,6 +9624,17 @@ int nifskopeCliMain( const QStringList & args )
 		else if ( t == QLatin1String( "--no-atlas" ) ) lgAtlas = false;
 		else if ( t == QLatin1String( "--arrays" ) ) lgArrays = true;
 		else if ( t == QLatin1String( "--array-alpha-coverage" ) ) lodgenSetArrayAlphaCoverage( true );
+		else if ( t == QLatin1String( "--hlod-tone-ref" ) ) {
+			// TONECAL1: the atlas tone match's reference; `grid` is the rung, byte for byte
+			const QString m = next().toLower();
+			if ( m == QLatin1String( "full" ) )
+				lodgenSetHlodToneRef( 1 );
+			else {
+				lodgenSetHlodToneRef( 0 );
+				if ( m != QLatin1String( "grid" ) )
+					err() << "--hlod-tone-ref '" << m << "' REFUSED, want grid or full; the grid stays" << Qt::endl;
+			}
+		}
 		else if ( t == QLatin1String( "--no-arrays" ) ) lgArrays = false;
 		else if ( t == QLatin1String( "--merge" ) ) lgMerge = true;
 		else if ( t == QLatin1String( "--no-merge" ) ) lgMerge = false;

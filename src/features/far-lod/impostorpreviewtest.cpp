@@ -21,6 +21,9 @@ BSD License - see nifskope.h
 #include <QImage>
 #include <QTimer>
 
+#include <functional>
+#include <memory>
+
 #include <cmath>
 #include <cstdio>	// fflush, for the redirected streams a caller reads
 #include <cstdlib>	// std::_Exit -- see endRun()
@@ -299,6 +302,47 @@ double iouOf( const QVector<uchar> & a, const QVector<uchar> & b )
 	return ( uni > 0 ) ? double( inter ) / double( uni ) : -1.0;
 }
 
+/*! START MEASURING ONCE THE NIF HAS LOADED, not at a fixed 1.5 s (lane TONECAL1, 2026-12-20).
+ *
+ *  The measuring modes used to start on a bare 1500 ms timer, which assumed the file on the command line had
+ *  loaded by then. On the opt-out GL route (WW_VKVIEW=0) it had not: the shader compile alone outran the
+ *  timer, so every orbit view photographed an EMPTY scene (mesh coverage 0, no resource lookup line, because
+ *  the model was still null) and the run REFUSED itself. Now: with a file on the command line, measuring
+ *  starts 1.5 s after `completeLoading` (the render-shot hook's own arming signal), with a 120 s ceiling so a
+ *  load that never completes still writes its log. Without one (`map` needs no mesh) the old 1.5 s timer stands. */
+void whenLoaded( NifSkope * skope, std::function<void()> measure )
+{
+	auto fired = std::make_shared<bool>( false );
+	auto go = [fired, measure]() {
+		if ( *fired )
+			return;
+		*fired = true;
+		measure();
+	};
+	bool haveFile = false;
+	const QStringList args = QCoreApplication::arguments();
+	for ( int i = 1; i < args.size(); i++ ) {
+		if ( args[i] == QLatin1String( "--port" ) ) {
+			i++;
+			continue;
+		}
+		if ( !args[i].startsWith( QLatin1Char( '-' ) ) )
+			haveFile = true;
+	}
+	if ( !haveFile ) {
+		QTimer::singleShot( 1500, skope, go );
+		return;
+	}
+	QObject::connect( skope, &NifSkope::completeLoading, skope, [skope, go]( bool, QString & ) {
+		QTimer::singleShot( 1500, skope, go );
+	} );
+	QTimer::singleShot( 120000, skope, [fired, go]() {
+		if ( !*fired )
+			state().log << QStringLiteral( "WARNING: the NIF had not finished loading after 120 s -- measuring anyway" );
+		go();
+	} );
+}
+
 } // namespace
 
 bool wwImpostorPreviewActive()
@@ -531,7 +575,7 @@ bool wwImpostorPreviewStart( NifSkope * skope, GLView * ogl, QWidget * viewportH
 	// Everything below MEASURES, so it runs once the first frame exists and
 	// then quits. A timer rather than a direct call: the GL widget has not
 	// been shown yet at the point this is called from startup.
-	QTimer::singleShot( 1500, skope, [skope, ogl, viewportHeader]() {
+	whenLoaded( skope, [skope, ogl, viewportHeader]() {
 		State & st = state();
 		registerNow( ogl );
 		const QSize got = forceWindow( skope, ogl, viewportHeader );

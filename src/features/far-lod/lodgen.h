@@ -1028,6 +1028,12 @@ bool lodgenBuildAtlas( const QStringList & btoPaths, const QString & dataRoot,
 	const QString & atlasFileBase, const QString & atlasGameBase,
 	const QString & looseRoot, bool bc1, QString * error );
 
+/* The atlas tone match's REFERENCE mean (lane TONECAL1, 2026-12-20). 0, the default, is the 32x32 grid
+ * of the rung, byte for byte; 1 is every mip-0 texel. The grid's noise "corrects" 256-wide sources whose
+ * cell IS their mip 0, and after BC re-encode only green keeps the cut (a magenta tint).
+ * CLI `--hlod-tone-ref grid|full`. */
+void lodgenSetHlodToneRef( int mode );
+
 /* Texture arrays for FO4CS: the three textures of docs/LODGEN_IMPOSTOR_SPEC.md
  * as DX10 BC3 arrays, one set per texture size class and FAMILY (legacy,
  * vanilla-sourced: `<base>.<WxH>_d/_n/_gsaos`; pbr, from a source .lodm:

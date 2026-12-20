@@ -2183,6 +2183,46 @@ into this plan.
    Calibrate baked HLOD proxy and octahedral impostor luminance, saturation, and
    hue against shaded full-detail reference renders so the loaded-cell to
    LOD/impostor handoff has no brightness or color jump.
+
+   **Measured 2026-12-20 (lanes TONECAL1/TONECAL2):**
+   * **Impostors (`ImpostorCalibration`): no calibration built, none owed.**
+     Five CW card subjects scored against their meshes (shaded, `MESH_PBRM`
+     with the bake's own resource roots, magenta texels excluded). At the 64
+     bake directions themselves (the known answer), the card/mesh luma ratios
+     are 0.974, 0.989, 0.949, 1.002 and 0.976, the same as the 64-view orbit,
+     so the gap does not depend on angle. The shuffled-frame control drops
+     IoU from 0.23–0.62 to 0.08–0.20, which shows the instrument can fail.
+     The encode is neutral: PNG photograph vs BC3 DDS on fully covered blocks
+     gives 0.999–1.003. The remaining saturation and hue gaps occur only on
+     the three subjects whose PBRM retarget refuses with "unreadable
+     textures/" (an empty `lookupPath` in `wwPbrmCardSources`, MapleAtlas02,
+     TreeSMarsh, BlastedForestBurnt), so they come from texture identity, not
+     tone. The worst left is the elm, 5% in the registered intersection.
+   * **HLOD atlas (`lodgenHlodToneMatch`, the only tone matcher in the tree):
+     the stock match puts a green-only cut on 256-wide sources.** Its
+     reference is a 32x32 grid of mip-0 samples. On a source 256 texels wide,
+     the cell IS that source's mip 0, so the grid's sampling noise is the only
+     "correction" (a census of 209 HLOD textures: 71 of the 168 at ≤256 were
+     applied, all of them noise). After the BC3 re-encode, a scale within 3%
+     lands R and B (5-bit) back on the same endpoints, while G (6-bit) keeps
+     part of the cut, giving a magenta tint. Real atlas, cells -20,24..-19,25,
+     vanilla archives: the three tone-matched trunk cells come out at linear
+     G 0.964, 0.990 and 0.983 with R and B exactly 1.000. Sources 2048 wide
+     and up get a real correction (median 1.052).
+   * **The switch, opt-in: `--hlod-tone-ref full`.** It takes the reference
+     mean over every mip-0 texel at alpha ≥ 0.5 instead of the grid.
+     `--hlod-tone-ref grid` and no switch are the rung's bytes: A/B/D against
+     `rung_0156`, 15 files IDENTICAL (`.lodb` excluded). The comparator goes
+     red on one flipped atlas byte plus a removed manifest. With `full`, only
+     the atlas colour sheet differs: "(0 tone-matched)", and all three trunk
+     cells are 1.000/1.000/1.000. On the bake's 49 mod roots (a 512-wide
+     DXT5 elm branch, 22% covered), the grid DARKENED the cell to 0.852 of the
+     source's true mean. `full` lands it at 1.019, and the trunk goes from
+     0.923 to 0.995. Pictures (local, not committed):
+     `notes/autorun1219/shots/tonecal2_trunk_cells.png` and
+     `tonecal2_modstack_elm.png`. Not the default yet: the switch has
+     been measured on one region, and the 1.019 shows the BC3 re-encode
+     still adds about 2% on sparse alpha.
 3. **Near-to-far AO transition matching (`HlodNearAo`, `HlodProxyAo`, `HlodAoSelfBake`):**
    Match ambient occlusion response across the loaded-cell <-> HLOD boundary so
    distant structures and terrain seams do not brighten or darken abruptly on
