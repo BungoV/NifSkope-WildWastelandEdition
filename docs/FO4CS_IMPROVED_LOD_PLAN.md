@@ -2135,3 +2135,82 @@ s4.11 (the retired v8, reader-only), s4.12; `docs/LODGEN_TERRAIN_VT.md` s3.5
 `scratchpad/horizon1_20260918/lane_horizon1_report.md`,
 `scratchpad/horizon2_20260918/lane_horizon2_report.md`,
 `scratchpad/horizonout_20260919/lane_horizonout_report.md`.
+
+---
+
+## 10. RULED 2026-12-20: Garden HLOD & D3D12 Sidecar Alignment
+
+**Context & baseline.** FusionSkope (`src/features/far-lod/`) already generates
+octahedral impostors (`impostoroct.*`, `impostorcard.*`, `impostorchunk.*`,
+`impostordraw.*`, aggregate cards, wind sway), GPU-RT HLOD remeshes
+(`hlodremesh.*`, `hlod_vk.*`, `.lodh`), `.lodo`/`.lodi`/`.lodl`/`.lodt`/`.lodm`/`.lodb`/`.lodp`/`.lodv`,
+far lights/lightmaps, AO, and water. Auditing `G-A-R-D-E-N/Garden-Engine`
+(`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`) against this baseline —
+and accounting for Fusion Shaders' D3D12 sidecar running alongside Fallout 4's
+D3D11 device (`OpenSharedResource1`) — identifies the following wins, now folded
+into this plan.
+
+### 10.1 Baker-Side Visual Parity & Seamlessness (FusionSkope — zero D3D11 risk)
+
+1. **Alpha-coverage-preserving mips (`HlodAlphaCoverage` / `HlodTextureMips`):**
+   Preserve alpha-test screen coverage across mip levels for foliage, chain-link
+   fences, grates, and railings so distant silhouettes do not thin out or pop.
+2. **Automated tone & impostor calibration (`HlodToneMatcher`, `ImpostorCalibration`):**
+   Calibrate baked HLOD proxy and octahedral impostor luminance, saturation, and
+   hue against shaded full-detail reference renders so the loaded-cell to
+   LOD/impostor handoff has no brightness or color jump.
+3. **Near-to-far AO transition matching (`HlodNearAo`, `HlodProxyAo`, `HlodAoSelfBake`):**
+   Match ambient occlusion response across the loaded-cell <-> HLOD boundary so
+   distant structures and terrain seams do not brighten or darken abruptly on
+   transition.
+4. **Error-measured switch distances & silhouette-preserving proxy fallbacks
+   (`HlodErrorMeasurer`, `HlodLadderBuilder`, `ProxySilhouette`):**
+   Drive LOD switch distances from measured screen-space geometric/visual error
+   instead of pure heuristics, and auto-generate silhouette-preserving proxy
+   meshes for modded statics that ship without authored `_LOD.nif` meshes.
+
+### 10.2 GPU-Driven D3D12 Sidecar Runtime (`F4FS.dll` — alongside D3D11)
+
+1. **Cluster DAG + quantized megabuffer (`HlodClusterDagBuilder`,
+   `HlodTileClusterBuilder`, `HlodMegaChunker`, `HlodMegaQuantizer`):**
+   Pack far/mid HLOD geometry into quantized cluster DAG chunks inside a unified
+   megabuffer for fine-grained LOD selection without per-object vertex/index
+   buffer churn.
+2. **Two-pass GPU Hi-Z occlusion culling + count-buffered `ExecuteIndirect`
+   (`HlodTwoPassConfig`):**
+   Run two-pass compute occlusion culling against the shared depth pyramid
+   (Hi-Z) and submit via count-buffered `ExecuteIndirect` (`pCountBuffer`, or
+   Mesh Shaders where supported) on the D3D12 sidecar. This collapses the
+   Commonwealth skyline to 1-2 CPU draw calls and offloads far/mid LOD
+   submission off Fallout 4's CPU-bound D3D11 render thread.
+3. **Watertight far-field DXR proxy:**
+   Feed watertight far-field HLOD geometry directly into the D3D12 sidecar's
+   far-field TLAS/BLAS for ray-traced reflections, far shadows, and distant GI.
+4. **Shared format alignment with Garden Engine (`HlodBuild`, `HlodFarEmitters`):**
+   Keep cluster DAG, quantized megabuffer, and far-emitter payloads aligned with
+   `G-A-R-D-E-N/Garden-Engine` so FusionSkope's baker targets both Fusion
+   Shaders (D3D12 sidecar) and Garden Engine (Vulkan) from one pipeline.
+
+### 10.3 Explicitly Out of Scope for Fallout 4
+
+* **`NearFieldMdiPlanner` replacing precombines:** Remains Garden Engine-only.
+  Fallout 4 owns `BSBatchRenderer`, cell streaming, and precombines; the D3D12
+  sidecar targets far/mid HLOD, impostors, and far-field DXR rather than
+  replacing near-field precombined geometry.
+
+### 10.4 Phased Execution Order
+
+* **Phase A (FusionSkope baker — visual seam closure):** Alpha-coverage-preserving
+  mips, automated tone/impostor calibration, near-to-far AO matching, and
+  error-measured switch distances + silhouette-preserving proxy fallbacks for
+  modded statics. Zero runtime format risk.
+* **Phase B (FusionSkope baker — cluster DAG & quantized megabuffer):** Opt-in
+  emission behind a versioned contract bump so all existing `.lodo`/`.lodi`/`.lodh`
+  readers remain unbroken.
+* **Phase C (`F4FS.dll` D3D12 sidecar — GPU-driven LOD runtime):** Two-pass Hi-Z
+  compute occlusion culling, count-buffered `ExecuteIndirect` (or Mesh Shaders),
+  and far-field DXR TLAS/BLAS ingestion.
+
+**Provenance.** Ruling of 2026-12-20 comparing `G-A-R-D-E-N/Garden-Engine`
+(`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`) against FusionSkope
+`src/features/far-lod/` and `F4FS.dll`'s D3D12 sidecar architecture.
