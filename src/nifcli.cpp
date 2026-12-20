@@ -57,6 +57,7 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodhorizon.h"
 #include "features/far-lod/lodpagepool.h"
 #include "features/far-lod/lodmegabuffer.h"
+#include "features/far-lod/lodpolish.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -9859,6 +9860,112 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return rc;
 	}
+	if ( cmd == QLatin1String( "polish-selftest" ) ) {
+		QString log;
+		const int rc = lodPolishRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "geomorph-stats" ) ) {
+		// Usage: -no-gui geomorph-stats <in.lodo>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.isEmpty() ) {
+			err() << "usage: geomorph-stats <in.lodo>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodoHeader h{}; LodoLibrary lib; QString e;
+		if ( !lodoRead( posArgs[0], &h, &lib, true, &e ) ) {
+			err() << "geomorph-stats read failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		std::vector<LodGeomorphDelta> deltas;
+		const LodGeomorphStats gst = lodBuildCollapseGeomorph( lib, deltas );
+		out() << QString( "OK geomorph-stats: totalVerts=%1 morphed=%2 root=%3 maxDelta=%4 meanDelta=%5 elapsed=%6 ms\n" )
+			.arg( gst.totalVertices ).arg( gst.morphedVertices ).arg( gst.rootVertices )
+			.arg( double( gst.maxDelta ), 0, 'f', 2 ).arg( double( gst.meanDelta ), 0, 'f', 2 )
+			.arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "vkcull-lodo" ) ) {
+		// Usage: -no-gui vkcull-lodo <in.lodo>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.isEmpty() ) {
+			err() << "usage: vkcull-lodo <in.lodo>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		LodoHeader h{}; LodoLibrary lib; QString e;
+		if ( !lodoRead( posArgs[0], &h, &lib, true, &e ) ) {
+			err() << "vkcull-lodo read failed: " << e << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		std::vector<WwVkHlodCull::ClusterNodeGpu> nodes;
+		std::vector<std::uint16_t> srcIdx;
+		nodes.reserve( lib.clusters.size() );
+		srcIdx.reserve( lib.clusters.size() * 36u );
+		auto u32f = []( std::uint32_t u ) { float f; std::memcpy( &f, &u, 4 ); return f; };
+		for ( size_t ci = 0; ci < lib.clusters.size(); ci++ ) {
+			const LodoCluster & c = lib.clusters[ci];
+			const LodoClusterLod & cl = lib.clusterLods[ci];
+			const std::uint32_t firstI = std::uint32_t( srcIdx.size() );
+			const size_t loff = ci * LODO_LOCAL_INDEX_BYTES;
+			for ( int ti = 0; ti < int( c.triangleCount ); ti++ ) {
+				srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 0u] ) );
+				srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 1u] ) );
+				srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 2u] ) );
+			}
+			if ( ( srcIdx.size() & 1u ) != 0u ) srcIdx.push_back( 0u );
+			const std::uint32_t cntI = std::uint32_t( srcIdx.size() ) - firstI;
+			WwVkHlodCull::ClusterNodeGpu gn{};
+			gn.sphere[0] = cl.centre[0]; gn.sphere[1] = cl.centre[1]; gn.sphere[2] = cl.centre[2] + 4096.0f; gn.sphere[3] = std::max( cl.radius, 1.0f );
+			gn.parentSphere[0] = gn.sphere[0]; gn.parentSphere[1] = gn.sphere[1]; gn.parentSphere[2] = gn.sphere[2]; gn.parentSphere[3] = gn.sphere[3] * 1.5f;
+			float ax[3] = { 0.0f, 0.0f, -1.0f };
+			if ( !( c.flags & LODO_CLUSTER_CONE_OPEN ) ) lodoUnpackOct16( cl.coneAxis, ax );
+			gn.cone[0] = ax[0]; gn.cone[1] = ax[1]; gn.cone[2] = ax[2];
+			gn.cone[3] = ( c.flags & LODO_CLUSTER_CONE_OPEN ) ? 1.5f : std::clamp( std::sqrt( std::max( 0.0f, 1.0f - cl.coneCos * cl.coneCos ) ), 0.0f, 1.0f );
+			gn.errorAndDraw[0] = cl.geometricError;
+			gn.errorAndDraw[1] = cl.parentError;
+			gn.errorAndDraw[2] = u32f( firstI );
+			gn.errorAndDraw[3] = u32f( cntI );
+			gn.pageAndFlags[0] = 0u;
+			gn.pageAndFlags[1] = 0xFFFFFFFFu;
+			nodes.push_back( gn );
+		}
+		WwVkHlodCull::FrameCullParamsGpu fp{};
+		fp.camPosAndProj[3] = 1000.0f;
+		fp.thresholdAndFlags[0] = 1.5f;
+		fp.thresholdAndFlags[2] = 1.0f; // backface cull ON
+		fp.thresholdAndFlags[3] = 1.0f; // frustum cull ON
+		const float invS = 0.70710678f;
+		fp.planes[0][0] = invS; fp.planes[0][2] = invS;
+		fp.planes[1][0] = -invS; fp.planes[1][2] = invS;
+		fp.planes[2][1] = invS; fp.planes[2][2] = invS;
+		fp.planes[3][1] = -invS; fp.planes[3][2] = invS;
+		fp.planes[4][2] = 1.0f; fp.planes[4][3] = -1.0f;
+		fp.planes[5][2] = -1.0f; fp.planes[5][3] = 1000000.0f;
+		WwVkHlodCull::BatchCullResult res;
+		if ( !WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, { 1u }, fp, true, res ) ) {
+			err() << "vkcull-lodo GPU failed: " << QString::fromStdString( res.error ) << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		out() << QString( "OK vkcull-lodo: clusters=%1 inputIndices=%2 survivingIndices=%3 (culled=%4%) gpuSubmit=%5 ms\n" )
+			.arg( res.inputClusters ).arg( res.inputIndices ).arg( res.survivingIndices )
+			.arg( res.inputIndices ? ( 100.0 * double( res.inputIndices - res.survivingIndices ) / double( res.inputIndices ) ) : 0.0, 0, 'f', 1 )
+			.arg( res.gpuSubmitMs, 0, 'f', 3 );
+		out().flush();
+		return 0;
+	}
 	if ( cmd == QLatin1String( "megabuffer-pack" ) ) {
 		// Usage: -no-gui megabuffer-pack <in.lodo> <out.lodo>
 		QStringList posArgs;
@@ -9916,6 +10023,7 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodPagePoolRunSelfTest( log );
 		rc |= lodFarSweepRunSelfTest( log );
 		rc |= lodMegabufferRunSelfTest( log );
+		rc |= lodPolishRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

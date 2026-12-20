@@ -444,6 +444,7 @@ HEADERS += \
 	src/features/far-lod/lodhorizon.h \
 	src/features/far-lod/lodpagepool.h \
 	src/features/far-lod/lodmegabuffer.h \
+	src/features/far-lod/lodpolish.h \
 	src/features/far-lod/lodfarsweep.h \
 	src/features/vkframe/vkhlodcull.h \
 	src/features/far-lod/lodifile.h \
@@ -841,6 +842,7 @@ SOURCES += \
 	src/features/far-lod/lodhorizon.cpp \
 	src/features/far-lod/lodpagepool.cpp \
 	src/features/far-lod/lodmegabuffer.cpp \
+	src/features/far-lod/lodpolish.cpp \
 	src/features/far-lod/lodfarsweep.cpp \
 	src/features/vkframe/vkhlodcull.cpp \
 	src/features/far-lod/lodifile.cpp \

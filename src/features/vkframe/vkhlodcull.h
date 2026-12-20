@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace WwVkHlodCull
 {
@@ -63,6 +64,25 @@ struct DeviceHandles
 	PFN_vkGetDeviceProcAddr gpa = nullptr;
 	PFN_vkGetPhysicalDeviceMemoryProperties getMemProps = nullptr;
 };
+
+struct BatchCullResult
+{
+	std::uint32_t inputClusters = 0;
+	std::uint32_t inputIndices = 0;
+	std::uint32_t survivingIndices = 0;
+	double gpuSubmitMs = 0.0;
+	std::vector<std::uint16_t> compactedIndices;
+	std::string error;
+};
+
+//! Dispatch `hlod_cluster_cull_cs` on a live Vulkan 1.2 GPU over an arbitrary batch of `.lodo` clusters.
+//! Used by both the cell-view far-LOD path (`lodinative.cpp`) and CLI verification (`vkcull-lodo`).
+bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
+	const std::vector<std::uint16_t> & srcIndices,
+	const std::vector<std::uint32_t> & pageStates,
+	const FrameCullParamsGpu & frameParams,
+	bool usePagePool,
+	BatchCullResult & out );
 
 //! Execute a live Vulkan 1.2 GPU self-test on the real GPU (compiles both SPIR-V compute pipelines,
 //! runs Hi-Z downsample + 4-stage cluster culling + page-pool fallback + atomic index compaction,

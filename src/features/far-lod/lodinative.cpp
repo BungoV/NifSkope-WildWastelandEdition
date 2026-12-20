@@ -9,6 +9,7 @@ BSD License - see nifskope.h
 
 #include "lodifile.h"
 #include "lodofile.h"
+#include "features/vkframe/vkhlodcull.h"
 
 #include "cellfarhide.h"	// lane FARHOLE2: rows a streamed near cell leaves out (and the farobjcensus gate)
 #include "cellmesh.h"
@@ -727,6 +728,65 @@ bool nifAppendLodiObjects( NifModel * nif, const QModelIndex & iRoot,
 		.arg( spec.x0 ).arg( spec.y0 ).arg( spec.x1 ).arg( spec.y1 )
 		.arg( spec.haveRegion ? QString() : QStringLiteral( " (the file's whole extent)" ) )
 		.arg( spec.level );
+
+	// Live Vulkan 1.2 GPU cluster-cull telemetry on loaded .lodo clusters (WW_LODI_VK_CULL=1 or .lodo v10)
+	if ( ( wwEnvInt( "WW_LODI_VK_CULL" ) != 0 || oh.version == LODO_VERSION_MEGABUFFER )
+		&& !lib.clusters.empty() && lib.clusterLods.size() == lib.clusters.size() ) {
+		std::vector<WwVkHlodCull::ClusterNodeGpu> nodes;
+		std::vector<std::uint16_t> srcIdx;
+		nodes.reserve( lib.clusters.size() );
+		srcIdx.reserve( lib.clusters.size() * 36u );
+		auto u32f = []( std::uint32_t u ) { float f; std::memcpy( &f, &u, 4 ); return f; };
+		for ( size_t ci = 0; ci < lib.clusters.size(); ci++ ) {
+			const LodoCluster & c = lib.clusters[ci];
+			const LodoClusterLod & cl = lib.clusterLods[ci];
+			const std::uint32_t firstI = std::uint32_t( srcIdx.size() );
+			const size_t loff = ci * LODO_LOCAL_INDEX_BYTES;
+			for ( int ti = 0; ti < int( c.triangleCount ); ti++ ) {
+				srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 0u] ) );
+				srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 1u] ) );
+				srcIdx.push_back( std::uint16_t( lib.localIndices[loff + size_t( ti ) * 3u + 2u] ) );
+			}
+			if ( ( srcIdx.size() & 1u ) != 0u ) srcIdx.push_back( 0u );
+			const std::uint32_t cntI = std::uint32_t( srcIdx.size() ) - firstI;
+			WwVkHlodCull::ClusterNodeGpu gn{};
+			gn.sphere[0] = cl.centre[0]; gn.sphere[1] = cl.centre[1]; gn.sphere[2] = cl.centre[2] + 4096.0f;
+			gn.sphere[3] = std::max( cl.radius, 1.0f );
+			gn.parentSphere[0] = gn.sphere[0]; gn.parentSphere[1] = gn.sphere[1]; gn.parentSphere[2] = gn.sphere[2];
+			gn.parentSphere[3] = gn.sphere[3] * 1.5f;
+			float ax[3] = { 0.0f, 0.0f, -1.0f };
+			if ( !( c.flags & LODO_CLUSTER_CONE_OPEN ) ) lodoUnpackOct16( cl.coneAxis, ax );
+			gn.cone[0] = ax[0]; gn.cone[1] = ax[1]; gn.cone[2] = ax[2];
+			gn.cone[3] = ( c.flags & LODO_CLUSTER_CONE_OPEN ) ? 1.5f
+				: std::clamp( std::sqrt( std::max( 0.0f, 1.0f - cl.coneCos * cl.coneCos ) ), 0.0f, 1.0f );
+			gn.errorAndDraw[0] = cl.geometricError;
+			gn.errorAndDraw[1] = cl.parentError;
+			gn.errorAndDraw[2] = u32f( firstI );
+			gn.errorAndDraw[3] = u32f( cntI );
+			gn.pageAndFlags[0] = 0u;
+			gn.pageAndFlags[1] = 0xFFFFFFFFu;
+			nodes.push_back( gn );
+		}
+		WwVkHlodCull::FrameCullParamsGpu fp{};
+		fp.camPosAndProj[3] = 1000.0f;
+		fp.thresholdAndFlags[0] = 1.5f;
+		fp.thresholdAndFlags[2] = 1.0f;
+		fp.thresholdAndFlags[3] = 1.0f;
+		const float invS = 0.70710678f;
+		fp.planes[0][0] = invS; fp.planes[0][2] = invS;
+		fp.planes[1][0] = -invS; fp.planes[1][2] = invS;
+		fp.planes[2][1] = invS; fp.planes[2][2] = invS;
+		fp.planes[3][1] = -invS; fp.planes[3][2] = invS;
+		fp.planes[4][2] = 1.0f; fp.planes[4][3] = -1.0f;
+		fp.planes[5][2] = -1.0f; fp.planes[5][3] = 1000000.0f;
+		WwVkHlodCull::BatchCullResult res;
+		if ( WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, { 1u }, fp, true, res ) ) {
+			note << QString( "vkhlodcull: GPU culled %1 clusters (%2 -> %3 indices, %4% culled) in %5 ms" )
+				.arg( res.inputClusters ).arg( res.inputIndices ).arg( res.survivingIndices )
+				.arg( res.inputIndices ? ( 100.0 * double( res.inputIndices - res.survivingIndices ) / double( res.inputIndices ) ) : 0.0, 0, 'f', 1 )
+				.arg( res.gpuSubmitMs, 0, 'f', 3 );
+		}
+	}
 
 	const Vector3 origin( float( spec.x0 ) * 4096.0f, float( spec.y0 ) * 4096.0f, 0.0f );
 	// lane FARLOD1: the Translation each shape carries; `origin` itself unless a caller shifts it
