@@ -63,6 +63,9 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodcdlod.h"
 #include "features/far-lod/lodmiptail.h"
 #include "features/far-lod/lodenvprobe.h"
+#include "features/far-lod/lodsdf.h"
+#include "features/far-lod/loddep.h"
+#include "features/far-lod/lodgdeflate.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -9924,6 +9927,9 @@ int nifskopeCliMain( const QStringList & args )
 		if ( !lodBuildMeshletDag( pack, 4, &e ) ) {
 			err() << "meshlet-pack DAG failed: " << e << Qt::endl; err().flush(); return 1;
 		}
+		if ( !lodBuildMeshletBvh8( pack, &e ) ) {
+			err() << "meshlet-pack BVH8 failed: " << e << Qt::endl; err().flush(); return 1;
+		}
 		std::vector<quint32> cut0, cutRoot;
 		quint32 ov0 = 0, gap0 = 0, ovR = 0, gapR = 0;
 		lodDagSelectCut( pack, 0.0f, cut0, &ov0, &gap0 );
@@ -9945,11 +9951,12 @@ int nifskopeCliMain( const QStringList & args )
 			err() << "meshlet-pack lodem failed: " << e << Qt::endl; err().flush(); return 1;
 		}
 
-		out() << QString( "OK meshlet-pack: clusters %1 -> %2 leaf meshlets (%3x fewer) | DAG %4 groups (%5 levels, cut0=%6/root=%7, ov=%8) | verts %9 -> %10 welded | self-contained VRAM %11 MB -> %12 MB (%13x) | superBlocks=%14 (collapsed %15/%16 insts) | farEmitters=%17 | elapsed=%18 ms\n" )
+		out() << QString( "OK meshlet-pack: clusters %1 -> %2 leaf meshlets (%3x fewer) | DAG %4 groups (%5 levels, cut0=%6/root=%7, ov=%8) | BVH8=%9 nodes | verts %10 -> %11 welded | self-contained VRAM %12 MB -> %13 MB (%14x) | superBlocks=%15 (collapsed %16/%17 insts) | farEmitters=%18 | elapsed=%19 ms\n" )
 			.arg( pack.sourceClusters ).arg( leafMeshletCount )
 			.arg( leafMeshletCount ? double( pack.sourceClusters ) / double( leafMeshletCount ) : 0.0, 0, 'f', 2 )
 			.arg( pack.dagGroups.size() ).arg( pack.dagLevels )
 			.arg( cut0.size() ).arg( cutRoot.size() ).arg( ov0 + ovR )
+			.arg( pack.bvh8Nodes.size() )
 			.arg( pack.sourceVerts ).arg( pack.packedVerts )
 			.arg( double( pack.legacyVramBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
 			.arg( double( pack.bitPackedVramBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
@@ -10159,6 +10166,81 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return budgetOk ? 0 : 1;
 	}
+	if ( cmd == QLatin1String( "sdf-bake" ) ) {
+		// Usage: -no-gui sdf-bake <world.lodl> <world.lodo> <world.lodi> <out.lodsdf>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 4 ) {
+			err() << "usage: sdf-bake <world.lodl> <world.lodo> <world.lodi> <out.lodsdf>" << Qt::endl; err().flush(); return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodoHeader oh{}; LodoLibrary lib; QString e;
+		LodiHeader ih{}; LodiTable lodi;
+		const bool hasLodo = lodoRead( posArgs[1], &oh, &lib, false, &e );
+		const bool hasLodi = hasLodo && lodiRead( posArgs[2], &ih, &lodi, false, &e );
+		LodSdfConfig cfg;
+		LodClipmapSdf sdf, chk;
+		if ( !lodSdfBake( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, cfg, sdf, &e )
+			|| !lodSdfWrite( posArgs[3], sdf, &e )
+			|| !lodSdfRead( posArgs[3], chk, &e ) ) {
+			err() << "sdf-bake failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		out() << QString( "OK sdf-bake: %1 clipmaps @ %2x%3x%4 SNORM8 (%5 KB) | solidVox=%6 (buildingVox=%7) | elapsed=%8 ms\n" )
+			.arg( chk.header.clipCount ).arg( chk.header.dimX ).arg( chk.header.dimY ).arg( chk.header.dimZ )
+			.arg( double( sizeof( FsLod::ClipmapSdfHeader ) + chk.header.payloadBytes ) / 1024.0, 0, 'f', 1 )
+			.arg( sdf.solidVoxels ).arg( sdf.buildingVoxels ).arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "dep-manifest" ) ) {
+		// Usage: -no-gui dep-manifest <world.lodl> <world.lodo> <world.lodi> <out.loddep>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 4 ) {
+			err() << "usage: dep-manifest <world.lodl> <world.lodo> <world.lodi> <out.loddep>" << Qt::endl; err().flush(); return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodoHeader oh{}; LodoLibrary lib; QString e;
+		LodiHeader ih{}; LodiTable lodi;
+		const bool hasLodo = lodoRead( posArgs[1], &oh, &lib, false, &e );
+		const bool hasLodi = hasLodo && lodiRead( posArgs[2], &ih, &lodi, false, &e );
+		LodCellDepManifest man, chk;
+		if ( !lodDepBuildManifest( posArgs[0], hasLodo ? &lib : nullptr, hasLodi ? &lodi : nullptr, man, &e )
+			|| !lodDepWrite( posArgs[3], man, &e )
+			|| !lodDepRead( posArgs[3], chk, &e ) ) {
+			err() << "dep-manifest failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		out() << QString( "OK dep-manifest: cells=%1 (%2 KB) | worldHash=0x%3 | elapsed=%4 ms\n" )
+			.arg( chk.cells.size() )
+			.arg( double( sizeof( FsLod::CellDepHeader ) + chk.cells.size() * sizeof( FsLod::CellDepRecord ) ) / 1024.0, 0, 'f', 1 )
+			.arg( QString::number( chk.header.worldHash, 16 ) ).arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
+	if ( cmd == QLatin1String( "gdeflate-pack" ) ) {
+		// Usage: -no-gui gdeflate-pack <inFile> <out.lodds>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: gdeflate-pack <inFile> <out.lodds>" << Qt::endl; err().flush(); return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodGDeflateStream st, chk; QString e;
+		if ( !lodGDeflatePackFile( posArgs[0], posArgs[1], &st, &e )
+			|| !lodGDeflateRead( posArgs[1], chk, &e ) ) {
+			err() << "gdeflate-pack failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		const double rawMB = double( chk.header.rawTotalBytes ) / ( 1024.0 * 1024.0 );
+		const double compMB = double( chk.header.compTotalBytes ) / ( 1024.0 * 1024.0 );
+		out() << QString( "OK gdeflate-pack: chunks=%1 (64 KiB tiles) | %2 MB -> %3 MB (%4x) | elapsed=%5 ms\n" )
+			.arg( chk.chunks.size() ).arg( rawMB, 0, 'f', 2 ).arg( compMB, 0, 'f', 2 )
+			.arg( compMB > 1e-6 ? rawMB / compMB : 1.0, 0, 'f', 2 ).arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
 	if ( cmd == QLatin1String( "geomorph-bake" ) ) {
 		// Usage: -no-gui geomorph-bake <in.lodo> <out.lodgeo>
 		QStringList posArgs;
@@ -10361,6 +10443,9 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodCdlodRunSelfTest( log );
 		rc |= lodMipTailRunSelfTest( log );
 		rc |= lodEnvProbeRunSelfTest( log );
+		rc |= lodSdfRunSelfTest( log );
+		rc |= lodDepRunSelfTest( log );
+		rc |= lodGDeflateRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

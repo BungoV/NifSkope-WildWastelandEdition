@@ -24,6 +24,7 @@ struct LodMeshletPack {
 	std::vector<FsLod::MeshletVertAttr> vertAttrs;    //!< Wave 292 (#2): 8 B/vert (octNrm + tan + AO + deltaUV)
 	std::vector<FsLod::DagGroupDesc> dagGroups;       //!< Wave 292 (#1): Nanite-style re-partitioned DAG groups
 	std::vector<quint32> dagMeshletRefs;              //!< Wave 292 (#1): child/parent meshlet index lists
+	std::vector<FsLod::Bvh8Node> bvh8Nodes;           //!< Wave 294 (#1): 8-wide GPU BVH over DAG groups (root = 0)
 	std::vector<quint8> posBitStream;    //!< variable bit-width local XYZ positions (4..16 bits/axis)
 	std::vector<quint8> idxBitStream;    //!< 6-bit local vertex indices (18 bits/tri vs 48 bits/tri)
 	quint32 sourceClusters = 0;
@@ -49,6 +50,14 @@ bool lodBuildMeshletDag( LodMeshletPack & pack, int maxLevels = 4, QString * err
 //! Wave 292 (#1): Evaluate a continuous error-bounded DAG cut (guarantees overlap == 0, gap == 0).
 void lodDagSelectCut( const LodMeshletPack & pack, float worldErrorTol,
 	std::vector<quint32> & outMeshlets, quint32 * overlapOut = nullptr, quint32 * gapOut = nullptr );
+
+//! Wave 294 (#1): Build an 8-wide GPU BVH over `pack.dagGroups` for O(log8 N) top-down frustum + error culling.
+bool lodBuildMeshletBvh8( LodMeshletPack & pack, QString * errorOut = nullptr );
+
+//! Wave 294 (#1): Top-down 8-wide BVH traversal against 6 inward frustum planes (`planes[6][4]`, optional)
+//! and `worldErrorTol`. Reports `nodesVisitedOut` to prove subtree skipping.
+void lodBvh8TraverseCut( const LodMeshletPack & pack, const float frustumPlanes[6][4],
+	float worldErrorTol, std::vector<quint32> & outMeshlets, quint32 * nodesVisitedOut = nullptr );
 
 //! Decode one meshlet's local vertex positions & triangle indices from the bitstreams (for verification/CPU preview).
 bool lodDecodeMeshlet64( const LodMeshletPack & pack, size_t meshletIdx,

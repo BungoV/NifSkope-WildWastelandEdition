@@ -91,6 +91,10 @@ struct MeshletFileV2Ext {
 	quint32 dagRefCount;
 	quint32 dagLevels;
 };
+struct MeshletFileV3Ext {
+	quint32 bvh8NodeCount;
+	quint32 reserved;
+};
 struct FarEmitterFileHeader {
 	quint32 magic;
 	quint32 version;
@@ -625,6 +629,161 @@ void lodDagSelectCut( const LodMeshletPack & pack, float worldErrorTol,
 	if ( gapOut ) *gapOut = outMeshlets.empty() ? 1u : 0u;
 }
 
+bool lodBuildMeshletBvh8( LodMeshletPack & pack, QString * errorOut )
+{
+	pack.bvh8Nodes.clear();
+	if ( pack.dagGroups.empty() ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "lodBuildMeshletBvh8: empty dagGroups" );
+		return false;
+	}
+
+	struct Item {
+		float sphere[4];
+		float maxError;
+		quint32 ref; // bit 31 = 1 -> leaf DagGroupDesc index; bit 31 = 0 -> child Bvh8Node index
+	};
+	std::vector<Item> items;
+	items.reserve( pack.dagGroups.size() );
+	for ( size_t gi = 0; gi < pack.dagGroups.size(); gi++ ) {
+		const FsLod::DagGroupDesc & g = pack.dagGroups[gi];
+		float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+		float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
+		for ( quint32 k = 0; k < g.childCount; k++ ) {
+			const size_t ri = size_t( g.childFirst ) + size_t( k );
+			if ( ri >= pack.dagMeshletRefs.size() ) continue;
+			const quint32 mi = pack.dagMeshletRefs[ri];
+			if ( mi >= pack.meshlets.size() ) continue;
+			const FsLod::MeshletDesc & md = pack.meshlets[mi];
+			for ( int a = 0; a < 3; a++ ) {
+				mn[a] = std::min( mn[a], md.boundSphere[a] - md.boundSphere[3] );
+				mx[a] = std::max( mx[a], md.boundSphere[a] + md.boundSphere[3] );
+			}
+		}
+		Item it{};
+		it.sphere[0] = 0.5f * ( mn[0] + mx[0] );
+		it.sphere[1] = 0.5f * ( mn[1] + mx[1] );
+		it.sphere[2] = 0.5f * ( mn[2] + mx[2] );
+		const float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+		it.sphere[3] = std::max( 0.5f * std::sqrt( dx * dx + dy * dy + dz * dz ), 1e-3f );
+		it.maxError = g.parentError;
+		it.ref = quint32( gi ) | 0x80000000u;
+		items.push_back( it );
+	}
+
+	// Build bottom-up 8-wide BVH; then reverse node indices so root is ALWAYS at index 0!
+	std::vector<FsLod::Bvh8Node> tmpNodes;
+	int level = 0;
+	while ( true ) {
+		const int axis = level % 3;
+		std::sort( items.begin(), items.end(), [&]( const Item & a, const Item & b ) {
+			if ( a.sphere[axis] != b.sphere[axis] ) return a.sphere[axis] < b.sphere[axis];
+			return a.ref < b.ref;
+		} );
+		std::vector<Item> nextItems;
+		for ( size_t base = 0; base < items.size(); base += 8u ) {
+			const size_t cnt = std::min<size_t>( 8u, items.size() - base );
+			FsLod::Bvh8Node node{};
+			float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+			float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
+			float subMaxErr = 0.0f;
+			for ( size_t k = 0; k < cnt; k++ ) {
+				const Item & it = items[base + k];
+				for ( int a = 0; a < 4; a++ ) node.childSphere[k][a] = it.sphere[a];
+				node.childMaxError[k] = it.maxError;
+				node.childRef[k] = it.ref;
+				subMaxErr = std::max( subMaxErr, it.maxError );
+				for ( int a = 0; a < 3; a++ ) {
+					mn[a] = std::min( mn[a], it.sphere[a] - it.sphere[3] );
+					mx[a] = std::max( mx[a], it.sphere[a] + it.sphere[3] );
+				}
+			}
+			const quint32 nodeIdx = quint32( tmpNodes.size() );
+			tmpNodes.push_back( node );
+
+			Item parent{};
+			parent.sphere[0] = 0.5f * ( mn[0] + mx[0] );
+			parent.sphere[1] = 0.5f * ( mn[1] + mx[1] );
+			parent.sphere[2] = 0.5f * ( mn[2] + mx[2] );
+			const float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+			parent.sphere[3] = std::max( 0.5f * std::sqrt( dx * dx + dy * dy + dz * dz ), 1e-3f );
+			parent.maxError = subMaxErr;
+			parent.ref = nodeIdx; // bit 31 == 0 -> internal Bvh8Node
+			nextItems.push_back( parent );
+		}
+		if ( nextItems.size() <= 1u )
+			break;
+		items = std::move( nextItems );
+		level++;
+	}
+
+	// Reverse order so root is at bvh8Nodes[0] and remap internal child pointers
+	const size_t N = tmpNodes.size();
+	pack.bvh8Nodes.resize( N );
+	for ( size_t i = 0; i < N; i++ ) {
+		FsLod::Bvh8Node n = tmpNodes[N - 1u - i];
+		for ( int k = 0; k < 8; k++ ) {
+			if ( n.childSphere[k][3] > 0.0f && ( n.childRef[k] & 0x80000000u ) == 0u )
+				n.childRef[k] = quint32( N - 1u - size_t( n.childRef[k] ) );
+		}
+		pack.bvh8Nodes[i] = n;
+	}
+	return !pack.bvh8Nodes.empty();
+}
+
+void lodBvh8TraverseCut( const LodMeshletPack & pack, const float frustumPlanes[6][4],
+	float worldErrorTol, std::vector<quint32> & outMeshlets, quint32 * nodesVisitedOut )
+{
+	outMeshlets.clear();
+	if ( nodesVisitedOut ) *nodesVisitedOut = 0u;
+	if ( pack.bvh8Nodes.empty() )
+		return;
+
+	auto sphereVisible = [&]( const float s[4] ) -> bool {
+		if ( !frustumPlanes ) return true;
+		for ( int p = 0; p < 6; p++ ) {
+			const float d = frustumPlanes[p][0] * s[0] + frustumPlanes[p][1] * s[1]
+				+ frustumPlanes[p][2] * s[2] + frustumPlanes[p][3];
+			if ( d < -s[3] ) return false;
+		}
+		return true;
+	};
+
+	std::vector<quint32> stack;
+	stack.reserve( 64 );
+	stack.push_back( 0u );
+	quint32 visited = 0u;
+
+	while ( !stack.empty() ) {
+		const quint32 ni = stack.back();
+		stack.pop_back();
+		if ( ni >= pack.bvh8Nodes.size() ) continue;
+		visited++;
+		const FsLod::Bvh8Node & node = pack.bvh8Nodes[ni];
+		for ( int k = 0; k < 8; k++ ) {
+			if ( node.childSphere[k][3] <= 0.0f ) continue;
+			if ( node.childMaxError[k] <= worldErrorTol ) continue; // entire subtree is finer than tol -> skip!
+			if ( !sphereVisible( node.childSphere[k] ) ) continue;  // entire subtree outside frustum -> skip!
+			const quint32 ref = node.childRef[k];
+			if ( ref & 0x80000000u ) {
+				const quint32 gi = ref & 0x7FFFFFFFu;
+				if ( gi < pack.dagGroups.size() ) {
+					const FsLod::DagGroupDesc & g = pack.dagGroups[gi];
+					if ( g.maxError <= worldErrorTol && g.parentError > worldErrorTol ) {
+						for ( quint32 c = 0; c < g.childCount; c++ ) {
+							const size_t ri = size_t( g.childFirst ) + size_t( c );
+							if ( ri < pack.dagMeshletRefs.size() )
+								outMeshlets.push_back( pack.dagMeshletRefs[ri] );
+						}
+					}
+				}
+			} else {
+				stack.push_back( ref );
+			}
+		}
+	}
+	if ( nodesVisitedOut ) *nodesVisitedOut = visited;
+}
+
 bool lodMeshletsWrite( const QString & outPath, const LodMeshletPack & pack, QString * errorOut )
 {
 	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
@@ -635,7 +794,9 @@ bool lodMeshletsWrite( const QString & outPath, const LodMeshletPack & pack, QSt
 	const size_t szVA = pack.vertAttrs.size() * sizeof( FsLod::MeshletVertAttr );
 	const size_t szDG = pack.dagGroups.size() * sizeof( FsLod::DagGroupDesc );
 	const size_t szDR = pack.dagMeshletRefs.size() * sizeof( quint32 );
-	const size_t payload = szM + szP + szI + sizeof( MeshletFileV2Ext ) + szMA + szVA + szDG + szDR;
+	const size_t szBV = pack.bvh8Nodes.size() * sizeof( FsLod::Bvh8Node );
+	const size_t payload = szM + szP + szI + sizeof( MeshletFileV2Ext ) + szMA + szVA + szDG + szDR
+		+ sizeof( MeshletFileV3Ext ) + szBV;
 
 	QByteArray buf( qsizetype( sizeof( MeshletFileHeader ) + payload ), Qt::Uninitialized );
 	char * dst = buf.data() + sizeof( MeshletFileHeader );
@@ -652,7 +813,13 @@ bool lodMeshletsWrite( const QString & outPath, const LodMeshletPack & pack, QSt
 	if ( szMA ) { std::memcpy( dst, pack.meshletAttrs.data(), szMA ); dst += szMA; }
 	if ( szVA ) { std::memcpy( dst, pack.vertAttrs.data(), szVA ); dst += szVA; }
 	if ( szDG ) { std::memcpy( dst, pack.dagGroups.data(), szDG ); dst += szDG; }
-	if ( szDR ) { std::memcpy( dst, pack.dagMeshletRefs.data(), szDR ); }
+	if ( szDR ) { std::memcpy( dst, pack.dagMeshletRefs.data(), szDR ); dst += szDR; }
+
+	MeshletFileV3Ext ext3{};
+	ext3.bvh8NodeCount = quint32( pack.bvh8Nodes.size() );
+	ext3.reserved = 0u;
+	std::memcpy( dst, &ext3, sizeof( ext3 ) ); dst += sizeof( ext3 );
+	if ( szBV ) { std::memcpy( dst, pack.bvh8Nodes.data(), szBV ); }
 
 	MeshletFileHeader hdr{};
 	hdr.magic = FsLod::kMeshletMagic;
@@ -688,7 +855,9 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 		return fail( QStringLiteral( "lodml truncated" ) );
 	MeshletFileHeader hdr{};
 	std::memcpy( &hdr, buf.constData(), sizeof( MeshletFileHeader ) );
-	if ( hdr.magic != FsLod::kMeshletMagic || ( hdr.version != FsLod::kMeshletVersionV1 && hdr.version != FsLod::kMeshletVersion ) || hdr.reserved != 0 )
+	if ( hdr.magic != FsLod::kMeshletMagic
+		|| ( hdr.version != FsLod::kMeshletVersionV1 && hdr.version != FsLod::kMeshletVersionV2 && hdr.version != FsLod::kMeshletVersion )
+		|| hdr.reserved != 0 )
 		return fail( QStringLiteral( "lodml bad header" ) );
 	const size_t szM = size_t( hdr.meshletCount ) * sizeof( FsLod::MeshletDesc );
 	const size_t basePayload = szM + size_t( hdr.posStreamBytes ) + size_t( hdr.idxStreamBytes );
@@ -711,7 +880,7 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 	if ( hdr.posStreamBytes ) { std::memcpy( outPack.posBitStream.data(), src, hdr.posStreamBytes ); src += hdr.posStreamBytes; }
 	if ( hdr.idxStreamBytes ) { std::memcpy( outPack.idxBitStream.data(), src, hdr.idxStreamBytes ); src += hdr.idxStreamBytes; }
 
-	if ( hdr.version == FsLod::kMeshletVersion ) {
+	if ( hdr.version >= FsLod::kMeshletVersionV2 ) {
 		if ( totalPayload < basePayload + sizeof( MeshletFileV2Ext ) )
 			return fail( QStringLiteral( "lodml v2 ext truncated" ) );
 		MeshletFileV2Ext ext{};
@@ -720,7 +889,8 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 		const size_t szVA = size_t( ext.vertAttrCount ) * sizeof( FsLod::MeshletVertAttr );
 		const size_t szDG = size_t( ext.dagGroupCount ) * sizeof( FsLod::DagGroupDesc );
 		const size_t szDR = size_t( ext.dagRefCount ) * sizeof( quint32 );
-		if ( totalPayload != basePayload + sizeof( ext ) + szMA + szVA + szDG + szDR )
+		const size_t v2End = basePayload + sizeof( ext ) + szMA + szVA + szDG + szDR;
+		if ( totalPayload < v2End )
 			return fail( QStringLiteral( "lodml v2 payload size mismatch" ) );
 		outPack.dagLevels = ext.dagLevels;
 		outPack.meshletAttrs.resize( hdr.meshletCount );
@@ -730,7 +900,19 @@ bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString 
 		if ( szMA ) { std::memcpy( outPack.meshletAttrs.data(), src, szMA ); src += szMA; }
 		if ( szVA ) { std::memcpy( outPack.vertAttrs.data(), src, szVA ); src += szVA; }
 		if ( szDG ) { std::memcpy( outPack.dagGroups.data(), src, szDG ); src += szDG; }
-		if ( szDR ) { std::memcpy( outPack.dagMeshletRefs.data(), src, szDR ); }
+		if ( szDR ) { std::memcpy( outPack.dagMeshletRefs.data(), src, szDR ); src += szDR; }
+
+		if ( hdr.version >= FsLod::kMeshletVersion ) {
+			if ( totalPayload < v2End + sizeof( MeshletFileV3Ext ) )
+				return fail( QStringLiteral( "lodml v3 ext truncated" ) );
+			MeshletFileV3Ext ext3{};
+			std::memcpy( &ext3, src, sizeof( ext3 ) ); src += sizeof( ext3 );
+			const size_t szBV = size_t( ext3.bvh8NodeCount ) * sizeof( FsLod::Bvh8Node );
+			if ( totalPayload != v2End + sizeof( ext3 ) + szBV )
+				return fail( QStringLiteral( "lodml v3 payload size mismatch" ) );
+			outPack.bvh8Nodes.resize( ext3.bvh8NodeCount );
+			if ( szBV ) { std::memcpy( outPack.bvh8Nodes.data(), src, szBV ); }
+		}
 	}
 	outPack.bitPackedVramBytes = quint64( hdr.posStreamBytes ) + quint64( hdr.idxStreamBytes )
 		+ quint64( outPack.vertAttrs.size() ) * sizeof( FsLod::MeshletVertAttr );
@@ -990,12 +1172,12 @@ int lodMeshletRunSelfTest( QString & logOut )
 		&& decNrm.size() == 45u * 3u && decNrm[2] > 0.98f && decAo[0] == 210u,
 		"lodDecodeMeshletAttrs64 decodes self-contained octNormal + deltaUV + AO" );
 
-	// Wave 292 (#1): Build multi-meshlet DAG (8 leaf meshlets -> 2 groups -> 1 root) & verify zero-overlap cut
+	// Wave 292 (#1): Build multi-meshlet DAG (8 leaf meshlets in 2 spatially disjoint 4-meshlet clusters)
 	LodMeshletPack dagPack = pack;
 	for ( int extra = 1; extra < 8; extra++ ) {
 		FsLod::MeshletDesc m = pack.meshlets[0];
-		m.boundSphere[0] += float( extra % 4 ) * 250.0f;
-		m.boundSphere[1] += float( extra / 4 ) * 250.0f;
+		m.boundSphere[0] += float( extra / 4 ) * 4000.0f + float( extra % 4 ) * 250.0f;
+		m.boundSphere[1] += float( extra % 2 ) * 100.0f;
 		dagPack.meshlets.push_back( m );
 		dagPack.meshletAttrs.push_back( pack.meshletAttrs[0] );
 	}
@@ -1008,13 +1190,30 @@ int lodMeshletRunSelfTest( QString & logOut )
 	check( cutLeaf.size() == 8u && ovL == 0u && gapL == 0u && cutRoot.size() == 1u && ovR == 0u && gapR == 0u,
 		"lodDagSelectCut exact partition (tol=0 -> 8 leaves, tol=1e12 -> 1 root, 0 overlap, 0 gap)" );
 
+	// Wave 294 (#1): Build 8-wide GPU BVH over DAG & verify top-down frustum subtree culling
+	check( lodBuildMeshletBvh8( dagPack, &err ) && !dagPack.bvh8Nodes.empty(),
+		"lodBuildMeshletBvh8 builds 8-wide GPU BVH over meshlet DAG" );
+	std::vector<quint32> bvhAll, bvhHalf;
+	quint32 visAll = 0, visHalf = 0;
+	lodBvh8TraverseCut( dagPack, nullptr, 0.0f, bvhAll, &visAll );
+	// Plane X >= 2500.0 culls the X~[100..850] group and keeps the X~[4100..4850] group
+	const float halfFrustum[6][4] = {
+		{ 1.0f, 0.0f, 0.0f, -2500.0f },
+		{ 0.0f, 0.0f, 0.0f,  1e6f }, { 0.0f, 0.0f, 0.0f, 1e6f },
+		{ 0.0f, 0.0f, 0.0f,  1e6f }, { 0.0f, 0.0f, 0.0f, 1e6f }, { 0.0f, 0.0f, 0.0f, 1e6f }
+	};
+	lodBvh8TraverseCut( dagPack, halfFrustum, 0.0f, bvhHalf, &visHalf );
+	check( bvhAll.size() == 8u && bvhHalf.size() > 0u && bvhHalf.size() < bvhAll.size(),
+		"lodBvh8TraverseCut matches full DAG cut and skips off-frustum subtrees" );
+
 	const QString mlPath = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_test.lodml" );
 	LodMeshletPack readPack;
 	check( lodMeshletsWrite( mlPath, dagPack, &err ) && lodMeshletsRead( mlPath, readPack, &err )
 		&& readPack.meshlets.size() == dagPack.meshlets.size()
 		&& readPack.vertAttrs.size() == dagPack.vertAttrs.size()
-		&& readPack.dagGroups.size() == dagPack.dagGroups.size(),
-		".lodml v2 write/read CRC32 round-trip (meshlets + self-contained attrs + DAG) PASS" );
+		&& readPack.dagGroups.size() == dagPack.dagGroups.size()
+		&& readPack.bvh8Nodes.size() == dagPack.bvh8Nodes.size(),
+		".lodml v3 write/read CRC32 round-trip (meshlets + attrs + DAG + 8-wide BVH) PASS" );
 	QFile::remove( mlPath );
 
 	// #3 + #6: Super-clusters & Far-emitter proxies

@@ -96,6 +96,29 @@ bool uploadAndBuildHiZGpu( const float * revZDepthMip0, std::uint32_t w, std::ui
 void rasterizeOccluderDepthRevZ( const float * triVertsXyz, std::size_t triCount,
 	const float viewProj[16], float * outRevZDepth, std::uint32_t w, std::uint32_t h );
 
+//! Wave 294 (#6): Zero-readback GPU indirect draw handles (`DEVICE_LOCAL` VRAM buffers ready for
+//! Vulkan 1.2 core `vkCmdDrawIndexedIndirectCount` with zero CPU stall/readback).
+struct ZeroReadbackIndirectHandles
+{
+	VkBuffer compactedIndexBuf = VK_NULL_HANDLE; //!< DEVICE_LOCAL 16-bit compacted index buffer
+	VkBuffer indirectCmdBuf = VK_NULL_HANDLE;    //!< DEVICE_LOCAL VkDrawIndexedIndirectCommand buffer
+	VkBuffer drawCountBuf = VK_NULL_HANDLE;      //!< DEVICE_LOCAL uint32 draw count buffer
+	std::uint32_t maxDrawCount = 1u;
+	double gpuSubmitMs = 0.0;
+	bool hasDrawIndirectCountFn = false;         //!< true when Vulkan 1.2 vkCmdDrawIndexedIndirectCount loaded
+	std::string error;
+};
+
+//! Dispatch `hlod_cluster_cull_cs` with ZERO CPU readback: initializes indirect args on GPU,
+//! compacts surviving indices into `DEVICE_LOCAL` VRAM, inserts `DRAW_INDIRECT` barrier, and
+//! returns the live `VkBuffer` handles for `vkCmdDrawIndexedIndirectCount`.
+bool cullClusterBatchGpuZeroReadback( const std::vector<ClusterNodeGpu> & nodes,
+	const std::vector<std::uint16_t> & srcIndices,
+	const std::vector<std::uint32_t> & pageStates,
+	const FrameCullParamsGpu & frameParams,
+	bool usePagePool,
+	ZeroReadbackIndirectHandles & out );
+
 //! Release the cached persistent Vulkan 1.2 compute session (optional; auto-cleaned at process exit).
 void shutdownPersistentSession();
 

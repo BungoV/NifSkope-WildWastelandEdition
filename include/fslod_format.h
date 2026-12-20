@@ -170,7 +170,8 @@ static_assert( sizeof( LodGeoDelta ) == 16, "FsLod::LodGeoDelta must be 16 bytes
 // ============================================================================
 
 inline constexpr std::uint32_t kMeshletMagic = 0x544C534Du; // 'M','S','L','T'
-inline constexpr std::uint32_t kMeshletVersion = 2u;      // v2: adds MeshletAttrDesc + MeshletVertAttr + DagGroupDesc
+inline constexpr std::uint32_t kMeshletVersion = 3u;      // v3: adds Bvh8Node 8-wide GPU traversal tree
+inline constexpr std::uint32_t kMeshletVersionV2 = 2u;
 inline constexpr std::uint32_t kMeshletVersionV1 = 1u;
 inline constexpr std::uint32_t kMeshletMaxVerts = 64u;
 inline constexpr std::uint32_t kMeshletMaxTris = 64u;
@@ -366,5 +367,105 @@ static_assert( sizeof( TerrainErrorNode ) == 16, "FsLod::TerrainErrorNode must b
 static_assert( sizeof( MipTailHeader ) == 24, "FsLod::MipTailHeader must be 24 bytes" );
 static_assert( sizeof( MipTailEntry ) == 32, "FsLod::MipTailEntry must be 32 bytes" );
 static_assert( sizeof( EnvProbeGridHeader ) == 48, "FsLod::EnvProbeGridHeader must be 48 bytes" );
+
+// ============================================================================
+// 6. Wave 294: 8-Wide GPU BVH over Meshlet DAG, 3D Clipmap SDF (.lodsdf),
+//    Incremental Dirty-Cell Dependency Manifest (.loddep), and
+//    DirectStorage / GDeflate-Compatible 64 KiB Streaming Chunks (.lodds)
+// ============================================================================
+
+inline constexpr std::uint32_t kClipmapSdfMagic = 0x4644534Cu;   // 'L','S','D','F'
+inline constexpr std::uint32_t kClipmapSdfVersion = 1u;
+
+inline constexpr std::uint32_t kCellDepMagic = 0x5045444Cu;      // 'L','D','E','P'
+inline constexpr std::uint32_t kCellDepVersion = 1u;
+
+inline constexpr std::uint32_t kGDeflateStreamMagic = 0x5344444Cu; // 'L','D','D','S'
+inline constexpr std::uint32_t kGDeflateStreamVersion = 1u;
+inline constexpr std::uint32_t kGDeflateChunkBytes = 65536u;       // 64 KiB DirectStorage tile
+
+#pragma pack( push, 1 )
+
+//! 192-byte 8-wide GPU BVH node over the meshlet DAG (UE5 Nanite-style top-down subtree culling).
+//! A single GPU thread tests up to 8 child bounding spheres + max geometric errors in one load.
+struct Bvh8Node
+{
+	float childSphere[8][4];      //!< xyz = center, w = radius (w <= 0 means unused slot)
+	float childMaxError[8];       //!< max geometric error inside each child subtree (FLT_MAX for leaves)
+	std::uint32_t childRef[8];    //!< bit 31 = 1 -> leaf DagGroupDesc index; bit 31 = 0 -> child Bvh8Node index
+};
+
+//! 48-byte header for `.lodsdf` v1 3-clipmap 3D Signed Distance Field (soft overhang shadows + volumetric fog).
+//! Stores `clipCount` (default 3) concentric 3D SNORM8 grids (`dimX x dimY x dimZ` int8_t voxels each).
+//! Voxel value `s` in [-127..127] decodes to `distFo4 = (s / 127.0f) * maxDistFo4` (negative = inside solid).
+struct ClipmapSdfHeader
+{
+	std::uint32_t magic;          //!< kClipmapSdfMagic ('LSDF')
+	std::uint32_t version;        //!< kClipmapSdfVersion (1)
+	float centerWorld[3];         //!< worldspace anchor center (FO4 units)
+	float baseVoxelSizeFo4;       //!< clipmap 0 voxel step (e.g. 160 u ~ 2.3 m; clip k = base * 4^k)
+	std::uint16_t dimX;           //!< voxels along X (default 64)
+	std::uint16_t dimY;           //!< voxels along Y (default 64)
+	std::uint16_t dimZ;           //!< voxels along Z (default 32)
+	std::uint16_t clipCount;      //!< concentric clipmaps (default 3)
+	float maxDistMultiplier;      //!< signed distance clamp in voxel widths (default 4.0)
+	std::uint32_t payloadBytes;   //!< clipCount * dimX * dimY * dimZ bytes (SNORM8)
+	std::uint32_t crc32;          //!< CRC32 over SNORM8 voxel payload
+	std::uint32_t reserved;       //!< 0
+};
+
+//! 24-byte header for `.loddep` v1 incremental mod-aware dirty-cell dependency manifest.
+struct CellDepHeader
+{
+	std::uint32_t magic;          //!< kCellDepMagic ('LDEP')
+	std::uint32_t version;        //!< kCellDepVersion (1)
+	std::uint32_t cellCount;      //!< number of CellDepRecord entries (sorted by cellY, cellX)
+	std::uint32_t flags;          //!< bit 0 = hasLandHash, bit 1 = hasRefrHash, bit 2 = hasMeshHash
+	std::uint64_t worldHash;      //!< aggregate FNV-1a 64-bit hash over all cells
+};
+
+//! 32-byte per-cell dependency record (enables 3-second dirty-cell delta rebakes when 1 mod changes).
+struct CellDepRecord
+{
+	std::int16_t cellX;
+	std::int16_t cellY;
+	std::uint32_t instanceCount;  //!< placed LOD instances in this cell
+	std::uint64_t landHash;       //!< FNV-1a hash of cell terrain heights
+	std::uint64_t refrHash;       //!< FNV-1a hash of cell placed references (pos/rot/scale/base)
+	std::uint64_t meshHash;       //!< FNV-1a hash of referenced LOD mesh geometry/materials
+};
+
+//! 32-byte header for `.lodds` v1 DirectStorage / GDeflate-compatible 64 KiB GPU streaming container.
+struct GDeflateStreamHeader
+{
+	std::uint32_t magic;          //!< kGDeflateStreamMagic ('LDDS')
+	std::uint32_t version;        //!< kGDeflateStreamVersion (1)
+	std::uint32_t chunkSize;      //!< uncompressed tile size (default 65536 B = 64 KiB)
+	std::uint32_t chunkCount;     //!< number of independent 64 KiB streaming chunks
+	std::uint64_t rawTotalBytes;  //!< exact uncompressed source byte length
+	std::uint32_t compTotalBytes; //!< total compressed payload bytes
+	std::uint32_t crc32;          //!< CRC32 over GDeflateChunkDesc[] + compressed payload
+};
+
+//! 24-byte per-chunk descriptor for independent GPU / DirectStorage 64 KiB decompression.
+struct GDeflateChunkDesc
+{
+	std::uint32_t compOffset;     //!< byte offset into compressed payload blob
+	std::uint32_t compSize;       //!< compressed byte size (== rawSize when uncompressed fallback)
+	std::uint32_t rawSize;        //!< uncompressed byte size (<= 65536)
+	std::uint32_t rawCrc32;       //!< CRC32 of uncompressed 64 KiB chunk (for lock-free verification)
+	std::uint16_t codec;          //!< 0 = raw, 1 = Zstd-64K, 2 = GDeflate-32stream
+	std::uint16_t flags;          //!< bit 0 = gpuDecompressible
+	std::uint32_t reserved;       //!< 0
+};
+
+#pragma pack( pop )
+
+static_assert( sizeof( Bvh8Node ) == 192, "FsLod::Bvh8Node must be 192 bytes" );
+static_assert( sizeof( ClipmapSdfHeader ) == 48, "FsLod::ClipmapSdfHeader must be 48 bytes" );
+static_assert( sizeof( CellDepHeader ) == 24, "FsLod::CellDepHeader must be 24 bytes" );
+static_assert( sizeof( CellDepRecord ) == 32, "FsLod::CellDepRecord must be 32 bytes" );
+static_assert( sizeof( GDeflateStreamHeader ) == 32, "FsLod::GDeflateStreamHeader must be 32 bytes" );
+static_assert( sizeof( GDeflateChunkDesc ) == 24, "FsLod::GDeflateChunkDesc must be 24 bytes" );
 
 } // namespace FsLod

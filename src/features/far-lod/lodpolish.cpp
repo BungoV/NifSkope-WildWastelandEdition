@@ -281,6 +281,79 @@ LodImpostorToneCalib lodCalibrateImpostorTone(
 	return cal;
 }
 
+LodCanopyThicknessStats lodModulateCanopyThicknessSubsurface(
+	std::vector<quint8> & rmaosRgba,
+	const std::vector<quint8> & alphaCoverage,
+	int width, int height,
+	float extinctionK,
+	quint8 alphaThreshold,
+	const std::vector<float> * optThickness01 )
+{
+	LodCanopyThicknessStats st{};
+	const size_t nPix = size_t( std::max( 0, width ) ) * size_t( std::max( 0, height ) );
+	if ( nPix == 0u || rmaosRgba.size() < nPix * 4u || alphaCoverage.size() < nPix )
+		return st;
+
+	std::vector<float> thickness( nPix, 0.0f );
+	if ( optThickness01 && optThickness01->size() >= nPix ) {
+		for ( size_t i = 0; i < nPix; i++ )
+			thickness[i] = std::clamp( (*optThickness01)[i], 0.0f, 1.0f );
+	} else {
+		constexpr float kInf = 1e6f;
+		std::vector<float> dist( nPix, kInf );
+		for ( int y = 0; y < height; y++ ) {
+			for ( int x = 0; x < width; x++ ) {
+				const size_t i = size_t( y * width + x );
+				if ( alphaCoverage[i] < alphaThreshold ) {
+					dist[i] = 0.0f;
+					continue;
+				}
+				float d = ( x == 0 || y == 0 || x == width - 1 || y == height - 1 ) ? 1.0f : kInf;
+				if ( x > 0 ) d = std::min( d, dist[i - 1u] + 1.0f );
+				if ( y > 0 ) d = std::min( d, dist[i - size_t( width )] + 1.0f );
+				if ( x > 0 && y > 0 ) d = std::min( d, dist[i - size_t( width ) - 1u] + 1.414f );
+				if ( x + 1 < width && y > 0 ) d = std::min( d, dist[i - size_t( width ) + 1u] + 1.414f );
+				dist[i] = d;
+			}
+		}
+		float maxD = 1.0f;
+		for ( int y = height - 1; y >= 0; y-- ) {
+			for ( int x = width - 1; x >= 0; x-- ) {
+				const size_t i = size_t( y * width + x );
+				if ( dist[i] == 0.0f ) continue;
+				float d = dist[i];
+				if ( x + 1 < width ) d = std::min( d, dist[i + 1u] + 1.0f );
+				if ( y + 1 < height ) d = std::min( d, dist[i + size_t( width )] + 1.0f );
+				if ( x + 1 < width && y + 1 < height ) d = std::min( d, dist[i + size_t( width ) + 1u] + 1.414f );
+				if ( x > 0 && y + 1 < height ) d = std::min( d, dist[i + size_t( width ) - 1u] + 1.414f );
+				dist[i] = d;
+				if ( d < kInf * 0.5f ) maxD = std::max( maxD, d );
+			}
+		}
+		for ( size_t i = 0; i < nPix; i++ )
+			thickness[i] = ( dist[i] > 0.0f && dist[i] < kInf * 0.5f )
+				? std::clamp( ( dist[i] - 1.0f ) / std::max( 1.0f, maxD - 1.0f ), 0.0f, 1.0f ) : 0.0f;
+	}
+
+	double rimSum = 0.0, coreSum = 0.0;
+	int rimN = 0, coreN = 0;
+	for ( size_t i = 0; i < nPix; i++ ) {
+		if ( alphaCoverage[i] < alphaThreshold )
+			continue;
+		st.coveredPixels++;
+		const float t = thickness[i];
+		const float trans = std::exp( -std::max( 0.0f, extinctionK ) * t );
+		const float origSss = float( rmaosRgba[i * 4u + 3u] ) / 255.0f;
+		const float modSss = std::clamp( origSss * trans, 0.0f, 1.0f );
+		rmaosRgba[i * 4u + 3u] = quint8( std::lround( modSss * 255.0f ) );
+		if ( t <= 0.25f ) { rimSum += modSss; rimN++; }
+		else if ( t >= 0.75f ) { coreSum += modSss; coreN++; }
+	}
+	if ( rimN > 0 ) st.meanRimSubsurface = float( rimSum / double( rimN ) );
+	if ( coreN > 0 ) st.meanCoreSubsurface = float( coreSum / double( coreN ) );
+	return st;
+}
+
 int lodPolishRunSelfTest( QString & logOut )
 {
 	int fails = 0;
@@ -367,6 +440,23 @@ int lodPolishRunSelfTest( QString & logOut )
 		check( cal.coveredPixels == 12, "Impostor tone calibration ignores uncovered pixels (alpha < 160)" );
 		check( std::fabs( cal.afterMeanLuma - cal.targetMeanLuma ) < 0.005f,
 			"Impostor tone calibration converges luminance within 0.5%" );
+	}
+
+	// 4. Wave 294 (#5): Canopy optical thickness transmittance modulated into existing _rmaos.A (0 extra VRAM)
+	{
+		const int W = 32, H = 32;
+		std::vector<quint8> rmaos( size_t( W * H ) * 4u, 255u );
+		std::vector<quint8> alpha( size_t( W * H ), 0u );
+		for ( int y = 0; y < H; y++ ) {
+			for ( int x = 0; x < W; x++ ) {
+				const float dx = float( x ) - 15.5f, dy = float( y ) - 15.5f;
+				if ( dx * dx + dy * dy <= 12.0f * 12.0f )
+					alpha[size_t( y * W + x )] = 255u;
+			}
+		}
+		const LodCanopyThicknessStats cts = lodModulateCanopyThicknessSubsurface( rmaos, alpha, W, H, 2.4f, 128u );
+		check( cts.coveredPixels > 400 && cts.meanRimSubsurface > 0.70f && cts.meanCoreSubsurface < 0.20f,
+			"Canopy thickness modulates _rmaos.A (rim SSS > 0.70 backlit glow, dense core < 0.20, 0 extra VRAM)" );
 	}
 
 	return fails;

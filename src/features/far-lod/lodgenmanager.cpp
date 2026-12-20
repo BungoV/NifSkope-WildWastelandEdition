@@ -4149,6 +4149,7 @@ private:
 								LodMeshletPack mpack;
 								if ( lodBuildMeshlets64( mlib, mpack, 0.5f, &serr )
 									&& lodBuildMeshletDag( mpack, 4, &serr )
+									&& lodBuildMeshletBvh8( mpack, &serr )
 									&& lodMeshletsWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodml" ), mpack, &serr ) ) {
 									tail += tr( ", lodml: %1 meshlets/%2 DAG" ).arg( mpack.meshlets.size() ).arg( mpack.dagGroups.size() );
 								} else {

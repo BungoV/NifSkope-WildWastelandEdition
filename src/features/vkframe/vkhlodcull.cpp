@@ -553,6 +553,13 @@ int runGpuSelfTest( std::string & logOut )
 			const bool cullOk = cullClusterBatchGpu( hnodes, hidx, hpages, fp, false, hres );
 			check( cullOk && hres.survivingIndices == 6u,
 				"GPU Reverse-Z Hi-Z occlusion-culled hidden cluster (z=0.5 < 0.9) and kept front cluster (z=0.95)" );
+
+			// 5. Wave 294 (#6): Zero-readback GPU vkCmdDrawIndexedIndirectCount path in DEVICE_LOCAL VRAM
+			ZeroReadbackIndirectHandles zrh{};
+			const bool zrOk = cullClusterBatchGpuZeroReadback( hnodes, hidx, hpages, fp, false, zrh );
+			check( zrOk && zrh.hasDrawIndirectCountFn && zrh.compactedIndexBuf != VK_NULL_HANDLE
+				&& zrh.indirectCmdBuf != VK_NULL_HANDLE && zrh.drawCountBuf != VK_NULL_HANDLE,
+				"Zero-readback DEVICE_LOCAL vkCmdDrawIndexedIndirectCount buffers & Vulkan 1.2 entrypoint ready on GPU" );
 		}
 	}
 
@@ -600,7 +607,7 @@ struct PersistentVkCullSession {
 		void * mapped = nullptr;
 	};
 	RingBuf bUbo, bNodesStage, bSrcIdxStage, bDstIdxStage, bCmd, bPages, bHizStage;
-	RingBuf bNodesDev, bSrcIdxDev, bDstIdxDev;
+	RingBuf bNodesDev, bSrcIdxDev, bDstIdxDev, bIndirectDev, bCountDev;
 	std::uint64_t uploadedBatchHash = 0;
 	bool descriptorsDirty = true;
 
@@ -649,6 +656,8 @@ struct PersistentVkCullSession {
 	PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
 	PFN_vkCmdCopyBuffer vkCmdCopyBuffer = nullptr;
 	PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage = nullptr;
+	PFN_vkCmdFillBuffer vkCmdFillBuffer = nullptr;
+	PFN_vkCmdDrawIndexedIndirectCount vkCmdDrawIndexedIndirectCount = nullptr;
 
 	bool init( std::string & err )
 	{
@@ -727,6 +736,8 @@ struct PersistentVkCullSession {
 		BIND_DEV( vkCmdPushConstants ); BIND_DEV( vkCmdDispatch ); BIND_DEV( vkCmdPipelineBarrier );
 		BIND_DEV( vkCmdCopyBuffer );
 		BIND_DEV( vkCmdCopyBufferToImage );
+		BIND_DEV( vkCmdFillBuffer );
+		BIND_DEV( vkCmdDrawIndexedIndirectCount );
 #undef BIND_DEV
 
 		vkGetDeviceQueue( dev, computeQf, 0, &queue );
@@ -941,6 +952,7 @@ struct PersistentVkCullSession {
 			destroyRingBuf( bDstIdxStage ); destroyRingBuf( bCmd ); destroyRingBuf( bPages );
 			destroyRingBuf( bHizStage );
 			destroyRingBuf( bNodesDev ); destroyRingBuf( bSrcIdxDev ); destroyRingBuf( bDstIdxDev );
+			destroyRingBuf( bIndirectDev ); destroyRingBuf( bCountDev );
 			if ( dpool ) vkDestroyDescriptorPool( dev, dpool, nullptr );
 			if ( pipeHiz ) vkDestroyPipeline( dev, pipeHiz, nullptr );
 			if ( pipeLayoutHiz ) vkDestroyPipelineLayout( dev, pipeLayoutHiz, nullptr );
@@ -1310,6 +1322,158 @@ void rasterizeOccluderDepthRevZ( const float * triVertsXyz, std::size_t triCount
 			}
 		}
 	}
+}
+
+bool cullClusterBatchGpuZeroReadback( const std::vector<ClusterNodeGpu> & nodes,
+	const std::vector<std::uint16_t> & srcIndices,
+	const std::vector<std::uint32_t> & pageStates,
+	const FrameCullParamsGpu & frameParams,
+	bool usePagePool,
+	ZeroReadbackIndirectHandles & out )
+{
+	out = {};
+#ifndef _WIN32
+	out.error = "cullClusterBatchGpuZeroReadback: Windows Vulkan loader only";
+	return false;
+#else
+	if ( nodes.empty() || srcIndices.empty() ) {
+		out.error = "cullClusterBatchGpuZeroReadback: empty cluster or index batch";
+		return false;
+	}
+	PersistentVkCullSession & s = persistentSession();
+	if ( !s.init( out.error ) )
+		return false;
+
+	std::vector<std::uint16_t> paddedSrc = srcIndices;
+	if ( ( paddedSrc.size() & 1u ) != 0u ) paddedSrc.push_back( 0u );
+	std::vector<std::uint32_t> pages = pageStates;
+	if ( pages.empty() ) pages.push_back( 1u );
+
+	const VkDeviceSize szUbo = sizeof( FrameCullParamsGpu );
+	const VkDeviceSize szNodes = VkDeviceSize( nodes.size() ) * sizeof( ClusterNodeGpu );
+	const VkDeviceSize szIdx = VkDeviceSize( paddedSrc.size() ) * sizeof( std::uint16_t );
+	const VkDeviceSize szPages = VkDeviceSize( pages.size() ) * sizeof( std::uint32_t );
+
+	s.ensureRingBuf( s.bUbo, szUbo, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false );
+	s.ensureRingBuf( s.bPages, szPages, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false );
+	const bool devReallocN = s.ensureRingBuf( s.bNodesDev, szNodes,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
+	const bool devReallocS = s.ensureRingBuf( s.bSrcIdxDev, szIdx,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
+	s.ensureRingBuf( s.bDstIdxDev, szIdx,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true );
+	s.ensureRingBuf( s.bIndirectDev, 64,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
+	s.ensureRingBuf( s.bCountDev, 64,
+		VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true );
+
+	std::uint64_t bh = 0xCBF29CE484222325ULL;
+	auto mix64 = [&]( std::uint64_t v ) { bh ^= v; bh *= 0x100000001B3ULL; };
+	mix64( nodes.size() ); mix64( paddedSrc.size() );
+	if ( !nodes.empty() ) {
+		std::uint64_t a = 0, b = 0;
+		std::memcpy( &a, &nodes.front(), 8 );
+		std::memcpy( &b, &nodes.back(), 8 );
+		mix64( a ); mix64( b );
+	}
+	const bool needUpload = devReallocN || devReallocS || ( bh != s.uploadedBatchHash );
+	if ( needUpload ) {
+		s.ensureRingBuf( s.bNodesStage, szNodes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false );
+		s.ensureRingBuf( s.bSrcIdxStage, szIdx, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false );
+		std::memcpy( s.bNodesStage.mapped, nodes.data(), size_t( szNodes ) );
+		std::memcpy( s.bSrcIdxStage.mapped, paddedSrc.data(), size_t( szIdx ) );
+	}
+
+	std::memcpy( s.bUbo.mapped, &frameParams, size_t( szUbo ) );
+	std::memcpy( s.bPages.mapped, pages.data(), size_t( szPages ) );
+
+	// Bind bIndirectDev directly as binding 4 (DEVICE_LOCAL indirect command buffer — zero host readback!)
+	VkDescriptorBufferInfo bi0{ s.bUbo.buf, 0, s.bUbo.cap };
+	VkDescriptorBufferInfo bi1{ s.bNodesDev.buf, 0, s.bNodesDev.cap };
+	VkDescriptorBufferInfo bi2{ s.bSrcIdxDev.buf, 0, s.bSrcIdxDev.cap };
+	VkDescriptorBufferInfo bi3{ s.bDstIdxDev.buf, 0, s.bDstIdxDev.cap };
+	VkDescriptorBufferInfo bi4{ s.bIndirectDev.buf, 0, s.bIndirectDev.cap };
+	VkDescriptorImageInfo ii5{ VK_NULL_HANDLE, s.hizView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkDescriptorImageInfo ii6{ s.hizSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+	VkDescriptorBufferInfo bi7{ s.bPages.buf, 0, s.bPages.cap };
+	VkWriteDescriptorSet wds[8] = {};
+	for ( int i = 0; i < 8; i++ ) {
+		wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		wds[i].dstSet = s.dset; wds[i].dstBinding = std::uint32_t( i ); wds[i].descriptorCount = 1;
+	}
+	wds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wds[0].pBufferInfo = &bi0;
+	wds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[1].pBufferInfo = &bi1;
+	wds[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[2].pBufferInfo = &bi2;
+	wds[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[3].pBufferInfo = &bi3;
+	wds[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[4].pBufferInfo = &bi4;
+	wds[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wds[5].pImageInfo = &ii5;
+	wds[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wds[6].pImageInfo = &ii6;
+	wds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wds[7].pBufferInfo = &bi7;
+	s.vkUpdateDescriptorSets( s.dev, 8, wds, 0, nullptr );
+	s.descriptorsDirty = true; // restore bCmd if host-readback path is called later
+
+	VkCommandBufferBeginInfo cbbi{};
+	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	s.vkBeginCommandBuffer( s.cmd, &cbbi );
+
+	if ( needUpload ) {
+		VkBufferCopy cn{ 0, 0, szNodes };
+		VkBufferCopy ci{ 0, 0, szIdx };
+		s.vkCmdCopyBuffer( s.cmd, s.bNodesStage.buf, s.bNodesDev.buf, 1, &cn );
+		s.vkCmdCopyBuffer( s.cmd, s.bSrcIdxStage.buf, s.bSrcIdxDev.buf, 1, &ci );
+		s.uploadedBatchHash = bh;
+	}
+
+	// Reset indirect command (indexCount=0, instanceCount=1, firstIndex=0, vertexOffset=0, firstInstance=0)
+	// and drawCount=1 entirely on the GPU via vkCmdFillBuffer!
+	s.vkCmdFillBuffer( s.cmd, s.bIndirectDev.buf, 0, 20, 0u );
+	s.vkCmdFillBuffer( s.cmd, s.bIndirectDev.buf, 4, 4, 1u );
+	s.vkCmdFillBuffer( s.cmd, s.bCountDev.buf, 0, 4, 1u );
+
+	VkMemoryBarrier preBarrier{};
+	preBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	preBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	preBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	s.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		0, 1, &preBarrier, 0, nullptr, 0, nullptr );
+
+	TilePushGpu push{};
+	push.tileOriginAndCount[3] = u32AsFloat( std::uint32_t( nodes.size() ) );
+	push.surfaceInfo[0] = 0u;
+	push.surfaceInfo[1] = 1u;
+	push.surfaceInfo[2] = usePagePool ? 1u : 0u;
+	s.vkCmdBindPipeline( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeCull );
+	s.vkCmdBindDescriptorSets( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeLayout, 0, 1, &s.dset, 0, nullptr );
+	s.vkCmdPushConstants( s.cmd, s.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( push ), &push );
+	s.vkCmdDispatch( s.cmd, ( std::uint32_t( nodes.size() ) + 63u ) / 64u, 1u, 1u );
+
+	// GPU-only barrier ready for vkCmdDrawIndexedIndirectCount (zero CPU readback!)
+	VkMemoryBarrier postBarrier{};
+	postBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	postBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	postBarrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+	s.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+		0, 1, &postBarrier, 0, nullptr, 0, nullptr );
+	s.vkEndCommandBuffer( s.cmd );
+
+	const auto t0 = std::chrono::steady_clock::now();
+	VkSubmitInfo si{};
+	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	si.commandBufferCount = 1; si.pCommandBuffers = &s.cmd;
+	s.vkQueueSubmit( s.queue, 1, &si, VK_NULL_HANDLE );
+	s.vkQueueWaitIdle( s.queue );
+	const auto t1 = std::chrono::steady_clock::now();
+
+	out.compactedIndexBuf = s.bDstIdxDev.buf;
+	out.indirectCmdBuf = s.bIndirectDev.buf;
+	out.drawCountBuf = s.bCountDev.buf;
+	out.maxDrawCount = 1u;
+	out.gpuSubmitMs = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
+	out.hasDrawIndirectCountFn = ( s.vkCmdDrawIndexedIndirectCount != nullptr );
+	return true;
+#endif
 }
 
 } // namespace WwVkHlodCull

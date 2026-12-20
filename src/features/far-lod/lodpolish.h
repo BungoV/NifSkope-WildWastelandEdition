@@ -72,5 +72,24 @@ LodImpostorToneCalib lodCalibrateImpostorTone(
 	float targetMeanR, float targetMeanG, float targetMeanB,
 	quint8 alphaThreshold = 160u );
 
+// ---- Wave 294 (#5): Canopy optical thickness / transmittance into existing _rmaos.A / _gsaos.A ----
+struct LodCanopyThicknessStats {
+	int coveredPixels = 0;
+	float meanRimSubsurface = 0.0f;
+	float meanCoreSubsurface = 0.0f;
+};
+
+//! Modulate an impostor mask sheet's existing subsurface alpha (`rmaosRgba[i*4 + 3]`) by
+//! optical transmittance `exp(-extinctionK * thickness)` with ZERO new channels or VRAM.
+//! If `optThickness01` is null, computes normalized 2-pass chamfer distance-from-silhouette
+//! optical thickness from `alphaCoverage` (thin outer rim leaves stay bright; dense inner core/trunk darkens).
+LodCanopyThicknessStats lodModulateCanopyThicknessSubsurface(
+	std::vector<quint8> & rmaosRgba,
+	const std::vector<quint8> & alphaCoverage,
+	int width, int height,
+	float extinctionK = 2.4f,
+	quint8 alphaThreshold = 128u,
+	const std::vector<float> * optThickness01 = nullptr );
+
 //! Self-test gate (invoked via polish-selftest and lodplan-selftest). Returns 0 on PASS, 1 on FAIL.
 int lodPolishRunSelfTest( QString & logOut );

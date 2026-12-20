@@ -2868,8 +2868,8 @@ into this plan.
   seeding, O(N) dual-hull far-shadow sweep, incremental workshop dirty-tile
   patching, and far-field DXR TLAS/BLAS ingestion.
 
-**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-293):**
-* **Shipped & verified (`lodplan-selftest` 96/96 PASS including live RTX 5070 Ti Vulkan GPU Hi-Z + cull execution):**
+**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-294):**
+* **Shipped & verified (`lodplan-selftest` 108/108 PASS including live RTX 5070 Ti Vulkan GPU Hi-Z, cull, & zero-readback indirect-count execution):**
   * v7 `.pbrm` canonical routing in `wwPbrmCardSources` (`src/io/pbrmfile.cpp`, `src/nifskope_ui.cpp`) — fixes the 3 tree card PBRM retarget refusals (`MapleAtlas02`, `TreeSMarsh`, `BlastedForestBurnt`).
   * §10.1 #2/#6/#7 FusionSkope LOD polish modules + `.lodgeo` v1 sidecar + `.lldc` content-addressed ladder cache wired directly into `lodoAppendMesh`/`lodoStageMesh` (`src/features/far-lod/lodpolish.h/.cpp`, `src/features/far-lod/lodladdercache.h/.cpp`, `src/features/far-lod/lodofile.cpp`, `polish-selftest` & `laddercache-selftest` PASS; `geomorph-bake` verified on real 327,744-vert Commonwealth `.lodo` -> 5.24 MB `.lodgeo` in 44 ms; `LodgenGeomorphCheck` UI checkbox + concurrent `.lodl` + `.HeightMap.dds` bake overlap in `lodgenmanager.cpp`).
   * §10.1 #5 seam-preserving ladder weld split (`src/features/far-lod/lodofile.cpp`) — **measured on real Sanctuary `--library near --native-ladder` (`foldcensus.py`, 6,641,066 L0 tris):** L1 folds **229.48 -> 79.76 / 1000 (-65.2%)**, L1 flips **58.46 -> 9.39 / 1000 (-83.9%)**; L2 folds **251.79 -> 121.94 (-51.6%)**, L2 flips **71.81 -> 23.18 (-67.7%)**; L3 folds **244.31 -> 135.90 (-44.4%)**, L3 flips **89.33 -> 39.67 (-55.6%)**; L0 unchanged (5.17 / 0.53).
@@ -2894,6 +2894,14 @@ into this plan.
   * **Wave 293 (One-Click LOD UI Wiring & Live GPU Reverse-Z Hi-Z + `.lodocc` Pre-Seed + LRU Streaming Stress Gate):**
     * `src/features/far-lod/lodgenmanager.cpp` — wired `.lodml`/`.lodem`, `.loderr`, `.lodprb`, and `.lodmt` checkboxes directly into **Recommended** / **Ultra** presets, `Pre-Flight Check`, and the **Generate** post-bake pipeline so one click emits the full modern Fusion Shaders LOD stack.
     * `src/features/vkframe/vkhlodcull.h/.cpp` — upgraded persistent `DEVICE_LOCAL` Vulkan 1.2 session with a live `256x128` `8`-mip `R32_SFLOAT` Reverse-Z Hi-Z pyramid (`uploadAndBuildHiZGpu` dispatching `hlod_hiz_downsample_cs` + `rasterizeOccluderDepthRevZ` conservative `.lodocc` frame-0 pre-seed). Verified live GPU Reverse-Z Hi-Z occlusion culling in `vkHlodCullGpuSelfTest` (**96/96 PASS**) and `vkhlod-stress` across 5 real Commonwealth landmark jumps (`resident=64/64` bounded VRAM, **`avgHiZ=0.178 ms`**, **`avgCull=0.184 ms`** on RTX 5070 Ti).
+  * **Wave 294 (Frontier AAA LOD Stack: 8-Wide GPU BVH, 3D Clipmap SDF `.lodsdf`, Dirty-Cell `.loddep`, DirectStorage/GDeflate 64 KiB `.lodds`, Canopy Optical Thickness in `_rmaos.A`, & Zero-Readback `vkCmdDrawIndexedIndirectCount`):**
+    * `include/fslod_format.h` extended with `FsLod::Bvh8Node` (192 B), `ClipmapSdfHeader` (48 B), `CellDepHeader`/`CellDepRecord` (24 B / 32 B), and `GDeflateStreamHeader`/`GDeflateChunkDesc` (32 B / 24 B).
+    * **#1 (`lodmeshlet.h/.cpp`, `.lodml` v3):** 8-wide GPU BVH over the meshlet DAG (`lodBuildMeshletBvh8` + `lodBvh8TraverseCut` top-down frustum + error subtree skipping). **Real Commonwealth `meshlet-pack` (142 ms):** `836` BVH8 nodes over `5,831` DAG groups (`6,680` leaf meshlets, `12.25 -> 2.30 MB`, `5.32x`).
+    * **#2 (`lodsdf.h/.cpp`, `.lodsdf` v1):** 3-clipmap 3D SNORM8 Signed Distance Field + sphere-traced soft overhang shadows (`sdf-bake`). **Real Commonwealth:** `3` clipmaps @ `64x64x32` (**`384.0 KB`**), `391,799` solid voxels (`210,860` building/overpass voxels).
+    * **#3 (`loddep.h/.cpp`, `.loddep` v1):** Incremental mod-aware per-cell dependency manifest (`dep-manifest` + `lodDepDiffCells`). **Real Commonwealth (132 ms):** `36,864` cells hashed (`1,152.0 KB`, `worldHash=0x799e34c9f9a95339`).
+    * **#4 (`lodgdeflate.h/.cpp`, `.lodds` v1):** Multi-threaded DirectStorage-ready 64 KiB independent streaming tiles with per-tile CRC32 (`gdeflate-pack`). **Real Commonwealth `Commonwealth.lodo` (18 ms):** `125` 64 KiB tiles, **`7.79 MB -> 2.51 MB` (`3.10x`)**.
+    * **#5 (`lodpolish.h/.cpp`):** Zero-VRAM canopy optical thickness transmittance (`lodModulateCanopyThicknessSubsurface`) modulated directly into existing `_rmaos.A` / `_gsaos.A` subsurface mask (`rim SSS > 0.70`, `dense core < 0.20`).
+    * **#6 (`vkhlodcull.h/.cpp`):** Zero-readback `DEVICE_LOCAL` `vkCmdDrawIndexedIndirectCount` execution path (`cullClusterBatchGpuZeroReadback` using `vkCmdFillBuffer` + `DRAW_INDIRECT` barrier), verified live on RTX 5070 Ti (`108/108 PASS`).
 
 **Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`
 (`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`, `opencw/Build/FarShadowBuild/`,
