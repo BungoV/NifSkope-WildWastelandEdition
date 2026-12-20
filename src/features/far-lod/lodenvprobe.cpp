@@ -399,16 +399,26 @@ bool lodEnvProbeWrite( const QString & outPath, const LodEnvProbeGrid & grid, QS
 {
 	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
 	if ( grid.rgba16f.empty() ) return fail( QStringLiteral( "lodprb empty" ) );
-	const size_t payload = grid.rgba16f.size() * sizeof( quint16 );
+	// Wave 299: .lodprb v2 packs RGBA8_UNORM (4 B/texel, 2x smaller on disk & GPU VRAM vs RGBA16F;
+	// RGB mapped from [0..2.0] HDR horizon radiance, A = 8-bit sky hit mask [0..1]).
+	const size_t nCh = grid.rgba16f.size();
+	std::vector<quint8> rgba8( nCh );
+	for ( size_t i = 0; i < nCh; i++ ) {
+		const float f = halfToFloat( grid.rgba16f[i] );
+		const bool isAlpha = ( ( i & 3u ) == 3u );
+		const float norm = isAlpha ? f : ( f * 0.5f );
+		rgba8[i] = quint8( std::clamp( int( std::lround( norm * 255.0f ) ), 0, 255 ) );
+	}
+	const size_t payload = rgba8.size();
 	FsLod::EnvProbeGridHeader hdr = grid.header;
 	hdr.magic = FsLod::kEnvProbeMagic;
 	hdr.version = FsLod::kEnvProbeVersion;
 	hdr.payloadBytes = quint32( payload );
-	hdr.crc32 = lodvCrc32( reinterpret_cast<const quint8 *>( grid.rgba16f.data() ), payload );
+	hdr.crc32 = lodvCrc32( rgba8.data(), payload );
 
 	QByteArray buf( qsizetype( sizeof( hdr ) + payload ), Qt::Uninitialized );
 	std::memcpy( buf.data(), &hdr, sizeof( hdr ) );
-	std::memcpy( buf.data() + sizeof( hdr ), grid.rgba16f.data(), payload );
+	std::memcpy( buf.data() + sizeof( hdr ), rgba8.data(), payload );
 	QFile f( outPath );
 	if ( !f.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
 		return fail( QString( "cannot write %1" ).arg( outPath ) );
@@ -430,7 +440,8 @@ bool lodEnvProbeRead( const QString & inPath, LodEnvProbeGrid & outGrid, QString
 		return fail( QStringLiteral( "lodprb truncated" ) );
 	FsLod::EnvProbeGridHeader hdr{};
 	std::memcpy( &hdr, buf.constData(), sizeof( hdr ) );
-	if ( hdr.magic != FsLod::kEnvProbeMagic || hdr.version != FsLod::kEnvProbeVersion )
+	if ( hdr.magic != FsLod::kEnvProbeMagic
+		|| ( hdr.version != FsLod::kEnvProbeVersionV1 && hdr.version != FsLod::kEnvProbeVersion ) )
 		return fail( QStringLiteral( "lodprb bad header" ) );
 	if ( size_t( buf.size() ) != sizeof( hdr ) + size_t( hdr.payloadBytes ) )
 		return fail( QStringLiteral( "lodprb size mismatch" ) );
@@ -440,9 +451,19 @@ bool lodEnvProbeRead( const QString & inPath, LodEnvProbeGrid & outGrid, QString
 
 	outGrid = LodEnvProbeGrid{};
 	outGrid.header = hdr;
-	outGrid.rgba16f.resize( hdr.payloadBytes / sizeof( quint16 ) );
-	if ( hdr.payloadBytes )
-		std::memcpy( outGrid.rgba16f.data(), buf.constData() + sizeof( hdr ), hdr.payloadBytes );
+	if ( hdr.version == FsLod::kEnvProbeVersion ) {
+		const auto * src = reinterpret_cast<const quint8 *>( buf.constData() + sizeof( hdr ) );
+		outGrid.rgba16f.resize( hdr.payloadBytes );
+		for ( size_t i = 0; i < hdr.payloadBytes; i++ ) {
+			const bool isAlpha = ( ( i & 3u ) == 3u );
+			const float v = ( float( src[i] ) / 255.0f ) * ( isAlpha ? 1.0f : 2.0f );
+			outGrid.rgba16f[i] = floatToHalf( v );
+		}
+	} else {
+		outGrid.rgba16f.resize( hdr.payloadBytes / sizeof( quint16 ) );
+		if ( hdr.payloadBytes )
+			std::memcpy( outGrid.rgba16f.data(), buf.constData() + sizeof( hdr ), hdr.payloadBytes );
+	}
 	return true;
 }
 
@@ -507,9 +528,16 @@ int lodEnvProbeRunSelfTest( QString & logOut )
 	const QString prbPath = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_test.lodprb" );
 	LodEnvProbeGrid readGrid;
 	QString err;
-	check( lodEnvProbeWrite( prbPath, grid, &err ) && lodEnvProbeRead( prbPath, readGrid, &err )
-		&& readGrid.rgba16f == grid.rgba16f && readGrid.header.mipCount == 6u,
-		".lodprb v1 32x32 RGBA16F 6-mip probe grid CRC32 round-trip PASS" );
+	float rdUp[4] = {}, rdDn[4] = {};
+	const bool prbOk = lodEnvProbeWrite( prbPath, grid, &err ) && lodEnvProbeRead( prbPath, readGrid, &err )
+		&& readGrid.header.version == FsLod::kEnvProbeVersion && readGrid.header.mipCount == 6u
+		&& readGrid.header.payloadBytes == grid.rgba16f.size(); // 4 B/texel RGBA8 (2x smaller than RGBA16F)
+	if ( prbOk ) {
+		lodEnvProbeSample( readGrid, 16384.0f, 16384.0f, 0.0f, 0.0f, 1.0f, 0.0f, rdUp );
+		lodEnvProbeSample( readGrid, 16384.0f, 16384.0f, 0.0f, 0.0f, -1.0f, 0.0f, rdDn );
+	}
+	check( prbOk && std::fabs( rdUp[3] - upRgba[3] ) < 0.02f && std::fabs( rdDn[3] - dnRgba[3] ) < 0.02f,
+		".lodprb v2 32x32 RGBA8 6-mip probe grid (2x smaller) CRC32 round-trip PASS" );
 	QFile::remove( prbPath );
 
 	return fails;

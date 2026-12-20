@@ -71,6 +71,16 @@ bool lodSdfBake( const QString & lodlPath, const LodoLibrary * optLodo, const Lo
 	}
 	const float worldMinX = float( lodl.cellMinX() ) * 4096.0f;
 	const float worldMinY = float( lodl.cellMinY() ) * 4096.0f;
+	float centerX = cfg.centerX;
+	float centerY = cfg.centerY;
+	float centerZ = cfg.centerZ;
+	if ( cfg.autoCenter ) {
+		centerX = worldMinX + 0.5f * float( cellsX ) * 4096.0f;
+		centerY = worldMinY + 0.5f * float( cellsY ) * 4096.0f;
+		std::vector<float> sortedH = cellH;
+		std::nth_element( sortedH.begin(), sortedH.begin() + sortedH.size() / 2u, sortedH.end() );
+		centerZ = sortedH[sortedH.size() / 2u] + 512.0f;
+	}
 	auto sampleTerrainZ = [&]( float wx, float wy ) -> float {
 		const float fx = ( wx - worldMinX ) / 4096.0f - 0.5f;
 		const float fy = ( wy - worldMinY ) / 4096.0f - 0.5f;
@@ -108,9 +118,9 @@ bool lodSdfBake( const QString & lodlPath, const LodoLibrary * optLodo, const Lo
 
 	outSdf.header.magic = FsLod::kClipmapSdfMagic;
 	outSdf.header.version = FsLod::kClipmapSdfVersion;
-	outSdf.header.centerWorld[0] = cfg.centerX;
-	outSdf.header.centerWorld[1] = cfg.centerY;
-	outSdf.header.centerWorld[2] = cfg.centerZ;
+	outSdf.header.centerWorld[0] = centerX;
+	outSdf.header.centerWorld[1] = centerY;
+	outSdf.header.centerWorld[2] = centerZ;
 	outSdf.header.baseVoxelSizeFo4 = std::max( 32.0f, cfg.baseVoxelSizeFo4 );
 	outSdf.header.dimX = quint16( dx );
 	outSdf.header.dimY = quint16( dy );
@@ -127,9 +137,9 @@ bool lodSdfBake( const QString & lodlPath, const LodoLibrary * optLodo, const Lo
 		const float halfX = 0.5f * float( dx ) * vStep;
 		const float halfY = 0.5f * float( dy ) * vStep;
 		const float halfZ = 0.5f * float( dz ) * vStep;
-		const float ox = cfg.centerX - halfX;
-		const float oy = cfg.centerY - halfY;
-		const float oz = cfg.centerZ - halfZ;
+		const float ox = centerX - halfX;
+		const float oy = centerY - halfY;
+		const float oz = centerZ - halfZ;
 
 		// Pre-filter solid boxes overlapping this clipmap's expanded AABB
 		std::vector<SolidBox> localBoxes;

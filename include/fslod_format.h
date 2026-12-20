@@ -250,7 +250,8 @@ inline constexpr std::uint32_t kMipTailMagic = 0x50494D4Cu;      // 'L','M','I',
 inline constexpr std::uint32_t kMipTailVersion = 1u;
 
 inline constexpr std::uint32_t kEnvProbeMagic = 0x4252504Cu;     // 'L','P','R','B'
-inline constexpr std::uint32_t kEnvProbeVersion = 1u;
+inline constexpr std::uint32_t kEnvProbeVersion = 2u;            // v2: RGBA8_UNORM (4 B/texel, 2x smaller); v1 = RGBA16F
+inline constexpr std::uint32_t kEnvProbeVersionV1 = 1u;
 
 #pragma pack( push, 1 )
 

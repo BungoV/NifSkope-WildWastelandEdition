@@ -25,6 +25,7 @@ struct LodClipmapSdf {
 };
 
 struct LodSdfConfig {
+	bool autoCenter = true;          //!< Wave 299: auto-center on .lodl worldspace bounds & median Z
 	float centerX = 0.0f;
 	float centerY = 0.0f;
 	float centerZ = 1024.0f;

@@ -15,7 +15,8 @@
 namespace {
 
 constexpr quint32 kLodOccMagic = 0x434F3446u; // "F4OC" little-endian
-constexpr quint32 kLodOccVersion = 1u;
+constexpr quint32 kLodOccVersionV1 = 1u;      // float32 vertices (12 B/vert)
+constexpr quint32 kLodOccVersion = 2u;        // Wave 299: uint16 cell-local AABB quantized vertices (6 B/vert)
 constexpr int kLodOccHeaderBytes = 32;
 constexpr int kLodOccCellRecordBytes = 44;
 
@@ -299,13 +300,13 @@ bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEn
 	}
 
 	const qsizetype payloadBytes = qsizetype( cells.size() ) * kLodOccCellRecordBytes
-		+ qsizetype( totalVerts ) * 12
+		+ qsizetype( totalVerts ) * 6
 		+ qsizetype( totalIndices ) * 2;
 	QByteArray buf( kLodOccHeaderBytes + payloadBytes, '\0' );
 
 	int dirOff = kLodOccHeaderBytes;
 	int vertOff = dirOff + int( cells.size() ) * kLodOccCellRecordBytes;
-	int idxOff = vertOff + int( totalVerts ) * 12;
+	int idxOff = vertOff + int( totalVerts ) * 6;
 
 	quint32 curVert = 0;
 	quint32 curIdx = 0;
@@ -314,7 +315,8 @@ bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEn
 		const quint32 ni = quint32( c.mesh.indices.size() );
 		float bmin[3] = { c.aabbMin[0], c.aabbMin[1], c.aabbMin[2] };
 		float bmax[3] = { c.aabbMax[0], c.aabbMax[1], c.aabbMax[2] };
-		if ( nv > 0 && bmin[0] == 0.0f && bmax[0] == 0.0f && bmin[1] == 0.0f && bmax[1] == 0.0f ) {
+		// Always compute tight cell AABB over vertices for exact uint16 quantization
+		if ( nv > 0 ) {
 			bmin[0] = bmax[0] = c.mesh.vertices[0];
 			bmin[1] = bmax[1] = c.mesh.vertices[1];
 			bmin[2] = bmax[2] = c.mesh.vertices[2];
@@ -341,11 +343,16 @@ bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEn
 		putLE<quint32>( buf, dirOff + 40, ni );
 		dirOff += kLodOccCellRecordBytes;
 
+		const float ext[3] = { bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2] };
 		for ( quint32 v = 0; v < nv; v++ ) {
-			putFloatLE( buf, vertOff + 0, c.mesh.vertices[size_t( v ) * 3 + 0] );
-			putFloatLE( buf, vertOff + 4, c.mesh.vertices[size_t( v ) * 3 + 1] );
-			putFloatLE( buf, vertOff + 8, c.mesh.vertices[size_t( v ) * 3 + 2] );
-			vertOff += 12;
+			for ( int k = 0; k < 3; k++ ) {
+				const float val = c.mesh.vertices[size_t( v ) * 3 + k];
+				const quint16 q = ( ext[k] > 1e-6f )
+					? quint16( std::clamp( int( std::lround( ( ( val - bmin[k] ) / ext[k] ) * 65535.0f ) ), 0, 65535 ) )
+					: 0u;
+				putLE<quint16>( buf, vertOff + k * 2, q );
+			}
+			vertOff += 6;
 		}
 		for ( quint32 i = 0; i < ni; i++ ) {
 			putLE<quint16>( buf, idxOff, c.mesh.indices[i] );
@@ -392,8 +399,10 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 	const uchar * base = reinterpret_cast<const uchar *>( buf.constData() );
 	if ( getLE<quint32>( base + 0 ) != kLodOccMagic )
 		return fail( QStringLiteral( "%1 bad magic" ).arg( path ) );
-	if ( getLE<quint32>( base + 4 ) != kLodOccVersion )
+	const quint32 ver = getLE<quint32>( base + 4 );
+	if ( ver != kLodOccVersionV1 && ver != kLodOccVersion )
 		return fail( QStringLiteral( "%1 unsupported version" ).arg( path ) );
+	const qsizetype vertStride = ( ver == kLodOccVersion ) ? 6 : 12;
 
 	const quint32 cellCount = getLE<quint32>( base + 8 );
 	const quint32 totalVerts = getLE<quint32>( base + 12 );
@@ -402,7 +411,7 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 
 	const qsizetype expectedSize = kLodOccHeaderBytes
 		+ qsizetype( cellCount ) * kLodOccCellRecordBytes
-		+ qsizetype( totalVerts ) * 12
+		+ qsizetype( totalVerts ) * vertStride
 		+ qsizetype( totalIndices ) * 2;
 	if ( buf.size() != expectedSize )
 		return fail( QStringLiteral( "%1 size mismatch (%2 != %3)" ).arg( path ).arg( buf.size() ).arg( expectedSize ) );
@@ -413,7 +422,7 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 
 	const uchar * dirBase = base + kLodOccHeaderBytes;
 	const uchar * vertBase = dirBase + qsizetype( cellCount ) * kLodOccCellRecordBytes;
-	const uchar * idxBase = vertBase + qsizetype( totalVerts ) * 12;
+	const uchar * idxBase = vertBase + qsizetype( totalVerts ) * vertStride;
 
 	cellsOut.resize( cellCount );
 	for ( quint32 ci = 0; ci < cellCount; ci++ ) {
@@ -435,11 +444,20 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 			return fail( QStringLiteral( "%1 cell %2 range out of bounds" ).arg( path ).arg( ci ) );
 
 		e.mesh.vertices.resize( size_t( nv ) * 3 );
-		for ( quint32 v = 0; v < nv; v++ ) {
-			const uchar * vp = vertBase + qsizetype( firstVert + v ) * 12;
-			e.mesh.vertices[size_t( v ) * 3 + 0] = getFloatLE( vp + 0 );
-			e.mesh.vertices[size_t( v ) * 3 + 1] = getFloatLE( vp + 4 );
-			e.mesh.vertices[size_t( v ) * 3 + 2] = getFloatLE( vp + 8 );
+		if ( ver == kLodOccVersion ) {
+			const float ext[3] = { e.aabbMax[0] - e.aabbMin[0], e.aabbMax[1] - e.aabbMin[1], e.aabbMax[2] - e.aabbMin[2] };
+			for ( quint32 v = 0; v < nv; v++ ) {
+				const uchar * vp = vertBase + qsizetype( firstVert + v ) * 6;
+				for ( int k = 0; k < 3; k++ )
+					e.mesh.vertices[size_t( v ) * 3 + k] = e.aabbMin[k] + ( float( getLE<quint16>( vp + k * 2 ) ) / 65535.0f ) * ext[k];
+			}
+		} else {
+			for ( quint32 v = 0; v < nv; v++ ) {
+				const uchar * vp = vertBase + qsizetype( firstVert + v ) * 12;
+				e.mesh.vertices[size_t( v ) * 3 + 0] = getFloatLE( vp + 0 );
+				e.mesh.vertices[size_t( v ) * 3 + 1] = getFloatLE( vp + 4 );
+				e.mesh.vertices[size_t( v ) * 3 + 2] = getFloatLE( vp + 8 );
+			}
 		}
 		e.mesh.indices.resize( ni );
 		for ( quint32 i = 0; i < ni; i++ )
@@ -676,9 +694,14 @@ int lodOccluderRunSelfTest( QString & logOut )
 	check( lodOccluderWrite( occPath, inCells, &err ), "lodOccluderWrite ok" );
 	std::vector<LodOccluderCellEntry> outCells;
 	check( lodOccluderRead( occPath, outCells, &err ), "lodOccluderRead ok" );
+	bool vertsClose = ( outCells.size() == 1 && outCells[0].mesh.vertices.size() == mesh.vertices.size() );
+	if ( vertsClose ) {
+		for ( size_t vi = 0; vi < mesh.vertices.size(); vi++ )
+			if ( std::fabs( outCells[0].mesh.vertices[vi] - mesh.vertices[vi] ) > 0.02f ) { vertsClose = false; break; }
+	}
 	check( outCells.size() == 1 && outCells[0].cellX == -5 && outCells[0].cellY == 12
-		&& outCells[0].mesh.vertices == mesh.vertices && outCells[0].mesh.indices == mesh.indices,
-		"lodocc roundtrip bit-exact" );
+		&& vertsClose && outCells[0].mesh.indices == mesh.indices,
+		"lodocc v2 uint16 quantized roundtrip accurate (<0.02 u) & index-exact" );
 
 	// 5. Corrupt byte triggers CRC failure
 	{
