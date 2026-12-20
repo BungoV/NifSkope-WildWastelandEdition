@@ -59,6 +59,8 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodmegabuffer.h"
 #include "features/far-lod/lodpolish.h"
 #include "features/far-lod/lodladdercache.h"
+#include "features/far-lod/lodmeshlet.h"
+#include "features/far-lod/lodcdlod.h"
 #include "features/far-lod/lodfarsweep.h"
 #include "features/vkframe/vkhlodcull.h"
 #include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
@@ -9875,6 +9877,76 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return rc;
 	}
+	if ( cmd == QLatin1String( "meshlet-selftest" ) ) {
+		QString log;
+		const int rc = lodMeshletRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "cdlod-selftest" ) ) {
+		QString log;
+		const int rc = lodCdlodRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "meshlet-pack" ) ) {
+		// Usage: -no-gui meshlet-pack <world.lodo> <world.lodi> <outDir>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 3 ) {
+			err() << "usage: meshlet-pack <world.lodo> <world.lodi> <outDir>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		QElapsedTimer t; t.start();
+		LodoHeader oh{}; LodoLibrary lib; QString e;
+		if ( !lodoRead( posArgs[0], &oh, &lib, true, &e ) ) {
+			err() << "meshlet-pack lodoRead failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		LodiHeader ih{}; LodiTable lodi;
+		if ( !lodiRead( posArgs[1], &ih, &lodi, false, &e ) ) {
+			err() << "meshlet-pack lodiRead failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		QDir().mkpath( posArgs[2] );
+		const QString baseName = QFileInfo( posArgs[0] ).completeBaseName();
+
+		// #1, #2, #4: 64-tri/64-vert VisBuffer hardware meshlets + variable bit-pack
+		LodMeshletPack pack, chkPack;
+		if ( !lodBuildMeshlets64( lib, pack, 0.5f, &e ) ) {
+			err() << "meshlet-pack build failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		const QString mlOut = QDir( posArgs[2] ).filePath( baseName + QStringLiteral( ".lodml" ) );
+		if ( !lodMeshletsWrite( mlOut, pack, &e ) || !lodMeshletsRead( mlOut, chkPack, &e ) ) {
+			err() << "meshlet-pack write/verify failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+
+		// #3: World-space 4x4 cell HLOD super-clusters
+		std::vector<FsLod::SuperClusterDesc> blocks;
+		const LodSuperClusterStats scs = lodBuildWorldSuperClusters( lib, lodi, 4, blocks );
+
+		// #6: Distant night skyline far-emitter proxies (.lodem)
+		std::vector<FsLod::FarEmitterProxy> emitters, chkEm;
+		lodBuildFarEmitters( lib, lodi, emitters, 512.0f );
+		const QString emOut = QDir( posArgs[2] ).filePath( baseName + QStringLiteral( ".lodem" ) );
+		if ( !lodFarEmittersWrite( emOut, emitters, &e ) || !lodFarEmittersRead( emOut, chkEm, &e ) ) {
+			err() << "meshlet-pack lodem failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+
+		out() << QString( "OK meshlet-pack: clusters %1 -> %2 meshlets (%3x fewer) | verts %4 -> %5 welded | VRAM %6 MB -> %7 MB (%8x) | superBlocks=%9 (collapsed %10/%11 insts) | farEmitters=%12 | elapsed=%13 ms\n" )
+			.arg( pack.sourceClusters ).arg( pack.meshlets.size() )
+			.arg( pack.meshlets.empty() ? 0.0 : double( pack.sourceClusters ) / double( pack.meshlets.size() ), 0, 'f', 2 )
+			.arg( pack.sourceVerts ).arg( pack.packedVerts )
+			.arg( double( pack.legacyVramBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( double( pack.bitPackedVramBytes ) / ( 1024.0 * 1024.0 ), 0, 'f', 2 )
+			.arg( pack.bitPackedVramBytes ? double( pack.legacyVramBytes ) / double( pack.bitPackedVramBytes ) : 1.0, 0, 'f', 2 )
+			.arg( scs.blockCount ).arg( scs.collapsedInstances ).arg( scs.totalInstances )
+			.arg( emitters.size() ).arg( t.elapsed() );
+		out().flush();
+		return 0;
+	}
 	if ( cmd == QLatin1String( "geomorph-bake" ) ) {
 		// Usage: -no-gui geomorph-bake <in.lodo> <out.lodgeo>
 		QStringList posArgs;
@@ -10073,6 +10145,8 @@ int nifskopeCliMain( const QStringList & args )
 		rc |= lodMegabufferRunSelfTest( log );
 		rc |= lodPolishRunSelfTest( log );
 		rc |= lodLadderCacheRunSelfTest( log );
+		rc |= lodMeshletRunSelfTest( log );
+		rc |= lodCdlodRunSelfTest( log );
 		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
 			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
 		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )

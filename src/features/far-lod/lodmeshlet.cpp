@@ -1,0 +1,660 @@
+#include "lodmeshlet.h"
+#include "lodofile.h"
+#include "lodifile.h"
+#include "lodvfile.h"
+
+#include <QFile>
+#include <QStandardPaths>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <unordered_map>
+
+namespace {
+
+class BitWriter {
+public:
+	std::vector<quint8> bytes;
+	quint32 bitPos = 0;
+
+	void writeBits( quint32 val, int nBits )
+	{
+		for ( int i = 0; i < nBits; i++ ) {
+			const quint32 byteIdx = bitPos >> 3;
+			const quint32 bitIdx = bitPos & 7u;
+			if ( byteIdx >= bytes.size() )
+				bytes.push_back( 0u );
+			if ( ( val >> i ) & 1u )
+				bytes[byteIdx] |= quint8( 1u << bitIdx );
+			bitPos++;
+		}
+	}
+};
+
+class BitReader {
+public:
+	const quint8 * data = nullptr;
+	size_t byteSize = 0;
+	quint32 bitPos = 0;
+
+	quint32 readBits( int nBits )
+	{
+		quint32 out = 0;
+		for ( int i = 0; i < nBits; i++ ) {
+			const quint32 byteIdx = bitPos >> 3;
+			const quint32 bitIdx = bitPos & 7u;
+			if ( byteIdx < byteSize && ( ( data[byteIdx] >> bitIdx ) & 1u ) )
+				out |= ( 1u << i );
+			bitPos++;
+		}
+		return out;
+	}
+};
+
+struct QuantPosKey {
+	quint16 x, y, z;
+	bool operator==( const QuantPosKey & o ) const { return x == o.x && y == o.y && z == o.z; }
+};
+struct QuantPosHash {
+	size_t operator()( const QuantPosKey & k ) const {
+		return size_t( k.x ) * 73856093u ^ size_t( k.y ) * 19349663u ^ size_t( k.z ) * 83492791u;
+	}
+};
+
+quint8 computePosBits( float extent, float targetPrec )
+{
+	if ( extent <= 1e-4f || targetPrec <= 0.0f )
+		return 4u;
+	const double steps = std::ceil( double( extent ) / double( targetPrec ) );
+	int bits = int( std::ceil( std::log2( std::max( 2.0, steps + 1.0 ) ) ) );
+	return quint8( std::clamp( bits, 4, 16 ) );
+}
+
+#pragma pack( push, 1 )
+struct MeshletFileHeader {
+	quint32 magic;
+	quint32 version;
+	quint32 meshletCount;
+	quint32 posStreamBytes;
+	quint32 idxStreamBytes;
+	quint32 sourceClusters;
+	quint32 packedVerts;
+	quint32 packedTris;
+	quint32 payloadCrc32;
+	quint32 reserved;
+};
+struct FarEmitterFileHeader {
+	quint32 magic;
+	quint32 version;
+	quint32 count;
+	quint32 payloadCrc32;
+};
+#pragma pack( pop )
+static_assert( sizeof( MeshletFileHeader ) == 40, "MeshletFileHeader must be 40 bytes" );
+static_assert( sizeof( FarEmitterFileHeader ) == 16, "FarEmitterFileHeader must be 16 bytes" );
+
+} // namespace
+
+bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
+	float targetPrecisionFo4, QString * errorOut )
+{
+	outPack = LodMeshletPack{};
+	if ( lib.clusters.empty() || lib.vertices.empty() ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "lodBuildMeshlets64: empty library" );
+		return false;
+	}
+	if ( lib.clusterLods.size() != lib.clusters.size() ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "lodBuildMeshlets64: clusterLods mismatch" );
+		return false;
+	}
+
+	outPack.sourceClusters = quint32( lib.clusters.size() );
+	outPack.sourceVerts = quint32( lib.vertices.size() );
+
+	// Group source 16-tri clusters by (meshId, materialId, lodLevel) to merge into 64-tri / 64-vert hardware meshlets
+	struct GroupKey {
+		quint16 meshId;
+		quint16 matId;
+		quint8 level;
+		bool operator<( const GroupKey & o ) const {
+			if ( meshId != o.meshId ) return meshId < o.meshId;
+			if ( matId != o.matId ) return matId < o.matId;
+			return level < o.level;
+		}
+	};
+	std::map<GroupKey, std::vector<size_t>> groups;
+	for ( size_t ci = 0; ci < lib.clusters.size(); ci++ ) {
+		const LodoCluster & c = lib.clusters[ci];
+		const LodoClusterLod & cl = lib.clusterLods[ci];
+		groups[{ c.meshId, c.materialId, cl.level }].push_back( ci );
+	}
+
+	BitWriter posWriter, idxWriter;
+	quint64 totalSrcTris = 0;
+
+	for ( const auto & kv : groups ) {
+		const GroupKey & gk = kv.first;
+		if ( gk.meshId >= lib.meshes.size() )
+			continue;
+		const LodoMesh & mesh = lib.meshes[gk.meshId];
+
+		// Collect triangles for this (mesh, material, level) and greedily pack into <= 64 verts / <= 64 tris meshlets
+		// Welding shared boundary vertices across adjacent 16-tri clusters reduces duplicated verts significantly!
+		struct LocalVert { float x, y, z; QuantPosKey key; };
+		std::vector<LocalVert> curVerts;
+		std::unordered_map<QuantPosKey, quint8, QuantPosHash> curMap;
+		std::vector<quint8> curTris;
+		bool curConeOpen = false;
+		float coneSum[3] = { 0.0f, 0.0f, 0.0f };
+		float maxSinCutoff = 0.0f;
+
+		auto flushMeshlet = [&]() {
+			if ( curVerts.empty() || curTris.empty() )
+				return;
+			FsLod::MeshletDesc md{};
+			float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+			float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
+			for ( const LocalVert & v : curVerts ) {
+				mn[0] = std::min( mn[0], v.x ); mx[0] = std::max( mx[0], v.x );
+				mn[1] = std::min( mn[1], v.y ); mx[1] = std::max( mx[1], v.y );
+				mn[2] = std::min( mn[2], v.z ); mx[2] = std::max( mx[2], v.z );
+			}
+			float cx = 0.5f * ( mn[0] + mx[0] ), cy = 0.5f * ( mn[1] + mx[1] ), cz = 0.5f * ( mn[2] + mx[2] );
+			float maxR2 = 0.0f;
+			for ( const LocalVert & v : curVerts ) {
+				const float dx = v.x - cx, dy = v.y - cy, dz = v.z - cz;
+				maxR2 = std::max( maxR2, dx * dx + dy * dy + dz * dz );
+			}
+			md.boundSphere[0] = cx; md.boundSphere[1] = cy; md.boundSphere[2] = cz;
+			md.boundSphere[3] = std::max( std::sqrt( maxR2 ), 1e-3f );
+
+			const float clen = std::sqrt( coneSum[0] * coneSum[0] + coneSum[1] * coneSum[1] + coneSum[2] * coneSum[2] );
+			if ( curConeOpen || clen < 1e-5f ) {
+				md.normalCone[0] = 0.0f; md.normalCone[1] = 0.0f; md.normalCone[2] = 0.0f; md.normalCone[3] = 1.5f;
+				md.flags |= 1u;
+			} else {
+				md.normalCone[0] = coneSum[0] / clen;
+				md.normalCone[1] = coneSum[1] / clen;
+				md.normalCone[2] = coneSum[2] / clen;
+				md.normalCone[3] = std::clamp( maxSinCutoff, 0.0f, 1.0f );
+			}
+
+			// #2: Per-cluster variable bit-width position quantization (4..16 bits per axis!)
+			md.posBitOff = posWriter.bitPos;
+			for ( int k = 0; k < 3; k++ ) {
+				const float ext = mx[k] - mn[k];
+				md.aabbMin[k] = mn[k];
+				md.posBits[k] = computePosBits( ext, targetPrecisionFo4 );
+				const quint32 maxQ = ( 1u << md.posBits[k] ) - 1u;
+				md.quantScale[k] = ( maxQ > 0u ) ? ( ext / float( maxQ ) ) : 0.0f;
+			}
+			for ( const LocalVert & v : curVerts ) {
+				const float p[3] = { v.x, v.y, v.z };
+				for ( int k = 0; k < 3; k++ ) {
+					const quint32 maxQ = ( 1u << md.posBits[k] ) - 1u;
+					quint32 q = 0u;
+					if ( md.quantScale[k] > 1e-7f ) {
+						const int qi = int( std::lround( ( p[k] - md.aabbMin[k] ) / md.quantScale[k] ) );
+						q = quint32( std::clamp( qi, 0, int( maxQ ) ) );
+					}
+					posWriter.writeBits( q, md.posBits[k] );
+				}
+			}
+
+			// #2: 6-bit local vertex indices (18 bits/tri instead of 48 bits/tri!)
+			md.idxBitOff = idxWriter.bitPos;
+			for ( quint8 idx : curTris )
+				idxWriter.writeBits( idx, 6 );
+
+			// #4: VisBuffer-ready materialId right inside the meshlet descriptor
+			md.materialId = gk.matId;
+			md.meshId = gk.meshId;
+			md.vertexCount = quint8( curVerts.size() );
+			md.triangleCount = quint8( curTris.size() / 3u );
+			md.lodLevel = gk.level;
+
+			outPack.packedVerts += md.vertexCount;
+			outPack.packedTris += md.triangleCount;
+			outPack.meshlets.push_back( md );
+
+			curVerts.clear();
+			curMap.clear();
+			curTris.clear();
+			curConeOpen = false;
+			coneSum[0] = coneSum[1] = coneSum[2] = 0.0f;
+			maxSinCutoff = 0.0f;
+		};
+
+		for ( size_t ci : kv.second ) {
+			const LodoCluster & c = lib.clusters[ci];
+			const LodoClusterLod & cl = lib.clusterLods[ci];
+			const size_t loff = ci * LODO_LOCAL_INDEX_BYTES;
+			float cAx[3] = { 0.0f, 0.0f, 1.0f };
+			const bool cOpen = ( c.flags & LODO_CLUSTER_CONE_OPEN ) != 0;
+			if ( !cOpen ) lodoUnpackOct16( cl.coneAxis, cAx );
+			const float cSin = cOpen ? 1.5f : std::sqrt( std::max( 0.0f, 1.0f - cl.coneCos * cl.coneCos ) );
+
+			for ( int ti = 0; ti < int( c.triangleCount ); ti++ ) {
+				if ( loff + size_t( ti ) * 3u + 2u >= lib.localIndices.size() )
+					break;
+				quint32 gv[3];
+				QuantPosKey keys[3];
+				float pts[3][3];
+				bool valid = true;
+				for ( int k = 0; k < 3; k++ ) {
+					const quint8 li = lib.localIndices[loff + size_t( ti ) * 3u + size_t( k )];
+					gv[k] = c.vertexBase + quint32( li );
+					if ( gv[k] >= lib.vertices.size() ) { valid = false; break; }
+					const LodoVertex & lv = lib.vertices[gv[k]];
+					keys[k] = { lv.pos[0], lv.pos[1], lv.pos[2] };
+					for ( int a = 0; a < 3; a++ )
+						pts[k][a] = lodoDequantU16( lv.pos[a], mesh.aabbMin[a], mesh.aabbExtent[a] );
+				}
+				if ( !valid ) continue;
+				totalSrcTris++;
+
+				int newV = 0;
+				for ( int k = 0; k < 3; k++ )
+					if ( curMap.find( keys[k] ) == curMap.end() ) newV++;
+				if ( curVerts.size() + size_t( newV ) > FsLod::kMeshletMaxVerts
+					|| ( curTris.size() / 3u ) + 1u > FsLod::kMeshletMaxTris ) {
+					flushMeshlet();
+				}
+
+				for ( int k = 0; k < 3; k++ ) {
+					auto it = curMap.find( keys[k] );
+					quint8 lidx = 0;
+					if ( it != curMap.end() ) {
+						lidx = it->second;
+					} else {
+						lidx = quint8( curVerts.size() );
+						curVerts.push_back( { pts[k][0], pts[k][1], pts[k][2], keys[k] } );
+						curMap.emplace( keys[k], lidx );
+					}
+					curTris.push_back( lidx );
+				}
+				if ( cOpen ) curConeOpen = true;
+				else {
+					coneSum[0] += cAx[0]; coneSum[1] += cAx[1]; coneSum[2] += cAx[2];
+					maxSinCutoff = std::max( maxSinCutoff, cSin );
+				}
+			}
+		}
+		flushMeshlet();
+	}
+
+	outPack.posBitStream = std::move( posWriter.bytes );
+	outPack.idxBitStream = std::move( idxWriter.bytes );
+	outPack.legacyVramBytes = quint64( lib.vertices.size() ) * 12u + totalSrcTris * 6u; // 12 B pos+TBN stream0 + 6 B/tri u16 indices
+	outPack.bitPackedVramBytes = quint64( outPack.posBitStream.size() ) + quint64( outPack.idxBitStream.size() );
+	return !outPack.meshlets.empty();
+}
+
+bool lodDecodeMeshlet64( const LodMeshletPack & pack, size_t meshletIdx,
+	std::vector<float> & outPosXyz, std::vector<quint8> & outTris )
+{
+	if ( meshletIdx >= pack.meshlets.size() )
+		return false;
+	const FsLod::MeshletDesc & md = pack.meshlets[meshletIdx];
+	outPosXyz.resize( size_t( md.vertexCount ) * 3u );
+	BitReader pr{ pack.posBitStream.data(), pack.posBitStream.size(), md.posBitOff };
+	for ( int v = 0; v < int( md.vertexCount ); v++ ) {
+		for ( int k = 0; k < 3; k++ ) {
+			const quint32 q = pr.readBits( md.posBits[k] );
+			outPosXyz[size_t( v ) * 3u + size_t( k )] = md.aabbMin[k] + float( q ) * md.quantScale[k];
+		}
+	}
+	outTris.resize( size_t( md.triangleCount ) * 3u );
+	BitReader ir{ pack.idxBitStream.data(), pack.idxBitStream.size(), md.idxBitOff };
+	for ( size_t i = 0; i < outTris.size(); i++ )
+		outTris[i] = quint8( ir.readBits( 6 ) );
+	return true;
+}
+
+bool lodMeshletsWrite( const QString & outPath, const LodMeshletPack & pack, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	const size_t szM = pack.meshlets.size() * sizeof( FsLod::MeshletDesc );
+	const size_t szP = pack.posBitStream.size();
+	const size_t szI = pack.idxBitStream.size();
+	const size_t payload = szM + szP + szI;
+	QByteArray buf( qsizetype( sizeof( MeshletFileHeader ) + payload ), Qt::Uninitialized );
+	char * dst = buf.data() + sizeof( MeshletFileHeader );
+	if ( szM ) { std::memcpy( dst, pack.meshlets.data(), szM ); dst += szM; }
+	if ( szP ) { std::memcpy( dst, pack.posBitStream.data(), szP ); dst += szP; }
+	if ( szI ) { std::memcpy( dst, pack.idxBitStream.data(), szI ); }
+
+	MeshletFileHeader hdr{};
+	hdr.magic = FsLod::kMeshletMagic;
+	hdr.version = FsLod::kMeshletVersion;
+	hdr.meshletCount = quint32( pack.meshlets.size() );
+	hdr.posStreamBytes = quint32( szP );
+	hdr.idxStreamBytes = quint32( szI );
+	hdr.sourceClusters = pack.sourceClusters;
+	hdr.packedVerts = pack.packedVerts;
+	hdr.packedTris = pack.packedTris;
+	hdr.payloadCrc32 = lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( MeshletFileHeader ) ), payload );
+	hdr.reserved = 0;
+	std::memcpy( buf.data(), &hdr, sizeof( MeshletFileHeader ) );
+
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
+		return fail( QString( "cannot write %1" ).arg( outPath ) );
+	if ( f.write( buf ) != buf.size() )
+		return fail( QStringLiteral( "short write" ) );
+	f.close();
+	return true;
+}
+
+bool lodMeshletsRead( const QString & inPath, LodMeshletPack & outPack, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	QFile f( inPath );
+	if ( !f.open( QIODevice::ReadOnly ) )
+		return fail( QString( "cannot open %1" ).arg( inPath ) );
+	const QByteArray buf = f.readAll();
+	f.close();
+	if ( size_t( buf.size() ) < sizeof( MeshletFileHeader ) )
+		return fail( QStringLiteral( "lodml truncated" ) );
+	MeshletFileHeader hdr{};
+	std::memcpy( &hdr, buf.constData(), sizeof( MeshletFileHeader ) );
+	if ( hdr.magic != FsLod::kMeshletMagic || hdr.version != FsLod::kMeshletVersion || hdr.reserved != 0 )
+		return fail( QStringLiteral( "lodml bad header" ) );
+	const size_t szM = size_t( hdr.meshletCount ) * sizeof( FsLod::MeshletDesc );
+	const size_t payload = szM + size_t( hdr.posStreamBytes ) + size_t( hdr.idxStreamBytes );
+	if ( size_t( buf.size() ) != sizeof( MeshletFileHeader ) + payload )
+		return fail( QStringLiteral( "lodml size mismatch" ) );
+	const quint32 crc = lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( MeshletFileHeader ) ), payload );
+	if ( crc != hdr.payloadCrc32 )
+		return fail( QStringLiteral( "lodml CRC32 mismatch" ) );
+
+	outPack = LodMeshletPack{};
+	outPack.sourceClusters = hdr.sourceClusters;
+	outPack.packedVerts = hdr.packedVerts;
+	outPack.packedTris = hdr.packedTris;
+	outPack.meshlets.resize( hdr.meshletCount );
+	outPack.posBitStream.resize( hdr.posStreamBytes );
+	outPack.idxBitStream.resize( hdr.idxStreamBytes );
+	const char * src = buf.constData() + sizeof( MeshletFileHeader );
+	if ( szM ) { std::memcpy( outPack.meshlets.data(), src, szM ); src += szM; }
+	if ( hdr.posStreamBytes ) { std::memcpy( outPack.posBitStream.data(), src, hdr.posStreamBytes ); src += hdr.posStreamBytes; }
+	if ( hdr.idxStreamBytes ) { std::memcpy( outPack.idxBitStream.data(), src, hdr.idxStreamBytes ); }
+	outPack.bitPackedVramBytes = quint64( hdr.posStreamBytes ) + quint64( hdr.idxStreamBytes );
+	return true;
+}
+
+LodSuperClusterStats lodBuildWorldSuperClusters( const LodoLibrary & lib, const LodiTable & lodi,
+	int blockCells, std::vector<FsLod::SuperClusterDesc> & outBlocks )
+{
+	outBlocks.clear();
+	LodSuperClusterStats st{};
+	if ( blockCells < 1 || lodi.instances.empty() )
+		return st;
+	st.totalInstances = quint32( lodi.instances.size() );
+	const float blockSize = float( blockCells ) * 4096.0f;
+
+	struct BlockAcc {
+		quint32 count = 0;
+		quint32 totalTris = 0;
+		float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
+		float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
+	};
+	std::map<std::pair<qint16, qint16>, BlockAcc> blocks;
+
+	for ( const LodiInstance & inst : lodi.instances ) {
+		if ( inst.baseId >= lib.bases.size() )
+			continue;
+		const LodoBase & base = lib.bases[inst.baseId];
+		// Collapse small/medium kit pieces (<= 1024 full tris) into world-space block super-clusters
+		if ( base.fullTriangles > 1024u )
+			continue;
+		const qint16 bx = qint16( std::floor( inst.pos[0] / blockSize ) );
+		const qint16 by = qint16( std::floor( inst.pos[1] / blockSize ) );
+		BlockAcc & b = blocks[{ bx, by }];
+		b.count++;
+		b.totalTris += std::max<quint32>( 4u, base.fullTriangles / 4u ); // coarse HLOD budget
+		const float sc = ( inst.scale > 0 ) ? std::max( float( inst.scale ) / 256.0f, 0.1f ) : 1.0f;
+		const float r = base.boundRadius * sc;
+		for ( int k = 0; k < 3; k++ ) {
+			b.mn[k] = std::min( b.mn[k], inst.pos[k] - r );
+			b.mx[k] = std::max( b.mx[k], inst.pos[k] + r );
+		}
+	}
+
+	quint32 mFirst = 0;
+	for ( const auto & kv : blocks ) {
+		const BlockAcc & b = kv.second;
+		if ( b.count < 2u ) continue;
+		FsLod::SuperClusterDesc sc{};
+		sc.blockX = kv.first.first;
+		sc.blockY = kv.first.second;
+		sc.sourceInstances = b.count;
+		sc.meshletFirst = mFirst;
+		sc.meshletCount = std::max<quint32>( 1u, ( b.totalTris + FsLod::kMeshletMaxTris - 1u ) / FsLod::kMeshletMaxTris );
+		mFirst += sc.meshletCount;
+		for ( int k = 0; k < 3; k++ )
+			sc.boundSphere[k] = 0.5f * ( b.mn[k] + b.mx[k] );
+		const float dx = b.mx[0] - b.mn[0], dy = b.mx[1] - b.mn[1], dz = b.mx[2] - b.mn[2];
+		sc.boundSphere[3] = 0.5f * std::sqrt( dx * dx + dy * dy + dz * dz );
+		outBlocks.push_back( sc );
+		st.collapsedInstances += b.count;
+		st.superMeshletCount += sc.meshletCount;
+	}
+	st.blockCount = quint32( outBlocks.size() );
+	return st;
+}
+
+bool lodBuildFarEmitters( const LodoLibrary & lib, const LodiTable & lodi,
+	std::vector<FsLod::FarEmitterProxy> & outEmitters, float mergeCellFo4 )
+{
+	outEmitters.clear();
+	if ( lib.bases.empty() || lodi.instances.empty() || mergeCellFo4 <= 0.0f )
+		return false;
+
+	// Mark which bases carry at least one emissive material (LODO_MAT_EMITS)
+	std::vector<float> baseEmitScale( lib.bases.size(), 0.0f );
+	for ( size_t bi = 0; bi < lib.bases.size(); bi++ ) {
+		const LodoBase & b = lib.bases[bi];
+		for ( int s = 0; s < 4; s++ ) {
+			const quint16 mid = b.rep[s];
+			if ( mid == LODO_NO_MESH || mid >= lib.meshes.size() ) continue;
+			const LodoMesh & m = lib.meshes[mid];
+			const size_t cEnd = std::min( lib.clusters.size(), size_t( m.clusterFirst ) + size_t( m.clusterCount ) );
+			for ( size_t ci = m.clusterFirst; ci < cEnd; ci++ ) {
+				const quint16 matId = lib.clusters[ci].materialId;
+				if ( matId < lib.materials.size() && ( lib.materials[matId].flags & LODO_MAT_EMITS ) )
+					baseEmitScale[bi] = std::max( baseEmitScale[bi], std::max( 0.5f, lib.materials[matId].emissiveScale ) );
+			}
+		}
+	}
+
+	struct CellKey {
+		qint32 x, y, z;
+		bool operator<( const CellKey & o ) const {
+			if ( x != o.x ) return x < o.x;
+			if ( y != o.y ) return y < o.y;
+			return z < o.z;
+		}
+	};
+	struct EmitAcc {
+		double px = 0, py = 0, pz = 0;
+		float maxR = 0.0f;
+		float intensitySum = 0.0f;
+		int count = 0;
+	};
+	std::map<CellKey, EmitAcc> merged;
+	for ( const LodiInstance & inst : lodi.instances ) {
+		if ( inst.baseId >= baseEmitScale.size() ) continue;
+		const float es = baseEmitScale[inst.baseId];
+		if ( es <= 0.0f ) continue;
+		const CellKey ck{
+			qint32( std::floor( inst.pos[0] / mergeCellFo4 ) ),
+			qint32( std::floor( inst.pos[1] / mergeCellFo4 ) ),
+			qint32( std::floor( inst.pos[2] / mergeCellFo4 ) )
+		};
+		EmitAcc & a = merged[ck];
+		a.px += inst.pos[0]; a.py += inst.pos[1]; a.pz += inst.pos[2];
+		const float sc = ( inst.scale > 0 ) ? std::max( float( inst.scale ) / 256.0f, 0.2f ) : 1.0f;
+		a.maxR = std::max( a.maxR, lib.bases[inst.baseId].boundRadius * sc );
+		a.intensitySum += es;
+		a.count++;
+	}
+
+	outEmitters.reserve( merged.size() );
+	for ( const auto & kv : merged ) {
+		const EmitAcc & a = kv.second;
+		FsLod::FarEmitterProxy p{};
+		p.worldPos[0] = float( a.px / double( a.count ) );
+		p.worldPos[1] = float( a.py / double( a.count ) );
+		p.worldPos[2] = float( a.pz / double( a.count ) );
+		p.radius = std::clamp( a.maxR * 1.5f, 128.0f, 4096.0f );
+		// Warm sodium-vapor / skyline glow default
+		p.rgb[0] = 1.0f; p.rgb[1] = 0.82f; p.rgb[2] = 0.56f;
+		p.nightIntensity = std::min( 16.0f, a.intensitySum );
+		outEmitters.push_back( p );
+	}
+	return true;
+}
+
+bool lodFarEmittersWrite( const QString & outPath, const std::vector<FsLod::FarEmitterProxy> & emitters, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	const size_t payload = emitters.size() * sizeof( FsLod::FarEmitterProxy );
+	QByteArray buf( qsizetype( sizeof( FarEmitterFileHeader ) + payload ), Qt::Uninitialized );
+	if ( payload ) std::memcpy( buf.data() + sizeof( FarEmitterFileHeader ), emitters.data(), payload );
+	FarEmitterFileHeader hdr{ 0x4D45444Cu, 1u, quint32( emitters.size() ),
+		lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( FarEmitterFileHeader ) ), payload ) };
+	std::memcpy( buf.data(), &hdr, sizeof( FarEmitterFileHeader ) );
+	QFile f( outPath );
+	if ( !f.open( QIODevice::WriteOnly | QIODevice::Truncate ) ) return fail( QString( "cannot write %1" ).arg( outPath ) );
+	if ( f.write( buf ) != buf.size() ) return fail( QStringLiteral( "short write" ) );
+	f.close();
+	return true;
+}
+
+bool lodFarEmittersRead( const QString & inPath, std::vector<FsLod::FarEmitterProxy> & outEmitters, QString * errorOut )
+{
+	auto fail = [&]( const QString & m ) { if ( errorOut ) *errorOut = m; return false; };
+	QFile f( inPath );
+	if ( !f.open( QIODevice::ReadOnly ) ) return fail( QString( "cannot open %1" ).arg( inPath ) );
+	const QByteArray buf = f.readAll();
+	f.close();
+	if ( size_t( buf.size() ) < sizeof( FarEmitterFileHeader ) ) return fail( QStringLiteral( "lodem truncated" ) );
+	FarEmitterFileHeader hdr{};
+	std::memcpy( &hdr, buf.constData(), sizeof( FarEmitterFileHeader ) );
+	const size_t want = size_t( hdr.count ) * sizeof( FsLod::FarEmitterProxy );
+	if ( hdr.magic != 0x4D45444Cu || hdr.version != 1u || size_t( buf.size() ) != sizeof( FarEmitterFileHeader ) + want )
+		return fail( QStringLiteral( "lodem bad header or size" ) );
+	if ( lodvCrc32( reinterpret_cast<const quint8 *>( buf.constData() + sizeof( FarEmitterFileHeader ) ), want ) != hdr.payloadCrc32 )
+		return fail( QStringLiteral( "lodem CRC32 mismatch" ) );
+	outEmitters.resize( hdr.count );
+	if ( want ) std::memcpy( outEmitters.data(), buf.constData() + sizeof( FarEmitterFileHeader ), want );
+	return true;
+}
+
+int lodMeshletRunSelfTest( QString & logOut )
+{
+	int fails = 0;
+	auto check = [&]( bool cond, const char * name ) {
+		logOut += QStringLiteral( "%1: %2\n" ).arg( cond ? QLatin1String( "OK" ) : QLatin1String( "FAIL" ), QLatin1String( name ) );
+		if ( !cond ) fails++;
+	};
+
+	// Build a synthetic 4x 16-tri-cluster mesh (64 tris total) -> should pack into 1 single 64-tri VisBuffer meshlet!
+	LodoLibrary lib;
+	LodoMaterial mat{}; mat.flags = LODO_MAT_EMITS; mat.emissiveScale = 2.0f;
+	lib.materials.push_back( mat );
+	LodoMesh mesh{};
+	mesh.aabbMin[0] = mesh.aabbMin[1] = mesh.aabbMin[2] = 0.0f;
+	mesh.aabbExtent[0] = mesh.aabbExtent[1] = 200.0f; mesh.aabbExtent[2] = 10.0f;
+	mesh.clusterFirst = 0; mesh.clusterCount = 4; mesh.clusterCountL0 = 4; mesh.levelCount = 1;
+	lib.meshes.push_back( mesh );
+	LodoBase base{}; base.rep[0] = 0; base.rep[1] = base.rep[2] = base.rep[3] = LODO_NO_MESH;
+	base.boundRadius = 120.0f; base.fullTriangles = 64;
+	lib.bases.push_back( base );
+
+	// 4 clusters x 16 tris on an 8x5 grid (45 unique verts total -> fits in 1x 64-vert / 64-tri meshlet!)
+	for ( int c = 0; c < 4; c++ ) {
+		LodoCluster cl{};
+		cl.vertexBase = quint32( lib.vertices.size() );
+		cl.materialId = 0; cl.meshId = 0;
+		const size_t loff = lib.localIndices.size();
+		lib.localIndices.resize( loff + LODO_LOCAL_INDEX_BYTES, LODO_LOCAL_INDEX_NONE );
+		// 2x4 quads = 16 tris per cluster, 3x5 = 15 verts
+		for ( int j = 0; j < 5; j++ ) {
+			for ( int i = 0; i < 3; i++ ) {
+				LodoVertex lv{};
+				lv.pos[0] = lodoQuantU16( float( c * 2 + i ) * 20.0f, 0.0f, 200.0f );
+				lv.pos[1] = lodoQuantU16( float( j ) * 40.0f, 0.0f, 200.0f );
+				lv.pos[2] = lodoQuantU16( 5.0f, 0.0f, 10.0f );
+				lib.vertices.push_back( lv );
+			}
+		}
+		cl.vertexCount = 15;
+		int ti = 0;
+		for ( int j = 0; j < 4; j++ ) {
+			for ( int i = 0; i < 2; i++ ) {
+				const quint8 a = quint8( j * 3 + i );
+				lib.localIndices[loff + size_t( ti ) * 3 + 0] = a;
+				lib.localIndices[loff + size_t( ti ) * 3 + 1] = quint8( a + 1 );
+				lib.localIndices[loff + size_t( ti ) * 3 + 2] = quint8( a + 4 );
+				ti++;
+				lib.localIndices[loff + size_t( ti ) * 3 + 0] = a;
+				lib.localIndices[loff + size_t( ti ) * 3 + 1] = quint8( a + 4 );
+				lib.localIndices[loff + size_t( ti ) * 3 + 2] = quint8( a + 3 );
+				ti++;
+			}
+		}
+		cl.triangleCount = 16;
+		lib.clusters.push_back( cl );
+		LodoClusterLod cll{}; cll.radius = 50.0f; cll.level = 0; cll.coneCos = 0.9f;
+		lib.clusterLods.push_back( cll );
+	}
+
+	LodMeshletPack pack;
+	QString err;
+	check( lodBuildMeshlets64( lib, pack, 0.5f, &err ), "lodBuildMeshlets64 builds VisBuffer hardware meshlets" );
+	check( pack.meshlets.size() == 1 && pack.packedVerts == 45 && pack.packedTris == 64,
+		"4x 16-tri clusters (60 verts) merged & welded -> 1x 64-tri meshlet (45 verts)" );
+	check( pack.meshlets[0].posBits[2] == 4u && pack.bitPackedVramBytes < pack.legacyVramBytes,
+		"per-cluster variable bit-width pos + 6-bit indices shrink VRAM vs fixed layout" );
+
+	std::vector<float> decPos;
+	std::vector<quint8> decTris;
+	check( lodDecodeMeshlet64( pack, 0, decPos, decTris ) && decPos.size() == 45u * 3u && decTris.size() == 64u * 3u,
+		"lodDecodeMeshlet64 decodes bit-packed positions & 6-bit indices cleanly" );
+
+	const QString mlPath = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_test.lodml" );
+	LodMeshletPack readPack;
+	check( lodMeshletsWrite( mlPath, pack, &err ) && lodMeshletsRead( mlPath, readPack, &err )
+		&& readPack.meshlets.size() == 1 && readPack.posBitStream == pack.posBitStream,
+		".lodml v1 write/read CRC32 round-trip PASS" );
+	QFile::remove( mlPath );
+
+	// #3 + #6: Super-clusters & Far-emitter proxies
+	LodiTable lodi;
+	for ( int i = 0; i < 6; i++ ) {
+		LodiInstance inst{};
+		inst.baseId = 0;
+		inst.pos[0] = float( i ) * 50.0f;
+		inst.pos[1] = 100.0f;
+		inst.pos[2] = 20.0f;
+		inst.scale = 256u;
+		lodi.instances.push_back( inst );
+	}
+	std::vector<FsLod::SuperClusterDesc> blocks;
+	const LodSuperClusterStats scs = lodBuildWorldSuperClusters( lib, lodi, 4, blocks );
+	check( scs.blockCount == 1 && scs.collapsedInstances == 6, "lodBuildWorldSuperClusters fuses 6 block instances -> 1 super-block" );
+
+	std::vector<FsLod::FarEmitterProxy> emitters, readEm;
+	const QString emPath = QStandardPaths::writableLocation( QStandardPaths::TempLocation ) + QStringLiteral( "/fusionskope_test.lodem" );
+	check( lodBuildFarEmitters( lib, lodi, emitters, 512.0f ) && emitters.size() == 1 && emitters[0].nightIntensity >= 10.0f,
+		"lodBuildFarEmitters merges 6 nearby skyline beacons into 1 proxy" );
+	check( lodFarEmittersWrite( emPath, emitters, &err ) && lodFarEmittersRead( emPath, readEm, &err ) && readEm.size() == 1,
+		".lodem v1 write/read CRC32 round-trip PASS" );
+	QFile::remove( emPath );
+
+	return fails;
+}

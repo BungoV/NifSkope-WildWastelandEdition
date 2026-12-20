@@ -165,4 +165,74 @@ static_assert( sizeof( LodOccCellRecord ) == 52, "FsLod::LodOccCellRecord must b
 static_assert( sizeof( LodGeoHeader ) == 16, "FsLod::LodGeoHeader must be 16 bytes" );
 static_assert( sizeof( LodGeoDelta ) == 16, "FsLod::LodGeoDelta must be 16 bytes" );
 
+// ============================================================================
+// 4. Wave 291: Hardware 64-Tri/64-Vert VisBuffer Meshlets + Variable Bit-Pack
+// ============================================================================
+
+inline constexpr std::uint32_t kMeshletMagic = 0x544C534Du; // 'M','S','L','T'
+inline constexpr std::uint32_t kMeshletVersion = 1u;
+inline constexpr std::uint32_t kMeshletMaxVerts = 64u;
+inline constexpr std::uint32_t kMeshletMaxTris = 64u;
+
+#pragma pack( push, 1 )
+
+//! 80-byte hardware meshlet descriptor (VisBuffer-ready with materialId + per-cluster bit-pack metadata).
+struct MeshletDesc
+{
+	float boundSphere[4];      //!< xyz = local center, w = radius
+	float normalCone[4];       //!< xyz = axis, w = sin(cutoff) (>= 1.0 disables backface cull)
+	float aabbMin[3];          //!< per-cluster tight local AABB min
+	float quantScale[3];       //!< per-axis dequant step: aabbExtent[k] / ((1 << posBits[k]) - 1)
+	std::uint32_t posBitOff;   //!< bit offset into bit-packed local position stream
+	std::uint32_t idxBitOff;   //!< bit offset into 6-bit local triangle index stream (18 bits/tri)
+	std::uint16_t materialId;  //!< VisBuffer material ID (single indirect/mesh draw across all materials)
+	std::uint16_t meshId;      //!< owning .lodo mesh index
+	std::uint8_t vertexCount;  //!< <= 64
+	std::uint8_t triangleCount;//!< <= 64
+	std::uint8_t posBits[3];   //!< per-axis variable bit width (4..16 bits, Nanite-style)
+	std::uint8_t lodLevel;     //!< ladder level (0 = finest)
+	std::uint16_t flags;       //!< bit 0 = coneOpen, bit 1 = superCluster
+	std::uint32_t reserved;    //!< 0 (pads MeshletDesc to 80 bytes / 16-byte GPU stride)
+};
+
+//! 32-byte cross-instance world-space HLOD super-cluster block summary (4x4 / 8x8 cells).
+struct SuperClusterDesc
+{
+	std::int16_t blockX;
+	std::int16_t blockY;
+	std::uint32_t sourceInstances;
+	std::uint32_t meshletFirst;
+	std::uint32_t meshletCount;
+	float boundSphere[4];
+};
+
+//! 32-byte distant night skyline emitter proxy (`.lodem` v1).
+struct FarEmitterProxy
+{
+	float worldPos[3];
+	float radius;
+	float rgb[3];
+	float nightIntensity; //!< 0 = always on, > 0 = night-modulated skyline glow
+};
+
+//! 32-byte GPU CDLOD / Geometry Clipmap terrain ring descriptor.
+struct CdlodRingDesc
+{
+	std::uint32_t ringIndex;
+	std::uint32_t gridDim;     //!< vertices per side (e.g. 65)
+	float worldSpacing;        //!< FO4 units per vertex step in this ring
+	float halfExtent;          //!< ring half-extent in FO4 units
+	float morphStart;          //!< distance where analytical morph begins (0.0)
+	float morphEnd;            //!< distance where analytical morph reaches 1.0 (exact coarser grid)
+	std::uint32_t flags;
+	std::uint32_t reserved;
+};
+
+#pragma pack( pop )
+
+static_assert( sizeof( MeshletDesc ) == 80, "FsLod::MeshletDesc must be 80 bytes" );
+static_assert( sizeof( SuperClusterDesc ) == 32, "FsLod::SuperClusterDesc must be 32 bytes" );
+static_assert( sizeof( FarEmitterProxy ) == 32, "FsLod::FarEmitterProxy must be 32 bytes" );
+static_assert( sizeof( CdlodRingDesc ) == 32, "FsLod::CdlodRingDesc must be 32 bytes" );
+
 } // namespace FsLod
