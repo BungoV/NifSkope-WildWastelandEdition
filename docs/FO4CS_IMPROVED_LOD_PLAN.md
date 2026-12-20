@@ -2460,6 +2460,109 @@ into this plan.
    smoothly slides vertices along collapse vectors before the coarser LOD swaps
    in, eliminating silhouette popping without 2x cross-fade overdraw or TAA
    ghosting.
+
+   **Measured 2026-12-20 (lane COLLAPSE1, offline, no build): in the default bake
+   only one switch can be morphed, and a closest-surface collapse map removes
+   almost none of its pop.** NOT BUILT; nothing below changes a file the runtime
+   reads.
+
+   *What the runtime switches between* (FO4CS branch `bungo1`, read this lane):
+   * `ImprovedLODLevels.h`: default level starts {20,000, 90,000, 250,000} u,
+     `kImpostorLevelDefault` 2 (LOD16), `LevelAt` returns 0 below the first start.
+     Per its header comment, a TREE base (one with a drawable card) plans a mesh row
+     for every slot it fills; every other base keeps ONE row, its first filled
+     slot, at every distance. So a non-tree proxy never changes mesh, and there is
+     nothing to morph it between.
+   * `FarDraw.hlsl` `LevelRowKeeps` / `CardLevelKeeps`: the level switch is a
+     binary keep per instance. `LevelAtErr` (twin of `ImprovedLODPixelError.h`)
+     switches on `err * focalPx / dist <= tau`, else on the radius/distance law. I
+     found no per-vertex blend in it.
+   * `ImprovedLODFarDrawRuntime.cpp` `ArmNextFrame`: the game-model to proxy
+     handover sits in a Chebyshev band `safeStart..safeEnd` = **7,168..8,064 u**
+     for `uGridsToLoad` 5 (11,264..12,160 u for 7). The near side is the GAME's
+     model, drawn by the engine, so no baked collapse map can reach it.
+     `ApplyNonLodDistanceFade` (a 0.45 s time-based dissolve, 384 u hysteresis,
+     staggered per object) is what the runtime already does to the objects it
+     fades. I did not check whether it covers every handover counted below.
+   * So the one proxy-to-proxy MESH switch is a tree's LOD4 → LOD8 at 20,000 u.
+     After that comes the card at 90,000 u; a tree without an LOD8 shows its card
+     from 20,000 u.
+
+   *Method.* Scripts `notes/autorun1219/fold/collapse.py` and
+   `collapse_table.py` (local, beside `lodderr.py` from item 5). Inputs: two
+   Commonwealth bakes of this tree, `--library near` and `--library mnam`
+   (`E:\trash\fold1\{near,mnam}`), and the mnam `.lodi` (v14, 2,347 instances).
+   For each of the 2,964 bases present in both `.lodo` files: the full model is
+   the near library's row, and the proxy is the first filled MNAM slot. The error is
+   a two-way sampled surface distance (p99, about 100,000 samples a mesh, spacing
+   `halfDiag / 200`). It is reported both ways, because a projection morph that slides fine
+   vertices onto the coarse surface removes only the fine → coarse half; what
+   stays is the coarse surface the fine mesh never had (coarse → fine). Trees are
+   `.lodi` `seed != 0`. Pixels use `focalPx` 1,371 (item 7's 1080p figure: 70°
+   horizontal at 16:9); every pixel number scales linearly with it. Output
+   `E:\trash\fold1\collapse_all.csv`, tables `collapse_table_1371.txt`.
+
+   Controls, printed above the numbers:
+   * known answers over 30 bases: a mesh against itself reads p99 4.82 u at the
+     median (max 12.82; sample spacing 4.20 u), the sampling floor. The same mesh
+     moved 10 u reads 10.56 / 10.96 / 12.04 u (p10 / p50 / p90). A first run at 40,000 samples
+     had a 7.6 u floor (about 1.4 px at 7,168 u) and was discarded;
+   * classifier: 2,292 of 2,347 instances are trees, on 22 bases, and the model
+     path of all 22 says `Trees`;
+   * frame refuter: 1,222 bases have a bounding-box centre shift of 5 % of the
+     half-diagonal or more between the two meshes. One example, `00001b62`, reads
+     589 u coarse → fine against a 348 u half-diagonal. The proxy is in another frame
+     or is another shape, and I did not settle which. The ALIGNED rows exclude them;
+     the ALL rows keep them, as an upper bound.
+   * "resolved" = p99 above twice the sample spacing.
+
+   **The handover, game model → first MNAM slot** (pop p99 in px at 1,371 px
+   focal, p10 / p50 / p90 over bases, unweighted unless stated):
+
+   | population | n (resolved) | at | pop p99 px | ≥ 4 px | left after a projection morph |
+   |---|---|---|---|---|---|
+   | aligned, all | 1,742 (1,369) | 7,168 u | 1.39 / 3.92 / 19.03 | 49.2 % | 0.78 / 2.79 / 12.49 |
+   | aligned, all | 1,742 (1,369) | 8,064 u | 1.24 / 3.48 / 16.92 | 46.8 % | 0.69 / 2.48 / 11.10 |
+   | aligned, non-tree | 1,730 | 7,168 u | 1.39 / 3.90 / 18.58 | 48.9 % | 0.78 / 2.79 / 12.45 |
+   | aligned, tree | 12 | 7,168 u | 4.81 / 11.38 / 26.81 | 91.7 % | 2.53 / 5.10 / 14.67 |
+   | aligned, tree, by placement | 953 | 7,168 u | 3.94 / 12.59 / 21.27 | | |
+   | ALL rows | 2,964 (2,591) | 7,168 u | 1.92 / 6.06 / 26.59 | 63.8 % | 0.62 / 3.42 / 14.48 |
+
+   Bands at 7,168 u, aligned, all: < 0.5 px 1.9 %, 0.5-1 px 3.8 %, 1-4 px 45.1 %,
+   ≥ 4 px 49.2 %. Floor (2 × spacing) 0.96 px at the median. This is the bigger
+   and more common transition, and no collapse map can serve it.
+
+   **The tree switch, LOD4 → LOD8 at 20,000 u** (pop p99 in px at each base's mean
+   placement scale; "after" = coarse → fine p99, what a projection morph leaves):
+   * 20 bases have a distinct LOD8 (1,563 placements); 2 have none (736
+     placements, card from 20,000 u); 0 reuse the LOD4 mesh;
+   * under 5 px, 875 placements: the blasted and burnt trees (2.1 to 5.0 px),
+     `TreeMapleForest7` 1.42 → 1.11;
+   * 9 to 14 px, 639 placements: `TreeMapleForest1` 12.79 → 11.22,
+     `TreeMapleForest2` 13.29 → 14.18, `TreeMapleblasted01`/`02` 10.0 → 10.3 and
+     9.5 → 11.0;
+   * 20 px and up, 49 placements: `TreeHero01` 31.9 → 35.2, the elms 20.5 to
+     41.0 → 21.8 to 44.2;
+   * floors 0.18 to 1.00 px.
+
+   "After" is about the same as the pop on every base, and larger on 16 of 20.
+   It can be larger because the pop is the p99 over both directions pooled and
+   "after" is one direction alone. The LOD8 meshes carry surface the LOD4 meshes do
+   not have, so sliding LOD4's vertices onto LOD8 leaves that surface to appear
+   at the switch anyway. These are independently authored meshes, so an exact
+   vertex correspondence does not exist.
+
+   **Conclusion: item 6 has no worthwhile target in the default bake.** The
+   handover is not morphable (the engine draws the near side), and on the tree
+   switch a projection collapse map leaves about the pop it was meant to
+   remove. An exact collapse map belongs to the opt-in `--native-ladder`. Its
+   levels come from one simplifier, so each is a vertex subset of the one before,
+   and the map is exact there. That waits on item 5's weld repair, which comes
+   first and goes with Phase B.
+
+   Not measured: UV and texture pop (geometry only), the card switch at
+   90,000 u, the effect of fog and of the dissolve on what is seen, and 1440p and
+   2160p (multiply by 1.33 and 2.0). Nothing here was checked against a frame.
 7. **CDLOD terrain morphing + `TerrainConform` object ground-locking
    (`CdlodSelector`, `TerrainConform`):**
    Bake an 8-level per-object vertical delta (`deltas[0..7]`) evaluated in the
