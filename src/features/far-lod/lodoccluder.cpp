@@ -1,6 +1,8 @@
 #include "lodoccluder.h"
+#include "include/fslod_format.h"
 #include "lodofile.h"
 #include "lodifile.h"
+#include "lodvfile.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -14,12 +16,12 @@
 
 namespace {
 
-constexpr quint32 kLodOccMagic = 0x434F3446u; // "F4OC" little-endian
-constexpr quint32 kLodOccVersionV1 = 1u;      // float32 vertices (12 B/vert) + uint16 indices
-constexpr quint32 kLodOccVersionV2 = 2u;      // Wave 299: uint16 cell-local AABB vertices (6 B/vert) + uint16 indices
-constexpr quint32 kLodOccVersion = 3u;        // Wave 300: first-use vert reorder + mod-65536 delta verts + HWM LEB128 varint indices
-constexpr int kLodOccHeaderBytes = 32;
-constexpr int kLodOccCellRecordBytes = 44;
+constexpr quint32 kLodOccMagic = FsLod::kLodOccMagic;
+constexpr quint32 kLodOccVersionV1 = FsLod::kLodOccVersionV1;
+constexpr quint32 kLodOccVersionV2 = FsLod::kLodOccVersionV2;
+constexpr quint32 kLodOccVersion = FsLod::kLodOccVersion;
+constexpr qsizetype kLodOccHeaderBytes = qsizetype( sizeof( FsLod::LodOccHeader ) );
+constexpr qsizetype kLodOccCellRecordBytes = qsizetype( sizeof( FsLod::LodOccCellRecord ) );
 
 const char * const kExcludedModelTokens[] = {
 	"/effects/", "/fx/", "/particles/", "marker", "collision", "_lod", "/lod/", "/lodsettings/", "/sky/",
@@ -66,19 +68,13 @@ inline WeldKey quantiseVert( float x, float y, float z, float invQuantum )
 	return { qint64( bx ), qint64( by ), qint64( bz ) };
 }
 
-quint32 crc32Bytes( const uchar * data, size_t len )
+inline quint32 crc32Bytes( const uchar * data, size_t len )
 {
-	quint32 crc = 0xFFFFFFFFu;
-	for ( size_t i = 0; i < len; i++ ) {
-		crc ^= quint32( data[i] );
-		for ( int b = 0; b < 8; b++ )
-			crc = ( crc >> 1 ) ^ ( 0xEDB88320u & ( 0u - ( crc & 1u ) ) );
-	}
-	return ~crc;
+	return lodvCrc32( data, qsizetype( len ) );
 }
 
 template <typename T>
-void putLE( QByteArray & buf, int off, T v )
+void putLE( QByteArray & buf, qsizetype off, T v )
 {
 	qToLittleEndian<T>( v, reinterpret_cast<uchar *>( buf.data() + off ) );
 }
@@ -89,7 +85,7 @@ T getLE( const uchar * p )
 	return qFromLittleEndian<T>( p );
 }
 
-inline void putFloatLE( QByteArray & buf, int off, float v )
+inline void putFloatLE( QByteArray & buf, qsizetype off, float v )
 {
 	quint32 u = 0;
 	std::memcpy( &u, &v, 4 );
@@ -401,9 +397,9 @@ bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEn
 		+ qsizetype( totalIdxBytes );
 	QByteArray buf( kLodOccHeaderBytes + payloadBytes, '\0' );
 
-	int dirOff = kLodOccHeaderBytes;
-	int vertOff = dirOff + int( encoded.size() ) * kLodOccCellRecordBytes;
-	int idxOff = vertOff + int( totalVerts ) * 6;
+	qsizetype dirOff = kLodOccHeaderBytes;
+	qsizetype vertOff = dirOff + qsizetype( encoded.size() ) * kLodOccCellRecordBytes;
+	qsizetype idxOff = vertOff + qsizetype( totalVerts ) * 6;
 
 	quint32 curVert = 0;
 	quint32 curIdxByte = 0;
@@ -429,7 +425,7 @@ bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEn
 		}
 		if ( !ec.varintIdx.empty() ) {
 			std::memcpy( buf.data() + idxOff, ec.varintIdx.data(), ec.varintIdx.size() );
-			idxOff += int( ec.varintIdx.size() );
+			idxOff += qsizetype( ec.varintIdx.size() );
 		}
 		curVert += ec.nv;
 		curIdxByte += quint32( ec.varintIdx.size() );
@@ -611,24 +607,32 @@ bool lodOccluderBakeFromFiles( const QString & lodoPath, const QString & lodiPat
 			modelPath = QString::fromUtf8( lib.strings.constData() + m.modelStringOffset );
 		if ( !modelPath.isEmpty() && !lodOccluderIsEligibleModelPath( modelPath, true ) )
 			continue;
-		const quint32 cCount = m.clusterCountL0 > 0 ? m.clusterCountL0 : m.clusterCount;
+		const quint32 cCount = m.clusterCount;
 		auto & tris = meshTris[mi];
 		for ( quint32 c = 0; c < cCount && ( m.clusterFirst + c ) < lib.clusters.size(); c++ ) {
-			const LodoCluster & cl = lib.clusters[m.clusterFirst + c];
+			const quint32 ci = m.clusterFirst + c;
+			// Wave 302: Check level == 0 per cluster instead of assuming all L0 clusters precede L1+ across multi-material meshes
+			if ( ci < lib.clusterLods.size() && lib.clusterLods[ci].level != 0 )
+				continue;
+			const LodoCluster & cl = lib.clusters[ci];
 			if ( cl.materialId < lib.materials.size() ) {
 				const LodoMaterial & mat = lib.materials[cl.materialId];
 				if ( mat.alphaThreshold != 0 || ( mat.flags & LODO_MAT_TREE ) )
 					continue;
 			}
-			const quint32 idxBase = ( m.clusterFirst + c ) * quint32( LODO_CLUSTER_MAX_TRIS ) * 3u;
+			const quint32 idxBase = ci * quint32( LODO_CLUSTER_MAX_TRIS ) * 3u;
 			for ( quint32 t = 0; t < cl.triangleCount; t++ ) {
 				if ( idxBase + t * 3u + 2u >= lib.localIndices.size() )
 					break;
+				quint32 vis[3];
+				bool triOk = true;
 				for ( int k = 0; k < 3; k++ ) {
-					const quint32 vi = cl.vertexBase + lib.localIndices[idxBase + t * 3u + k];
-					if ( vi >= lib.vertices.size() )
-						continue;
-					const LodoVertex & lv = lib.vertices[vi];
+					vis[k] = cl.vertexBase + lib.localIndices[idxBase + t * 3u + k];
+					if ( vis[k] >= lib.vertices.size() ) { triOk = false; break; }
+				}
+				if ( !triOk ) continue;
+				for ( int k = 0; k < 3; k++ ) {
+					const LodoVertex & lv = lib.vertices[vis[k]];
 					tris.push_back( m.aabbMin[0] + ( float( lv.pos[0] ) / 65535.0f ) * m.aabbExtent[0] );
 					tris.push_back( m.aabbMin[1] + ( float( lv.pos[1] ) / 65535.0f ) * m.aabbExtent[1] );
 					tris.push_back( m.aabbMin[2] + ( float( lv.pos[2] ) / 65535.0f ) * m.aabbExtent[2] );
@@ -681,7 +685,7 @@ bool lodOccluderBakeFromFiles( const QString & lodoPath, const QString & lodiPat
 				if ( base.boundRadius * scale < LodOccluderConfig::kMinBoundsRadiusFo4 )
 					continue;
 				quint16 mid = LODO_NO_MESH;
-				for ( int s = 0; s < 3 && mid == LODO_NO_MESH; s++ )
+				for ( int s = 0; s < 4 && mid == LODO_NO_MESH; s++ )
 					if ( base.rep[s] != LODO_NO_MESH )
 						mid = base.rep[s];
 				if ( mid == LODO_NO_MESH || mid >= nMeshes || !meshEligible[mid] )

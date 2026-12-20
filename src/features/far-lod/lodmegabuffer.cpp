@@ -486,6 +486,8 @@ bool lodoMegabufferDecompressPage( const QByteArray & blob, quint32 pageId,
 	if ( hdr.magic != LODO_MEGA_MAGIC || pageId >= hdr.pageCount )
 		return fail( QStringLiteral( "invalid megabuffer or pageId out of range" ) );
 
+	if ( hdr.offPageDescs + quint64( hdr.pageCount ) * sizeof( LodoMegaPageDesc ) > quint64( blob.size() ) )
+		return fail( QStringLiteral( "megabuffer page descriptor table out of bounds" ) );
 	const auto * pages = reinterpret_cast<const LodoMegaPageDesc *>( blob.constData() + hdr.offPageDescs );
 	const LodoMegaPageDesc & pd = pages[pageId];
 	outVerts.resize( pd.vertexCount );
@@ -505,14 +507,16 @@ bool lodoMegabufferDecompressPage( const QByteArray & blob, quint32 pageId,
 		if ( vBytes > 0 ) std::memcpy( outVerts.data(), raw.constData(), vBytes );
 		if ( iBytes > 0 ) std::memcpy( outIndices.data(), raw.constData() + vBytes, iBytes );
 	} else {
+		const quint64 vOff = hdr.offMegaVertices + quint64( pd.vertexFirst ) * sizeof( LodoMegaVertex );
+		const quint64 vBytes = quint64( pd.vertexCount ) * sizeof( LodoMegaVertex );
+		const quint64 iOff = hdr.offMegaIndices + quint64( pd.indexFirst ) * sizeof( quint16 );
+		const quint64 iBytes = quint64( pd.indexCount ) * sizeof( quint16 );
+		if ( vOff + vBytes > quint64( blob.size() ) || iOff + iBytes > quint64( blob.size() ) )
+			return fail( QStringLiteral( "uncompressed megabuffer page out of bounds" ) );
 		if ( pd.vertexCount > 0 )
-			std::memcpy( outVerts.data(),
-				blob.constData() + hdr.offMegaVertices + quint64( pd.vertexFirst ) * sizeof( LodoMegaVertex ),
-				size_t( pd.vertexCount ) * sizeof( LodoMegaVertex ) );
+			std::memcpy( outVerts.data(), blob.constData() + vOff, size_t( vBytes ) );
 		if ( pd.indexCount > 0 )
-			std::memcpy( outIndices.data(),
-				blob.constData() + hdr.offMegaIndices + quint64( pd.indexFirst ) * sizeof( quint16 ),
-				size_t( pd.indexCount ) * sizeof( quint16 ) );
+			std::memcpy( outIndices.data(), blob.constData() + iOff, size_t( iBytes ) );
 	}
 	return true;
 }

@@ -332,9 +332,8 @@ static QByteArray lodtComputeAo( const std::vector<quint16> & grid, int aw, int 
 	int aoS, float quantum, const std::function<bool( int, int )> & progress = {} )
 {
 	const double aoSpacing = 4096.0 / double( aoS );
-	static const float dirs[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
-		{ 0.7071f, 0.7071f }, { 0.7071f, -0.7071f },
-		{ -0.7071f, 0.7071f }, { -0.7071f, -0.7071f } };
+	static const int dirs[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+		{ 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } };
 	auto aoHeight = [&]( int x, int y ) {
 		x = qBound( 0, x, aw - 1 );
 		y = qBound( 0, y, ah - 1 );
@@ -349,14 +348,11 @@ static QByteArray lodtComputeAo( const std::vector<quint16> & grid, int aw, int 
 			double occl = 0.0;
 			for ( const auto & d : dirs ) {
 				double maxSlope = 0.0;
+				const double stepDist = aoSpacing * ( ( d[0] != 0 && d[1] != 0 ) ? 1.41421356237 : 1.0 );
 				for ( int step = 1; step <= 12; step += ( step < 4 ? 1 : 3 ) ) {
-					const double dh = aoHeight( x + int( d[0] * float( step ) ),
-						y + int( d[1] * float( step ) ) ) - h0;
-					if ( dh > 0.0 ) {
-						const double dist = double( step ) * aoSpacing
-							* ( ( d[0] != 0.0f && d[1] != 0.0f ) ? 1.41421 : 1.0 );
-						maxSlope = qMax( maxSlope, dh / dist );
-					}
+					const double dh = aoHeight( x + d[0] * step, y + d[1] * step ) - h0;
+					if ( dh > 0.0 )
+						maxSlope = qMax( maxSlope, dh / ( double( step ) * stepDist ) );
 				}
 				occl += maxSlope / ( 1.0 + maxSlope );
 			}
@@ -3290,6 +3286,11 @@ static bool lodtWriteSource( const LodtSource & src, const QString & outDir,
 		 * used, so the two passes over the world cost cache hits and not LAND
 		 * parses. */
 		wi.heightRow = [&]( int gy, quint16 * row ) {
+			if ( !horizonHeights.empty() ) {
+				const size_t gw = size_t( cellsX ) * size_t( spc );
+				std::memcpy( row, horizonHeights.data() + size_t( gy ) * gw, gw * sizeof( quint16 ) );
+				return;
+			}
 			const int cy = minY + gy / spc;
 			const int ly = gy % spc;
 			for ( int cx = minX; cx <= maxX; cx++ ) {
@@ -4624,7 +4625,14 @@ quint32 LodtFile::planeSampleOf( const PlaneStore & s, int x, int y, quint32 abs
 	const qsizetype k = ( qsizetype( ly ) * s.tileEdge + lx ) * s.bytesPerSample;
 	if ( !csz )
 		return usz;                       // UNIFORM: the sample itself lives here
-	const quint64 key = ( quint64( quintptr( &s ) ) << 1 ) ^ ( quint64( ty ) << 20 ) ^ quint64( tx );
+	quint64 planeId = 7u;
+	if ( &s == &idStore ) planeId = 0u;
+	else if ( &s == &flowStore ) planeId = 1u;
+	else if ( &s == &shoreStore ) planeId = 2u;
+	else if ( &s == &dyeStore ) planeId = 3u;
+	else if ( &s == &surfStore ) planeId = 4u;
+	else if ( &s == &skyStore ) planeId = 5u;
+	const quint64 key = ( planeId << 48 ) | ( quint64( quint32( ty ) & 0xFFFFFFu ) << 24 ) | quint64( quint32( tx ) & 0xFFFFFFu );
 	QByteArray raw = tileCache.value( key );
 	if ( raw.isEmpty() ) {
 		if ( !file.seek( qint64( off ) ) )
@@ -4704,7 +4712,14 @@ void LodtFile::planeBlockOf( const PlaneStore & s, int x, int y, int n, quint32 
 	}
 	planeSampleOf( s, x, y, absent );   // inflates the tile into the cache
 	const int tx = x / s.tileEdge, ty = y / s.tileEdge;
-	const quint64 key = ( quint64( quintptr( &s ) ) << 1 ) ^ ( quint64( ty ) << 20 ) ^ quint64( tx );
+	quint64 planeId = 7u;
+	if ( &s == &idStore ) planeId = 0u;
+	else if ( &s == &flowStore ) planeId = 1u;
+	else if ( &s == &shoreStore ) planeId = 2u;
+	else if ( &s == &dyeStore ) planeId = 3u;
+	else if ( &s == &surfStore ) planeId = 4u;
+	else if ( &s == &skyStore ) planeId = 5u;
+	const quint64 key = ( planeId << 48 ) | ( quint64( quint32( ty ) & 0xFFFFFFu ) << 24 ) | quint64( quint32( tx ) & 0xFFFFFFu );
 	const QByteArray raw = tileCache.value( key );
 	for ( int b = 0; b < n; b++ )
 		for ( int a = 0; a < n; a++ ) {

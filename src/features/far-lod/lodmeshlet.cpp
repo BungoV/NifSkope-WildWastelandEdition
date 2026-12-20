@@ -53,13 +53,25 @@ public:
 	}
 };
 
-struct QuantPosKey {
+struct MeshletVertKey {
 	quint16 x, y, z;
-	bool operator==( const QuantPosKey & o ) const { return x == o.x && y == o.y && z == o.z; }
+	quint16 u, v;
+	std::int8_t nx, ny;
+	quint8 tangent;
+	quint8 ao;
+	bool operator==( const MeshletVertKey & o ) const {
+		return x == o.x && y == o.y && z == o.z && u == o.u && v == o.v
+			&& nx == o.nx && ny == o.ny && tangent == o.tangent && ao == o.ao;
+	}
 };
-struct QuantPosHash {
-	size_t operator()( const QuantPosKey & k ) const {
-		return size_t( k.x ) * 73856093u ^ size_t( k.y ) * 19349663u ^ size_t( k.z ) * 83492791u;
+struct MeshletVertHash {
+	size_t operator()( const MeshletVertKey & k ) const {
+		quint64 h = quint64( k.x ) | ( quint64( k.y ) << 16 ) | ( quint64( k.z ) << 32 ) | ( quint64( k.u ) << 48 );
+		h ^= quint64( k.v ) * 0x9E3779B97F4A7C15ULL;
+		h ^= ( quint64( quint8( k.nx ) ) | ( quint64( quint8( k.ny ) ) << 8 )
+			| ( quint64( k.tangent ) << 16 ) | ( quint64( k.ao ) << 24 ) ) * 0xBF58476D1CE4E5B9ULL;
+		h ^= h >> 30;
+		return size_t( h );
 	}
 };
 
@@ -72,39 +84,10 @@ quint8 computePosBits( float extent, float targetPrec )
 	return quint8( std::clamp( bits, 4, 16 ) );
 }
 
-#pragma pack( push, 1 )
-struct MeshletFileHeader {
-	quint32 magic;
-	quint32 version;
-	quint32 meshletCount;
-	quint32 posStreamBytes;
-	quint32 idxStreamBytes;
-	quint32 sourceClusters;
-	quint32 packedVerts;
-	quint32 packedTris;
-	quint32 payloadCrc32;
-	quint32 reserved;
-};
-struct MeshletFileV2Ext {
-	quint32 vertAttrCount;
-	quint32 dagGroupCount;
-	quint32 dagRefCount;
-	quint32 dagLevels;
-};
-struct MeshletFileV3Ext {
-	quint32 bvh8NodeCount;
-	quint32 reserved;
-};
-struct FarEmitterFileHeader {
-	quint32 magic;
-	quint32 version;
-	quint32 count;
-	quint32 payloadCrc32;
-};
-#pragma pack( pop )
-static_assert( sizeof( MeshletFileHeader ) == 40, "MeshletFileHeader must be 40 bytes" );
-static_assert( sizeof( MeshletFileV2Ext ) == 16, "MeshletFileV2Ext must be 16 bytes" );
-static_assert( sizeof( FarEmitterFileHeader ) == 16, "FarEmitterFileHeader must be 16 bytes" );
+using MeshletFileHeader = FsLod::MeshletFileHeader;
+using MeshletFileV2Ext = FsLod::MeshletFileV2Ext;
+using MeshletFileV3Ext = FsLod::MeshletFileV3Ext;
+using FarEmitterFileHeader = FsLod::FarEmitterFileHeader;
 
 inline void unpackLodoOct12ToOct8( const quint8 nrm[3], std::int8_t outOct[2] )
 {
@@ -183,14 +166,15 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 			std::int8_t octNrm[2];
 			quint8 tangent;
 			quint8 ao;
-			QuantPosKey key;
+			MeshletVertKey key;
 		};
+		struct ConeSample { float ax[3]; float sinHalf; };
 		std::vector<LocalVert> curVerts;
-		std::unordered_map<QuantPosKey, quint8, QuantPosHash> curMap;
+		std::unordered_map<MeshletVertKey, quint8, MeshletVertHash> curMap;
 		std::vector<quint8> curTris;
+		std::vector<ConeSample> curCones;
 		bool curConeOpen = false;
 		float coneSum[3] = { 0.0f, 0.0f, 0.0f };
-		float maxSinCutoff = 0.0f;
 
 		auto flushMeshlet = [&]() {
 			if ( curVerts.empty() || curTris.empty() )
@@ -221,10 +205,23 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 				md.normalCone[0] = 0.0f; md.normalCone[1] = 0.0f; md.normalCone[2] = 0.0f; md.normalCone[3] = 1.5f;
 				md.flags |= 1u;
 			} else {
-				md.normalCone[0] = coneSum[0] / clen;
-				md.normalCone[1] = coneSum[1] / clen;
-				md.normalCone[2] = coneSum[2] / clen;
-				md.normalCone[3] = std::clamp( maxSinCutoff, 0.0f, 1.0f );
+				const float ax[3] = { coneSum[0] / clen, coneSum[1] / clen, coneSum[2] / clen };
+				// Conservative cone cutoff: max_i ( angle(avgAxis, cAx_i) + asin(cSin_i) )
+				float maxHalfAng = 0.0f;
+				for ( const ConeSample & cs : curCones ) {
+					const float dp = std::clamp( ax[0] * cs.ax[0] + ax[1] * cs.ax[1] + ax[2] * cs.ax[2], -1.0f, 1.0f );
+					const float ang = std::acos( dp ) + std::asin( std::clamp( cs.sinHalf, 0.0f, 1.0f ) );
+					maxHalfAng = std::max( maxHalfAng, ang );
+				}
+				if ( maxHalfAng >= 1.5707963f ) {
+					md.normalCone[0] = 0.0f; md.normalCone[1] = 0.0f; md.normalCone[2] = 0.0f; md.normalCone[3] = 1.5f;
+					md.flags |= 1u;
+				} else {
+					md.normalCone[0] = ax[0];
+					md.normalCone[1] = ax[1];
+					md.normalCone[2] = ax[2];
+					md.normalCone[3] = std::sin( maxHalfAng );
+				}
 			}
 
 			// #2: Per-cluster variable bit-width position quantization (4..16 bits per axis!)
@@ -289,9 +286,9 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 			curVerts.clear();
 			curMap.clear();
 			curTris.clear();
+			curCones.clear();
 			curConeOpen = false;
 			coneSum[0] = coneSum[1] = coneSum[2] = 0.0f;
-			maxSinCutoff = 0.0f;
 		};
 
 		for ( size_t ci : kv.second ) {
@@ -307,7 +304,7 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 				if ( loff + size_t( ti ) * 3u + 2u >= lib.localIndices.size() )
 					break;
 				quint32 gv[3];
-				QuantPosKey keys[3];
+				MeshletVertKey keys[3];
 				float pts[3][3];
 				float uvs[3][2];
 				std::int8_t octN[3][2];
@@ -319,7 +316,6 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 					gv[k] = c.vertexBase + quint32( li );
 					if ( gv[k] >= lib.vertices.size() ) { valid = false; break; }
 					const LodoVertex & lv = lib.vertices[gv[k]];
-					keys[k] = { lv.pos[0], lv.pos[1], lv.pos[2] };
 					for ( int a = 0; a < 3; a++ )
 						pts[k][a] = lodoDequantU16( lv.pos[a], mesh.aabbMin[a], mesh.aabbExtent[a] );
 					uvs[k][0] = lodoDequantU16( lv.uv[0], mesh.uvMin[0], mesh.uvExtent[0] );
@@ -327,6 +323,7 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 					unpackLodoOct12ToOct8( lv.nrm, octN[k] );
 					tans[k] = lv.tangent;
 					aos[k] = lv.selfAO;
+					keys[k] = { lv.pos[0], lv.pos[1], lv.pos[2], lv.uv[0], lv.uv[1], octN[k][0], octN[k][1], tans[k], aos[k] };
 				}
 				if ( !valid ) continue;
 				totalSrcTris++;
@@ -361,7 +358,7 @@ bool lodBuildMeshlets64( const LodoLibrary & lib, LodMeshletPack & outPack,
 				if ( cOpen ) curConeOpen = true;
 				else {
 					coneSum[0] += cAx[0]; coneSum[1] += cAx[1]; coneSum[2] += cAx[2];
-					maxSinCutoff = std::max( maxSinCutoff, cSin );
+					curCones.push_back( { { cAx[0], cAx[1], cAx[2] }, cSin } );
 				}
 			}
 		}
@@ -509,13 +506,11 @@ bool lodBuildMeshletDag( LodMeshletPack & pack, int maxLevels, QString * errorOu
 				float maxChildErr = 0.0f;
 				float mn[3] = { std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
 				float mx[3] = { -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
-				quint32 sumTris = 0;
 				for ( size_t k = 0; k < cnt; k++ ) {
 					const FrontierNode & fn = frontier[order[base + k]];
 					pack.dagMeshletRefs.push_back( fn.meshletIdx );
 					const FsLod::MeshletDesc & md = pack.meshlets[fn.meshletIdx];
 					maxChildErr = std::max( maxChildErr, fn.error );
-					sumTris += md.triangleCount;
 					for ( int a = 0; a < 3; a++ ) {
 						mn[a] = std::min( mn[a], md.boundSphere[a] - md.boundSphere[3] );
 						mx[a] = std::max( mx[a], md.boundSphere[a] + md.boundSphere[3] );
@@ -547,14 +542,17 @@ bool lodBuildMeshletDag( LodMeshletPack & pack, int maxLevels, QString * errorOu
 					continue;
 				}
 
-				// Create simplified coarse parent meshlet descriptor representing this group (border-locked summary)
+				// Wave 302: Never overwrite triangleCount past child0's actual bitstream (prevents OOB index reads!)
+				// Keep parent meshlet referencing valid child0 geometry bounded to its exact stored triangleCount,
+				// with conservative group bounding sphere and open normal cone so it never falsely back-face culls.
 				FsLod::MeshletDesc pmd = pack.meshlets[frontier[order[base]].meshletIdx];
 				pmd.boundSphere[0] = 0.5f * ( mn[0] + mx[0] );
 				pmd.boundSphere[1] = 0.5f * ( mn[1] + mx[1] );
 				pmd.boundSphere[2] = 0.5f * ( mn[2] + mx[2] );
 				pmd.boundSphere[3] = std::max( 0.5f * groupDiag, 1e-3f );
 				pmd.lodLevel = quint8( std::min( 255, lvl + 1 ) );
-				pmd.triangleCount = quint8( std::clamp<quint32>( ( sumTris + 1u ) / 2u, 1u, FsLod::kMeshletMaxTris ) );
+				pmd.normalCone[0] = 0.0f; pmd.normalCone[1] = 0.0f; pmd.normalCone[2] = 0.0f; pmd.normalCone[3] = 1.5f;
+				pmd.flags |= 1u; // conservative open cone across merged children
 				const quint32 parentIdx = quint32( pack.meshlets.size() );
 				FsLod::MeshletAttrDesc pad = pack.meshletAttrs[frontier[order[base]].meshletIdx];
 				pad.dagGroupId = gid;

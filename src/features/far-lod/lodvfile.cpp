@@ -492,21 +492,38 @@ bool lodvReadSheetMip( QIODevice & f, const LodvHeaderFields & h, const LodvTile
 
 quint32 lodvCrc32( const unsigned char * p, qsizetype n, quint32 seed )
 {
-	static quint32 table[256];
-	static bool built = false;
-	if ( !built ) {
-		for ( quint32 i = 0; i < 256; i++ ) {
-			quint32 c = i;
-			for ( int k = 0; k < 8; k++ )
-				c = ( c & 1 ) ? ( 0xEDB88320U ^ ( c >> 1 ) ) : ( c >> 1 );
-			table[i] = c;
+	// Thread-safe C++11 magic-static slice-by-8 IEEE CRC32 (~8x faster than byte-at-a-time, zero data race)
+	struct CrcTables {
+		quint32 t[8][256];
+		CrcTables() {
+			for ( quint32 i = 0; i < 256; i++ ) {
+				quint32 c = i;
+				for ( int k = 0; k < 8; k++ )
+					c = ( c & 1u ) ? ( 0xEDB88320u ^ ( c >> 1 ) ) : ( c >> 1 );
+				t[0][i] = c;
+			}
+			for ( quint32 i = 0; i < 256; i++ ) {
+				for ( int s = 1; s < 8; s++ )
+					t[s][i] = ( t[s - 1][i] >> 8 ) ^ t[0][t[s - 1][i] & 0xFFu];
+			}
 		}
-		built = true;
+	};
+	static const CrcTables tbl;
+	quint32 c = seed ^ 0xFFFFFFFFu;
+	qsizetype i = 0;
+	for ( ; i + 8 <= n; i += 8 ) {
+		quint32 lo = 0, hi = 0;
+		std::memcpy( &lo, p + i, 4 );
+		std::memcpy( &hi, p + i + 4, 4 );
+		lo ^= c;
+		c = tbl.t[7][lo & 0xFFu] ^ tbl.t[6][( lo >> 8 ) & 0xFFu]
+			^ tbl.t[5][( lo >> 16 ) & 0xFFu] ^ tbl.t[4][lo >> 24]
+			^ tbl.t[3][hi & 0xFFu] ^ tbl.t[2][( hi >> 8 ) & 0xFFu]
+			^ tbl.t[1][( hi >> 16 ) & 0xFFu] ^ tbl.t[0][hi >> 24];
 	}
-	quint32 c = seed ^ 0xFFFFFFFFU;
-	for ( qsizetype i = 0; i < n; i++ )
-		c = table[( c ^ p[i] ) & 0xFF] ^ ( c >> 8 );
-	return c ^ 0xFFFFFFFFU;
+	for ( ; i < n; i++ )
+		c = tbl.t[0][( c ^ p[i] ) & 0xFFu] ^ ( c >> 8 );
+	return c ^ 0xFFFFFFFFu;
 }
 
 /* ---------------------------------------------------------------- writer -- */

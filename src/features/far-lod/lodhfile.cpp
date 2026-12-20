@@ -21,21 +21,22 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 
 std::uint32_t lodhCrc32( const void * data, std::size_t len )
 {
-	static std::uint32_t table[256];
-	static bool ready = false;
-	if ( !ready ) {
-		for ( std::uint32_t i = 0; i < 256; i++ ) {
-			std::uint32_t c = i;
-			for ( int b = 0; b < 8; b++ )
-				c = ( c & 1u ) ? ( 0xEDB88320u ^ ( c >> 1 ) ) : ( c >> 1 );
-			table[i] = c;
+	struct CrcTable {
+		std::uint32_t t[256];
+		CrcTable() {
+			for ( std::uint32_t i = 0; i < 256; i++ ) {
+				std::uint32_t c = i;
+				for ( int b = 0; b < 8; b++ )
+					c = ( c & 1u ) ? ( 0xEDB88320u ^ ( c >> 1 ) ) : ( c >> 1 );
+				t[i] = c;
+			}
 		}
-		ready = true;
-	}
+	};
+	static const CrcTable tbl;
 	const auto * bytes = static_cast<const std::uint8_t *>( data );
 	std::uint32_t crc = 0xFFFFFFFFu;
 	for ( std::size_t i = 0; i < len; i++ )
-		crc = table[( crc ^ bytes[i] ) & 0xFFu] ^ ( crc >> 8 );
+		crc = tbl.t[( crc ^ bytes[i] ) & 0xFFu] ^ ( crc >> 8 );
 	return crc ^ 0xFFFFFFFFu;
 }
 
@@ -397,8 +398,8 @@ bool lodhRead( const QString & filePath, LodhChunkData & out, QString * errorOut
 		|| !readStr( hdr.emisPathOff, tmp.emisPath )
 		|| !readStr( hdr.pbrmPathOff, tmp.pbrmPath ) )
 		return false;
-	// Wave 229: Backward compatible with pre-Wave 229 .lodh files where skyVisPathOff bytes were zeroed reserved[0..3]
-	if ( hdr.skyVisPathOff != 0u && hdr.skyVisPathOff != kLodhPathAbsent ) {
+	// Wave 229 / 302: Check presence flag so a valid offset 0 in strBlob is never silently dropped
+	if ( ( ( hdr.flags & kLodhFlagHasSkyVis ) != 0u || hdr.skyVisPathOff != 0u ) && hdr.skyVisPathOff != kLodhPathAbsent ) {
 		if ( !readStr( hdr.skyVisPathOff, tmp.skyVisPath ) )
 			return false;
 	}

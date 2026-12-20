@@ -103,32 +103,39 @@ struct MegaHeader
 };
 
 // ============================================================================
-// 2. `.lodocc` v1 Conservative Exterior Occluder Container
+// 2. `.lodocc` v3 Conservative Exterior Occluder Container
+//    v1: float3 world XYZ (12 B/vert) + uint16 indices
+//    v2: uint16 cell-local AABB verts (6 B/vert) + uint16 indices
+//    v3: first-use vert reorder + mod-65536 delta uint16 verts + HWM LEB128 varint indices
 // ============================================================================
 
-inline constexpr std::uint32_t kLodOccMagic = 0x43434F4Cu; // 'L','O','C','C'
-inline constexpr std::uint32_t kLodOccVersion = 1u;
+inline constexpr std::uint32_t kLodOccMagic = 0x434F3446u; // 'F','4','O','C'
+inline constexpr std::uint32_t kLodOccVersionV1 = 1u;
+inline constexpr std::uint32_t kLodOccVersionV2 = 2u;
+inline constexpr std::uint32_t kLodOccVersion = 3u;
 
 struct LodOccHeader
 {
-	std::uint32_t magic;
-	std::uint32_t version;
-	std::uint32_t cellCount;
-	std::uint32_t headerCrc32;
-	std::uint32_t payloadCrc32;
-	std::uint32_t reserved;
+	std::uint32_t magic;         //!< kLodOccMagic ('F4OC')
+	std::uint32_t version;       //!< 1, 2, or 3 (current)
+	std::uint32_t cellCount;     //!< number of LodOccCellRecord entries
+	std::uint32_t totalVerts;    //!< total vertex count across all cells
+	std::uint32_t totalIndices;  //!< total triangle index count across all cells
+	std::uint32_t payloadCrc32;  //!< CRC32 over records + vertices + indices
+	std::uint32_t totalIdxBytes; //!< v3: exact byte length of varint index stream (0 in v1/v2)
+	std::uint32_t reserved;      //!< 0
 };
 
 struct LodOccCellRecord
 {
 	std::int16_t cellX;
 	std::int16_t cellY;
-	std::uint32_t vertexCount;
-	std::uint32_t indexCount;
 	float aabbMin[3];
 	float aabbMax[3];
-	std::uint64_t offVertices; //!< float3 world XYZ
-	std::uint64_t offIndices;  //!< uint16 triangle indices
+	std::uint32_t firstVert;     //!< vertex index offset into vertex stream
+	std::uint32_t vertexCount;   //!< vertex count for this cell
+	std::uint32_t firstIdx;      //!< v1/v2: index offset; v3: byte offset into varint index stream
+	std::uint32_t indexCount;    //!< triangle index count (3 * triCount)
 };
 
 // ============================================================================
@@ -160,8 +167,8 @@ static_assert( sizeof( MegaVertex ) == 36, "FsLod::MegaVertex must be 36 bytes" 
 static_assert( sizeof( MegaPageDesc ) == 64, "FsLod::MegaPageDesc must be 64 bytes" );
 static_assert( sizeof( MegaClusterPage ) == 16, "FsLod::MegaClusterPage must be 16 bytes" );
 static_assert( sizeof( MegaHeader ) == 72, "FsLod::MegaHeader must be 72 bytes" );
-static_assert( sizeof( LodOccHeader ) == 24, "FsLod::LodOccHeader must be 24 bytes" );
-static_assert( sizeof( LodOccCellRecord ) == 52, "FsLod::LodOccCellRecord must be 52 bytes" );
+static_assert( sizeof( LodOccHeader ) == 32, "FsLod::LodOccHeader must be 32 bytes" );
+static_assert( sizeof( LodOccCellRecord ) == 44, "FsLod::LodOccCellRecord must be 44 bytes" );
 static_assert( sizeof( LodGeoHeader ) == 16, "FsLod::LodGeoHeader must be 16 bytes" );
 static_assert( sizeof( LodGeoDelta ) == 16, "FsLod::LodGeoDelta must be 16 bytes" );
 
@@ -336,14 +343,15 @@ struct MipTailEntry
 	std::uint32_t flags;        //!< bit 0 = sRGB, bit 1 = hasAlpha
 };
 
-//! 48-byte header for `.lodprb` v1 coarse worldspace 32x32 octahedral distant reflection probe grid.
-//! Stores RGBA16F octahedral probes (RGB = horizon terrain/skyline radiance, A = sky hit mask 1=sky, 0=blocked)
-//! with full mip chain (32->16->8->4->2->1) for far water, rain puddles, SSR/DXR miss fallback,
+//! 48-byte header for `.lodprb` v2 coarse worldspace 32x32 octahedral distant reflection probe grid.
+//! v2 stores RGBA8_UNORM octahedral probes (4 B/texel: RGB = [0..2.0] HDR radiance encoded as u8/255 * 2.0,
+//! A = sky hit mask 1=sky, 0=blocked); legacy v1 stored RGBA16F (8 B/texel).
+//! Full mip chain (32->16->8->4->2->1) for far water, rain puddles, SSR/DXR miss fallback,
 //! regional colored bounce GI, and rough specular IBL.
 struct EnvProbeGridHeader
 {
 	std::uint32_t magic;        //!< kEnvProbeMagic ('LPRB')
-	std::uint32_t version;      //!< kEnvProbeVersion (1)
+	std::uint32_t version;      //!< kEnvProbeVersion (2 = RGBA8_UNORM, 1 = RGBA16F)
 	float originWorldX;         //!< world X of probe (0,0) center (FO4 units)
 	float originWorldY;         //!< world Y of probe (0,0) center (FO4 units)
 	float spacingWorld;         //!< world units between adjacent probes (e.g. 8 cells = 32768.0)
@@ -354,8 +362,8 @@ struct EnvProbeGridHeader
 	std::uint16_t mipCount;     //!< mip levels per probe (default 6: 32,16,8,4,2,1)
 	std::uint32_t texelsPerProbe; //!< sum of dim*dim across all mips (for 32x32 = 1365)
 	std::uint32_t flags;        //!< bit 0 = alphaIsSkyMask, bit 1 = hasSkylineSilhouettes
-	std::uint32_t payloadBytes; //!< gridW * gridH * texelsPerProbe * 8 (RGBA16F)
-	std::uint32_t crc32;        //!< CRC32 over RGBA16F payload
+	std::uint32_t payloadBytes; //!< gridW * gridH * texelsPerProbe * (v2 ? 4 : 8)
+	std::uint32_t crc32;        //!< CRC32 over payload
 };
 
 #pragma pack( pop )
@@ -536,7 +544,59 @@ inline constexpr std::uint32_t kTagLocc = 0x43434F4Cu; // 'LOCC' (.lodocc exteri
 inline constexpr std::uint32_t kTagLoem = 0x4D454F4Cu; // 'LOEM' (.lodem distant skyline emitters)
 inline constexpr std::uint32_t kTagLdep = 0x5045444Cu; // 'LDEP' (.loddep dirty-cell dependency manifest)
 
+inline constexpr std::uint32_t kSectionFlagZstd = 1u << 0;        //!< section payload is Zstd-compressed
+inline constexpr std::uint32_t kSectionFlagTranspose16 = 1u << 1; //!< 16-bit even/odd byte-plane transpose applied before Zstd
+
+inline constexpr std::uint32_t kFarEmitterMagic = 0x4D45444Cu;    // 'L','D','E','M' (inner .lodem file magic)
+
 #pragma pack( push, 1 )
+
+//! 12-byte header of the compact `LOMD` section inside `<ws>.geom.fslod`.
+//! Followed immediately by `matCount * LodoMaterial`, `baseCount * LodoBase`, and `strBytes` UTF-8 strings.
+struct LomdHeader
+{
+	std::uint32_t matCount;
+	std::uint32_t baseCount;
+	std::uint32_t strBytes;
+};
+
+//! 40-byte file header for `.lodml` v1/v2/v3 meshlet packs (followed by V2Ext on v2+, V3Ext on v3+).
+struct MeshletFileHeader
+{
+	std::uint32_t magic;          //!< kMeshletMagic ('MSLT')
+	std::uint32_t version;        //!< 1, 2, or 3
+	std::uint32_t meshletCount;
+	std::uint32_t posStreamBytes;
+	std::uint32_t idxStreamBytes;
+	std::uint32_t sourceClusters;
+	std::uint32_t packedVerts;
+	std::uint32_t packedTris;
+	std::uint32_t payloadCrc32;
+	std::uint32_t reserved;
+};
+
+struct MeshletFileV2Ext
+{
+	std::uint32_t vertAttrCount;
+	std::uint32_t dagGroupCount;
+	std::uint32_t dagRefCount;
+	std::uint32_t dagLevels;
+};
+
+struct MeshletFileV3Ext
+{
+	std::uint32_t bvh8NodeCount;
+	std::uint32_t reserved;
+};
+
+//! 16-byte file header for `.lodem` v1 distant skyline emitters (packed under `LOEM` in `.place.fslod`).
+struct FarEmitterFileHeader
+{
+	std::uint32_t magic;          //!< kFarEmitterMagic ('LDEM')
+	std::uint32_t version;        //!< 1
+	std::uint32_t count;          //!< number of FarEmitterProxy records
+	std::uint32_t payloadCrc32;   //!< CRC32 over FarEmitterProxy[]
+};
 
 //! 24-byte unified header for all 3 `.fslod` worldspace files (ONE reader for F4FS.dll).
 struct TaggedBundleHeader
@@ -553,7 +613,7 @@ struct TaggedBundleHeader
 struct TaggedSectionEntry
 {
 	std::uint32_t tag;            //!< 4CC section identifier (e.g. 'LODL', 'MSLT', 'LOCC')
-	std::uint32_t flags;          //!< bit 0 = Zstd compressed (decompress to rawSize)
+	std::uint32_t flags;          //!< bit 0 = kSectionFlagZstd, bit 1 = kSectionFlagTranspose16
 	std::uint64_t dataOffset;     //!< 4096-byte aligned offset into file
 	std::uint64_t dataSize;       //!< stored byte length on disk (compressed if bit 0 set)
 	std::uint32_t dataCrc32;      //!< CRC32 of uncompressed raw section payload
@@ -562,6 +622,11 @@ struct TaggedSectionEntry
 
 #pragma pack( pop )
 
+static_assert( sizeof( LomdHeader ) == 12, "FsLod::LomdHeader must be 12 bytes" );
+static_assert( sizeof( MeshletFileHeader ) == 40, "FsLod::MeshletFileHeader must be 40 bytes" );
+static_assert( sizeof( MeshletFileV2Ext ) == 16, "FsLod::MeshletFileV2Ext must be 16 bytes" );
+static_assert( sizeof( MeshletFileV3Ext ) == 8, "FsLod::MeshletFileV3Ext must be 8 bytes" );
+static_assert( sizeof( FarEmitterFileHeader ) == 16, "FsLod::FarEmitterFileHeader must be 16 bytes" );
 static_assert( sizeof( TaggedBundleHeader ) == 24, "FsLod::TaggedBundleHeader must be 24 bytes" );
 static_assert( sizeof( TaggedSectionEntry ) == 32, "FsLod::TaggedSectionEntry must be 32 bytes" );
 
