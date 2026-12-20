@@ -178,3 +178,34 @@ anything is segmented on it.
     visibility count means nothing.
   * "Seen" is line of sight only. FO4CS draws its terrain at every distance, so fog (weather) is
     the only limit, and the march does not know it. Say so beside every count.
+
+## Mesh-to-mesh error between two `.lodo` libraries (lane COLLAPSE1, 2026-12-20)
+
+Item 6 (collapse maps) compared every base's full model (a `--library near`
+bake) with its first MNAM slot (a `--library mnam` bake) and re-derived four
+things worth keeping:
+
+* **`notes/autorun1219/fold/lodderr.py` is the reader** (local, untracked): class
+  `Lodo` (v9 header, 32-byte base rows, variant rows where `r[10] != 0` skipped,
+  level-0 cluster triangles) and `deviation(ta, tb, rng, target, cap)` → p50, p99,
+  max, spacing, p99 A→B, p99 B→A. `collapse.py` beside it is the census driver,
+  and `collapse_table.py <csv> [focalPx]` prints the tables.
+* **The sampling floor decides whether the answer is in pixels at all.** At
+  `cap=40000` a mesh against ITSELF read p99 7.6 u, about 1.4 px at 7,168 u. That
+  is the size of the effect being measured. At `cap=100000` it reads 4.82 u
+  (spacing 4.20 u). Print the self and moved-10 u controls first and quote
+  "resolved" (p99 > 2 × spacing) beside every count.
+* **Report both directions.** A projection morph (slide fine vertices onto the
+  coarse surface) removes the fine → coarse half only. Coarse → fine is what it
+  leaves, and on authored tree LOD4 → LOD8 pairs that was about the whole pop.
+* **Filter frame mismatches, don't drop them.** 1,222 of 2,964 bases had a
+  bounding-box centre shift ≥ 5 % of the half-diagonal between the two libraries.
+  Report ALIGNED and ALL side by side.
+* **Trees are `.lodi` `seed != 0`** (`lodl_lodi_bulk.lodi_positions`; its
+  `baseId` is the `.lodo` row index, mapped to formId through the base table).
+  Check it against the model path: 22 of 22 said `Trees`.
+* **Use the focal length item 7 used**, 1,371 px (1080p, 70° horizontal at
+  16:9), so that two records' pixel figures can be compared. A first draft used
+  1,029 px and every number in it had to be rescaled.
+* The full census took 1,974 s for 2,964 bases. Run it in the background and
+  write the CSV as rows land.
