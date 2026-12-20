@@ -2250,10 +2250,11 @@ into this plan.
      (`WW_LODL_AO=0`), far-land boxes brighten 3.21× and 2.99×, while the
      church, sky and sea controls move by 1.002–1.005. The terrain mask-B ring
      means are 148–216 of 255, and (255/148)² = 2.97.
-   * **Why an earlier A/B looked identical.** `WW_LODL_AO_MAX` and
-     `WW_LODL_SKY_MAX` are read only by the GL far-ring draw, which returns
-     early on the native view. An A/B on them measures nothing there. Use the
-     build-time pins `WW_LODL_AO` and `WW_LODL_SKY`.
+   * **Why an earlier A/B looked identical.** Before 873a8528,
+     `WW_LODL_AO_MAX` and `WW_LODL_SKY_MAX` were read only by the GL far-ring
+     draw, which returns early on the native view, so an A/B on them measured
+     nothing there. Since 873a8528 the native cell walk reads them too. The
+     build-time pins `WW_LODL_AO` and `WW_LODL_SKY` work on both builds.
    * **The fix (C++ only, no shader rebuild).** `vkcell_scene.inc` resolves
      the `farVcAo` slot in the twin's loose VS layout (`fo4_default_vs.hlsl`
      already declares and reads it). It writes the slot for every shape (0
@@ -2267,20 +2268,44 @@ into this plan.
      fov 70, 1118x251 pane):
      * Far land: 2.57× and 2.44× brighter than before. Church 1.004, sky
        1.001, sea 1.002.
-     * Shipping against AO off: far land still differs by 1.25× and 1.23×.
-       That is the intended share: sky visibility on the ambient, plus object
-       AO.
-     * The transition: the same lower band drawn as far LOD (near grid off)
-       against loaded cells reads 0.556× before and 1.057× after.
-     * Confound in that last pair: the grid switch also moves the sky by 0.78
-       in both arms. Exposure does not react to content here (A vs R sky
-       1.001 with 34% of the frame changed), so the raw ratios stand. A pinned
-       footprint mask is still owed.
+     * Shipping against AO off: every far box differs by 1.09–1.25×
+       (mountains 1.13, right hills 1.24, far land 1.25 and 1.23, left plain
+       1.09). Before the fix the same boxes differed by 1.59–3.75×. No region
+       stays near 3×, so the fix missed no draw at this camera.
+     * **All of that residual is the terrain's sky visibility on the
+       ambient.** `WW_LODL_SKY_MAX=0` gives the AO-off frame exactly (whole
+       frame N/A 1.0001, identical 0.960).
+     * **Object AO (type 1) is wired but NOT exercised here.**
+       `WW_LODL_AO_MAX=0` sits on the determinism floor (all boxes
+       0.999–1.000), and the AO pin moves nothing beyond the terrain grey.
+       Either the far objects at this camera carry no baked AO, or the
+       native view draws them in another pass. Far-object AO on the native
+       view is unmeasured. `WW_LODL_AO_RED=nopbr` is likewise untested.
+     * **Transition (indicative only).** The same pixels drawn as far LOD
+       (near grid off) and as loaded cells, ratio far/near:
+
+       | box | before (red) | after |
+       |---|---|---|
+       | low left | 0.99 | 1.75 |
+       | low middle | 0.23 | 1.02 |
+       | middle ground | 0.82 | 0.95 |
+       | low right | 0.55 | 1.16 |
+       | whole near band | 0.56 | 1.06 |
+
+       Two confounds. The loaded cells carry trees and buildings that the
+       far ground lacks. The grid switch also moves the sky by ×0.78 in both
+       arms, and it is not established that this is not exposure: A against
+       R shows exposure does not follow content, but that check does not
+       cover the grid switch, and if the 0.78 is exposure every ratio divides
+       by it. Low left overshoots after the fix. Still owed: open-ground
+       boxes straddling the grid edge in one frame.
      * Picture: `notes/autorun1219/shots/lod103_farao_before_after.png`
        (local, not committed).
    * **Not done.** The baker side (`HlodNearAo`, `HlodProxyAo`,
      `HlodAoSelfBake`): no baked near AO exists to match, and the far grey
-     now shades as designed. The far ground pass (`CellFarGround::pass`)
+     now shades as designed. The 873a8528 commit message's "baked AO"
+     claim covers only the terrain grey at this camera (see above). The far
+     ground pass (`CellFarGround::pass`)
      has a `farVcAo` slot in `vkfarground_tables.h` but no setter. That pass
      did not own these pixels: the AO pin moved them, and the cell walk is
      what this fix changed. The 0xC0000005 at exit on every headless shot
