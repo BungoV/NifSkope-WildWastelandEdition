@@ -2234,6 +2234,57 @@ into this plan.
    Match ambient occlusion response across the loaded-cell <-> HLOD boundary so
    distant structures and terrain seams do not brighten or darken abruptly on
    transition.
+
+   **Measured and fixed 2026-12-20 (lane AONEAR1), viewer side: the native view
+   tinted the far field with its own AO.**
+   * **The defect.** GL sends a far LOD shape's baked grey through one rule
+     (`bsshape.cpp` `CellFarInst::vcAoType` → `vcAoUniform` → `farVcAo` in
+     `fo4_default.vert`): the flat far copy's grey (type 1) goes to `wwFarAo`
+     and the shared AO rule (`cell_ao.glsl` `cellAoShared`), and the far
+     ground's mask-sheet B (type 2) goes to `wwFarSkyVis`, the ambient's sky
+     occlusion only. The pure-Vulkan cell walk (`vkcell_scene.inc`, the
+     default view, 0 GL calls) never wrote `farVcAo`, so it stayed type 0. The
+     grey stayed in the vertex colour and multiplied the albedo: squared in
+     linear light, and applied to the sun as well. Near land gets SSAO only,
+     so far land read about 3× darker than near land. With the AO row off
+     (`WW_LODL_AO=0`), far-land boxes brighten 3.21× and 2.99×, while the
+     church, sky and sea controls move by 1.002–1.005. The terrain mask-B ring
+     means are 148–216 of 255, and (255/148)² = 2.97.
+   * **Why an earlier A/B looked identical.** `WW_LODL_AO_MAX` and
+     `WW_LODL_SKY_MAX` are read only by the GL far-ring draw, which returns
+     early on the native view. An A/B on them measures nothing there. Use the
+     build-time pins `WW_LODL_AO` and `WW_LODL_SKY`.
+   * **The fix (C++ only, no shader rebuild).** `vkcell_scene.inc` resolves
+     the `farVcAo` slot in the twin's loose VS layout (`fo4_default_vs.hlsl`
+     already declares and reads it). It writes the slot for every shape (0
+     elsewhere, because the scratch block is reused), with GL's
+     `vcAoType(name)`, GL's two debug maxima and GL's red keys.
+   * **The red key, `WW_LODL_AO_RED=albedo`, restores the look before the
+     fix.** Against the rung build's shipping frame, every box reads N/A
+     1.000–1.001 (identical fractions 0.68–1.00, at the shot's determinism
+     floor). `WW_LODL_AO_RED=nopbr` does the same for PBR far draws only.
+   * **After the fix**, at the same camera (-60200,73500,9500, pitch -6,
+     fov 70, 1118x251 pane):
+     * Far land: 2.57× and 2.44× brighter than before. Church 1.004, sky
+       1.001, sea 1.002.
+     * Shipping against AO off: far land still differs by 1.25× and 1.23×.
+       That is the intended share: sky visibility on the ambient, plus object
+       AO.
+     * The transition: the same lower band drawn as far LOD (near grid off)
+       against loaded cells reads 0.556× before and 1.057× after.
+     * Confound in that last pair: the grid switch also moves the sky by 0.78
+       in both arms. Exposure does not react to content here (A vs R sky
+       1.001 with 34% of the frame changed), so the raw ratios stand. A pinned
+       footprint mask is still owed.
+     * Picture: `notes/autorun1219/shots/lod103_farao_before_after.png`
+       (local, not committed).
+   * **Not done.** The baker side (`HlodNearAo`, `HlodProxyAo`,
+     `HlodAoSelfBake`): no baked near AO exists to match, and the far grey
+     now shades as designed. The far ground pass (`CellFarGround::pass`)
+     has a `farVcAo` slot in `vkfarground_tables.h` but no setter. That pass
+     did not own these pixels: the AO pin moved them, and the cell walk is
+     what this fix changed. The 0xC0000005 at exit on every headless shot
+     predates this change.
 4. **Error-measured switch distances & silhouette-preserving proxy fallbacks
    (`HlodErrorMeasurer`, `HlodLadderBuilder`, `ProxySilhouette`):**
    Drive LOD switch distances from measured screen-space geometric/visual error

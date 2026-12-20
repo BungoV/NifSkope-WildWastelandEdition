@@ -48,6 +48,7 @@ int wwLandSplatDbg();	// src/gl/renderer.cpp (Wave 282G: the blended-ground edge
 #include "features/post/gametaa.h"
 #include "features/far-ground/cellfarground.h"
 #include "features/far-lod/cellfarlod.h"
+#include "features/far-lod/cellfarinst.h"	// item 3 (LOD plan 10.1): CellFarInst::vcAoType, GL's farVcAo for a far shape
 #include "features/far-lod/lodpreview.h"
 #include "features/shared/cellpasstime.h"
 #include "io/material.h"
@@ -202,6 +203,7 @@ struct CellVsOff
 	CellLooseSlot farSwayTime;
 	CellLooseSlot farSwayBlock;
 	CellLooseSlot lodTreeAnim;
+	CellLooseSlot farVcAo;
 };
 
 struct CellPsOff
@@ -471,6 +473,7 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.vs.farSwayTime = vsS( "farSwayTime" );
 		lay.vs.farSwayBlock = vsS( "farSwayBlock" );
 		lay.vs.lodTreeAnim = vsS( "lodTreeAnim" );
+		lay.vs.farVcAo = vsS( "farVcAo" );
 
 		lay.ps.fxDistScale = psS( "fxDistScale" );
 		lay.ps.cellRow = psS( "cellRow" );
@@ -1647,6 +1650,27 @@ void emitCellShapeFast( Scene * scene, const CellFrameCache::ShapeItem & item,
 
 	putVec4( vsBuf, V.vertexColorOverride, mat.vco[0], mat.vco[1], mat.vco[2], mat.vco[3] );
 	putVec4( psBuf, P.vertexColorOverride, mat.vco[0], mat.vco[1], mat.vco[2], mat.vco[3] );
+	/* item 3 (LOD plan 10.1, near/far AO, 2026-12-20): a far LOD shape's baked grey goes where GL's run sends it
+	 * (bsshape.cpp CellFarInst::vcAoType -> cellfarinst.cpp vcAoUniform -> fo4_default_vs farVcAo): the flat far copy's
+	 * grey (type 1) to the one AO rule (wwFarAo, cell_ao.glsl cellAoShared), the far ground's mask-sheet B (type 2) to
+	 * the ambient's sky occlusion (wwFarSkyVis). This walk never wrote farVcAo, so it stayed 0 and the grey tinted the
+	 * albedo: squared in linear light and on the sun as well -- far land 3.0-3.2x darker than with the AO row off,
+	 * where GL darkens the ambient alone. Written for every shape (0 elsewhere: the scratch block is reused).
+	 * Red WW_LODL_AO_RED=albedo: w 1, the grey stays in the vertex colour (the look before this); =nopbr on PBR. */
+	{
+		auto key01 = []( const char * name ) {
+			bool ok = false;
+			const float v = wwEnvStr( name ).trimmed().toFloat( &ok );
+			return ok ? std::clamp( v, 0.0f, 1.0f ) : 1.0f;
+		};
+		WW_SWITCH_STATIC( float, vcAoMax, key01( "WW_LODL_AO_MAX" ) );
+		WW_SWITCH_STATIC( float, vcSkyMax, key01( "WW_LODL_SKY_MAX" ) );
+		WW_SWITCH_STATIC( QByteArray, vcRed, wwEnv( "WW_LODL_AO_RED" ).trimmed() );
+		int vcType = V.farVcAo.valid() ? CellFarInst::vcAoType( sh->getName() ) : 0;
+		if ( vcType && mat.matKind == 1u && vcRed == "nopbr" )
+			vcType = 0;
+		putVec4( vsBuf, V.farVcAo, vcAoMax, vcSkyMax, float( vcType ), vcRed == "albedo" ? 1.0f : 0.0f );
+	}
 	putInt( psBuf, P.alphaFlags, ast.alphaFlags );
 	putFloat( psBuf, P.alphaThreshold, ast.alphaThreshold );
 	putBool( psBuf, P.doubleSided, ast.twoSided );
