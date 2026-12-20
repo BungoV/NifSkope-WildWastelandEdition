@@ -60,7 +60,7 @@ struct LodOccluderConfig {
 };
 
 bool lodOccluderIsEligibleRef( const LodOccluderRefInput & input );
-bool lodOccluderIsEligibleModelPath( const QString & modelPath );
+bool lodOccluderIsEligibleModelPath( const QString & modelPath, bool allowLodPath = false );
 bool lodOccluderIsEligibleOpaqueMaterial( bool alphaTested, bool transmissive );
 
 //! Build one cell's conservative occluder mesh from world-space triangle corners (9 floats per triangle).
@@ -71,5 +71,9 @@ LodOccluderMesh lodOccluderBuildMesh( const std::vector<float> & triCornersXyz,
 bool lodOccluderWrite( const QString & path, const std::vector<LodOccluderCellEntry> & cells, QString * errorOut = nullptr );
 bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & cellsOut, QString * errorOut = nullptr );
 
-//! Self-test gate (invoked via WW_OCCLUDER_TEST=1). Returns 0 on PASS, 1 on FAIL.
+//! Bake per-cell conservative occluders directly from an existing `.lodo` + `.lodi` native bake.
+bool lodOccluderBakeFromFiles( const QString & lodoPath, const QString & lodiPath, const QString & outPath,
+	const LodOccluderConfig & cfg = LodOccluderConfig(), QString * summaryOut = nullptr, QString * errorOut = nullptr );
+
+//! Self-test gate (invoked via occluder-selftest). Returns 0 on PASS, 1 on FAIL.
 int lodOccluderRunSelfTest( QString & logOut );

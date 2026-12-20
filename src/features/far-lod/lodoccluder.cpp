@@ -1,4 +1,6 @@
 #include "lodoccluder.h"
+#include "lodofile.h"
+#include "lodifile.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -102,7 +104,7 @@ inline float getFloatLE( const uchar * p )
 
 } // namespace
 
-bool lodOccluderIsEligibleModelPath( const QString & modelPath )
+bool lodOccluderIsEligibleModelPath( const QString & modelPath, bool allowLodPath )
 {
 	const QString trimmed = modelPath.trimmed();
 	if ( trimmed.isEmpty() )
@@ -114,6 +116,8 @@ bool lodOccluderIsEligibleModelPath( const QString & modelPath )
 	norm.prepend( QLatin1Char( '/' ) );
 	norm = norm.toLower();
 	for ( const char * tok : kExcludedModelTokens ) {
+		if ( allowLodPath && ( std::strcmp( tok, "_lod" ) == 0 || std::strcmp( tok, "/lod/" ) == 0 || std::strcmp( tok, "/lodsettings/" ) == 0 ) )
+			continue;
 		if ( norm.contains( QLatin1StringView( tok ) ) )
 			return false;
 	}
@@ -401,6 +405,165 @@ bool lodOccluderRead( const QString & path, std::vector<LodOccluderCellEntry> & 
 		e.mesh.indices.resize( ni );
 		for ( quint32 i = 0; i < ni; i++ )
 			e.mesh.indices[i] = getLE<quint16>( idxBase + qsizetype( firstIdx + i ) * 2 );
+	}
+	return true;
+}
+
+bool lodOccluderBakeFromFiles( const QString & lodoPath, const QString & lodiPath, const QString & outPath,
+	const LodOccluderConfig & cfg, QString * summaryOut, QString * errorOut )
+{
+	LodoHeader oh;
+	LodoLibrary lib;
+	QString err;
+	if ( !lodoRead( lodoPath, &oh, &lib, false, &err ) ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "lodoRead failed: %1" ).arg( err );
+		return false;
+	}
+	LodiHeader ih;
+	LodiTable table;
+	if ( !lodiRead( lodiPath, &ih, &table, false, &err ) ) {
+		if ( errorOut ) *errorOut = QStringLiteral( "lodiRead failed: %1" ).arg( err );
+		return false;
+	}
+
+	// Precompute per-mesh eligibility and decoded level-0 opaque triangle list
+	const size_t nMeshes = lib.meshes.size();
+	std::vector<std::vector<float>> meshTris( nMeshes );
+	std::vector<bool> meshEligible( nMeshes, false );
+	for ( size_t mi = 0; mi < nMeshes; mi++ ) {
+		const LodoMesh & m = lib.meshes[mi];
+		QString modelPath;
+		if ( m.modelStringOffset < lib.strings.size() )
+			modelPath = QString::fromUtf8( lib.strings.constData() + m.modelStringOffset );
+		if ( !modelPath.isEmpty() && !lodOccluderIsEligibleModelPath( modelPath, true ) )
+			continue;
+		const quint32 cCount = m.clusterCountL0 > 0 ? m.clusterCountL0 : m.clusterCount;
+		auto & tris = meshTris[mi];
+		for ( quint32 c = 0; c < cCount && ( m.clusterFirst + c ) < lib.clusters.size(); c++ ) {
+			const LodoCluster & cl = lib.clusters[m.clusterFirst + c];
+			if ( cl.materialId < lib.materials.size() ) {
+				const LodoMaterial & mat = lib.materials[cl.materialId];
+				if ( mat.alphaThreshold != 0 || ( mat.flags & LODO_MAT_TREE ) )
+					continue;
+			}
+			const quint32 idxBase = ( m.clusterFirst + c ) * quint32( LODO_CLUSTER_MAX_TRIS ) * 3u;
+			for ( quint32 t = 0; t < cl.triangleCount; t++ ) {
+				if ( idxBase + t * 3u + 2u >= lib.localIndices.size() )
+					break;
+				for ( int k = 0; k < 3; k++ ) {
+					const quint32 vi = cl.vertexBase + lib.localIndices[idxBase + t * 3u + k];
+					if ( vi >= lib.vertices.size() )
+						continue;
+					const LodoVertex & lv = lib.vertices[vi];
+					tris.push_back( m.aabbMin[0] + ( float( lv.pos[0] ) / 65535.0f ) * m.aabbExtent[0] );
+					tris.push_back( m.aabbMin[1] + ( float( lv.pos[1] ) / 65535.0f ) * m.aabbExtent[1] );
+					tris.push_back( m.aabbMin[2] + ( float( lv.pos[2] ) / 65535.0f ) * m.aabbExtent[2] );
+				}
+			}
+		}
+		if ( tris.size() >= 9 )
+			meshEligible[mi] = true;
+	}
+
+	const int cols = int( ih.chunkEast ) - int( ih.chunkWest ) + 1;
+	const int rows = int( ih.chunkNorth ) - int( ih.chunkSouth ) + 1;
+	struct CellKey {
+		qint16 x, y;
+		bool operator==( const CellKey & o ) const { return x == o.x && y == o.y; }
+	};
+	struct CellKeyHash {
+		size_t operator()( const CellKey & k ) const noexcept
+		{
+			return size_t( ( quint32( quint16( k.x ) ) << 16 ) | quint32( quint16( k.y ) ) );
+		}
+	};
+	std::unordered_map<CellKey, std::vector<float>, CellKeyHash> cellTris;
+	quint64 instVisited = 0, instEligible = 0;
+
+	for ( int r = 0; r < rows; r++ ) {
+		const int cy = int( ih.chunkNorth ) - r;
+		for ( int c = 0; c < cols; c++ ) {
+			const int cx = int( ih.chunkWest ) + c;
+			const size_t ci = size_t( r ) * size_t( cols ) + size_t( c );
+			if ( ci >= table.chunks.size() )
+				continue;
+			const LodiChunk & ch = table.chunks[ci];
+			if ( ch.instanceCount == 0 )
+				continue;
+			const float chunkOriginX = float( cx ) * LODI_CHUNK_UNITS;
+			const float chunkOriginY = float( cy ) * LODI_CHUNK_UNITS;
+			for ( quint32 i = 0; i < ch.instanceCount; i++ ) {
+				const quint32 ii = ch.instanceFirst + i;
+				if ( ii >= table.instances.size() )
+					break;
+				instVisited++;
+				const LodiInstance & inst = table.instances[ii];
+				if ( inst.seed != 0 || inst.baseId >= lib.bases.size() )
+					continue;
+				const LodoBase & base = lib.bases[inst.baseId];
+				if ( base.flags & LODO_BASE_TREE )
+					continue;
+				const float scale = lodiScaleValue( inst.scale, inst.flags );
+				if ( base.boundRadius * scale < LodOccluderConfig::kMinBoundsRadiusFo4 )
+					continue;
+				quint16 mid = LODO_NO_MESH;
+				for ( int s = 0; s < 3 && mid == LODO_NO_MESH; s++ )
+					if ( base.rep[s] != LODO_NO_MESH )
+						mid = base.rep[s];
+				if ( mid == LODO_NO_MESH || mid >= nMeshes || !meshEligible[mid] )
+					continue;
+				instEligible++;
+
+				const float wx = chunkOriginX + ( float( inst.pos[0] ) / 65535.0f ) * LODI_CHUNK_UNITS;
+				const float wy = chunkOriginY + ( float( inst.pos[1] ) / 65535.0f ) * LODI_CHUNK_UNITS;
+				const float wz = ch.zMin + ( float( inst.pos[2] ) / 65535.0f ) * ch.zExtent;
+				float q[4], rot[9];
+				lodiUnpackRotation( inst.rot, q, rot );
+
+				const qint16 cellX = qint16( std::floor( wx / 4096.0f ) );
+				const qint16 cellY = qint16( std::floor( wy / 4096.0f ) );
+				auto & dst = cellTris[{ cellX, cellY }];
+				const auto & src = meshTris[mid];
+				const size_t baseOff = dst.size();
+				dst.resize( baseOff + src.size() );
+				for ( size_t p = 0; p + 2 < src.size(); p += 3 ) {
+					const float lx = src[p + 0] * scale;
+					const float ly = src[p + 1] * scale;
+					const float lz = src[p + 2] * scale;
+					dst[baseOff + p + 0] = rot[0] * lx + rot[1] * ly + rot[2] * lz + wx;
+					dst[baseOff + p + 1] = rot[3] * lx + rot[4] * ly + rot[5] * lz + wy;
+					dst[baseOff + p + 2] = rot[6] * lx + rot[7] * ly + rot[8] * lz + wz;
+				}
+			}
+		}
+	}
+
+	std::vector<LodOccluderCellEntry> cells;
+	cells.reserve( cellTris.size() );
+	quint64 totalTris = 0, totalVerts = 0;
+	for ( auto & kv : cellTris ) {
+		LodOccluderMesh built = lodOccluderBuildMesh( kv.second, cfg );
+		if ( built.empty() )
+			continue;
+		totalTris += quint64( built.triangleCount() );
+		totalVerts += quint64( built.vertexCount() );
+		LodOccluderCellEntry e;
+		e.cellX = kv.first.x;
+		e.cellY = kv.first.y;
+		e.mesh = std::move( built );
+		cells.push_back( std::move( e ) );
+	}
+	std::sort( cells.begin(), cells.end(), []( const LodOccluderCellEntry & a, const LodOccluderCellEntry & b ) {
+		return a.cellY != b.cellY ? a.cellY < b.cellY : a.cellX < b.cellX;
+	} );
+
+	if ( !lodOccluderWrite( outPath, cells, errorOut ) )
+		return false;
+
+	if ( summaryOut ) {
+		*summaryOut = QStringLiteral( "lodocc: cells=%1 tris=%2 verts=%3 inst=%4/%5 out=%6" )
+			.arg( cells.size() ).arg( totalTris ).arg( totalVerts )
+			.arg( instEligible ).arg( instVisited ).arg( outPath );
 	}
 	return true;
 }

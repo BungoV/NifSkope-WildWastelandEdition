@@ -1,0 +1,167 @@
+// Native Vulkan 4-Stage GPU Cluster Culling + In-Compute Index Compaction (FO4CS LOD Plan §10.2 #1 & #3).
+// Stage 0: 64 KiB page-pool residency check (holds coarser parent cut if child page is Pending/Unresident)
+// Stage 1: Continuous DAG screen-space error cut (self_px <= threshold_px && parent_px > threshold_px)
+// Stage 2: 6-plane frustum sphere cull
+// Stage 3: Normal-cone backface cluster cull
+// Stage 4: Reverse-Z 4-tap Hi-Z mip occlusion cull
+// Stage 5: Atomic index compaction (16-bit index pairs as 32-bit words) into a single VkDrawIndexedIndirectCommand.
+
+struct ClusterNode {
+	float4 sphere;          // xyz = local center, w = radius
+	float4 parentSphere;    // xyz = parent local center, w = parent radius
+	float4 cone;            // xyz = normal cone axis, w = sin(cutoff) (>= 1.0 disables backface cull)
+	float4 errorAndDraw;    // x = selfErr, y = parentErr, z = asfloat(firstIndex), w = asfloat(indexCount)
+	uint4  pageAndFlags;    // x = selfPageId, y = childPageId (0xFFFFFFFF = leaf), z = flags, w = reserved
+};
+
+struct TilePush {
+	float4 tileOriginAndCount; // xyz = world tile origin, w = asfloat(clusterCount)
+	uint4  surfaceInfo;        // x = cmdBaseWord (offset of indexCount in cmdBuf), y = isIndex16 (1=u16, 0=u32), z = usePagePool, w = reserved
+};
+
+struct FrameCullParams {
+	float4   camPosAndProj;     // xyz = camera world pos, w = projectionScale (focalPx)
+	float4   thresholdAndFlags; // x = thresholdPx, y = reserved, z = backfaceCull (>0.5), w = frustumCull (>0.5)
+	float4   planes[6];         // frustum planes (xyz = inward normal, w = d)
+	float4x4 prevViewProj;      // previous-frame view-projection (or frame-0 occluder view-proj)
+	float4   hizParams;         // xy = hiz base resolution, z = maxMip, w = enabled (>0.5)
+};
+
+[[vk::push_constant]] ConstantBuffer<TilePush> pc;
+[[vk::binding(0, 0)]] ConstantBuffer<FrameCullParams> frame;
+[[vk::binding(1, 0)]] StructuredBuffer<ClusterNode> clusters;
+[[vk::binding(2, 0)]] StructuredBuffer<uint> srcIdx;
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint> dstIdx;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> cmdBuf;
+[[vk::binding(5, 0)]] Texture2D<float> hizPyramid;
+[[vk::binding(6, 0)]] SamplerState hizSampler;
+[[vk::binding(7, 0)]] StructuredBuffer<uint> pageStateTable;
+
+float projectedErrorPx(float worldErr, float4 sphere, float3 cam, float projScale)
+{
+	if (worldErr <= 0.0f || projScale <= 0.0f) return 0.0f;
+	if (worldErr >= 3.0e38f) return 3.4e38f;
+	float d = max(length(sphere.xyz - cam) - max(sphere.w, 0.0f), 1e-4f);
+	return worldErr * projScale / d;
+}
+
+bool frustumVisible(float4 sphere)
+{
+	[unroll]
+	for (int i = 0; i < 6; i++) {
+		if (dot(frame.planes[i].xyz, sphere.xyz) + frame.planes[i].w < -sphere.w)
+			return false;
+	}
+	return true;
+}
+
+bool hizOccluded(float4 sphere, float3 cam)
+{
+	if (frame.hizParams.w < 0.5f) return false;
+	float dist = length(sphere.xyz - cam);
+	if (dist <= sphere.w + 2.0f) return false;
+
+	float3 bmin = sphere.xyz - sphere.w;
+	float3 bmax = sphere.xyz + sphere.w;
+	float2 uvMin = float2(1e30f, 1e30f);
+	float2 uvMax = float2(-1e30f, -1e30f);
+	float sphereNearZ = 0.0f;
+
+	[unroll]
+	for (int i = 0; i < 8; i++) {
+		float3 c = float3(
+			(i & 1) != 0 ? bmax.x : bmin.x,
+			(i & 2) != 0 ? bmax.y : bmin.y,
+			(i & 4) != 0 ? bmax.z : bmin.z);
+		float4 clip = mul(frame.prevViewProj, float4(c, 1.0f));
+		if (clip.w <= 1e-4f) return false;
+		float2 uv = (clip.xy / clip.w) * 0.5f + 0.5f;
+		uvMin = min(uvMin, uv);
+		uvMax = max(uvMax, uv);
+		sphereNearZ = max(sphereNearZ, clip.z / clip.w);
+	}
+
+	if (uvMax.x < 0.0f || uvMin.x > 1.0f || uvMax.y < 0.0f || uvMin.y > 1.0f) return false;
+	uvMin = saturate(uvMin);
+	uvMax = saturate(uvMax);
+
+	float2 spanPx = (uvMax - uvMin) * frame.hizParams.xy;
+	float maxSpan = max(spanPx.x, spanPx.y);
+	float mip = clamp(ceil(log2(max(maxSpan, 1.0f))), 0.0f, frame.hizParams.z);
+
+	float d0 = hizPyramid.SampleLevel(hizSampler, float2(uvMin.x, uvMin.y), mip);
+	float d1 = hizPyramid.SampleLevel(hizSampler, float2(uvMax.x, uvMin.y), mip);
+	float d2 = hizPyramid.SampleLevel(hizSampler, float2(uvMin.x, uvMax.y), mip);
+	float d3 = hizPyramid.SampleLevel(hizSampler, float2(uvMax.x, uvMax.y), mip);
+	float occluderFarthest = min(min(d0, d1), min(d2, d3));
+	return sphereNearZ < occluderFarthest;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID)
+{
+	uint idx = dtid.x;
+	uint clusterCount = asuint(pc.tileOriginAndCount.w);
+	if (idx >= clusterCount) return;
+
+	ClusterNode n = clusters[idx];
+
+	// Stage 0: 64 KiB page-pool residency check + graceful parent-cut fallback
+	bool holdAsFallback = false;
+	if (pc.surfaceInfo.z != 0u) {
+		uint selfState = pageStateTable[n.pageAndFlags.x];
+		if (selfState != 1u) return; // Unresident or Pending -> parent will draw instead
+		if (n.pageAndFlags.y != 0xFFFFFFFFu) {
+			uint childState = pageStateTable[n.pageAndFlags.y];
+			if (childState != 1u) holdAsFallback = true;
+		}
+	}
+
+	float3 origin = pc.tileOriginAndCount.xyz;
+	float4 worldSphere = float4(n.sphere.xyz + origin, n.sphere.w);
+	float4 worldParent = float4(n.parentSphere.xyz + origin, n.parentSphere.w);
+
+	float3 cam = frame.camPosAndProj.xyz;
+	float projScale = frame.camPosAndProj.w;
+	float thresholdPx = frame.thresholdAndFlags.x;
+	bool backfaceCull = frame.thresholdAndFlags.z > 0.5f;
+	bool frustumCull = frame.thresholdAndFlags.w > 0.5f;
+
+	// Stage 1: Continuous DAG error cut
+	float selfPx = projectedErrorPx(n.errorAndDraw.x, worldSphere, cam, projScale);
+	float parentPx = projectedErrorPx(n.errorAndDraw.y, worldParent, cam, projScale);
+	bool passesCut = (selfPx <= thresholdPx && parentPx > thresholdPx) || (holdAsFallback && parentPx > thresholdPx);
+	if (!passesCut) return;
+
+	// Stage 2: 6-plane frustum sphere cull
+	if (frustumCull && !frustumVisible(worldSphere)) return;
+
+	// Stage 3: Normal-cone backface cluster cull
+	if (backfaceCull && n.cone.w < 1.0f) {
+		float3 toCluster = worldSphere.xyz - cam;
+		float len = length(toCluster);
+		if (len > 1e-4f && dot(toCluster, n.cone.xyz) >= n.cone.w * len + max(worldSphere.w, 0.0f))
+			return;
+	}
+
+	// Stage 4: Reverse-Z 4-tap Hi-Z occlusion cull
+	if (hizOccluded(worldSphere, cam)) return;
+
+	// Stage 5: In-compute index compaction into indirect command buffer
+	uint firstIndex = asuint(n.errorAndDraw.z);
+	uint indexCount = asuint(n.errorAndDraw.w);
+	uint cmdBase = pc.surfaceInfo.x;
+	uint dstFirst = 0u;
+	InterlockedAdd(cmdBuf[cmdBase], indexCount, dstFirst);
+
+	if (pc.surfaceInfo.y != 0u) {
+		uint srcW = firstIndex >> 1u;
+		uint dstW = dstFirst >> 1u;
+		uint wCnt = indexCount >> 1u;
+		for (uint i = 0u; i < wCnt; i++)
+			dstIdx[dstW + i] = srcIdx[srcW + i];
+	} else {
+		for (uint i = 0u; i < indexCount; i++)
+			dstIdx[dstFirst + i] = srcIdx[firstIndex + i];
+	}
+}

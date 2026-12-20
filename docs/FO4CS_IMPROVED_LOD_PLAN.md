@@ -2868,6 +2868,17 @@ into this plan.
   seeding, O(N) dual-hull far-shadow sweep, incremental workshop dirty-tile
   patching, and far-field DXR TLAS/BLAS ingestion.
 
+**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-283D):**
+* **Shipped & verified (`lodplan-selftest` 40/40 PASS):**
+  * v7 `.pbrm` canonical routing in `wwPbrmCardSources` (`src/io/pbrmfile.cpp`, `src/nifskope_ui.cpp`) — fixes the 3 tree card PBRM retarget refusals (`MapleAtlas02`, `TreeSMarsh`, `BlastedForestBurnt`).
+  * §10.1 #5 seam-preserving ladder weld split (`src/features/far-lod/lodofile.cpp`).
+  * §10.1 #4 calibrated AABB half-diagonal + measured symmetric p99 `LodoBaseError` (`src/nativeemit.cpp`).
+  * §10.1 #8 outer horizon ring fill + skirt generator (`src/features/far-lod/lodhorizon.h/.cpp`, `horizon-selftest` PASS).
+  * §10.2 #1 native Vulkan 1.2 4-stage compute cluster culling + Reverse-Z Hi-Z downsample shaders (`res/shaders/hlsl/far-lod/hlod_cluster_cull_cs.hlsl`, `hlod_hiz_downsample_cs.hlsl` -> `src/features/vkframe/*.spv.h`, DXC SPIR-V verified).
+  * §10.2 #3 bounded 64 KiB LRU page-pool manager (`src/features/far-lod/lodpagepool.h/.cpp`, `pagepool-selftest` PASS).
+  * §10.2 #4 conservative exterior occluder baker + `.lodocc` v1 container (`src/features/far-lod/lodoccluder.h/.cpp`, `occluder-selftest` PASS; real Commonwealth `occluder-bake` on `Fo4CS_Bakes`: **2,581 cells, 1,623,816 tris, 1,034,156 verts, 22.3 MB in 2.06 s**).
+  * §10.2 #5 O(N) dual-hull analytic far-shadow sweep with Earth curvature (`src/features/far-lod/lodfarsweep.h/.cpp`, `farsweep-selftest` PASS).
+
 **Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`
 (`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`, `opencw/Build/FarShadowBuild/`,
 `opencw/OpenCw.World/{Hlod,VGeo,Visibility,Terrain,FarShadow}/`) against

@@ -54,6 +54,11 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include "features/far-lod/lodinative.h"	// lane FAR3: farobjcensus
 #include "features/far-lod/lodofile.h"
 #include "features/far-lod/lodoccluder.h"
+#include "features/far-lod/lodhorizon.h"
+#include "features/far-lod/lodpagepool.h"
+#include "features/far-lod/lodfarsweep.h"
+#include "features/vkframe/hlod_hiz_downsample_cs.spv.h"
+#include "features/vkframe/hlod_cluster_cull_cs.spv.h"
 #include "features/far-lod/lodpbake.h"
 #include "features/far-lod/lodpplace.h"
 #include "features/far-lod/lodbfile.h"
@@ -9799,6 +9804,66 @@ int nifskopeCliMain( const QStringList & args )
 		out() << log;
 		out().flush();
 		return rc;
+	}
+	if ( cmd == QLatin1String( "horizon-selftest" ) ) {
+		QString log;
+		const int rc = lodHorizonRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "pagepool-selftest" ) ) {
+		QString log;
+		const int rc = lodPagePoolRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "farsweep-selftest" ) ) {
+		QString log;
+		const int rc = lodFarSweepRunSelfTest( log );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "lodplan-selftest" ) ) {
+		QString log;
+		int rc = 0;
+		rc |= lodOccluderRunSelfTest( log );
+		rc |= lodHorizonRunSelfTest( log );
+		rc |= lodPagePoolRunSelfTest( log );
+		rc |= lodFarSweepRunSelfTest( log );
+		const bool spvOk = ( hlod_hiz_downsample_cs_spv[0] == 0x07230203u )
+			&& ( hlod_cluster_cull_cs_spv[0] == 0x07230203u );
+		log += spvOk ? QLatin1String( "OK: Vulkan 1.2 cluster-cull & Hi-Z SPIR-V headers valid\n" )
+			: QLatin1String( "FAIL: SPIR-V header magic invalid\n" );
+		if ( !spvOk ) rc |= 1;
+		log += ( rc == 0 ) ? QLatin1String( "PASS lodplan-selftest\n" ) : QLatin1String( "FAIL lodplan-selftest\n" );
+		out() << log;
+		out().flush();
+		return rc;
+	}
+	if ( cmd == QLatin1String( "occluder-bake" ) ) {
+		// Usage: -no-gui occluder-bake <world.lodo> <world.lodi> <out.lodocc>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ ) {
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) )
+				posArgs << a[i];
+		}
+		if ( posArgs.size() < 3 ) {
+			err() << "usage: occluder-bake <world.lodo> <world.lodi> <out.lodocc>" << Qt::endl;
+			err().flush();
+			return 2;
+		}
+		QString summary, bErr;
+		if ( !lodOccluderBakeFromFiles( posArgs[0], posArgs[1], posArgs[2], LodOccluderConfig(), &summary, &bErr ) ) {
+			err() << "occluder-bake failed: " << bErr << Qt::endl;
+			err().flush();
+			return 1;
+		}
+		out() << summary << Qt::endl;
+		out().flush();
+		return 0;
 	}
 
 	if ( cmd == QLatin1String( "spells" ) ) {
