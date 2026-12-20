@@ -85,6 +85,17 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	bool usePagePool,
 	BatchCullResult & out );
 
+//! Wave 293 (Milestone 3): Upload a frame-0 `.lodocc` Reverse-Z depth buffer (default 256x128)
+//! into the persistent GPU Hi-Z image and dispatch `hlod_hiz_downsample_cs` across all mip levels
+//! so `cullClusterBatchGpu` performs live GPU Reverse-Z Hi-Z occlusion culling.
+bool uploadAndBuildHiZGpu( const float * revZDepthMip0, std::uint32_t w, std::uint32_t h,
+	double * gpuMsOut = nullptr, std::string * errOut = nullptr );
+
+//! Conservative Reverse-Z (near=1, far=0) software pre-rasterizer for `.lodocc` occluder triangles
+//! used on frame-0 / camera cuts to seed `uploadAndBuildHiZGpu` with zero false-occlusion flicker.
+void rasterizeOccluderDepthRevZ( const float * triVertsXyz, std::size_t triCount,
+	const float viewProj[16], float * outRevZDepth, std::uint32_t w, std::uint32_t h );
+
 //! Release the cached persistent Vulkan 1.2 compute session (optional; auto-cleaned at process exit).
 void shutdownPersistentSession();
 

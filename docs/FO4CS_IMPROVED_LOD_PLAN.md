@@ -2868,8 +2868,8 @@ into this plan.
   seeding, O(N) dual-hull far-shadow sweep, incremental workshop dirty-tile
   patching, and far-field DXR TLAS/BLAS ingestion.
 
-**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-292):**
-* **Shipped & verified (`lodplan-selftest` 94/94 PASS including live RTX 5070 Ti Vulkan GPU execution):**
+**Implementation status (FusionSkope side, 2026-12-20, Waves 283A-293):**
+* **Shipped & verified (`lodplan-selftest` 96/96 PASS including live RTX 5070 Ti Vulkan GPU Hi-Z + cull execution):**
   * v7 `.pbrm` canonical routing in `wwPbrmCardSources` (`src/io/pbrmfile.cpp`, `src/nifskope_ui.cpp`) — fixes the 3 tree card PBRM retarget refusals (`MapleAtlas02`, `TreeSMarsh`, `BlastedForestBurnt`).
   * §10.1 #2/#6/#7 FusionSkope LOD polish modules + `.lodgeo` v1 sidecar + `.lldc` content-addressed ladder cache wired directly into `lodoAppendMesh`/`lodoStageMesh` (`src/features/far-lod/lodpolish.h/.cpp`, `src/features/far-lod/lodladdercache.h/.cpp`, `src/features/far-lod/lodofile.cpp`, `polish-selftest` & `laddercache-selftest` PASS; `geomorph-bake` verified on real 327,744-vert Commonwealth `.lodo` -> 5.24 MB `.lodgeo` in 44 ms; `LodgenGeomorphCheck` UI checkbox + concurrent `.lodl` + `.HeightMap.dds` bake overlap in `lodgenmanager.cpp`).
   * §10.1 #5 seam-preserving ladder weld split (`src/features/far-lod/lodofile.cpp`) — **measured on real Sanctuary `--library near --native-ladder` (`foldcensus.py`, 6,641,066 L0 tris):** L1 folds **229.48 -> 79.76 / 1000 (-65.2%)**, L1 flips **58.46 -> 9.39 / 1000 (-83.9%)**; L2 folds **251.79 -> 121.94 (-51.6%)**, L2 flips **71.81 -> 23.18 (-67.7%)**; L3 folds **244.31 -> 135.90 (-44.4%)**, L3 flips **89.33 -> 39.67 (-55.6%)**; L0 unchanged (5.17 / 0.53).
@@ -2891,6 +2891,9 @@ into this plan.
     * **#3 (`src/features/far-lod/lodcdlod.h/.cpp`, `.loderr` v1):** Adaptive CDLOD terrain geometric error quadtree (`terrain-error-bake`). **Real Commonwealth `.lodl` (515 ms):** `128x128` quadtree (`8` levels, `21,845` nodes, `341.4 KB`), `8,347/16,384` flat leaves, adaptive cut **`7,492/16,384` patches (`-54.3%` terrain triangles)**.
     * **#4 (`src/features/far-lod/lodmiptail.h/.cpp`, `.lodmt` v1):** Always-resident `<=64x64` DDS/Texture2DArray mip-tail pack with FNV-1a lookup (`miptail-pack`). **Real Commonwealth (12.7 s):** `120` DDS files (`0` skipped), **`989.58 MB -> 85.57 MB` (`11.6x` smaller)**.
     * **#5 (`src/features/far-lod/lodenvprobe.h/.cpp`, `.lodprb` v1):** Coarse worldspace `32x32` RGBA16F `6`-mip octahedral reflection probe grid (`RGB` = terrain/skyline radiance, `A` = sky hit mask for live weather compositing, serving far water/rain puddles, SSR/DXR miss fallback, rough specular IBL, and regional bounce GI). **Real Commonwealth (224 ms):** `24x24` (`576` probes, `6.00 MB`), `270,166` sky / `311,663` terrain / `7,995` skyline silhouette hits.
+  * **Wave 293 (One-Click LOD UI Wiring & Live GPU Reverse-Z Hi-Z + `.lodocc` Pre-Seed + LRU Streaming Stress Gate):**
+    * `src/features/far-lod/lodgenmanager.cpp` — wired `.lodml`/`.lodem`, `.loderr`, `.lodprb`, and `.lodmt` checkboxes directly into **Recommended** / **Ultra** presets, `Pre-Flight Check`, and the **Generate** post-bake pipeline so one click emits the full modern Fusion Shaders LOD stack.
+    * `src/features/vkframe/vkhlodcull.h/.cpp` — upgraded persistent `DEVICE_LOCAL` Vulkan 1.2 session with a live `256x128` `8`-mip `R32_SFLOAT` Reverse-Z Hi-Z pyramid (`uploadAndBuildHiZGpu` dispatching `hlod_hiz_downsample_cs` + `rasterizeOccluderDepthRevZ` conservative `.lodocc` frame-0 pre-seed). Verified live GPU Reverse-Z Hi-Z occlusion culling in `vkHlodCullGpuSelfTest` (**96/96 PASS**) and `vkhlod-stress` across 5 real Commonwealth landmark jumps (`resident=64/64` bounded VRAM, **`avgHiZ=0.178 ms`**, **`avgCull=0.184 ms`** on RTX 5070 Ti).
 
 **Provenance.** Rulings of 2026-12-20 auditing `G-A-R-D-E-N/Garden-Engine`
 (`opencw/Build/HlodBuild/`, `opencw/Build/WaterBuild/`, `opencw/Build/FarShadowBuild/`,

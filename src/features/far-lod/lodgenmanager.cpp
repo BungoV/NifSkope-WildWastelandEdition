@@ -15,6 +15,11 @@ BSD License - see nifskope.h
 #include "nativeemit.h"
 #include "features/far-lod/lodmfile.h"
 #include "features/far-lod/lodoccluder.h"
+#include "features/far-lod/lodmeshlet.h"
+#include "features/far-lod/lodcdlod.h"
+#include "features/far-lod/lodmiptail.h"
+#include "features/far-lod/lodenvprobe.h"
+#include "features/far-lod/lodifile.h"
 #include "features/far-lod/lodpolish.h"
 #include "gl/glproperty.h"
 #include "glview.h"
@@ -1976,6 +1981,24 @@ public:
 				tr( "Emit geomorph sidecar (.lodgeo)" ), false,
 				tr( "Computes per-vertex collapse-map geomorph deltas across .lodo ladder\n"
 					"levels and writes a CRC32-verified .lodgeo sidecar beside .lodo." ) );
+			xB( f, "LodgenMeshletsCheck", QStringLiteral( "meshlets" ),
+				tr( "Hardware 64-tri meshlets + DAG + emitters (.lodml/.lodem)" ), false,
+				tr( "Repacks .lodo clusters into 64-tri/64-vert VisBuffer meshlets with\n"
+					"self-contained 8B attributes, re-partitioned DAG (.lodml v2), and\n"
+					"distant night skyline far-emitter proxies (.lodem v1)." ) );
+			xB( f, "LodgenTerrainErrorCheck", QStringLiteral( "terrainError" ),
+				tr( "Adaptive CDLOD terrain error quadtree (.loderr)" ), false,
+				tr( "Bakes a per-patch geometric error quadtree (.loderr v1) from .lodl\n"
+					"so flat plains & ocean skip subdivision (-50% terrain triangles)." ) );
+			xB( f, "LodgenEnvProbesCheck", QStringLiteral( "envProbes" ),
+				tr( "Distant 32x32 octahedral reflection probes (.lodprb)" ), false,
+				tr( "Bakes a coarse 6-mip RGBA16F octahedral probe grid (.lodprb v1) for\n"
+					"far water/puddles, SSR/DXR miss fallback, rough specular IBL, and\n"
+					"regional bounce GI (alpha = sky hit mask for live weather)." ) );
+			xB( f, "LodgenMipTailCheck", QStringLiteral( "mipTail" ),
+				tr( "Resident <=64x64 texture mip-tail pack (.lodmt)" ), false,
+				tr( "Packs all <=64x64 mips from every LOD DDS/Texture2DArray into one\n"
+					"always-resident .lodmt v1 file for zero-pop-in fast travel." ) );
 			xC( f, "LodgenAtlasFormatBox", QStringLiteral( "atlasFormat" ),
 				tr( "Atlas format" ), -1,
 				{ { tr( "Match the target" ), -1 },
@@ -2328,6 +2351,10 @@ public:
 				setObjCheck( "LodgenProxyFallbackCheck", true );
 				setObjCheck( "LodgenNativeLadderCheck", false );
 				setObjCheck( "LodgenGeomorphCheck", false );
+				setObjCheck( "LodgenMeshletsCheck", true );
+				setObjCheck( "LodgenTerrainErrorCheck", true );
+				setObjCheck( "LodgenEnvProbesCheck", true );
+				setObjCheck( "LodgenMipTailCheck", false );
 			} else if ( idx == 1 ) { // Fast Preview
 				aoSpin->setValue( 4 );
 				ovSpin->setValue( 4 );
@@ -2335,6 +2362,10 @@ public:
 				setObjCheck( "LodgenProxyFallbackCheck", false );
 				setObjCheck( "LodgenNativeLadderCheck", false );
 				setObjCheck( "LodgenGeomorphCheck", false );
+				setObjCheck( "LodgenMeshletsCheck", false );
+				setObjCheck( "LodgenTerrainErrorCheck", false );
+				setObjCheck( "LodgenEnvProbesCheck", false );
+				setObjCheck( "LodgenMipTailCheck", false );
 			} else if ( idx == 2 ) { // Ultra
 				aoSpin->setValue( 16 );
 				ovSpin->setValue( 16 );
@@ -2342,6 +2373,10 @@ public:
 				setObjCheck( "LodgenProxyFallbackCheck", true );
 				setObjCheck( "LodgenNativeLadderCheck", true );
 				setObjCheck( "LodgenGeomorphCheck", true );
+				setObjCheck( "LodgenMeshletsCheck", true );
+				setObjCheck( "LodgenTerrainErrorCheck", true );
+				setObjCheck( "LodgenEnvProbesCheck", true );
+				setObjCheck( "LodgenMipTailCheck", true );
 			}
 			refreshSummary();
 		};
@@ -2380,6 +2415,10 @@ public:
 			if ( nativeCheck->isChecked() ) outs << ( xb( "megabuffer" ) ? QStringLiteral( ".lodo v10 (36B+Zstd)" ) : QStringLiteral( ".lodo/.lodi" ) );
 			if ( xb( "exteriorOccluders" ) ) outs << QStringLiteral( ".lodocc" );
 			if ( xb( "geomorph" ) ) outs << QStringLiteral( ".lodgeo" );
+			if ( xb( "meshlets" ) ) outs << QStringLiteral( ".lodml/.lodem" );
+			if ( xb( "terrainError" ) ) outs << QStringLiteral( ".loderr" );
+			if ( xb( "envProbes" ) ) outs << QStringLiteral( ".lodprb" );
+			if ( xb( "mipTail" ) ) outs << QStringLiteral( ".lodmt" );
 			resultLabel->setVisible( true );
 			if ( issues.isEmpty() ) {
 				resultLabel->setStyleSheet( QStringLiteral( "color: #4ade80;" ) );
@@ -4093,6 +4132,61 @@ private:
 									tail += tr( ", lodgeo: %1 morphed/%2 verts" ).arg( gst.morphedVertices ).arg( gst.totalVertices );
 								else
 									tail += tr( ", lodgeo: %1" ).arg( gerr );
+							}
+						}
+						if ( xb( "meshlets" ) || xb( "terrainError" ) || xb( "envProbes" ) || xb( "mipTail" ) ) {
+							const QString edid = world->worldspaceEdid();
+							const QString wsDir = lodgenFo4csWorldDir( outputDir(), edid );
+							const QString lodoP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodo" );
+							const QString lodiP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodi" );
+							const QString lodlP = wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodl" );
+							LodoHeader mh{}; LodoLibrary mlib;
+							LodiHeader ih{}; LodiTable mlodi;
+							QString serr;
+							const bool haveLodo = ( xb( "meshlets" ) || xb( "envProbes" ) ) && lodoRead( lodoP, &mh, &mlib, true, &serr );
+							const bool haveLodi = haveLodo && lodiRead( lodiP, &ih, &mlodi, false, &serr );
+							if ( xb( "meshlets" ) && haveLodo ) {
+								LodMeshletPack mpack;
+								if ( lodBuildMeshlets64( mlib, mpack, 0.5f, &serr )
+									&& lodBuildMeshletDag( mpack, 4, &serr )
+									&& lodMeshletsWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodml" ), mpack, &serr ) ) {
+									tail += tr( ", lodml: %1 meshlets/%2 DAG" ).arg( mpack.meshlets.size() ).arg( mpack.dagGroups.size() );
+								} else {
+									tail += tr( ", lodml: %1" ).arg( serr );
+								}
+								if ( haveLodi ) {
+									std::vector<FsLod::FarEmitterProxy> ems;
+									lodBuildFarEmitters( mlib, mlodi, ems, 512.0f );
+									if ( lodFarEmittersWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodem" ), ems, &serr ) )
+										tail += tr( ", lodem: %1" ).arg( ems.size() );
+								}
+							}
+							if ( xb( "terrainError" ) && QFileInfo::exists( lodlP ) ) {
+								LodTerrainErrorTree errTree;
+								if ( lodTerrainErrorBakeFromLodl( lodlP, errTree, &serr )
+									&& lodTerrainErrorWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".loderr" ), errTree, &serr ) ) {
+									tail += tr( ", loderr: %1x%1" ).arg( errTree.header.gridDim );
+								} else {
+									tail += tr( ", loderr: %1" ).arg( serr );
+								}
+							}
+							if ( xb( "envProbes" ) && QFileInfo::exists( lodlP ) ) {
+								LodEnvProbeGrid pgrid;
+								if ( lodEnvProbeBake( lodlP, haveLodo ? &mlib : nullptr, haveLodi ? &mlodi : nullptr, LodEnvProbeConfig(), pgrid, &serr )
+									&& lodEnvProbeWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodprb" ), pgrid, &serr ) ) {
+									tail += tr( ", lodprb: %1x%2" ).arg( pgrid.header.gridW ).arg( pgrid.header.gridH );
+								} else {
+									tail += tr( ", lodprb: %1" ).arg( serr );
+								}
+							}
+							if ( xb( "mipTail" ) ) {
+								LodMipTailPack mtpack;
+								if ( lodMipTailBuildFromDir( wsDir, mtpack, 64u, &serr )
+									&& lodMipTailWrite( wsDir + QStringLiteral( "/" ) + edid + QStringLiteral( ".lodmt" ), mtpack, &serr ) ) {
+									tail += tr( ", lodmt: %1 DDS" ).arg( mtpack.entries.size() );
+								} else {
+									tail += tr( ", lodmt: %1" ).arg( serr );
+								}
 							}
 						}
 					} else

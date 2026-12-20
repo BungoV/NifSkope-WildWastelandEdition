@@ -520,6 +520,42 @@ int runGpuSelfTest( std::string & logOut )
 	vkDestroyInstance( inst, nullptr );
 	FreeLibrary( vkLib );
 
+	// 4. Wave 293 (Milestone 3): Live GPU Reverse-Z Hi-Z 8-mip downsample + occlusion-cull test!
+	{
+		std::vector<float> revZ( 256u * 128u, 0.9f ); // solid near occluder wall at Reverse-Z = 0.9
+		double hizMs = 0.0;
+		std::string herr;
+		const bool hizOk = uploadAndBuildHiZGpu( revZ.data(), 256u, 128u, &hizMs, &herr );
+		check( hizOk, "uploadAndBuildHiZGpu dispatched 8-mip Reverse-Z Hi-Z pyramid on live GPU" );
+		if ( hizOk ) {
+			// Place 2 identical visible clusters: one behind the Reverse-Z wall (z=0.5 < 0.9 -> culled),
+			// one in front of it (z=0.95 > 0.9 -> survives) using identity clip matrix!
+			FrameCullParamsGpu fp{};
+			fp.camPosAndProj[0] = 0.0f; fp.camPosAndProj[1] = 0.0f; fp.camPosAndProj[2] = -100.0f; fp.camPosAndProj[3] = 1000.0f;
+			fp.thresholdAndFlags[0] = 1.0f; fp.thresholdAndFlags[2] = 0.0f; fp.thresholdAndFlags[3] = 0.0f;
+			fp.prevViewProj[0] = 1.0f; fp.prevViewProj[5] = 1.0f; fp.prevViewProj[10] = 1.0f; fp.prevViewProj[15] = 1.0f;
+			fp.hizParams[0] = 256.0f; fp.hizParams[1] = 128.0f; fp.hizParams[2] = 7.0f; fp.hizParams[3] = 1.0f;
+
+			std::vector<ClusterNodeGpu> hnodes( 2 );
+			hnodes[0].sphere[0] = 0.0f; hnodes[0].sphere[1] = 0.0f; hnodes[0].sphere[2] = 0.5f; hnodes[0].sphere[3] = 0.05f;
+			hnodes[0].cone[3] = 1.5f;
+			hnodes[0].errorAndDraw[0] = 0.0f; hnodes[0].errorAndDraw[1] = 1e9f;
+			hnodes[0].errorAndDraw[2] = u32AsFloat( 0u ); hnodes[0].errorAndDraw[3] = u32AsFloat( 6u );
+
+			hnodes[1] = hnodes[0];
+			hnodes[1].sphere[2] = 0.95f;
+			hnodes[1].errorAndDraw[2] = u32AsFloat( 6u );
+
+			std::vector<std::uint16_t> hidx( 12 );
+			for ( int i = 0; i < 12; i++ ) hidx[size_t( i )] = std::uint16_t( i );
+			std::vector<std::uint32_t> hpages = { 1u };
+			BatchCullResult hres;
+			const bool cullOk = cullClusterBatchGpu( hnodes, hidx, hpages, fp, false, hres );
+			check( cullOk && hres.survivingIndices == 6u,
+				"GPU Reverse-Z Hi-Z occlusion-culled hidden cluster (z=0.5 < 0.9) and kept front cluster (z=0.95)" );
+		}
+	}
+
 	ss << ( fails == 0 ? "PASS vkHlodCullGpuSelfTest\n" : "FAIL vkHlodCullGpuSelfTest\n" );
 	logOut = ss.str();
 	return fails == 0 ? 0 : 1;
@@ -536,16 +572,25 @@ struct PersistentVkCullSession {
 	VkQueue queue = VK_NULL_HANDLE;
 	VkCommandPool pool = VK_NULL_HANDLE;
 	VkPhysicalDeviceMemoryProperties mp{};
+	static constexpr std::uint32_t kHizW = 256u;
+	static constexpr std::uint32_t kHizH = 128u;
+	static constexpr std::uint32_t kHizMips = 8u;
 	VkShaderModule modCull = VK_NULL_HANDLE;
+	VkShaderModule modHiz = VK_NULL_HANDLE;
 	VkImage hizImg = VK_NULL_HANDLE;
 	VkDeviceMemory hizMem = VK_NULL_HANDLE;
 	VkImageView hizView = VK_NULL_HANDLE;
+	VkImageView hizMipViews[kHizMips] = {};
 	VkSampler hizSampler = VK_NULL_HANDLE;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	VkDescriptorSetLayout dslHiz = VK_NULL_HANDLE;
 	VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
+	VkPipelineLayout pipeLayoutHiz = VK_NULL_HANDLE;
 	VkPipeline pipeCull = VK_NULL_HANDLE;
+	VkPipeline pipeHiz = VK_NULL_HANDLE;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
 	VkDescriptorSet dset = VK_NULL_HANDLE;
+	VkDescriptorSet dsetsHiz[kHizMips - 1] = {};
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 
 	struct RingBuf {
@@ -554,7 +599,7 @@ struct PersistentVkCullSession {
 		VkDeviceSize cap = 0;
 		void * mapped = nullptr;
 	};
-	RingBuf bUbo, bNodesStage, bSrcIdxStage, bDstIdxStage, bCmd, bPages;
+	RingBuf bUbo, bNodesStage, bSrcIdxStage, bDstIdxStage, bCmd, bPages, bHizStage;
 	RingBuf bNodesDev, bSrcIdxDev, bDstIdxDev;
 	std::uint64_t uploadedBatchHash = 0;
 	bool descriptorsDirty = true;
@@ -603,6 +648,7 @@ struct PersistentVkCullSession {
 	PFN_vkCmdDispatch vkCmdDispatch = nullptr;
 	PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
 	PFN_vkCmdCopyBuffer vkCmdCopyBuffer = nullptr;
+	PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage = nullptr;
 
 	bool init( std::string & err )
 	{
@@ -680,6 +726,7 @@ struct PersistentVkCullSession {
 		BIND_DEV( vkCmdBindPipeline ); BIND_DEV( vkCmdBindDescriptorSets );
 		BIND_DEV( vkCmdPushConstants ); BIND_DEV( vkCmdDispatch ); BIND_DEV( vkCmdPipelineBarrier );
 		BIND_DEV( vkCmdCopyBuffer );
+		BIND_DEV( vkCmdCopyBufferToImage );
 #undef BIND_DEV
 
 		vkGetDeviceQueue( dev, computeQf, 0, &queue );
@@ -697,12 +744,18 @@ struct PersistentVkCullSession {
 		smCull.pCode = hlod_cluster_cull_cs_spv;
 		vkCreateShaderModule( dev, &smCull, nullptr, &modCull );
 
+		VkShaderModuleCreateInfo smHiz{};
+		smHiz.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		smHiz.codeSize = sizeof( hlod_hiz_downsample_cs_spv );
+		smHiz.pCode = hlod_hiz_downsample_cs_spv;
+		vkCreateShaderModule( dev, &smHiz, nullptr, &modHiz );
+
 		VkImageCreateInfo hici{};
 		hici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 		hici.imageType = VK_IMAGE_TYPE_2D; hici.format = VK_FORMAT_R32_SFLOAT;
-		hici.extent = { 4, 4, 1 }; hici.mipLevels = 1; hici.arrayLayers = 1;
+		hici.extent = { kHizW, kHizH, 1 }; hici.mipLevels = kHizMips; hici.arrayLayers = 1;
 		hici.samples = VK_SAMPLE_COUNT_1_BIT; hici.tiling = VK_IMAGE_TILING_OPTIMAL;
-		hici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+		hici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 		vkCreateImage( dev, &hici, nullptr, &hizImg );
 		VkMemoryRequirements imr{};
 		vkGetImageMemoryRequirements( dev, hizImg, &imr );
@@ -715,10 +768,18 @@ struct PersistentVkCullSession {
 		VkImageViewCreateInfo ivci{};
 		ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		ivci.image = hizImg; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = VK_FORMAT_R32_SFLOAT;
-		ivci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		ivci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, kHizMips, 0, 1 };
 		vkCreateImageView( dev, &ivci, nullptr, &hizView );
+		for ( std::uint32_t m = 0; m < kHizMips; m++ ) {
+			VkImageViewCreateInfo mvci = ivci;
+			mvci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, m, 1, 0, 1 };
+			vkCreateImageView( dev, &mvci, nullptr, &hizMipViews[m] );
+		}
 		VkSamplerCreateInfo sci{};
 		sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+		sci.minFilter = VK_FILTER_NEAREST; sci.magFilter = VK_FILTER_NEAREST;
+		sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+		sci.minLod = 0.0f; sci.maxLod = float( kHizMips - 1u );
 		sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 		vkCreateSampler( dev, &sci, nullptr, &hizSampler );
 
@@ -750,45 +811,85 @@ struct PersistentVkCullSession {
 		cpci2.layout = pipeLayout;
 		vkCreateComputePipelines( dev, VK_NULL_HANDLE, 1, &cpci2, nullptr, &pipeCull );
 
-		// Transition Hi-Z image once to SHADER_READ_ONLY_OPTIMAL
-		VkCommandBuffer cmd = VK_NULL_HANDLE;
+		// Hi-Z downsample pipeline (hlod_hiz_downsample_cs)
+		VkDescriptorSetLayoutBinding hizBindings[2] = {
+			{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+			{ 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+		};
+		VkDescriptorSetLayoutCreateInfo hizDslCi{};
+		hizDslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		hizDslCi.bindingCount = 2; hizDslCi.pBindings = hizBindings;
+		vkCreateDescriptorSetLayout( dev, &hizDslCi, nullptr, &dslHiz );
+		VkPushConstantRange hizPcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( HiZPushGpu ) };
+		VkPipelineLayoutCreateInfo hizPlCi{};
+		hizPlCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		hizPlCi.setLayoutCount = 1; hizPlCi.pSetLayouts = &dslHiz;
+		hizPlCi.pushConstantRangeCount = 1; hizPlCi.pPushConstantRanges = &hizPcr;
+		vkCreatePipelineLayout( dev, &hizPlCi, nullptr, &pipeLayoutHiz );
+		VkComputePipelineCreateInfo cpciHiz{};
+		cpciHiz.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		cpciHiz.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		cpciHiz.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		cpciHiz.stage.module = modHiz; cpciHiz.stage.pName = "main";
+		cpciHiz.layout = pipeLayoutHiz;
+		vkCreateComputePipelines( dev, VK_NULL_HANDLE, 1, &cpciHiz, nullptr, &pipeHiz );
+
+		// Transition all Hi-Z mips once to SHADER_READ_ONLY_OPTIMAL
+		VkCommandBuffer initCmd = VK_NULL_HANDLE;
 		VkCommandBufferAllocateInfo cbai{};
 		cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 		cbai.commandPool = pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-		vkAllocateCommandBuffers( dev, &cbai, &cmd );
+		vkAllocateCommandBuffers( dev, &cbai, &initCmd );
 		VkCommandBufferBeginInfo cbbi{};
 		cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 		cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-		vkBeginCommandBuffer( cmd, &cbbi );
+		vkBeginCommandBuffer( initCmd, &cbbi );
 		VkImageMemoryBarrier imb{};
 		imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 		imb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; imb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		imb.image = hizImg; imb.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		imb.image = hizImg; imb.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, kHizMips, 0, 1 };
 		imb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		vkCmdPipelineBarrier( initCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			0, 0, nullptr, 0, nullptr, 1, &imb );
-		vkEndCommandBuffer( cmd );
+		vkEndCommandBuffer( initCmd );
 		VkSubmitInfo si{};
-		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &initCmd;
 		vkQueueSubmit( queue, 1, &si, VK_NULL_HANDLE );
 		vkQueueWaitIdle( queue );
-		vkFreeCommandBuffers( dev, pool, 1, &cmd );
+		vkFreeCommandBuffers( dev, pool, 1, &initCmd );
 
-		// Allocate persistent descriptor pool, descriptor set, and reusable command buffer once
-		VkDescriptorPoolSize dps[4] = {
+		// Allocate persistent descriptor pool, descriptor sets (1 cull + 7 Hi-Z mips), and reusable command buffer
+		VkDescriptorPoolSize dps[5] = {
 			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
 			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 },
-			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 + ( kHizMips - 1 ) },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ( kHizMips - 1 ) },
 			{ VK_DESCRIPTOR_TYPE_SAMPLER, 1 }
 		};
 		VkDescriptorPoolCreateInfo dpci{};
 		dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		dpci.maxSets = 1; dpci.poolSizeCount = 4; dpci.pPoolSizes = dps;
+		dpci.maxSets = 1 + ( kHizMips - 1 ); dpci.poolSizeCount = 5; dpci.pPoolSizes = dps;
 		vkCreateDescriptorPool( dev, &dpci, nullptr, &dpool );
 		VkDescriptorSetAllocateInfo dsai{};
 		dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 		dsai.descriptorPool = dpool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
 		vkAllocateDescriptorSets( dev, &dsai, &dset );
+		for ( std::uint32_t m = 0; m + 1 < kHizMips; m++ ) {
+			VkDescriptorSetAllocateInfo hdsai{};
+			hdsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			hdsai.descriptorPool = dpool; hdsai.descriptorSetCount = 1; hdsai.pSetLayouts = &dslHiz;
+			vkAllocateDescriptorSets( dev, &hdsai, &dsetsHiz[m] );
+			VkDescriptorImageInfo srcIi{ VK_NULL_HANDLE, hizMipViews[m], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			VkDescriptorImageInfo dstIi{ VK_NULL_HANDLE, hizMipViews[m + 1], VK_IMAGE_LAYOUT_GENERAL };
+			VkWriteDescriptorSet hw[2] = {};
+			hw[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			hw[0].dstSet = dsetsHiz[m]; hw[0].dstBinding = 0; hw[0].descriptorCount = 1;
+			hw[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; hw[0].pImageInfo = &srcIi;
+			hw[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			hw[1].dstSet = dsetsHiz[m]; hw[1].dstBinding = 1; hw[1].descriptorCount = 1;
+			hw[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; hw[1].pImageInfo = &dstIi;
+			vkUpdateDescriptorSets( dev, 2, hw, 0, nullptr );
+		}
 		vkAllocateCommandBuffers( dev, &cbai, &this->cmd );
 		descriptorsDirty = true;
 
@@ -838,15 +939,24 @@ struct PersistentVkCullSession {
 			if ( vkQueueWaitIdle ) vkQueueWaitIdle( queue );
 			destroyRingBuf( bUbo ); destroyRingBuf( bNodesStage ); destroyRingBuf( bSrcIdxStage );
 			destroyRingBuf( bDstIdxStage ); destroyRingBuf( bCmd ); destroyRingBuf( bPages );
+			destroyRingBuf( bHizStage );
 			destroyRingBuf( bNodesDev ); destroyRingBuf( bSrcIdxDev ); destroyRingBuf( bDstIdxDev );
 			if ( dpool ) vkDestroyDescriptorPool( dev, dpool, nullptr );
+			if ( pipeHiz ) vkDestroyPipeline( dev, pipeHiz, nullptr );
+			if ( pipeLayoutHiz ) vkDestroyPipelineLayout( dev, pipeLayoutHiz, nullptr );
+			if ( dslHiz ) vkDestroyDescriptorSetLayout( dev, dslHiz, nullptr );
 			if ( pipeCull ) vkDestroyPipeline( dev, pipeCull, nullptr );
 			if ( pipeLayout ) vkDestroyPipelineLayout( dev, pipeLayout, nullptr );
 			if ( dsl ) vkDestroyDescriptorSetLayout( dev, dsl, nullptr );
 			if ( hizSampler ) vkDestroySampler( dev, hizSampler, nullptr );
+			for ( std::uint32_t m = 0; m < kHizMips; m++ ) {
+				if ( hizMipViews[m] ) vkDestroyImageView( dev, hizMipViews[m], nullptr );
+				hizMipViews[m] = VK_NULL_HANDLE;
+			}
 			if ( hizView ) vkDestroyImageView( dev, hizView, nullptr );
 			if ( hizImg ) vkDestroyImage( dev, hizImg, nullptr );
 			if ( hizMem ) vkFreeMemory( dev, hizMem, nullptr );
+			if ( modHiz ) vkDestroyShaderModule( dev, modHiz, nullptr );
 			if ( modCull ) vkDestroyShaderModule( dev, modCull, nullptr );
 			if ( pool ) vkDestroyCommandPool( dev, pool, nullptr );
 			if ( vkDestroyDevice ) vkDestroyDevice( dev, nullptr );
@@ -861,15 +971,20 @@ struct PersistentVkCullSession {
 		queue = VK_NULL_HANDLE;
 		pool = VK_NULL_HANDLE;
 		modCull = VK_NULL_HANDLE;
+		modHiz = VK_NULL_HANDLE;
 		hizImg = VK_NULL_HANDLE;
 		hizMem = VK_NULL_HANDLE;
 		hizView = VK_NULL_HANDLE;
 		hizSampler = VK_NULL_HANDLE;
 		dsl = VK_NULL_HANDLE;
+		dslHiz = VK_NULL_HANDLE;
 		pipeLayout = VK_NULL_HANDLE;
+		pipeLayoutHiz = VK_NULL_HANDLE;
 		pipeCull = VK_NULL_HANDLE;
+		pipeHiz = VK_NULL_HANDLE;
 		dpool = VK_NULL_HANDLE;
 		dset = VK_NULL_HANDLE;
+		for ( std::uint32_t m = 0; m + 1 < kHizMips; m++ ) dsetsHiz[m] = VK_NULL_HANDLE;
 		cmd = VK_NULL_HANDLE;
 		uploadedBatchHash = 0;
 		descriptorsDirty = true;
@@ -1028,6 +1143,173 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	out.survivingIndices = std::min<std::uint32_t>( outCmd[0], std::uint32_t( paddedSrc.size() ) );
 	return true;
 #endif
+}
+
+bool uploadAndBuildHiZGpu( const float * revZDepthMip0, std::uint32_t w, std::uint32_t h,
+	double * gpuMsOut, std::string * errOut )
+{
+	if ( gpuMsOut ) *gpuMsOut = 0.0;
+#ifndef _WIN32
+	if ( errOut ) *errOut = "uploadAndBuildHiZGpu: Windows Vulkan loader only";
+	return false;
+#else
+	if ( !revZDepthMip0 || w == 0u || h == 0u ) {
+		if ( errOut ) *errOut = "uploadAndBuildHiZGpu: null or empty depth buffer";
+		return false;
+	}
+	PersistentVkCullSession & s = persistentSession();
+	std::string initErr;
+	if ( !s.init( initErr ) ) {
+		if ( errOut ) *errOut = initErr;
+		return false;
+	}
+
+	const std::uint32_t dstW = PersistentVkCullSession::kHizW;
+	const std::uint32_t dstH = PersistentVkCullSession::kHizH;
+	const VkDeviceSize stageBytes = VkDeviceSize( dstW ) * VkDeviceSize( dstH ) * sizeof( float );
+	s.ensureRingBuf( s.bHizStage, stageBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false );
+	auto * dstPx = static_cast<float *>( s.bHizStage.mapped );
+	if ( w == dstW && h == dstH ) {
+		std::memcpy( dstPx, revZDepthMip0, size_t( stageBytes ) );
+	} else {
+		// Conservative nearest-min resample into 256x128 Reverse-Z mip 0
+		for ( std::uint32_t y = 0; y < dstH; y++ ) {
+			const std::uint32_t sy = ( y * h ) / dstH;
+			for ( std::uint32_t x = 0; x < dstW; x++ ) {
+				const std::uint32_t sx = ( x * w ) / dstW;
+				dstPx[size_t( y ) * dstW + x] = revZDepthMip0[size_t( sy ) * w + sx];
+			}
+		}
+	}
+
+	VkCommandBufferBeginInfo cbbi{};
+	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	s.vkBeginCommandBuffer( s.cmd, &cbbi );
+
+	// 1. Transition mip 0 to TRANSFER_DST and copy staged Reverse-Z depth
+	VkImageMemoryBarrier b0{};
+	b0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b0.image = s.hizImg;
+	b0.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	b0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	s.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &b0 );
+
+	VkBufferImageCopy bic{};
+	bic.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	bic.imageExtent = { dstW, dstH, 1 };
+	s.vkCmdCopyBufferToImage( s.cmd, s.bHizStage.buf, s.hizImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic );
+
+	// Transition mip 0 -> SHADER_READ_ONLY_OPTIMAL, mips 1..7 -> GENERAL for compute downsample
+	VkImageMemoryBarrier b1[2] = {};
+	b1[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b1[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b1[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b1[0].image = s.hizImg;
+	b1[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	b1[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b1[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+	b1[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b1[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	b1[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	b1[1].image = s.hizImg;
+	b1[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 1, PersistentVkCullSession::kHizMips - 1u, 0, 1 };
+	b1[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	s.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		0, 0, nullptr, 0, nullptr, 2, b1 );
+
+	// 2. Dispatch hlod_hiz_downsample_cs across mips 1..7 (min conservative farthest-depth reduction)
+	s.vkCmdBindPipeline( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeHiz );
+	std::uint32_t curW = dstW, curH = dstH;
+	for ( std::uint32_t m = 0; m + 1 < PersistentVkCullSession::kHizMips; m++ ) {
+		const std::uint32_t nxtW = ( curW > 1u ) ? ( curW >> 1 ) : 1u;
+		const std::uint32_t nxtH = ( curH > 1u ) ? ( curH >> 1 ) : 1u;
+		HiZPushGpu hpc{ nxtW, nxtH, curW, curH };
+		s.vkCmdBindDescriptorSets( s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeLayoutHiz, 0, 1, &s.dsetsHiz[m], 0, nullptr );
+		s.vkCmdPushConstants( s.cmd, s.pipeLayoutHiz, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( hpc ), &hpc );
+		s.vkCmdDispatch( s.cmd, ( nxtW + 7u ) / 8u, ( nxtH + 7u ) / 8u, 1u );
+
+		// Transition mip (m+1) GENERAL -> SHADER_READ_ONLY_OPTIMAL before next mip reads it
+		VkImageMemoryBarrier bm{};
+		bm.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		bm.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+		bm.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		bm.image = s.hizImg;
+		bm.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, m + 1u, 1, 0, 1 };
+		bm.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		bm.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		s.vkCmdPipelineBarrier( s.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 0, nullptr, 0, nullptr, 1, &bm );
+		curW = nxtW; curH = nxtH;
+	}
+	s.vkEndCommandBuffer( s.cmd );
+
+	const auto t0 = std::chrono::steady_clock::now();
+	VkSubmitInfo si{};
+	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &s.cmd;
+	s.vkQueueSubmit( s.queue, 1, &si, VK_NULL_HANDLE );
+	s.vkQueueWaitIdle( s.queue );
+	const auto t1 = std::chrono::steady_clock::now();
+	if ( gpuMsOut ) *gpuMsOut = std::chrono::duration<double, std::milli>( t1 - t0 ).count();
+	return true;
+#endif
+}
+
+void rasterizeOccluderDepthRevZ( const float * triVertsXyz, std::size_t triCount,
+	const float viewProj[16], float * outRevZDepth, std::uint32_t w, std::uint32_t h )
+{
+	if ( !triVertsXyz || !viewProj || !outRevZDepth || w == 0u || h == 0u )
+		return;
+	auto project = [&]( const float p[3], float & sx, float & sy, float & sz ) -> bool {
+		// Row-vector multiply matching HLSL mul(float4(p,1), prevViewProj)
+		const float cx = p[0] * viewProj[0] + p[1] * viewProj[4] + p[2] * viewProj[8]  + viewProj[12];
+		const float cy = p[0] * viewProj[1] + p[1] * viewProj[5] + p[2] * viewProj[9]  + viewProj[13];
+		const float cz = p[0] * viewProj[2] + p[1] * viewProj[6] + p[2] * viewProj[10] + viewProj[14];
+		const float cw = p[0] * viewProj[3] + p[1] * viewProj[7] + p[2] * viewProj[11] + viewProj[15];
+		if ( cw <= 1e-4f ) return false;
+		const float invW = 1.0f / cw;
+		sx = ( cx * invW * 0.5f + 0.5f ) * float( w );
+		sy = ( 0.5f - cy * invW * 0.5f ) * float( h );
+		sz = cz * invW;
+		return ( sz >= 0.0f && sz <= 1.0f );
+	};
+
+	for ( std::size_t t = 0; t < triCount; t++ ) {
+		const float * v0 = triVertsXyz + t * 9u;
+		const float * v1 = v0 + 3u;
+		const float * v2 = v0 + 6u;
+		float x0, y0, z0, x1, y1, z1, x2, y2, z2;
+		if ( !project( v0, x0, y0, z0 ) || !project( v1, x1, y1, z1 ) || !project( v2, x2, y2, z2 ) )
+			continue;
+		const float area = ( x1 - x0 ) * ( y2 - y0 ) - ( y1 - y0 ) * ( x2 - x0 );
+		if ( std::fabs( area ) < 1e-4f ) continue;
+		const float invA = 1.0f / area;
+
+		// Conservative integer pixel bounds (shrink slightly inside so we NEVER falsely occlude!)
+		const int minX = std::max( 0, int( std::ceil( std::min( { x0, x1, x2 } ) ) ) );
+		const int maxX = std::min( int( w ) - 1, int( std::floor( std::max( { x0, x1, x2 } ) ) ) );
+		const int minY = std::max( 0, int( std::ceil( std::min( { y0, y1, y2 } ) ) ) );
+		const int maxY = std::min( int( h ) - 1, int( std::floor( std::max( { y0, y1, y2 } ) ) ) );
+		const float zConservative = std::min( { z0, z1, z2 } ); // farthest vertex in Reverse-Z -> conservative!
+
+		for ( int py = minY; py <= maxY; py++ ) {
+			const float fy = float( py ) + 0.5f;
+			for ( int px = minX; px <= maxX; px++ ) {
+				const float fx = float( px ) + 0.5f;
+				const float w0 = ( ( x1 - fx ) * ( y2 - fy ) - ( y1 - fy ) * ( x2 - fx ) ) * invA;
+				const float w1 = ( ( x2 - fx ) * ( y0 - fy ) - ( y2 - fy ) * ( x0 - fx ) ) * invA;
+				const float w2 = 1.0f - w0 - w1;
+				if ( w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f ) {
+					float & slot = outRevZDepth[size_t( py ) * w + size_t( px )];
+					if ( zConservative > slot ) slot = zConservative;
+				}
+			}
+		}
+	}
 }
 
 } // namespace WwVkHlodCull

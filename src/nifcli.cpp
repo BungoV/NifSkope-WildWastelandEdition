@@ -10044,6 +10044,121 @@ int nifskopeCliMain( const QStringList & args )
 		out().flush();
 		return 0;
 	}
+	if ( cmd == QLatin1String( "vkhlod-stress" ) ) {
+		// Wave 293 (Milestone 3): Live GPU streaming + .lodocc frame-0 Hi-Z + LodPagePoolLru camera-jump stress test
+		// Usage: -no-gui vkhlod-stress <world.lodo> <world.lodocc>
+		QStringList posArgs;
+		for ( int i = 0; i < a.size(); i++ )
+			if ( !a[i].startsWith( QLatin1Char( '-' ) ) ) posArgs << a[i];
+		if ( posArgs.size() < 2 ) {
+			err() << "usage: vkhlod-stress <world.lodo> <world.lodocc>" << Qt::endl; err().flush(); return 2;
+		}
+		LodoHeader oh{}; LodoLibrary lib; QString e;
+		if ( !lodoRead( posArgs[0], &oh, &lib, true, &e ) ) {
+			err() << "vkhlod-stress lodoRead failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+		std::vector<LodOccluderCellEntry> occCells;
+		if ( !lodOccluderRead( posArgs[1], occCells, &e ) ) {
+			err() << "vkhlod-stress lodOccluderRead failed: " << e << Qt::endl; err().flush(); return 1;
+		}
+
+		// Build ClusterNodeGpu + 64 KiB page assignment + bounded LRU pool (64-page VRAM budget = 4 MiB)
+		std::vector<WwVkHlodCull::ClusterNodeGpu> nodes;
+		std::vector<std::uint16_t> srcIdx;
+		nodes.reserve( lib.clusters.size() );
+		const std::uint32_t pageCount = std::max<std::uint32_t>( 1u, std::uint32_t( ( lib.clusters.size() + 63u ) / 64u ) );
+		for ( size_t ci = 0; ci < lib.clusters.size(); ci++ ) {
+			const LodoCluster & c = lib.clusters[ci];
+			const LodoClusterLod & cl = lib.clusterLods[ci];
+			const std::uint32_t first = std::uint32_t( srcIdx.size() );
+			const size_t loff = ci * LODO_LOCAL_INDEX_BYTES;
+			for ( int ti = 0; ti < int( c.triangleCount ) * 3; ti++ )
+				srcIdx.push_back( std::uint16_t( ( loff + size_t( ti ) < lib.localIndices.size() ) ? lib.localIndices[loff + size_t( ti )] : 0u ) );
+			WwVkHlodCull::ClusterNodeGpu n{};
+			n.sphere[0] = cl.centre[0]; n.sphere[1] = cl.centre[1]; n.sphere[2] = cl.centre[2];
+			n.sphere[3] = std::max( cl.radius, 1.0f );
+			n.cone[3] = 1.5f;
+			n.errorAndDraw[0] = cl.geometricError;
+			n.errorAndDraw[1] = cl.parentError;
+			std::memcpy( &n.errorAndDraw[2], &first, 4 );
+			const std::uint32_t ic = std::uint32_t( c.triangleCount ) * 3u;
+			std::memcpy( &n.errorAndDraw[3], &ic, 4 );
+			n.pageAndFlags[0] = std::uint32_t( ci / 64u );
+			n.pageAndFlags[1] = 0xFFFFFFFFu;
+			nodes.push_back( n );
+		}
+
+		LodPagePoolLru pool( 64 ); // 64 resident pages = 4 MiB bounded VRAM budget
+		// 5 Commonwealth landmark camera jumps (Sanctuary -> Lexington -> Downtown Boston -> Quincy -> Glowing Sea)
+		const float jumps[5][3] = {
+			{ -81920.0f,  98304.0f, 1800.0f },
+			{ -32768.0f,  49152.0f, 1600.0f },
+			{  12288.0f, -12288.0f, 2200.0f },
+			{  36864.0f, -86016.0f, 1400.0f },
+			{ -98304.0f, -114688.0f, 1500.0f }
+		};
+		std::vector<float> revZ( 256u * 128u, 0.0f );
+		double totalHizMs = 0.0, totalCullMs = 0.0;
+		quint64 totalSurviving = 0;
+		bool budgetOk = true;
+		for ( int j = 0; j < 5; j++ ) {
+			pool.beginFrameUpload( 2.0 );
+			const std::uint32_t startP = ( std::uint32_t( j ) * 32u ) % pageCount;
+			for ( std::uint32_t k = 0; k < 48u; k++ ) {
+				int slotOut = -1, evOut = -1;
+				pool.tryAcquireSlot( int( ( startP + k ) % pageCount ), quint64( j + 1 ), false, slotOut, evOut );
+			}
+			if ( pool.residentCount() > pool.capacity() ) budgetOk = false;
+
+			std::vector<quint32> pageStatesQ( pageCount, 0u );
+			pool.copyStateTable( pageStatesQ );
+			std::vector<std::uint32_t> pageStates( pageStatesQ.begin(), pageStatesQ.end() );
+
+			// Frame-0 .lodocc Reverse-Z rasterize (nearest occluder cell to camera jump) + live GPU 8-mip Hi-Z
+			std::fill( revZ.begin(), revZ.end(), 0.0f );
+			float vp[16] = {};
+			vp[0] = 1.0f / 32768.0f; vp[5] = 1.0f / 32768.0f; vp[10] = -1.0f / 65536.0f; vp[15] = 1.0f;
+			vp[12] = -jumps[j][0] * vp[0]; vp[13] = -jumps[j][1] * vp[5]; vp[14] = 0.8f;
+			if ( !occCells.empty() ) {
+				const LodOccluderCellEntry & oc = occCells[size_t( j ) % occCells.size()];
+				std::vector<float> tris;
+				tris.reserve( oc.mesh.indices.size() * 3u );
+				for ( quint16 idx : oc.mesh.indices ) {
+					if ( size_t( idx ) * 3u + 2u < oc.mesh.vertices.size() ) {
+						tris.push_back( oc.mesh.vertices[size_t( idx ) * 3u + 0u] );
+						tris.push_back( oc.mesh.vertices[size_t( idx ) * 3u + 1u] );
+						tris.push_back( oc.mesh.vertices[size_t( idx ) * 3u + 2u] );
+					}
+				}
+				WwVkHlodCull::rasterizeOccluderDepthRevZ( tris.data(), tris.size() / 9u, vp, revZ.data(), 256u, 128u );
+			}
+			double hms = 0.0; std::string herr;
+			if ( !WwVkHlodCull::uploadAndBuildHiZGpu( revZ.data(), 256u, 128u, &hms, &herr ) ) {
+				err() << "vkhlod-stress Hi-Z failed: " << QString::fromStdString( herr ) << Qt::endl; err().flush(); return 1;
+			}
+			totalHizMs += hms;
+
+			WwVkHlodCull::FrameCullParamsGpu fp{};
+			fp.camPosAndProj[0] = jumps[j][0]; fp.camPosAndProj[1] = jumps[j][1]; fp.camPosAndProj[2] = jumps[j][2]; fp.camPosAndProj[3] = 1371.0f;
+			fp.thresholdAndFlags[0] = 1.0f;
+			std::memcpy( fp.prevViewProj, vp, sizeof( vp ) );
+			fp.hizParams[0] = 256.0f; fp.hizParams[1] = 128.0f; fp.hizParams[2] = 7.0f; fp.hizParams[3] = 1.0f;
+
+			WwVkHlodCull::BatchCullResult res;
+			if ( !WwVkHlodCull::cullClusterBatchGpu( nodes, srcIdx, pageStates, fp, true, res ) ) {
+				err() << "vkhlod-stress cull failed: " << QString::fromStdString( res.error ) << Qt::endl; err().flush(); return 1;
+			}
+			totalCullMs += res.gpuSubmitMs;
+			totalSurviving += res.survivingIndices;
+		}
+
+		out() << QString( "OK vkhlod-stress: 5 Commonwealth camera jumps | resident=%1/%2 pages (budgetOk=%3) | avgHiZ=%4 ms | avgCull=%5 ms | totalSurvivingIdx=%6\n" )
+			.arg( pool.residentCount() ).arg( pool.capacity() ).arg( budgetOk ? 1 : 0 )
+			.arg( totalHizMs / 5.0, 0, 'f', 3 ).arg( totalCullMs / 5.0, 0, 'f', 3 )
+			.arg( totalSurviving );
+		out().flush();
+		return budgetOk ? 0 : 1;
+	}
 	if ( cmd == QLatin1String( "geomorph-bake" ) ) {
 		// Usage: -no-gui geomorph-bake <in.lodo> <out.lodgeo>
 		QStringList posArgs;
