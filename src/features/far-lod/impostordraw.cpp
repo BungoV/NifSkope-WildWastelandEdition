@@ -1644,7 +1644,7 @@ struct NativeCardScratch
 {
 	QHash<const ImpostorCardSet *, int> groupOf;
 	QVector<const ImpostorCardSet *> sets;
-	QVector<int> count, groupOfCard, first, fill;
+	QVector<int> count, groupOfCard, first, fill, dstSlot;
 	std::vector<ImpostorDraw::InstCard> prevCards;
 	bool dataValid = false;
 	std::uint64_t dataCacheGen = 0;
@@ -1691,32 +1691,47 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 	const ImpostorDraw::Resolved rs = ImpostorDraw::resolve( opt );
 	const Vector3 eye = eyeWorld( scene );
 	const int forceConv = opt.forceConvention ? int( opt.convention ) : -1;
-	bool cardsSame = scNat.dataValid && scNat.dataCacheGen == tabGen && scNat.dataTabKey == key
+	bool geomSame = scNat.dataValid && scNat.dataCacheGen == tabGen && scNat.dataTabKey == key
 		&& scNat.dataForceConv == forceConv && scNat.dataDepthOffset == opt.depthOffset
 		&& scNat.dataSlider == opt.slider
 		&& scNat.dataEye[0] == eye[0] && scNat.dataEye[1] == eye[1] && scNat.dataEye[2] == eye[2]
 		&& scNat.prevCards.size() == std::size_t( cards.size() );
-	if ( cardsSame ) {
+	bool swaySame = geomSame;
+	if ( geomSame ) {
 		const ImpostorDraw::InstCard * a = scNat.prevCards.data();
 		const ImpostorDraw::InstCard * b = cards.constData();
 		const std::size_t n = scNat.prevCards.size();
 		for ( std::size_t i = 0; i < n; i++ ) {
 			if ( a[i].set != b[i].set || a[i].offset[0] != b[i].offset[0] || a[i].offset[1] != b[i].offset[1]
-				|| a[i].offset[2] != b[i].offset[2] || a[i].scale != b[i].scale || a[i].swayPhase != b[i].swayPhase ) {
-				cardsSame = false;
+				|| a[i].offset[2] != b[i].offset[2] || a[i].scale != b[i].scale ) {
+				geomSame = false;
+				swaySame = false;
 				break;
 			}
+			if ( a[i].swayPhase != b[i].swayPhase )
+				swaySame = false;
 		}
 	}
 	static char kDataKeyTag = 0, kTabKeyTag = 0;
 	const std::uintptr_t dataKey = reinterpret_cast<std::uintptr_t>( &kDataKeyTag );
 	const std::uintptr_t tabKey = reinterpret_cast<std::uintptr_t>( &kTabKeyTag );
 	std::string why;
-	if ( !cardsSame ) {
+	if ( geomSame && !swaySame && opt.swayAmplitude != 0.0f && scNat.dstSlot.size() == cards.size() ) {
+		// Wave 303: Only swayPhase changed — patch slot d[6] in-place without re-running 18k pickCard()s
+		const ImpostorDraw::InstCard * b = cards.constData();
+		for ( int i = 0; i < cards.size(); i++ ) {
+			gNat.data[size_t( scNat.dstSlot[i] ) * kInstTexels * 4 + 6] = b[i].swayPhase;
+			scNat.prevCards[size_t( i )].swayPhase = b[i].swayPhase;
+		}
+		st.bytes = qint64( gNat.data.size() * sizeof( float ) );
+		if ( !WwVkPresent::farTexelBufferSetNative( dataKey, gNat.data.data(), size_t( st.bytes ), 0x8814u, why ) )
+			return false;
+	} else if ( !geomSame ) {
 		scNat.groupOf.clear();
 		scNat.sets.clear();
 		scNat.count.clear();
 		scNat.groupOfCard.resize( cards.size() );
+		scNat.dstSlot.resize( cards.size() );
 		for ( int i = 0; i < cards.size(); i++ ) {
 			const ImpostorCardSet * cset = cards.at( i ).set;
 			auto it = scNat.groupOf.constFind( cset );
@@ -1746,7 +1761,9 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 			CardPick pk;
 			pickCard( scene, set, Vector3( c.offset[0], c.offset[1], c.offset[2] ), o, rs, &eye, pk );
 			const float sc = pk.sc;
-			float * d = gNat.data.data() + size_t( scNat.fill[scNat.groupOfCard.at( i )]++ ) * kInstTexels * 4;
+			const int slotIdx = scNat.fill[scNat.groupOfCard.at( i )]++;
+			scNat.dstSlot[i] = slotIdx;
+			float * d = gNat.data.data() + size_t( slotIdx ) * kInstTexels * 4;
 			d[0] = pk.centre[0]; d[1] = pk.centre[1]; d[2] = pk.centre[2]; d[3] = set.depthSpan * sc;
 			d[4] = set.halfW * sc; d[5] = set.halfH * sc; d[6] = o.swayPhase; d[7] = sc;
 			d[8] = pk.rightV[0]; d[9] = pk.rightV[1]; d[10] = pk.rightV[2]; d[11] = float( pk.frameCount );

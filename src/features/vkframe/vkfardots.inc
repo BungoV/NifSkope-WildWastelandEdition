@@ -412,6 +412,30 @@ bool farRecord( std::string & why )
 	v.vkCmdEndRenderPass( F.cmd );
 	return true;
 }
+void farDotsFree()
+{
+	Vk & v = vk();
+	FarDots & D = farDots();
+	if ( !v.dev )
+		return;
+	for ( int i = 0; i < 3; i++ ) {
+		if ( D.pipe[i] ) v.vkDestroyPipeline( v.dev, D.pipe[i], nullptr );
+		D.pipe[i] = VK_NULL_HANDLE;
+	}
+	if ( D.directPipe ) v.vkDestroyPipeline( v.dev, D.directPipe, nullptr );
+	if ( D.directFb ) v.vkDestroyFramebuffer( v.dev, D.directFb, nullptr );
+	if ( D.directPass ) v.vkDestroyRenderPass( v.dev, D.directPass, nullptr );
+	if ( D.vs ) v.vkDestroyShaderModule( v.dev, D.vs, nullptr );
+	if ( D.ps ) v.vkDestroyShaderModule( v.dev, D.ps, nullptr );
+	if ( D.layout ) v.vkDestroyPipelineLayout( v.dev, D.layout, nullptr );
+	if ( D.dpool ) v.vkDestroyDescriptorPool( v.dev, D.dpool, nullptr );
+	if ( D.dsl ) v.vkDestroyDescriptorSetLayout( v.dev, D.dsl, nullptr );
+	if ( D.ubo ) v.vkDestroyBuffer( v.dev, D.ubo, nullptr );
+	if ( D.uboMem ) v.vkFreeMemory( v.dev, D.uboMem, nullptr );
+	if ( D.vb ) v.vkDestroyBuffer( v.dev, D.vb, nullptr );
+	if ( D.vbMem ) v.vkFreeMemory( v.dev, D.vbMem, nullptr );
+	D = FarDots();
+}
 }  // namespace
 
 namespace WwVkPresent

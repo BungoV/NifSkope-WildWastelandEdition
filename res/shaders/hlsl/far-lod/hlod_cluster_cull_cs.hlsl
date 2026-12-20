@@ -75,10 +75,13 @@ bool hizOccluded(float4 sphere, float3 cam)
 			(i & 4) != 0 ? bmax.z : bmin.z);
 		float4 clip = mul(frame.prevViewProj, float4(c, 1.0f));
 		if (clip.w <= 1e-4f) return false;
-		float2 uv = (clip.xy / clip.w) * 0.5f + 0.5f;
+		float ndcZ = clip.z / clip.w;
+		if (ndcZ >= 1.0f) return false; // intersects or crosses Reverse-Z near plane
+		// Vulkan Hi-Z image is top-to-bottom (row 0 = top, NDC +Y -> uv.y = 0)
+		float2 uv = float2((clip.x / clip.w) * 0.5f + 0.5f, 0.5f - (clip.y / clip.w) * 0.5f);
 		uvMin = min(uvMin, uv);
 		uvMax = max(uvMax, uv);
-		sphereNearZ = max(sphereNearZ, clip.z / clip.w);
+		sphereNearZ = max(sphereNearZ, ndcZ);
 	}
 
 	if (uvMax.x < 0.0f || uvMin.x > 1.0f || uvMax.y < 0.0f || uvMin.y > 1.0f) return false;
@@ -97,69 +100,128 @@ bool hizOccluded(float4 sphere, float3 cam)
 	return sphereNearZ < occluderFarthest;
 }
 
+uint readU16(uint idx16)
+{
+	uint w = srcIdx[idx16 >> 1u];
+	return ((idx16 & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+}
+
+void writeU16Atomic(uint idx16, uint val16)
+{
+	uint wIdx = idx16 >> 1u;
+	uint shift = (idx16 & 1u) * 16u;
+	uint mask = ~(0xFFFFu << shift);
+	uint v = (val16 & 0xFFFFu) << shift;
+	uint orig = dstIdx[wIdx];
+	for (;;) {
+		uint desired = (orig & mask) | v;
+		uint prev = 0u;
+		InterlockedCompareExchange(dstIdx[wIdx], orig, desired, prev);
+		if (prev == orig) break;
+		orig = prev;
+	}
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
 	uint idx = dtid.x;
 	uint clusterCount = asuint(pc.tileOriginAndCount.w);
-	if (idx >= clusterCount) return;
+	bool alive = (idx < clusterCount);
+	uint firstIndex = 0u;
+	uint indexCount = 0u;
 
-	ClusterNode n = clusters[idx];
+	if (alive) {
+		ClusterNode n = clusters[idx];
 
-	// Stage 0: 64 KiB page-pool residency check + graceful parent-cut fallback
-	bool holdAsFallback = false;
-	if (pc.surfaceInfo.z != 0u) {
-		uint selfState = pageStateTable[n.pageAndFlags.x];
-		if (selfState != 1u) return; // Unresident or Pending -> parent will draw instead
-		if (n.pageAndFlags.y != 0xFFFFFFFFu) {
-			uint childState = pageStateTable[n.pageAndFlags.y];
-			if (childState != 1u) holdAsFallback = true;
+		// Stage 0: 64 KiB page-pool residency check + graceful parent-cut fallback
+		bool holdAsFallback = false;
+		if (pc.surfaceInfo.z != 0u) {
+			uint selfState = pageStateTable[n.pageAndFlags.x];
+			if (selfState != 1u) alive = false;
+			else if (n.pageAndFlags.y != 0xFFFFFFFFu) {
+				uint childState = pageStateTable[n.pageAndFlags.y];
+				if (childState != 1u) holdAsFallback = true;
+			}
+		}
+
+		if (alive) {
+			float3 origin = pc.tileOriginAndCount.xyz;
+			float4 worldSphere = float4(n.sphere.xyz + origin, n.sphere.w);
+			float4 worldParent = float4(n.parentSphere.xyz + origin, n.parentSphere.w);
+
+			float3 cam = frame.camPosAndProj.xyz;
+			float projScale = frame.camPosAndProj.w;
+			float thresholdPx = frame.thresholdAndFlags.x;
+			bool backfaceCull = frame.thresholdAndFlags.z > 0.5f;
+			bool frustumCull = frame.thresholdAndFlags.w > 0.5f;
+
+			// Stage 1: Continuous DAG error cut
+			float selfPx = projectedErrorPx(n.errorAndDraw.x, worldSphere, cam, projScale);
+			float parentPx = projectedErrorPx(n.errorAndDraw.y, worldParent, cam, projScale);
+			bool passesCut = (selfPx <= thresholdPx && parentPx > thresholdPx) || (holdAsFallback && parentPx > thresholdPx);
+			if (!passesCut) alive = false;
+
+			// Stage 2: 6-plane frustum sphere cull
+			if (alive && frustumCull && !frustumVisible(worldSphere)) alive = false;
+
+			// Stage 3: Normal-cone backface cluster cull
+			if (alive && backfaceCull && n.cone.w < 1.0f) {
+				float3 toCluster = worldSphere.xyz - cam;
+				float len = length(toCluster);
+				if (len > 1e-4f && dot(toCluster, n.cone.xyz) >= n.cone.w * len + max(worldSphere.w, 0.0f))
+					alive = false;
+			}
+
+			// Stage 4: Reverse-Z 4-tap Hi-Z occlusion cull
+			if (alive && hizOccluded(worldSphere, cam)) alive = false;
+
+			if (alive) {
+				firstIndex = asuint(n.errorAndDraw.z);
+				indexCount = asuint(n.errorAndDraw.w);
+			}
 		}
 	}
 
-	float3 origin = pc.tileOriginAndCount.xyz;
-	float4 worldSphere = float4(n.sphere.xyz + origin, n.sphere.w);
-	float4 worldParent = float4(n.parentSphere.xyz + origin, n.parentSphere.w);
-
-	float3 cam = frame.camPosAndProj.xyz;
-	float projScale = frame.camPosAndProj.w;
-	float thresholdPx = frame.thresholdAndFlags.x;
-	bool backfaceCull = frame.thresholdAndFlags.z > 0.5f;
-	bool frustumCull = frame.thresholdAndFlags.w > 0.5f;
-
-	// Stage 1: Continuous DAG error cut
-	float selfPx = projectedErrorPx(n.errorAndDraw.x, worldSphere, cam, projScale);
-	float parentPx = projectedErrorPx(n.errorAndDraw.y, worldParent, cam, projScale);
-	bool passesCut = (selfPx <= thresholdPx && parentPx > thresholdPx) || (holdAsFallback && parentPx > thresholdPx);
-	if (!passesCut) return;
-
-	// Stage 2: 6-plane frustum sphere cull
-	if (frustumCull && !frustumVisible(worldSphere)) return;
-
-	// Stage 3: Normal-cone backface cluster cull
-	if (backfaceCull && n.cone.w < 1.0f) {
-		float3 toCluster = worldSphere.xyz - cam;
-		float len = length(toCluster);
-		if (len > 1e-4f && dot(toCluster, n.cone.xyz) >= n.cone.w * len + max(worldSphere.w, 0.0f))
-			return;
-	}
-
-	// Stage 4: Reverse-Z 4-tap Hi-Z occlusion cull
-	if (hizOccluded(worldSphere, cam)) return;
-
-	// Stage 5: In-compute index compaction into indirect command buffer
-	uint firstIndex = asuint(n.errorAndDraw.z);
-	uint indexCount = asuint(n.errorAndDraw.w);
+	// Stage 5: Wave-aggregated atomic index compaction (1 atomic per wave instead of 64)
 	uint cmdBase = pc.surfaceInfo.x;
-	uint dstFirst = 0u;
-	InterlockedAdd(cmdBuf[cmdBase], indexCount, dstFirst);
+	uint myCount = alive ? indexCount : 0u;
+	uint waveTotal = WaveActiveSum(myCount);
+	uint waveOffset = WavePrefixSum(myCount);
+	uint waveBase = 0u;
+	if (WaveIsFirstLane() && waveTotal > 0u) {
+		InterlockedAdd(cmdBuf[cmdBase], waveTotal, waveBase);
+	}
+	uint dstFirst = WaveReadLaneFirst(waveBase) + waveOffset;
+
+	if (!alive || indexCount == 0u) return;
 
 	if (pc.surfaceInfo.y != 0u) {
-		uint srcW = firstIndex >> 1u;
-		uint dstW = dstFirst >> 1u;
-		uint wCnt = indexCount >> 1u;
-		for (uint i = 0u; i < wCnt; i++)
-			dstIdx[dstW + i] = srcIdx[srcW + i];
+		// 16-bit index compaction: safe for arbitrary odd firstIndex / odd indexCount
+		uint copied = 0u;
+		if ((dstFirst & 1u) != 0u) {
+			writeU16Atomic(dstFirst, readU16(firstIndex));
+			copied = 1u;
+		}
+		uint rem = indexCount - copied;
+		uint pairs = rem >> 1u;
+		uint dWord = (dstFirst + copied) >> 1u;
+		uint sBase = firstIndex + copied;
+		if ((sBase & 1u) == 0u) {
+			uint sWord = sBase >> 1u;
+			for (uint i = 0u; i < pairs; i++)
+				dstIdx[dWord + i] = srcIdx[sWord + i];
+		} else {
+			for (uint i = 0u; i < pairs; i++) {
+				uint lo = readU16(sBase + i * 2u);
+				uint hi = readU16(sBase + i * 2u + 1u);
+				dstIdx[dWord + i] = lo | (hi << 16u);
+			}
+		}
+		if ((rem & 1u) != 0u) {
+			uint last = copied + pairs * 2u;
+			writeU16Atomic(dstFirst + last, readU16(firstIndex + last));
+		}
 	} else {
 		for (uint i = 0u; i < indexCount; i++)
 			dstIdx[dstFirst + i] = srcIdx[firstIndex + i];

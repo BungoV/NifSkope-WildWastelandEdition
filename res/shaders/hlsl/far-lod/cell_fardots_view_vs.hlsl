@@ -53,6 +53,14 @@ VsOut main(VsIn i)
     float3 v = float3(FarDot4(dotRow[0], w), FarDot4(dotRow[1], w), FarDot4(dotRow[2], w));
     float4 c = FarProj(v);
     o.dotView = v;
+    // Guard dots behind or on the camera plane against 1/0 Inf/NaN
+    if (c.w <= 1e-6f) {
+        o.dotSigma = 1.0f;
+        o.dotValue = float3(0.0f, 0.0f, 0.0f);
+        o.wwPointCoord = float2(0.0f, 0.0f);
+        o.pos = float4(0.0f, 0.0f, -2.0f, 1.0f);
+        return o;
+    }
     float d = max(length(i.vertexPosition - dotCam), 1.0f);
     float fade = (dotRed & 1) != 0 ? 1.0f : smoothstep(dotBand.x, dotBand.y, d);
     o.dotSigma = max(0.60000002384185791015625f, (dotFocal * dotBulb) / d);

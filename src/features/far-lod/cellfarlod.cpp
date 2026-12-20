@@ -482,7 +482,7 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 	const int h = std::max( 0, ( n - 1 ) / 2 );
 	const int bx0 = cx - h, by0 = cy - h, bx1 = cx + h, by1 = cy + h;
 	// lane CELLSTREAM1: objects and cards leave out every cell a 5x5 round any roam position can load
-	const int sr = stream ? std::max( 0, stream->roam ) + 2 : 0;
+	const int sr = stream ? std::max( 0, stream->roam ) + h : 0;
 	const int ox0 = stream ? cx - sr : bx0, oy0 = stream ? cy - sr : by0;
 	const int ox1 = stream ? cx + sr : bx1, oy1 = stream ? cy + sr : by1;
 	if ( stream ) {
@@ -1065,11 +1065,12 @@ QString cellFarLodAppend( NifModel * nif, const QModelIndex & iRoot, const EsmWo
 	}
 
 	/* Double ground, read back from the document: far terrain (and water) triangles whose center lies over
-	 * the loaded block. 0 means the cut works. */
+	 * the loaded block. 0 means the cut works. Wave 303: gated behind WW_CELL_FARLOD_CRACK_AUDIT=1 so normal
+	 * cell loads do not pay for an unconditional CPU software rasterization of every far-terrain triangle. */
 	qint64 doubleGround = 0, readTris = 0, waterOver = 0, waterTris = 0, vanOver = 0, vanTris = 0;
 	QMap<QString, QString> vanWhere;   // the shapes a vanilla-over-ours count comes from, with their centres' box
 	QHash<QString, std::array<float, 5>> vanBox;
-	{
+	if ( wwEnvIsSet( "WW_CELL_FARLOD_CRACK_AUDIT" ) ) {
 		// where OUR terrain draws, ring by ring: our built rect minus the footprint inside
 		auto oursDraws = [&]( float x, float y ) {
 			for ( size_t j = 0; j < rings.size(); j++ ) {

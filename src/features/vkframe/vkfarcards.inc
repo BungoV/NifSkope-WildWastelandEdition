@@ -813,9 +813,10 @@ bool farTwinNative( std::uintptr_t key, int type, int w, int h, int layers, unsi
 		if ( s.glCtx == nullptr && s.tex == 0 && s.type == type && s.w == w && s.h == h && s.d == layers && s.glFmt == glFmt && s.levels == levels )
 			return true;
 	}
-	drain();
-	v.vkDeviceWaitIdle( v.dev );
+	// Wave 303: Only stall/drain when replacing an existing twin, never on brand-new key inserts
 	if ( it != C.twins.end() ) {
+		drain();
+		v.vkDeviceWaitIdle( v.dev );
 		C.st.mb -= it->second.mb;
 		sharedFree( it->second, !view().native && gl().ok && it->second.glCtx && it->second.glCtx == gl().ctx );
 		C.twins.erase( it );

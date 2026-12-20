@@ -1538,8 +1538,16 @@ float3 wwFogFx(inout float3 lin, float3 posView, bool additive)
 void frag_main()
 {
     wwAirFree = false;
-    float2 r = (wwPointCoord - 0.5f.xx) * ((2.0f * ceil(3.0f * dotSigma)) + 1.0f);
-    float g = exp((-dot(r, r)) / ((2.0f * dotSigma) * dotSigma));
+    float side = min((2.0f * ceil(3.0f * dotSigma)) + 1.0f, 63.0f);
+    float2 r = (wwPointCoord - 0.5f.xx) * side;
+    float r2 = dot(r, r);
+    // Pre-reject corners past 3 sigma before paying for exp()
+    float inv2Sig2 = 1.0f / ((2.0f * dotSigma) * dotSigma);
+    if (r2 * inv2Sig2 > 4.50986f)
+    {
+        discard;
+    }
+    float g = exp(-r2 * inv2Sig2);
     // past 3 sigma: the sprite's corners stay the sky's
     if (g < 0.010999999940395355224609375f)
     {

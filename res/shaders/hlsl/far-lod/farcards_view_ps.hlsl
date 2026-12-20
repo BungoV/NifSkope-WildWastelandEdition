@@ -364,19 +364,12 @@ float coverageOf(float a)
 float covAt(float2 uv)
 {
     int2 sz = int2(spvTextureSize(ColourSheet, uint(0), dummy_parameter));
-    float2 p = (uv * float2(sz)) - 0.5f.xx;
-    float2 fl = floor(p);
-    int2 i0 = int2(fl);
-    float2 f = p - fl;
-    int2 mx = sz - int2(1, 1);
-    float aArg4 = ColourSheet.Load(int3(clamp(i0, int2(0, 0), mx), 0)).w;
-    float a00 = coverageOf(aArg4);
-    float aArg3 = ColourSheet.Load(int3(clamp(i0 + int2(1, 0), int2(0, 0), mx), 0)).w;
-    float a10 = coverageOf(aArg3);
-    float aArg2 = ColourSheet.Load(int3(clamp(i0 + int2(0, 1), int2(0, 0), mx), 0)).w;
-    float a01 = coverageOf(aArg2);
-    float aArg = ColourSheet.Load(int3(clamp(i0 + int2(1, 1), int2(0, 0), mx), 0)).w;
-    float a11 = coverageOf(aArg);
+    float2 f = frac((uv * float2(sz)) - 0.5f.xx);
+    float4 g = ColourSheet.GatherAlpha(_ColourSheet_sampler, uv);
+    float a00 = coverageOf(g.w);
+    float a10 = coverageOf(g.z);
+    float a01 = coverageOf(g.x);
+    float a11 = coverageOf(g.y);
     return lerp(lerp(a00, a10, f.x), lerp(a01, a11, f.x), f.y);
 }
 
@@ -3388,16 +3381,9 @@ void frag_main()
         {
             float za = z0.z / z0.w;
             float zb = z1.z / z1.w;
-            float znPick;
-            if (cardZcullRed)
-            {
-                znPick = max(za, zb);
-            }
-            else
-            {
-                znPick = min(za, zb);
-            }
-            float zn = min((znPick * 0.5f) + 0.5f, 1.0f);
+            // Vulkan Reverse-Z [0, 1]: nearest bound is max(za, zb) (red flips to far bound min(za, zb))
+            float znPick = cardZcullRed ? min(za, zb) : max(za, zb);
+            float zn = clamp(znPick, 0.0f, 1.0f);
             if (zn < (cardSceneDepth.Load(int3(int2(gl_FragCoord.xy), 0)).x - 2.384185791015625e-07f))
             {
                 discard;

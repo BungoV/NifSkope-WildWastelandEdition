@@ -1010,6 +1010,7 @@ bool fxWork( std::string & why );
 void fxDrop();
 bool farRecord( std::string & why );  // lane VKFAR1 (vkfardots.inc): fxWork's kind 2
 bool fcRecord( std::string & why );   // lane VKFAR2 (vkfarcardsdraw.inc): fxWork's kind 3
+void farDotsFree();                   // Wave 303 (vkfardots.inc): release FarDots Vulkan handles on shutdown
 void fcDrawDrop();                    // Wave 150D.4: view-slot pass / pipes cleanup
 bool waterRecord( std::string & why );  // lane VKWATER3 (vkwater.inc): fxWork's kind 4 (VKFAR2: and 5, the far LOD rings)
 bool fbRecord( std::string & why );  // lane VKFAR2 (vkfogbloom.inc): fxWork's kind 6, the fog bloom
@@ -4810,6 +4811,7 @@ void shutdown()
 	if ( const int ot = objTexFree() )
 		std::fprintf( stderr, "vk objtex: shutdown, %d cache twins handed to farCardsFree (GL names kept)\n", ot );
 	farCardsFree( gl().ok );  // lane VKFAR1 round 2: the far cards' twins
+	farDotsFree();            // Wave 303: release FarDots pipelines/buffers/descriptors (fixes VUID-01026)
 	// the temporal AA's crossing semaphores (GL's names); its pipelines stay with the device
 	Taa & A = taa();
 	if ( A.glDone || A.pending ) {

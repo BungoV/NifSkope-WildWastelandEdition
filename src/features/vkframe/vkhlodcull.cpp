@@ -554,7 +554,32 @@ int runGpuSelfTest( std::string & logOut )
 			check( cullOk && hres.survivingIndices == 6u,
 				"GPU Reverse-Z Hi-Z occlusion-culled hidden cluster (z=0.5 < 0.9) and kept front cluster (z=0.95)" );
 
-			// 5. Wave 294 (#6): Zero-readback GPU vkCmdDrawIndexedIndirectCount path in DEVICE_LOCAL VRAM
+			// 5. Wave 303: Half-screen top-half occluder Y-flip test + odd u16 indexCount compaction test
+			{
+				// Top half of Hi-Z image (rows 0..63 -> NDC y in [0, +1]) has wall at z=0.9; bottom half (rows 64..127 -> NDC y in [-1, 0]) is open sky (z=0.0)
+				std::vector<float> halfZ( 256u * 128u, 0.0f );
+				for ( std::uint32_t y = 0; y < 64u; y++ )
+					for ( std::uint32_t x = 0; x < 256u; x++ )
+						halfZ[size_t( y ) * 256u + x] = 0.9f;
+				const bool halfOk = uploadAndBuildHiZGpu( halfZ.data(), 256u, 128u, nullptr, nullptr );
+				std::vector<ClusterNodeGpu> ynodes( 2 );
+				// Node 0: top half (NDC y = +0.5), behind top wall (z = 0.5 < 0.9), 6 indices -> MUST be culled!
+				ynodes[0].sphere[0] = 0.0f; ynodes[0].sphere[1] = 0.5f; ynodes[0].sphere[2] = 0.5f; ynodes[0].sphere[3] = 0.05f;
+				ynodes[0].cone[3] = 1.5f;
+				ynodes[0].errorAndDraw[0] = 0.0f; ynodes[0].errorAndDraw[1] = 1e9f;
+				ynodes[0].errorAndDraw[2] = u32AsFloat( 0u ); ynodes[0].errorAndDraw[3] = u32AsFloat( 6u );
+				// Node 1: bottom half (NDC y = -0.5), open sky (z = 0.5 > 0.0), odd 3 indices -> MUST survive!
+				ynodes[1] = ynodes[0];
+				ynodes[1].sphere[1] = -0.5f;
+				ynodes[1].errorAndDraw[2] = u32AsFloat( 6u ); ynodes[1].errorAndDraw[3] = u32AsFloat( 3u );
+				std::vector<std::uint16_t> yidx = { 100u, 101u, 102u, 103u, 104u, 105u, 200u, 201u, 202u };
+				BatchCullResult yres;
+				const bool yCullOk = halfOk && cullClusterBatchGpu( ynodes, yidx, hpages, fp, false, yres );
+				const bool yExact = yCullOk && yres.survivingIndices == 3u;
+				check( yExact, "GPU Hi-Z top-half Y-orientation (top=6 culled, bottom=3 odd kept)" );
+			}
+
+			// 6. Wave 294 (#6): Zero-readback GPU vkCmdDrawIndexedIndirectCount path in DEVICE_LOCAL VRAM
 			ZeroReadbackIndirectHandles zrh{};
 			const bool zrOk = cullClusterBatchGpuZeroReadback( hnodes, hidx, hpages, fp, false, zrh );
 			check( zrOk && zrh.hasDrawIndirectCountFn && zrh.compactedIndexBuf != VK_NULL_HANDLE
@@ -932,10 +957,19 @@ struct PersistentVkCullSession {
 		VkMemoryAllocateInfo mai{};
 		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 		mai.allocationSize = mr.size;
-		const VkMemoryPropertyFlags memFlags = deviceLocal
-			? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-			: ( VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
-		mai.memoryTypeIndex = findMemType( mp, mr.memoryTypeBits, memFlags );
+		std::uint32_t memIdx = 0xFFFFFFFFu;
+		if ( deviceLocal ) {
+			memIdx = findMemType( mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+		} else {
+			// Prefer HOST_CACHED for fast host readback when available
+			if ( usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT )
+				memIdx = findMemType( mp, mr.memoryTypeBits,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT );
+			if ( memIdx == 0xFFFFFFFFu )
+				memIdx = findMemType( mp, mr.memoryTypeBits,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		}
+		mai.memoryTypeIndex = memIdx;
 		vkAllocateMemory( dev, &mai, nullptr, &b.mem );
 		vkBindBufferMemory( dev, b.buf, b.mem, 0 );
 		if ( !deviceLocal )
@@ -1067,10 +1101,18 @@ bool cullClusterBatchGpu( const std::vector<ClusterNodeGpu> & nodes,
 	auto mix64 = [&]( std::uint64_t v ) { bh ^= v; bh *= 0x100000001B3ULL; };
 	mix64( nodes.size() ); mix64( paddedSrc.size() );
 	if ( !nodes.empty() ) {
-		std::uint64_t a = 0, b = 0;
-		std::memcpy( &a, &nodes.front(), 8 );
-		std::memcpy( &b, &nodes.back(), 8 );
-		mix64( a ); mix64( b );
+		const std::size_t n = nodes.size();
+		const std::size_t picks[5] = { 0u, n / 4u, n / 2u, ( n * 3u ) / 4u, n - 1u };
+		for ( std::size_t pi : picks ) {
+			const auto * words = reinterpret_cast<const std::uint64_t *>( &nodes[pi] );
+			for ( std::size_t w = 0; w < sizeof( ClusterNodeGpu ) / 8u; w++ )
+				mix64( words[w] );
+		}
+	}
+	if ( !paddedSrc.empty() ) {
+		mix64( paddedSrc.front() );
+		mix64( paddedSrc[paddedSrc.size() / 2u] );
+		mix64( paddedSrc.back() );
 	}
 	const bool needUpload = devReallocN || devReallocS || ( bh != s.uploadedBatchHash );
 	if ( needUpload ) {
@@ -1184,12 +1226,20 @@ bool uploadAndBuildHiZGpu( const float * revZDepthMip0, std::uint32_t w, std::ui
 	if ( w == dstW && h == dstH ) {
 		std::memcpy( dstPx, revZDepthMip0, size_t( stageBytes ) );
 	} else {
-		// Conservative nearest-min resample into 256x128 Reverse-Z mip 0
+		// Wave 303: True conservative min-reduction over [sx0..sx1] x [sy0..sy1] in Reverse-Z so we never falsely occlude
 		for ( std::uint32_t y = 0; y < dstH; y++ ) {
-			const std::uint32_t sy = ( y * h ) / dstH;
+			const std::uint32_t sy0 = ( y * h ) / dstH;
+			const std::uint32_t sy1 = std::min( h, std::max( sy0 + 1u, ( ( y + 1u ) * h + dstH - 1u ) / dstH ) );
 			for ( std::uint32_t x = 0; x < dstW; x++ ) {
-				const std::uint32_t sx = ( x * w ) / dstW;
-				dstPx[size_t( y ) * dstW + x] = revZDepthMip0[size_t( sy ) * w + sx];
+				const std::uint32_t sx0 = ( x * w ) / dstW;
+				const std::uint32_t sx1 = std::min( w, std::max( sx0 + 1u, ( ( x + 1u ) * w + dstW - 1u ) / dstW ) );
+				float minZ = 1.0f;
+				for ( std::uint32_t sy = sy0; sy < sy1; sy++ ) {
+					const float * row = revZDepthMip0 + size_t( sy ) * w;
+					for ( std::uint32_t sx = sx0; sx < sx1; sx++ )
+						if ( row[sx] < minZ ) minZ = row[sx];
+				}
+				dstPx[size_t( y ) * dstW + x] = minZ;
 			}
 		}
 	}
@@ -1371,10 +1421,18 @@ bool cullClusterBatchGpuZeroReadback( const std::vector<ClusterNodeGpu> & nodes,
 	auto mix64 = [&]( std::uint64_t v ) { bh ^= v; bh *= 0x100000001B3ULL; };
 	mix64( nodes.size() ); mix64( paddedSrc.size() );
 	if ( !nodes.empty() ) {
-		std::uint64_t a = 0, b = 0;
-		std::memcpy( &a, &nodes.front(), 8 );
-		std::memcpy( &b, &nodes.back(), 8 );
-		mix64( a ); mix64( b );
+		const std::size_t n = nodes.size();
+		const std::size_t picks[5] = { 0u, n / 4u, n / 2u, ( n * 3u ) / 4u, n - 1u };
+		for ( std::size_t pi : picks ) {
+			const auto * words = reinterpret_cast<const std::uint64_t *>( &nodes[pi] );
+			for ( std::size_t w = 0; w < sizeof( ClusterNodeGpu ) / 8u; w++ )
+				mix64( words[w] );
+		}
+	}
+	if ( !paddedSrc.empty() ) {
+		mix64( paddedSrc.front() );
+		mix64( paddedSrc[paddedSrc.size() / 2u] );
+		mix64( paddedSrc.back() );
 	}
 	const bool needUpload = devReallocN || devReallocS || ( bh != s.uploadedBatchHash );
 	if ( needUpload ) {

@@ -1505,8 +1505,18 @@ void forget( const void * nif )
 	auto it = docs().find( nif );
 	if ( it == docs().end() )
 		return;
-	if ( it->gpu.ctx )
+	if ( it->gpu.ctx ) {
 		graveyard().push_back( it->gpu );	// GL objects go with the next pass on their context
+	} else if ( it->gpu.vkSlot >= 0 && it->gpu.vkSlot < kVkSlots ) {
+		// Wave 303: Release pure-Vulkan slot & shared targets so closing cells never leaks g_vkUsed or VRAM
+		for ( int slot = 0; slot < 6; slot++ ) {
+			if ( it->gpu.vkShared & ( 1 << slot ) )
+				WwVkPresent::sharedTargetDrop( vkKeyOf( it->gpu, slot ) );
+		}
+		if ( it->gpu.vkShared & ( 1 << 8 ) )
+			WwVkPresent::sharedTargetDrop( vkKeyOf( it->gpu, 2 ) + 0x10000u );
+		g_vkUsed[it->gpu.vkSlot] = false;
+	}
 	docs().erase( it );
 }
 
@@ -1575,18 +1585,22 @@ void pass( Scene * scene )
 				&& WwVkPresent::sharedUploadNative( k0, d.grid.data(), d.grid.size() * sizeof( quint32 ), 0, 0, false, why ) )
 				d.gpu.vkShared |= ( 1 << 0 );
 		}
-		if ( !d.recs.empty() ) {
+		if ( !( d.gpu.vkShared & ( 1 << 6 ) ) && !d.recs.empty() ) {
 			const std::uintptr_t kr = vkKeyOf( d.gpu, 0 ) + 0x10000u;
-			WwVkPresent::farTexelBufferSetNative( kr, d.recs.data(), d.recs.size() * sizeof( float ), GL_RGBA32F, why );
+			if ( WwVkPresent::farTexelBufferSetNative( kr, d.recs.data(), d.recs.size() * sizeof( float ), GL_RGBA32F, why ) )
+				d.gpu.vkShared |= ( 1 << 6 );
 		}
-		if ( !d.ids.empty() ) {
+		if ( !( d.gpu.vkShared & ( 1 << 7 ) ) && !d.ids.empty() ) {
 			const std::uintptr_t ki = vkKeyOf( d.gpu, 1 ) + 0x10000u;
-			WwVkPresent::farTexelBufferSetNative( ki, d.ids.data(), d.ids.size() * sizeof( float ), GL_RGBA32F, why );
+			if ( WwVkPresent::farTexelBufferSetNative( ki, d.ids.data(), d.ids.size() * sizeof( float ), GL_RGBA32F, why ) )
+				d.gpu.vkShared |= ( 1 << 7 );
 		}
-		if ( !d.binTex.empty() && d.binNx > 0 && d.binNy > 0 ) {
+		if ( !( d.gpu.vkShared & ( 1 << 8 ) ) && !d.binTex.empty() && d.binNx > 0 && d.binNy > 0 ) {
 			const std::uintptr_t kb = vkKeyOf( d.gpu, 2 ) + 0x10000u;
-			if ( WwVkPresent::sharedTargetNative( kb, 0, d.binNx, d.binNy, 1, GL_RG32F, why, 1 ) )
-				WwVkPresent::sharedUploadNative( kb, d.binTex.data(), d.binTex.size() * sizeof( float ), 0, 0, false, why );
+			// Wave 303: d.binTex packs 4 floats/texel (RGBA32F), NOT RG32F (was 2x overrun & re-uploaded every frame!)
+			if ( WwVkPresent::sharedTargetNative( kb, 0, d.binNx, d.binNy, 1, GL_RGBA32F, why, 1 )
+				&& WwVkPresent::sharedUploadNative( kb, d.binTex.data(), d.binTex.size() * sizeof( float ), 0, 0, false, why ) )
+				d.gpu.vkShared |= ( 1 << 8 );
 		}
 		d.gpu.ready = ( d.gpu.vkShared & ( 1 << 0 ) ) ? 1 : 0;
 		return;
