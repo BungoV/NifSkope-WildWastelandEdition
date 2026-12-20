@@ -2462,8 +2462,9 @@ into this plan.
    ghosting.
 
    **Measured 2026-12-20 (lane COLLAPSE1, offline, no build): in the default bake
-   only one switch can be morphed, and a closest-surface collapse map removes
-   almost none of its pop.** NOT BUILT; nothing below changes a file the runtime
+   only one switch can be morphed (a tree's LOD4 → LOD8), and what changes on
+   screen there is what the alpha cards' images draw, which a vertex morph cannot
+   move.** NOT BUILT; nothing below changes a file the runtime
    reads.
 
    *What the runtime switches between* (FO4CS branch `bungo1`, read this lane):
@@ -2506,9 +2507,11 @@ into this plan.
    * known answers over 30 bases: a mesh against itself reads p99 4.82 u at the
      median (max 12.82; sample spacing 4.20 u), the sampling floor. The same mesh
      moved 10 u reads 10.56 / 10.96 / 12.04 u (p10 / p50 / p90). A first run at 40,000 samples
-     had a 7.6 u floor (about 1.4 px at 7,168 u) and was discarded;
+     had a 7.6 u floor (1.5 px at 7,168 u) and was discarded;
    * classifier: 2,292 of 2,347 instances are trees, on 22 bases, and the model
-     path of all 22 says `Trees`;
+     path of all 22 says `Trees`. The per-base placement counts below
+     (1,563 + 736 = 2,299) count every placement of a tree base; 7 of those carry
+     seed 0;
    * frame refuter: 1,222 bases have a bounding-box centre shift of 5 % of the
      half-diagonal or more between the two meshes. One example, `00001b62`, reads
      589 u coarse → fine against a 348 u half-diagonal. The proxy is in another frame
@@ -2532,8 +2535,9 @@ into this plan.
    ≥ 4 px 49.2 %. Floor (2 × spacing) 0.96 px at the median. This is the bigger
    and more common transition, and no collapse map can serve it.
 
-   **The tree switch, LOD4 → LOD8 at 20,000 u** (pop p99 in px at each base's mean
-   placement scale; "after" = coarse → fine p99, what a projection morph leaves):
+   **The tree switch, LOD4 → LOD8 at 20,000 u, geometry** (two-way surface
+   distance between the card QUADS, not the visible leaves; pop p99 in px at each
+   base's mean placement scale; "after" = coarse → fine p99, what a projection morph leaves):
    * 20 bases have a distinct LOD8 (1,563 placements); 2 have none (736
      placements, card from 20,000 u); 0 reuse the LOD4 mesh;
    * under 5 px, 875 placements: the blasted and burnt trees (2.1 to 5.0 px),
@@ -2545,24 +2549,48 @@ into this plan.
      41.0 → 21.8 to 44.2;
    * floors 0.18 to 1.00 px.
 
-   "After" is about the same as the pop on every base, and larger on 16 of 20.
-   It can be larger because the pop is the p99 over both directions pooled and
-   "after" is one direction alone. The LOD8 meshes carry surface the LOD4 meshes do
-   not have, so sliding LOD4's vertices onto LOD8 leaves that surface to appear
-   at the switch anyway. These are independently authored meshes, so an exact
-   vertex correspondence does not exist.
+   These are quad distances. On every base LOD4 is 12 to 114 triangles and LOD8
+   2 to 6 (alpha-tested cards), and both bound the same tree: bounding-box centres
+   agree within 0.01 to 0.19 of the half-diagonal and extents within about 20 %
+   (`treeframe.py`). "After" is at least the pop on 16 of 20 bases. That says the
+   LOD8 cards stand where no LOD4 card does; it does not say the leaves move that far.
+
+   **Checked against a frame** (`treeshot.ps1`, `treemask.py`, sheet
+   `notes/autorun1219/shots/item6_tree_lod4_lod8.png`, all local). Both slots of
+   `TreeMapleForest2` and `TreeElmFree01` were extracted from the game archives
+   and rendered by FusionSkope under one pinned orthographic front camera per tree
+   (`upp` read back from `ww_camera_pin.log`: 4.108 and 4.865 u/px), with the
+   alpha cut on and the colour unlit. The table gives silhouette boundary distance
+   at 20,000 u and each base's mean scale. Known answer: a 5 render-px shift reads
+   p99 5.0 to 5.1.
+
+   | base | IoU | LOD4 → LOD8 p99 | LOD8 → LOD4 p99 | geometry pop above |
+   |---|---|---|---|---|
+   | `TreeMapleForest2` | 0.34 | 4.4 px (74 u) | 9.0 px (152 u) | 13.3 px |
+   | `TreeElmFree01` | 0.44 | 1.7 px (34 u) | 2.4 px (49 u) | 41.0 px |
+
+   On the elm the quad metric is 17 times the silhouette figure; on the maple it is the right order.
+   The pictures show why. The envelope barely changes (area ratio 1.01 and 1.18),
+   and the difference is in which branches the card images draw: LOD8 is the
+   tree redrawn on fewer cards, and the maple's trunk sits visibly to one side. A
+   vertex morph slides the quads but cannot change what their textures draw, so
+   it does not remove this pop. Limits: one view per tree; the colour did not
+   resolve (white); the IoU is at render resolution, about 4 times the tree's size
+   on screen at 20,000 u.
 
    **Conclusion: item 6 has no worthwhile target in the default bake.** The
    handover is not morphable (the engine draws the near side), and on the tree
-   switch a projection collapse map leaves about the pop it was meant to
-   remove. An exact collapse map belongs to the opt-in `--native-ladder`. Its
-   levels come from one simplifier, so each is a vertex subset of the one before,
-   and the map is exact there. That waits on item 5's weld repair, which comes
+   switch the difference a player sees is in the card images, which a vertex
+   morph cannot move. An exact collapse map belongs to the opt-in `--native-ladder`. Its
+   levels come from meshoptimizer (item 5), whose simplify returns indices into its
+   input vertices. A level's vertices are therefore a subset of the welded input,
+   and the collapse targets can be recovered exactly. I did not check whether each
+   level simplifies from the one before or from level 0. That waits on item 5's weld repair, which comes
    first and goes with Phase B.
 
    Not measured: UV and texture pop (geometry only), the card switch at
    90,000 u, the effect of fog and of the dissolve on what is seen, and 1440p and
-   2160p (multiply by 1.33 and 2.0). Nothing here was checked against a frame.
+   2160p (multiply by 1.33 and 2.0). Two trees were checked against a rendered frame (above); no handover was.
 7. **CDLOD terrain morphing + `TerrainConform` object ground-locking
    (`CdlodSelector`, `TerrainConform`):**
    Bake an 8-level per-object vertical delta (`deltas[0..7]`) evaluated in the
