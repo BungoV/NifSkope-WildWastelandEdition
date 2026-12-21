@@ -460,14 +460,12 @@ void frag_main()
 			h = S4 / n4;
 	}
 	float a = clamp( 1.0 - h.a, 0.0, 1.0 );
-	// Wave 279E: Smoothly fade volumetric clouds into the horizon near d.z = 0 so they never
-	// leave a razor-sharp horizontal cut against the lower hemisphere in open/lookdev scenes.
+	/* Wave 317t: no horizon fade here (279E's smoothstep( 0, 0.045, d.z )): it wiped the deck off the last 2.6 degrees over
+	 * the horizon, a white strip of clear sky under Rain, and every cloud below eye level from above the deck. The march
+	 * fades the rays under the planet's limb instead (cvLimb) */
 	{
 		float2 ndcH = uv * 2.0 - 1.0;
 		float3 dRay = normalize( mul( float3( ( ndcH.x + cvProj.z ) / cvProj.x, ( ndcH.y + cvProj.w ) / cvProj.y, -1.0 ), cvCam ) );
-		float hFade = smoothstep( 0.0, 0.045, dRay.z );
-		h.rgb *= hFade;
-		a *= hFade;
 		/* Wave 280B: the high ice sheet behind the volume (Fusion Shaders VolumetricCloudsCompositePS.hlsl: cl.rgb +=
 		 * T_vol x S_sheet), in the sky backdrop pass only (no scene depth: the sheet is behind anything drawn) */
 		if ( cvCi0.w > 0.5 && cvSceneZ.w < 0.5 && cvFront == 2 ) {

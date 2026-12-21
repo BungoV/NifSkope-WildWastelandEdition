@@ -652,6 +652,25 @@ void frag_main()
     {
         lo = min(lo, max(cvShaft.y, 0.0f));
     }
+    /* Wave 317t: a ray that meets the ground has no cloud, so under a deck the history (a quarter of the frame) blended
+     * emptiness into the horizon's last rows, and the clear sky behind shone through as a white line. From under the
+     * deck a ray just below the planet's limb takes the limb's cloud, faded out over the 0.045 below it (the scene's
+     * ground covers it; an open scene gets the soft edge Wave 279E faded in ABOVE the horizon in the composite). */
+    float cvLimb = 1.0f;
+    if (o.z < lo)
+    {
+        float rrLimb = 6360.0f / (6360.0f + max(o.z, 0.0f));
+        float muLimb = -sqrt(max(0.0f, 1.0f - (rrLimb * rrLimb)));
+        float muIn = muLimb + 0.0002f;	// past cvSphereGnd's tangent
+        if (d.z < muIn)
+        {
+            cvLimb = smoothstep(muLimb - 0.045f, muLimb, d.z);
+            if (cvLimb > 0.0f)
+            {
+                d = float3(normalize(d.xy) * sqrt(1.0f - (muIn * muIn)), muIn);
+            }
+        }
+    }
     float h0Arg4 = o.z;
     float3 dArg7 = d;
     float RArg4 = 6360.0f;
@@ -1157,7 +1176,7 @@ void frag_main()
         float3 Lh = (L * taH) + ((apH * (1.0f - taH)) * (1.0f - T));
         L = lerp(Lc, Lh, cvDeckL.y);
     }
-    cvOut = float4(L, T);
+    cvOut = float4(L * cvLimb, lerp(1.0f, T, cvLimb));
     cvDepth = dm.xxxx;
 }
 
