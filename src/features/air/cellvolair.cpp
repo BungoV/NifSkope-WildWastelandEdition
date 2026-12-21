@@ -133,6 +133,8 @@ struct VaState
 	// lane NIGHTHAZE1: red WW_CELL_AIR_RED=greyalbedo = the grey air (albedo 1 in every colour); shipped: the sky haze's
 	// albedo per colour (atmomath.h hazeAirAlbedo, cell_volair.frag airAlbedoD), so near fog and far haze match
 	bool greyAlbedo = false;
+	// Wave 317r red WW_CELL_AIR_RED=rawfogk: the native packs send the records' raw fog K (fogUnit 1), as before
+	bool rawFogK = false;
 	QString albedoNote = QStringLiteral( "grey" );
 	/* lane FOGLEAK1 (fog lit where no light reaches; only under the loader's WW_CELL_FOGLEAK, cell_volair.frag
 	 * WW_AIR_LEAK): reds WW_CELL_AIR_RED= 1 dalcenv (the env share the flat weather ambient), 2 nosungate (the sun past
@@ -194,6 +196,7 @@ VaState & vs()
 			s.envHue = d.envHue;
 			s.veilPhys = d.veilPhys;
 			s.greyAlbedo = d.greyAlbedo;
+			s.rawFogK = d.rawFogK;
 			s.leakRed = d.leakRed;
 			s.openEnv = d.openEnv;
 			s.askRed = d.askRed;
@@ -222,6 +225,7 @@ VaState & vs()
 			s.envHue = s.envHue || r == "envhue";	// lane FIX1101A
 			s.veilPhys = s.veilPhys || r == "veilphys";	// lane FARCITYWASH1
 			s.greyAlbedo = s.greyAlbedo || r == "greyalbedo";	// lane NIGHTHAZE1
+			s.rawFogK = s.rawFogK || r == "rawfogk";	// Wave 317r
 			s.openEnv = s.openEnv || r == "openenv";	// lane DARKAIR1
 			s.farOffRed = s.farOffRed || r == "faroff";	// SHAFTS1b
 			s.apStackRed = s.apStackRed || r == "apstack";	// SHAFTS1b
@@ -5045,6 +5049,17 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			natAxV[i] = lv[i] / ll;
 	}
 
+	/* Wave 317r: the fog's K rows as the frame draws them (lookdevstage.cpp wwLookdevFogDrawnK: colours in the light's units,
+	 * on the sky horizon's step) and fogUnit with them, as GL's air read them off the program. Sent raw, the records' 0..1
+	 * colours tinted the env share with their own hue (a cyan line on the sea's horizon under rain) and put the veil's rec
+	 * a light unit under its open. Red WW_CELL_AIR_RED=rawfogk: the records' K, fogUnit 1 */
+	float drawnK[6][4];
+	float drawnUnit = 1.0f;
+	const bool drawnOk = !s.rawFogK && wwLookdevFogDrawnK( drawnK, &drawnUnit );
+	if ( !drawnOk ) {
+		std::memcpy( drawnK, fog.K, sizeof drawnK );
+		drawnUnit = 1.0f;
+	}
 	auto packCommon = [&]( WwVkPresent::FxNativePack & pk, int stage ) {
 		pk.i1( "fogOn", 1 );
 		pk.i1( "ussCloudOn", cloudOn ? 1 : 0 );
@@ -5052,12 +5067,12 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			pk.m4( "ussCloudFromView", cloudFv );
 			pk.f4( "ussCloudFar", cloudFar[0], cloudFar[1], cloudFar[2], cloudFar[3] );
 		}
-		pk.f4v( "fogK", &fog.K[0][0], 6 );
+		pk.f4v( "fogK", &drawnK[0][0], 6 );
 		pk.f4( "fogView", fogView[0], fogView[1], fogView[2], fogView[3] );
 		pk.f1( "fogDistScale", distScale );
 		pk.f4( "fogSun", sunView[0], sunView[1], sunView[2], 0.0f );
 		pk.f4( "fogSunColour", sunDiff[0], sunDiff[1], sunDiff[2], 0.0f );
-		pk.f1( "fogUnit", 1.0f );
+		pk.f1( "fogUnit", drawnUnit );
 		pk.f4( "airMed", airMedV[0], airMedV[1], airMedV[2], airMedV[3] );
 		pk.f4( "airLayer", airLayerV[0], airLayerV[1], airLayerV[2], airLayerV[3] );
 		pk.f4( "airGround", airGroundV[0], airGroundV[1], airGroundV[2], airGroundV[3] );
@@ -5070,10 +5085,11 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		pk.i1( "airSunLayer", s.sunColumn ? 0 : 1 );
 		pk.i1( "airEnvFogHue", s.envHue ? 0 : 1 );
 		/* Wave 317p: two of GL's air terms the native pack dropped (read as 0): the haze albedo (NIGHTHAZE1) and the haze's
-		 * glow / overrides; red greyalbedo as on GL. The third, the veil (volVeil, FARCITYWASH1), stays OFF here: packed as
-		 * GL packed it, it took the sea's horizon under rain from cyan to black (9/10/10, cell -15,17 h14, red veilphys
-		 * back to 85/131/163). Its rec (the records' fog colour) and open (the cell sun + env, native units) do not
-		 * share a scale on this path; it needs that measured before it is switched on */
+		 * glow / overrides; red greyalbedo as on GL. Wave 317r: the third, the veil (volVeil, FARCITYWASH1), on the drawn K
+		 * above. On the records' raw K its rec sat a light unit under its open and took the sea's horizon under rain to black
+		 * (9/10/10, cell -15,17 h14); on the drawn K it greys Overcast's far sea, leaves Clear (h14, h23) and Rain h14 within
+		 * a run's noise, and takes Rain h23 down 0.6 of a level at the horizon. Off with red veilphys, and with the raw K (rawfogk / no weather) */
+		pk.i1( "volVeil", ( s.veilPhys || !drawnOk ) ? 0 : 1 );
 		pk.f3( "airAlbedoD", natAlb[0] - 1.0f, natAlb[1] - 1.0f, natAlb[2] - 1.0f );
 		pk.i1( "airXOn", natAxOn ? 1 : 0 );
 		if ( natAxOn ) {
@@ -5332,12 +5348,20 @@ bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool pro
 
 	WwVkPresent::FxNativePack pk( WwVkPresent::kT_volsky, int( std::size( WwVkPresent::kT_volsky ) ), t.loose );
 	pk.i1( "fogOn", 1 );
-	pk.f4v( "fogK", &fog.K[0][0], 6 );
+	{	// Wave 317r: the fog's K as the frame draws it, as in the air pass (red WW_CELL_AIR_RED=rawfogk: the records' K)
+		float dK[6][4];
+		float dU = 1.0f;
+		if ( vs().rawFogK || !wwLookdevFogDrawnK( dK, &dU ) ) {
+			std::memcpy( dK, fog.K, sizeof dK );
+			dU = 1.0f;
+		}
+		pk.f4v( "fogK", &dK[0][0], 6 );
+		pk.f1( "fogUnit", dU );
+	}
 	pk.f4( "fogView", vt.rotation( 0, 2 ) / sc, vt.rotation( 1, 2 ) / sc, vt.rotation( 2, 2 ) / sc, camZw - gzFrame );
 	pk.f1( "fogDistScale", 1.0f / sc );
 	pk.f4( "fogSun", sunView[0], sunView[1], sunView[2], 0.0f );
 	pk.f4( "fogSunColour", sunDiff[0], sunDiff[1], sunDiff[2], 0.0f );
-	pk.f1( "fogUnit", 1.0f );
 	pk.i1( "volOn", 1 );
 	pk.f4( "volRect", 0.0f, 0.0f, 1.0f / float( w ), 1.0f / float( h ) );
 	pk.i1( "volFarClamp", vk.farClamp ? 1 : 0 );

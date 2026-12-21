@@ -1833,6 +1833,55 @@ static bool wwFogHorizonSkyHue()
 	return red;
 }
 
+/* lane PHYSUNITS1 + MODULES1 M8 / R5A-1: the fog's K rows as they are drawn: the colours (rows 1..4) in the light's units
+ * (fogUnit lets the gray weight read the old scale) and, with the physical sky, on the sky horizon's luminance step
+ * (or its colour, red skyhue). Wave 317r: one place for it; the native (Vulkan) packs sent the records' raw K. */
+static void fogKDrawn( const WwFog & f, float out[6][4], float & fu, bool & horizon, float & gNear )
+{
+	fu = wwPhysSkyOn() ? currentLight().physFog : 1.0f;
+	float hz[3];
+	horizon = wwPhysSkyOn() && !wwFogHorizonRed() && wwAtmoHorizon( hz );
+	const bool skyHue = wwFogHorizonSkyHue();
+	gNear = 1.0f;
+	if ( horizon ) {	// MODULES1 M8: the far colours = the sky's horizon; the near ones scale by the same step
+		auto lum = []( const float * c ) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+		const float far[3] = { 0.5f * ( f.K[3][0] + f.K[4][0] ) * fu, 0.5f * ( f.K[3][1] + f.K[4][1] ) * fu,
+			0.5f * ( f.K[3][2] + f.K[4][2] ) * fu };
+		const float lf = lum( far ), lh = lum( hz );
+		gNear = lf > 1e-12f ? lh / lf : 1.0f;
+		static float said = -1.0f;
+		if ( std::abs( gNear - said ) > 0.02f * std::max( said, 1e-6f ) ) {
+			said = gNear;
+			fprintf( stderr, "fog horizon: sky %.4g %.4g %.4g (L %.4g), weather far L %.4g, fog x%.4g hue=%s (red WW_FOG_HORIZON_RED=1|skyhue)\n",
+				double( hz[0] ), double( hz[1] ), double( hz[2] ), double( lh ), double( lf ), double( gNear ),
+				skyHue ? "sky" : "record" );
+		}
+	}
+	for ( int k = 0; k < 6; k++ ) {
+		const float m = ( k >= 1 && k <= 4 ) ? fu * ( horizon ? gNear : 1.0f ) : 1.0f;
+		if ( horizon && skyHue && ( k == 3 || k == 4 ) ) {
+			out[k][0] = hz[0], out[k][1] = hz[1], out[k][2] = hz[2];
+		} else {
+			for ( int c = 0; c < 3; c++ )
+				out[k][c] = f.K[k][c] * m;
+		}
+		out[k][3] = f.K[k][3];
+	}
+}
+
+bool wwLookdevFogDrawnK( float K[6][4], float * unit )
+{
+	WwFog f;
+	if ( !wwLookdevFogNow( f ) )
+		return false;
+	float fu = 1.0f, gNear = 1.0f;
+	bool horizon = false;
+	fogKDrawn( f, K, fu, horizon, gNear );
+	if ( unit )
+		*unit = fu;
+	return true;
+}
+
 void wwLookdevFogUniforms( Scene * scene )
 {
 	PassTime::DrawCpuScope cpuT( PassTime::CpuFogUni );	// lane PERF2
@@ -1859,33 +1908,12 @@ void wwLookdevFogUniforms( Scene * scene )
 	prof.at( 4, "ground" );
 	const WwFog f = currentFog();
 	prof.at( 5, "currentfog" );
-	/* lane PHYSUNITS1: the fog's colours (fogK[1..4]) in the light's units; fogUnit lets the gray weight read the old scale */
-	const float fu = wwPhysSkyOn() ? currentLight().physFog : 1.0f;
-	float hz[3];
-	const bool horizon = wwPhysSkyOn() && !wwFogHorizonRed() && wwAtmoHorizon( hz );
-	const bool skyHue = wwFogHorizonSkyHue();
+	float fK[6][4], fu = 1.0f;
+	bool horizon = false;
 	float gNear = 1.0f;
-	if ( horizon ) {	// MODULES1 M8: the far colours = the sky's horizon; the near ones scale by the same step
-		auto lum = []( const float * c ) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
-		const float far[3] = { 0.5f * ( f.K[3][0] + f.K[4][0] ) * fu, 0.5f * ( f.K[3][1] + f.K[4][1] ) * fu,
-			0.5f * ( f.K[3][2] + f.K[4][2] ) * fu };
-		const float lf = lum( far ), lh = lum( hz );
-		gNear = lf > 1e-12f ? lh / lf : 1.0f;
-		static float said = -1.0f;
-		if ( std::abs( gNear - said ) > 0.02f * std::max( said, 1e-6f ) ) {
-			said = gNear;
-			fprintf( stderr, "fog horizon: sky %.4g %.4g %.4g (L %.4g), weather far L %.4g, fog x%.4g hue=%s (red WW_FOG_HORIZON_RED=1|skyhue)\n",
-				double( hz[0] ), double( hz[1] ), double( hz[2] ), double( lh ), double( lf ), double( gNear ),
-				skyHue ? "sky" : "record" );
-		}
-	}
-	for ( int k = 0; k < 6; k++ ) {
-		const float m = ( k >= 1 && k <= 4 ) ? fu * ( horizon ? gNear : 1.0f ) : 1.0f;
-		if ( horizon && skyHue && ( k == 3 || k == 4 ) )
-			prog->uni4f_l( prog->uniLocation( "fogK[%d]", k ), FloatVector4( hz[0], hz[1], hz[2], f.K[k][3] ) );
-		else
-			prog->uni4f_l( prog->uniLocation( "fogK[%d]", k ), FloatVector4( f.K[k][0] * m, f.K[k][1] * m, f.K[k][2] * m, f.K[k][3] ) );
-	}
+	fogKDrawn( f, fK, fu, horizon, gNear );
+	for ( int k = 0; k < 6; k++ )
+		prog->uni4f_l( prog->uniLocation( "fogK[%d]", k ), FloatVector4( fK[k][0], fK[k][1], fK[k][2], fK[k][3] ) );
 	prog->uni1f( "fogUnit", fu );
 	prof.at( 6, "fogk" );
 	// the view: posView = R (sc p) + t, so p = R^T (posView - t) / sc; the z row, measured from the ground

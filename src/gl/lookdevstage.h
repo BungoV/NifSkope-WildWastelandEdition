@@ -211,6 +211,9 @@ bool wwLookdevDalc( float rgb[6][3] );
  *  the exterior fog draws. False without a weather (out untouched). A Use Sky Lighting interior takes its colours. */
 struct WwFog;
 bool wwLookdevFogNow( WwFog & out );
+//! Wave 317r: the fog's K rows as the frame draws them (wwLookdevFogUniforms): colours in the light's units and on the sky
+//! horizon's step; *unit = fogUnit. The native packs send these, never WwFog::K raw. False with no weather
+bool wwLookdevFogDrawnK( float K[6][4], float * unit );
 /*! Lane EFFECTPARITY1: the weather's Effect Lighting colour (NAM0 row 9) at the hour, linear, blended as the
  *  Sunlight row. The game's sun carries it beside its diffuse and lit effects take it instead of the sunlight.
  *  False (rgb = the sunlight) without a weather. */
