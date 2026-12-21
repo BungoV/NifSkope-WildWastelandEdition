@@ -8,6 +8,7 @@
 #include "gl/celllooks.h"
 #include "gl/glnode.h"
 #include "gl/glscene.h"
+#include "gl/glshape.h"
 #include "model/nifmodel.h"
 #include "spells/blocks.h"
 
@@ -57,6 +58,87 @@ quint32 seaBody( const LodtFile & f, float & seaZ, quint32 * form = nullptr )
 		}
 	}
 	return seaId;
+}
+
+bool buildEndlessSeaGeometry( NifModel * nif, const QModelIndex & iShape, float seaZ, float farU, bool curve,
+	int & outRings, int & outVerts, int & outTris, double & outGrow )
+{
+	const double grow = 1.0 + 2.0 * M_PI / kSegments;
+	outGrow = grow;
+	std::vector<double> radii;
+	for ( double r = kFirstRing; ; r *= grow ) {
+		if ( r >= double( farU ) ) {
+			radii.push_back( double( farU ) );
+			break;
+		}
+		radii.push_back( r );
+	}
+	const int R = int( radii.size() );
+	const int nv = 1 + R * kSegments;
+	if ( nv > 65535 ) {
+		outRings = R;
+		outVerts = nv;
+		outTris = 0;
+		return false;
+	}
+	auto zAt = [&]( double r ) { return float( double( seaZ ) - ( curve ? r * r / ( 2.0 * kEarthU ) : 0.0 ) ); };
+	QVector<Triangle> tris;
+	tris.reserve( kSegments * ( 2 * R - 1 ) );
+	auto vid = [&]( int ring, int seg ) { return quint16( 1 + ring * kSegments + ( seg % kSegments ) ); };
+	for ( int j = 0; j < kSegments; j++ )
+		tris.append( Triangle( 0, vid( 0, j ), vid( 0, j + 1 ) ) );	// CCW seen from above, as the far water
+	for ( int i = 0; i + 1 < R; i++ ) {
+		for ( int j = 0; j < kSegments; j++ ) {
+			tris.append( Triangle( vid( i, j ), vid( i + 1, j ), vid( i + 1, j + 1 ) ) );
+			tris.append( Triangle( vid( i, j ), vid( i + 1, j + 1 ), vid( i, j + 1 ) ) );
+		}
+	}
+
+	BSVertexDesc desc( 0x0041B00000650407ULL );
+	desc.SetFlag( VertexFlags::VF_COLORS );
+	desc.ResetAttributeOffsets( 130 );
+	const int stride = int( desc.GetVertexSize() );
+	nif->set<BSVertexDesc>( iShape, "Vertex Desc", BSVertexDesc( desc.Value() ) );
+	nif->set<quint32>( iShape, "Num Vertices", quint32( nv ) );
+	nif->set<quint32>( iShape, "Num Triangles", quint32( tris.size() ) );
+	nif->set<quint32>( iShape, "Data Size", quint32( nv * stride + tris.size() * 6 ) );
+	nif->setState( BaseModel::Processing );
+	QModelIndex iVertexData = nif->getIndex( iShape, "Vertex Data" );
+	nif->updateArraySize( iVertexData );
+	const Vector3 nrm( 0.0f, 0.0f, 1.0f ), tan( 1.0f, 0.0f, 0.0f );
+	const Vector3 bit = Vector3::crossproduct( nrm, tan );
+	const ByteColor4 col( FloatVector4( float( 0x2E ) / 255.0f, float( 0x52 ) / 255.0f, float( 0x6B ) / 255.0f, 1.0f ) );	// the far water's colour
+	for ( int v = 0; v < nv; v++ ) {
+		Vector3 p( 0.0f, 0.0f, zAt( 0.0 ) );
+		if ( v > 0 ) {
+			const int i = ( v - 1 ) / kSegments, j = ( v - 1 ) % kSegments;
+			const double a = 2.0 * M_PI * double( j ) / kSegments;
+			p = Vector3( float( radii[size_t( i )] * std::cos( a ) ), float( radii[size_t( i )] * std::sin( a ) ),
+				zAt( radii[size_t( i )] ) );
+		}
+		QModelIndex row = nif->index( v, 0, iVertexData );
+		nif->set<Vector3>( row, "Vertex", p );
+		nif->set<HalfVector2>( row, "UV", HalfVector2( Vector2( 0.0f, 0.0f ) ) );
+		nif->set<ByteVector3>( row, "Normal", ByteVector3( nrm ) );
+		nif->set<ByteVector3>( row, "Tangent", tan );
+		nif->set<float>( row, "Bitangent X", bit[0] );
+		nif->set<float>( row, "Bitangent Y", bit[1] );
+		nif->set<float>( row, "Bitangent Z", bit[2] );
+		nif->set<ByteColor4>( row, "Vertex Colors", col );
+	}
+	QModelIndex iTriangles = nif->getIndex( iShape, "Triangles" );
+	nif->updateArraySize( iTriangles );
+	nif->setArray<Triangle>( iTriangles, tris );
+	QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
+	if ( iBound.isValid() ) {
+		nif->set<Vector3>( iBound, "Center", Vector3( 0.0f, 0.0f, seaZ ) );
+		nif->set<float>( iBound, "Radius", farU );
+	}
+	nif->restoreState();
+	outRings = R;
+	outVerts = nv;
+	outTris = int( tris.size() );
+	return true;
 }
 
 }	// namespace
@@ -137,80 +219,18 @@ QString wwEndlessSeaAppend( NifModel * nif, const QModelIndex & parent, const Ww
 	const float farU = std::clamp( envFloat( wwEnv( "WW_ENDLESS_SEA_FAR" ), 4194304.0f ), 65536.0f, 33554432.0f );
 	// DEBUGVIEW1 item 5: the sheet bends with the earth by default, so its rim meets the curved horizon (red WW_ENDLESS_SEA_CURVE=0: flat)
 	const bool curve = wwEnv( "WW_ENDLESS_SEA_CURVE" ).trimmed() != "0";
-	const double grow = 1.0 + 2.0 * M_PI / kSegments;
-	std::vector<double> radii;
-	for ( double r = kFirstRing; ; r *= grow ) {
-		if ( r >= double( farU ) ) {
-			radii.push_back( double( farU ) );
-			break;
-		}
-		radii.push_back( r );
-	}
-	const int R = int( radii.size() );
-	const int nv = 1 + R * kSegments;
-	if ( nv > 65535 )
-		return QStringLiteral( "endless sea: NONE (%1 vertices: over one shape's 65535)" ).arg( nv );
-	auto zAt = [&]( double r ) { return float( double( seaZ ) - ( curve ? r * r / ( 2.0 * kEarthU ) : 0.0 ) ); };
-	QVector<Triangle> tris;
-	tris.reserve( kSegments * ( 2 * R - 1 ) );
-	auto vid = [&]( int ring, int seg ) { return quint16( 1 + ring * kSegments + ( seg % kSegments ) ); };
-	for ( int j = 0; j < kSegments; j++ )
-		tris.append( Triangle( 0, vid( 0, j ), vid( 0, j + 1 ) ) );	// CCW seen from above, as the far water
-	for ( int i = 0; i + 1 < R; i++ ) {
-		for ( int j = 0; j < kSegments; j++ ) {
-			tris.append( Triangle( vid( i, j ), vid( i + 1, j ), vid( i + 1, j + 1 ) ) );
-			tris.append( Triangle( vid( i, j ), vid( i + 1, j + 1 ), vid( i, j + 1 ) ) );
-		}
-	}
 
 	// the shape, written as the far water's (btdterrain.cpp addWaterShapes): position, UV, normal frame, colour
-	BSVertexDesc desc( 0x0041B00000650407ULL );
-	desc.SetFlag( VertexFlags::VF_COLORS );
-	desc.ResetAttributeOffsets( 130 );
-	const int stride = int( desc.GetVertexSize() );
 	QModelIndex iShape = nif->insertNiBlock( QStringLiteral( "BSTriShape" ) );
 	const int block = nif->getBlockNumber( iShape );
 	nif->set<QString>( iShape, "Name", QStringLiteral( "FarLOD sea" ) );	// "FarLOD": out of the scene bounds (glscene.cpp)
 	nif->set<quint32>( iShape, "Flags", 14 );
 	nif->set<float>( iShape, "Scale", 1.0f );
 	nif->set<Vector3>( iShape, "Translation", Vector3( 0.0f, 0.0f, 0.0f ) );
-	nif->set<BSVertexDesc>( iShape, "Vertex Desc", BSVertexDesc( desc.Value() ) );
-	nif->set<quint32>( iShape, "Num Vertices", quint32( nv ) );
-	nif->set<quint32>( iShape, "Num Triangles", quint32( tris.size() ) );
-	nif->set<quint32>( iShape, "Data Size", quint32( nv * stride + tris.size() * 6 ) );
-	nif->setState( BaseModel::Processing );
-	QModelIndex iVertexData = nif->getIndex( iShape, "Vertex Data" );
-	nif->updateArraySize( iVertexData );
-	const Vector3 nrm( 0.0f, 0.0f, 1.0f ), tan( 1.0f, 0.0f, 0.0f );
-	const Vector3 bit = Vector3::crossproduct( nrm, tan );
-	const ByteColor4 col( FloatVector4( float( 0x2E ) / 255.0f, float( 0x52 ) / 255.0f, float( 0x6B ) / 255.0f, 1.0f ) );	// the far water's colour
-	for ( int v = 0; v < nv; v++ ) {
-		Vector3 p( 0.0f, 0.0f, zAt( 0.0 ) );
-		if ( v > 0 ) {
-			const int i = ( v - 1 ) / kSegments, j = ( v - 1 ) % kSegments;
-			const double a = 2.0 * M_PI * double( j ) / kSegments;
-			p = Vector3( float( radii[size_t( i )] * std::cos( a ) ), float( radii[size_t( i )] * std::sin( a ) ),
-				zAt( radii[size_t( i )] ) );
-		}
-		QModelIndex row = nif->index( v, 0, iVertexData );
-		nif->set<Vector3>( row, "Vertex", p );
-		nif->set<HalfVector2>( row, "UV", HalfVector2( Vector2( 0.0f, 0.0f ) ) );
-		nif->set<ByteVector3>( row, "Normal", ByteVector3( nrm ) );
-		nif->set<ByteVector3>( row, "Tangent", tan );
-		nif->set<float>( row, "Bitangent X", bit[0] );
-		nif->set<float>( row, "Bitangent Y", bit[1] );
-		nif->set<float>( row, "Bitangent Z", bit[2] );
-		nif->set<ByteColor4>( row, "Vertex Colors", col );
-	}
-	QModelIndex iTriangles = nif->getIndex( iShape, "Triangles" );
-	nif->updateArraySize( iTriangles );
-	nif->setArray<Triangle>( iTriangles, tris );
-	QModelIndex iBound = nif->getIndex( iShape, "Bounding Sphere" );
-	if ( iBound.isValid() ) {
-		nif->set<Vector3>( iBound, "Center", Vector3( 0.0f, 0.0f, seaZ ) );
-		nif->set<float>( iBound, "Radius", farU );
-	}
-	nif->restoreState();
+	int R = 0, nv = 0, nTris = 0;
+	double grow = 1.0;
+	if ( !buildEndlessSeaGeometry( nif, iShape, seaZ, farU, curve, R, nv, nTris, grow ) )
+		return QStringLiteral( "endless sea: NONE (%1 vertices: over one shape's 65535)" ).arg( nv );
 	QModelIndex iShader = nif->insertNiBlock( QStringLiteral( "BSLightingShaderProperty" ) );
 	QModelIndex iTextures = nif->insertNiBlock( QStringLiteral( "BSShaderTextureSet" ) );
 	nif->setLink( iShader, "Texture Set", nif->getBlockNumber( iTextures ) );
@@ -247,7 +267,7 @@ QString wwEndlessSeaAppend( NifModel * nif, const QModelIndex & parent, const Ww
 		"%17 with baked water, %18 without (the sheet draws only outside the box), sea body %19 at z %20 (WRLD default %21), "
 		"snap %22 u, built in %23 ms" )
 		.arg( R ).arg( kFirstRing, 0, 'f', 0 ).arg( double( farU ), 0, 'f', 0 ).arg( grow, 0, 'f', 4 ).arg( kSegments )
-		.arg( nv ).arg( tris.size() ).arg( double( farU ) * toKm, 0, 'f', 1 )
+		.arg( nv ).arg( nTris ).arg( double( farU ) * toKm, 0, 'f', 1 )
 		.arg( curve ? QStringLiteral( ", curved (rim %1 u down; red WW_ENDLESS_SEA_CURVE=0: flat)" ).arg( double( farU ) * farU / ( 2.0 * kEarthU ), 0, 'f', 0 )
 			: QStringLiteral( ", flat (red WW_ENDLESS_SEA_CURVE=0)" ) )
 		.arg( double( wwEndlessSeaSeam() ), 0, 'f', 0 ).arg( double( wwEndlessSeaSeam() ) * toKm, 0, 'f', 2 )
@@ -402,6 +422,30 @@ void wwEndlessSeaFollow( Scene * scene, const Transform & view )
 		e[k] = w / sc;
 	}
 	const float tx = std::round( e[0] / kSnap ) * kSnap, ty = std::round( e[1] / kSnap ) * kSnap;
+	// Water Phase 1: dynamically extend the endless sea rim radius so high-eye views (eyeZ >= 30,000 u)
+	// never expose a gap between the sea mesh rim and Earth's curved horizon limb.
+	{
+		const float baseFarU = std::clamp( envFloat( wwEnv( "WW_ENDLESS_SEA_FAR" ), 4194304.0f ), 65536.0f, 33554432.0f );
+		const float horizonRim = 1.05f * float( std::sqrt( 2.0 * kEarthU * double( std::max( e[2] - seaZ, 0.0f ) ) ) );
+		const float wantFarU = std::clamp( std::max( baseFarU, horizonRim ), 65536.0f, 33554432.0f );
+		if ( wantFarU > reach * 1.01f ) {
+			const float newFarU = std::min( 33554432.0f, wantFarU * 1.10f );
+			const bool curve = wwEnv( "WW_ENDLESS_SEA_CURVE" ).trimmed() != "0";
+			NifModel * mutNif = const_cast<NifModel *>( scene->nifModel );
+			QModelIndex iShape = mutNif->getBlockIndex( b );
+			int R = 0, nv = 0, nTris = 0;
+			double grow = 1.0;
+			if ( iShape.isValid() && buildEndlessSeaGeometry( mutNif, iShape, seaZ, newFarU, curve, R, nv, nTris, grow ) ) {
+				reach = newFarU;
+				wwCellWaterEndless( mutNif, b, box, seaZ, reach, seaId );
+				if ( Shape * sh = dynamic_cast<Shape *>( n ) ) {
+					sh->clearHash();
+					sh->wwRefreshData();
+				}
+				scene->transformDirty = true;
+			}
+		}
+	}
 	/* MODULES1 R6-2: where the sea ends for this eye. A flat sheet's rim lies atan( h / rim ) under eye level,
 	 * the sky starts at eye level: the line says how wide that strip is. Said when the height moves by a tenth. */
 	{

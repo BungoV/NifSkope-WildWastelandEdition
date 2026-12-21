@@ -474,6 +474,10 @@ static int cellFarIters;
 static bool cellFarFade;
 static WwClearLight wwClearIn;
 static float3 wwClearDeep;
+static float3 wwClearPos;
+static float3 wwClearV;
+static float3 wwClearLdir;
+static float wwClearDist;
 static float ussLastTerr;
 static float3 csmNOff;
 static float wwCauPathGain;
@@ -3818,6 +3822,11 @@ void wwWaterClearSetup(float3 P, float3 V, float3 sun, float3 Ldir, float3 skyLo
     wwClearIn.sun = sun;
     wwClearIn.sky = (skyLo + skyHi) * 0.5f;
     wwClearIn.viewMu = max(abs(V.z), 0.001000000047497451305389404296875f);
+    wwClearPos = P;
+    wwClearV = V;
+    wwClearLdir = Ldir;
+    float3 eyeArgClr = 0.0f.xxx;
+    wwClearDist = length(P - cellWorldPos(eyeArgClr));
 }
 
 // the vertical bed depth under the water surface point P (world units); < 0 = not known here
@@ -4305,6 +4314,95 @@ float3 wwClearK(int cls, inout float3 bb)
     return k;
 }
 
+// Water Phase 1 (bungo1 port): smooth value noise, domain-warped 6-octave far wave normal, and HG single-scatter underwater optics.
+float wwHash21(float2 i)
+{
+    uint2 u = uint2(int2(i) & 0xFFFF);
+    uint h = (u.x * 73856093u) ^ (u.y * 19349663u);
+    h ^= (h >> 15u);
+    h *= 2246822519u;
+    h ^= (h >> 13u);
+    return float(h & 0xFFFFu) / 65535.0f;
+}
+
+float wwValueNoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = p - i;
+    float2 e = (f * f) * (3.0f - (2.0f * f));
+    float a = wwHash21(i);
+    float b = wwHash21(i + float2(1.0f, 0.0f));
+    float c = wwHash21(i + float2(0.0f, 1.0f));
+    float d = wwHash21(i + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, e.x), lerp(c, d, e.x), e.y);
+}
+
+float3 wwFwWaveNormal(float2 a_worldXY, float a_time, float a_viewDist, float a_noiseScale)
+{
+    float amp = (saturate((a_noiseScale > 0.01f) ? a_noiseScale : 0.65f) * 0.34f) / (1.0f + (a_viewDist * 0.000028f));
+    float2 fw = max(abs(ddx(a_worldXY)) + abs(ddy(a_worldXY)), 0.001f.xx);
+    float2 warpP = a_worldXY * 0.0021f;
+    float2 warp = float2(
+        sin((warpP.x * 1.37f) + (warpP.y * 0.83f) + (a_time * 0.18f)) + (0.5f * cos((warpP.y * 2.11f) - (warpP.x * 0.67f) - (a_time * 0.13f))),
+        cos((warpP.x * 0.91f) - (warpP.y * 1.49f) + (a_time * 0.15f)) + (0.5f * sin((warpP.x * 1.93f) + (warpP.y * 0.79f) - (a_time * 0.11f))));
+    float2 p = a_worldXY + (warp * 42.0f);
+    float2 pMacro = a_worldXY + (warp * 220.0f);
+    float2 km0 = float2(0.0031f, 0.0016f);
+    float2 km1 = float2(-0.0053f, 0.0058f);
+    float2 k0 = float2(0.024f, 0.017f);
+    float2 k1 = float2(-0.031f, 0.043f);
+    float2 k2 = float2(0.071f, -0.059f);
+    float2 k3 = float2(-0.118f, -0.113f);
+    float aam0 = smoothstep(1.6f, 0.35f, dot(abs(km0), fw));
+    float aam1 = smoothstep(1.6f, 0.35f, dot(abs(km1), fw));
+    float aa0 = smoothstep(1.6f, 0.35f, dot(abs(k0), fw));
+    float aa1 = smoothstep(1.6f, 0.35f, dot(abs(k1), fw));
+    float aa2 = smoothstep(1.6f, 0.35f, dot(abs(k2), fw));
+    float aa3 = smoothstep(1.6f, 0.35f, dot(abs(k3), fw));
+    float phm0 = dot(pMacro, km0) + (a_time * 0.42f);
+    float phm1 = dot(pMacro, km1) - (a_time * 0.58f);
+    float ph0 = dot(p, k0) + (a_time * 1.15f);
+    float ph1 = dot(p, k1) - (a_time * 1.55f);
+    float ph2 = dot(p, k2) + (a_time * 2.10f);
+    float ph3 = dot(p, k3) - (a_time * 2.75f);
+    float2 grad = (km0 * (cos(phm0) * 58.0f * aam0))
+                + (km1 * (cos(phm1) * 32.0f * aam1))
+                + (k0 * (cos(ph0) * 14.0f * aa0))
+                + (k1 * (cos(ph1) * 8.5f * aa1))
+                + (k2 * (cos(ph2) * 4.5f * aa2))
+                + (k3 * (cos(ph3) * 2.2f * aa3));
+    grad *= amp;
+    return normalize(float3(-grad.x, -grad.y, 1.0f));
+}
+
+float wwUwHenyeyGreenstein(float g, float mu)
+{
+    float d = max((1.0f + (g * g)) - ((2.0f * g) * mu), 1e-8f);
+    return (1.0f - (g * g)) / (((4.0f * 3.14159265f) * d) * sqrt(d));
+}
+
+float3 wwUwSpan(float3 rate, float3 e0, float3 e1, float len)
+{
+    bool3 big = (abs(rate) * len) > 1e-4f.xxx;
+    float3 safe = float3(big.x ? rate.x : 1.0f, big.y ? rate.y : 1.0f, big.z ? rate.z : 1.0f);
+    float3 div = (e0 - e1) / safe;
+    float3 lin = e0 * len;
+    return float3(big.x ? div.x : lin.x, big.y ? div.y : lin.y, big.z ? div.z : lin.z);
+}
+
+float3 wwUwSegmentRadianceSurface(float3 sigmaS, float3 sigmaT, float3 kd, float3 sunTravel, float sunShare, float skyShare, float g, float3 dir, float len, float3 trBed, float3 sunIn, float3 ambient)
+{
+    float down = max(-sunTravel.z, 0.05f);
+    float dz = max(-dir.z, 0.0f);
+    float l = max(len, 0.0f);
+    float dEnd = max(dz * l, 0.0f);
+    float3 sunSrc = (sunIn * sunShare) * wwUwHenyeyGreenstein(g, dot(dir, -sunTravel));
+    float3 skySrc = ambient * skyShare;
+    float3 sunTerm = wwUwSpan(sigmaT * (1.0f + (dz / down)), 1.0f.xxx, exp((-sigmaT) * ((dEnd / down) + l)), l);
+    float3 skyTerm = wwUwSpan(sigmaT + (kd * dz), 1.0f.xxx, trBed, l);
+    return sigmaS * ((sunSrc * sunTerm) + (skySrc * skyTerm));
+}
+
 // the drawn bed's radiance c (lit in air) seen through `along` u of water, `vert` u under the surface (1e9 = no bed)
 float3 wwWaterClear(float3 c, float along, float vert)
 {
@@ -4313,6 +4411,24 @@ float3 wwWaterClear(float3 c, float along, float vert)
     float3 wwClearKRet = wwClearK(clsArg2, bbArg);
     float3 bb = bbArg;
     float3 k = wwClearKRet;
+    // Water Phase 1: estuary outflow sediment plume along river mouths
+    float3 plumeSigmaS = 0.0f.xxx;
+    if (waterFlowOn && ((wwClearIn.cls == 0) || (wwClearIn.cls == 1)))
+    {
+        float2 flowV = wwWaterFlowSmooth(wwClearPos.xy);
+        float flowSpd = length(flowV);
+        if (flowSpd > 8.0f)
+        {
+            float2 flowAdv = (flowV / max(flowSpd, 0.001f)) * (waterShoreTime * 0.35f);
+            float plumeNoise = wwValueNoise((wwClearPos.xy * 0.014285714f * 0.035f) - flowAdv);
+            float riverBoost = (wwClearIn.cls == 1) ? 0.85f : 0.0f;
+            float plume = saturate((riverBoost + (saturate(flowSpd / 180.0f) * 0.65f)) * lerp(0.65f, 1.25f, plumeNoise));
+            float3 siltSigmaT = float3(0.55f, 0.42f, 0.85f);
+            float3 siltSigmaS = float3(0.32f, 0.38f, 0.28f);
+            k += (siltSigmaT * plume);
+            plumeSigmaS = siltSigmaS * plume;
+        }
+    }
     float s = wwClearIn.sunCos;
     // the sun's cosine under the surface
     float muS = sqrt(1.0f - ((1.0f - (s * s)) / 1.77688896656036376953125f));
@@ -4340,25 +4456,28 @@ float3 wwWaterClear(float3 c, float along, float vert)
         zPick2 = 1000000.0f;
     }
     float z = zPick2;
-    float muVPick;
-    if (bed)
-    {
-        muVPick = clamp(vert / max(along, 0.001000000047497451305389404296875f), 0.001000000047497451305389404296875f, 1.0f);
-    }
-    else
-    {
-        muVPick = wwClearIn.viewMu;
-    }
-    float muV = muVPick;
     float3 Ks = k / muS.xxx;
     float3 Kd = k / 0.800000011920928955078125f.xxx;
+    float3 trBedFull = bed ? exp(((-k) * L) - (Kd * z)) : 0.0f.xxx;
     float3 inS = 0.0f.xxx;
     if (waterClearRed != 1)
     {
-        float3 sigma = bb * 0.75f;
-        float3 gs = k + (Ks * muV);
-        float3 gd = k + (Kd * muV);
-        inS = sigma * (((Es * (1.0f.xxx - exp((-gs) * L))) / gs) + ((Ed * (1.0f.xxx - exp((-gd) * L))) / gd));
+        // Water Phase 1: single-scatter UwSegmentRadianceSurface with HG backscatter 2 * back
+        float g = 0.82f;
+        float back = ((1.0f - g) / (2.0f * g)) * (((1.0f + g) / sqrt(1.0f + (g * g))) - 1.0f);
+        float3 sigmaS = (bb * (0.40f / max(back, 0.02f))) + plumeSigmaS;
+        float3 dirT = refract(wwClearV, float3(0.0f, 0.0f, 1.0f), 1.0f / 1.333f);
+        if (dot(dirT, dirT) < 1e-4f)
+        {
+            dirT = float3(0.0f, 0.0f, -1.0f);
+        }
+        float3 sunTravel = refract(-wwClearLdir, float3(0.0f, 0.0f, 1.0f), 1.0f / 1.333f);
+        if (dot(sunTravel, sunTravel) < 1e-4f)
+        {
+            sunTravel = float3(0.0f, 0.0f, -1.0f);
+        }
+        float lenU = bed ? L : 1000.0f;
+        inS = wwUwSegmentRadianceSurface(sigmaS, k, Kd, sunTravel, 0.98f * s, (1.0f - 0.066f) * (2.0f * back), g, dirT, lenU, trBedFull, wwClearIn.sun, wwClearIn.sky);
     }
     if (!bed)
     {
@@ -4375,7 +4494,8 @@ float3 wwWaterClear(float3 c, float along, float vert)
         TdPick = ((Es * exp((-Ks) * z)) + (Ed * exp((-Kd) * z))) / max(E, 9.9999999747524270787835121154785e-07f.xxx);
     }
     float3 Td = TdPick;
-    return ((c * Td) * exp((-k) * L)) + inS;
+    float farBedFade = smoothstep(180.0f, 55.0f, wwClearDist * 0.014285714f);
+    return (((c * Td) * exp((-k) * L)) * farBedFade) + inS;
 }
 
 // the game's depth colour over c (fogC its ramp colour, a its opacity) with pure water's absorption on top
@@ -6691,6 +6811,17 @@ void frag_main()
     {
         N = normalize(float3((N.xy / max(N.z, 0.001000000047497451305389404296875f).xx) + surf.slope, 1.0f));
     }
+    // Water Phase 1: domain-warped 6-octave far wave normal past 8192 u (kills far-sea striping/grey bands)
+    float footprintM = max(length(ddx(P.xy)), length(ddy(P.xy))) * 0.014285714f;
+    float3 fwN = wwFwWaveNormal(P.xy, waterShoreTime, dist, max(Amp.x, 0.65f));
+    float farSeaW = smoothstep(8192.0f, 32768.0f, dist);
+    if (waterSeam.z > 0.0f)
+    {
+        farSeaW = max(farSeaW, smoothstep(4096.0f, 16384.0f, dist));
+    }
+    N = normalize(lerp(N, fwN, farSeaW));
+    N0 = normalize(lerp(N0, fwN, farSeaW));
+    float normalVar = dot(ddx(N), ddx(N)) + dot(ddy(N), ddy(N));
     bool reflPhys = wwWaterReflPhys();
     float reflA2Pick2;
     if (or(reflPhys, waterGlintOn))   // HLSLFIX2 orfix.py: no short-circuit branch (NV took the wrong side)
@@ -6750,6 +6881,17 @@ void frag_main()
         }
         reflA2 = lerp(reflA2, (9.9999997473787516355514526367188e-05f + reflA2Pick) + ocFoot, oc.w);
     }
+    // Water Phase 1: physical Cox-Munk wind slope variance + Tokuyoshi-Kaplanyan pixel-footprint floor
+    {
+        float cmWindMs = max(waterOceanOn ? waterOceanWind.z : waterShoreK2.x, 1.0f);
+        float cmMss = 0.003f + (0.00512f * cmWindMs);
+        float cmPeakWl = max((0.834f * cmWindMs) * cmWindMs, 0.0171f);
+        float cmCutWl = max(2.0f * footprintM, 0.0625f);
+        float cmUnresolved = saturate(log(cmCutWl / 0.017f) / log(cmPeakWl / 0.017f));
+        float cmFootA2 = min(min(0.5f * normalVar, 0.18f), cmMss * (1.0f - cmUnresolved));
+        float cmA2 = max(0.0004f + (cmMss * cmUnresolved), 0.0001f) + cmFootA2;
+        reflA2 = max(reflA2, cmA2);
+    }
     if (waterSslr == 1)
     {
         // the game's water ray pass: half the flattening, the ray into the view, the 0.2 gate
@@ -6778,6 +6920,10 @@ void frag_main()
     }
     // INFERRED: from below the surface faces the eye
     float3 Ns = NsPick;
+    if (!under)
+    {
+        Ns = normalize(Ns + ((-V) * max(0.02f - dot(Ns, -V), 0.0f)));
+    }
     float c5 = 1.0f - clamp(dot(-V, Ns), 0.0f, 1.0f);
     float FPick;
     if ((waterRed & 2) != 0)
@@ -6839,11 +6985,24 @@ void frag_main()
         skyVisPick = wwWaterSkyVis(PArg33, NArg4, RArg8, roughArg, farVArg4);
     }
     float skyVis = skyVisPick;
-    reflSky *= skyVis;
-    sky *= skyVis;
+    reflSky *= lerp(0.15f, 1.0f, skyVis);
+    sky *= lerp(0.15f, 1.0f, skyVis);
+    if (!under)
+    {
+        // Water Phase 1: low-elevation horizon occlusion fallback (eliminates screen-edge SSR pop-out strips)
+        float lowElev = smoothstep(0.35f, 0.02f, max(R.z, 0.0f));
+        float shoreProx = (waterInfoOn && (shoreField.y > 0.0f)) ? smoothstep(5600.0f, 280.0f, shoreField.x) : 0.0f;
+        float horizonOcc = lowElev * saturate(max(shoreProx * 0.75f, (1.0f - skyVis) * 0.85f) + 0.12f);
+        float3 localHorizonRefl = ((waterSky[0].xyz + waterSky[1].xyz) * 0.5f) * (0.40f + (0.35f * skyVis));
+        reflSky = lerp(reflSky, localHorizonRefl, horizonOcc);
+        sky = lerp(sky, localHorizonRefl, horizonOcc);
+    }
     // the game's screen-space reflection over the sky
     float4 ssr = 0.0f.xxxx;
-    if (waterSsrOn && (!under))
+    float ssrDistFade = (waterSeam.z > 0.0f) ? 0.0f : smoothstep(16384.0f, 4096.0f, dist);
+    float ssrBackFade = smoothstep(0.5f, 0.25f, dot(R, -V));
+    float ssrFade = ssrDistFade * ssrBackFade;
+    if (waterSsrOn && (!under) && (ssrFade > 0.001f))
     {
         float2 suv = clamp((gl_FragCoord.xy - float2(viewportDimensions.xy)) / float2(viewportDimensions.zw), 0.0f.xx, 1.0f.xx);
         float2 st = float2(suv.x, 1.0f - suv.y);
@@ -6857,16 +7016,37 @@ void frag_main()
         ssr = lerp(waterSsrRaw.SampleLevel(_waterSsrRaw_sampler, st, 0.0f), waterSsrFin.SampleLevel(_waterSsrFin_sampler, st, 0.0f), 0.89999997615814208984375f.xxxx);
         reflRaw = waterSsrRaw.SampleLevel(_waterSsrRaw_sampler, st, 0.0f);
         reflFin = waterSsrFin.SampleLevel(_waterSsrFin_sampler, st, 0.0f);
+        ssr.w *= ssrFade;
+        reflRaw.w *= ssrFade;
+        reflFin.w *= ssrFade;
         if ((waterRed & 256) == 0)
         {
             sky = lerp(sky, ssr.xyz, ssr.w.xxx);
         }
     }
-    // the scene behind: in place, and offset by the normal (the game's shore tap)
+    // the scene behind: in place, and offset by the normal (camera-basis aspect-corrected refraction + strict depth guard)
     int2 size = int2(spvTextureSize(waterScene, uint(0), dummy_parameter));
     float2 uv = (float2(px) + 0.5f.xx) / float2(size);
-    float2 offUV = uv + (float2(-N.x, -N.y) * (N.z * 0.0625f));
+    float2 camRightXY = normalize(float2(cellRow[0].x, cellRow[1].x) + float2(1e-6f, 0.0f));
+    float2 camFwdXY = float2(-camRightXY.y, camRightXY.x);
+    float2 nScreen = float2(dot(N.xy, camRightXY), dot(N.xy, camFwdXY));
+    float2 aspectScale = float2(float(size.y) / max(float(size.x), 1.0f), 1.0f);
+    float thickM = (vert < 1e8f) ? (along * 0.014285714f) : 10.0f;
+    float2 offUV = uv + ((nScreen * aspectScale) * (0.032f * saturate(thickM * 1.15f)));
     int2 opx = clamp(int2(offUV * float2(size)), int2(0, 0), size - int2(1, 1));
+    if (waterHaveDepth && (waterSslr == 0))
+    {
+        float odzGuard = waterDepth.Load(int3(opx, 0)).x;
+        if (odzGuard > 1e-6f)
+        {
+            float oSceneW = projectionMatrix[3].z / max(projectionMatrix[2].z + odzGuard, 1e-7f);
+            float fragWGuard = 1.0f / gl_FragCoord.w;
+            if (oSceneW < (fragWGuard + 2.0f))
+            {
+                opx = px;
+            }
+        }
+    }
     float3 texIn = waterScene.Load(int3(px, 0)).xyz;
     float3 texOff = waterScene.Load(int3(opx, 0)).xyz;
     float3 tArg24 = texIn;
@@ -7126,24 +7306,42 @@ void frag_main()
     {
         cond103 = waterGlintOn;
     }
+    float f0Water = waterGlintK.y;
     if (cond103 && (!under))
     {
-        float3 NsArg2 = Ns;
-        float3 VArg5 = V;
-        float3 LdirArg3 = Ldir;
-        float reflA2Arg = max(reflA2, 9.9999999747524270787835121154785e-07f);
-        float2 xyArg5 = P.xy;
-        float footArg14 = glFoot;
-        // step 9: the sun's disc in the lobe; the mean glare, its shoulder, x the facets counted in this pixel (FIX1031B)
-        float glX = wwWaterGlareGlit(NsArg2, VArg5, LdirArg3, reflA2Arg, xyArg5, footArg14);
-        glare = sun * glX;
+        // Water Phase 1 (bungo1): horizon-faded GGX sun glint with Cox-Munk a2 floor and PLU-safe shoulder (no Poisson spike)
+        float3 glVo = -V;
+        float glNoL = saturate(dot(Ns, Ldir));
+        float glNoV = max(dot(Ns, glVo), 0.001f);
+        float3 glHs = normalize(glVo + Ldir);
+        float glNoH = saturate(dot(Ns, glHs));
+        float glVoH = saturate(dot(glVo, glHs));
+        float glOm = 1.0f - glVoH;
+        float glOm2 = glOm * glOm;
+        float glFSun = f0Water + ((1.0f - f0Water) * ((glOm2 * glOm2) * glOm));
+        float glA2 = max(reflA2, 0.0001f) + wwGlitSunA2();
+        float glDd = ((glNoH * glNoH) * (glA2 - 1.0f)) + 1.0f;
+        float glD = glA2 / ((3.14159265f * glDd) * glDd);
+        float glVis = 0.5f / max((glNoL * sqrt(((glNoV * glNoV) * (1.0f - glA2)) + glA2)) + (glNoV * sqrt(((glNoL * glNoL) * (1.0f - glA2)) + glA2)), 1e-5f);
+        float sunHorizonFade = smoothstep(0.02f, 0.14f, Ldir.z) * lerp(0.15f, 1.0f, skyVis);
+        float glintShoreFade = smoothstep(0.0f, 32.0f, along);
+        float glG = (((((3.14159265f * glD) * glVis) * glNoL) * glFSun) * sunHorizonFade) * glintShoreFade;
+        if ((waterGlintRed & 4) == 0)
+        {
+            float glintCap = (fogUnit > 10.0f) ? min(waterGlintK.x, 3.0f) : waterGlintK.x;
+            glG /= (1.0f + (glG / max(glintCap, 0.25f)));
+        }
+        glare = sun * glG;
         spec = glare;
     }
     float reflAlpha = sqrt(max(reflA2, 0.0f));
-    float NoVArg = dot(-V, Ns);
-    float alphaArg2 = reflAlpha;
-    float F0Arg2 = waterGlintK.y;
-    float reflF = wwWaterFresnel(NoVArg, alphaArg2, F0Arg2);
+    float NoV = saturate(dot(-V, Ns));
+    float roughEff = saturate(sqrt(reflAlpha));
+    float chopRough = saturate(roughEff + (saturate(oc.white) * 0.12f));
+    float fMax = max(1.0f - (chopRough * 0.28f), f0Water);
+    float omNoV = 1.0f - NoV;
+    float omNoV2 = omNoV * omNoV;
+    float reflF = f0Water + ((fMax - f0Water) * ((omNoV2 * omNoV2) * omNoV));
     bool cond102 = waterSsrOn && (!under);
     bool haveSsrPick;
     if (cond102)
@@ -7217,7 +7415,10 @@ void frag_main()
             float alongArg3 = 1000000000.0f;
             float vertArg4 = 1000000000.0f;
             float ciArg = clamp(dot(-V, Ns), 0.0f, 1.0f);
-            lin = lerp(refr, wwWaterClear(cArg21, alongArg3, vertArg4), wwUnderFresnel(ciArg).xxx);
+            float sinT2Uw = (1.0f - (ciArg * ciArg)) * 1.77688896656036376953125f;
+            float tirRollUw = smoothstep(0.78f, 1.06f, sinT2Uw);
+            float baseFUw = wwUnderFresnel(max(ciArg, 0.68f));
+            lin = lerp(refr, wwWaterClear(cArg21, alongArg3, vertArg4), lerp(baseFUw, 1.0f, tirRollUw).xxx);
         }
     }
     else
@@ -7232,6 +7433,58 @@ void frag_main()
             wReflPick = F * Var.y;
         }
         float wRefl = wReflPick;
+        // Water Phase 1: fog-horizon reflection blend + deepBody sky-luminance cap (kills high-eye cyan sea rim)
+        if (fogOn || wwApOn())
+        {
+            float3 pAirRefl = posView;
+            if ((waterAir & 2) != 0)
+            {
+                float3 pAirReflArg = posView;
+                pAirRefl = wwAirFlatPos(pAirReflArg);
+            }
+            float fogOpacityRefl = 0.0f;
+            float3 fogHorizonRefl = waterSky[0].xyz;
+            if (wwApOn())
+            {
+                float3 apPosArg = pAirRefl;
+                float4 apR = wwAtmoApAt(apPosArg);
+                float apOp = saturate(1.0f - apR.w);
+                if (apOp > 0.002f)
+                {
+                    fogOpacityRefl = apOp;
+                    fogHorizonRefl = max(apR.xyz, 0.0f.xxx) / max(apOp, 0.001f);
+                }
+            }
+            else if (fogOn)
+            {
+                float dRefl = length(pAirRefl) * fogDistScale;
+                float zRefl = dot(fogView.xyz, pAirRefl) + fogView.w;
+                float hbRefl;
+                float3 fcRefl;
+                float faRefl = wwFogEval(dRefl, zRefl, hbRefl, fcRefl);
+                fogOpacityRefl = saturate(faRefl);
+                fogHorizonRefl = fcRefl;
+            }
+            if (fogOpacityRefl > 0.002f)
+            {
+                float fogMix = saturate(fogOpacityRefl * 0.85f);
+                reflEnv = lerp(reflEnv, fogHorizonRefl, fogMix.xxx);
+                sky = lerp(sky, fogHorizonRefl, fogMix.xxx);
+            }
+        }
+        {
+            float deepCapW = saturate(max(smoothstep(2048.0f, 8192.0f, dist), smoothstep(140.0f, 560.0f, vert)));
+            if (deepCapW > 0.001f)
+            {
+                float skyLumCap = max(dot(reflEnv, float3(0.2126f, 0.7152f, 0.0722f)), 0.0001f);
+                float bodyLumCur = dot(silted, float3(0.2126f, 0.7152f, 0.0722f));
+                if (bodyLumCur > (skyLumCap * 0.65f))
+                {
+                    float3 cappedBody = silted * ((skyLumCap * 0.65f) / max(bodyLumCur, 1e-5f));
+                    silted = lerp(silted, cappedBody, deepCapW.xxx);
+                }
+            }
+        }
         float3 far = lerp(waterMat[2].xyz, sky, waterMat[2].w.xxx);
         float3 farArg5 = far;
         float3 bodyArg3 = silted;
@@ -7276,10 +7529,13 @@ void frag_main()
         {
             lin = lerp(lin, refrIn, shoreEdgeV.xxx);
         }
+        // Water Phase 1: Nyquist footprint fade for distant foam/whitecaps (kills far-sea grey horizontal streaks)
+        float coarseNyq = saturate(1.0f - (footprintM * 0.35f));
+        float fineNyq = saturate(1.0f - (footprintM * 1.5f));
         // lane WATERSHORE1: the foam, a Lambert white of albedo 0.55 (fresh sea foam, Koepke 1984, Applied Optics
         // 23(11)) lit by the sun and the water's upper sky row; opacity K1.w lets the water read through its holes
         float3 foamLin = ((sun * clamp(Ldir.z, 0.0f, 1.0f)) + waterSky[2].xyz) * 0.550000011920928955078125f;
-        lin = lerp(lin, foamLin, (shoreFoamV * waterShoreK1.w).xxx);
+        lin = lerp(lin, foamLin, ((shoreFoamV * waterShoreK1.w) * coarseNyq).xxx);
         float edgeVArg = shoreEdgeV;
         float columnArg = vert;
         // lane FIX1101A (P0, the manager's rvc6_on 10-31: a large grey shape on the dry bank): the water plane runs on
@@ -7322,19 +7578,42 @@ void frag_main()
         }
         if (cond96)
         {
-            float2 sArg6 = N0.xy / max(N0.z, 0.001000000047497451305389404296875f).xx;
-            float varArg = oc.var;
-            float3 VArg2 = V;
-            float3 LArg7 = Ldir;
-            float3 sunArg2 = sun;
-            float3 bodyArg = waterMat[0].xyz;
-            lin += (wwWaterCrestGlow(sArg6, varArg, VArg2, LArg7, sunArg2, bodyArg) * ((1.0f - F) * oc.w));
+            // Water Phase 1 (bungo1): backlit wave-crest subsurface scattering, distance-faded past 300 m
+            float sssDistFade = smoothstep(21000.0f, 6000.0f, dist);
+            if (sssDistFade > 0.001f)
+            {
+                float crestHeight = saturate((length(N0.xy) * 1.8f) + (saturate(oc.white) * 0.35f));
+                float grazingWave = (saturate(1.0f - (NoV * 0.75f)) * saturate(1.0f - N0.z)) * 2.2f;
+                float crestThin = saturate((crestHeight * saturate(1.0f - (NoV * 0.55f))) + (grazingWave * 0.55f));
+                float vd = saturate(dot(V, Ldir));
+                float vd2 = vd * vd;
+                float backScatter = ((vd2 * vd2) * 0.85f) + (vd2 * 0.25f) + (0.08f * saturate(Ldir.z));
+                float sssHorizon = smoothstep(0.02f, 0.14f, Ldir.z) * lerp(0.2f, 1.0f, skyVis);
+                float3 sssTint = max(waterMat[0].xyz * 1.8f, float3(0.03f, 0.22f, 0.18f));
+                float sssShoreFade = smoothstep(0.0f, 32.0f, along);
+                lin += ((sssTint * sun) * (((((((crestThin * backScatter) * sssHorizon) * (1.0f - reflF)) * sssShoreFade) * sssDistFade) * oc.w) * 0.75f));
+            }
         }
-        // lane WATERLOOK1: whitecaps where the chop folds the surface (its Jacobian, Tessendorf 2001 section 4.4), from
-        // 4 m/s; lit as WATERSHORE1's foam (albedo 0.55, Koepke 1984)
-        if (oc.white > 0.0f)
+        // Water Phase 1: Nyquist-faded 2-phase lacy whitecaps (kills distant grey horizontal wave bands)
+        float whitecapNyq = (oc.white * coarseNyq) * foamWet;
+        if (whitecapNyq > 0.01f)
         {
-            lin = lerp(lin, ((sun * clamp(Ldir.z, 0.0f, 1.0f)) + waterSky[2].xyz) * 0.550000011920928955078125f, ((0.800000011920928955078125f * oc.white) * foamWet).xxx);
+            float2 posM = P.xy * 0.014285714f;
+            float2 windDrift = waterShoreTime * (0.12f * waterOceanWind.xy);
+            float2 foamPos = posM - (windDrift * 0.35f);
+            float nMacro = wwValueNoise(foamPos * 0.04f);
+            float2 pCoarse = float2((foamPos.x * 0.866f) - (foamPos.y * 0.5f), (foamPos.x * 0.5f) + (foamPos.y * 0.866f)) * 0.35f;
+            float nCoarse = lerp(0.5f, wwValueNoise(pCoarse + ((nMacro - 0.5f) * 0.85f)), coarseNyq);
+            float nFine = 0.5f;
+            if (fineNyq > 0.01f)
+            {
+                float2 pFine1 = (foamPos * 1.15f) - (windDrift * 0.35f);
+                float2 pFine2 = (float2((foamPos.x * 0.80f) - (foamPos.y * 0.60f), (foamPos.x * 0.60f) + (foamPos.y * 0.80f)) * 2.45f) + (windDrift * 0.45f);
+                nFine = lerp(0.5f, (0.60f * wwValueNoise(pFine1)) + (0.40f * wwValueNoise(pFine2)), fineNyq);
+            }
+            float lace = lerp(nCoarse, nFine, 0.65f) * lerp(0.75f, 1.20f, nMacro);
+            float lacyWhite = smoothstep(0.28f, 0.85f, (whitecapNyq * (0.45f + (0.65f * lace))) - ((1.0f - nCoarse) * 0.30f)) * saturate(whitecapNyq * 1.8f);
+            lin = lerp(lin, foamLin, (0.800000011920928955078125f * lacyWhite).xxx);
         }
     }
     lin = max(lin, 0.0f.xxx);

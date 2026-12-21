@@ -1699,7 +1699,9 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 	if ( haveDepth )
 		addSlot( "waterDepth", 0, refrDepthKey, true, true );
 	if ( d.ssrRawKey && d.ssrFinKey ) {
-		putPsBool( "waterSsrOn", b.rec.ssr || wwLookOn( WwLook::WaterRefl ) || wwCellSsrWaterAll() );
+		const bool ssrOk = !dit->endless.contains( block )
+			&& ( b.rec.ssr || wwLookOn( WwLook::WaterRefl ) || wwCellSsrWaterAll() );
+		putPsBool( "waterSsrOn", ssrOk );
 		addSlot( "waterSsrRaw", 0, d.ssrRawKey, true, false );
 		addSlot( "waterSsrFin", 0, d.ssrFinKey, true, false );
 	}
