@@ -1701,6 +1701,19 @@ qint64 assetKeepCap()
 }
 } // namespace
 
+/* Wave 317 bake-time probe: raw asset reads by extension (count, bytes, wall ms summed over threads), printed
+ * beside the memlog's road-walk mark so a stage's non-CPU wall can be named. Atomics only; no output change. */
+static std::atomic<qint64> g_assetRd[4][3];   // nif, dds, bgsm/bgem, other x { count, bytes, ns }
+QString lodgenAssetReadStats()
+{
+	static const char * names[4] = { "nif", "dds", "mat", "other" };
+	QString s;
+	for ( int i = 0; i < 4; i++ )
+		s += QString( "%1 %2 %3 MB %4 ms; " ).arg( QLatin1String( names[i] ) ).arg( g_assetRd[i][0].load() )
+			.arg( double( g_assetRd[i][1].load() ) / 1048576.0, 0, 'f', 1 ).arg( g_assetRd[i][2].load() / 1000000 );
+	return s;
+}
+
 /* every asset read passes here, and while a probe bake records its inputs
  * (src/features/gi/probeincr.cpp) the read is noted -- data root, path, folder, extension and the
  * bytes' sha1, or "missing" -- so the incremental check can ask the same question later. */
@@ -1723,7 +1736,18 @@ static bool lodgenReadAsset( const QString & dataRoot, const QString & relPath,
 		}
 	}
 	if ( !kept ) {
+		QElapsedTimer rt;
+		rt.start();
 		ok = lodgenReadAssetRaw( dataRoot, relPath, archiveFolder, extension, out );
+		{
+			const QLatin1String ex( extension ? extension : "" );
+			const int b = ex == QLatin1String( ".nif" ) || relPath.endsWith( QLatin1String( ".nif" ), Qt::CaseInsensitive ) ? 0
+				: relPath.endsWith( QLatin1String( ".dds" ), Qt::CaseInsensitive ) ? 1
+				: ( relPath.endsWith( QLatin1String( ".bgsm" ), Qt::CaseInsensitive ) || relPath.endsWith( QLatin1String( ".bgem" ), Qt::CaseInsensitive ) ) ? 2 : 3;
+			g_assetRd[b][0]++;
+			g_assetRd[b][1] += out.size();
+			g_assetRd[b][2] += rt.nsecsElapsed();
+		}
 		if ( cap > 0 && out.size() < cap / 16 ) {   // one huge file must not flush the whole keep
 			AssetKeep & k = assetKeep();
 			QMutexLocker l( &k.m );
@@ -12479,7 +12503,7 @@ private:
 	void evaluateFlat( const EsmWorld & world, const QString & dataRoot )
 	{
 		if ( lodgenMemLogOn() )
-			lodgenMemNote( QStringLiteral( "road walk (%1 flat candidates)" ).arg( flatCands.size() ), memLine() );
+			lodgenMemNote( QStringLiteral( "road walk (%1 flat candidates)" ).arg( flatCands.size() ), memLine() + QStringLiteral( " | asset reads " ) + lodgenAssetReadStats() );
 		const bool red = lodgenBakeMemRed();   // one batch in gather order, the cache kept: as before
 		const QVector<LodgenFlatCand> all = std::move( flatCands );
 		flatCands = QVector<LodgenFlatCand>();
