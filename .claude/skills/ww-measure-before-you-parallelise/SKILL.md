@@ -49,3 +49,15 @@ Never trust a wall clock without looking at what else is running. Two runs in
 PERF1's sweep came back three to twelve times slow because an unrelated
 `find.exe /` from another session was walking the filesystem. They were re-run
 and named as outliers in the report rather than averaged in.
+## Wall time with no CPU is WAITING -- tell disk, cache and idle apart (autorun1219, 2026-12-21)
+
+A stage line `t 77 s cpu 15 s` says the process spent ~60 s doing neither. Before blaming the disk, sample it:
+
+* the process's own `GetProcessIoCounters` (read bytes, read ops) and `TotalProcessorTime` every 2 s;
+* `\PhysicalDisk(*)\Disk Read Bytes/sec` over the same window, per drive.
+
+Measured on the FSLOD region bake: 1.4 GB read in ~16 KB ops at ~27 MB/s, ~5 % of one core, and the physical
+disks IDLE -- every byte came from the file cache. So it was not the HDD and not compute: the thread waited
+between cached reads (still unexplained; antivirus counters read 0 but may be hidden). Copies of the samplers:
+`iosample.ps1` / `disksample.ps1` beside this file in E:\Tools\AISkills. Also: a harness that copies the exe
+to a NEW name per run pays an 8 s 0-CPU start (a fresh exe gets scanned); the real bake does not, so do not count it.
