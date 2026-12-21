@@ -4363,6 +4363,357 @@ static void wwGpuFrameFinish()
 	g.hwFrames = 0;
 }
 
+/* Wave 317q: the view's notes and tool overlays, one implementation for both paint routes. The Vulkan route's HUD
+ * drew only the fps pill, the 3D cursor, the navigation gizmo and the crosshair, so box select, circle select, the
+ * knife, loop cut, the paint brushes, the snap marker, Frame Timers, the PRTP labels, the physics HUD, bone names and
+ * the mod-pick note never reached the screen there. */
+bool GLView::hudToolsActive() const
+{
+	return ( snapIndicator && ( gizmoMode != 0 || elemTransform ) ) || boxSelectDrag || circleSelecting || knifeActive
+		|| loopCutActive || riggingWeightPaintMode || vertexPaintMode || segmentPaintMode || physicsPreview.active()
+		|| poseMode || skeletonView;
+}
+
+void GLView::paintHudNotes( QPainter & painter, const std::vector<WwCellVolumeLabel> & volLabels, const QString & modPickNote,
+	const QStringList & passTimeLines )
+{
+	if ( !volLabels.empty() ) {	// each room's name (and its group) and each threshold's two rooms
+		painter.setRenderHint( QPainter::TextAntialiasing, true );
+		QFont f = painter.font();
+		const qreal base = f.pointSizeF() > 0 ? f.pointSizeF() : 9.0;
+		// labels no longer pile up. Nearest first; a label that meets one already drawn moves one
+		// line down, then one line up; if both meet, the farther label is hidden. WW_CELL_VOLUMES_LABELRED=1 (read
+		// each frame): every label at its anchor, the old overlap.
+		const bool labelRed = qEnvironmentVariableIntValue( "WW_CELL_VOLUMES_LABELRED" ) != 0;
+		struct Placed { const WwCellVolumeLabel * l; QPointF sp; float depth; };
+		std::vector<Placed> order;
+		const Transform vt = viewTransform();
+		for ( const WwCellVolumeLabel & l : volLabels ) {
+			QPointF sp;
+			if ( !worldToScreen( l.at, sp ) )
+				continue;
+			order.push_back( { &l, sp, -( vt * l.at )[2] } );
+		}
+		if ( !labelRed )
+			std::stable_sort( order.begin(), order.end(), []( const Placed & a, const Placed & b ) { return a.depth < b.depth; } );
+		std::vector<QRectF> taken;
+		for ( const Placed & p : order ) {
+			const WwCellVolumeLabel & l = *p.l;
+			f.setPointSizeF( l.isThreshold ? base * 0.85 : base * 1.1 );
+			f.setBold( !l.isThreshold );
+			painter.setFont( f );
+			const QFontMetrics fm( f );
+			QPointF at( p.sp.x() - fm.horizontalAdvance( l.text ) * 0.5, p.sp.y() + fm.ascent() * 0.5 );
+			if ( !labelRed ) {
+				const qreal lh = fm.height() + 1;
+				bool placed = false;
+				for ( qreal dy : { 0.0, lh, -lh } ) {
+					const QRectF box( at.x() - 1, at.y() + dy - fm.ascent() - 1, fm.horizontalAdvance( l.text ) + 3, lh + 1 );
+					bool hit = false;
+					for ( const QRectF & t : taken )
+						if ( t.intersects( box ) ) {
+							hit = true;
+							break;
+						}
+					if ( !hit ) {
+						taken.push_back( box );
+						at.ry() += dy;
+						placed = true;
+						break;
+					}
+				}
+				if ( !placed )
+					continue;
+			}
+			painter.setPen( QColor( 0, 0, 0, 220 ) );
+			painter.drawText( at + QPointF( 1, 1 ), l.text );
+			painter.setPen( QColor::fromRgbF( l.rgb[0], l.rgb[1], l.rgb[2] ) );
+			painter.drawText( at, l.text );
+		}
+		f.setBold( false );
+		f.setPointSizeF( base );
+		painter.setFont( f );
+	}
+	if ( !passTimeLines.isEmpty() ) {	// top right, one pass a line (CPU / GPU ms)
+		QFont f = painter.font();
+		f.setPointSizeF( 8.5 );
+		painter.setFont( f );
+		const QFontMetrics fm( f );
+		int y = 18;
+		for ( const QString & l : passTimeLines ) {
+			const qreal x = qreal( width() ) - fm.horizontalAdvance( l ) - 10.0;
+			painter.setPen( QColor( 0, 0, 0, 200 ) );
+			painter.drawText( QPointF( x + 1, y + 1 ), l );
+			painter.setPen( QColor( 210, 220, 240 ) );
+			painter.drawText( QPointF( x, y ), l );
+			y += 14;
+		}
+	}
+	// Physics Sim HUD: the active tool, the state, and the solver's own health.
+	if ( physicsPreview.active() && physicsShowStats ) {
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		QFont f = painter.font();
+		f.setPointSizeF( 8.5 );
+		painter.setFont( f );
+		const SimStats st = physicsPreview.stats();
+		QStringList lines;
+		lines << QStringLiteral( "%1%2%3" )
+			.arg( PhysicsPreview::toolName( physicsPreview.tool() ) )
+			.arg( physicsPreview.paused() ? QStringLiteral( "  [paused]" ) : QString() )
+			.arg( physicsPreview.timeScale() < 0.999f
+				? QStringLiteral( "  %1x" ).arg( double( physicsPreview.timeScale() ), 0, 'g', 2 )
+				: QString() );
+		lines << tr( "%1 bodies, %2 joints" ).arg( physicsPreview.bodyCount() )
+					.arg( physicsPreview.jointCount() );
+		/* Only what is not zero. A line reading "0 pinned, 0 balls, hand 0"
+		 * is three facts that never change, and the overlay is already six
+		 * deep before any of them.
+		 */
+		QStringList extra;
+		if ( physicsPreview.pinnedCount() > 0 )
+			extra << tr( "%1 pinned" ).arg( physicsPreview.pinnedCount() );
+		if ( physicsPreview.propCount() > 0 )
+			extra << tr( "%1 balls" ).arg( physicsPreview.propCount() );
+		if ( physicsPreview.grabbing() )
+			extra << tr( "hand %1" ).arg( double( physicsPreview.grabDepth() ), 0, 'f', 0 );
+		if ( !extra.isEmpty() )
+			lines << extra.join( QStringLiteral( ", " ) );
+		if ( physicsPreview.frameCount() > 0 )
+			lines << ( physicsPreview.frameIndex() >= 0
+				? tr( "frame %1 of %2" ).arg( physicsPreview.frameIndex() + 1 )
+					.arg( physicsPreview.frameCount() )
+				: tr( "recording, %1 frames" ).arg( physicsPreview.frameCount() ) );
+		lines << tr( "max speed %1 m/s" ).arg( double( st.maxSpeed ), 0, 'f', 2 );
+		lines << tr( "joint error %1 m" ).arg( double( st.maxJointError ), 0, 'f', 4 );
+		lines << tr( "%1 contacts, penetration %2 m" ).arg( st.contacts )
+					.arg( double( st.maxPenetration ), 0, 'f', 4 );
+		if ( !physicsPreview.gravityEnabled() )
+			lines << tr( "gravity off" );
+		if ( st.diverged )
+			lines << tr( "DIVERGED at body %1" ).arg( st.worstBody );
+		int y = 18;
+		for ( const QString & l : std::as_const( lines ) ) {
+			painter.setPen( QColor( 0, 0, 0, 200 ) );
+			painter.drawText( QPointF( 11, y + 1 ), l );
+			// the divergence line is the one that matters, so it is the one that
+			// is not the same colour as everything else
+			painter.setPen( ( st.diverged && l.startsWith( QLatin1String( "DIVERGED" ) ) )
+				? QColor( 255, 120, 110 ) : QColor( 210, 220, 240 ) );
+			painter.drawText( QPointF( 10, y ), l );
+			y += 14;
+		}
+	}
+	// The name of the bone being dragged, at the bone:
+	// The packfile carries no names -- hkaSkeleton's are null on every corpus bone -- so this comes from
+	// the NIF node the collision object targets, and it is the only way to know which limb is in hand on a
+	// rig of 39.
+	if ( physicsPreview.active() && physicsPreview.grabbing() ) {
+		const int held = physicsPreview.grabbedBody();
+		QString name = physicsPreview.bodyName( held );
+		if ( name.isEmpty() )
+			name = tr( "body %1" ).arg( held );
+		QPointF sp;
+		if ( worldToScreen( physicsPreview.sim().toWorld( held, Vector3() )
+				* PhysicsPreview::SCALE, sp ) ) {
+			painter.setRenderHint( QPainter::Antialiasing, true );
+			QFont f = painter.font();
+			f.setPointSizeF( 9.0 );
+			f.setBold( true );
+			painter.setFont( f );
+			const QPointF at = sp + QPointF( 12, -10 );
+			painter.setPen( QColor( 0, 0, 0, 220 ) );
+			painter.drawText( at + QPointF( 1, 1 ), name );
+			painter.setPen( QColor( 255, 184, 70 ) );
+			painter.drawText( at, name );
+		}
+	}
+	// Pose Mode bone name labels. With the Names toggle on, every bone is
+	// labelled; the hovered bone is ALWAYS labelled (a hover tooltip under
+	// the cursor) even when the toggle is off.
+	if ( ( poseMode || skeletonView ) && model && !poseBones.isEmpty() ) {
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		QFont f = painter.font();
+		f.setPointSizeF( 8.0 );
+		painter.setFont( f );
+		auto label = [&]( int b, bool underCursor ) {
+			Node * n = scene->getNode( model, model->getBlockIndex( b ) );
+			if ( !n )
+				return;
+			QPointF sp;
+			if ( !worldToScreen( n->worldTrans().translation, sp ) )
+				return;
+			const QString name = model->get<QString>( model->getBlockIndex( b ), "Name" );
+			if ( name.isEmpty() )
+				return;
+			const bool hot = ( b == objActive || b == poseHoverBone );
+			// hovered label sits just BELOW the joint, others to the right
+			const QPointF off = underCursor ? QPointF( -1, 15 ) : QPointF( 6, 3 );
+			painter.setPen( QColor( 0, 0, 0, 200 ) );
+			painter.drawText( sp + off + QPointF( 1, 1 ), name );
+			painter.setPen( hot ? QColor( 255, 200, 90 ) : QColor( 200, 216, 255 ) );
+			painter.drawText( sp + off, name );
+		};
+		// Names are always on in the Skeleton Manager: reading the rig is the entire job there, and an
+		// unlabelled armature is a puzzle.
+		if ( poseShowBoneNames || skeletonView )
+			for ( int b : poseBones )
+				if ( b != poseHoverBone )
+					label( b, false );
+		if ( poseHoverBone >= 0 )
+			label( poseHoverBone, true );   // always, and under the cursor
+	}
+	paintSkeletonOverlayNames( painter );
+	if ( !modPickNote.isEmpty() ) {
+		// one plain line, top left: accent ink on a dark shadow, as the other view notes
+		painter.setRenderHint( QPainter::TextAntialiasing, true );
+		const QPointF at( 12, 22 );
+		painter.setPen( QColor( 0, 0, 0, 210 ) );
+		painter.drawText( at + QPointF( 1, 1 ), modPickNote );
+		painter.setPen( QColor( wwSkinColor( "accent" ) ) );
+		painter.drawText( at, modPickNote );
+	}
+}
+
+void GLView::paintHudTools( QPainter & painter )
+{
+	const bool drawSnapMarker = snapIndicator && ( gizmoMode != 0 || elemTransform );
+	if ( drawSnapMarker ) {
+		// Blender snap marker: orange square outline + white center dot
+		QPointF sp;
+		if ( worldToScreen( snapIndicatorPos, sp ) ) {
+			painter.setRenderHint( QPainter::Antialiasing, true );
+			float r = 7.0f;
+			painter.setPen( QPen( QColor( 0xFF, 0x9D, 0x00, 235 ), 2.0 ) );
+			painter.setBrush( Qt::NoBrush );
+			painter.drawRect( QRectF( sp.x() - r, sp.y() - r, r * 2.0, r * 2.0 ) );
+			painter.setPen( Qt::NoPen );
+			painter.setBrush( QColor( 255, 255, 255, 235 ) );
+			painter.drawEllipse( sp, 1.8, 1.8 );
+		}
+	}
+	if ( boxSelectDrag ) {
+		// Blender box-select rectangle: faint fill + dashed white outline
+		painter.setRenderHint( QPainter::Antialiasing, false );
+		QRect r = QRect( boxSelectStart, boxSelectCur ).normalized();
+		painter.setPen( QPen( QColor( 255, 255, 255, 235 ), 1.0, Qt::DashLine ) );
+		painter.setBrush( QColor( 255, 255, 255, 26 ) );
+		painter.drawRect( r );
+	}
+	if ( circleSelecting ) {
+		// Blender circle-select brush: dashed white circle following the cursor
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		painter.setPen( QPen( QColor( 255, 255, 255, 235 ), 1.0, Qt::DashLine ) );
+		painter.setBrush( ( circlePainting || circleErasing )
+			? QBrush( QColor( 255, 255, 255, 18 ) ) : QBrush( Qt::NoBrush ) );
+		painter.drawEllipse( circleSelectPos, qreal( circleSelectRadius ), qreal( circleSelectRadius ) );
+	}
+	if ( knifeActive ) {
+		// Blender knife: white cut line, green squares on committed points (snapped ones filled), dashed
+		// rubber band to the hover point.
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		// a point can fail to project after an MMB orbit puts it behind
+		// the camera: segments touching such a point are simply not drawn
+		QVector<QPointF> kscr( knifePoints.size() );
+		QVector<bool> kok( knifePoints.size() );
+		for ( int i = 0; i < knifePoints.size(); i++ )
+			kok[i] = worldToScreen( knifePoints.at( i ).world, kscr[i] );
+		painter.setPen( QPen( QColor( 255, 255, 255, 240 ), 1.6 ) );
+		for ( int i = 0; i + 1 < kscr.size(); i++ )
+			if ( kok.at( i ) && kok.at( i + 1 ) )
+				painter.drawLine( kscr.at( i ), kscr.at( i + 1 ) );
+		if ( knifeHoverValid && !kscr.isEmpty() && kok.constLast() ) {
+			QPointF hp;
+			if ( worldToScreen( knifeHoverPt.world, hp ) ) {
+				painter.setPen( QPen( QColor( 255, 255, 255, 200 ), 1.2, Qt::DashLine ) );
+				painter.drawLine( kscr.constLast(), hp );
+			}
+		}
+		const QColor snapGreen( 0x39, 0xE0, 0x63, 245 );
+		for ( int i = 0; i < kscr.size(); i++ ) {
+			if ( !kok.at( i ) )
+				continue;
+			const KnifePoint & kp = knifePoints.at( i );
+			const bool snapped = ( kp.snapVert >= 0 || kp.edgeA >= 0 );
+			painter.setPen( QPen( snapGreen, 1.4 ) );
+			painter.setBrush( snapped ? QBrush( snapGreen ) : QBrush( Qt::NoBrush ) );
+			const float r = 3.0f;
+			painter.drawRect( QRectF( kscr.at( i ).x() - r, kscr.at( i ).y() - r, r * 2.0, r * 2.0 ) );
+		}
+		if ( knifeHoverValid ) {
+			QPointF hp;
+			if ( worldToScreen( knifeHoverPt.world, hp ) ) {
+				const bool snapped = ( knifeHoverPt.snapVert >= 0 || knifeHoverPt.edgeA >= 0 );
+				painter.setPen( QPen( snapped ? snapGreen : QColor( 255, 255, 255, 235 ), 1.4 ) );
+				painter.setBrush( Qt::NoBrush );
+				painter.drawEllipse( hp, 4.0, 4.0 );
+			}
+		}
+	}
+	if ( loopCutActive && loopCutShape >= 0
+		&& !loopCutRingEdges.isEmpty() ) {
+		// Blender loop-cut preview: the would-be loop(s) in yellow, glued
+		// to the surface (positions re-derived + re-projected per frame)
+		if ( Shape * ps = shapeForBlock( loopCutShape ) ) {
+			painter.setRenderHint( QPainter::Antialiasing, true );
+			painter.setPen( QPen( QColor( 255, 204, 0, 235 ), 1.8 ) );
+			const Transform pwt = shapeRenderTrans( ps );
+			const int nEdges = loopCutRingEdges.size();
+			const int nvv = ps->verts.size();
+			for ( int k = 0; k < loopCutCuts; k++ ) {
+				const float t = float( k + 1 ) / float( loopCutCuts + 1 );
+				QVector<QPointF> pts( nEdges );
+				QVector<bool> ok( nEdges );
+				for ( int i = 0; i < nEdges; i++ ) {
+					const int a = loopCutRingEdges.at( i ).first;
+					const int b = loopCutRingEdges.at( i ).second;
+					ok[i] = ( a >= 0 && b >= 0 && a < nvv && b < nvv );
+					if ( !ok.at( i ) )
+						continue;
+					const Vector3 w = pwt * ( editVertexLocal( ps, a ) * ( 1.0f - t )
+						+ editVertexLocal( ps, b ) * t );
+					ok[i] = worldToScreen( w, pts[i] );
+				}
+				const int nSeg = loopCutClosed ? nEdges : nEdges - 1;
+				for ( int i = 0; i < nSeg; i++ ) {
+					const int j = ( i + 1 ) % nEdges;
+					if ( ok.at( i ) && ok.at( j ) )
+						painter.drawLine( pts.at( i ), pts.at( j ) );
+				}
+				// single-edge fallback (plain triangles): the "loop" is
+				// one vertex per cut — preview as dots on the edge
+				if ( nEdges == 1 && ok.at( 0 ) ) {
+					painter.setBrush( QColor( 255, 204, 0, 235 ) );
+					painter.drawEllipse( pts.at( 0 ), 3.5, 3.5 );
+					painter.setBrush( Qt::NoBrush );
+				}
+			}
+		}
+	}
+	if ( riggingWeightPaintMode && riggingWeightPaintBrushEnabled && !freeCamera ) {
+		// Cyan distinguishes weight painting from the white selection brush.
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		painter.setPen( QPen( QColor( 0x39, 0xD9, 0xFF, 245 ), 1.5, Qt::DashLine ) );
+		painter.setBrush( riggingWeightPaintStroke
+			? QBrush( QColor( 0x39, 0xD9, 0xFF, 28 ) ) : QBrush( Qt::NoBrush ) );
+		painter.drawEllipse( riggingWeightPaintPos, qreal( riggingWeightPaintRadius ),
+			qreal( riggingWeightPaintRadius ) );
+	}
+	if ( vertexPaintMode && vertexPaintBrushEnabled && !freeCamera ) {
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		painter.setPen( QPen( QColor( 0xFF, 0x9D, 0x3D, 245 ), 1.5, Qt::DashLine ) );
+		painter.setBrush( vertexPaintStroke
+			? QBrush( QColor( 0xFF, 0x9D, 0x3D, 28 ) ) : QBrush( Qt::NoBrush ) );
+		painter.drawEllipse( vertexPaintPos, qreal( vertexPaintRadius ), qreal( vertexPaintRadius ) );
+	}
+	if ( segmentPaintMode && segmentPaintBrushEnabled && !freeCamera ) {
+		painter.setRenderHint( QPainter::Antialiasing, true );
+		painter.setPen( QPen( QColor( 0x57, 0xE3, 0x68, 245 ), 1.5, Qt::DashLine ) );
+		painter.setBrush( segmentPaintStroke
+			? QBrush( QColor( 0x57, 0xE3, 0x68, 28 ) ) : QBrush( Qt::NoBrush ) );
+		painter.drawEllipse( segmentPaintPos, qreal( segmentPaintRadius ), qreal( segmentPaintRadius ) );
+	}
+}
+
 void GLView::paintGL()
 {
 	wwWallStart( this );	// lane EMPTY240 item 1: the last paint's wall, start to start
@@ -4961,7 +5312,13 @@ void GLView::paintGL()
 				fpsInHeader = true;
 			}
 		}
-		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || ( !fpsLine.isEmpty() && !fpsInHeader ) || wwSplitOn ) ) {
+		// Wave 317q: the notes and tool overlays (paintHudNotes / paintHudTools), as the legacy route draws them
+		const QString hudModPick = ( model && !purePassTimeClean ) ? cellModPickViewNote( model ) : QString();
+		const QStringList hudPassTime = ( purePassTimeClean || scene->selecting ) ? QStringList() : PassTime::overlay();
+		const std::vector<WwCellVolumeLabel> hudVolLabels = scene->selecting ? std::vector<WwCellVolumeLabel>()
+			: wwCellVolumeViewLabels( scene->nifModel );
+		if ( !cleanView && ( scene->hasOption( Scene::ShowAxes ) || ( model && showCursor ) || freeCamera || ( !fpsLine.isEmpty() && !fpsInHeader ) || wwSplitOn
+			|| hudToolsActive() || !hudModPick.isEmpty() || !hudPassTime.isEmpty() || !hudVolLabels.empty() ) ) {
 			if ( QPaintDevice * painterDevice = WwVkPresent::painterTarget( this ) ) {
 				QPainter painter( painterDevice );
 				if ( wwSplitOn ) {
@@ -5000,6 +5357,7 @@ void GLView::paintGL()
 					painter.setPen( QColor( 195, 210, 228, 215 ) );
 					painter.drawText( pr, Qt::AlignCenter, fm.elidedText( fpsDraw, Qt::ElideRight, std::max( 16.0, pw - 10.0 ) ) );
 				}
+				paintHudNotes( painter, hudVolLabels, hudModPick, hudPassTime );
 				if ( model && showCursor )
 					drawCursorOverlay( painter );
 				if ( scene->hasOption( Scene::ShowAxes ) && !navGizmoOff )
@@ -5011,6 +5369,7 @@ void GLView::paintGL()
 					painter.drawLine( c - QPointF( 9, 0 ), c + QPointF( 9, 0 ) );
 					painter.drawLine( c - QPointF( 0, 9 ), c + QPointF( 0, 9 ) );
 				}
+				paintHudTools( painter );
 				painter.end();
 				WwVkPresent::painterDone( painterDevice );
 			}
@@ -5874,63 +6233,6 @@ void GLView::paintGL()
 		// lane VKFRAME1 round 10: into the view on Vulkan when it is on (WW_VKVIEW=1), else the back buffer
 		QPaintDevice * painterDevice = WwVkPresent::painterTarget( this );
 		QPainter painter( painterDevice );
-		if ( !volLabels.empty() ) {	// each room's name (and its group) and each threshold's two rooms
-			painter.setRenderHint( QPainter::TextAntialiasing, true );
-			QFont f = painter.font();
-			const qreal base = f.pointSizeF() > 0 ? f.pointSizeF() : 9.0;
-			// labels no longer pile up. Nearest first; a label that meets one already drawn moves one
-			// line down, then one line up; if both meet, the farther label is hidden. WW_CELL_VOLUMES_LABELRED=1 (read
-			// each frame): every label at its anchor, the old overlap.
-			const bool labelRed = qEnvironmentVariableIntValue( "WW_CELL_VOLUMES_LABELRED" ) != 0;
-			struct Placed { const WwCellVolumeLabel * l; QPointF sp; float depth; };
-			std::vector<Placed> order;
-			const Transform vt = viewTransform();
-			for ( const WwCellVolumeLabel & l : volLabels ) {
-				QPointF sp;
-				if ( !worldToScreen( l.at, sp ) )
-					continue;
-				order.push_back( { &l, sp, -( vt * l.at )[2] } );
-			}
-			if ( !labelRed )
-				std::stable_sort( order.begin(), order.end(), []( const Placed & a, const Placed & b ) { return a.depth < b.depth; } );
-			std::vector<QRectF> taken;
-			for ( const Placed & p : order ) {
-				const WwCellVolumeLabel & l = *p.l;
-				f.setPointSizeF( l.isThreshold ? base * 0.85 : base * 1.1 );
-				f.setBold( !l.isThreshold );
-				painter.setFont( f );
-				const QFontMetrics fm( f );
-				QPointF at( p.sp.x() - fm.horizontalAdvance( l.text ) * 0.5, p.sp.y() + fm.ascent() * 0.5 );
-				if ( !labelRed ) {
-					const qreal lh = fm.height() + 1;
-					bool placed = false;
-					for ( qreal dy : { 0.0, lh, -lh } ) {
-						const QRectF box( at.x() - 1, at.y() + dy - fm.ascent() - 1, fm.horizontalAdvance( l.text ) + 3, lh + 1 );
-						bool hit = false;
-						for ( const QRectF & t : taken )
-							if ( t.intersects( box ) ) {
-								hit = true;
-								break;
-							}
-						if ( !hit ) {
-							taken.push_back( box );
-							at.ry() += dy;
-							placed = true;
-							break;
-						}
-					}
-					if ( !placed )
-						continue;
-				}
-				painter.setPen( QColor( 0, 0, 0, 220 ) );
-				painter.drawText( at + QPointF( 1, 1 ), l.text );
-				painter.setPen( QColor::fromRgbF( l.rgb[0], l.rgb[1], l.rgb[2] ) );
-				painter.drawText( at, l.text );
-			}
-			f.setBold( false );
-			f.setPointSizeF( base );
-			painter.setFont( f );
-		}
 		if ( !fpsLine.isEmpty() ) {	// F3: top left PBRM translucent HUD pill
 			painter.setRenderHint( QPainter::Antialiasing, true );
 			painter.setRenderHint( QPainter::TextAntialiasing, true );
@@ -5947,162 +6249,11 @@ void GLView::paintGL()
 			painter.setPen( QColor( 195, 210, 228, 215 ) );
 			painter.drawText( pr, Qt::AlignCenter, fpsLine );
 		}
-		if ( !passTimeLines.isEmpty() ) {	// top right, one pass a line (CPU / GPU ms)
-			QFont f = painter.font();
-			f.setPointSizeF( 8.5 );
-			painter.setFont( f );
-			const QFontMetrics fm( f );
-			int y = 18;
-			for ( const QString & l : passTimeLines ) {
-				const qreal x = qreal( width() ) - fm.horizontalAdvance( l ) - 10.0;
-				painter.setPen( QColor( 0, 0, 0, 200 ) );
-				painter.drawText( QPointF( x + 1, y + 1 ), l );
-				painter.setPen( QColor( 210, 220, 240 ) );
-				painter.drawText( QPointF( x, y ), l );
-				y += 14;
-			}
-		}
-		// Physics Sim HUD: the active tool, the state, and the solver's own health.
-		if ( physicsPreview.active() && physicsShowStats ) {
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			QFont f = painter.font();
-			f.setPointSizeF( 8.5 );
-			painter.setFont( f );
-			const SimStats st = physicsPreview.stats();
-			QStringList lines;
-			lines << QStringLiteral( "%1%2%3" )
-				.arg( PhysicsPreview::toolName( physicsPreview.tool() ) )
-				.arg( physicsPreview.paused() ? QStringLiteral( "  [paused]" ) : QString() )
-				.arg( physicsPreview.timeScale() < 0.999f
-					? QStringLiteral( "  %1x" ).arg( double( physicsPreview.timeScale() ), 0, 'g', 2 )
-					: QString() );
-			lines << tr( "%1 bodies, %2 joints" ).arg( physicsPreview.bodyCount() )
-						.arg( physicsPreview.jointCount() );
-			/* Only what is not zero. A line reading "0 pinned, 0 balls, hand 0"
-			 * is three facts that never change, and the overlay is already six
-			 * deep before any of them.
-			 */
-			QStringList extra;
-			if ( physicsPreview.pinnedCount() > 0 )
-				extra << tr( "%1 pinned" ).arg( physicsPreview.pinnedCount() );
-			if ( physicsPreview.propCount() > 0 )
-				extra << tr( "%1 balls" ).arg( physicsPreview.propCount() );
-			if ( physicsPreview.grabbing() )
-				extra << tr( "hand %1" ).arg( double( physicsPreview.grabDepth() ), 0, 'f', 0 );
-			if ( !extra.isEmpty() )
-				lines << extra.join( QStringLiteral( ", " ) );
-			if ( physicsPreview.frameCount() > 0 )
-				lines << ( physicsPreview.frameIndex() >= 0
-					? tr( "frame %1 of %2" ).arg( physicsPreview.frameIndex() + 1 )
-						.arg( physicsPreview.frameCount() )
-					: tr( "recording, %1 frames" ).arg( physicsPreview.frameCount() ) );
-			lines << tr( "max speed %1 m/s" ).arg( double( st.maxSpeed ), 0, 'f', 2 );
-			lines << tr( "joint error %1 m" ).arg( double( st.maxJointError ), 0, 'f', 4 );
-			lines << tr( "%1 contacts, penetration %2 m" ).arg( st.contacts )
-						.arg( double( st.maxPenetration ), 0, 'f', 4 );
-			if ( !physicsPreview.gravityEnabled() )
-				lines << tr( "gravity off" );
-			if ( st.diverged )
-				lines << tr( "DIVERGED at body %1" ).arg( st.worstBody );
-			int y = 18;
-			for ( const QString & l : std::as_const( lines ) ) {
-				painter.setPen( QColor( 0, 0, 0, 200 ) );
-				painter.drawText( QPointF( 11, y + 1 ), l );
-				// the divergence line is the one that matters, so it is the one that
-				// is not the same colour as everything else
-				painter.setPen( ( st.diverged && l.startsWith( QLatin1String( "DIVERGED" ) ) )
-					? QColor( 255, 120, 110 ) : QColor( 210, 220, 240 ) );
-				painter.drawText( QPointF( 10, y ), l );
-				y += 14;
-			}
-		}
-		// The name of the bone being dragged, at the bone:
-		// The packfile carries no names -- hkaSkeleton's are null on every corpus bone -- so this comes from
-		// the NIF node the collision object targets, and it is the only way to know which limb is in hand on a
-		// rig of 39.
-		if ( physicsPreview.active() && physicsPreview.grabbing() ) {
-			const int held = physicsPreview.grabbedBody();
-			QString name = physicsPreview.bodyName( held );
-			if ( name.isEmpty() )
-				name = tr( "body %1" ).arg( held );
-			QPointF sp;
-			if ( worldToScreen( physicsPreview.sim().toWorld( held, Vector3() )
-					* PhysicsPreview::SCALE, sp ) ) {
-				painter.setRenderHint( QPainter::Antialiasing, true );
-				QFont f = painter.font();
-				f.setPointSizeF( 9.0 );
-				f.setBold( true );
-				painter.setFont( f );
-				const QPointF at = sp + QPointF( 12, -10 );
-				painter.setPen( QColor( 0, 0, 0, 220 ) );
-				painter.drawText( at + QPointF( 1, 1 ), name );
-				painter.setPen( QColor( 255, 184, 70 ) );
-				painter.drawText( at, name );
-			}
-		}
-		// Pose Mode bone name labels. With the Names toggle on, every bone is
-		// labelled; the hovered bone is ALWAYS labelled (a hover tooltip under
-		// the cursor) even when the toggle is off.
-		if ( ( poseMode || skeletonView ) && model && !poseBones.isEmpty() ) {
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			QFont f = painter.font();
-			f.setPointSizeF( 8.0 );
-			painter.setFont( f );
-			auto label = [&]( int b, bool underCursor ) {
-				Node * n = scene->getNode( model, model->getBlockIndex( b ) );
-				if ( !n )
-					return;
-				QPointF sp;
-				if ( !worldToScreen( n->worldTrans().translation, sp ) )
-					return;
-				const QString name = model->get<QString>( model->getBlockIndex( b ), "Name" );
-				if ( name.isEmpty() )
-					return;
-				const bool hot = ( b == objActive || b == poseHoverBone );
-				// hovered label sits just BELOW the joint, others to the right
-				const QPointF off = underCursor ? QPointF( -1, 15 ) : QPointF( 6, 3 );
-				painter.setPen( QColor( 0, 0, 0, 200 ) );
-				painter.drawText( sp + off + QPointF( 1, 1 ), name );
-				painter.setPen( hot ? QColor( 255, 200, 90 ) : QColor( 200, 216, 255 ) );
-				painter.drawText( sp + off, name );
-			};
-			// Names are always on in the Skeleton Manager: reading the rig is the entire job there, and an
-			// unlabelled armature is a puzzle.
-			if ( poseShowBoneNames || skeletonView )
-				for ( int b : poseBones )
-					if ( b != poseHoverBone )
-						label( b, false );
-			if ( poseHoverBone >= 0 )
-				label( poseHoverBone, true );   // always, and under the cursor
-		}
-		paintSkeletonOverlayNames( painter );
-		if ( !modPickNote.isEmpty() ) {
-			// one plain line, top left: accent ink on a dark shadow, as the other view notes
-			painter.setRenderHint( QPainter::TextAntialiasing, true );
-			const QPointF at( 12, 22 );
-			painter.setPen( QColor( 0, 0, 0, 210 ) );
-			painter.drawText( at + QPointF( 1, 1 ), modPickNote );
-			painter.setPen( QColor( wwSkinColor( "accent" ) ) );
-			painter.drawText( at, modPickNote );
-		}
+		paintHudNotes( painter, volLabels, modPickNote, passTimeLines );	// Wave 317q: shared with the Vulkan route
 		if ( model && showCursor )
 			drawCursorOverlay( painter );
 		if ( scene->hasOption( Scene::ShowAxes ) && !navGizmoOff )	// AIRPERF1 round 3: none in full screen
 			drawNavGizmo( painter );
-		if ( drawSnapMarker ) {
-			// Blender snap marker: orange square outline + white center dot
-			QPointF sp;
-			if ( worldToScreen( snapIndicatorPos, sp ) ) {
-				painter.setRenderHint( QPainter::Antialiasing, true );
-				float r = 7.0f;
-				painter.setPen( QPen( QColor( 0xFF, 0x9D, 0x00, 235 ), 2.0 ) );
-				painter.setBrush( Qt::NoBrush );
-				painter.drawRect( QRectF( sp.x() - r, sp.y() - r, r * 2.0, r * 2.0 ) );
-				painter.setPen( Qt::NoPen );
-				painter.setBrush( QColor( 255, 255, 255, 235 ) );
-				painter.drawEllipse( sp, 1.8, 1.8 );
-			}
-		}
 		if ( freeCamera && showCrosshair ) {
 			// fly-mode crosshair at the exact screen centre (menu row "Crosshair", on by default)
 			painter.setRenderHint( QPainter::Antialiasing, true );
@@ -6111,127 +6262,7 @@ void GLView::paintGL()
 			painter.drawLine( c - QPointF( 9, 0 ), c + QPointF( 9, 0 ) );
 			painter.drawLine( c - QPointF( 0, 9 ), c + QPointF( 0, 9 ) );
 		}
-		if ( boxSelectDrag ) {
-			// Blender box-select rectangle: faint fill + dashed white outline
-			painter.setRenderHint( QPainter::Antialiasing, false );
-			QRect r = QRect( boxSelectStart, boxSelectCur ).normalized();
-			painter.setPen( QPen( QColor( 255, 255, 255, 235 ), 1.0, Qt::DashLine ) );
-			painter.setBrush( QColor( 255, 255, 255, 26 ) );
-			painter.drawRect( r );
-		}
-		if ( circleSelecting ) {
-			// Blender circle-select brush: dashed white circle following the cursor
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			painter.setPen( QPen( QColor( 255, 255, 255, 235 ), 1.0, Qt::DashLine ) );
-			painter.setBrush( ( circlePainting || circleErasing )
-				? QBrush( QColor( 255, 255, 255, 18 ) ) : QBrush( Qt::NoBrush ) );
-			painter.drawEllipse( circleSelectPos, qreal( circleSelectRadius ), qreal( circleSelectRadius ) );
-		}
-		if ( knifeActive ) {
-			// Blender knife: white cut line, green squares on committed points (snapped ones filled), dashed
-			// rubber band to the hover point.
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			// a point can fail to project after an MMB orbit puts it behind
-			// the camera: segments touching such a point are simply not drawn
-			QVector<QPointF> kscr( knifePoints.size() );
-			QVector<bool> kok( knifePoints.size() );
-			for ( int i = 0; i < knifePoints.size(); i++ )
-				kok[i] = worldToScreen( knifePoints.at( i ).world, kscr[i] );
-			painter.setPen( QPen( QColor( 255, 255, 255, 240 ), 1.6 ) );
-			for ( int i = 0; i + 1 < kscr.size(); i++ )
-				if ( kok.at( i ) && kok.at( i + 1 ) )
-					painter.drawLine( kscr.at( i ), kscr.at( i + 1 ) );
-			if ( knifeHoverValid && !kscr.isEmpty() && kok.constLast() ) {
-				QPointF hp;
-				if ( worldToScreen( knifeHoverPt.world, hp ) ) {
-					painter.setPen( QPen( QColor( 255, 255, 255, 200 ), 1.2, Qt::DashLine ) );
-					painter.drawLine( kscr.constLast(), hp );
-				}
-			}
-			const QColor snapGreen( 0x39, 0xE0, 0x63, 245 );
-			for ( int i = 0; i < kscr.size(); i++ ) {
-				if ( !kok.at( i ) )
-					continue;
-				const KnifePoint & kp = knifePoints.at( i );
-				const bool snapped = ( kp.snapVert >= 0 || kp.edgeA >= 0 );
-				painter.setPen( QPen( snapGreen, 1.4 ) );
-				painter.setBrush( snapped ? QBrush( snapGreen ) : QBrush( Qt::NoBrush ) );
-				const float r = 3.0f;
-				painter.drawRect( QRectF( kscr.at( i ).x() - r, kscr.at( i ).y() - r, r * 2.0, r * 2.0 ) );
-			}
-			if ( knifeHoverValid ) {
-				QPointF hp;
-				if ( worldToScreen( knifeHoverPt.world, hp ) ) {
-					const bool snapped = ( knifeHoverPt.snapVert >= 0 || knifeHoverPt.edgeA >= 0 );
-					painter.setPen( QPen( snapped ? snapGreen : QColor( 255, 255, 255, 235 ), 1.4 ) );
-					painter.setBrush( Qt::NoBrush );
-					painter.drawEllipse( hp, 4.0, 4.0 );
-				}
-			}
-		}
-		if ( loopCutActive && loopCutShape >= 0
-			&& !loopCutRingEdges.isEmpty() ) {
-			// Blender loop-cut preview: the would-be loop(s) in yellow, glued
-			// to the surface (positions re-derived + re-projected per frame)
-			if ( Shape * ps = shapeForBlock( loopCutShape ) ) {
-				painter.setRenderHint( QPainter::Antialiasing, true );
-				painter.setPen( QPen( QColor( 255, 204, 0, 235 ), 1.8 ) );
-				const Transform pwt = shapeRenderTrans( ps );
-				const int nEdges = loopCutRingEdges.size();
-				const int nvv = ps->verts.size();
-				for ( int k = 0; k < loopCutCuts; k++ ) {
-					const float t = float( k + 1 ) / float( loopCutCuts + 1 );
-					QVector<QPointF> pts( nEdges );
-					QVector<bool> ok( nEdges );
-					for ( int i = 0; i < nEdges; i++ ) {
-						const int a = loopCutRingEdges.at( i ).first;
-						const int b = loopCutRingEdges.at( i ).second;
-						ok[i] = ( a >= 0 && b >= 0 && a < nvv && b < nvv );
-						if ( !ok.at( i ) )
-							continue;
-						const Vector3 w = pwt * ( editVertexLocal( ps, a ) * ( 1.0f - t )
-							+ editVertexLocal( ps, b ) * t );
-						ok[i] = worldToScreen( w, pts[i] );
-					}
-					const int nSeg = loopCutClosed ? nEdges : nEdges - 1;
-					for ( int i = 0; i < nSeg; i++ ) {
-						const int j = ( i + 1 ) % nEdges;
-						if ( ok.at( i ) && ok.at( j ) )
-							painter.drawLine( pts.at( i ), pts.at( j ) );
-					}
-					// single-edge fallback (plain triangles): the "loop" is
-					// one vertex per cut — preview as dots on the edge
-					if ( nEdges == 1 && ok.at( 0 ) ) {
-						painter.setBrush( QColor( 255, 204, 0, 235 ) );
-						painter.drawEllipse( pts.at( 0 ), 3.5, 3.5 );
-						painter.setBrush( Qt::NoBrush );
-					}
-				}
-			}
-		}
-		if ( riggingWeightPaintMode && riggingWeightPaintBrushEnabled && !freeCamera ) {
-			// Cyan distinguishes weight painting from the white selection brush.
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			painter.setPen( QPen( QColor( 0x39, 0xD9, 0xFF, 245 ), 1.5, Qt::DashLine ) );
-			painter.setBrush( riggingWeightPaintStroke
-				? QBrush( QColor( 0x39, 0xD9, 0xFF, 28 ) ) : QBrush( Qt::NoBrush ) );
-			painter.drawEllipse( riggingWeightPaintPos, qreal( riggingWeightPaintRadius ),
-				qreal( riggingWeightPaintRadius ) );
-		}
-		if ( vertexPaintMode && vertexPaintBrushEnabled && !freeCamera ) {
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			painter.setPen( QPen( QColor( 0xFF, 0x9D, 0x3D, 245 ), 1.5, Qt::DashLine ) );
-			painter.setBrush( vertexPaintStroke
-				? QBrush( QColor( 0xFF, 0x9D, 0x3D, 28 ) ) : QBrush( Qt::NoBrush ) );
-			painter.drawEllipse( vertexPaintPos, qreal( vertexPaintRadius ), qreal( vertexPaintRadius ) );
-		}
-		if ( segmentPaintMode && segmentPaintBrushEnabled && !freeCamera ) {
-			painter.setRenderHint( QPainter::Antialiasing, true );
-			painter.setPen( QPen( QColor( 0x57, 0xE3, 0x68, 245 ), 1.5, Qt::DashLine ) );
-			painter.setBrush( segmentPaintStroke
-				? QBrush( QColor( 0x57, 0xE3, 0x68, 28 ) ) : QBrush( Qt::NoBrush ) );
-			painter.drawEllipse( segmentPaintPos, qreal( segmentPaintRadius ), qreal( segmentPaintRadius ) );
-		}
+		paintHudTools( painter );	// Wave 317q: shared with the Vulkan route
 		painter.end();
 		WwVkPresent::painterDone( painterDevice );  // lane VKFLIGHT4: the view on Vulkan blends this overlay (no GL)
 

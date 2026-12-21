@@ -55,6 +55,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 class NifSkope;
 class QMenu;
 class QTimer;
+struct WwCellVolumeLabel;	// features/gi/cellvolumeview.h (Wave 317q: GLView::paintHudNotes)
 
 /* F3 (bungo 11-09: "I need to see my active framerate"): a corner overlay with the fps and the CPU frame ms, averaged
  * over ~0.5 s of painted frames. Off by default; View > Show Framerate; saved in QSettings. Never in a clean grab. */
@@ -376,6 +377,10 @@ public:
 	//! Set up a central-vertex pick + proportional move on the biggest shape;
 	//! reports neighbours gathered and whether nearer neighbours got more weight.
 	int proportionalSelfTestForTest( bool & falloffMonotonic );
+	/*! Wave 317q: a capture's selection state, never saved. editPick 1/2/4 enters Edit Mode on the current (or biggest)
+	 *  mesh in vertex/edge/face select with the first `count` elements picked; a non-empty box is a box-select drag
+	 *  in progress; circleR > 0 arms circle select at `circle`. Returns a line naming what it set up. */
+	QString wwShotSelectionState( int editPick, int count, const QRect & box, const QPointF & circle, float circleR );
 	void setVertexPaintBrushEnabled( bool enabled );
 	bool vertexPaintBrushActive() const { return vertexPaintMode && vertexPaintBrushEnabled; }
 	float vertexPaintBrushRadius() const { return vertexPaintRadius; }
@@ -1134,6 +1139,13 @@ private:
 	void drawNavGizmo( class QPainter & painter );
 	//! Draw the Blender-style 3D cursor overlay (constant screen size).
 	void drawCursorOverlay( class QPainter & painter );
+	//! Wave 317q: the view's notes (PRTP labels, Frame Timers, physics HUD, bone names, mod-pick note), both routes
+	void paintHudNotes( class QPainter & painter, const std::vector<WwCellVolumeLabel> & volLabels,
+		const QString & modPickNote, const QStringList & passTimeLines );
+	//! Wave 317q: the tool overlays (snap marker, box / circle select, knife, loop cut, paint brushes), both routes
+	void paintHudTools( class QPainter & painter );
+	//! Wave 317q: a tool overlay wants the 2D pass this frame
+	bool hudToolsActive() const;
 
 public:
 	static float gizmoSnapStep;

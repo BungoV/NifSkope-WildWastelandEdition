@@ -1435,3 +1435,86 @@ void GLView::paintEditorOverlays( const Transform & viewTrans )
 	}
 	}	// end of the Clean View helpers
 }
+
+QString GLView::wwShotSelectionState( int editPick, int count, const QRect & box, const QPointF & circle, float circleR )
+{
+	QStringList said;
+	if ( editPick > 0 && model ) {
+		int sb = model->getBlockNumber( QModelIndex( scene->currentBlock ) );
+		if ( sb < 0 || !isEditableMesh( model->getBlockIndex( sb ) ) ) {
+			int best = -1;
+			for ( int b = 0; b < model->getBlockCount(); b++ ) {
+				if ( !isEditableMesh( model->getBlockIndex( b ) ) )
+					continue;
+				Shape * s = shapeForBlock( b );
+				const int nv = s ? int( s->verts.size() ) : 0;
+				if ( nv > best ) { best = nv; sb = b; }
+			}
+			if ( sb >= 0 ) {
+				scene->currentBlock = model->getBlockIndex( sb );
+				scene->currentIndex = scene->currentBlock;
+			}
+		}
+		setEditMode( true );
+		Shape * s = ( editMode && sb >= 0 ) ? shapeForBlock( sb ) : nullptr;
+		if ( s && !s->verts.isEmpty() ) {
+			pickMode = editPick;
+			pickedElems.clear();
+			const Transform wt = shapeRenderTrans( s );
+			const int nv = int( s->verts.size() );
+			const int nt = int( s->triangles.size() );
+			count = std::min( count, editPick == 1 ? nv : nt );	// spread, never a duplicate
+			for ( int i = 0; i < count; i++ ) {
+				PickedElement pe;
+				pe.shapeBlock = sb;
+				if ( editPick == 1 ) {
+					pe.type = 1;
+					pe.e0 = int( ( qint64( i ) * nv ) / std::max( count, 1 ) );
+					pe.worldPos = pe.wA = wt * editVertexLocal( s, pe.e0 );
+				} else {
+					const int ti = int( ( qint64( i ) * nt ) / std::max( count, 1 ) );
+					if ( ti >= nt )
+						break;
+					const Triangle & t = s->triangles.at( ti );
+					if ( t[0] >= nv || t[1] >= nv || t[2] >= nv )
+						continue;
+					if ( editPick == 2 ) {
+						pe.type = 2;
+						pe.e0 = t[0];
+						pe.e1 = t[1];
+						pe.wA = wt * editVertexLocal( s, pe.e0 );
+						pe.wB = wt * editVertexLocal( s, pe.e1 );
+						pe.wC = pe.wA;
+						pe.worldPos = ( pe.wA + pe.wB ) / 2.0f;
+					} else {
+						pe.type = 3;
+						pe.e0 = ti;
+						pe.wA = wt * editVertexLocal( s, t[0] );
+						pe.wB = wt * editVertexLocal( s, t[1] );
+						pe.wC = wt * editVertexLocal( s, t[2] );
+						pe.worldPos = ( pe.wA + pe.wB + pe.wC ) * ( 1.0f / 3.0f );
+					}
+				}
+				pickedElems.append( pe );
+			}
+			said << QStringLiteral( "edit block %1 pick %2, %3 picked of %4 verts / %5 tris" )
+				.arg( sb ).arg( editPick ).arg( pickedElems.size() ).arg( nv ).arg( nt );
+		} else {
+			said << QStringLiteral( "edit refused (editMode=%1 block %2)" ).arg( int( editMode ) ).arg( sb );
+		}
+	}
+	if ( !box.isEmpty() ) {
+		boxSelecting = boxSelectDrag = true;
+		boxSelectStart = box.topLeft();
+		boxSelectCur = box.bottomRight();
+		said << QStringLiteral( "box %1,%2 %3x%4" ).arg( box.x() ).arg( box.y() ).arg( box.width() ).arg( box.height() );
+	}
+	if ( circleR > 0.0f ) {
+		circleSelecting = true;
+		circleSelectPos = circle;
+		circleSelectRadius = circleR;
+		said << QStringLiteral( "circle %1,%2 r%3" ).arg( circle.x() ).arg( circle.y() ).arg( double( circleR ) );
+	}
+	update();
+	return said.join( QStringLiteral( "; " ) );
+}

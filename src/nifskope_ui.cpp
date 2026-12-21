@@ -21951,6 +21951,21 @@ NifSkope * NifSkope::createWindow( const QString & fname, bool background )
 							if ( sb >= 0 && sb < skope->nif->getBlockCount() )
 								skope->select( skope->nif->getBlockIndex( sb ) );
 						}
+						/* Wave 317q: the selection overlays in a capture. WW_RENDER_EDIT=<1|2|4>[,count] enters Edit
+						 * Mode (vertex/edge/face select, `count` elements picked, default 24); WW_RENDER_BOXSEL=x,y,w,h
+						 * draws a box select in progress; WW_RENDER_CIRCLESEL=x,y,r arms circle select (widget px). */
+						if ( wwEnvIsSet( "WW_RENDER_EDIT" ) || wwEnvIsSet( "WW_RENDER_BOXSEL" ) || wwEnvIsSet( "WW_RENDER_CIRCLESEL" ) ) {
+							const QStringList e = wwEnvStr( "WW_RENDER_EDIT" ).split( QLatin1Char( ',' ) );
+							const QStringList bx = wwEnvStr( "WW_RENDER_BOXSEL" ).split( QLatin1Char( ',' ) );
+							const QStringList cr = wwEnvStr( "WW_RENDER_CIRCLESEL" ).split( QLatin1Char( ',' ) );
+							const int pick = e.value( 0 ).toInt();
+							const int cnt = e.size() > 1 ? e.value( 1 ).toInt() : 24;
+							const QRect box = bx.size() >= 4 ? QRect( bx[0].toInt(), bx[1].toInt(), bx[2].toInt(), bx[3].toInt() ) : QRect();
+							const QPointF cp = cr.size() >= 3 ? QPointF( cr[0].toDouble(), cr[1].toDouble() ) : QPointF();
+							const float cR = cr.size() >= 3 ? cr[2].toFloat() : 0.0f;
+							fprintf( stderr, "WW_RENDER_EDIT: %s\n",
+								qPrintable( skope->ogl->wwShotSelectionState( pick, cnt, box, cp, cR ) ) );
+						}
 
 						// WW_RENDER_FLAT=1: photograph the VERTEX COLOURS and nothing else. Texturing,
 						// lighting and every map that modulates them off, vertex colours on.
