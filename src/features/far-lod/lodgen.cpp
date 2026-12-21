@@ -22724,13 +22724,29 @@ bool lodgenReadAssetBytes( const QString & dataRoot, const QString & relPath, co
 	return lodgenReadAsset( dataRoot, relPath, archiveFolder, extension, out );
 }
 
+/* Wave 317e: 4 MB reads. QCryptographicHash::addData( QIODevice * ) reads 16 KB at a time; over a 1.4 GB card-set
+ * folder that was ~87,000 reads and ~50 s of waiting before the road walk with the bytes already in the file cache.
+ * The SHA-1 is over the same bytes either way. */
+static bool lodgenHashFile( QFile & f, QCryptographicHash & h )
+{
+	QByteArray buf( 4 << 20, Qt::Uninitialized );
+	for ( ;; ) {
+		const qint64 n = f.read( buf.data(), buf.size() );
+		if ( n < 0 )
+			return false;
+		if ( n == 0 )
+			return true;
+		h.addData( QByteArrayView( buf.constData(), n ) );
+	}
+}
+
 QString lodgenFileDigest( const QString & path )
 {
 	QFile f( path );
 	if ( !f.open( QIODevice::ReadOnly ) )
 		return QString();
 	QCryptographicHash h( QCryptographicHash::Sha1 );
-	if ( !h.addData( &f ) )
+	if ( !lodgenHashFile( f, h ) )
 		return QString();
 	return QString::fromLatin1( h.result().toHex() );
 }
@@ -22744,7 +22760,7 @@ static QByteArray lodgenGeneratorIdentity()
 			? QCoreApplication::applicationFilePath() : QString();
 		QFile f( exe );
 		QCryptographicHash eh( QCryptographicHash::Sha1 );
-		if ( !exe.isEmpty() && f.open( QIODevice::ReadOnly ) && eh.addData( &f ) )
+		if ( !exe.isEmpty() && f.open( QIODevice::ReadOnly ) && lodgenHashFile( f, eh ) )
 			out += eh.result().toHex();
 		else
 			out += "unreadable " + QByteArray::number( QDateTime::currentMSecsSinceEpoch() );

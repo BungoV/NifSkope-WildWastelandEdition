@@ -93,6 +93,8 @@ int cmdEspWrite( const QStringList & args );	// lane ESPWRITE2: src/io/espwritec
 #include <QJsonValue>
 #include "btdfile.hpp"
 #include <QSet>
+#include <atomic>
+#include <thread>
 #include <cstring>
 #include <memory>
 #include <QDataStream>
@@ -4592,11 +4594,27 @@ int cmdLodgen( const QString & file, bool listWorldspaces, quint32 worldspace,
 				rel.append( QDir( impostors ).relativeFilePath( it.filePath() ) );
 			}
 			rel.sort();
+			/* Wave 317e: the per-file digests on up to 8 threads (each file's SHA-1 is independent; the folder word
+			 * folds them in the sorted order as before, so the word does not move). */
+			QVector<QString> fileDig( rel.size() );
+			{
+				std::atomic<int> next{ 0 };
+				const int nThreads = qBound( 1, int( std::thread::hardware_concurrency() ), 8 );
+				std::vector<std::thread> pool;
+				for ( int t = 0; t < nThreads; t++ )
+					pool.emplace_back( [&]() {
+						for ( int i; ( i = next.fetch_add( 1 ) ) < rel.size(); )
+							fileDig[i] = lodgenFileDigest( impostors + QChar( '/' ) + rel[i] );
+					} );
+				for ( std::thread & th : pool )
+					th.join();
+			}
 			QCryptographicHash ch( QCryptographicHash::Sha1 );
-			for ( const QString & r : rel ) {
+			for ( int ri = 0; ri < rel.size(); ri++ ) {
+				const QString & r = rel[ri];
 				ch.addData( r.toLower().toUtf8() );
 				ch.addData( QByteArray( "\x1f", 1 ) );
-				ch.addData( lodgenFileDigest( impostors + QChar( '/' ) + r ).toUtf8() );
+				ch.addData( fileDig[ri].toUtf8() );
 				ch.addData( QByteArray( "\x1e", 1 ) );
 			}
 			cardsWord = QStringLiteral( "|cards:" ) + QString::fromLatin1( ch.result().toHex() );
