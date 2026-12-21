@@ -1990,7 +1990,7 @@ bool restTauBuild( CvGpu & g, const CvRedo & d, const WwCloudMap & m, const floa
 	out[4] = e2[0], out[5] = e2[1], out[6] = e2[2], out[7] = fitV[1];
 	for ( int i = 0; i < 4; i++ )
 		out[8 + i] = rangesV[i];
-	out[12] = fitV[2], out[13] = s1, out[14] = s2, out[15] = H;
+	out[12] = fitV[2], out[13] = s1, out[14] = s2, out[15] = red( "norestup" ) ? -H : H;	// Wave 317j: the sign = no tauUp rest
 	return true;
 }
 
@@ -3036,7 +3036,7 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 	const double mb = ( 128.0 * 128 * 128 * 8 / 7 + 32.0 * 32 * 32 * 8 / 7 + ( 2.0 * hw * hh + double( mw ) * mh ) * 12.0 ) / 1048576.0;
 	QString reds;
 	for ( const char * w : { "noreproj", "nooctaves", "nocal", "everypixel", "noms", "nodepth", "notint", "notop", "wind0",
-			  "display", "firstpaint", "lookdevback", "tintname", "fuslight", "nolightlod", "nodetailskip", "closeshare" } )
+			  "display", "firstpaint", "lookdevback", "tintname", "fuslight", "nolightlod", "nodetailskip", "norestup", "closeshare" } )
 		if ( red( w ) )
 			reds += QStringLiteral( ",RED=%1" ).arg( QLatin1StringView( w ) );
 	if ( b.variety ) {	// lane CLOUD5: the echo a row's notes need to prove the twins drew (absent when Off)

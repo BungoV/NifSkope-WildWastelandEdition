@@ -362,7 +362,7 @@ float2 cvRestTau(float3 pe)
     float tx = min(-log(max(t.x, 1e-4f)), 9.21f);
     float k1 = cvRestP.y;
     float k2 = cvRestP.z;
-    float k3 = max(cvRestP.w, k2 + 1e-3f);
+    float k3 = max(abs(cvRestP.w), k2 + 1e-3f);	// the sign is red norestup (Wave 317j)
     float v1 = tz;
     float v2 = max(tw, tz);
     float v3 = max(tx, tw);
@@ -493,6 +493,15 @@ float3 cvFusSource(float3 p, float3 up, float3 d, float cosT, float mu0, float h
         {
             tauA += ta;
         }
+    }
+    // Wave 317j: Fusion's tauUp rest (VcLightDepths, no ambient grid): the map's rest of the sun path from 900 m above the
+    // sample, its slant brought to the vertical by the sun's sine; cvRestP.w < 0 = red norestup
+    if (cvRestP.w > 0.0f)
+    {
+        float3 qU = p + (up * 0.9f);
+        qU.z = p.z + 0.9f;
+        float2 rU = cvRestTau(qU);
+        tauUp += (rU.x * rU.y) * max(mu0, 0.02f);
     }
     float g = 0.75f;
     float phase = fusCloudPhase(g, cosT, mu0);
