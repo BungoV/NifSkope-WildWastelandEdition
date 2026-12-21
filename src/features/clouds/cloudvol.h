@@ -74,6 +74,10 @@ bool wwCloudVolLowColour( float out[3] );
  *  at mu0: out = cover, the sun's diffuse transmission, the clear sky's transmission, the mean column tau. False = no
  *  deck this frame. Memoised (tables per band shape, columns per coverage and mu0). GL thread. */
 bool wwCloudDeckThrough( float mu0, float out[4] );
+/*! Wave 317n: the aerial perspective's light under the deck, per colour, as cloud_march's cvDeckAp builds it
+ *  ((1 - cover) + cover x (keyH tKey + amb tSky) / (keyH + amb)) for the eye under the deck base. The last native redo's;
+ *  false = no deck over the eye (or red WW_ATMO_AP_RED=nodeck). */
+bool wwCloudDeckApUnder( float out[3] );
 
 /*! SKYLIGHT1 round 2: the deck over six sky axes (clouddeckmath.h overAxes; up = the index a face looking up reads),
  *  every reader of the sky's ambient through this one call: the stage's DALC (vanilla and physical) and the GI's miss sky.

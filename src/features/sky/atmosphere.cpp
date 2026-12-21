@@ -3,7 +3,8 @@
 #include "features/weather/weatherrecx.h"	// lane WX1: the weather .recx atmosphere block
 #include "features/weather/weatherrecxmath.h"	// SHAFTS1b: hazeFromVisibility for the clear-day aerosol
 #include "features/weather/weatherrecxwire.h"	// lane WEATHERRECX4: atmosphere.multiScattering
-#include "features/clouds/cloudmath.h"	// SHAFTS1b: the WTHR class flags
+#include "features/clouds/cloudmath.h"
+#include "features/clouds/cloudvol.h"	// Wave 317n: the deck's light under it, for the aerial perspective	// SHAFTS1b: the WTHR class flags
 #include "gl/lookdevstage.h"	// SHAFTS1b: the Lookdev weather's class
 #include "features/sky/skydisc.h"
 #include "features/sky/moonlight.h"	// lane FIX1101A (moon): the disc's gain through the air
@@ -773,7 +774,7 @@ struct AtNative
 	float transKey[7] = { -1, -1, -1, -1, -1, -1, -1 };
 	float sunKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
 	float moonKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
-	float apKey[23] = {};
+	float apKey[26] = {};	// Wave 317n: + the deck's under-light (3)
 	bool transReady = false, sunReady = false, moonReady = false, apValid = false, apUploaded = false;
 	int vw = 0, vh = 0, msN = 0;
 	std::vector<float> tab[2];
@@ -2314,11 +2315,17 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 			const float gPhase = hazeOptics().g;
 			// Wave 278P: Exclude TAA subpixel jitter (P20/P21) from AP cache key and check persistent N.apUploaded
 			// (N.apValid is cleared every frame by wwAtmoApFrame(), which previously busted the AP cache every frame!).
-			const float apCur[23] = {
+			/* Wave 317n: the air in front of a closed deck is lit by the deck's diffuse light, not the clear sun (cloud_march's
+			 * cvDeckAp, the same factor): the radstorm's 2.5 km haze under a tau-27 deck drew the sky and far land white.
+			 * Red WW_ATMO_AP_RED=nodeck */
+			float apU[3] = { 1.0f, 1.0f, 1.0f };
+			wwCloudDeckApUnder( apU );
+			const float apCur[26] = {
 				viewMat[0], viewMat[1], viewMat[2], viewMat[3], viewMat[4], viewMat[5], viewMat[6], viewMat[7], viewMat[8],
-				P00, P11, 0.0f, 0.0f, sunW[0], sunW[1], sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], oz, sunK, gPhase
+				P00, P11, 0.0f, 0.0f, sunW[0], sunW[1], sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], oz, sunK, gPhase,
+				apU[0], apU[1], apU[2]
 			};
-			const bool apHit = N.apUploaded && WwVkPresent::sharedTargetIs( kAp, 0 ) && std::equal( apCur, apCur + 23, N.apKey );
+			const bool apHit = N.apUploaded && WwVkPresent::sharedTargetIs( kAp, 0 ) && std::equal( apCur, apCur + 26, N.apKey );
 			bool apOk = apHit;
 			if ( !apHit ) {
 				auto ray = [&]( float x, float y, float o[3] ) {
@@ -2370,9 +2377,9 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 							}
 							const float Tavg = float( ( thr[0] + thr[1] + thr[2] ) / 3.0 );
 							const std::size_t at = ( ( std::size_t( sl ) * std::size_t( apW ) + std::size_t( j ) ) * std::size_t( apW ) + std::size_t( i ) ) * 4u;
-							N.apData[at + 0] = f32ToF16( float( L[0] ) * sunK );
-							N.apData[at + 1] = f32ToF16( float( L[1] ) * sunK );
-							N.apData[at + 2] = f32ToF16( float( L[2] ) * sunK );
+							N.apData[at + 0] = f32ToF16( float( L[0] ) * sunK * apU[0] );
+							N.apData[at + 1] = f32ToF16( float( L[1] ) * sunK * apU[1] );
+							N.apData[at + 2] = f32ToF16( float( L[2] ) * sunK * apU[2] );
 							N.apData[at + 3] = f32ToF16( std::clamp( Tavg, 0.0f, 1.0f ) );
 						}
 					}
@@ -2380,7 +2387,7 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 				apOk = WwVkPresent::sharedTargetNative( kAp, 1, apW, apW, apN, kRgba16f, vkWhy )
 					&& WwVkPresent::sharedUploadNative( kAp, N.apData.data(), N.apData.size() * 2u, 0, -1, false, vkWhy );
 				if ( apOk ) {
-					std::copy( apCur, apCur + 23, N.apKey );
+					std::copy( apCur, apCur + 26, N.apKey );
 					N.apUploaded = true;
 				}
 			}

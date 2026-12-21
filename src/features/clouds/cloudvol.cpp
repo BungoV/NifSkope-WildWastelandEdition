@@ -2535,6 +2535,16 @@ bool wwCloudVolLowColour( float out[3] )
 	return s.lowOk;
 }
 
+static float g_apUnder[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// Wave 317n: rgb + on, filled by the native redo below
+
+bool wwCloudDeckApUnder( float out[3] )
+{
+	if ( g_apUnder[3] < 0.5f || !wwCloudMap().valid || wwEnvStr( "WW_ATMO_AP_RED" ).trimmed().toLower() == QLatin1StringView( "nodeck" ) )
+		return false;
+	std::copy( g_apUnder, g_apUnder + 3, out );
+	return true;
+}
+
 bool wwCloudDeckThrough( float mu0, float out[4] )
 {
 	const WwCloudMap & m = wwCloudMap();
@@ -2746,6 +2756,20 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 			d.deckAp[1] = on ? dk[1] : 1.0f;
 			d.deckAp[2] = on ? dk[2] : 1.0f;
 			d.deckAp[3] = on ? 1.0f : 0.0f;
+			/* Wave 317n: the same factor for the aerial perspective's table (atmosphere.cpp), which lit the air under a
+			 * closed deck with the clear sun: the radstorm's 2.5 km haze drew the whole sky and the far land white */
+			const float lo = b.coverage[0] > 0.0f ? b.baseKm[0] : b.baseKm[1];
+			g_apUnder[3] = 0.0f;
+			if ( on && cam.km[2] < lo ) {
+				float tk[3];
+				WwAtmoMath::cpuTrans( std::max( cam.km[2], 0.0f ), keyW[2], f.haze, false, tk );
+				for ( int c = 0; c < 3; c++ ) {
+					const float keyH = tk[c] * keyK * std::max( keyW[2], 0.0f ) / 3.14159265f, clr = keyH + amb[c];
+					const float und = keyH * dk[1] + amb[c] * dk[2];
+					g_apUnder[c] = clr > 1e-9f ? ( 1.0f - dk[0] ) + dk[0] * std::clamp( und / clr, 0.0f, 1.0f ) : 1.0f;
+				}
+				g_apUnder[3] = 1.0f;
+			}
 		}
 		glowDeck( d );	// Fusion's glowing deck: the radstorm's engine sun and glowed ambient (red noglow)
 		deckClosing( f, keyW, keyK, b.coverage[0], d );	// Wave 282H: Fusion's closing deck (red nodeck)
