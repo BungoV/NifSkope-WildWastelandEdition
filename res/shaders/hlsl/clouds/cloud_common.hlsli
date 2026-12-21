@@ -413,8 +413,16 @@ float cloudDensity(float3 p)
         {
             continue;
         }
-        float det = cvDetail.SampleLevel(_cvDetail_sampler, q / 0.60000002384185791015625f.xxx, log2(max((cvFootKm * 32.0f) / 0.60000002384185791015625f, 1.0f))).x;
-        float mod_ = cvMix(det, 1.0f - det, clamp(hf * 4.0f, 0.0f, 1.0f)) * 0.20000000298023223876953125f;
+        // Wave 317i: a march that defines WW_CV_DETAIL_GATE skips the erosion while cvNoDetail is set (Fusion's far sun
+        // steps, VcSigma detail = false); every other includer compiles the old two lines
+        float mod_ = 0.0f;
+#ifdef WW_CV_DETAIL_GATE
+        [branch] if (!cvNoDetail)
+#endif
+        {
+            float det = cvDetail.SampleLevel(_cvDetail_sampler, q / 0.60000002384185791015625f.xxx, log2(max((cvFootKm * 32.0f) / 0.60000002384185791015625f, 1.0f))).x;
+            mod_ = cvMix(det, 1.0f - det, clamp(hf * 4.0f, 0.0f, 1.0f)) * 0.20000000298023223876953125f;
+        }
         d = mad(clamp((base_ - mod_) / (1.0f - mod_), 0.0f, 1.0f), cvBands.density[b], d);
     }
     return d;

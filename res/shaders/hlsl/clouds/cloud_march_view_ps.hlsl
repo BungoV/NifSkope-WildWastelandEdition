@@ -132,6 +132,9 @@ struct SPIRV_Cross_Output
 };
 
 static float cvFootKm;
+// Wave 317i: set on Fusion's far sun steps, where cloudDensity skips the detail erosion (VcSigma detail = false)
+static bool cvNoDetail = false;
+#define WW_CV_DETAIL_GATE
 static float cvIceNow;
 static float4 cvPrm;
 
@@ -801,6 +804,8 @@ void frag_main()
             // mip min(i - 2, 3)); here the footprint that picks the shape mip is raised to that mip's texel (6 km / 128)
             // for the step. |cvFusDeck.w| 3 = on (default), 2 = off (WW_CLOUDVOL_RED=nolightlod).
             bool lodF = abs(cvFusDeck.w) > 2.5f;
+            // Wave 317i: |cvFusDeck.w| 4 (default) = those steps also skip the detail erosion, as Fusion's do (3 = red nodetailskip)
+            bool detF = abs(cvFusDeck.w) > 3.5f;
             float footV = cvFootKm;
             float reachKm = cvLightKm;
             if (fusSteps)
@@ -817,6 +822,7 @@ void frag_main()
                     {
                         cvFootKm = max(footV, 0.046875f * exp2(float(min(kF - 2, 3))));
                     }
+                    cvNoDetail = detF && (kF >= 3);
                     float dlF = cvDens(plF);
                     tauL += ((dlF * 40.0f) * dsF);
                     if (kF < 2)
@@ -829,6 +835,7 @@ void frag_main()
                 }
                 reachKm = tF;
                 cvFootKm = footV;
+                cvNoDetail = false;
             }
             else
             {
