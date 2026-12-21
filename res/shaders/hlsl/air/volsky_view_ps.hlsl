@@ -2039,6 +2039,22 @@ void frag_main()
                         dV = min(dV, atDistGround(rArg4, muArg4) / 1.4287499652709811925888061523438e-05f);
                     }
                     float3 pFar = vr * dV;
+                    /* Wave 317l (Concord overlook, Clear h14, eye 8552 u over the sea: a 3 px saturated cyan line at
+                     * the sea's horizon, 163/234/255 between a 218/227/233 sky and a 206/218/228 sea rim; gone with
+                     * the sea off). A ray between eye level and the earth's limb misses the sea, and its far-plane
+                     * point lifted by wwAirFlatPos still lay under the air's top: the band read tFar ~1 and drew the
+                     * raw sky. Such a ray skims the limb through the longest air there is: it takes the level ray's
+                     * air (its point lifted over the top, as the rows just above eye level). Way back: the sea rule
+                     * whole, WW_ENDLESS_SEA_RED=air. */
+                    if (volSkySea && (mu < 0.0f) && (mu >= muH))
+                    {
+                        float3 hB = vr - viewMatrix[2] * mu;
+                        float hBL = length(hB);
+                        if (hBL > 1e-4f)
+                        {
+                            pFar = (hB / hBL) * dV;
+                        }
+                    }
                     if (volSkySea)
                     {
                         float3 posViewArg10 = pFar;
