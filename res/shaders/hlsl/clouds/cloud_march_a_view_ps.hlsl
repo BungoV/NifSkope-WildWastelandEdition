@@ -771,6 +771,11 @@ void frag_main()
             // reach is 0.03 (2^n - 1) km and the rest of the column starts there. |cvFusDeck.w| < 1.5 = the old quadratic
             // taps over cvLightKm, verbatim (WW_CLOUDVOL_RED=fuslight).
             bool fusSteps = (cvFus.x > 0.5f) && (abs(cvFusDeck.w) > 1.5f);
+            // Wave 317f: Fusion's far sun steps read coarser noise (VcLightDepths gVcLightLod: past iLightDetail 3 steps,
+            // mip min(i - 2, 3)); here the footprint that picks the shape mip is raised to that mip's texel (6 km / 128)
+            // for the step. |cvFusDeck.w| 3 = on (default), 2 = off (WW_CLOUDVOL_RED=nolightlod).
+            bool lodF = abs(cvFusDeck.w) > 2.5f;
+            float footV = cvFootKm;
             float reachKm = cvLightKm;
             if (fusSteps)
             {
@@ -782,6 +787,10 @@ void frag_main()
                     float3 off = (cvKeyW * (tF + 0.5f * dsF)) + (kFusCone[min(kF, 7)] * (0.35f * dsF));
                     float3 plF = p + off;
                     plF.z = p.z + dot(up, off);
+                    if (lodF && (kF >= 3))
+                    {
+                        cvFootKm = max(footV, 0.046875f * exp2(float(min(kF - 2, 3))));
+                    }
                     float dlF = cvDens(plF);
                     tauL += ((dlF * 40.0f) * dsF);
                     if (kF < 2)
@@ -793,6 +802,7 @@ void frag_main()
                     dsF *= 2.0f;
                 }
                 reachKm = tF;
+                cvFootKm = footV;
             }
             else
             {
