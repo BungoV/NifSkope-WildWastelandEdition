@@ -41,6 +41,7 @@ struct PhysState
 	QElapsedTimer frameMeter;	// the frame's measure last applied a meter (one camera writer)
 	float incEv = 0.0f, dayW = 0.0f;	// MODULES1 item 14: the incident meter's EV100 and its daylight weight (0..1)
 	float luxNormal = -1.0f, luxLevel = -1.0f;
+	float skyLum = 0.0f, skyUpLum = 0.0f;	// outdoor physical sky luminance, cd/m2 (for twilight highlight guard)
 	bool outdoor = false;		// the cell drawn is an exterior (or a sunlit interior)
 	// MODULES1 G1: the camera's adaptation (EV) and the meter's emitter cap
 	float adaptEv = 0.0f, adaptIncEv = 0.0f, capShare = 0.0f;
@@ -296,6 +297,7 @@ void wwPhysNoteDaylight( const float sun[3], float mu, const float skyUp[3] )
 			double( incEv ), double( dayW ) );
 	s.luxNormal = normal;
 	s.luxLevel = level;
+	s.skyUpLum = std::max( lum( skyUp ), 0.0f );
 	s.incEv = incEv;
 	s.dayW = dayW;
 }
@@ -303,6 +305,11 @@ void wwPhysNoteDaylight( const float sun[3], float mu, const float skyUp[3] )
 void wwPhysNoteOutdoor( bool outdoor )
 {
 	ps().outdoor = outdoor;
+}
+
+void wwPhysNoteSkyLum( float skyLum )
+{
+	ps().skyLum = ( std::isfinite( skyLum ) && skyLum > 0.0f ) ? skyLum : 0.0f;
 }
 
 float wwPhysExposure( const float * h, float adapted )
@@ -337,7 +344,11 @@ float wwPhysExposure( const float * h, float adapted )
 	in.incident = !pinned && in.day && wwEnvInt( "WW_PHYSUNITS_INCIDENT_RED" ) != 1;
 	in.incEv = s.incEv;
 	in.dayW = s.dayW;
-	in.hiSpread = wwEnvInt( "WW_PHYSUNITS_HILITE_RED" ) != 1 ? s.hiSpread : 0.0f;
+	const bool hiliteOn = wwEnvInt( "WW_PHYSUNITS_HILITE_RED" ) != 1;
+	in.hiSpread = hiliteOn ? s.hiSpread : 0.0f;
+	in.outdoor = s.outdoor;
+	const float skyLumNow = s.skyLum > 0.0f ? s.skyLum : s.skyUpLum;
+	in.skyLum = ( hiliteOn && s.outdoor ) ? skyLumNow : 0.0f;
 	in.red = camRed;
 	in.floor = WwRecxWire::adaptFloor( wwphys::kAdaptFloorCdm2, wwWeatherRecx().adaptFloor );	// lane WEATHERRECX4
 	const wwphys::CameraOut c = wwphys::cameraTarget( in );

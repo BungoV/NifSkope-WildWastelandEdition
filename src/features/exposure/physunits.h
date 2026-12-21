@@ -83,6 +83,8 @@ float wwPhysExposure( const float * h, float adapted );
 void wwPhysNoteDaylight( const float sun[3], float mu, const float skyUp[3] );
 //! the cell drawn is outdoors (an exterior or a sunlit interior): the incident meter may anchor the camera
 void wwPhysNoteOutdoor( bool outdoor );
+//! outdoor physical sky mean luminance (cd/m2) for the twilight highlight guard
+void wwPhysNoteSkyLum( float skyLum );
 //! the last metered and applied EV100 (telemetry)
 float wwPhysLastEvMetered();
 float wwPhysLastEvApplied();

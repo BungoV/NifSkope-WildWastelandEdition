@@ -41,6 +41,8 @@ struct CameraIn
 	float hiSpread = 0.0f;	//!< log2( 97th percentile / mean ) of the meter; 0 = no guard
 	bool red = false;
 	float floor = kAdaptFloorCdm2;	//!< lane WEATHERRECX4: the adaptation floor, cd/m2 (the file's night.adaptFloor)
+	bool outdoor = false;	//!< outdoors (including twilight where dayW == 0)
+	float skyLum = 0.0f;	//!< outdoor physical sky mean luminance, cd/m2 (0 = indoors / unavailable)
 };
 
 struct CameraOut
@@ -67,12 +69,25 @@ inline CameraOut cameraTarget( const CameraIn & in )
 	o.reflected = base;
 	if ( in.incident )
 		base += ( std::clamp( base, in.incEv - 1.5f, in.incEv + 1.5f ) - base ) * in.dayW;
+	// Step 4: extend highlight guard across twilight (driven by outdoor sky luminance, zero effect at night < 10 cd/m2 or noon dayW == 1)
+	float twilightW = 0.0f;
+	if ( !in.red && in.outdoor && in.skyLum > 10.0f ) {
+		const float tw = std::clamp( ( in.skyLum - 10.0f ) / 70.0f, 0.0f, 1.0f );
+		twilightW = tw * tw * ( 3.0f - 2.0f * tw );
+	}
 	if ( in.hiSpread > 0.0f ) {
 		const float g = std::clamp( std::log2( la * std::exp2( in.hiSpread ) / 1.2f ) - base, 0.0f, 2.5f );
-		if ( in.red )
+		if ( in.red ) {
 			o.guard = g;
-		else if ( in.day )
-			o.guard = std::min( { g, kGuardMaxEv, std::max( 0.0f, in.incEv - base ) } ) * in.dayW;
+		} else {
+			const float dayG = in.day ? std::min( { g, kGuardMaxEv, std::max( 0.0f, in.incEv - base ) } ) * in.dayW : 0.0f;
+			const float twiG = twilightW > 0.0f ? std::min( g, 2.5f ) * twilightW * ( 1.0f - in.dayW ) : 0.0f;
+			o.guard = std::max( dayG, twiG );
+		}
+	} else if ( twilightW > 0.0f && in.dayW < 1.0f ) {
+		// Unmetered cold-start / native Vulkan twilight guard: keep mean twilight sky below paper-white clipping (~0.70)
+		const float skyGuardEv = std::log2( std::max( in.skyLum, 1e-4f ) / 0.84f );
+		o.guard = std::clamp( skyGuardEv - base, 0.0f, 3.0f ) * twilightW * ( 1.0f - in.dayW );
 	}
 	o.target = std::clamp( base + o.guard, -6.0f, 18.0f );
 	return o;

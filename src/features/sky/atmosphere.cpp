@@ -774,7 +774,7 @@ struct AtNative
 	float transKey[7] = { -1, -1, -1, -1, -1, -1, -1 };
 	float sunKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
 	float moonKey[8] = { -9, -9, -9, -9, -9, -9, -9, -9 };
-	float apKey[26] = {};	// Wave 317n: + the deck's under-light (3)
+	float apKey[27] = {};	// Wave 317n: + the deck's under-light (3) + bungo1 overcast cover (1)
 	bool transReady = false, sunReady = false, moonReady = false, apValid = false, apUploaded = false;
 	int vw = 0, vh = 0, msN = 0;
 	std::vector<float> tab[2];
@@ -2331,6 +2331,7 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 			N.meanValid = true;
 		}
 		s.skyMean = N.meanVal;
+		wwPhysNoteSkyLum( s.skyMean );
 		s.skyFrame = s.frame;
 		N.tabCamR = camR;
 		N.tabK[0] = sunK;
@@ -2354,12 +2355,17 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 			 * Red WW_ATMO_AP_RED=nodeck */
 			float apU[3] = { 1.0f, 1.0f, 1.0f };
 			wwCloudDeckApUnder( apU );
-			const float apCur[26] = {
+			// bungo1 ParityFarFogCS.hlsl:345-350: overcast AP desaturation & damping under heavy cloud cover
+			float deckInfo[4] = {};
+			const float deckCover = wwCloudDeckThrough( std::max( sunW[2], 0.0f ), deckInfo ) ? deckInfo[0] : 0.0f;
+			const float ovT = std::clamp( ( deckCover - 0.35f ) / ( 0.92f - 0.35f ), 0.0f, 1.0f );
+			const float overcast = apRed( "nodeck" ) ? 0.0f : ( ovT * ovT * ( 3.0f - 2.0f * ovT ) );
+			const float apCur[27] = {
 				viewMat[0], viewMat[1], viewMat[2], viewMat[3], viewMat[4], viewMat[5], viewMat[6], viewMat[7], viewMat[8],
 				P00, P11, 0.0f, 0.0f, sunW[0], sunW[1], sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], oz, sunK, gPhase,
-				apU[0], apU[1], apU[2]
+				apU[0], apU[1], apU[2], overcast
 			};
-			const bool apHit = N.apUploaded && WwVkPresent::sharedTargetIs( kAp, 0 ) && std::equal( apCur, apCur + 26, N.apKey );
+			const bool apHit = N.apUploaded && WwVkPresent::sharedTargetIs( kAp, 0 ) && std::equal( apCur, apCur + 27, N.apKey );
 			bool apOk = apHit;
 			if ( !apHit ) {
 				auto ray = [&]( float x, float y, float o[3] ) {
@@ -2389,12 +2395,17 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 							norm( dir );
 							const float cvs = dir[0] * sunW[0] + dir[1] * sunW[1] + dir[2] * sunW[2];
 							const float pr = 3.0f / ( 16.0f * kPi ) * ( 1.0f + cvs * cvs );
-							const float pm = ( 1.0f - gPhase * gPhase ) / ( 4.0f * kPi * std::pow( std::max( 1e-4f, 1.0f + gPhase * gPhase - 2.0f * gPhase * cvs ), 1.5f ) );
+							const float pm = miePhase( gPhase, cvs );
 							double thr[3] = { 1, 1, 1 }, L[3] = { 0, 0, 0 };
-							constexpr int kSteps = 8;
-							const float dt = dEnd / float( kSteps );
+							// 16 quadratic-packed steps eliminate 3.75 km step aliasing in 2.5 km Radstorm haze
+							constexpr int kSteps = 16;
+							float t0 = 0.0f;
 							for ( int st = 0; st < kSteps; st++ ) {
-								const float t = ( float( st ) + 0.5f ) * dt;
+								const float a1 = float( st + 1 ) / float( kSteps );
+								const float t1 = dEnd * a1 * a1;
+								const float dt = t1 - t0;
+								const float t = t0 + 0.5f * dt;
+								t0 = t1;
 								const float p[3] = { dir[0] * t, dir[1] * t, camRq + dir[2] * t };
 								const float rp = std::sqrt( p[0] * p[0] + p[1] * p[1] + p[2] * p[2] );
 								const float mus = ( p[0] * sunW[0] + p[1] * sunW[1] + p[2] * sunW[2] ) / rp;
@@ -2410,10 +2421,21 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 								}
 							}
 							const float Tavg = float( ( thr[0] + thr[1] + thr[2] ) / 3.0 );
+							float sR = float( L[0] ) * sunK * apU[0];
+							float sG = float( L[1] ) * sunK * apU[1];
+							float sB = float( L[2] ) * sunK * apU[2];
+							if ( overcast > 0.0f ) {
+								const float airLum = 0.2126f * sR + 0.7152f * sG + 0.0722f * sB;
+								const float desat = overcast * 0.65f;
+								const float dim = 1.0f - 0.60f * overcast;
+								sR = ( sR + ( airLum - sR ) * desat ) * dim;
+								sG = ( sG + ( airLum - sG ) * desat ) * dim;
+								sB = ( sB + ( airLum - sB ) * desat ) * dim;
+							}
 							const std::size_t at = ( ( std::size_t( sl ) * std::size_t( apW ) + std::size_t( j ) ) * std::size_t( apW ) + std::size_t( i ) ) * 4u;
-							N.apData[at + 0] = f32ToF16( float( L[0] ) * sunK * apU[0] );
-							N.apData[at + 1] = f32ToF16( float( L[1] ) * sunK * apU[1] );
-							N.apData[at + 2] = f32ToF16( float( L[2] ) * sunK * apU[2] );
+							N.apData[at + 0] = f32ToF16( sR );
+							N.apData[at + 1] = f32ToF16( sG );
+							N.apData[at + 2] = f32ToF16( sB );
 							N.apData[at + 3] = f32ToF16( std::clamp( Tavg, 0.0f, 1.0f ) );
 						}
 					}
@@ -2421,7 +2443,7 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 				apOk = WwVkPresent::sharedTargetNative( kAp, 1, apW, apW, apN, kRgba16f, vkWhy )
 					&& WwVkPresent::sharedUploadNative( kAp, N.apData.data(), N.apData.size() * 2u, 0, -1, false, vkWhy );
 				if ( apOk ) {
-					std::copy( apCur, apCur + 26, N.apKey );
+					std::copy( apCur, apCur + 27, N.apKey );
 					N.apUploaded = true;
 				}
 			}

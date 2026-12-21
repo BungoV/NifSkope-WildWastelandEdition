@@ -2303,15 +2303,20 @@ static void vaPassInner( Scene * scene, bool run )
 		camZw -= vt.rotation( j, 2 ) * vt.translation[j] / sc;
 	const BoundSphere bs = scene->bounds();
 	const float topW = s.sphereTop ? bs.center[2] + bs.radius : vaShapesTop( scene, bs );
-	// the booth's even air has no top: a lone fixture would otherwise end the air at its own crown (lane LIGHTBOOTH1)
-	const float zTop = boothAir > 0.0f ? 1.0e6f : topW + fogView[3] - camZw;
-	/* MODULES1 G2 (bungo 11-09, flight items 10b, 10c: the fog a flat slab with a hard, stair-stepped top, no haze above
-	 * it): outdoors the air does not end at its top, its density there falls off with height Ht (lookdev_fog.glsl
-	 * wwAirColLaw, ground.z = 1 / Ht). 120 m: the height the haze band's own census falls off with (0.120 km); item G4b
-	 * sets it per weather. Red WW_CELL_AIR_TOPFALL_RED=1: empty above the top, as before. */
 	WW_SWITCH_STATIC( bool, topFallRed, wwEnv( "WW_CELL_AIR_TOPFALL_RED" ).trimmed() == "1" );
-	// MODULES1 M1 (11-10 audit, physical reason): above an interior is its ceiling, not the open atmosphere's thinning column
-	const float invTopH = topFallRed || boothAir > 0.0f || ( L && L->interior ) ? 0.0f : 1.0f / ( 0.120f * kUnitsPerKm );
+	// Step 3 (bungo1 30-volumetric-fog-shafts §4.3): anchor exterior fog ceiling to weather haze height (H_fog)
+	// instead of local loaded-cell vaShapesTop + 120 m collapse, so distant Radstorm/Foggy hills stay fogged.
+	// Red WW_CELL_AIR_TOPFALL_RED=1: legacy vaShapesTop + hard top.
+	const WwAtmoFrame & afTop = wwAtmoFrame();
+	const float weatherTop = ( afTop.valid && afTop.haze[1] > 0.0f )
+		? std::clamp( ( afTop.haze[2] + afTop.haze[1] ) * kUnitsPerKm, 0.35f * kUnitsPerKm, 1.20f * kUnitsPerKm )
+		: ( 0.50f * kUnitsPerKm );
+	const float localTop = topW + fogView[3] - camZw;
+	const float zTop = boothAir > 0.0f ? 1.0e6f
+		: ( topFallRed || ( L && L->interior ) ) ? localTop : std::max( localTop, weatherTop );
+	const float fallH = ( afTop.valid && afTop.haze[1] > 0.0f )
+		? std::max( 0.25f * kUnitsPerKm, afTop.haze[1] * kUnitsPerKm ) : ( 0.35f * kUnitsPerKm );
+	const float invTopH = topFallRed || boothAir > 0.0f || ( L && L->interior ) ? 0.0f : ( 1.0f / fallH );
 
 	// the phase: indoors the cell's god-ray record, outdoors the weather's, else the fallback
 	float med[12] = { 0.60f, 1.52f, 3.31f, 2, 2, 2, 1, 1, 1, 0.75f, 0, 1 };
@@ -4924,9 +4929,18 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	const float distScale = 1.0f / sc;
 	const BoundSphere bs = scene->bounds();
 	const float topW = s.sphereTop ? bs.center[2] + bs.radius : vaShapesTop( scene, bs );
-	const float zTop = topW - gzFrame;
 	WW_SWITCH_STATIC( bool, topFallRed, wwEnv( "WW_CELL_AIR_TOPFALL_RED" ).trimmed() == "1" );
-	const float invTopH = topFallRed || ( L && L->interior ) ? 0.0f : 1.0f / ( 0.120f * kUnitsPerKm );
+	// Step 3 (bungo1 30-volumetric-fog-shafts §4.3): anchor exterior fog ceiling to weather haze height (H_fog)
+	// instead of local loaded-cell vaShapesTop + 120 m collapse, so distant Radstorm/Foggy hills stay fogged.
+	const WwAtmoFrame & afTop = wwAtmoFrame();
+	const float weatherTop = ( afTop.valid && afTop.haze[1] > 0.0f )
+		? std::clamp( ( afTop.haze[2] + afTop.haze[1] ) * kUnitsPerKm, 0.35f * kUnitsPerKm, 1.20f * kUnitsPerKm )
+		: ( 0.50f * kUnitsPerKm );
+	const float localTop = topW - gzFrame;
+	const float zTop = ( topFallRed || ( L && L->interior ) ) ? localTop : std::max( localTop, weatherTop );
+	const float fallH = ( afTop.valid && afTop.haze[1] > 0.0f )
+		? std::max( 0.25f * kUnitsPerKm, afTop.haze[1] * kUnitsPerKm ) : ( 0.35f * kUnitsPerKm );
+	const float invTopH = topFallRed || ( L && L->interior ) ? 0.0f : ( 1.0f / fallH );
 
 	float medRec[12] = { 0.60f, 1.52f, 3.31f, 2, 2, 2, 1, 1, 1, 0.75f, 0, 1 };
 	if ( L && L->interior )
