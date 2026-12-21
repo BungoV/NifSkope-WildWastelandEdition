@@ -61,3 +61,12 @@ disks IDLE -- every byte came from the file cache. So it was not the HDD and not
 between cached reads (still unexplained; antivirus counters read 0 but may be hidden). Copies of the samplers:
 `iosample.ps1` / `disksample.ps1` beside this file in E:\Tools\AISkills. Also: a harness that copies the exe
 to a NEW name per run pays an 8 s 0-CPU start (a fresh exe gets scanned); the real bake does not, so do not count it.
+
+**Explained, Wave 317e (62cba42b): the ~16 KB ops were QCryptographicHash::addData(QIODevice*).** That overload
+reads in 16 KB pieces, and every piece of a 1.4 GB card set pays a syscall plus the antivirus's per-read check even
+when the data is cached. Read 4 MB at a time into a buffer and hash that (`lodgenHashFile`, src/lodgen.cpp), and
+hash the card files on up to 8 threads, folding the digests back in sorted order so the result is unchanged
+(card-set digest identical, tree 272/272 equal). The road-walk wait went from t 123.1 to 63.7 s and the region
+bake from 518 to 458 s. The read size is the first number to check when the op count is high and the disk is idle.
+The thing measured and NOT done: loading the plugins once for every stage would save about 1.5 s, at the cost
+of evicting cached data and a thread-safety risk.
