@@ -1841,6 +1841,14 @@ static void fogKDrawn( const WwFog & f, float out[6][4], float & fu, bool & hori
 	fu = wwPhysSkyOn() ? currentLight().physFog : 1.0f;
 	float hz[3];
 	horizon = wwPhysSkyOn() && !wwFogHorizonRed() && wwAtmoHorizon( hz );
+	/* Wave 317s: wwAtmoHorizon is the CLEAR sky's; under a deck the horizon's air is lit through it, the factor the drawn
+	 * sky's aerial perspective already takes (Wave 317n, cloudvol.cpp wwCloudDeckApUnder; none = no deck this frame).
+	 * Red WW_FOG_NATIVE_RED=clearhorizon: the clear sky's horizon, as before */
+	static const bool clearHz = wwEnv( "WW_FOG_NATIVE_RED" ).trimmed() == "clearhorizon";
+	float under[3];
+	if ( horizon && !clearHz && wwCloudDeckApUnder( under ) )
+		for ( int c = 0; c < 3; c++ )
+			hz[c] *= under[c];
 	const bool skyHue = wwFogHorizonSkyHue();
 	gNear = 1.0f;
 	if ( horizon ) {	// MODULES1 M8: the far colours = the sky's horizon; the near ones scale by the same step

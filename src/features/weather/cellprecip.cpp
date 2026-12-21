@@ -1506,9 +1506,18 @@ int wwCellPrecipDrawNative( Scene * scene, const void * globalUboBytes, const vo
 			cs.f4( "pcViewport", 0.0f, 0.0f, float( vw ), float( vh ) );
 			if ( fogOn ) {
 				cs.i1( "fogOn", 1 );
-				cs.f4v( "fogK", &fog.K[0][0], 6 );
+				/* Wave 317s: the fog as the frame draws it (wwLookdevFogDrawnK), as GL sent it; the records' raw 0..1 colours
+				 * fogged far drops toward black in a scene in physical units. Red WW_FOG_NATIVE_RED=nostep: raw, as before */
+				static const bool rawK = wwEnv( "WW_FOG_NATIVE_RED" ).trimmed() == "nostep";
+				float dK[6][4];
+				float dU = 1.0f;
+				if ( rawK || !wwLookdevFogDrawnK( dK, &dU ) ) {
+					std::memcpy( dK, fog.K, sizeof dK );
+					dU = 1.0f;
+				}
+				cs.f4v( "fogK", &dK[0][0], 6 );
 				cs.f1( "fogDistScale", 1.0f / sc );
-				cs.f1( "fogUnit", 1.0f );
+				cs.f1( "fogUnit", dU );
 			}
 			if ( airOn ) {
 				cs.i1( "volOn", 1 );

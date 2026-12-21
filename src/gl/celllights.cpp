@@ -3242,12 +3242,18 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 		WwFog wf;
 		if ( wwLookdevFogNow( wf ) ) {
 			out.fogOn = true;
-			const float fu = wwPhysSkyOn() ? wwLookdevPhysLight() : 1.0f;
+			/* Wave 317s: the drawn K (wwLookdevFogDrawnK), the sky horizon's step with the light's units, as GL sent it: this
+			 * native path had the units and not the step. Red WW_FOG_NATIVE_RED=nostep: the units alone, as before */
+			static const bool noStep = wwEnv( "WW_FOG_NATIVE_RED" ).trimmed() == "nostep";
+			float fu = 1.0f;
 			float fK[6][4];
-			std::memcpy( fK, wf.K, sizeof( fK ) );
-			for ( int k = 1; k <= 4; k++ )
-				for ( int c = 0; c < 3; c++ )
-					fK[k][c] *= fu;
+			if ( noStep || !wwLookdevFogDrawnK( fK, &fu ) ) {
+				fu = wwPhysSkyOn() ? wwLookdevPhysLight() : 1.0f;
+				std::memcpy( fK, wf.K, sizeof( fK ) );
+				for ( int k = 1; k <= 4; k++ )
+					for ( int c = 0; c < 3; c++ )
+						fK[k][c] *= fu;
+			}
 			out.fogUnit = fu;
 			std::memcpy( out.fogK, fK, sizeof( out.fogK ) );
 			const Transform & vt = scene->view;

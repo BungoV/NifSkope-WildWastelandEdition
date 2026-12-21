@@ -114,6 +114,7 @@ struct SPIRV_Cross_Output
 };
 
 static bool wwAirFree;
+static bool wwAirSea;	// Wave 317s: the band over the sea's rim, as the sea's own (lookdev_fog.hlsli, Wave 317m)
 
 static uint dummy_parameter;
 
@@ -1574,7 +1575,7 @@ float4 wwVolAirAtUv(float3 posView, float2 uv)
         tailPick = wwVolAirNearHeadRet;
     }
     bool tail = tailPick;
-    if (!tail)
+    if (!tail || wwAirSea)
     {
         return v;
     }
@@ -1920,6 +1921,7 @@ void frag_main()
 {
     // Wave 272: Sky pixels have no opaque geometry; never clamp sky rays by opaque volTile depth.
     wwAirFree = true;
+    wwAirSea = false;
     gl_FragDepth = 0.0f;
     if ((!fogOn) || (!volOn))
     {
@@ -2060,6 +2062,11 @@ void frag_main()
                         float3 posViewArg10 = pFar;
                         pFar = wwAirFlatPos(posViewArg10);
                         wwAirFree = true;
+                        /* Wave 317s (Commonwealth -15,17, Rain h14: a flat dark strip, 34/49/61, over the sea's rim
+                         * between a 103/103/101 sky and a 100/99/96 sea). The sea hands the distance past the air
+                         * volume to the aerial perspective (Wave 317m); this band still took the volume's tail, so
+                         * the two met in a line. Way back: WW_ENDLESS_SEA_RED=air. */
+                        wwAirSea = true;
                     }
                     float3 preFogArg4 = 0.0f.xxx;
                     float3 posViewArg9 = pFar;

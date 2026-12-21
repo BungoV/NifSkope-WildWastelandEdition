@@ -93,6 +93,7 @@ void main()
 					if ( volSkySea ) {
 						pFar = wwAirFlatPos( pFar );
 						wwAirFree = true;
+						wwAirSea = true;	// Wave 317s: the sea takes no tail past the volume (317m), so the band over its rim takes none
 					}
 					ap = vec4( wwFog( vec3( 0.0 ), pFar ), 0.0 );
 					if ( atApSkyRule >= 4 )	// wwFog is linear in the surface's colour on the air's path: white - black = T
