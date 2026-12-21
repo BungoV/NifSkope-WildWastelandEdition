@@ -787,8 +787,10 @@ inline constexpr FxField kT_march[] = {
 	{ "cvDeckHz", 1168, 4, 1, 0, 0 }, { "cvDeckL", 1184, 4, 1, 0, 0 },	// Wave 282H (DXC -Fc offsets)
 	{ "cvFus", 1200, 4, 1, 0, 0 }, { "cvFusDn", 1216, 4, 1, 0, 0 }, { "cvFusDeck", 1232, 4, 1, 0, 0 },	// Wave 282I (DXC -Fc offsets)
 	{ "cvGlow", 1248, 4, 1, 0, 0 },	// Fusion's glowing deck (DXC -Fc offset)
+	{ "cvRestE1", 1264, 4, 1, 0, 0 }, { "cvRestE2", 1280, 4, 1, 0, 0 },	// RestTau: the column-profile map (DXC -Fc offsets)
+	{ "cvRestR", 1296, 4, 1, 0, 0 }, { "cvRestP", 1312, 4, 1, 0, 0 },
 };
-inline constexpr int kT_marchBytes = 1264;
+inline constexpr int kT_marchBytes = 1328;
 // kT_march_a: 59 fields, 1176 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_march_a[] = {
 	{ "cvCal", 0, 1, 34, 0, 0 }, { "cvBands.baseKm", 544, 3, 1, 0, 0 }, { "cvBands.topKm", 560, 3, 1, 0, 0 },
@@ -815,8 +817,10 @@ inline constexpr FxField kT_march_a[] = {
 	{ "cvDeckHz", 1184, 4, 1, 0, 0 }, { "cvDeckL", 1200, 4, 1, 0, 0 },	// Wave 282H (DXC -Fc offsets)
 	{ "cvFus", 1216, 4, 1, 0, 0 }, { "cvFusDn", 1232, 4, 1, 0, 0 }, { "cvFusDeck", 1248, 4, 1, 0, 0 },	// Wave 282I (DXC -Fc offsets)
 	{ "cvGlow", 1264, 4, 1, 0, 0 },	// Fusion's glowing deck (DXC -Fc offset)
+	{ "cvRestE1", 1280, 4, 1, 0, 0 }, { "cvRestE2", 1296, 4, 1, 0, 0 },	// RestTau: the column-profile map (DXC -Fc offsets)
+	{ "cvRestR", 1312, 4, 1, 0, 0 }, { "cvRestP", 1328, 4, 1, 0, 0 },
 };
-inline constexpr int kT_march_aBytes = 1280;
+inline constexpr int kT_march_aBytes = 1344;
 // lane VKCLOUD2: the march with the fly-through box (cloud_fly_ps / cloud_fly_a_ps: + cf*, the box skip)
 // kT_fly: 64 fields, 1236 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_fly[] = {

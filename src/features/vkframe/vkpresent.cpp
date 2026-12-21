@@ -8201,11 +8201,11 @@ bool fxStatic( std::string & why )
 	F.prog[kFxVolsky].looseBytes = WwVkPresent::kT_volskyBytes;
 	F.prog[kFxMarch].code = vkframe_cloud_march_view_ps_spv;
 	F.prog[kFxMarch].bytes = sizeof( vkframe_cloud_march_view_ps_spv );
-	F.prog[kFxMarch].ntex = 7;
+	F.prog[kFxMarch].ntex = 8;	// RestTau: + t7 cvRest
 	F.prog[kFxMarch].looseBytes = WwVkPresent::kT_marchBytes;
 	F.prog[kFxMarchA].code = vkframe_cloud_march_a_view_ps_spv;
 	F.prog[kFxMarchA].bytes = sizeof( vkframe_cloud_march_a_view_ps_spv );
-	F.prog[kFxMarchA].ntex = 8;
+	F.prog[kFxMarchA].ntex = 9;	// RestTau: + t8 cvRest
 	F.prog[kFxMarchA].looseBytes = WwVkPresent::kT_march_aBytes;
 	F.prog[kFxResolve].code = vkframe_cloud_resolve_view_ps_spv;
 	F.prog[kFxResolve].bytes = sizeof( vkframe_cloud_resolve_view_ps_spv );

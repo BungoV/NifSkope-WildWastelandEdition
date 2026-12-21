@@ -85,6 +85,52 @@ void frag_main()
 		if ( cvBands.density[b] > 0.0 && cvBands.topKm[b] > cvBands.baseKm[b] )
 			floorKm = min( floorKm, cvBands.baseKm[b] );
 	float od = 0.0, zTop = -1.0, zBot = 0.0;
+	if ( csMode == 4 ) {
+		/* RestTau: Fusion Shaders' column profile (VolumetricCloudsShadowMapCS.hlsl BuildMap). The line is marched from
+		 * the top of the highest merged range down, the ranges highest first (csSheetP: bottom, top km of the first and
+		 * the second; a second with top <= bottom is none), 12..48 steps a range (one per 250 m of slant). Out: x = T
+		 * through the whole column, y = the occluder's height / 10 km, z = T at active depth s1, w = T at s2 (csFs: s1,
+		 * s2, the whole active height km). The march reads it as the rest of the sun path past its own steps. */
+		cvFootKm = csFit.w;
+		float T = 1.0, s = 0.0, z = 1.0, w = 1.0;
+		bool r1 = false, r2 = false;
+		float aOcc = csSheetP.y;
+		float invZ = 1.0 / max( csS.z, 1e-3 );
+		for ( int r = 0; r < 2; r++ ) {
+			float2 rg = r == 0 ? csSheetP.xy : csSheetP.zw;
+			if ( or( rg.y <= rg.x, T <= 1e-4 ) )
+				break;
+			float slant = ( rg.y - rg.x ) * invZ;
+			int steps = int( clamp( ceil( slant / 0.25 ), 12.0, 48.0 ) );
+			float dh = ( rg.y - rg.x ) / float( steps );
+			for ( int k = 0; k < steps; k++ ) {
+				float a = rg.y - ( float( k ) + 0.5 ) * dh;
+				float d = cloudDensity( csLine( ab, a ) );
+				if ( d > 0.0 )
+					T *= exp( -kCvSigma * d * dh * invZ );
+				float t2 = T * T;
+				aOcc = lerp( aOcc, a, t2 * t2 );
+				s += dh;
+				if ( and( !r1, s >= csFs.x ) ) {
+					z = T;
+					r1 = true;
+				}
+				if ( and( !r2, s >= csFs.y ) ) {
+					w = T;
+					r2 = true;
+				}
+				if ( T <= 1e-4 )
+					break;
+			}
+		}
+		if ( !r1 )
+			z = T;
+		if ( !r2 )
+			w = T;
+		aOcc = lerp( aOcc, 0.0, T * T * T * T );
+		fragColor = float4( T, saturate( aOcc / 10.0 ), z, w );
+		return;
+	}
 	if ( csMode == 1 ) {
 		cvFootKm = csFit.w;	// the noise mips at the map's texel
 		for ( int b = 1; b >= 0; b-- ) {

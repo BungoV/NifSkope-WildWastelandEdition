@@ -2,6 +2,7 @@
 #include "cloudmap.h"
 #include "cloudnoise.h"
 #include "cloudvolmath.h"
+#include "cloudshadowmath.h"	// RestTau: the column-profile map's light space
 #include "clouddeckmath.h"	// lane SKYLIGHT1: the deck's light on the ground
 #include "cloudrecx14math.h"	// lane CLOUDRECX1
 #include "cloudcaljobs.h"	// lane PERFFIX3: the coverage tables off the GL thread
@@ -17,6 +18,7 @@
 #include "features/water/cellunderwater.h"	// lane WATERUNDER3: no clouds over a camera under water
 #include "features/vkframe/vkpresent.h"	// lane VKSHARE1: the march + history targets on the present device
 #include "features/vkframe/vkairinject.h"	// Wave 150D.3B: FxNativePack
+#include "features/vkframe/vkcloudshadow.h"	// RestTau: the column-profile map through the cloud shadow's pass
 #include "cloudinshare.h"	// lane VKCLOUD10: the noise volumes on the present device
 #include "wwswitch.h"
 #include "wwsyncred.h"	// lane PERFFIX6: ^WW_SYNC_RED
@@ -258,6 +260,10 @@ struct CvGpu
 	int frontVt = 0;
 	bool redo = false;	// lane CLOUD2C: this frame's march had no depth of this frame: run it again after the scene
 	float ci[24] = {};	// Wave 280B: the high ice sheet's cvCi0..cvCiTz for the backdrop pass (ci[3] = on)
+	std::uintptr_t restKey = 0;	// RestTau: the column-profile map's shared target (restTauBuild)
+	bool restMade = false;
+	unsigned long long restBuilds = 0;
+	std::string restWhy;	// the last refusal, empty = drawn
 };
 
 QHash<Renderer *, CvGpu> & gpus()
@@ -1805,6 +1811,7 @@ struct CvMarchFields
 	const WwVkPresent::FxField *frame, *maxKm, *slab, *probe, *msOn, *msG, *waterK, *topOn, *ambDark;
 	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee, *powder, *deckHz, *deckL, *fus, *fusDn, *fusDeck, *glow;
 	const WwVkPresent::FxField *atRay, *atMieS, *atMieE, *atHaze, *atOzone, *atG, *atHazeAlbedo, *atHazeSpec, *atMsOld;
+	const WwVkPresent::FxField *restE1, *restE2, *restR, *restP;	// RestTau
 
 	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
 	{
@@ -1818,7 +1825,8 @@ struct CvMarchFields
 			F( "cvBlueSlice" ), F( "cvPhasePrm" ), F( "cvIce" ), F( "cvShaft" ), F( "cvAmb" ), F( "cvAmbOn" ), F( "cvApOn" ), F( "cvDeckAp" ),
 			F( "cvFrame" ), F( "cvMaxKm" ), F( "cvSlab" ), F( "cvProbe" ), F( "cvMsOn" ), F( "cvMsG" ), F( "cvWaterK" ), F( "cvTopOn" ), F( "cvAmbDark" ),
 			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ), F( "cvPowder" ), F( "cvDeckHz" ), F( "cvDeckL" ), F( "cvFus" ), F( "cvFusDn" ), F( "cvFusDeck" ), F( "cvGlow" ),
-			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" )
+			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" ),
+			F( "cvRestE1" ), F( "cvRestE2" ), F( "cvRestR" ), F( "cvRestP" )
 		};
 	}
 	static const CvMarchFields & get( bool accum )
@@ -1874,6 +1882,116 @@ struct CvFrontFields
 	}
 };
 
+/* RestTau: Fusion Shaders' column-profile map (VolumetricCloudsShadowMapCS.hlsl BuildMap, VolumetricCloudsShadowMap.h
+ * RecordPoints), drawn through the cloud shadow's own pass (cloud_shadowmap_ps csMode 4) over the march's own density
+ * (the same noise, calibration and wind), one line per texel toward the key light. The march reads it as the rest of the
+ * sun path past its sun steps (cvRestTau), where the old estimate was the last step's density over the rest of the
+ * slant. Out: cvRestE1, cvRestE2, cvRestR, cvRestP (16 floats); false = off (red norest, no Fusion source, no shared
+ * noise, the pass refused): the march keeps the old estimate. */
+bool restTauBuild( CvGpu & g, const CvRedo & d, const WwCloudMap & m, const float cal[2 * V::kCalN], std::uintptr_t shapeK,
+	std::uintptr_t detailK, std::uintptr_t mapK, float out[16] )
+{
+	namespace M = WwCloudShadowMath;
+	std::fill( out, out + 16, 0.0f );
+	if ( red( "norest" ) || d.fus[0] < 0.5f || !shapeK || !detailK )
+		return false;
+	// the live ranges, merged, highest first (cloudDensity is 0 outside the Low and Mid bands)
+	float rg[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+	int nr = 0;
+	for ( int b = 1; b >= 0; b-- ) {
+		if ( d.b.density[b] <= 0.0f || d.b.topKm[b] <= d.b.baseKm[b] )
+			continue;
+		rg[nr][0] = d.b.baseKm[b];
+		rg[nr][1] = d.b.topKm[b];
+		nr++;
+	}
+	if ( nr == 2 && rg[1][1] > rg[0][1] )
+		std::swap( rg[0], rg[1] );
+	if ( nr == 2 && rg[1][1] >= rg[0][0] ) {	// overlapping: one range
+		rg[0][0] = std::min( rg[0][0], rg[1][0] );
+		rg[1][0] = rg[1][1] = 0.0f;
+		nr = 1;
+	}
+	if ( nr == 0 )
+		return false;
+	float H = 0.0f;
+	for ( int i = 0; i < nr; i++ )
+		H += rg[i][1] - rg[i][0];
+	const float s1 = nr == 1 ? 0.5f * H : rg[0][1] - rg[0][0];
+	const float s2 = nr == 1 ? 0.75f * H : s1 + 0.5f * ( rg[1][1] - rg[1][0] );
+	// the map: kRestN texels over twice the march's reach, centred on the eye's key line (snapped, cloudshadowmath.h)
+	constexpr int kRestN = 256;
+	const Preset & pr = preset( d.tier );
+	const M::Basis lb = M::basis( d.keyW, false );
+	const double eyeKm[3] = { d.cam.km[0], d.cam.km[1], d.cam.km[2] };
+	const M::Fit lf = M::fit( eyeKm, 2.0 * double( pr.maxKm ), kRestN, lb );
+	if ( !g.restKey )
+		g.restKey = reinterpret_cast<std::uintptr_t>( new char );
+	std::string why;
+	if ( !g.restMade || !WwVkPresent::sharedTargetIs( g.restKey, 0 ) ) {
+		if ( !WwVkPresent::sharedTargetNative( g.restKey, 0, kRestN, kRestN, 1, 0x881Au /* GL_RGBA16F */, why, 1 ) ) {
+			g.restWhy = why;
+			return false;
+		}
+		g.restMade = true;
+	}
+	WwVkPresent::CloudShadowRun t;
+	t.n = kRestN;
+	t.row0 = 0;
+	t.rows = kRestN;
+	t.key = g.restKey;
+	t.tex[0].type = 1;
+	t.tex[0].shared = shapeK;
+	t.tex[0].sampler = WwVkPresent::kFxMipRepeat;
+	t.tex[1].type = 1;
+	t.tex[1].shared = detailK;
+	t.tex[1].sampler = WwVkPresent::kFxMipRepeat;
+	t.tex[2].type = 0;
+	t.tex[2].shared = mapK;
+	t.tex[2].sampler = WwVkPresent::kFxLinearClamp;
+	WwVkPresent::FxNativePack pk( WwVkPresent::kT_cloudshadow, int( std::size( WwVkPresent::kT_cloudshadow ) ), t.loose, sizeof( t.loose ) );
+	for ( int i = 0; i < 2 * V::kCalN; i++ )
+		pk.setF( "cvCal", cal[i], i );
+	pk.setFv( "cvBands.baseKm", d.b.baseKm, 3 );
+	pk.setFv( "cvBands.topKm", d.b.topKm, 3 );
+	pk.setFv( "cvBands.density", d.b.density, 3 );
+	pk.setFv( "cvBands.coverage", d.b.coverage, 3 );
+	pk.setF( "cvBands.sheet", d.b.sheet );
+	pk.setFv( "cvBands.mapRect", d.b.rect, 4 );
+	const float wind[3] = { V::windKm( d.secs ), 0.0f, WwCloudRecx14::evolveKm( d.secs, m.recx14.evolutionMin ) };
+	pk.setFv( "cvBands.windKm", wind, 3 );
+	const float e1[3] = { float( lb.e1[0] ), float( lb.e1[1] ), float( lb.e1[2] ) };
+	const float e2[3] = { float( lb.e2[0] ), float( lb.e2[1] ), float( lb.e2[2] ) };
+	const float sv[3] = { float( lb.s[0] ), float( lb.s[1] ), float( lb.s[2] ) };
+	const float fitV[4] = { float( lf.a0 ), float( lf.b0 ), float( lf.extentKm ), float( lf.texelKm() ) };
+	const float szV[2] = { float( kRestN ), float( kRestN ) };
+	const float fsV[3] = { s1, s2, H };
+	const float rangesV[4] = { rg[0][0], rg[0][1], rg[1][0], rg[1][1] };
+	pk.setFv( "csE1", e1, 3 );
+	pk.setFv( "csE2", e2, 3 );
+	pk.setFv( "csS", sv, 3 );
+	pk.setFv( "csFit", fitV, 4 );
+	pk.setFv( "csSize", szV, 2 );
+	pk.setI( "csMode", 4 );
+	pk.setI( "csSteps", 0 );
+	pk.setFv( "csFs", fsV, 3 );
+	pk.setI( "csSheetN", 0 );
+	pk.setFv( "csSheetP", rangesV, 4 );
+	pk.setF( "csUnitKm", float( kUnitKm ) );
+	if ( !WwVkPresent::cloudShadowRun( t, why ) ) {
+		g.restWhy = why;
+		return false;
+	}
+	g.restWhy.clear();
+	g.restBuilds++;
+	out[0] = e1[0], out[1] = e1[1], out[2] = e1[2], out[3] = fitV[0];
+	out[4] = e2[0], out[5] = e2[1], out[6] = e2[2], out[7] = fitV[1];
+	for ( int i = 0; i < 4; i++ )
+		out[8 + i] = rangesV[i];
+	out[12] = fitV[2], out[13] = s1, out[14] = s2, out[15] = H;
+	return true;
+}
+
 bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const WwCloudMap & m, std::uintptr_t sceneDepthKey )
 {
 	WwVkPresent::CloudRun t;
@@ -1923,6 +2041,23 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	const V::Droplet drop = V::dropletParams( m.recx14.dropletUm > 0.0f ? m.recx14.dropletUm : V::kDropletUm );
 	float cal[2 * V::kCalN];
 	calibrated( g, d.b, cal );
+	float rest[16];
+	const bool restOn = restTauBuild( g, d, m, cal, shapeK, detailK, mapK, rest );
+	setTex( t.tex[d.accum ? 8 : 7], restOn ? g.restKey : 0, 0, WwVkPresent::kFxLinearClamp );
+	{	// one line a change: whether the march reads the column profile, and over what
+		static std::string lastRest;
+		char rb[256];
+		if ( restOn )
+			std::snprintf( rb, sizeof( rb ), "cloudvol: resttau on, map %.0f km, ranges %.2f..%.2f + %.2f..%.2f km, s1 %.2f s2 %.2f H %.2f",
+				rest[12], rest[8], rest[9], rest[10], rest[11], rest[13], rest[14], rest[15] );
+		else
+			std::snprintf( rb, sizeof( rb ), "cloudvol: resttau off (%s)", red( "norest" ) ? "red norest" : d.fus[0] < 0.5f ? "no Fusion source"
+				: !shapeK || !detailK ? "the noise is not shared" : !g.restWhy.empty() ? g.restWhy.c_str() : "no live band" );
+		if ( lastRest != rb ) {
+			lastRest = rb;
+			std::fprintf( stderr, "%s\n", rb );
+		}
+	}
 
 	std::memset( t.march, 0, sizeof( t.march ) );
 	const CvMarchFields & mf = CvMarchFields::get( d.accum );
@@ -1968,6 +2103,10 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	mp.f4( mf.fusDn, d.fusDn[0], d.fusDn[1], d.fusDn[2], d.fusDn[3] );
 	mp.f4( mf.fusDeck, d.fusDeck[0], d.fusDeck[1], d.fusDeck[2], d.fusDeck[3] );
 	mp.f4( mf.glow, d.glow[0], d.glow[1], d.glow[2], d.glow[3] );	// Fusion's glowing deck (glowDeck)
+	mp.f4( mf.restE1, rest[0], rest[1], rest[2], rest[3] );	// RestTau (cvRestP.x 0 = off: the old estimate)
+	mp.f4( mf.restE2, rest[4], rest[5], rest[6], rest[7] );
+	mp.f4( mf.restR, rest[8], rest[9], rest[10], rest[11] );
+	mp.f4( mf.restP, rest[12], rest[13], rest[14], rest[15] );
 	mp.f1( mf.frame, d.frameNo );
 	mp.f1( mf.maxKm, pr.maxKm );
 	mp.f1( mf.slab, 0.0f );

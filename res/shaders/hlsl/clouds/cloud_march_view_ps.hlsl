@@ -75,6 +75,10 @@ cbuffer LooseUniforms : register(b31, space0)
   float4 cvFusDn;	// Wave 282I: rgb Fusion's L_dn (ground bounce x ambientBelow), w the deck share (no side light)
   float4 cvFusDeck;	// Wave 282I: rgb Fusion's deckC (the light under the deck, scene units); w < 0 = red noan
   float4 cvGlow;	// Fusion's glowing deck (radstorm, blast zone): rgb the engine sun's chroma (luminance 1), w keepEngineTint; 0 = off
+  float4 cvRestE1;	// RestTau: the column-profile map's light space, e1 (world, across the key) and a0 (km)
+  float4 cvRestE2;	// e2 and b0
+  float4 cvRestR;	// the merged live ranges, highest first: bottom, top km x 2
+  float4 cvRestP;	// x the map's side km (0 = off), y s1, z s2, w the whole active height km
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -109,6 +113,8 @@ Texture2D<float4> cvScene : register(t5, space0);	// lane CLOUD2B: the scene's w
 SamplerState _cvScene_sampler : register(s5, space0);
 Texture2D<float4> cvTrans : register(t6, space0);	// the sky's transmittance LUT
 SamplerState _cvTrans_sampler : register(s6, space0);
+Texture2D<float4> cvRest : register(t7, space0);	// RestTau: the column-profile map (cloud_shadowmap_ps csMode 4)
+SamplerState _cvRest_sampler : register(s7, space0);
 
 static float4 gl_FragCoord;
 static float4 cvOut;
@@ -295,6 +301,54 @@ float cvOctaveSum(float cosT, float tauL, float pw)
     return s;
 }
 
+// RestTau (Fusion Shaders' VcRestTau, VcActiveDepth and the shadow map's ProfileTau, VolumetricCloudsShadowMap.h): the rest
+// of the sun path from pe (the end of the sun steps) to the top of the live bands, read from the column-profile map
+// (cloud_shadowmap_ps csMode 4: x T through the column, z T at active depth s1, w T at s2). cvRestR: bottom, top km of
+// the merged ranges, highest first (a second with top <= bottom is none); cvRestP: x the map's side km (0 = off, red
+// norest), y s1, z s2, w the whole active height km. Out: x the rest's optical depth, y its weight (0 off the map, a
+// fade over the outer 4 %): the caller keeps the old estimate where the weight is below 1.
+float2 cvRestTau(float3 pe)
+{
+    if (cvRestP.x <= 0.0f)
+    {
+        return float2(0.0f, 0.0f);
+    }
+    float s = clamp(cvRestR.y - max(pe.z, cvRestR.x), 0.0f, max(cvRestR.y - cvRestR.x, 0.0f))
+        + clamp(cvRestR.w - max(pe.z, cvRestR.z), 0.0f, max(cvRestR.w - cvRestR.z, 0.0f));
+    float2 uv = (float2(dot(pe, cvRestE1.xyz), dot(pe, cvRestE2.xyz)) - float2(cvRestE1.w, cvRestE2.w)) / cvRestP.x + 0.5f;
+    float2 e = min(uv, 1.0f - uv);
+    float wMap = saturate(min(e.x, e.y) / 0.04f);
+    if ((s <= 0.0f) || (wMap <= 0.0f))
+    {
+        return float2(0.0f, wMap);
+    }
+    float4 t = cvRest.SampleLevel(_cvRest_sampler, uv, 0.0f);
+    float tz = min(-log(max(t.z, 1e-4f)), 9.21f);
+    float tw = min(-log(max(t.w, 1e-4f)), 9.21f);
+    float tx = min(-log(max(t.x, 1e-4f)), 9.21f);
+    float k1 = cvRestP.y;
+    float k2 = cvRestP.z;
+    float k3 = max(cvRestP.w, k2 + 1e-3f);
+    float v1 = tz;
+    float v2 = max(tw, tz);
+    float v3 = max(tx, tw);
+    float bend = lerp(1.6f, 1.0f, saturate(cvFusDn.w));	// Fusion's LayerType.w: the main layer's closure
+    s = min(s, k3);
+    float tau;
+    if (s <= k1)
+    {
+        tau = v1 * pow((k1 > 0.0f) ? saturate(s / k1) : 1.0f, bend);
+    }
+    else if (s <= k2)
+    {
+        tau = v1 + (v2 - v1) * pow((k2 > k1) ? saturate((s - k1) / (k2 - k1)) : 1.0f, bend);
+    }
+    else
+    {
+        tau = v2 + (v3 - v2) * pow(saturate((s - k2) / (k3 - k2)), bend);
+    }
+    return float2(tau, wMap);
+}
 // Wave 282I: Fusion Shaders' cloud source, transcribed (VolumetricCloudsCommon.hlsli VcHG, VcCloudPhase, VcIcePhase,
 // VcMultiScatter, VcLightDepths' kAmb, VcSource; notes/autorun1219/fusion). notes/autorun1219/oracle/cloud_oracle.cpp is
 // the CPU copy that measured it against the march's own source. cvFus.x 0 (WW_CLOUDVOL_RED=oursrc) = the 282H march.
@@ -368,7 +422,12 @@ float3 cvFusSource(float3 p, float3 up, float3 d, float cosT, float mu0, float h
 {
     float topZ = (p.z < cvBands.topKm.x) ? cvBands.topKm.x : cvBands.topKm.y;
     float restKm = max((topZ - p.z) / max(mu0, 0.02f) - reachKm, 0.0f);	// Wave 317: past the march's own reach
-    float tauS = tauL + max(smoothstep(0.06f, 0.25f, mu0), cvFus.z) * (dLast * 40.0f) * restKm;
+    float restOld = (dLast * 40.0f) * restKm;
+    // RestTau: the column-profile map's rest of the sun path from the steps' end (red norest: the old estimate)
+    float3 pe = p + (cvKeyW * reachKm);
+    pe.z = p.z + (dot(up, cvKeyW) * reachKm);
+    float2 rest = cvRestTau(pe);
+    float tauS = tauL + max(smoothstep(0.06f, 0.25f, mu0), cvFus.z) * lerp(restOld, rest.x, rest.y);
     float tauUp = 0.0f;
     float tauDn = 0.0f;
     float tauA = 0.0f;
