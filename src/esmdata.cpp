@@ -13,6 +13,7 @@ BSD License - see nifskope.h
 #include <QMutex>
 
 #include <cstdio>
+#include <QElapsedTimer>
 
 #include "esmfile.hpp"
 
@@ -85,10 +86,11 @@ bool EsmWorld::load( const QString & esmPath, quint32 worldspaceFormID, QString 
 	 * FO76 plugin that blocked with zero CPU while listWorldspaces() on the
 	 * same file returned at once; the trace says which step never returns. */
 	const bool trace = wwEnvIsSet( "WW_ESM_TRACE" );
-	auto tr = [trace]( const char * what ) {
+	QElapsedTimer trT;	// Wave 317c: each trace line carries ms since load() began
+	trT.start();
+	auto tr = [trace, &trT]( const char * what ) {
 		if ( trace ) {
-			std::fputs( what, stderr );
-			std::fputc( 10, stderr );
+			std::fprintf( stderr, "%s (+%lld ms)\n", what, (long long) trT.elapsed() );
 			std::fflush( stderr );
 		}
 	};
