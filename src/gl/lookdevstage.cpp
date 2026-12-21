@@ -1890,6 +1890,60 @@ bool wwLookdevFogDrawnK( float K[6][4], float * unit )
 	return true;
 }
 
+bool wwLookdevFogNightNow( float fogNight[4], float & fogNightHue, float & volSkyDome )
+{
+	fogNight[0] = fogNight[1] = fogNight[2] = fogNight[3] = 0.0f;
+	fogNightHue = 0.0f;
+	volSkyDome = 0.0f;
+	WwFog f;
+	if ( !wwLookdevFogNow( f ) )
+		return false;
+	float fK[6][4], fu = 1.0f, gNear = 1.0f;
+	bool horizon = false;
+	fogKDrawn( f, fK, fu, horizon, gNear );
+	const LdLight L = currentLight();
+	/* MODULES1 round 10: in the default path the saturated air's night colour is the drawn (lifted) sky's own
+	 * colour just above the horizon (wwAtmoHorizon), so thick far air, the horizon band and the sky are one
+	 * colour; no record colour, no dome. The record's colours stay under the red WW_NIGHTSKY_RED=record. */
+	const bool phys = wwPhysSkyOn(), nRed = wwNightAirRed();
+	const WwNightSky & nsk = wwAtmoNightSky();
+	const float n = nRed ? 0.0f : nsk.mode == 0 ? nsk.share : L.nightW;
+	const WwAtmoFrame & af = wwAtmoFrame();
+	const float dome = ( nRed || !af.valid ) ? 0.0f : af.recNight[0];	// the dome's share as drawn
+	const float mF = fu * ( horizon ? gNear : 1.0f );
+	float c[3], hzN[3] = { 0.0f, 0.0f, 0.0f };
+	const bool hzOk = nsk.mode == 0 && wwAtmoHorizon( hzN );
+	for ( int k = 0; k < 3; k++ )
+		c[k] = hzOk ? hzN[k] : ( phys || nsk.mode == 0 ) ? L.amb[k] : 0.5f * ( f.K[3][k] + f.K[4][k] ) * mF;
+	{
+		const float lc = ( 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2] ) * n;
+		wwAtmoNightSkyGot( WwNsAir, nsk.lightK * nsk.gain, lc );
+		wwAtmoNightSkyGot( WwNsFar, nsk.lightK * nsk.gain, hzOk ? 0.2126f * hzN[0] + 0.7152f * hzN[1] + 0.0722f * hzN[2] : 0.0f );
+	}
+	fogNight[0] = c[0] * n;
+	fogNight[1] = c[1] * n;
+	fogNight[2] = c[2] * n;
+	fogNight[3] = n;
+	fogNightHue = wwNightHazeRed() ? 0.0f : 1.0f;
+	volSkyDome = dome;
+	g_nightHaze[0] = c[0], g_nightHaze[1] = c[1], g_nightHaze[2] = c[2], g_nightHaze[3] = n;
+	static int saidKey = -1;	// the line is built only when the state moves (this runs per fogged program)
+	const int key = nRed ? 1 : n <= 0.0f ? 2 : ( phys ? 3 : 5 ) + ( n >= 0.999f ? 1 : 0 ) + ( dome > 0.0f ? 4 : 0 ) + ( hzOk ? 16 : nsk.mode == 0 ? 32 : 0 );
+	if ( key != saidKey ) {
+		saidKey = key;
+		const QString line = nRed ? QStringLiteral( "night air: RED WW_NIGHTAIR_RED=1: the air's own light alone, the record's dome under the sky's residual and band" )
+			: n <= 0.0f ? QStringLiteral( "night air: off (night share 0)" )
+			: QStringLiteral( "night air: master %1: saturated air = %2 %3 %4 %5 x night share %6; a ray's air holds at least that x (1 - T) (sky cover and surfaces); the record's dome takes the air's own T over share %7 of the drawn sky (red WW_NIGHTAIR_RED=1)" )
+				.arg( phys ? QStringLiteral( "On" ) : QStringLiteral( "Off" ) )
+				.arg( hzOk ? QStringLiteral( "the drawn night sky's own horizon colour (round 10)" ) : nsk.mode == 0 ? QStringLiteral( "the ambient axes' mean (no sky drawn yet)" )
+					: phys ? QStringLiteral( "the sky's mean with the record's level (ambient axes, albedo 1)" ) : QStringLiteral( "the record's far fog colour" ) )
+				.arg( double( c[0] ), 0, 'g', 3 ).arg( double( c[1] ), 0, 'g', 3 ).arg( double( c[2] ), 0, 'g', 3 )
+				.arg( double( n ), 0, 'f', 2 ).arg( double( dome ), 0, 'f', 2 );
+		fprintf( stderr, "%s\n", qPrintable( line ) );
+	}
+	return true;
+}
+
 void wwLookdevFogUniforms( Scene * scene )
 {
 	PassTime::DrawCpuScope cpuT( PassTime::CpuFogUni );	// lane PERF2
@@ -1948,44 +2002,13 @@ void wwLookdevFogUniforms( Scene * scene )
 	prog->uni4f( "fogSunColour", FloatVector4( L.sun[0], L.sun[1], L.sun[2], s.gmst.dirFogPower ) );
 	prog->uni4f( "fogProbe", FloatVector4( s.fogProbe[0], s.fogProbe[1], s.fogProbe[2], 0.0f ) );
 	{	// MODULES1 R7 night sky d
-		/* MODULES1 round 10: in the default path the saturated air's night colour is the drawn (lifted) sky's own
-		 * colour just above the horizon (wwAtmoHorizon), so thick far air, the horizon band and the sky are one
-		 * colour; no record colour, no dome. The record's colours stay under the red WW_NIGHTSKY_RED=record. */
-		const bool phys = wwPhysSkyOn(), nRed = wwNightAirRed();
-		const WwNightSky & nsk = wwAtmoNightSky();
-		const float n = nRed ? 0.0f : nsk.mode == 0 ? nsk.share : L.nightW;
-		const WwAtmoFrame & af = wwAtmoFrame();
-		const float dome = ( nRed || !af.valid ) ? 0.0f : af.recNight[0];	// the dome's share as drawn
-		const float mF = fu * ( horizon ? gNear : 1.0f );
-		float c[3], hzN[3] = { 0.0f, 0.0f, 0.0f };
-		const bool hzOk = nsk.mode == 0 && wwAtmoHorizon( hzN );
-		for ( int k = 0; k < 3; k++ )
-			c[k] = hzOk ? hzN[k] : ( phys || nsk.mode == 0 ) ? L.amb[k] : 0.5f * ( f.K[3][k] + f.K[4][k] ) * mF;
-		{
-			const float lc = ( 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2] ) * n;
-			wwAtmoNightSkyGot( WwNsAir, nsk.lightK * nsk.gain, lc );
-			wwAtmoNightSkyGot( WwNsFar, nsk.lightK * nsk.gain, hzOk ? 0.2126f * hzN[0] + 0.7152f * hzN[1] + 0.0722f * hzN[2] : 0.0f );
-		}
-		prog->uni4f( "fogNight", FloatVector4( c[0] * n, c[1] * n, c[2] * n, n ) );
+		float fn[4] = {}, fnh = 0.0f, dome = 0.0f;
+		wwLookdevFogNightNow( fn, fnh, dome );
+		prog->uni4f( "fogNight", FloatVector4( fn[0], fn[1], fn[2], fn[3] ) );
 		if ( prog->uniLocation( "fogNightHue" ) >= 0 )	// FARWATER1 late item 3: the night haze takes the sky's tint
-			prog->uni1f( "fogNightHue", wwNightHazeRed() ? 0.0f : 1.0f );
-		g_nightHaze[0] = c[0], g_nightHaze[1] = c[1], g_nightHaze[2] = c[2], g_nightHaze[3] = n;
+			prog->uni1f( "fogNightHue", fnh );
 		if ( prog->uniLocation( "volSkyDome" ) >= 0 )
 			prog->uni1f( "volSkyDome", dome );
-		static int saidKey = -1;	// the line is built only when the state moves (this runs per fogged program)
-		const int key = nRed ? 1 : n <= 0.0f ? 2 : ( phys ? 3 : 5 ) + ( n >= 0.999f ? 1 : 0 ) + ( dome > 0.0f ? 4 : 0 ) + ( hzOk ? 16 : nsk.mode == 0 ? 32 : 0 );
-		const QString line = key == saidKey ? QString() : nRed ? QStringLiteral( "night air: RED WW_NIGHTAIR_RED=1: the air's own light alone, the record's dome under the sky's residual and band" )
-			: n <= 0.0f ? QStringLiteral( "night air: off (night share 0)" )
-			: QStringLiteral( "night air: master %1: saturated air = %2 %3 %4 %5 x night share %6; a ray's air holds at least that x (1 - T) (sky cover and surfaces); the record's dome takes the air's own T over share %7 of the drawn sky (red WW_NIGHTAIR_RED=1)" )
-				.arg( phys ? QStringLiteral( "On" ) : QStringLiteral( "Off" ) )
-				.arg( hzOk ? QStringLiteral( "the drawn night sky's own horizon colour (round 10)" ) : nsk.mode == 0 ? QStringLiteral( "the ambient axes' mean (no sky drawn yet)" )
-					: phys ? QStringLiteral( "the sky's mean with the record's level (ambient axes, albedo 1)" ) : QStringLiteral( "the record's far fog colour" ) )
-				.arg( double( c[0] ), 0, 'g', 3 ).arg( double( c[1] ), 0, 'g', 3 ).arg( double( c[2] ), 0, 'g', 3 )
-				.arg( double( n ), 0, 'f', 2 ).arg( double( dome ), 0, 'f', 2 );
-		if ( key != saidKey ) {
-			saidKey = key;
-			fprintf( stderr, "%s\n", qPrintable( line ) );
-		}
 	}
 	const bool tailRed = wwAirTailJRed();	// MODULES1 R7-4
 	const bool levelRed = wwAirLevelRayRed();	// MODULES1 R7 item 6

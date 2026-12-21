@@ -214,6 +214,9 @@ bool wwLookdevFogNow( WwFog & out );
 //! Wave 317r: the fog's K rows as the frame draws them (wwLookdevFogUniforms): colours in the light's units and on the sky
 //! horizon's step; *unit = fogUnit. The native packs send these, never WwFog::K raw. False with no weather
 bool wwLookdevFogDrawnK( float K[6][4], float * unit );
+//! Shared night-fog uniforms (fogNight, fogNightHue, volSkyDome) for both Vulkan native passes and GL fallback.
+//! Updates g_nightHaze and wwAtmoNightSkyGot; returns false (outputs zeroed) with no weather.
+bool wwLookdevFogNightNow( float fogNight[4], float & fogNightHue, float & volSkyDome );
 /*! Lane EFFECTPARITY1: the weather's Effect Lighting colour (NAM0 row 9) at the hour, linear, blended as the
  *  Sunlight row. The game's sun carries it beside its diffuse and lit effects take it instead of the sunlight.
  *  False (rgb = the sunlight) without a weather. */

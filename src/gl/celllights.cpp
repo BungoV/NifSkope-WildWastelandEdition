@@ -855,6 +855,8 @@ int wwCellFarDotsDraw( Scene * scene )
 					putV( 544, fsun, 4 );
 					putV( 560, fscol, 4 );
 					putF( 576, nu.fogUnit );
+					putF( 0, nu.fogNightHue );
+					putV( 16, nu.fogNight, 4 );
 				}
 				const WwAtmoNativeKeys ak = wwAtmoNativeKeys();
 				if ( ak.valid && ak.apKey && ak.apN > 0 ) {
@@ -3238,6 +3240,10 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 				fK[k][c] *= fu;
 		out.fogUnit = fu;
 		std::memcpy( out.fogK, fK, sizeof( out.fogK ) );
+		if ( skyFog ) {
+			float dome = 0.0f;
+			wwLookdevFogNightNow( out.fogNight, out.fogNightHue, dome );
+		}
 	} else if ( outdoor && wwLookdevActive() && wwLookdevFog() ) {
 		WwFog wf;
 		if ( wwLookdevFogNow( wf ) ) {
@@ -3277,6 +3283,8 @@ bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out )
 			out.fogSunColour[1] = dirColor[1] * invSun;
 			out.fogSunColour[2] = dirColor[2] * invSun;
 			out.fogSunColour[3] = 8.0f;
+			float dome = 0.0f;
+			wwLookdevFogNightNow( out.fogNight, out.fogNightHue, dome );
 		}
 	}
 

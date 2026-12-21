@@ -95,6 +95,10 @@ cbuffer LooseUniforms : register(b31, space0)
 	float atDiscAir;
 	float atDiscHue;	// lane SKYDISC1: 1 = one scale for the whole disc (its centre to the cap): hue and limb kept
 	float atDiscCap;	// the disc's display cap (scene units)
+	// bungo1 BSSkyShaderSky.hlsl:157-199 fog-white sky blend (offsets 564, 568, 572; fits inside kSkyLooseBytes=576)
+	float atFogWhiteShare;	// fog share (0..1)
+	float atFogWhiteK;	// fog-white strength k (1.0)
+	float atFogWhiteTau;	// fog layer zenith optical depth (0 = flat white)
 };
 
 // GL's r * r * (mu * mu - 1) + kRb * kRb >= 0 as NVIDIA's GL lowers it at every call (fp asm: MUL mu mu, MUL r r,
@@ -200,7 +204,21 @@ float3 atLookup( Texture2D<float4> lut, SamplerState _lut_sampler, float3 d, flo
 	float2 a = d.xy, b = l.xy;
 	float la = length( a ), lb = length( b );
 	float cosAz = ( la > 1e-5 && lb > 1e-5 ) ? dot( a / la, b / lb ) : 1.0;
-	return lut.Sample( _lut_sampler, atSkyDirToUv( atCamR, d.z, cosAz, atViewSize ) ).rgb;
+	float2 uv = atSkyDirToUv( atCamR, d.z, cosAz, atViewSize );
+	// bungo1 BSSkyShaderSky.hlsl:120-134: clamp dome v <= 0.5 - 0.5 / vh (last sky row above horizon, zero ground-row bleed)
+	uv.y = min( uv.y, 0.5 - 0.5 / atViewSize.y );
+	// bungo1 BSSkyShaderSky.hlsl:180-198: azimuth-isotropic 4-tap guard near zenith (la -> 0) to eliminate polar pinch / zenith disc
+	float azWeight = smoothstep( 0.05, 0.35, la );
+	float3 L = ( azWeight > 0.0 ) ? lut.Sample( _lut_sampler, uv ).rgb : (float3)( 0.0 );
+	if ( azWeight < 1.0 ) {
+		float3 Liso = (float3)( 0.0 );
+		[unroll] for ( int k = 0; k < 4; k++ ) {
+			float u = atUnitToSub( ( float( k ) + 0.5 ) * 0.25, atViewSize.x );
+			Liso += lut.Sample( _lut_sampler, float2( u, uv.y ) ).rgb;
+		}
+		L = lerp( Liso * 0.25, L, azWeight );
+	}
+	return L;
 }
 
 // the GLSL twin of gl/atmomath.h weatherTint: the physical luminance in the weather's color at this elevation
@@ -256,6 +274,37 @@ void frag_main()
 		c = atSunK * atLookup( atSunView, _atSunView_sampler, dSky, atSunW );
 		if ( atMoonK > 0.0 )
 			c += atMoonK * atLookup( atMoonView, _atMoonView_sampler, dSky, atMoonW );
+	}
+	// bungo1 BSSkyShaderSky.hlsl:157-199: per-direction fog-white blend with 4-tap azimuth-isotropic zenith guard
+	if ( atFogWhiteShare > 0.0 ) {
+		float hl = length( dSky.xy );
+		float azWeight = smoothstep( 0.05, 0.65, hl );
+		float2 hDir = ( hl > 1e-4 ) ? ( dSky.xy / hl ) : float2( 1.0, 0.0 );
+		float3 hRay = float3( hDir * 0.99939, 0.0349 );
+		float lum = 0.0;
+		if ( azWeight > 0.0 ) {
+			float3 Lh = atSunK * atLookup( atSunView, _atSunView_sampler, hRay, atSunW );
+			if ( atMoonK > 0.0 )
+				Lh += atMoonK * atLookup( atMoonView, _atMoonView_sampler, hRay, atMoonW );
+			lum = dot( Lh, float3( 0.2126, 0.7152, 0.0722 ) );
+		}
+		if ( azWeight < 1.0 ) {
+			float3 Liso = (float3)( 0.0 );
+			float2 hUv = atSkyDirToUv( atCamR, 0.0349, 0.0, atViewSize );
+			float clampedY = min( hUv.y, 0.5 - 0.5 / atViewSize.y );
+			[unroll] for ( int k = 0; k < 4; k++ ) {
+				float u = atUnitToSub( ( float( k ) + 0.5 ) * 0.25, atViewSize.x );
+				float3 sTap = atSunK * atSunView.Sample( _atSunView_sampler, float2( u, clampedY ) ).rgb;
+				if ( atMoonK > 0.0 )
+					sTap += atMoonK * atMoonView.Sample( _atMoonView_sampler, float2( u, clampedY ) ).rgb;
+				Liso += sTap;
+			}
+			float lumIso = dot( Liso * 0.25, float3( 0.2126, 0.7152, 0.0722 ) );
+			lum = lerp( lumIso, lum, azWeight );
+		}
+		float fwShare = saturate( atFogWhiteShare );
+		float fwW = ( atFogWhiteTau > 0.0 ) ? fwShare * ( 1.0 - exp( -atFogWhiteTau / max( dSky.z, 0.0349 ) ) ) : fwShare;
+		c = lerp( c, lum * atFogWhiteK * float3( 0.97, 0.99, 1.03 ), fwW );
 	}
 	if ( belowT > 0.0 ) {
 		float lumH = dot( c, float3( 0.2126, 0.7152, 0.0722 ) );

@@ -480,6 +480,8 @@ struct WwCellLightsNative
 	float fogK[24] = {};
 	float fogSun[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
 	float fogSunColour[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	float fogNight[4] = {};
+	float fogNightHue = 0.0f;
 };
 bool wwCellLightsNativeUpdate( Scene * scene, WwCellLightsNative & out );
 

@@ -1532,6 +1532,7 @@ struct FarCardsOff
 	int psCellDirTo = -1, psCellDirColor = -1, psCellHasDalc = -1, psCellExtDalc = -1, psCellDalc = -1;
 	int psCellIsExposure = -1, psCellIsE = -1, psCellIsAdapted = -1, psCellIsCine = -1, psCellIsTint = -1;
 	int psCellIsWbD = -1, psFogOn = -1, psFogUnit = -1, psFogK = -1, psFogSun = -1, psFogSunColour = -1;
+	int psFogNight = -1, psFogNightHue = -1;
 	int psUssCloudOn = -1, psUssCloudFromView = -1, psUssCloudFar = -1;
 	int psAtAp = -1, psAtApProj = -1, psAtApCamR = -1, psAtApDouble = -1, psAtApSkyRule = -1;
 	int psVolOn = -1, psVolFarClamp = -1, psVolSlices = -1, psVolFar = -1, psVolPack = -1, psVolPackDims = -1;
@@ -1606,6 +1607,8 @@ struct FarCardsOff
 			f.psFogK = findOff( WwVkPresent::kT_farcards, nPs, "fogK" );
 			f.psFogSun = findOff( WwVkPresent::kT_farcards, nPs, "fogSun" );
 			f.psFogSunColour = findOff( WwVkPresent::kT_farcards, nPs, "fogSunColour" );
+			f.psFogNight = findOff( WwVkPresent::kT_farcards, nPs, "fogNight" );
+			f.psFogNightHue = findOff( WwVkPresent::kT_farcards, nPs, "fogNightHue" );
 			f.psUssCloudOn = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudOn" );
 			f.psUssCloudFromView = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudFromView" );
 			f.psUssCloudFar = findOff( WwVkPresent::kT_farcards, nPs, "ussCloudFar" );
@@ -1923,6 +1926,8 @@ static bool drawCardsInstancedNative( Scene * scene, const QVector<ImpostorDraw:
 		FarCardsOff::putAt( tmplPs, off.psFogK, ln.fogK, 96 );
 		FarCardsOff::putAt( tmplPs, off.psFogSun, ln.fogSun, 16 );
 		FarCardsOff::putAt( tmplPs, off.psFogSunColour, ln.fogSunColour, 16 );
+		FarCardsOff::putAt( tmplPs, off.psFogNight, ln.fogNight, 16 );
+		FarCardsOff::putAt( tmplPs, off.psFogNightHue, &ln.fogNightHue, 4 );
 		// Wave 268: Wire live local point lights (cellLights t9 + cellLightCount/Phys/Red) into tree impostors
 		if ( ln.lightCount > 0 && ln.lightsBufKey != 0 ) {
 			const std::int32_t iLC = ln.lightCount;

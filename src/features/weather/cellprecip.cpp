@@ -1518,6 +1518,10 @@ int wwCellPrecipDrawNative( Scene * scene, const void * globalUboBytes, const vo
 				cs.f4v( "fogK", &dK[0][0], 6 );
 				cs.f1( "fogDistScale", 1.0f / sc );
 				cs.f1( "fogUnit", dU );
+				float fn[4] = {}, fnh = 0.0f, dome = 0.0f;
+				wwLookdevFogNightNow( fn, fnh, dome );
+				cs.f4( "fogNight", fn[0], fn[1], fn[2], fn[3] );
+				cs.f1( "fogNightHue", fnh );
 			}
 			if ( airOn ) {
 				cs.i1( "volOn", 1 );

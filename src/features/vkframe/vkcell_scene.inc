@@ -280,6 +280,8 @@ struct CellPsOff
 	CellLooseSlot fogK;
 	CellLooseSlot fogSun;
 	CellLooseSlot fogSunColour;
+	CellLooseSlot fogNight;
+	CellLooseSlot fogNightHue;
 	CellLooseSlot volOn;
 	CellLooseSlot volFarClamp;
 	CellLooseSlot volSlices;
@@ -546,6 +548,8 @@ const CellTwinLayout & cellLayoutForTwin( int twin, bool rt )
 		lay.ps.fogK = psS( "fogK" );
 		lay.ps.fogSun = psS( "fogSun" );
 		lay.ps.fogSunColour = psS( "fogSunColour" );
+		lay.ps.fogNight = psS( "fogNight" );
+		lay.ps.fogNightHue = psS( "fogNightHue" );
 		lay.ps.volOn = psS( "volOn" );
 		lay.ps.volFarClamp = psS( "volFarClamp" );
 		lay.ps.volSlices = psS( "volSlices" );
@@ -1468,6 +1472,8 @@ void stampCellFrameUniformsFast( const CellTwinLayout & lay,
 	}
 	putVec4( psBuf, P.fogSun, g.fogSun[0], g.fogSun[1], g.fogSun[2], g.fogSun[3] );
 	putVec4( psBuf, P.fogSunColour, g.fogSunColour[0], g.fogSunColour[1], g.fogSunColour[2], g.fogSunColour[3] );
+	putVec4( psBuf, P.fogNight, g.fogNight[0], g.fogNight[1], g.fogNight[2], g.fogNight[3] );
+	putFloat( psBuf, P.fogNightHue, g.fogNightHue );
 	putBool( psBuf, P.volOn, g.volOn );
 	putBool( psBuf, P.volFarClamp, g.volFarClamp );
 	putVec4( psBuf, P.volSlices, g.volSlices[0], g.volSlices[1], g.volSlices[2], g.volSlices[3] );
@@ -2355,6 +2361,8 @@ bool wwVkCellPaintScene( GLView * view, Scene * scene, const Matrix4 & proj, con
 		std::memcpy( fg.fogK, ln.fogK, sizeof( fg.fogK ) );
 		std::memcpy( fg.fogSun, ln.fogSun, sizeof( fg.fogSun ) );
 		std::memcpy( fg.fogSunColour, ln.fogSunColour, sizeof( fg.fogSunColour ) );
+		std::memcpy( fg.fogNight, ln.fogNight, sizeof( fg.fogNight ) );
+		fg.fogNightHue = ln.fogNightHue;
 	}
 	WwCellClusterNative cn {};
 	if ( wwCellClusterNativeUpdate( scene, cn ) ) {

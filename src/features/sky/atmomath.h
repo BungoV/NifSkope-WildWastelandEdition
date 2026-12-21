@@ -17,6 +17,7 @@ constexpr float kRb = 6360.0f, kRt = 6460.0f;
 constexpr float kUnitKm = 0.0142875f / 1000.0f;	// one game unit (70 = 1 m)
 constexpr float kRay[3] = { 5.802e-3f, 13.558e-3f, 33.1e-3f };
 constexpr float kMieS = 3.996e-3f, kMieE = 4.40e-3f, kMieG = 0.8f;
+constexpr float kAlbedo = 0.1f;	// bungo1 AtmosphereMath.h kGroundAlbedo (spec 20 4.1; was 0.3)
 constexpr float kOzone[3] = { 0.650e-3f, 1.881e-3f, 0.085e-3f };
 /* lane WEATHERRECX1: the haze layer's optics (the weather .recx hazeType at its humidity, SPEC.md 1.3), set by
  * atmosphere.cpp before each frame's sky: albedo at 680 / 550 / 440 nm, spec = the extinction's spectral factor
@@ -88,6 +89,15 @@ inline const float * hazeLambda()
 	return hazeOptics().rgb680 ? kHazeLambdaRgb : kHazeLambdaBand;
 }
 constexpr float kPi = 3.14159265f;
+
+// bungo1 AtmosphereMath.h MiePhase (Cornette-Shanks, spec 20 4.1)
+inline float miePhase( float g, float nu )
+{
+	const float c = std::clamp( nu, -1.0f, 1.0f );
+	const float g2 = g * g;
+	return 3.0f / ( 8.0f * kPi ) * ( 1.0f - g2 ) / ( 2.0f + g2 ) * ( 1.0f + c * c )
+		/ std::pow( std::max( 1e-6f, 1.0f + g2 - 2.0f * g * c ), 1.5f );
+}
 /* lane FIX1101A (atmo): the moonless night sky's own radiance (airglow, zodiacal light, unresolved stars) at the zenith
  * above the air, per unit sun irradiance at the top (the LUTs' unit): 4e-4 cd/m2 / 128 klx / T(zenith, clear) 0.88,
  * colour B - V ~ 0.9 (redder than the sun) as linear sRGB with luminance 1. Leinert et al. 1998 (A&AS 127): the natural
@@ -231,7 +241,7 @@ inline void skyIrradiance( float mus, const float haze[3], float out[3] )
 			const float w = ce * se;	// cos(theta) dOmega on the elevation grid
 			const float nu = vx * sx + vz * sz;
 			const float pr = 3.0f / ( 16.0f * kPi ) * ( 1.0f + nu * nu );
-			const float g = hazeOptics().g, pm = ( 1.0f - g * g ) / ( 4.0f * kPi * std::pow( std::max( 1e-4f, 1.0f + g * g - 2.0f * g * nu ), 1.5f ) );
+			const float pm = miePhase( hazeOptics().g, nu );
 			// the view ray to the top of the air, steps packed toward the ground (the haze sits there)
 			const float r0 = kRb;
 			const float d = -r0 * vz + std::sqrt( r0 * r0 * ( vz * vz - 1.0f ) + kRt * kRt );
@@ -291,7 +301,7 @@ inline void skyRadianceSingle( const float v[3], const float s[3], const float h
 	constexpr int NS = 16;
 	const float nu = v[0] * s[0] + v[1] * s[1] + v[2] * s[2];
 	const float pr = 3.0f / ( 16.0f * kPi ) * ( 1.0f + nu * nu );
-	const float g = hazeOptics().g, pm = ( 1.0f - g * g ) / ( 4.0f * kPi * std::pow( std::max( 1e-4f, 1.0f + g * g - 2.0f * g * nu ), 1.5f ) );
+	const float pm = miePhase( hazeOptics().g, nu );
 	const float r0 = kRb, vz = v[2];
 	const float d = -r0 * vz + std::sqrt( r0 * r0 * ( vz * vz - 1.0f ) + kRt * kRt );
 	double od[3] = { 0, 0, 0 }, acc[3] = { 0, 0, 0 };
@@ -540,7 +550,7 @@ inline void skyTablesBuild( const float haze[3], float ozone, int msN, SkyTables
 						float Tg[3];
 						skyTrans( T, kRb + 1e-4f, c0, Tg );
 						for ( int c = 0; c < 3; c++ )
-							L[c] += thr[c] * Tg[c] * std::max( c0, 0.0f ) * 0.3 / kPi;
+							L[c] += thr[c] * Tg[c] * std::max( c0, 0.0f ) * double( kAlbedo ) / kPi;
 					}
 					for ( int c = 0; c < 3; c++ ) {
 						L2[c] += L[c];
@@ -562,7 +572,7 @@ inline void skyMarch( const SkyTables & T, const float haze[3], float ozone, flo
 	const float d = gnd ? skyDistGround( r, v[2] ) : skyDistTop( r, v[2] );
 	const float cvs = v[0] * s[0] + v[1] * s[1] + v[2] * s[2];
 	const float pr = 3.0f / ( 16.0f * kPi ) * ( 1.0f + cvs * cvs );
-	const float g = hazeOptics().g, pm = ( 1.0f - g * g ) / ( 4.0f * kPi * std::pow( std::max( 1e-4f, 1.0f + g * g - 2.0f * g * cvs ), 1.5f ) );
+	const float pm = miePhase( hazeOptics().g, cvs );
 	constexpr int N = 30;
 	double thr[3] = { 1, 1, 1 };
 	L[0] = L[1] = L[2] = 0.0;

@@ -1521,6 +1521,8 @@ bool wwCellWaterNativeDraw( Scene * scene, int block, const WwWaterNativeDraw & 
 		putPs( "fogK", g->fogK, sizeof( g->fogK ) );
 		putPs( "fogSun", g->fogSun, 16 );
 		putPs( "fogSunColour", g->fogSunColour, 16 );
+		putPs( "fogNight", g->fogNight, 16 );
+		putPsFloat( "fogNightHue", g->fogNightHue );
 		const float invW = w > 0 ? 1.0f / float( w ) : 0.0f;
 		const float invH = h > 0 ? 1.0f / float( h ) : 0.0f;
 		const float vrect[4] = { 0.0f, 0.0f, invW, invH };

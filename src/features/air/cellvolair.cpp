@@ -5362,6 +5362,13 @@ bool wwVolAirSkyDrawNative( Scene * scene, const void * globalUboBytes, bool pro
 	pk.f1( "fogDistScale", 1.0f / sc );
 	pk.f4( "fogSun", sunView[0], sunView[1], sunView[2], 0.0f );
 	pk.f4( "fogSunColour", sunDiff[0], sunDiff[1], sunDiff[2], 0.0f );
+	{
+		float fn[4] = {}, fnh = 0.0f, dome = 0.0f;
+		wwLookdevFogNightNow( fn, fnh, dome );
+		pk.f4( "fogNight", fn[0], fn[1], fn[2], fn[3] );
+		pk.f1( "fogNightHue", fnh );
+		pk.f1( "volSkyDome", dome );
+	}
 	pk.i1( "volOn", 1 );
 	pk.f4( "volRect", 0.0f, 0.0f, 1.0f / float( w ), 1.0f / float( h ) );
 	pk.i1( "volFarClamp", vk.farClamp ? 1 : 0 );

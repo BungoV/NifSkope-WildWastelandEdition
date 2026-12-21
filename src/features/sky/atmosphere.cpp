@@ -206,7 +206,7 @@ bool apRed( const char * word )
  * continental noon, 30 km visibility (Mie extinction ~0.11 /km over the clear air's 0.018). A weather .recx
  * atmosphere.visibility (metres, recx/SPEC.md) still wins; every other weather keeps the record's fog. Red
  * WW_CELL_AIR_RED=recordhaze: the record for every weather (today's rule). */
-constexpr float kClearDayVisM = 30000.0f;
+constexpr float kClearDayVisM = 45000.0f;	// bungo1 AtmosphereMath.h kClearDayVisibilityM (spec 20 4.1; was 30 km)
 //! lane WEATHERRECX4: atMsOn = atmosphere.multiScattering (1 unset; 0 under the red noms, which wins)
 float msOnOf( bool noMs )
 {
@@ -812,13 +812,39 @@ static void skyUvToDir( float u, float v, float r, float lightZ, float out[3] )
 	out[2] = std::cos( za );
 }
 
+static float fogShareOf( float fogFarU, float fogMax )
+{
+	if ( fogFarU <= 0.0f || fogMax <= 0.0f )
+		return 0.0f;
+	const float dM = fogFarU * kUnitKm * 1000.0f;
+	const float t = std::clamp( ( dM - 250.0f ) / ( 1500.0f - 250.0f ), 0.0f, 1.0f );
+	return 1.0f - t * t * ( 3.0f - 2.0f * t );
+}
+
+static float fogWhiteZenithDepthOf( float share, const float haze[3] )
+{
+	if ( !( share > 0.0f ) )
+		return 0.0f;
+	const float y = 1.0f - std::clamp( share, 0.0f, 1.0f );
+	const float t = std::clamp( 0.5f - std::sin( std::asin( std::clamp( 1.0f - 2.0f * y, -1.0f, 1.0f ) ) / 3.0f ), 0.0f, 1.0f );
+	const float dM = 250.0f + 1250.0f * t;
+	const float columnKm = std::max( haze[2], 0.0f ) + std::max( haze[1], 0.0f );
+	return std::clamp( columnKm * 1000.0f / std::max( dM, 1.0f ), 0.0f, 64.0f );
+}
+
 static void buildSkyViewCpu( const SkyTables & T, const float haze[3], float ozone, float camR, const float lightW[3],
-	int vw, int vh, std::vector<float> & rgba, std::vector<std::uint16_t> & f16 )
+	int vw, int vh, std::vector<float> & rgba, std::vector<std::uint16_t> & f16, const float * nightFloor = nullptr )
 {
 	rgba.assign( std::size_t( vw ) * std::size_t( vh ) * 4u, 0.0f );
 	f16.assign( std::size_t( vw ) * std::size_t( vh ) * 4u, 0u );
 	const float lightZ = std::clamp( lightW[2], -1.0f, 1.0f );
 	const float s[3] = { std::sqrt( std::max( 0.0f, 1.0f - lightZ * lightZ ) ), 0.0f, lightZ };
+	// bungo1 SkyViewLutCS.hlsl:24-29: van Rhijn night airglow floor baked into SkyView LUT (table units)
+	float nightW = 0.0f;
+	if ( nightFloor && nightFloor[1] >= 1e-6f ) {
+		const float nt = std::clamp( ( 0.04f - lightZ ) / 0.10f, 0.0f, 1.0f );
+		nightW = nt * nt * ( 3.0f - 2.0f * nt );
+	}
 	skyRows( vh, [&]( int j ) {
 		const float v = ( float( j ) + 0.5f ) / float( vh );
 		for ( int i = 0; i < vw; i++ ) {
@@ -827,6 +853,11 @@ static void buildSkyViewCpu( const SkyTables & T, const float haze[3], float ozo
 			skyUvToDir( u, v, camR, lightZ, dir );
 			double L[3] = { 0.0, 0.0, 0.0 };
 			skyMarch( T, haze, ozone, camR, dir, s, L );
+			if ( nightW > 0.0f ) {
+				const float hzLift = 1.4f + ( 0.7f - 1.4f ) * std::pow( std::clamp( dir[2], 0.0f, 1.0f ), 0.55f );
+				for ( int c = 0; c < 3; c++ )
+					L[c] = std::max( L[c], double( nightFloor[c] * hzLift * nightW ) );
+			}
 			const std::size_t at = ( std::size_t( j ) * std::size_t( vw ) + std::size_t( i ) ) * 4u;
 			rgba[at + 0] = float( L[0] );
 			rgba[at + 1] = float( L[1] );
@@ -917,19 +948,15 @@ bool wwAtmoDrawSky( Scene * scene, const WwAtmoInputs & in, QString * line )
 	float moonW[3] = { in.moonW[0], in.moonW[1], in.moonW[2] };
 	norm( sunW );
 	norm( moonW );
-	// scene units: displayed = pi k L, k = the Day sunlight luminance / the 45-degree sun's transmittance
+	// bungo1 NeutralTransmittance45 (spec 20 4.4, S1-2): clear-day ground T45 only so hazy weathers never over-brighten sunK
 	float t45[3];
-	cpuTrans( 0.0f, 0.70710678f, s.haze, noOzone, t45, g_ozone );
-	float tl = std::max( 1e-4f, lum( t45 ) );
-	/* MODULES1 part 23: the scale comes from a clear day's air at most. Dividing by the weather's own hazy T45 lifted a
-	 * radstorm's sky and aerial perspective ~230x (white at noon) and the coast rad fog's ~4x (blown). Red
-	 * WW_ATMO_RED=hazek: the weather's own T45 again. Weathers as clear as the clear day keep their scale. */
-	if ( !red( "hazek" ) ) {
+	if ( red( "hazek" ) ) {
+		cpuTrans( 0.0f, 0.70710678f, s.haze, noOzone, t45, g_ozone );
+	} else {
 		const float ref[3] = { WwWeatherRecxMath::hazeFromVisibility( kClearDayVisM, kRay[1] + kMieE ), 1.2f, 0.0f };
-		float tRef[3];
-		cpuTrans( 0.0f, 0.70710678f, ref, noOzone, tRef, g_ozone );
-		tl = std::max( tl, lum( tRef ) );
+		cpuTrans( 0.002f, 0.70710678f, ref, noOzone, t45, 1.0f );
 	}
+	float tl = std::max( 1e-4f, lum( t45 ) );
 	/* lane PHYSUNITS1: real units. in.sunLum is the top-of-atmosphere sun over pi (lookdevstage.cpp), the sky's LUTs are per
 	 * unit sun irradiance, so sunK = E0 and nothing divides by the 45-degree transmittance; the ground's sun is E0 x T(mu). */
 	const bool phys = wwPhysSkyOn();
@@ -2181,15 +2208,15 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 	float moonW[3] = { in.moonW[0], in.moonW[1], in.moonW[2] };
 	norm( sunW );
 	norm( moonW );
+	// bungo1 NeutralTransmittance45 (spec 20 4.4, S1-2): clear-day ground T45 only so hazy weathers never over-brighten sunK
 	float t45[3];
-	cpuTrans( 0.0f, 0.70710678f, s.haze, noOzone, t45, g_ozone );
-	float tl = std::max( 1e-4f, lum( t45 ) );
-	if ( !red( "hazek" ) ) {
+	if ( red( "hazek" ) ) {
+		cpuTrans( 0.0f, 0.70710678f, s.haze, noOzone, t45, g_ozone );
+	} else {
 		const float ref[3] = { WwWeatherRecxMath::hazeFromVisibility( kClearDayVisM, kRay[1] + kMieE ), 1.2f, 0.0f };
-		float tRef[3];
-		cpuTrans( 0.0f, 0.70710678f, ref, noOzone, tRef, g_ozone );
-		tl = std::max( tl, lum( tRef ) );
+		cpuTrans( 0.002f, 0.70710678f, ref, noOzone, t45, 1.0f );
 	}
+	float tl = std::max( 1e-4f, lum( t45 ) );
 	const bool phys = wwPhysSkyOn();
 	if ( phys )
 		tl = 1.0f;
@@ -2250,10 +2277,17 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 	}
 
 	// 2. Sun & Moon sky-view LUTs (quantize camR to 10 m so tiny Z wobble never rebuilds LUTs every frame)
+	float lutFloor[3] = {};
+	nightFloorRgb( lutFloor );
+	for ( int c = 0; c < 3; c++ )
+		lutFloor[c] *= g_night.floorGain;
+	const bool bakeLutFloor = ( lutFloor[1] >= 1e-6f ) && ( sunW[2] < 0.04f );
 	const float camRq = std::round( camR * 100.0f ) * 0.01f;
-	const float sKey[8] = { sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], float( vw ), float( vh ), tKey[5] };
+	const float sKey[8] = { sunW[2], camRq, s.haze[0], s.haze[1], s.haze[2], float( vw ), float( vh ),
+		tKey[5] + ( bakeLutFloor ? lutFloor[1] * 1e4f : 0.0f ) };
 	if ( !N.sunReady || !WwVkPresent::sharedTargetIs( kSun, 0 ) || !std::equal( sKey, sKey + 8, N.sunKey ) ) {
-		buildSkyViewCpu( T, s.haze, noOzone ? 0.0f : g_ozone, camRq, sunW, vw, vh, N.tab[0], N.sunF16 );
+		buildSkyViewCpu( T, s.haze, noOzone ? 0.0f : g_ozone, camRq, sunW, vw, vh, N.tab[0], N.sunF16,
+			bakeLutFloor ? lutFloor : nullptr );
 		if ( !WwVkPresent::sharedTargetNative( kSun, 0, vw, vh, 1, kRgba16f, vkWhy )
 			|| !WwVkPresent::sharedUploadNative( kSun, N.sunF16.data(), N.sunF16.size() * 2u, 0, -1, false, vkWhy ) )
 			return false;
@@ -2461,9 +2495,11 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 		const float * ozK = ozoneK();
 		const float oz[3] = { noOzone ? 0.0f : ozK[0] * g_ozone, noOzone ? 0.0f : ozK[1] * g_ozone, noOzone ? 0.0f : ozK[2] * g_ozone };
 		float fl[3] = {};
-		nightFloorRgb( fl );
-		for ( int c = 0; c < 3; c++ )
-			fl[c] *= g_night.floorGain;
+		if ( !( bakeLutFloor && sunW[2] <= -0.06f ) ) {
+			nightFloorRgb( fl );
+			for ( int c = 0; c < 3; c++ )
+				fl[c] *= g_night.floorGain;
+		}
 		const float viewSz[2] = { float( vw ), float( vh ) };
 		const float msSz[2] = { float( msN ), float( msN ) };
 		const float rect[4] = { 0.0f, 0.0f, 1.0f / float( frameW ), 1.0f / float( frameH ) };
@@ -2522,6 +2558,14 @@ bool wwAtmoDrawSkyNative( Scene * scene, const WwAtmoInputs & in, const void * g
 		packSkyField( sr.loose, "atDiscAir", &discAir[0], 1 );
 		packSkyField( sr.loose, "atDiscHue", &discHue, 1 );
 		packSkyField( sr.loose, "atDiscCap", &discCap, 1 );
+		// bungo1 BSSkyShaderSky.hlsl:157-199 fog-white sky blend (packed into offsets 564..575 of kSkyLooseBytes=576)
+		static_assert( WwVkPresent::kSkyLooseBytes >= 576, "atmo_sky_ps LooseUniforms fog-white tail" );
+		const float fwShare = fogShareOf( in.fogFar, in.fogMax );
+		const float fwK = 1.0f;
+		const float fwTau = fogWhiteZenithDepthOf( fwShare, s.haze );
+		std::memcpy( sr.loose + 564, &fwShare, 4u );
+		std::memcpy( sr.loose + 568, &fwK, 4u );
+		std::memcpy( sr.loose + 572, &fwTau, 4u );
 		(void)one;
 		ok = WwVkPresent::skyRun( sr, vkWhy );
 		skyVkSay( true, nullptr );

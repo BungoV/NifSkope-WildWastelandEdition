@@ -38,6 +38,13 @@ void frag_main()
 	float3 v = float3( sinZ * cosAz, sinZ * sqrt( max( 0.0, 1.0 - cosAz * cosAz ) ), cosZ );
 	float3 s = float3( sqrt( max( 0.0, 1.0 - atLightMu * atLightMu ) ), 0.0, atLightMu );
 	float3 L = atSkyMarch( atTransTex, _atTransTex_sampler, atMsTex, _atMsTex_sampler, atMsSize, atMsOn, atGround, atCamR, v, s );
+	// bungo1 SkyViewLutCS.hlsl:24-29: van Rhijn night airglow floor in SkyView LUT
+	float nightWeight = smoothstep( 0.04, -0.06, atLightMu );
+	if ( nightWeight > 0.0 ) {
+		float horizonLift = lerp( 1.4, 0.7, pow( saturate( v.z ), 0.55 ) );
+		float3 nightAirglow = float3( 0.035, 0.055, 0.095 ) * horizonLift * nightWeight;
+		L = max( L, nightAirglow );
+	}
 	fragColor = float4( L, 1.0 );
 }
 

@@ -29,7 +29,7 @@ static const float kRt = 6460.0;
 
 static const float kRayH = 8.0;
 static const float kMieH = 1.2;
-static const float3 kAlbedo = (float3)( 0.3 );
+static const float3 kAlbedo = (float3)( 0.1 );	// bungo1 AtmosphereCommon.hlsli kGroundAlbedo (spec 20 4.1; was 0.3)
 
 void atMedium( float h, out float3 rayS, out float3 mieS, out float3 ext )
 {
@@ -105,7 +105,13 @@ float2 atMsUv( float r, float mus, float2 n )
 }
 
 float atPhaseR( float c ) { return 3.0 / ( 16.0 * kPi ) * ( 1.0 + c * c ); }
-float atPhaseHg( float g, float c ) { return ( 1.0 - g * g ) / ( 4.0 * kPi * pow( max( 1e-4, 1.0 + g * g - 2.0 * g * c ), 1.5 ) ); }
+// bungo1 AtmosphereCommon.hlsli MiePhase (Cornette-Shanks, spec 20 4.1)
+float atPhaseHg( float g, float c )
+{
+	c = clamp( c, -1.0, 1.0 );
+	float g2 = g * g;
+	return 3.0 / ( 8.0 * kPi ) * ( 1.0 - g2 ) / ( 2.0 + g2 ) * ( 1.0 + c * c ) / pow( max( 1e-6, 1.0 + g2 - 2.0 * g * c ), 1.5 );
+}
 
 // the sky-view LUT (Hillaire 2020 sec. 5.3): latitude squeezed toward the horizon, longitude = angle to the sun
 void atSkyUvToDir( float2 uv, float2 n, float r, out float cosZ, out float cosAz )
@@ -321,7 +327,9 @@ float atPhaseR(float c)
 #if defined(WW_FN_atPhaseHg) || defined(WW_FN_ALL)
 float atPhaseHg(float g, float c)
 {
-    return (1.0f - (g * g)) / (12.56637096405029296875f * pow(max(9.9999997473787516355514526367188e-05f, (1.0f + (g * g)) - ((2.0f * g) * c)), 1.5f));
+    c = clamp(c, -1.0f, 1.0f);
+    float g2 = g * g;
+    return ((0.11936620731892151f * (1.0f - g2)) / (2.0f + g2)) * (1.0f + (c * c)) / pow(max(1.0e-06f, (1.0f + g2) - ((2.0f * g) * c)), 1.5f);
 }
 #endif
 
@@ -416,7 +424,7 @@ float3 atSkyMarch(Texture2D<float4> T, SamplerState _T_sampler, Texture2D<float4
         float c = dot(normalize(float3(v.xy * d, r + (v.z * d))), s);
         float LPart2 = 6360.0f;
         float LPart = c;
-        L += ((((thr * atTrans(T, _T_sampler, LPart2, LPart)) * max(c, 0.0f)) * 0.300000011920928955078125f.xxx) / 3.1415927410125732421875f.xxx);
+        L += ((((thr * atTrans(T, _T_sampler, LPart2, LPart)) * max(c, 0.0f)) * 0.1f.xxx) / 3.1415927410125732421875f.xxx);
     }
     return L;
 }
