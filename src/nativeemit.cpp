@@ -4465,7 +4465,11 @@ bool lodgenNativeWrite( QString * report, QString * error )
 						& skyU = ro.skyU, & wU = ro.wU, & sW = ro.sW;
 					std::vector<size_t> & sTri = ro.sTri;
 					std::vector<float> & sAo = ro.sAo, & sSk = ro.sSk;
-					quint64 * hist = ro.hist;
+					/* Wave 317: the blocked-ray distance histogram (census only) needs each blocked sky ray's NEAREST hit; without it a sky ray stops at
+					 * its first hit (any-hit). The histogram is OPT-IN (WW_LODGEN_SKY_HIST=1); the bytes do not move either way. Measured
+					 * -32,0,-1,31: cast 93.7 s with it, 63.8 s without, 272 of 272 files equal. */
+					static const bool skyHist = qEnvironmentVariableIntValue( "WW_LODGEN_SKY_HIST" ) != 0;
+					quint64 * hist = skyHist ? ro.hist : nullptr;
 					LodiSrcInstance & r = set.instances[i];
 					const DecodedMesh & d = dm[instMesh[i]];
 					placed( r, d, wp );
@@ -7076,14 +7080,16 @@ bool lodgenNativeWrite( QString * report, QString * error )
 		ladderLine += QString( "; vertex sky %1" )
 			.arg( s.lodiV7 && s.vertexAo && s.placementAo
 				? QString( "ON: %1 placements streamed (%2 bytes, mean %3, %4 at or above 128); horizon-aware, %5 rays "
-					"(%6 rings x %7 azimuths, irradiance-weighted), reach %8 u; blocked rays by nearest hit (world u) "
-					"<250 %9, <500 %10, <1000 %11, <2000 %12, <4000 %13, <8000 %14, <16000 %15, beyond %16" )
+					"(%6 rings x %7 azimuths, irradiance-weighted), reach %8 u; %9" )
 					.arg( vskyInstances ).arg( vskyBytes )
 					.arg( vskyBytes ? vskySum / double( vskyBytes ) : 0.0, 0, 'f', 1 ).arg( vskyOpen )
 					.arg( LodgenAoScene::SKY_RINGS * LodgenAoScene::RING_AZ ).arg( LodgenAoScene::SKY_RINGS ).arg( LodgenAoScene::RING_AZ )
 					.arg( double( vskyReach ), 0, 'f', 0 )
-					.arg( vskyHist[0] ).arg( vskyHist[1] ).arg( vskyHist[2] ).arg( vskyHist[3] )
-					.arg( vskyHist[4] ).arg( vskyHist[5] ).arg( vskyHist[6] ).arg( vskyHist[7] )
+					.arg( qEnvironmentVariableIntValue( "WW_LODGEN_SKY_HIST" ) != 0
+						? QString( "blocked rays by nearest hit (world u) <250 %1, <500 %2, <1000 %3, <2000 %4, <4000 %5, <8000 %6, <16000 %7, beyond %8" )
+							.arg( vskyHist[0] ).arg( vskyHist[1] ).arg( vskyHist[2] ).arg( vskyHist[3] )
+							.arg( vskyHist[4] ).arg( vskyHist[5] ).arg( vskyHist[6] ).arg( vskyHist[7] )
+						: QStringLiteral( "blocked-ray histogram off (any-hit rays; WW_LODGEN_SKY_HIST=1 counts it)" ) )
 				: QStringLiteral( "OFF (--lodi-v6)" ) );
 		/* v12 (lane GROUND1): named only when it ran, so the report of a bake with
 		 * the stream off is the report it was before this lane, word for word. */
