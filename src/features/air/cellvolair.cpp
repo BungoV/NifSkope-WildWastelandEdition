@@ -25,6 +25,7 @@ BSD License - see nifskope.h
 #include "features/sky/atmosphere.h"	// SHAFTS1b: the aerial perspective's haze, for the no-double-count fit
 #include "features/air/cellairzone.h"	// lane AIRZONE1: the hand-placed volumes' fog and particle blocks
 #include "features/clouds/cloudmap.h"	// lane CLOUD6e: the rain fog follows the Low band's coverage
+#include "features/clouds/cloudshadow.h"	// Wave 317p: the clouds' shadow in the native air
 #include "features/weather/rainfogmath.h"	// lane CLOUD6e: the rain fog's law
 #include "features/weather/weatherrecxwire.h"	// lane WEATHERRECX4: the wired weather keys
 #include "gl/cellgrass.h"	// lane FOGWIND1: the game's wind angle, shared with the grass
@@ -5022,8 +5023,35 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 	WwCellLightsNative ln;
 	const bool haveLights = wwCellLightsNativeUpdate( scene, ln ) && ln.lightsBufKey != 0 && ln.lightCount > 0;
 
+	/* Wave 317p (cell -15,17, Rain h14, 5822 u over the sea: a 151/227/255 line on the sea's horizon, the band's colour
+	 * = the far air's own light): the GL air took the clouds' shadow (shadowset.cpp wwCloudShadowUniforms, volume), the
+	 * native one never did, so its sun shone under a closed deck (airSun: volCsm 0 -> airCloudShadow -> ussCloudT 1).
+	 * Stage 1 now reads the same map the cell's surfaces do; the cloud shadow's red noinject keeps it out, as on GL */
+	float cloudFv[16] = {}, cloudFar[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+	const std::uintptr_t cloudKey = wwCloudShadowNativeKey();
+	const bool cloudOn = cloudKey != 0 && wwCloudShadowNativeParams( scene, cloudFv, cloudFar, true, 0.3f );
+	float natAlb[3] = { 1.0f, 1.0f, 1.0f };
+	if ( !s.greyAlbedo )
+		WwAtmoMath::hazeAirAlbedo( natAlb );
+	WwAtmoAirExtras natAx;
+	const bool natAxOn = !s.greyAlbedo && wwAtmoAirExtras( natAx );
+	float natAxV[3] = { 0.0f, 0.0f, 1.0f };
+	if ( natAxOn ) {
+		float lv[3];
+		for ( int i = 0; i < 3; i++ )
+			lv[i] = vt.rotation( i, 0 ) * natAx.lightW[0] + vt.rotation( i, 1 ) * natAx.lightW[1] + vt.rotation( i, 2 ) * natAx.lightW[2];
+		const float ll = std::max( std::sqrt( lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2] ), 1e-6f );
+		for ( int i = 0; i < 3; i++ )
+			natAxV[i] = lv[i] / ll;
+	}
+
 	auto packCommon = [&]( WwVkPresent::FxNativePack & pk, int stage ) {
 		pk.i1( "fogOn", 1 );
+		pk.i1( "ussCloudOn", cloudOn ? 1 : 0 );
+		if ( cloudOn ) {
+			pk.m4( "ussCloudFromView", cloudFv );
+			pk.f4( "ussCloudFar", cloudFar[0], cloudFar[1], cloudFar[2], cloudFar[3] );
+		}
 		pk.f4v( "fogK", &fog.K[0][0], 6 );
 		pk.f4( "fogView", fogView[0], fogView[1], fogView[2], fogView[3] );
 		pk.f1( "fogDistScale", distScale );
@@ -5041,6 +5069,21 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		}
 		pk.i1( "airSunLayer", s.sunColumn ? 0 : 1 );
 		pk.i1( "airEnvFogHue", s.envHue ? 0 : 1 );
+		/* Wave 317p: two of GL's air terms the native pack dropped (read as 0): the haze albedo (NIGHTHAZE1) and the haze's
+		 * glow / overrides; red greyalbedo as on GL. The third, the veil (volVeil, FARCITYWASH1), stays OFF here: packed as
+		 * GL packed it, it took the sea's horizon under rain from cyan to black (9/10/10, cell -15,17 h14, red veilphys
+		 * back to 85/131/163). Its rec (the records' fog colour) and open (the cell sun + env, native units) do not
+		 * share a scale on this path; it needs that measured before it is switched on */
+		pk.f3( "airAlbedoD", natAlb[0] - 1.0f, natAlb[1] - 1.0f, natAlb[2] - 1.0f );
+		pk.i1( "airXOn", natAxOn ? 1 : 0 );
+		if ( natAxOn ) {
+			pk.f3( "airEmit", natAx.glow[0], natAx.glow[1], natAx.glow[2] );
+			pk.f3( "airInsc", natAx.inscatter[0], natAx.inscatter[1], natAx.inscatter[2] );
+			pk.f3( "airDirC", natAx.dir[0], natAx.dir[1], natAx.dir[2] );
+			pk.f3( "airDirV", natAxV[0], natAxV[1], natAxV[2] );
+			pk.f1( "airDirExp", natAx.dirExp );
+			pk.f1( "airDirStart", natAx.dirStartM * 0.001f / WwAtmoMath::kUnitKm );
+		}
 		pk.i1( "volRed", s.red & ~1 );
 		pk.f4v( "volPhase", &ph.w[0][0], 3 );
 		pk.f4( "volGi", ph.gi[0], ph.gi[1], ph.gi[2], ph.gi[3] );
@@ -5109,6 +5152,8 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 		ir.native.shadowUbo = shadowUboBytes;
 		ir.native.shadowBytes = shadowUboBytes ? 256 : 0;
 		ir.native.addImg( "volGbuf", depthKey, 0x2600, 0x2600 );
+		if ( cloudOn )
+			ir.native.addImg( "ussCloudMap", cloudKey );	// Wave 317p: packCommon says ussCloudOn here too
 		WwVkPresent::WaterRun & wr = WwVkPresent::airInjectScratch();
 		wr = WwVkPresent::WaterRun();
 		std::memset( wr.psLoose, 0, sizeof( wr.psLoose ) );
@@ -5145,6 +5190,8 @@ bool wwVolAirPassNative( Scene * scene, const void * globalUboBytes, const void 
 			tr.native.addImg( "atSkyTransTex", ak.transKey );
 		if ( g.terrOn )
 			tr.native.addImg( "airTerr", terrKey );
+		if ( cloudOn )
+			tr.native.addImg( "ussCloudMap", cloudKey );	// Wave 317p
 		if ( haveLights )
 			tr.native.addBuf( "cellLights", ln.lightsBufKey );
 		WwVkPresent::WaterRun & wr = WwVkPresent::airTemporalScratch( true, true );
