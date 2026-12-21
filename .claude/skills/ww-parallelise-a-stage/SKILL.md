@@ -111,3 +111,19 @@ parallel thing that faults.
 Read `nifskope-ww-crash-diagnose`. In particular: arm the error mode so a
 headless fault never puts a dialog on bungo's desktop, and take the diagnostic
 relink-with-symbols BEFORE the second hypothesis, not after the fourth.
+
+## Parallel NifModel parses can be SLOWER than one core (Wave 317, 2026-12-21)
+
+Three per-chunk fan-outs whose jobs each `NifModel::loadFromFile` a whole .BTO (texture arrays pass 1 / pass 4,
+`lodgenMergeChunkShapes`) were written by the book here -- per-index slots, fold in path order, bytes equal at
+every worker count -- and measured at TWICE the serial wall for FIFTEEN times the CPU (region -32,0,-1,31,
+85 chunks: pass 1 21.6 s / 18.8 cpu serial, 42.1 / 301 on every core, 41.0 / 288 at 8 workers with a
+`NifItemThreadCache` per job). The thread cache (the item-pool mutex fix) changed nothing, so the lock is
+elsewhere -- heap allocation is the suspect. The flat preload (Wave 315) gets away with it because its models
+come out of BA2s (decompression dominates).
+
+Before fanning out any loop whose body is a NifModel parse:
+- time ONE job and the serial loop, then the fan-out at 2, 4, 8 workers -- the memlog's `cpu` beside `t` shows
+  contention at once (CPU >> wall x 1 with no wall gain);
+- ship the worker count behind an env override with the measured best as the default
+  (`lodgenNifLoadThreads()`, `WW_LODGEN_NIFLOAD_THREADS`), and write the table into the comment.

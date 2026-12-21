@@ -715,7 +715,7 @@ struct CvRedo
 	float deckHaze = 0.0f;	// Wave 282I: cvDeckL.y (VcApplyAir's closing haze share)
 	float fus[4] = { 0.0f, 0.0f, 0.0f, 0.0f };	// Wave 282I: cvFus (on, buried, closing, deck mean tau)
 	float fusDn[4] = { 0.0f, 0.0f, 0.0f, 0.0f };	// Wave 282I: cvFusDn (L_dn, deck share)
-	float fusDeck[4] = { 0.0f, 0.0f, 0.0f, 1.0f };	// Wave 282I: cvFusDeck (deckC; w < 0 = red noan)
+	float fusDeck[4] = { 0.0f, 0.0f, 0.0f, 1.0f };	// Wave 282I: cvFusDeck (deckC; w < 0 = red noan; |w| 2 = Wave 317 sun steps)
 	float deckAbs[3] = { 0.0f, 0.0f, 0.0f }, hzAbs[3] = { 0.0f, 0.0f, 0.0f };	// Wave 282I: Fusion's DeckColour, Horizon (log)
 	float hazeAbs = 0.0f;	// Wave 282I: cvDeckL.z (Fusion's absolute horizon luminance for the closing haze; 0 = ap's)
 	float glow[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// cvGlow: rgb the engine sun's chroma (luminance 1), w Fusion's keepEngineTint; 0 = off
@@ -1704,7 +1704,7 @@ void deckClosing( const WwAtmoFrame & f, const float keyW[3], float keyK, float 
  * at the base of the deck's mean column (Fusion: ring texel 261; ours: wwCloudDeckThrough's tauMean, the same 16-column
  * mean). Units: deckC = the light under the deck as 282H builds it (keyH tKey + amb tSky) in the upper sky's chroma;
  * L_dn = Fusion's ground bounce, 0.15 / pi x (pi L_sky + E mu0) under the deck x ambientBelow 0.7 (VanillaSkyLightOf).
- * Fusion's main-layer type (LayerType.w, the side light's off switch) is taken as the closing share.
+ * Fusion's main-layer closure (LayerType.w, the side light's off switch) is smoothstep(0.70, 1, cover) (Wave 317).
  * Reds: oursrc (the 282H march), nobury, nodeckms, noground, noan. Measured: notes/autorun1219/oracle/cloud_oracle.cpp. */
 void fusionSource( const WwAtmoFrame & f, const float keyW[3], float keyK, float cover, CvRedo & d )
 {
@@ -1723,7 +1723,9 @@ void fusionSource( const WwAtmoFrame & f, const float keyW[3], float keyK, float
 		und[c] = d.deckAp[3] > 0.5f ? keyH * d.deckAp[1] + d.amb[c] * d.deckAp[2] : keyH + d.amb[c];
 		d.fusDn[c] = red( "noground" ) ? 0.0f : 0.7f * 0.15f * und[c];
 	}
-	d.fusDn[3] = d.deckHz[3];
+	// the side light's off switch: Fusion's LayerType.w = the main layer's closure, smoothstep(0.70, 1, cover)
+	// (VolumetricCloudsModel.h kDeckClose; it is NOT VcDeckClosing's 0.70..0.95). Red closeshare: the closing share (282I).
+	d.fusDn[3] = red( "closeshare" ) ? d.deckHz[3] : sstep( 0.70f, 1.0f, cover );
 	// deckC: grey at the light under the deck (default). Fusion's is DeckColour, the upper sky with every live cloud
 	// layer's colour blended over it at 0.75 (VolumetricClouds.h; lookdevstage wwLookdevDeckColour), absolute
 	// (colour^2.2 x sky scale): the Overcast's layers are steel blue (PNAM day 99,129,160), the Radstorm's green.
@@ -1740,7 +1742,9 @@ void fusionSource( const WwAtmoFrame & f, const float keyW[3], float keyK, float
 	}
 	// VcApplyAir's haze colour is Horizon (absolute); opt-in hazeabs: its luminance in place of the in-scatter's
 	d.hazeAbs = red( "hazeabs" ) ? lum( d.hzAbs ) : 0.0f;
-	d.fusDeck[3] = red( "noan" ) ? -1.0f : 1.0f;
+	// w's sign is red noan; its size picks the sun march: 2 = Wave 317's Fusion steps (VcLightDepths: 30 m doubling, the
+	// cone, reach 0.03 (2^n - 1) km), 1 = the 282I quadratic taps over cvLightKm (red fuslight)
+	d.fusDeck[3] = ( red( "noan" ) ? -1.0f : 1.0f ) * ( red( "fuslight" ) ? 1.0f : 2.0f );
 	d.deckHaze = ( d.fus[0] > 0.5f && !red( "nohaze" ) ) ? d.deckHz[3] : 0.0f;	// VcApplyAir's ta under the closing deck
 }
 
@@ -2039,7 +2043,7 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 			"cloudvol: native bands low %.2f..%.2f km d %.2f cov %.3f | mid %.2f..%.2f km d %.2f cov %.3f | sheet %.3f"
 			" | cal low @.25 %.3f @.5 %.3f @.95 %.3f @1 %.3f | deckAp on %.0f cover %.3f tKey %.3f tSky %.3f | amb %.3g,%.3g,%.3g keyK %.3g"
 			" | deck closing %.2f hz %.2f,%.2f,%.2f under %.3g | low tint %.2f,%.2f,%.2f"
-			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g under %.3g | glow %.2f key %.2f,%.2f,%.2f keep %.2f gain %.3g\n",
+			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g deckLum %.3g | glow %.2f key %.2f,%.2f,%.2f keep %.2f gain %.3g\n",
 			double( d.b.baseKm[0] ), double( d.b.topKm[0] ), double( d.b.density[0] ), double( d.b.coverage[0] ),
 			double( d.b.baseKm[1] ), double( d.b.topKm[1] ), double( d.b.density[1] ), double( d.b.coverage[1] ),
 			double( d.b.sheet ), double( V::calAt( cal, 0.25f ) ), double( V::calAt( cal, 0.5f ) ),
@@ -2890,7 +2894,7 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 	const double mb = ( 128.0 * 128 * 128 * 8 / 7 + 32.0 * 32 * 32 * 8 / 7 + ( 2.0 * hw * hh + double( mw ) * mh ) * 12.0 ) / 1048576.0;
 	QString reds;
 	for ( const char * w : { "noreproj", "nooctaves", "nocal", "everypixel", "noms", "nodepth", "notint", "notop", "wind0",
-			  "display", "firstpaint", "lookdevback", "tintname" } )
+			  "display", "firstpaint", "lookdevback", "tintname", "fuslight", "closeshare" } )
 		if ( red( w ) )
 			reds += QStringLiteral( ",RED=%1" ).arg( QLatin1StringView( w ) );
 	if ( b.variety ) {	// lane CLOUD5: the echo a row's notes need to prove the twins drew (absent when Off)

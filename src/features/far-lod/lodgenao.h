@@ -12,6 +12,7 @@ BSD License - see nifskope.h
 // one law for the stock `.BTO` colour B and the native library's selfAO byte.
 
 #include "data/niftypes.h"
+#include "lodgenparallel.h"   // lodgenBakeSpeedRed
 
 #include <algorithm>
 #include <array>
@@ -294,6 +295,15 @@ struct LodgenAoScene
 			const float cell = span / BINS;
 			const float fx = ( o[0] - ox ) / cell, fy = ( o[1] - oy ) / cell;
 			if ( fx >= 0.0f && fy >= 0.0f && fx < float( BINS ) && fy < float( BINS ) ) {
+				/* Wave 317 bake speed: skip a triangle the walk already tested in the last bin it read. A bin
+				 * list is ascending (addTriangle appends t in order), a triangle's bins are the rectangle of its
+				 * XY box, and the walk is monotone in x and y, so the bins of one triangle that a ray meets are
+				 * one run: a triangle in this bin and in any earlier bin read is in the LAST bin read too. The
+				 * retest would compute the same hitT against the same ray -- a hit already returned (any-hit)
+				 * or stands in best (nearest; an equal hitT never replaces it) -- so no answer can move.
+				 * Red WW_LODGEN_BAKESPEED_RED=1 tests every listed triangle as before. */
+				static const bool dedupe = !lodgenBakeSpeedRed();
+				const std::vector<int> * lastRead = nullptr;
 				int bx = int( fx ), by = int( fy );
 				const int sx = d[0] >= 0.0f ? 1 : -1, sy = d[1] >= 0.0f ? 1 : -1;
 				const float adx = std::fabs( d[0] ), ady = std::fabs( d[1] );
@@ -310,7 +320,17 @@ struct LodgenAoScene
 					const int b = by * BINS + bx;
 					const float zlo = qMin( zIn, zOut ) - 0.01f, zhi = qMax( zIn, zOut ) + 0.01f;
 					if ( zhi >= binZ[size_t( 2 * b )] && zlo <= binZ[size_t( 2 * b + 1 )] ) {
-						for ( int ti : bins[size_t( b )] ) {
+						const std::vector<int> & list = bins[size_t( b )];
+						const int * prev = lastRead && dedupe ? lastRead->data() : nullptr;
+						const int * prevEnd = prev ? prev + lastRead->size() : nullptr;
+						lastRead = &list;
+						for ( int ti : list ) {
+							if ( prev ) {
+								while ( prev < prevEnd && *prev < ti )
+									prev++;
+								if ( prev < prevEnd && *prev == ti )
+									continue;
+							}
 							const float * p = tri.data() + size_t( ti ) * 9;
 							const Vector3 v0( p[0], p[1], p[2] ), v1( p[3], p[4], p[5] ), v2( p[6], p[7], p[8] );
 							const Vector3 e1 = v1 - v0, e2 = v2 - v0;

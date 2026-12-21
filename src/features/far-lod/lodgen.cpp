@@ -30,6 +30,21 @@ BSD License - see nifskope.h
 #include "lodgenlayout.h"
 #include "lodtfile.h"	// LodtStaticTops, the sky plane's static occluders
 #include "data/nifitemcache.h"	// the statics gather's model loads on workers
+/* Wave 317: the worker count for the chunk read-backs (texture arrays pass 1 and pass 4, the merge), whose jobs each
+ * parse a whole .BTO with NifModel. MEASURED, region -32,0,-1,31, 85 chunks, wall / CPU seconds:
+ *                      serial          every core      8 workers + NifItemThreadCache
+ *   arrays pass 1    21.6 / 18.8      42.1 / 301      41.0 / 288
+ *   arrays pass 4    19.8 / 19.7      44.1 / 312      43.5 / 312
+ *   merge            23.8 / 21.2      46.8 / 338      44.6 / 317
+ * Twice the wall for fifteen times the CPU: the loads contend (not on the item pool -- the thread cache changed
+ * nothing; the many small allocations of a NifModel parse are the likely lock). So the default is ONE worker, the
+ * serial loop byte for byte; WW_LODGEN_NIFLOAD_THREADS=N sweeps it. Output is identical at every N (idS/idP/idQ:
+ * 272 of 273 files equal, the 273rd the alias-row order fixed above). */
+static int lodgenNifLoadThreads()
+{
+	static const int n = qBound( 1, qEnvironmentVariableIntValue( "WW_LODGEN_NIFLOAD_THREADS" ), 64 );
+	return n;
+}
 #include "io/material.h"
 #include "features/far-lod/lodmfile.h"
 #include "features/far-lod/lodvfile.h"
@@ -7330,11 +7345,18 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	const bool reuseFirstRun = !writeAssignments && !firstRunSources.isEmpty();
 	if ( reuseFirstRun )
 		sources = firstRunSources;
-	for ( const QString & path : ( reuseFirstRun ? QStringList() : btoPaths ) ) {
+	/* Wave 317: the chunks are READ one job each (the NIF load is the cost), each job keeping its shapes in
+	 * block order; the fold below then runs serially in path order, so `sources` and covRefConflicts come out
+	 * exactly as the one-loop scan made them. WW_LODGEN_BAKESPEED_RED=1 reads serially as before. */
+	struct SeenShape { QString key; ShapeSrc s; };
+	const QStringList scanPaths = reuseFirstRun ? QStringList() : btoPaths;
+	std::vector<QVector<SeenShape>> seenOf( scanPaths.size() );
+	lodgenParallelFor( int( scanPaths.size() ), [&]( int pathIndex ) {
+		NifItemThreadCache ownItems;	// the item pool's one mutex otherwise serialises every load (see below)
 		NifModel nif;
-		if ( !nif.loadFromFile( path ) )
-			continue;
-		const QHash<int, QString> mats = materialsOf( path );
+		if ( !nif.loadFromFile( scanPaths[pathIndex] ) )
+			return;
+		const QHash<int, QString> mats = materialsOf( scanPaths[pathIndex] );
 		for ( int b = 0; b < nif.getBlockCount(); b++ ) {
 			QModelIndex iShape = nif.getBlockIndex( b );
 			if ( !nif.isNiBlock( iShape, "BSSubIndexTriShape" ) && !nif.isNiBlock( iShape, "BSTriShape" ) )
@@ -7343,7 +7365,13 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			if ( !shapeTextures( nif, iShape, s ) )
 				continue;
 			s.material = mats.value( b );
-			ShapeSrc & keep = sources[sourceKey( s )];
+			seenOf[pathIndex].append( SeenShape{ sourceKey( s ), s } );
+		}
+	}, lodgenBakeSpeedRed() ? 1 : lodgenNifLoadThreads() );
+	for ( const QVector<SeenShape> & seen : seenOf ) {
+		for ( const SeenShape & seenShape : seen ) {
+			const ShapeSrc & s = seenShape.s;
+			ShapeSrc & keep = sources[seenShape.key];
 			const bool at = keep.alphaTested || s.alphaTested;
 			const int ref = keep.alphaRef >= 0 ? keep.alphaRef : s.alphaRef;
 			if ( keep.alphaRef >= 0 && s.alphaRef >= 0 && keep.alphaRef != s.alphaRef )
@@ -7391,6 +7419,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	for ( auto it = extraSources.constBegin(); it != extraSources.constEnd(); ++it )
 		order.append( qMakePair( it.key(), it.value() ) );
 
+	lodgenMemNote( QStringLiteral( "arrays pass 1 read %1 chunk(s)" ).arg( btoPaths.size() ) );	// Wave 317: the stage split
 	// pass 2: resolve a source .lodm, load, class by family and the colour's size, one layer per source in key order
 	/* `emissiveFrom` is what the layer's emissive was taken FROM, for the
 	 * sidecar: a source .lodm's emissive texture where one was named, the
@@ -7675,6 +7704,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	if ( classes.isEmpty() )
 		return fail( QStringLiteral( "none of the referenced textures could be read" ) );
 
+	lodgenMemNote( QStringLiteral( "arrays pass 2 sources loaded" ) );
 	// pass 3: the arrays, a .lodm per set, and the sidecar
 	QHash<QString, QPair<QString, int>> layerOf;     // key -> (set .lodm game path, layer)
 	QFile side( arrayFileBase + QStringLiteral( ".txt" ) );
@@ -7799,15 +7829,21 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			// the other spellings of a merged layer resolve to it, and each gets its own sidecar line:
 			// the runtime joins a .lodo material by its source name, so a spelling without a line
 			// is drawn flat grey (12-05: ElmTrunksLOD, CommonwealthRockSlab01/02LOD_d)
-			for ( auto a = cls.alias.constBegin(); a != cls.alias.constEnd(); ++a ) {
-				const int u = unifiedOf[f][a.value()];
-				layerOf.insert( a.key(), qMakePair( lodmGame, u ) );
-				const Layer & T = cls.layers[a.value()];
+			/* Wave 317: in key order. Walking the QHash wrote these rows in Qt 6's per-process seeded order, so two
+			 * runs of one exe on one input wrote the sidecar with its alias rows shuffled (region -32,0,-1,31: rows
+			 * 36-39 of 202 swapped, every other byte of the 273-file tree equal) and no tree-identity gate could pass. */
+			QStringList aliasKeys = cls.alias.keys();
+			std::sort( aliasKeys.begin(), aliasKeys.end() );
+			for ( const QString & ak : aliasKeys ) {
+				const int av = cls.alias.value( ak );
+				const int u = unifiedOf[f][av];
+				layerOf.insert( ak, qMakePair( lodmGame, u ) );
+				const Layer & T = cls.layers[av];
 				ss << ( cls.pbr ? "pbr" : "legacy" ) << ' ' << sizeKey << ' ' << u << ' ' << lodmGame << ' '
 				   << T.color << ' ' << ( T.normal.isEmpty() ? QStringLiteral( "-" ) : T.normal ) << ' '
 				   << ( T.mask.isEmpty() ? QStringLiteral( "-" ) : T.mask ) << ' '
 				   << ( T.emissiveFrom.isEmpty() ? QStringLiteral( "-" ) : T.emissiveFrom ) << ' '
-				   << a.key() << ' ' << T.emissiveScale << ' ' << a.value() << '\n';
+				   << ak << ' ' << T.emissiveScale << ' ' << av << '\n';
 				aliasRows++;
 			}
 		}
@@ -7821,13 +7857,21 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 	}
 	side.close();
 
+	lodgenMemNote( QStringLiteral( "arrays pass 3 arrays written" ) );
 	// pass 4: the layer into UV2.y of every vertex, and a line per shape in the chunk's manifest
 	int shapesWithLayer = 0, shapesWithoutUv2 = 0;
 	// the rerun with library materials leaves the chunks alone: the first run already wrote them
-	for ( const QString & path : ( writeAssignments ? btoPaths : QStringList() ) ) {
+	/* Wave 317: one job per chunk (its .BTO and its manifest; layerOf is only read), counts summed and the
+	 * first failure reported in path order afterwards. WW_LODGEN_BAKESPEED_RED=1 = the serial loop. */
+	const QStringList assignPaths = writeAssignments ? btoPaths : QStringList();
+	std::vector<int> withLayerOf( assignPaths.size(), 0 ), withoutUv2Of( assignPaths.size(), 0 );
+	std::vector<QString> assignFailOf( assignPaths.size() );
+	lodgenParallelFor( int( assignPaths.size() ), [&]( int pathIndex ) {
+		const QString & path = assignPaths[pathIndex];
+		NifItemThreadCache ownItems;
 		NifModel nif;
 		if ( !nif.loadFromFile( path ) )
-			continue;
+			return;
 		const QHash<int, QString> mats = materialsOf( path );
 		QStringList lines;
 		bool changed = false;
@@ -7847,7 +7891,7 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 			if ( !iVerts.isValid() || numVerts <= 0 )
 				continue;
 			if ( !nif.getIndex( nif.index( 0, 0, iVerts ), "UV 2" ).isValid() ) {
-				shapesWithoutUv2++;		// a profile without the extra channels: the manifest still says
+				withoutUv2Of[pathIndex]++;		// a profile without the extra channels: the manifest still says
 			} else {
 				nif.setState( BaseModel::Processing );
 				for ( int v = 0; v < numVerts; v++ ) {
@@ -7859,10 +7903,12 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 				changed = true;
 			}
 			lines.append( QString( "A %1 %2 %3" ).arg( b ).arg( lit.value().second ).arg( lit.value().first ) );
-			shapesWithLayer++;
+			withLayerOf[pathIndex]++;
 		}
-		if ( changed && !nif.saveToFile( path ) )
-			return fail( QString( "could not rewrite %1" ).arg( path ) );
+		if ( changed && !nif.saveToFile( path ) ) {
+			assignFailOf[pathIndex] = QString( "could not rewrite %1" ).arg( path );
+			return;
+		}
 		QFile mf( path + QStringLiteral( ".manifest.txt" ) );
 		if ( !lines.isEmpty() && mf.exists() && mf.open( QIODevice::ReadWrite | QIODevice::Text ) ) {
 			// a whole line after the last one, whether or not the file ended with a newline
@@ -7871,7 +7917,14 @@ bool lodgenBuildTextureArrays( const QStringList & btoPaths, const QString & dat
 				mf.write( "\n" );
 			mf.write( ( lines.join( QChar( '\n' ) ) + QChar( '\n' ) ).toUtf8() );
 		}
+	}, lodgenBakeSpeedRed() ? 1 : lodgenNifLoadThreads() );
+	for ( size_t i = 0; i < assignFailOf.size(); i++ ) {
+		if ( !assignFailOf[i].isEmpty() )
+			return fail( assignFailOf[i] );
+		shapesWithLayer += withLayerOf[i];
+		shapesWithoutUv2 += withoutUv2Of[i];
 	}
+	lodgenMemNote( QStringLiteral( "arrays pass 4 layers assigned (%1 shape(s))" ).arg( shapesWithLayer ) );
 	if ( report )
 		*report = QString( "%1 textures in %2 arrays (%3 legacy + %4 pbr size classes, %5 layers from a .lodm, %6 sources own-emit with a lit colour); %7 shapes carry a layer, %8 without UV2, %9 textures unreadable" )
 			.arg( textures ).arg( arrays ).arg( legacyClasses ).arg( pbrClasses ).arg( lodmLayers )
@@ -11508,11 +11561,14 @@ public:
 	//! resume: the per-record texel counts the tiles add to, saved with a pyramid checkpoint
 	std::vector<qint64> & flatTexelCounts() const { return flatRecTexels; }
 
+	//! the cells gather() reads beyond its rectangle, each way (lodgenRoadSetKey names the cells read)
+	static constexpr int kGatherMargin = 2;
+
 	void gather( const EsmWorld & world, const QString & dataRoot,
 		int cx0, int cy0, int cx1, int cy1, bool includeRaised = true,
 		bool includeSidewalks = true )
 	{
-		const int margin = 2;
+		const int margin = kGatherMargin;
 		raised = includeRaised;
 		sidewalks = includeSidewalks;
 		flatCands.clear();
@@ -18735,6 +18791,22 @@ template <typename S> void lodgenDecalLocalise( S & sh, const Vector3 & pos, con
 static QString lodgenRoadSetKey( const EsmWorld & world, const QString & dataRoot,
 	int cx0, int cy0, int cx1, int cy1, const LodgenCoverOptions & cov )
 {
+	/* Wave 317: the rectangle in the key is the cells gather() can READ -- its own grown by kGatherMargin,
+	 * cut to the worldspace's cell bounds. EsmWorld::refrs() of a cell outside cellBounds() is empty (both
+	 * come from cellIndex) and the walk's order over the cells it does read is the same, so two rectangles
+	 * that cut to the same cells gather the same set. The pyramid's rectangle is tile-aligned (west -128,
+	 * north 127 on the Commonwealth) where the decals' is the world's (-96..95), so the handoff never matched
+	 * and the pyramid gathered the decals' set again: 50.7 s wall, 220 s CPU on the full bake (prof1,
+	 * 2026-12-20: 784391 flat recs, 67764 road shapes, 107700 flat shapes both times). */
+	if ( !lodgenBakeSpeedRed() ) {
+		int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+		world.cellBounds( bx0, by0, bx1, by1 );
+		const int m = LodgenRoadSet::kGatherMargin;
+		cx0 = qMax( cx0 - m, bx0 );
+		cy0 = qMax( cy0 - m, by0 );
+		cx1 = qMin( cx1 + m, bx1 );
+		cy1 = qMin( cy1 + m, by1 );
+	}
 	return QStringLiteral( "%1|%2|%3 %4 %5 %6|%7%8%9|" ).arg( quintptr( &world ) ).arg( dataRoot )
 		.arg( cx0 ).arg( cy0 ).arg( cx1 ).arg( cy1 )
 		.arg( int( cov.roadRaised ) ).arg( int( cov.roadSidewalks ) ).arg( int( cov.flatObjects ) ) + cov.flatObjectsFile;
@@ -20862,10 +20934,20 @@ bool lodgenMergeChunkShapes( const QStringList & btoPaths, QString * report, QSt
 		int numVerts = 0, numTris = 0;
 	};
 	int chunks = 0, before = 0, after = 0;
-	for ( const QString & path : btoPaths ) {
+	/* Wave 317: one job per chunk. Every chunk is its own file pair (the .BTO and its manifest) and nothing
+	 * below reads another chunk, so the jobs write disjoint outputs; the counts are summed and the first
+	 * failure reported in path order afterwards. Measured on the full Commonwealth bake before this:
+	 * stage merge 73.2 s wall for 70.9 s of CPU over 485 chunks -- one core. WW_LODGEN_BAKESPEED_RED=1 is
+	 * the serial loop, ascending, as before. */
+	const int nPaths = int( btoPaths.size() );
+	std::vector<int> chunksOf( nPaths, 0 ), beforeOf( nPaths, 0 ), afterOf( nPaths, 0 );
+	std::vector<QString> failOf( nPaths );
+	lodgenParallelFor( nPaths, [&]( int pathIndex ) {
+		const QString & path = btoPaths[pathIndex];
+		NifItemThreadCache ownItems;
 		NifModel nif;
 		if ( !nif.loadFromFile( path ) )
-			continue;
+			return;
 		// the manifest: A and M lines by block, everything else kept as it is
 		const QString manPath = path + QStringLiteral( ".manifest.txt" );
 		QStringList keep;
@@ -20947,9 +21029,9 @@ bool lodgenMergeChunkShapes( const QStringList & btoPaths, QString * report, QSt
 			recs.append( r );
 		}
 		if ( recs.isEmpty() )
-			continue;
-		chunks++;
-		before += recs.size();
+			return;
+		chunksOf[pathIndex] = 1;
+		beforeOf[pathIndex] = int( recs.size() );
 
 		// Full precision is asked of the SHAPE, never of the chunk: one object chunk carries one descriptor
 		// today, but the group key carries the descriptor exactly because that may stop being true, and
@@ -21174,8 +21256,10 @@ bool lodgenMergeChunkShapes( const QStringList & btoPaths, QString * report, QSt
 				for ( int i = 0; i < links.size(); i++ )
 					nif.setLink( nif.getIndex( iKids, i ), links[i] );
 			}
-			if ( !nif.saveToFile( path ) )
-				return fail( QString( "could not rewrite %1" ).arg( path ) );
+			if ( !nif.saveToFile( path ) ) {
+				failOf[pathIndex] = QString( "could not rewrite %1" ).arg( path );
+				return;
+			}
 		}
 		// the manifest's A and M lines for the surviving blocks
 		if ( haveManifest ) {
@@ -21193,7 +21277,14 @@ bool lodgenMergeChunkShapes( const QStringList & btoPaths, QString * report, QSt
 			if ( mf.open( QIODevice::WriteOnly | QIODevice::Text ) )
 				mf.write( ( lines.join( QChar( '\n' ) ) + QChar( '\n' ) ).toUtf8() );
 		}
-		after += recs.size() - gone.size();
+		afterOf[pathIndex] = int( recs.size() - gone.size() );
+	}, lodgenBakeSpeedRed() ? 1 : lodgenNifLoadThreads() );
+	for ( int i = 0; i < nPaths; i++ ) {
+		if ( !failOf[i].isEmpty() )
+			return fail( failOf[i] );
+		chunks += chunksOf[i];
+		before += beforeOf[i];
+		after += afterOf[i];
 	}
 	if ( report )
 		*report = QString( "%1 shapes -> %2 across %3 chunks" ).arg( before ).arg( after ).arg( chunks );

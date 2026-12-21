@@ -7370,6 +7370,10 @@ void GLView::wwApplyCameraPinNow()
 		// WW_RENDER_PITCH tilts a pinned side view up by that many degrees (the sky shots)
 		if ( wwEnvIsSet( "WW_RENDER_PITCH" ) )
 			Rot[0] -= wwEnvStr( "WW_RENDER_PITCH" ).toFloat();
+		// WW_RENDER_YAW turns it about the vertical by that many degrees (aim a pinned shot at a landmark, e.g. the
+		// Boston skyline from the Concord overlook); added to the heading the view itself carries
+		if ( wwEnvIsSet( "WW_RENDER_YAW" ) )
+			Rot[2] += wwEnvStr( "WW_RENDER_YAW" ).toFloat();
 	}
 
 	if ( wwPin.haveCenter )

@@ -2750,10 +2750,10 @@ bool lodgenNativeWrite( QString * report, QString * error )
 	int matOverlayRows = 0, matOverlayMixed = 0, matTestOnlyRows = 0, matOverlayModels = 0, matOverlayNoTex = 0;
 	int matTestAlphaRows = 0, matTestNoTex = 0;   // LODOPTIN1: alpha-tested rows cast by texel / kept solid (no texture)
 	QHash<QString, QSet<QString>> modelSwapKeys;     // plain model key -> its shapes' folded material keys
-	int modelsLoaded = 0, modelsFailed = 0;
+	int modelsLoaded = 0, modelsFailed = 0, modelsEmpty = 0;
 	int basesWritten = 0, basesWithoutMesh = 0;
 	int cardOnlyBases = 0;     //!< CARDLINK1: bases written with a card and no mesh
-	QStringList failedModels;
+	QStringList failedModels, emptyModels;
 
 	bool libraryReused = false;
 	QString libraryWhy;
@@ -2819,6 +2819,7 @@ bool lodgenNativeWrite( QString * report, QString * error )
 		QString path;
 		std::vector<NativeSrcShape> shapes;
 		bool loaded = false;
+		bool authoredEmpty = false;	//!< the NIF read and holds no geometry (vanilla's 262-byte lean-to LODs): nothing to draw, not a failure
 		bool tree = false;
 		float maxDist = 0.0f;
 		bool anyAlpha = false, anyEmit = false;
@@ -2957,11 +2958,14 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			nativeNoteWorker();
 			/* SWAP1: a variant loads its SOURCE file with the substitution applied
 			 * before the material is resolved; only the stack loader knows how. */
+			bool read = false;
 			if ( m.variant )
-				m.loaded = s.loader == lodgenNativeLoadModel
-					&& lodgenNativeLoadModelSwapped( s.user, m.srcPath, m.swap, &m.shapes ) && !m.shapes.empty();
+				read = s.loader == lodgenNativeLoadModel
+					&& lodgenNativeLoadModelSwapped( s.user, m.srcPath, m.swap, &m.shapes );
 			else
-				m.loaded = s.loader( s.user, m.path, &m.shapes ) && !m.shapes.empty();
+				read = s.loader( s.user, m.path, &m.shapes );
+			m.loaded = read && !m.shapes.empty();
+			m.authoredEmpty = read && m.shapes.empty();
 			if ( !m.loaded )
 				return;
 			/* THE OPT-INS (lane LODOPTIN1 / Wave 304): honor authored NIF/BGSM emission by default so
@@ -3215,9 +3219,15 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			const ModelJob & j = *jobOf.value( &mit.value() );
 			const Model & m = *j.m;
 			if ( !m.loaded ) {
-				modelsFailed++;
-				if ( failedModels.size() < 8 )
-					failedModels << m.path;
+				if ( m.authoredEmpty ) {
+					modelsEmpty++;
+					if ( emptyModels.size() < 8 )
+						emptyModels << m.path;
+				} else {
+					modelsFailed++;
+					if ( failedModels.size() < 8 )
+						failedModels << m.path;
+				}
 				continue;
 			}
 			modelsLoaded++;
@@ -6975,6 +6985,9 @@ bool lodgenNativeWrite( QString * report, QString * error )
 			.arg( meshStats.size() ).arg( opened ).arg( acmrWorse );
 		if ( !failedModels.isEmpty() )
 			line += QStringLiteral( "; failed models: " ) + failedModels.join( QStringLiteral( ", " ) );
+		if ( modelsEmpty )
+			line += QStringLiteral( "; %1 model(s) authored empty (the NIF reads and holds no geometry, as the game ships it; "
+				"drawn as nothing, as in game): " ).arg( modelsEmpty ) + emptyModels.join( QStringLiteral( ", " ) );
 
 		/* The v3 rows go on their OWN lines rather than into the sentence above:
 		 * the census line is already at the edge of readable, and a reader

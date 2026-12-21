@@ -386,15 +386,19 @@ float fusMultiScatter(float tauS, float tauA, float m, float dz, float g, float 
 // 0.2 x 0.4, 0.7 x 0.6, 1.5 x 1.0 (x: along the key, z: straight up; w: the length each stands for)
 static const float4 kFusAmb[7] = { float4(0.0f, 0.0f, 0.15f, 0.3f), float4(0.0f, 0.0f, 0.6f, 0.6f), float4(0.0f, 0.0f, -0.08f, 0.16f),
     float4(0.0f, 0.0f, -0.24f, 0.24f), float4(-0.2f, 0.0f, 0.0f, 0.4f), float4(-0.7f, 0.0f, 0.0f, 0.6f), float4(-1.5f, 0.0f, 0.0f, 1.0f) };
+// Wave 317: VcLightDepths' sun-step cone (kVcCone): the first on the sun line, the rest fixed directions of length <= 1
+static const float3 kFusCone[8] = { float3(0.0f, 0.0f, 0.0f), float3(0.62f, -0.31f, 0.18f), float3(-0.45f, 0.58f, -0.27f),
+    float3(0.12f, 0.71f, 0.40f), float3(-0.70f, -0.22f, 0.35f), float3(0.30f, -0.55f, -0.60f), float3(0.55f, 0.40f, -0.50f),
+    float3(-0.25f, -0.70f, -0.45f) };
 // Fusion's VcSource on our depths: tauS = our taps (+ the rest of the band's column past their reach, VcRestTau's role),
 // tauN = the taps' first 90 m, tauUp / tauDn / tauA = kAmb; tauRun = the view ray's depth before this sample.
 // key = Fusion's E (the sun at the sample; B = 1: our key carries no overcast boost), cvAmb = Lup, cvFusDn = L_dn,
 // cvFusDeck = deckC (our light under the deck, as 282H's cvDeckL). Sub-reds: nobury (cvFus.y 0), nodeckms (cvFus.z 0),
 // noground (cvFusDn 0), noan (an 1).
-float3 cvFusSource(float3 p, float3 up, float3 d, float cosT, float mu0, float hf, float3 key, float tauL, float tauN, float dLast, float tauRun)
+float3 cvFusSource(float3 p, float3 up, float3 d, float cosT, float mu0, float hf, float3 key, float tauL, float tauN, float dLast, float tauRun, float reachKm)
 {
     float topZ = (p.z < cvBands.topKm.x) ? cvBands.topKm.x : cvBands.topKm.y;
-    float restKm = max((topZ - p.z) / max(mu0, 0.02f) - cvLightKm, 0.0f);
+    float restKm = max((topZ - p.z) / max(mu0, 0.02f) - reachKm, 0.0f);	// Wave 317: past the march's own reach
     float tauS = tauL + max(smoothstep(0.06f, 0.25f, mu0), cvFus.z) * (dLast * 40.0f) * restKm;
     float tauUp = 0.0f;
     float tauDn = 0.0f;
@@ -762,6 +766,36 @@ void frag_main()
             float tauL = 0.0f;
             float tauN = 0.0f;	// Wave 282I: Fusion's near occlusion depth, the taps' first 90 m toward the key
             float dLast = 0.0f;	// Wave 282I: the farthest tap's density (the rest of the column past the reach)
+            // Wave 317: Fusion's sun march (VcLightDepths): steps from 30 m, each twice the last, spread in a widening cone
+            // (kVcCone x kVcConeSpread 0.35 x the step), max(cvTaps, 4) of them (Fusion clamps iLightSteps to 4-8), so the
+            // reach is 0.03 (2^n - 1) km and the rest of the column starts there. |cvFusDeck.w| < 1.5 = the old quadratic
+            // taps over cvLightKm, verbatim (WW_CLOUDVOL_RED=fuslight).
+            bool fusSteps = (cvFus.x > 0.5f) && (abs(cvFusDeck.w) > 1.5f);
+            float reachKm = cvLightKm;
+            if (fusSteps)
+            {
+                int nL = max(cvTaps, 4);
+                float tF = 0.0f;
+                float dsF = 0.03f;
+                for (int kF = 0; kF < nL; kF++)
+                {
+                    float3 off = (cvKeyW * (tF + 0.5f * dsF)) + (kFusCone[min(kF, 7)] * (0.35f * dsF));
+                    float3 plF = p + off;
+                    plF.z = p.z + dot(up, off);
+                    float dlF = cvDens(plF);
+                    tauL += ((dlF * 40.0f) * dsF);
+                    if (kF < 2)
+                    {
+                        tauN = tauL;
+                    }
+                    dLast = dlF;
+                    tF += dsF;
+                    dsF *= 2.0f;
+                }
+                reachKm = tF;
+            }
+            else
+            {
             for (int k_1 = 0; k_1 < cvTaps; k_1++)
             {
                 float a = float(k_1) / float(cvTaps);
@@ -775,6 +809,7 @@ void frag_main()
                 tauL += ((dl * 40.0f) * dk);
                 tauN += (((dl * 40.0f) * dk) * clamp((0.09f - ((a * a) * cvLightKm)) / max(dk, 1e-6f), 0.0f, 1.0f));
                 dLast = dl;
+            }
             }
             float hf = clamp((p.z - lo) / max(hi - lo, 0.001000000047497451305389404296875f), 0.0f, 1.0f);
             float mu0 = dot(up, cvKeyW);
@@ -944,7 +979,7 @@ void frag_main()
             if (cvFus.x > 0.5f)
             {
                 // Wave 282I: Fusion's VcSource (cvFusSource); the band tint and albedo as before, no water path (Fusion has none)
-                S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * cvFusSource(p, up, d, cosT, mu0, hf, key, tauL, tauN, dLast, tauRun);
+                S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * cvFusSource(p, up, d, cosT, mu0, hf, key, tauL, tauN, dLast, tauRun, reachKm);
             }
             else
             {
