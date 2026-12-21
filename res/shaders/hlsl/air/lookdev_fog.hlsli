@@ -162,6 +162,8 @@ Texture2D<float4> volTile : register(t27, space0); SamplerState _volTile_sampler
  * farthest opaque surface is a hill behind it or nothing, so the clamp cut the sea's air to the hill's (light flat-topped
  * blocks where far hills meet the sea). Red WW_ENDLESS_SEA_RED=air: clamped as before. */
 static bool wwAirFree = false;
+/* Wave 317m (Concord overlook, Clear h14, eye 29552 u over the sea: a 2-4 px cyan line at the sea's rim, 186/214/237 between a 207/222/237 sky and the sea; at eye 9000 none). The air volume's tail (past its last slice) carries that slice's sky-lit J over the tens of km to a rim lifted to eye height, and it outweighed the aerial perspective there. The sea hands the distance past the volume to the aerial perspective alone, as the sky band above it does. Way back: WW_ENDLESS_SEA_RED=air. */
+static bool wwAirSea = false;
 
 /* FARWATER1 round 2: the endless sea is curved (endlesssea.cpp: z = sea - r^2 / 2R) while the air's height frame is flat;
  * its far rows sat up to ~19700 u under the frame's ground and took a wrong, deep blue air. The point as the flat frame
@@ -625,7 +627,7 @@ float4 wwVolAirAtUv( float3 posView, float2 uv )	// lane VOLPART1: uv = the colu
 	float3 J;
 	float far;
 	bool tail = farGrid ? wwVolAirFarHead( d, uv, posView, v, J, far ) : wwVolAirNearHead( d, uv, v, J, far );
-	if ( !tail )
+	if ( !tail || wwAirSea )	// Wave 317m: the sea's distance past the volume is the aerial perspective's alone
 		return v;
 	float z1 = dot( fogView.xyz, posView ) + fogView.w;
 	float zc = fogView.w;

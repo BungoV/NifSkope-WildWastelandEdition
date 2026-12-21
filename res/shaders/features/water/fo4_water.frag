@@ -642,6 +642,7 @@ void main()
 	lin = max( lin, vec3( 0.0 ) );
 	vec3 pAir = posView;	// FARWATER1 round 2: the air as the far land at the same distance gets it (waterAir)
 	wwAirFree = ( waterAir & 1 ) != 0;
+	wwAirSea = wwAirFree;	// Wave 317m: no air-volume tail on the sea (lookdev_fog)
 	if ( ( waterAir & 2 ) != 0 )
 		pAir = wwAirFlatPos( posView );
 	if ( fogOn || wwApOn() )	// lane SKYA: the sky's aerial perspective with the fog off too

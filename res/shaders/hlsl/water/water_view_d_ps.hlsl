@@ -463,6 +463,7 @@ struct SPIRV_Cross_Output
 };
 
 static bool wwAirFree;
+static bool wwAirSea;
 static float cellDirVis;
 static float cellBackK;
 static float cellAirDif;
@@ -5870,7 +5871,8 @@ float4 wwVolAirAtUv(float3 posView, float2 uv)
         tailPick = wwVolAirNearHeadRet;
     }
     bool tail = tailPick;
-    if (!tail)
+    // Wave 317m: the sea's distance past the volume is the aerial perspective's alone
+    if (!tail || wwAirSea)
     {
         return v;
     }
@@ -6294,6 +6296,7 @@ float3 tonemap(float3 x)
 void frag_main()
 {
     wwAirFree = false;
+    wwAirSea = false;
     cellDirVis = 1.0f;
     cellBackK = 0.0f;
     cellAirDif = 0.0f;
@@ -7341,6 +7344,7 @@ void frag_main()
     // FARWATER1 round 2: the air as the far land at the same distance gets it (waterAir)
     float3 pAir = posView;
     wwAirFree = (waterAir & 1) != 0;
+    wwAirSea = wwAirFree;
     if ((waterAir & 2) != 0)
     {
         float3 posViewArg25 = posView;
