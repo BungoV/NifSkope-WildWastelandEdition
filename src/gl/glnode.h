@@ -147,6 +147,8 @@ public:
 	virtual bool isHidden() const;
 	//! Drawn see-through (Scene::ghostNodes, with the subtree)
 	bool isGhosted() const;
+	//! Wave 317o: the scene's X-ray reaches this node (on, and the node is not in the cell view's "FarLOD" subtree)
+	bool wwSceneXRay() const;
 	virtual QString textStats() const;
 
 	bool isVisible() const { return !isHidden(); }

@@ -733,7 +733,7 @@ DirectAlphaState resolveShapeAlphaState( const Scene * scene, const Shape * sh, 
 	}
 
 	// X-Ray / Ghosted mode (CONSTANT_ALPHA = 12, ONE_MINUS_CONSTANT_ALPHA = 13)
-	if ( ( scene && scene->xRay ) || sh->isGhosted() ) {
+	if ( ( scene && sh->wwSceneXRay() ) || sh->isGhosted() ) {	// Wave 317o: X-ray never reaches the far field
 		st.blendOn = true;
 		st.srcColor = 12u;
 		st.dstColor = 13u;

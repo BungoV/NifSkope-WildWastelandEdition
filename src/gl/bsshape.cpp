@@ -378,7 +378,7 @@ void BSShape::drawShapes( NodeList * secondPass )
 	 * write) goes in the last queue, which keeps tree order. */
 	if ( secondPass && GpuDriven::mainArmed() ) {
 		int q = GpuDriven::Opaque;
-		if ( isSkinned || surfaceDecal || effectDecal || bsesp || scene->xRay || isGhosted() || !depthWrite || !depthTest
+		if ( isSkinned || surfaceDecal || effectDecal || bsesp || wwSceneXRay() || isGhosted() || !depthWrite || !depthTest
 			|| ( alphaProperty && alphaProperty->hasAlphaBlend() ) || scene->hiddenTris.contains( nodeId ) )
 			q = GpuDriven::Rest;
 		else if ( wwAlphaTested() )
@@ -450,7 +450,7 @@ void BSShape::drawShapes( NodeList * secondPass )
 			glDisable( GL_FRAMEBUFFER_SRGB );
 		/* lane PERF2FIX1: an opaque-only pass skips a sorted shape that wrote nothing there last frame, leaving the
 		 * masks and offset as its draw would (wwCellAoDraw / wwCellSsrDraw close both for it) */
-		const bool cutSkip = !scene->xRay && !isGhosted() && !wwCellDrawProbeOn() && wwOpaqueCutSkips( this );
+		const bool cutSkip = !wwSceneXRay() && !isGhosted() && !wwCellDrawProbeOn() && wwOpaqueCutSkips( this );
 		if ( cutSkip && !wwOpaqueCutChecking() ) {
 			glColorMask( GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE );
 			glDepthMask( GL_FALSE );
@@ -479,7 +479,7 @@ void BSShape::drawShapes( NodeList * secondPass )
 	// without writing depth, so everything shows through everything.
 	// The Block List's per-block see-through disc is the same blend, asked for
 	// one subtree instead of the whole scene (Scene::ghostNodes).
-	bool xRayDraw = ( ( scene->xRay || isGhosted() ) && !scene->selecting );
+	bool xRayDraw = ( ( wwSceneXRay() || isGhosted() ) && !scene->selecting );	// Wave 317o: never the far field
 	if ( xRayDraw ) {
 		glEnable( GL_BLEND );
 		context->fn->glBlendColor( 1.0f, 1.0f, 1.0f, 0.45f );

@@ -540,6 +540,20 @@ bool Node::isGhosted() const
 	return false;
 }
 
+/* Wave 317o: X-ray is an editing aid for the document's own meshes. On the cell view's far field it drew the far
+ * terrain and far objects at 45% with no depth write, so they faded into the sky while the impostor cards (their own
+ * pass, never x-rayed) stayed solid: "only impostors outside the loaded cell" with Display\XRay saved on. The far
+ * subtree is the same "FarLOD" walk as the live hide in isHidden(); it runs only while X-ray is on. */
+bool Node::wwSceneXRay() const
+{
+	if ( !scene || !scene->xRay )
+		return false;
+	for ( const Node * n = this; n; n = n->parent )
+		if ( n->name.startsWith( QLatin1String( "FarLOD" ) ) )
+			return false;
+	return true;
+}
+
 void Node::transform()
 {
 	IControllable::transform();
