@@ -675,7 +675,11 @@ void frag_main()
 		base *= tintMix;
 	}
 	// Wave 242A: LOD16/LOD32 per-vertex AO & SkyVis mode (lodhnative.cpp packs C = (skyVis, 1.0, 1.0, ao))
-	bool isLodVtxAoSky = ( !hasHlodSkyVisMap && !hasFeature( F_RMAOS ) && !hasHlodBentNormalBA && !hasModelSpaceNormals && C.g > 0.95 && C.b > 0.95 );
+	/* Wave 317k: never on the cells' blended ground. There C is the LAND's own vertex colour with the layer's share in
+	 * alpha, so a near-white VCLR on a layer without RMAOS would pass the test: the share would go into AO (the blend
+	 * weighs the pass by it again: share^2), VCLR red into the sky visibility, and VCLR would never reach the albedo.
+	 * Measured at Sanctuary (-20,7) on bungo's stack: 0 of 103,601 ground pixels met it, so that frame does not move. */
+	bool isLodVtxAoSky = ( !landSplat && !hasHlodSkyVisMap && !hasFeature( F_RMAOS ) && !hasHlodBentNormalBA && !hasModelSpaceNormals && C.g > 0.95 && C.b > 0.95 );
 	if ( !hasHlodSkyVisMap && !isLodVtxAoSky )
 		base *= C.rgb;
 
