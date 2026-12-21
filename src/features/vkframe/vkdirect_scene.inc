@@ -646,8 +646,15 @@ DirectAlphaState resolveShapeAlphaState( const Scene * scene, const Shape * sh, 
 
 	const bool allowBlend = !scene || scene->hasOption( Scene::DoBlending );
 
+	/* Wave 317h (bungo's Sanctuary wedge): a blended-ground layer takes the cell build's AlphaProperty (additive
+	 * SRC_ALPHA, ONE) on the .pbrm route too. A landscape .pbrm (Vanilla PBR, BNS PBR, True Grass PBR) is
+	 * composed opaque, so its composition drew every LTEX layer as a solid depth-writing quad scaled by its share:
+	 * quad-sized dark blocks, raised slabs and the black wedge. WW_PBRM_LANDBLEND_RED=pbrm is the old state. */
+	static const bool landBlendRed = qEnvironmentVariable( "WW_PBRM_LANDBLEND_RED" ) == QLatin1String( "pbrm" );
+	const bool landSplatShape = !landBlendRed && scene && wwCellLandIs( scene->nifModel, sh->id() );
+
 	// 1. PBRM composition rules
-	if ( sp && twin == 4 ) {
+	if ( sp && twin == 4 && !landSplatShape ) {
 		const PbrmMaterial & m = sp->pbrm;
 		st.twoSided = st.twoSided || m.twoSided;
 		st.depthWrite = m.depthWrite;
