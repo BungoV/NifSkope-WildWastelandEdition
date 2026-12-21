@@ -235,6 +235,7 @@ struct CvGpu
 	std::shared_ptr<char> inKeys{ new char[8], std::default_delete<char[]>() };	// [0]shape,[1]detail,[2]blue,[3]fusMap,[4]disp,[5]lut,[6]evo,[7]dev
 	float lastLifePhase = -1e9f, lastDevCover = -1.0f, lastDevType = -1.0f, lastDevClosure = -1.0f;
 	std::vector<std::uint8_t> evoCpu;
+	double prevCloudSecs = -1.0;	// Milestone B: per-frame wind drift dt for Reconstruct
 	Tgt march, hist[2];
 	int cur = 0;
 	bool histOk = false;
@@ -787,6 +788,10 @@ struct CvRedo
 	double secs = 0.0;
 	bool histOn = false;
 	float prevCam[9] = {}, prevProj[4] = {}, prevKm[3] = {};
+	// Milestone B: half-res sparse trace + Reconstruct state
+	bool recOn = false, still = false;
+	float recDriftKm[3][2] = {};
+	unsigned long long traceFrame = 0;
 };
 
 QHash<Renderer *, CvRedo> & redos()
@@ -1566,7 +1571,7 @@ bool ensureNative( Tgt & t, int w, int h )
 	t.made++;
 	std::string why;
 	if ( !WwVkPresent::sharedTargetNative( t.key, 0, w, h, 1, GL_RGBA16F, why )
-		|| !WwVkPresent::sharedTargetNative( t.key + 1, 0, w, h, 1, GL_RG32F, why ) ) {
+		|| !WwVkPresent::sharedTargetNative( t.key + 1, 0, w, h, 1, 0x8814u /* GL_RGBA32F */, why ) ) {
 		WwVkPresent::sharedTargetDrop( t.key );
 		WwVkPresent::sharedTargetDrop( t.key + 1 );
 		t.shared = false;
@@ -2055,6 +2060,7 @@ struct CvMarchFields
 	const WwVkPresent::FxField *restE1, *restE2, *restR, *restP;	// RestTau
 	const WwVkPresent::FxField *fusLayer, *fusLayerType, *fusLayerOn, *fusWind01, *fusWind2, *fusWindDir01, *fusWindDir2;
 	const WwVkPresent::FxField *fusDrift2, *fusMain0, *fusMain1, *fusLow0, *fusMid0, *fusMid1, *fusMid2, *fusShape0;
+	const WwVkPresent::FxField *trace0, *trace2;
 
 	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
 	{
@@ -2071,7 +2077,8 @@ struct CvMarchFields
 			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" ),
 			F( "cvRestE1" ), F( "cvRestE2" ), F( "cvRestR" ), F( "cvRestP" ),
 			F( "cvFusLayer" ), F( "cvFusLayerType" ), F( "cvFusLayerOn" ), F( "cvFusWind01" ), F( "cvFusWind2" ), F( "cvFusWindDir01" ), F( "cvFusWindDir2" ),
-			F( "cvFusDrift2" ), F( "cvFusMain0" ), F( "cvFusMain1" ), F( "cvFusLow0" ), F( "cvFusMid0" ), F( "cvFusMid1" ), F( "cvFusMid2" ), F( "cvFusShape0" )
+			F( "cvFusDrift2" ), F( "cvFusMain0" ), F( "cvFusMain1" ), F( "cvFusLow0" ), F( "cvFusMid0" ), F( "cvFusMid1" ), F( "cvFusMid2" ), F( "cvFusShape0" ),
+			F( "cvTrace0" ), F( "cvTrace2" )
 		};
 	}
 	static const CvMarchFields & get( bool accum )
@@ -2087,6 +2094,7 @@ struct CvResolveFields
 	const WwVkPresent::FxField *histSize, *stride, *phase, *cam, *proj, *camKm;
 	const WwVkPresent::FxField *prevCam, *prevProj, *prevCamKm, *histOn, *reproj, *moveClamp;
 	const WwVkPresent::FxField *accAlpha, *accClamp, *accReset, *accResetSd, *histAge, *ageK, *litReset, *litFloor;
+	const WwVkPresent::FxField *rec0, *recSceneZ, *recDrift01, *recDrift2, *recLayer;
 
 	static CvResolveFields build( const WwVkPresent::FxField * tab, int n )
 	{
@@ -2094,7 +2102,8 @@ struct CvResolveFields
 		return {
 			F( "cvHistSize" ), F( "cvStride" ), F( "cvPhase" ), F( "cvCam" ), F( "cvProj" ), F( "cvCamKm" ),
 			F( "cvPrevCam" ), F( "cvPrevProj" ), F( "cvPrevCamKm" ), F( "cvHistOn" ), F( "cvReproj" ), F( "cvMoveClamp" ),
-			F( "cvAccAlpha" ), F( "cvAccClamp" ), F( "cvAccReset" ), F( "cvAccResetSd" ), F( "cvHistAge" ), F( "cvAgeK" ), F( "cvLitReset" ), F( "cvLitFloor" )
+			F( "cvAccAlpha" ), F( "cvAccClamp" ), F( "cvAccReset" ), F( "cvAccResetSd" ), F( "cvHistAge" ), F( "cvAgeK" ), F( "cvLitReset" ), F( "cvLitFloor" ),
+			F( "cvRec0" ), F( "cvRecSceneZ" ), F( "cvRecDrift01" ), F( "cvRecDrift2" ), F( "cvRecLayer" )
 		};
 	}
 	static const CvResolveFields & get( bool accum )
@@ -2358,6 +2367,8 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 		setTex( t.tex[restSlot + 4], g.evo.shared ? kNoise + 6 : 0, 0, WwVkPresent::kFxLinearRepeat );
 		setTex( t.tex[restSlot + 5], g.dev.shared ? kNoise + 7 : 0, 0, WwVkPresent::kFxLinearRepeat );
 	}
+	setTex( t.tex[restSlot + 6], d.histOn ? ( g.hist[d.prev].key + 1 ) : 0, 0, WwVkPresent::kFxNearestClamp );
+	setTex( t.resolveScene, sceneDepthKey, 0, WwVkPresent::kFxNearestClamp );
 	{	// one line a change: whether the march reads the column profile, and over what
 		static std::string lastRest;
 		char rb[256];
@@ -2441,6 +2452,8 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 		mp.f4( mf.fusMid1, d.bungo1.mid1[0], d.bungo1.mid1[1], d.bungo1.mid1[2], d.bungo1.mid1[3] );
 		mp.f4( mf.fusMid2, d.bungo1.mid2[0], d.bungo1.mid2[1], d.bungo1.mid2[2], d.bungo1.mid2[3] );
 		mp.f4( mf.fusShape0, d.bungo1.shape0[0], d.bungo1.shape0[1], d.bungo1.shape0[2], d.bungo1.shape0[3] );
+		mp.f4( mf.trace0, float( d.hw ), float( d.hh ), float( d.stride ), float( d.traceFrame & 0xFFFFu ) );
+		mp.f4( mf.trace2, d.recOn ? 1.0f : 0.0f, ( d.still || !d.histOn ) ? 1.0f : 0.0f, float( d.mw ), float( d.mh ) );
 	}
 	mp.f1( mf.frame, d.frameNo );
 	mp.f1( mf.maxKm, pr.maxKm );
@@ -2509,6 +2522,24 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 		rp.f1( rf.ageK, V::kAgeChangeK );
 		rp.f1( rf.litReset, d.litClamp ? V::kLitReset : 0.0f );
 		rp.f1( rf.litFloor, V::kLitFloor );
+	}
+	{
+		const float pixAngle = ( d.cam.proj[1] > 1e-6f && d.hh > 0 ) ? ( 2.0f / ( d.cam.proj[1] * float( d.hh ) ) ) : 0.002f;
+		rp.f4( rf.rec0, d.recOn ? 1.0f : 0.0f, float( d.stride ), pixAngle, 0.04f );
+		rp.f4( rf.recSceneZ, g.sceneZ[0], g.sceneZ[1], g.sceneZ[2], sceneDepthKey ? 1.0f : 0.0f );
+		rp.f4( rf.recDrift01, d.recDriftKm[0][0], d.recDriftKm[0][1], d.recDriftKm[1][0], d.recDriftKm[1][1] );
+		rp.f4( rf.recDrift2, d.recDriftKm[2][0], d.recDriftKm[2][1], float( d.mw ), float( d.mh ) );
+		float recLay[12] = {};
+		for ( int i = 0; i < 3; i++ ) {
+			const bool act = d.bungo1.shape0[0] > 0.5f
+				? ( d.bungo1.layerOn[i] > 0.5f && d.bungo1.layer[i][2] > 0.0f && d.bungo1.layer[i][3] > 0.0f )
+				: ( i < 2 && d.b.density[i] > 0.0f && d.b.topKm[i] > d.b.baseKm[i] );
+			recLay[i * 4 + 0] = d.bungo1.shape0[0] > 0.5f ? ( d.bungo1.layer[i][0] * 0.001f ) : ( i < 2 ? d.b.baseKm[i] : 0.0f );
+			recLay[i * 4 + 1] = d.bungo1.shape0[0] > 0.5f ? ( d.bungo1.layer[i][1] * 0.001f ) : ( i < 2 ? d.b.topKm[i] : 0.0f );
+			recLay[i * 4 + 2] = act ? 1.0f : 0.0f;
+			recLay[i * 4 + 3] = 0.0f;
+		}
+		rp.fvArr( rf.recLayer, recLay, 4, 3 );
 	}
 
 	{	// the march's bands and coverage tables, once a change (a sky that draws nothing says which input is empty)
@@ -3054,9 +3085,11 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 			vh = std::max( 1, f.viewH );
 		}
 		const Preset & pr = preset( s.tier );
+		const bool oldRes = red( "oldresolve" );
 		const bool everyPixel = wwHarnessRun() || red( "everypixel" );
-		const int stride = everyPixel ? 1 : 4;
-		const int hw = std::max( 1, ( vw + pr.div - 1 ) / pr.div ), hh = std::max( 1, ( vh + pr.div - 1 ) / pr.div );
+		const int div = oldRes ? pr.div : ( s.tier >= 2 ? 2 : pr.div );
+		const int stride = everyPixel ? 1 : ( oldRes ? 4 : ( s.tier >= 4 ? 4 : 6 ) );
+		const int hw = std::max( 1, ( vw + div - 1 ) / div ), hh = std::max( 1, ( vh + div - 1 ) / div );
 		const int mw = ( hw + stride - 1 ) / stride, mh = ( hh + stride - 1 ) / stride;
 		const unsigned long long histMade = g.hist[0].made + g.hist[1].made;
 		bool ok = ensureNative( g.march, mw, mh ) && ensureNative( g.hist[0], hw, hh ) && ensureNative( g.hist[1], hw, hh );
@@ -3136,6 +3169,28 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 			g.accFrom = g.frame;
 		d.accAlpha = everyPixel ? 1.0f : V::accumAlpha( static_cast<long long>( ( g.frame - g.accFrom ) / 16 ) );
 		d.secs = view.cloudSeconds;
+		d.recOn = !oldRes;
+		d.traceFrame = everyPixel ? 0ull : g.frame;
+		{
+			bool camSame = histOn;
+			if ( camSame ) {
+				for ( int i = 0; i < 9; i++ )
+					if ( std::fabs( cam.m[i] - g.prevCam[i] ) > 1e-6f ) camSame = false;
+				for ( int i = 0; i < 3; i++ )
+					if ( std::fabs( cam.km[i] - g.prevKm[i] ) > 1e-6f ) camSame = false;
+			}
+			d.still = camSame;
+			const double dtSec = ( g.prevCloudSecs >= 0.0 && view.cloudSeconds >= g.prevCloudSecs )
+				? std::min( view.cloudSeconds - g.prevCloudSecs, 2.0 ) : 0.0;
+			g.prevCloudSecs = view.cloudSeconds;
+			const double wspd[3] = { 0.012, 0.012, 0.012 * 1.6 };	// km/s
+			d.recDriftKm[0][0] = float( double( d.bungo1.windDir01[0] ) * wspd[0] * dtSec );
+			d.recDriftKm[0][1] = float( double( d.bungo1.windDir01[1] ) * wspd[0] * dtSec );
+			d.recDriftKm[1][0] = float( double( d.bungo1.windDir01[2] ) * wspd[1] * dtSec );
+			d.recDriftKm[1][1] = float( double( d.bungo1.windDir01[3] ) * wspd[1] * dtSec );
+			d.recDriftKm[2][0] = float( double( d.bungo1.windDir2[0] ) * wspd[2] * dtSec );
+			d.recDriftKm[2][1] = float( double( d.bungo1.windDir2[1] ) * wspd[2] * dtSec );
+		}
 		d.histOn = histOn;
 		std::copy( g.prevCam, g.prevCam + 9, d.prevCam );
 		std::copy( g.prevProj, g.prevProj + 4, d.prevProj );

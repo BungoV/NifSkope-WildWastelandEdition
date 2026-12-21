@@ -8201,19 +8201,19 @@ bool fxStatic( std::string & why )
 	F.prog[kFxVolsky].looseBytes = WwVkPresent::kT_volskyBytes;
 	F.prog[kFxMarch].code = vkframe_cloud_march_view_ps_spv;
 	F.prog[kFxMarch].bytes = sizeof( vkframe_cloud_march_view_ps_spv );
-	F.prog[kFxMarch].ntex = 13;	// Milestone A (bungo1): t0..t7 + t8..t12 (cvFusMap..cvDev)
+	F.prog[kFxMarch].ntex = 14;	// Milestone B: + t13 cvPrevAux
 	F.prog[kFxMarch].looseBytes = WwVkPresent::kT_marchBytes;
 	F.prog[kFxMarchA].code = vkframe_cloud_march_a_view_ps_spv;
 	F.prog[kFxMarchA].bytes = sizeof( vkframe_cloud_march_a_view_ps_spv );
-	F.prog[kFxMarchA].ntex = 14;	// Milestone A (bungo1): t0..t8 + t9..t13 (cvFusMap..cvDev)
+	F.prog[kFxMarchA].ntex = 15;	// Milestone B: + t14 cvPrevAux
 	F.prog[kFxMarchA].looseBytes = WwVkPresent::kT_march_aBytes;
 	F.prog[kFxResolve].code = vkframe_cloud_resolve_view_ps_spv;
 	F.prog[kFxResolve].bytes = sizeof( vkframe_cloud_resolve_view_ps_spv );
-	F.prog[kFxResolve].ntex = 4;
+	F.prog[kFxResolve].ntex = 5;	// Milestone B: + t4 cvScene
 	F.prog[kFxResolve].looseBytes = WwVkPresent::kT_resolveBytes;
 	F.prog[kFxResolveA].code = vkframe_cloud_resolve_a_view_ps_spv;
 	F.prog[kFxResolveA].bytes = sizeof( vkframe_cloud_resolve_a_view_ps_spv );
-	F.prog[kFxResolveA].ntex = 4;
+	F.prog[kFxResolveA].ntex = 5;	// Milestone B: + t4 cvScene
 	F.prog[kFxResolveA].looseBytes = WwVkPresent::kT_resolve_aBytes;
 	F.prog[kFxFly].code = vkframe_cloud_fly_view_ps_spv;
 	F.prog[kFxFly].bytes = sizeof( vkframe_cloud_fly_view_ps_spv );
@@ -8522,7 +8522,7 @@ bool fxPasses( int samples, std::string & why )
 	if ( !F.cloudPass ) {
 		VkAttachmentDescription at[2] = {};
 		at[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
-		at[1].format = VK_FORMAT_R32G32_SFLOAT;
+		at[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;	// Milestone B: RGBA32F aux (D_km, sceneDist_km, flashW, hp/fill)
 		for ( VkAttachmentDescription & a : at ) {
 			a.samples = VK_SAMPLE_COUNT_1_BIT;
 			a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -9231,8 +9231,13 @@ bool cloudRun( const CloudRun & t, std::string & why )
 			std::swap( march, prev );
 			std::swap( marchD, prevD );
 		}
-		const VkImageView views[4] = { march, t.accum ? prevD : marchD, t.accum ? marchD : prevD, prev };
-		const int smp[4] = { kFxLinearClamp, kFxLinearClamp, kFxLinearClamp, kFxLinearClamp };
+		VkImageView sceneV = F.d2;
+		if ( t.resolveScene.shared || t.resolveScene.tex || t.resolveScene.directTexHandle ) {
+			if ( !fxSlot( t.resolveScene, sceneV, names, S.copies, w ) )
+				return refuse( "the resolve's input t4 cvScene: " + w );
+		}
+		const VkImageView views[5] = { march, t.accum ? prevD : marchD, t.accum ? marchD : prevD, prev, sceneV };
+		const int smp[5] = { kFxLinearClamp, kFxLinearClamp, kFxLinearClamp, kFxLinearClamp, kFxNearestClamp };
 		const VkImageView att[2] = { hc->view, hd->view };
 		if ( !fxFb( F.fbRRing[F.ringSlot], F.cloudPass, att, 2, t.hw, t.hh ) )
 			return breakOff( "the resolve's framebuffer failed" );

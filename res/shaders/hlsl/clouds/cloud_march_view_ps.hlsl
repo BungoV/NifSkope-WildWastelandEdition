@@ -94,6 +94,8 @@ cbuffer LooseUniforms : register(b31, space0)
   float4 cvFusMid1;	// edgeErosion, interiorDetail, thinDensity, puff
   float4 cvFusMid2;	// thickThickness, thinThickness, puffSize, packIce
   float4 cvFusShape0;	// x=1 bungo1 shape (0=red oldshape), y=extinction (0.05/m), z=flags, w=0
+  float4 cvTrace0;	// Milestone B: x=hw, y=hh, z=K (stride), w=frame
+  float4 cvTrace2;	// Milestone B: x=recOn (0=red oldresolve), y=still, z=tilesX, w=tilesY
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -140,6 +142,8 @@ Texture2D<float4> cvEvo : register(t11, space0);	// Milestone A (bungo1): 512^2 
 SamplerState _cvEvo_sampler : register(s11, space0);
 Texture2D<float4> cvDev : register(t12, space0);	// Milestone A (bungo1): 128^2 RG16F development
 SamplerState _cvDev_sampler : register(s12, space0);
+Texture2D<float4> cvPrevAux : register(t13, space0);	// Milestone B: previous frame HistAux (w = fill)
+SamplerState _cvPrevAux_sampler : register(s13, space0);
 
 static float4 gl_FragCoord;
 static float4 cvOut;
@@ -180,6 +184,76 @@ static float4 cvPrm;
 
 #define WW_FUS_CAM_XY_M (cvCamKm.xy * 1000.0f)
 #include "cloud_bungo1_density.hlsli"
+#include "cloud_bungo1_sparse.hlsli"
+
+uint2 cvPickSlot(uint2 tile, uint frame, uint K, out float cachedDist)
+{
+    cachedDist = -1.0f;
+    uint2 slot = VcScheduledSlot(tile, frame, K);
+    if (K <= 1u || cvSceneZ.w < 0.5f || !VcMovesAllowed(tile, frame, K))
+    {
+        return slot;
+    }
+    const uint2 base = tile * K;
+    const uint2 maxHp = uint2(max(cvTrace0.xy - 1.0f.xx, 0.0f.xx));
+    const float a = VcHalfDistKm(min(base, maxHp), cvHistSize, cvProj, cvSceneZ, cvScene, _cvScene_sampler);
+    const float b = VcHalfDistKm(min(base + (K - 1u), maxHp), cvHistSize, cvProj, cvSceneZ, cvScene, _cvScene_sampler);
+    const float loD = min(a, b), hiD = max(a, b);
+    if (VcCompatibleKm(loD, hiD))
+    {
+        if (slot.x == 0u && slot.y == 0u) cachedDist = a;
+        else if (slot.x == K - 1u && slot.y == K - 1u) cachedDist = b;
+        return slot;
+    }
+    const float split = 0.5f * (loD + min(hiD, 1e4f));
+    int nearCount = 0;
+    const int2 tilesDim = int2(cvTrace2.zw);
+    [loop] for (int j = -1; j <= 1; ++j)
+    {
+        [loop] for (int i = -1; i <= 1; ++i)
+        {
+            if (i == 0 && j == 0) continue;
+            const int2 nt = int2(tile) + int2(i, j);
+            if (any(nt < 0) || any(nt >= tilesDim)) continue;
+            const uint2 nhp = min(uint2(nt) * K + VcScheduledSlot(uint2(nt), frame, K), maxHp);
+            nearCount += VcHalfDistKm(nhp, cvHistSize, cvProj, cvSceneZ, cvScene, _cvScene_sampler) < split ? 1 : -1;
+        }
+    }
+    const float mineDist = VcHalfDistKm(min(base + slot, maxHp), cvHistSize, cvProj, cvSceneZ, cvScene, _cvScene_sampler);
+    const bool mineNear = mineDist < split;
+    if ((nearCount > 0 && mineNear) || (nearCount < 0 && !mineNear))
+    {
+        slot = uint2(K - 1u, K - 1u) - slot;
+    }
+    else
+    {
+        cachedDist = mineDist;
+    }
+    return slot;
+}
+
+uint2 cvPreferFill(uint2 tile, uint2 slot, uint frame, uint K)
+{
+    if (K <= 1u) return slot;
+    const uint2 base = tile * K;
+    const uint2 maxHp = uint2(max(cvTrace0.xy - 1.0f.xx, 0.0f.xx));
+    if (cvPrevAux.Load(int3(min(base + slot, maxHp), 0)).w > 0.5f)
+    {
+        return slot;
+    }
+    const uint kk = K * K;
+    const uint start = (frame * 7u) % kk;
+    [loop] for (uint i = 0u; i < kk; ++i)
+    {
+        const uint s = (start + i) % kk;
+        const uint2 c = uint2(s % K, s / K);
+        if (cvPrevAux.Load(int3(min(base + c, maxHp), 0)).w > 0.5f)
+        {
+            return c;
+        }
+    }
+    return slot;
+}
 
 float cvDens(float3 p)
 {
@@ -766,6 +840,26 @@ void frag_main()
         return;
     }
     float2 q = (floor(gl_FragCoord.xy) * cvStride) + cvPhase;
+    uint2 hpOut = uint2(q);
+    float cachedSceneKm = -1.0f;
+    if (cvTrace2.x > 0.5f)
+    {
+        const uint2 tile = uint2(floor(gl_FragCoord.xy));
+        const uint K = max(uint(cvTrace0.z + 0.5f), 1u);
+        const uint trFrame = uint(cvTrace0.w + 0.5f);
+        uint2 slot = cvPickSlot(tile, trFrame, K, cachedSceneKm);
+        if (cvTrace2.y < 0.5f && K > 1u)
+        {
+            const uint2 newSlot = cvPreferFill(tile, slot, trFrame, K);
+            if (any(newSlot != slot))
+            {
+                slot = newSlot;
+                cachedSceneKm = -1.0f;
+            }
+        }
+        hpOut = min(tile * K + slot, uint2(max(cvTrace0.xy - 1.0f.xx, 0.0f.xx)));
+        q = float2(hpOut);
+    }
     // the HG peak is about (1 - g) rad wide: no narrower than 4 history pixels (one march texel at the shipped stride),
     // or it aliases (flickers) by the sun; the same for every stride, so a full march matches the resolved picture
     cvPrm = cvPhasePrm;
@@ -908,13 +1002,20 @@ void frag_main()
     t1 = min(min(t1, tGround), t0 + cvMaxKm);
     // lane CLOUD2B: the scene in front ends the ray (a ridge hides what is behind it; what is in front still draws)
     float tScene = 1000000000.0f;
+    float sceneDistKm = 1e5f;
     if (cvSceneZ.w > 0.5f)
     {
-        float z_1 = cvScene.Sample(_cvScene_sampler, (q + 0.5f.xx) / cvHistSize).x;
-        if (z_1 > 1e-6f)
+        float tHit = (cachedSceneKm >= 0.0f) ? cachedSceneKm : VcHalfDistKm(uint2(q), cvHistSize, cvProj, cvSceneZ, cvScene, _cvScene_sampler);
+        sceneDistKm = tHit;
+        if (tHit < 9.9e4f)
         {
-            float3 v = float3((ndc.x + cvProj.z) / cvProj.x, (ndc.y + cvProj.w) / cvProj.y, -1.0f);
-            float tHit = ((length(v) * cvSceneZ.y) / max(z_1 + cvSceneZ.x, 1e-7f)) * cvSceneZ.z;
+            // Opaque-below-cloud-base early-out for sparse half-res trace
+            if (cvTrace2.x > 0.5f && o.z < lo && (o.z + max(d.z, 0.0f) * tHit + (tHit * tHit) / 12720.0f) <= lo)
+            {
+                cvOut = float4(0.0f, 0.0f, 0.0f, 1.0f);
+                cvDepth = float4(min(tHit, 10000.0f), tHit, 0.0f, asfloat(hpOut.x | (hpOut.y << 16u)));
+                return;
+            }
             // Wave 279G: Never clip sky cloud history against foreground objects closer than the
             // cloud shell; keeps temporal history intact behind silhouettes during camera orbit.
             if (tHit > max(t0, 0.5f))
@@ -1507,7 +1608,14 @@ void frag_main()
         L = lerp(Lc, Lh, cvDeckL.y);
     }
     cvOut = float4(L * cvLimb, lerp(1.0f, T, cvLimb));
-    cvDepth = dm.xxxx;
+    if (cvTrace2.x > 0.5f)
+    {
+        cvDepth = float4(dm, sceneDistKm, 0.99f * (1.0f - cvOut.a), asfloat(hpOut.x | (hpOut.y << 16u)));
+    }
+    else
+    {
+        cvDepth = dm.xxxx;
+    }
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)

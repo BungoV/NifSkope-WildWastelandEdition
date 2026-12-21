@@ -26,6 +26,11 @@ cbuffer LooseUniforms : register(b31, space0)
     float cvAccClamp;	// 1 = clamp the history to the fresh neighbourhood's box; 0 = the red noclamp
     float cvLitReset;
     float cvLitFloor;
+    float4 cvRec0;	// Milestone B: x=on (0=red oldresolve), y=K, z=pixelAngle, w=errFloor
+    float4 cvRecSceneZ;	// P22, P32, kmPerUnit, sceneDepthOn
+    float4 cvRecDrift01;	// L1 drift xy (km), L2 drift xy (km)
+    float4 cvRecDrift2;	// L3 drift xy (km), tilesX, tilesY
+    float4 cvRecLayer[3];	// baseKm, topKm, active, 0
 };
 Texture2D<float4> cvMarch : register(t0, space0);	// rgb = light, a = transmittance, at history / stride
 SamplerState _cvMarch_sampler : register(s0, space0);
@@ -35,6 +40,8 @@ Texture2D<float4> cvMarchDepth : register(t2, space0);	// km
 SamplerState _cvMarchDepth_sampler : register(s2, space0);
 Texture2D<float4> cvPrev : register(t3, space0);	// last frame's history
 SamplerState _cvPrev_sampler : register(s3, space0);
+Texture2D<float4> cvScene : register(t4, space0);	// Milestone B: scene depth for Reconstruct
+SamplerState _cvScene_sampler : register(s4, space0);
 
 static float4 gl_FragCoord;
 static float4 cvOut;
@@ -167,8 +174,15 @@ float cvLum(float3 c)
     return mad(c.z, 0.072200000286102294921875f, mad(c.y, 0.715200006961822509765625f, c.x * 0.2125999927520751953125f));
 }
 
+#include "cloud_bungo1_reconstruct.hlsli"
+
 void frag_main()
 {
+    if (cvRec0.x > 0.5f)
+    {
+        cvBungo1Reconstruct(true);
+        return;
+    }
     float2 q = floor(gl_FragCoord.xy);
     float2 slot = mod(q, cvStride.xx);
     float2 uv = (q + 0.5f.xx) / cvHistSize;

@@ -794,8 +794,9 @@ inline constexpr FxField kT_march[] = {
 	{ "cvFusWindDir2", 1456, 4, 1, 0, 0 }, { "cvFusDrift2", 1472, 4, 1, 0, 0 }, { "cvFusMain0", 1488, 4, 1, 0, 0 },
 	{ "cvFusMain1", 1504, 4, 1, 0, 0 }, { "cvFusLow0", 1520, 4, 1, 0, 0 }, { "cvFusMid0", 1536, 4, 1, 0, 0 },
 	{ "cvFusMid1", 1552, 4, 1, 0, 0 }, { "cvFusMid2", 1568, 4, 1, 0, 0 }, { "cvFusShape0", 1584, 4, 1, 0, 0 },
+	{ "cvTrace0", 1600, 4, 1, 0, 0 }, { "cvTrace2", 1616, 4, 1, 0, 0 },
 };
-inline constexpr int kT_marchBytes = 1600;
+inline constexpr int kT_marchBytes = 1632;
 // kT_march_a: 59 fields, 1176 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_march_a[] = {
 	{ "cvCal", 0, 1, 34, 0, 0 }, { "cvBands.baseKm", 544, 3, 1, 0, 0 }, { "cvBands.topKm", 560, 3, 1, 0, 0 },
@@ -829,8 +830,9 @@ inline constexpr FxField kT_march_a[] = {
 	{ "cvFusWindDir2", 1472, 4, 1, 0, 0 }, { "cvFusDrift2", 1488, 4, 1, 0, 0 }, { "cvFusMain0", 1504, 4, 1, 0, 0 },
 	{ "cvFusMain1", 1520, 4, 1, 0, 0 }, { "cvFusLow0", 1536, 4, 1, 0, 0 }, { "cvFusMid0", 1552, 4, 1, 0, 0 },
 	{ "cvFusMid1", 1568, 4, 1, 0, 0 }, { "cvFusMid2", 1584, 4, 1, 0, 0 }, { "cvFusShape0", 1600, 4, 1, 0, 0 },
+	{ "cvTrace0", 1616, 4, 1, 0, 0 }, { "cvTrace2", 1632, 4, 1, 0, 0 },
 };
-inline constexpr int kT_march_aBytes = 1616;
+inline constexpr int kT_march_aBytes = 1648;
 // lane VKCLOUD2: the march with the fly-through box (cloud_fly_ps / cloud_fly_a_ps: + cf*, the box skip)
 // kT_fly: 64 fields, 1236 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_fly[] = {
@@ -889,8 +891,10 @@ inline constexpr FxField kT_resolve[] = {
 	{ "cvPhase", 16, 2, 1, 0, 0 }, { "cvHistOn", 24, 1, 1, 0, 0 }, { "cvReproj", 28, 1, 1, 0, 0 },
 	{ "cvCam", 32, 3, 1, 0, 3 }, { "cvProj", 80, 4, 1, 0, 0 }, { "cvPrevCam", 96, 3, 1, 0, 3 },
 	{ "cvCamKm", 144, 3, 1, 0, 0 }, { "cvPrevCamKm", 160, 3, 1, 0, 0 }, { "cvPrevProj", 176, 4, 1, 0, 0 },
+	{ "cvRec0", 192, 4, 1, 0, 0 }, { "cvRecSceneZ", 208, 4, 1, 0, 0 }, { "cvRecDrift01", 224, 4, 1, 0, 0 },
+	{ "cvRecDrift2", 240, 4, 1, 0, 0 }, { "cvRecLayer", 256, 4, 3, 0, 0 },
 };
-inline constexpr int kT_resolveBytes = 192;
+inline constexpr int kT_resolveBytes = 304;
 // kT_resolve_a: 20 fields, 236 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_resolve_a[] = {
 	{ "cvMoveClamp", 0, 1, 1, 0, 0 }, { "cvHistSize", 4, 2, 1, 0, 0 }, { "cvStride", 12, 1, 1, 0, 0 },
@@ -900,8 +904,10 @@ inline constexpr FxField kT_resolve_a[] = {
 	{ "cvHistOn", 204, 1, 1, 0, 0 }, { "cvAccReset", 208, 1, 1, 0, 0 }, { "cvAgeK", 212, 1, 1, 0, 0 },
 	{ "cvAccResetSd", 216, 1, 1, 0, 0 }, { "cvAccAlpha", 220, 1, 1, 0, 0 }, { "cvAccClamp", 224, 1, 1, 0, 0 },
 	{ "cvLitReset", 228, 1, 1, 0, 0 }, { "cvLitFloor", 232, 1, 1, 0, 0 },
+	{ "cvRec0", 240, 4, 1, 0, 0 }, { "cvRecSceneZ", 256, 4, 1, 0, 0 }, { "cvRecDrift01", 272, 4, 1, 0, 0 },
+	{ "cvRecDrift2", 288, 4, 1, 0, 0 }, { "cvRecLayer", 304, 4, 3, 0, 0 },
 };
-inline constexpr int kT_resolve_aBytes = 240;
+inline constexpr int kT_resolve_aBytes = 352;
 // lane VKWATER2: kFxMipRepeatAniso = the mip repeat at GL's aniso 16 (the water's moments / noise), plain without the feature
 // lane VKFAR2 (row L8): kFxMipClamp = trilinear CLAMP_TO_EDGE (the precipitation atlases, cellprecip.cpp loadDds)
 enum FxSampler { kFxLinearClamp, kFxNearestClamp, kFxLinearRepeat, kFxMipRepeat, kFxNearestRepeat, kFxMipRepeatAniso, kFxMipClamp, kFxSamplers };
@@ -959,7 +965,8 @@ struct CloudRun
 	bool fly = false;               //!< lane VKCLOUD2: the march with the fly-through box (tex in kFlyTex order)
 	int mw = 0, mh = 0, hw = 0, hh = 0, cur = 0;
 	std::uintptr_t marchKey = 0, histKey[2] = {};  //!< shared targets: key = RGBA16F colour, key + 1 = RG32F depth
-	FxTex tex[kCloudMaxTex];        //!< the march's t0.. (march: map..rest + 5 bungo1; _a: + blue at t3; fly: kFlyTex order)
+	FxTex tex[kCloudMaxTex];        //!< the march's t0.. (march: map..rest + 5 bungo1 + prevAux; _a: + blue at t3; fly: kFlyTex order)
+	FxTex resolveScene;             //!< Milestone B: t4 cvScene bound in resolve/reconstruct pass (kFxNearestClamp)
 	std::uint8_t march[kT_flyBytes > kT_march_aBytes ? kT_flyBytes : kT_march_aBytes] = {};
 	std::uint8_t resolve[kT_resolve_aBytes] = {};
 	int red = 0;                    //!< gates only: 1 the resolve's march / history inputs swapped, 2 the march's t1 / t2
