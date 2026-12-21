@@ -79,6 +79,21 @@ cbuffer LooseUniforms : register(b31, space0)
   float4 cvRestE2;	// e2 and b0
   float4 cvRestR;	// the merged live ranges, highest first: bottom, top km x 2
   float4 cvRestP;	// x the map's side km (0 = off), y s1, z s2, w the whole active height km
+  float4 cvFusLayer[3];	// Milestone A (bungo1): base, top, cover, density (m, m, 0..1, rel)
+  float4 cvFusLayerType;	// midStreak, main type, midForm, closure
+  float4 cvFusLayerOn;	// on1, on2, on3, nimbostratus
+  float4 cvFusWind01;	// L1 offset xy, L2 offset xy (m)
+  float4 cvFusWind2;	// L3 offset xy (m), evolution (m), lifePhase
+  float4 cvFusWindDir01;	// L1 dir xy, L2 dir xy
+  float4 cvFusWindDir2;	// L3 dir xy, shear, storm
+  float4 cvFusDrift2;	// L3 drift xy, regional, convection
+  float4 cvFusMain0;	// billow, edgeSoft, detailSize, edgeCarve
+  float4 cvFusMain1;	// baseRagged, stratusLumps, stratusCarve, massSize
+  float4 cvFusLow0;	// size, elongation, devReach, devOn
+  float4 cvFusMid0;	// cloudletSize, sheetJoin, sparseThreshold, edgeSoft
+  float4 cvFusMid1;	// edgeErosion, interiorDetail, thinDensity, puff
+  float4 cvFusMid2;	// thickThickness, thinThickness, puffSize, packIce
+  float4 cvFusShape0;	// x=1 bungo1 shape (0=red oldshape), y=extinction (0.05/m), z=flags, w=0
 };
 // Wave 282A: Fusion VcSource step 7 (VolumetricCloudsCommon.hlsli, tone compression): a sample's light over the sky's
 // light at the clouds (cvAmb, Fusion's Lup) is compressed past the knee, a (1 + ln(x / a)) / x, so low-sun tops toward
@@ -115,6 +130,16 @@ Texture2D<float4> cvTrans : register(t6, space0);	// the sky's transmittance LUT
 SamplerState _cvTrans_sampler : register(s6, space0);
 Texture2D<float4> cvRest : register(t7, space0);	// RestTau: the column-profile map (cloud_shadowmap_ps csMode 4)
 SamplerState _cvRest_sampler : register(s7, space0);
+Texture2D<float4> cvFusMap : register(t8, space0);	// Milestone A (bungo1): 2048^2 RGBA8 cloud map
+SamplerState _cvFusMap_sampler : register(s8, space0);
+Texture2D<float4> cvDisp : register(t9, space0);	// Milestone A (bungo1): 128^2 RGBA8 displacement
+SamplerState _cvDisp_sampler : register(s9, space0);
+Texture2D<float4> cvHeightLut : register(t10, space0);	// Milestone A (bungo1): 64x16 RGBA32F height LUT
+SamplerState _cvHeightLut_sampler : register(s10, space0);
+Texture2D<float4> cvEvo : register(t11, space0);	// Milestone A (bungo1): 512^2 RGBA8 evolution
+SamplerState _cvEvo_sampler : register(s11, space0);
+Texture2D<float4> cvDev : register(t12, space0);	// Milestone A (bungo1): 128^2 RG16F development
+SamplerState _cvDev_sampler : register(s12, space0);
 
 static float4 gl_FragCoord;
 static float4 cvOut;
@@ -153,6 +178,9 @@ static float4 cvPrm;
 #include "cloud_common.hlsli"
 #undef WW_FN_cloudDensity
 
+#define WW_FUS_CAM_XY_M (cvCamKm.xy * 1000.0f)
+#include "cloud_bungo1_density.hlsli"
+
 float cvDens(float3 p)
 {
     if (cvSlab > 0.0f)
@@ -168,6 +196,10 @@ float cvDens(float3 p)
             cvDensRet = cond4;
         }
         return cvDensRet ? cvSlab : 0.0f;
+    }
+    if (cvFusShape0.x > 0.5f)
+    {
+        return VcSampleKm(p, !cvNoDetail, 1.0f).sigma * 25.0f;
     }
     float3 pArg = p;
     return cloudDensity(pArg);
@@ -503,6 +535,120 @@ float3 cvFusSource(float3 p, float3 up, float3 d, float cosT, float mu0, float h
     return (key * (pss * powder)) + (lerp(key * ms, cvFusDeck.rgb * min(msDeck / msBase, 2.0f), cvFus.z.xxx) * an) + amb;
 }
 
+struct VcLightOut
+{
+    float tauS, tauN, tauUp, tauDn, tauA;
+};
+
+VcLightOut cvBungo1LightDepths(float3 p, float3 up, float mu0, bool lodF, bool detF)
+{
+    VcLightOut o;
+    o.tauS = 0.0f;
+    o.tauN = 0.0f;
+    o.tauUp = 0.0f;
+    o.tauDn = 0.0f;
+    o.tauA = 0.0f;
+    const bool mainActive = cvFusLayerOn.y > 0.5f && cvFusLayer[1].w > 0.0f && cvFusLayer[1].z > 0.0f;
+    const float4 mainMacro = mainActive ? VcMainMacro(p.xy * 1000.0f) : float4(0.0f, 0.0f, 0.0f, 0.475f);
+    int nL = max(cvTaps, 4);
+    float tF = 0.0f;
+    float dsF = 0.03f;
+    float dLastSig = 0.0f;
+    for (int kF = 0; kF < nL; kF++)
+    {
+        float3 off = (cvKeyW * (tF + 0.5f * dsF)) + (kFusCone[min(kF, 7)] * (0.35f * dsF));
+        float3 plF = p + off;
+        plF.z = p.z + dot(up, off);
+        gVcLightLod = (lodF && (kF >= 3)) ? float(min(kF - 2, 3)) : 0.0f;
+        bool useDet = !(detF && (kF >= 3));
+        float sig = VcSigmaMacroExKm(plF, useDet, 0.5f, mainMacro, kF < 3);
+        o.tauS += sig * (dsF * 1000.0f);
+        if (kF < 2)
+        {
+            o.tauN = o.tauS;
+        }
+        dLastSig = sig;
+        tF += dsF;
+        dsF *= 2.0f;
+    }
+    gVcLightLod = 0.0f;
+    float topZ = 0.0f;
+    [unroll] for (uint l = 0u; l < 3u; ++l)
+    {
+        const float on = l == 0u ? cvFusLayerOn.x : (l == 1u ? cvFusLayerOn.y : cvFusLayerOn.z);
+        if (on > 0.5f && cvFusLayer[l].w > 0.0f && cvFusLayer[l].z > 0.0f)
+        {
+            topZ = max(topZ, cvFusLayer[l].y * 0.001f);
+        }
+    }
+    float restKm = max((topZ - p.z) / max(mu0, 0.02f) - tF, 0.0f);
+    float restOld = dLastSig * 1000.0f * restKm;
+    float3 pe = p + (cvKeyW * tF);
+    pe.z = p.z + (dot(up, cvKeyW) * tF);
+    float2 rest = cvRestTau(pe);
+    o.tauS += max(smoothstep(0.06f, 0.25f, mu0), cvFus.z) * lerp(restOld, rest.x, rest.y);
+    for (int k = 0; k < 7; k++)
+    {
+        float4 a4 = kFusAmb[k];
+        float3 q = p;
+        if (a4.x != 0.0f)
+        {
+            q = p + (cvKeyW * a4.x);
+            q.z = p.z + (mu0 * a4.x);
+        }
+        else
+        {
+            q = p + (up * a4.z);
+            q.z = p.z + a4.z;
+        }
+        float ta = VcSigmaMacroExKm(q, false, 1.0f, mainMacro, false) * 1000.0f * a4.w;
+        if (k < 2) o.tauUp += ta;
+        else if (k < 4) o.tauDn += ta;
+        else o.tauA += ta;
+    }
+    if (cvRestP.w > 0.0f)
+    {
+        float3 qU = p + (up * 0.9f);
+        qU.z = p.z + 0.9f;
+        float2 rU = cvRestTau(qU);
+        o.tauUp += (rU.x * rU.y) * max(mu0, 0.02f);
+    }
+    return o;
+}
+
+float3 cvBungo1Source(float3 d, float cosT, float mu0, float hf, float3 key, VcLightOut dp, float tauRun)
+{
+    float g = 0.75f;
+    float phase = fusCloudPhase(g, cosT, mu0);
+    if (cvIceNow > 0.0f)
+    {
+        phase = lerp(phase, fusIcePhase(cosT), cvIceNow);
+    }
+    float pss = phase * exp(-dp.tauS);
+    float m = saturate(mu0) + 0.6f * (1.0f - cvFusDn.w) * sqrt(saturate(1.0f - mu0 * mu0)) * smoothstep(-0.04f, 0.0f, mu0);
+    float kk = max(saturate(cosT), saturate(d.z) / max(mu0, 0.1f));
+    float tauA = lerp(dp.tauA, min(dp.tauA, tauRun * kk), saturate(kk / 0.15f));
+    float hgMu = fusHG(g, cosT);
+    float ms = fusMultiScatter(dp.tauS, tauA, m, d.z, g, hgMu, exp(-dp.tauS));
+    float msDeck = 0.0f;
+    float msBase = 1.0f;
+    if (cvFus.z > 0.0f)
+    {
+        float mD = max(m, 0.02f);
+        float tauM = max(cvFus.w, 0.0f);
+        msDeck = fusMultiScatter(dp.tauS, tauA, mD, d.z, g, hgMu, exp(-dp.tauS));
+        msBase = max(fusMultiScatter(tauM / mD, 0.0f, mD, d.z, g, hgMu, exp(-tauM / mD)), 1e-6f);
+    }
+    float powder = lerp(1.0f, 1.0f - exp(-2.0f * dp.tauS), cvPowder);
+    float an = (cvFusDeck.w < 0.0f) ? 1.0f : lerp(exp(-0.6f * 2.0f * dp.tauN), 1.0f, cvFus.y);
+    float3 Lup = cvAmb * cvAmbOn;
+    float hA = max(lerp(hf, (dp.tauDn / 400.0f) / (dp.tauUp / 900.0f + dp.tauDn / 400.0f + 1e-4f), 0.5f), 0.2f);
+    float3 dn = cvFusDn.rgb / (1.0f + 0.12f * dp.tauDn);
+    float3 upL = Lup / (1.0f + 0.15f * dp.tauUp);
+    float3 amb = lerp(dn, upL, hA.xxx) * an;
+    return (key * (pss * powder)) + (lerp(key * ms, cvFusDeck.rgb * min(msDeck / msBase, 2.0f), cvFus.z.xxx) * an) + amb;
+}
+
 float cvTdif(float tau, inout float mu0, float g, float w)
 {
     float f = g * g;
@@ -630,13 +776,31 @@ void frag_main()
     float3 o = cvCamKm;
     float lo = min(cvBands.baseKm.x, cvBands.baseKm.y);
     float hi = max(cvBands.topKm.x, cvBands.topKm.y);
-    if (cvBands.density.x <= 0.0f)
+    if (cvFusShape0.x > 0.5f)
     {
-        lo = cvBands.baseKm.y;
+        lo = 1e4f;
+        hi = 0.0f;
+        [unroll] for (uint l = 0u; l < 3u; ++l)
+        {
+            const float on = l == 0u ? cvFusLayerOn.x : (l == 1u ? cvFusLayerOn.y : cvFusLayerOn.z);
+            if (on > 0.5f && cvFusLayer[l].w > 0.0f && cvFusLayer[l].z > 0.0f)
+            {
+                lo = min(lo, cvFusLayer[l].x * 0.001f);
+                hi = max(hi, cvFusLayer[l].y * 0.001f);
+            }
+        }
+        if (lo > hi) { lo = 0.0f; hi = 0.0f; }
     }
-    if (cvBands.density.y <= 0.0f)
+    else
     {
-        hi = cvBands.topKm.x;
+        if (cvBands.density.x <= 0.0f)
+        {
+            lo = cvBands.baseKm.y;
+        }
+        if (cvBands.density.y <= 0.0f)
+        {
+            hi = cvBands.topKm.x;
+        }
     }
     bool cond12 = cvShaft.x > 0.0f;
     bool cond11;
@@ -765,7 +929,173 @@ void frag_main()
     float wsum = 0.0f;
     float dsum = 0.0f;
     float cosT = dot(d, cvKeyW);
-    if ((((hi > lo) && (t0 >= 0.0f)) && (t1 > t0)) && (t0 < tGround))
+    if (cvFusShape0.x > 0.5f)
+    {
+        // Milestone A (bungo1): 3-layer interval union, coarse-to-fine stepping, T < 0.06 detail skip, T < 0.02 exit, light reuse
+        const float h0M = o.z * 1000.0f;
+        const float farM = max(cvMaxKm * 1000.0f, lerp(100000.0f, 200000.0f, cvFusLayerType.w));
+        const float endM = min(min(tGround, tScene) * 1000.0f, farM);
+        const bool mainDevOn = cvFusLow0.w > 0.5f && cvFusLayerOn.y > 0.5f && cvFusLayer[1].w > 0.0f && cvFusLayer[1].z > 0.0f;
+        const float devReach = mainDevOn && VcRayMeetsDevelopment(h0M, d, endM, cvFusLow0.z) ? cvFusLow0.z : 0.0f;
+        const VcPieces ps = VcRayPieces(h0M, d.z, endM, devReach);
+        const float j = frac((52.98291778564453125f * frac(mad(q.y, 0.005837149918079376220703125f, q.x * 0.067110560834407806396484375f))) + (cvFrame * 0.61803400516510009765625f));
+        const uint steps = uint(max(cvSteps, 64));
+        const bool reuseOn = VcFlag(kVcLightReuse);
+        const bool lodF = abs(cvFusDeck.w) > 2.5f;
+        const bool detF = abs(cvFusDeck.w) > 3.5f;
+        const float iceTop = floor(cvFusMid2.w) * 0.001f;
+        const float iceOth = frac(cvFusMid2.w) / 0.999f;
+        float tauRun = 0.0f;
+        float tM = 0.0f;
+        VcLightOut lastDp = (VcLightOut)0;
+        bool haveLast = false;
+        uint lit = 0u, reusedRow = 0u;
+        [loop] for (uint ivK = 0u; ivK < 6u && T > 0.02f; ++ivK)
+        {
+            float2 iv;
+            uint merged;
+            if (!VcNextInterval(ps, tM, iv, merged))
+            {
+                break;
+            }
+            const float len = iv.y - iv.x;
+            const float budget = float(steps * merged) * clamp(len / 12000.0f, 1.0f, 4.0f);
+            float used = 0.0f;
+            float x = iv.x;
+            bool fine = false;
+            uint empty = 0u;
+            bool litEntry = false;
+            float grow = 1.0f;
+            [loop] while (x < iv.y && used < budget && T > 0.02f)
+            {
+                const float dcBase = clamp(0.005f * x, 50.0f, 300.0f) * (reuseOn && x > 3000.0f ? 1.25f : 1.0f);
+                const float dc = empty >= 3u ? (dcBase * 2.0f) : dcBase;
+                const float df = min(clamp(0.0025f * x, 12.0f, 150.0f) * grow * lerp(2.0f, 1.0f, saturate(T / 0.3f)), iv.y - x);
+                const float sM = fine ? (x + df * j) : (x + dc * (0.25f + 0.5f * j));
+                const float sKm = sM * 0.001f;
+                float3 p = mad(d, sKm.xxx, o);
+                float3 up;
+                p.z = cvHeight(o, d, sKm, up);
+                const VcDensity dd = VcSampleKm(p, fine && T >= 0.06f, 1.0f);
+                if (!fine)
+                {
+                    used += dc / 150.0f;
+                    if (dd.sigma > 0.0f)
+                    {
+                        fine = true;
+                        empty = 0u;
+                        litEntry = false;
+                    }
+                    else
+                    {
+                        empty = min(empty + 1u, 3u);
+                        x += dc;
+                    }
+                    continue;
+                }
+                if (dd.sigma <= 0.0f)
+                {
+                    used += litEntry ? 1.0f : 0.25f;
+                    x += df;
+                    if (++empty >= 4u)
+                    {
+                        fine = false;
+                        empty = 0u;
+                    }
+                    continue;
+                }
+                empty = 0u;
+                used += 1.0f;
+                const float stepTau = dd.sigma * df;
+                const float tr = exp(-stepTau);
+                const float w = T * (1.0f - tr);
+                const float mu0 = dot(up, cvKeyW);
+                const uint maxReuse = (reuseOn && T < 0.08f) ? 4u : 3u;
+                const float lowW = (reuseOn && T < 0.08f) ? 0.004f : 0.002f;
+                const bool reuseThis = haveLast && litEntry && reusedRow < maxReuse &&
+                    ((reuseOn && lit >= 4u && ((lit & 1u) == 1u || (T < 0.3f && (lit & 3u) != 0u))) || w < lowW);
+                VcLightOut dp;
+                if (reuseThis)
+                {
+                    dp = lastDp;
+                    reusedRow++;
+                }
+                else
+                {
+                    dp = cvBungo1LightDepths(p, up, mu0, lodF, detF);
+                    lastDp = dp;
+                    haveLast = true;
+                    reusedRow = 0u;
+                }
+                litEntry = true;
+                lit++;
+                cvIceNow = (dd.sMid * iceTop + (dd.sMain + dd.sLow) * iceOth) / max(dd.sigma, 1e-6f);
+                const float hf = dd.sMain > 0.0f ? dd.main.h : 0.5f;
+                const float3 key = cvGlowKey(atTrans(cvTrans, _cvTrans_sampler, 6360.0f + p.z, mu0) * cvKeyK);
+                const float3 tint = dd.sMid > dd.sMain ? cvTint[1] : cvTint[0];
+                float3 S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * tint) * cvBungo1Source(d, cosT, mu0, hf, key, dp, tauRun);
+                S = cvToneFusion(S);
+                L += S * w;
+                dsum += w * sKm;
+                wsum += w;
+                tauRun += stepTau;
+                T *= tr;
+                if (reuseOn)
+                {
+                    grow = stepTau < 0.05f ? min(grow * 1.3f, 3.0f) : (stepTau > 0.15f ? 1.0f : grow);
+                }
+                x += df;
+            }
+            if (x < iv.y && iv.y > 1.0f && T > 0.02f)
+            {
+                const uint nf = 12u;
+                const float a = max(x, 1.0f), b = iv.y;
+                const float stepRatio = pow(b / a, 1.0f / float(nf));
+                float prev = a;
+                [loop] for (uint fi = 1u; fi <= nf && T > 0.02f; ++fi)
+                {
+                    const float tc = (fi == nf) ? b : (prev * stepRatio);
+                    const float dtM = tc - prev;
+                    const float tmM = 0.5f * (prev + tc);
+                    prev = tc;
+                    const float tmKm = tmM * 0.001f;
+                    float3 p = mad(d, tmKm.xxx, o);
+                    float3 up;
+                    p.z = cvHeight(o, d, tmKm, up);
+                    const float altM = p.z * 1000.0f;
+                    const float mu0 = dot(up, cvKeyW);
+                    const float altUp = altM + 400.0f;
+                    const float altDn = altM - 200.0f;
+                    const float altSun = altM + mu0 * 600.0f;
+                    const float cHere = VcExpectedMainCover(p.xy * 1000.0f, min(altDn, altSun), max(altUp, altSun));
+                    float sig = VcExpectedSigmaAt(altM, cHere);
+                    sig *= 1.0f - smoothstep(0.85f * farM, farM, tmM);
+                    if (sig <= 0.0f) continue;
+                    VcLightOut dp;
+                    float3 psKm = p + cvKeyW * 1.5f;
+                    psKm.z = p.z + mu0 * 1.5f;
+                    float2 rest = cvRestTau(psKm);
+                    dp.tauS = VcExpectedSigmaAt(altSun, cHere) * 1500.0f + rest.x * rest.y;
+                    dp.tauN = 0.0f;
+                    dp.tauUp = VcExpectedSigmaAt(altUp, cHere) * 900.0f;
+                    dp.tauDn = VcExpectedSigmaAt(altDn, cHere) * 400.0f;
+                    dp.tauA = dp.tauDn;
+                    cvIceNow = iceOth;
+                    const float3 key = cvGlowKey(atTrans(cvTrans, _cvTrans_sampler, 6360.0f + p.z, mu0) * cvKeyK);
+                    float3 S = ((0.9900000095367431640625f.xxx + cvAlbedoD) * cvTint[0]) * cvBungo1Source(d, cosT, mu0, 0.5f, key, dp, tauRun);
+                    S = cvToneFusion(S);
+                    const float tr = exp(-sig * dtM);
+                    const float w = T * (1.0f - tr);
+                    L += S * w;
+                    dsum += w * tmKm;
+                    wsum += w;
+                    T *= tr;
+                }
+            }
+            tM = iv.y;
+        }
+    }
+    else if ((((hi > lo) && (t0 >= 0.0f)) && (t1 > t0)) && (t0 < tGround))
     {
         float dt = (t1 - t0) / float(cvSteps);
         // one history pixel's angle (the light taps share it)
@@ -1086,7 +1416,7 @@ void frag_main()
         thPick = -1.0f;
     }
     float th = thPick;
-    if ((((((cvBands.density.z > 0.0f) && (th > 0.0f)) && (th < tGround)) && (th < tScene)) && (th < 200.0f)) && (T > 0.004999999888241291046142578125f))
+    if ((cvFusShape0.x <= 0.5f) && (((((cvBands.density.z > 0.0f) && (th > 0.0f)) && (th < tGround)) && (th < tScene)) && (th < 200.0f)) && (T > 0.004999999888241291046142578125f))
     {
         float3 p_1 = o + (d * th);
         float3 oArg = o;

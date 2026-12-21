@@ -789,8 +789,13 @@ inline constexpr FxField kT_march[] = {
 	{ "cvGlow", 1248, 4, 1, 0, 0 },	// Fusion's glowing deck (DXC -Fc offset)
 	{ "cvRestE1", 1264, 4, 1, 0, 0 }, { "cvRestE2", 1280, 4, 1, 0, 0 },	// RestTau: the column-profile map (DXC -Fc offsets)
 	{ "cvRestR", 1296, 4, 1, 0, 0 }, { "cvRestP", 1312, 4, 1, 0, 0 },
+	{ "cvFusLayer", 1328, 4, 3, 0, 0 }, { "cvFusLayerType", 1376, 4, 1, 0, 0 }, { "cvFusLayerOn", 1392, 4, 1, 0, 0 },
+	{ "cvFusWind01", 1408, 4, 1, 0, 0 }, { "cvFusWind2", 1424, 4, 1, 0, 0 }, { "cvFusWindDir01", 1440, 4, 1, 0, 0 },
+	{ "cvFusWindDir2", 1456, 4, 1, 0, 0 }, { "cvFusDrift2", 1472, 4, 1, 0, 0 }, { "cvFusMain0", 1488, 4, 1, 0, 0 },
+	{ "cvFusMain1", 1504, 4, 1, 0, 0 }, { "cvFusLow0", 1520, 4, 1, 0, 0 }, { "cvFusMid0", 1536, 4, 1, 0, 0 },
+	{ "cvFusMid1", 1552, 4, 1, 0, 0 }, { "cvFusMid2", 1568, 4, 1, 0, 0 }, { "cvFusShape0", 1584, 4, 1, 0, 0 },
 };
-inline constexpr int kT_marchBytes = 1328;
+inline constexpr int kT_marchBytes = 1600;
 // kT_march_a: 59 fields, 1176 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_march_a[] = {
 	{ "cvCal", 0, 1, 34, 0, 0 }, { "cvBands.baseKm", 544, 3, 1, 0, 0 }, { "cvBands.topKm", 560, 3, 1, 0, 0 },
@@ -819,8 +824,13 @@ inline constexpr FxField kT_march_a[] = {
 	{ "cvGlow", 1264, 4, 1, 0, 0 },	// Fusion's glowing deck (DXC -Fc offset)
 	{ "cvRestE1", 1280, 4, 1, 0, 0 }, { "cvRestE2", 1296, 4, 1, 0, 0 },	// RestTau: the column-profile map (DXC -Fc offsets)
 	{ "cvRestR", 1312, 4, 1, 0, 0 }, { "cvRestP", 1328, 4, 1, 0, 0 },
+	{ "cvFusLayer", 1344, 4, 3, 0, 0 }, { "cvFusLayerType", 1392, 4, 1, 0, 0 }, { "cvFusLayerOn", 1408, 4, 1, 0, 0 },
+	{ "cvFusWind01", 1424, 4, 1, 0, 0 }, { "cvFusWind2", 1440, 4, 1, 0, 0 }, { "cvFusWindDir01", 1456, 4, 1, 0, 0 },
+	{ "cvFusWindDir2", 1472, 4, 1, 0, 0 }, { "cvFusDrift2", 1488, 4, 1, 0, 0 }, { "cvFusMain0", 1504, 4, 1, 0, 0 },
+	{ "cvFusMain1", 1520, 4, 1, 0, 0 }, { "cvFusLow0", 1536, 4, 1, 0, 0 }, { "cvFusMid0", 1552, 4, 1, 0, 0 },
+	{ "cvFusMid1", 1568, 4, 1, 0, 0 }, { "cvFusMid2", 1584, 4, 1, 0, 0 }, { "cvFusShape0", 1600, 4, 1, 0, 0 },
 };
-inline constexpr int kT_march_aBytes = 1344;
+inline constexpr int kT_march_aBytes = 1616;
 // lane VKCLOUD2: the march with the fly-through box (cloud_fly_ps / cloud_fly_a_ps: + cf*, the box skip)
 // kT_fly: 64 fields, 1236 bytes (spirv-cross --reflect of the shipped SPIR-V; tools: notes/vkair1/tools/reflect_table.py)
 inline constexpr FxField kT_fly[] = {
@@ -942,14 +952,14 @@ inline constexpr unsigned kInShape = 1, kInDetail = 2, kInMap = 4, kInField = 8;
 FxStat takeVolSkyStat();
 //! lane VKCLOUD2: the fly march's t0.. (cloud_fly_ps / cloud_fly_a_ps reflected; t7 cvBlue only in _a, cfSdf Load'd)
 inline constexpr int kFlyTex = 9;
+inline constexpr int kCloudMaxTex = 16;	// Milestone A (bungo1): march_a uses 14 (t0..t13), headroom for Milestone B
 struct CloudRun
 {
 	bool accum = false;             //!< the _a twins (Cloud Accumulation)
 	bool fly = false;               //!< lane VKCLOUD2: the march with the fly-through box (tex in kFlyTex order)
 	int mw = 0, mh = 0, hw = 0, hh = 0, cur = 0;
 	std::uintptr_t marchKey = 0, histKey[2] = {};  //!< shared targets: key = RGBA16F colour, key + 1 = RG32F depth
-	FxTex tex[kFlyTex];             //!< the march's t0.. (march: map shape detail sun moon scene trans; _a: + blue at t3;
-	                                //!< fly: shape detail map trans sun moon scene blue sdf)
+	FxTex tex[kCloudMaxTex];        //!< the march's t0.. (march: map..rest + 5 bungo1; _a: + blue at t3; fly: kFlyTex order)
 	std::uint8_t march[kT_flyBytes > kT_march_aBytes ? kT_flyBytes : kT_march_aBytes] = {};
 	std::uint8_t resolve[kT_resolve_aBytes] = {};
 	int red = 0;                    //!< gates only: 1 the resolve's march / history inputs swapped, 2 the march's t1 / t2

@@ -39,6 +39,21 @@ cbuffer LooseUniforms : register(b31, space0)
 	float4 csSheetB[CS_SHEETS];	// uv at the zenith + the scroll, the altitude km, the sheet's alpha
 	float4 csSheetC[CS_SHEETS];	// the blend target's share, hex cells per tile
 	float csUnitKm;	// km a world unit
+	float4 cvFusLayer[3];	// Milestone A (bungo1): base, top, cover, density (m, m, 0..1, rel)
+	float4 cvFusLayerType;	// midStreak, main type, midForm, closure
+	float4 cvFusLayerOn;	// on1, on2, on3, nimbostratus
+	float4 cvFusWind01;	// L1 offset xy, L2 offset xy (m)
+	float4 cvFusWind2;	// L3 offset xy (m), evolution (m), lifePhase
+	float4 cvFusWindDir01;	// L1 dir xy, L2 dir xy
+	float4 cvFusWindDir2;	// L3 dir xy, shear, storm
+	float4 cvFusDrift2;	// L3 drift xy, regional, convection
+	float4 cvFusMain0;	// billow, edgeSoft, detailSize, edgeCarve
+	float4 cvFusMain1;	// baseRagged, stratusLumps, stratusCarve, massSize
+	float4 cvFusLow0;	// size, elongation, devReach, devOn
+	float4 cvFusMid0;	// cloudletSize, sheetJoin, sparseThreshold, edgeSoft
+	float4 cvFusMid1;	// edgeErosion, interiorDetail, thinDensity, puff
+	float4 cvFusMid2;	// thickThickness, thinThickness, puffSize, packIce
+	float4 cvFusShape0;	// x=1 bungo1 shape (0=red oldshape), y=extinction (0.05/m), z=flags, w=0
 };
 #include "cloud_common.hlsli"
 
@@ -49,6 +64,14 @@ cbuffer LooseUniforms : register(b31, space0)
 
 Texture2D<float4> csSheetTex[CS_SHEETS] : register(t3, space0); SamplerState _csSheetTex_sampler[CS_SHEETS] : register(s3, space0);
 Texture2D<float4> csSheetTex2[CS_SHEETS] : register(t11, space0); SamplerState _csSheetTex2_sampler[CS_SHEETS] : register(s11, space0);
+Texture2D<float4> cvFusMap : register(t19, space0); SamplerState _cvFusMap_sampler : register(s19, space0);
+Texture2D<float4> cvDisp : register(t20, space0); SamplerState _cvDisp_sampler : register(s20, space0);
+Texture2D<float4> cvHeightLut : register(t21, space0); SamplerState _cvHeightLut_sampler : register(s21, space0);
+Texture2D<float4> cvEvo : register(t22, space0); SamplerState _cvEvo_sampler : register(s22, space0);
+Texture2D<float4> cvDev : register(t23, space0); SamplerState _cvDev_sampler : register(s23, space0);
+
+#define WW_FUS_CAM_XY_M (csFit.xy * 1000.0f)
+#include "cloud_bungo1_density.hlsli"
 
 static float4 fragColor;
 
@@ -96,6 +119,10 @@ void frag_main()
 		bool r1 = false, r2 = false;
 		float aOcc = csSheetP.y;
 		float invZ = 1.0 / max( csS.z, 1e-3 );
+		const bool fusOn = cvFusShape0.x > 0.5;
+		const bool mainActive = fusOn && cvFusLayerOn.y > 0.5 && cvFusLayer[1].w > 0.0 && cvFusLayer[1].z > 0.0;
+		const float mainMidKm = 0.0005 * ( cvFusLayer[1].x + cvFusLayer[1].y );
+		const float4 mainMacro = mainActive ? VcMainMacro( csLine( ab, mainMidKm ).xy * 1000.0 ) : float4( 0.0, 0.0, 0.0, 0.475 );
 		for ( int r = 0; r < 2; r++ ) {
 			float2 rg = r == 0 ? csSheetP.xy : csSheetP.zw;
 			if ( or( rg.y <= rg.x, T <= 1e-4 ) )
@@ -105,9 +132,16 @@ void frag_main()
 			float dh = ( rg.y - rg.x ) / float( steps );
 			for ( int k = 0; k < steps; k++ ) {
 				float a = rg.y - ( float( k ) + 0.5 ) * dh;
-				float d = cloudDensity( csLine( ab, a ) );
-				if ( d > 0.0 )
-					T *= exp( -kCvSigma * d * dh * invZ );
+				float3 pKm = csLine( ab, a );
+				if ( fusOn ) {
+					float sig = VcSigmaMacroKm( pKm, false, 1.0, mainMacro );
+					if ( sig > 0.0 )
+						T *= exp( -sig * 1000.0 * dh * invZ );
+				} else {
+					float d = cloudDensity( pKm );
+					if ( d > 0.0 )
+						T *= exp( -kCvSigma * d * dh * invZ );
+				}
 				float t2 = T * T;
 				aOcc = lerp( aOcc, a, t2 * t2 );
 				s += dh;
@@ -133,20 +167,45 @@ void frag_main()
 	}
 	if ( csMode == 1 ) {
 		cvFootKm = csFit.w;	// the noise mips at the map's texel
-		for ( int b = 1; b >= 0; b-- ) {
-			float base = cvBands.baseKm[b], top = cvBands.topKm[b];
-			if ( or( cvBands.density[b] <= 0.0, top <= base ) )
-				continue;
-			float dh = ( top - base ) / float( csSteps );
-			for ( int i = 0; i < csSteps; i++ ) {
-				float h = top - ( float( i ) + 0.5 ) * dh;
-				float d = cloudDensity( csLine( ab, h ) );
-				if ( d <= 0.0 )
+		if ( cvFusShape0.x > 0.5 ) {
+			const bool mainActive = cvFusLayerOn.y > 0.5 && cvFusLayer[1].w > 0.0 && cvFusLayer[1].z > 0.0;
+			const float mainMidKm = 0.0005 * ( cvFusLayer[1].x + cvFusLayer[1].y );
+			const float4 mainMacro = mainActive ? VcMainMacro( csLine( ab, mainMidKm ).xy * 1000.0 ) : float4( 0.0, 0.0, 0.0, 0.475 );
+			for ( int l = 2; l >= 0; l-- ) {
+				const float on = l == 0 ? cvFusLayerOn.x : ( l == 1 ? cvFusLayerOn.y : cvFusLayerOn.z );
+				if ( on < 0.5 || cvFusLayer[l].w <= 0.0 || cvFusLayer[l].z <= 0.0 )
 					continue;
-				if ( zTop < 0.0 )
-					zTop = h + 0.5 * dh;
-				zBot = h - 0.5 * dh;
-				od += kCvSigma * d * dh / csS.z;
+				float base = cvFusLayer[l].x * 0.001, top = cvFusLayer[l].y * 0.001;
+				if ( top <= base )
+					continue;
+				float dh = ( top - base ) / float( csSteps );
+				for ( int i = 0; i < csSteps; i++ ) {
+					float h = top - ( float( i ) + 0.5 ) * dh;
+					float sig = VcSigmaMacroKm( csLine( ab, h ), false, 1.0, mainMacro );
+					if ( sig <= 0.0 )
+						continue;
+					if ( zTop < 0.0 )
+						zTop = h + 0.5 * dh;
+					zBot = h - 0.5 * dh;
+					od += sig * 1000.0 * dh / csS.z;
+				}
+			}
+		} else {
+			for ( int b = 1; b >= 0; b-- ) {
+				float base = cvBands.baseKm[b], top = cvBands.topKm[b];
+				if ( or( cvBands.density[b] <= 0.0, top <= base ) )
+					continue;
+				float dh = ( top - base ) / float( csSteps );
+				for ( int i = 0; i < csSteps; i++ ) {
+					float h = top - ( float( i ) + 0.5 ) * dh;
+					float d = cloudDensity( csLine( ab, h ) );
+					if ( d <= 0.0 )
+						continue;
+					if ( zTop < 0.0 )
+						zTop = h + 0.5 * dh;
+					zBot = h - 0.5 * dh;
+					od += kCvSigma * d * dh / csS.z;
+				}
 			}
 		}
 	} else if ( csMode == 3 && csSheetN > 0 ) {

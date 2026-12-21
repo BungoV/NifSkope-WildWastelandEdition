@@ -12,6 +12,7 @@
 #include "features/vkframe/vkbolt.h"	// Wave 282D: the strips' pass (lane VKOBJ15) draws the channel
 #include "features/vkframe/vkobjmesh.h"	// Wave 282D: directTexUpload (the channel's across profile)
 #include "gl/lookdevstage.h"
+#include "features/weather/weathergen.h"
 #include "features/sky/atmosphere.h"
 #include "features/sky/atmomath.h"
 #include "features/exposure/cellhdr.h"
@@ -230,7 +231,10 @@ struct Tgt	// a colour (RGBA16F) + depth (R32F) pair in one FBO
 struct CvGpu
 {
 	WwCloudInShare::Vol shape, detail;	// lane VKCLOUD10: shared targets while the view is on Vulkan
-	std::shared_ptr<char> inKeys{ new char[3], std::default_delete<char[]>() };	// their keys: heap bytes (a QHash value moves); [2] = blue
+	WwCloudInShare::Vol fusMap, disp, heightLut, evo, dev;	// Milestone A (bungo1): 2048^2 map, 128^2 disp, 64x16 LUT, 512^2 evo, 128^2 dev
+	std::shared_ptr<char> inKeys{ new char[8], std::default_delete<char[]>() };	// [0]shape,[1]detail,[2]blue,[3]fusMap,[4]disp,[5]lut,[6]evo,[7]dev
+	float lastLifePhase = -1e9f, lastDevCover = -1.0f, lastDevType = -1.0f, lastDevClosure = -1.0f;
+	std::vector<std::uint8_t> evoCpu;
 	Tgt march, hist[2];
 	int cur = 0;
 	bool histOk = false;
@@ -278,6 +282,33 @@ const std::vector<std::uint8_t> & noise( bool detail )
 	static const std::vector<std::uint8_t> s = WwCloudNoise::shapeVolume();
 	static const std::vector<std::uint8_t> d = WwCloudNoise::detailVolume();
 	return detail ? d : s;
+}
+
+//! Milestone A (bungo1): generated assets built once a process on all cores
+const std::vector<std::uint8_t> & fusBaseVol()
+{
+	static const std::vector<std::uint8_t> v = WwCloudNoise::Bungo1::baseVolume();
+	return v;
+}
+const std::vector<std::uint8_t> & fusDetailVol()
+{
+	static const std::vector<std::uint8_t> v = WwCloudNoise::Bungo1::detailVolume();
+	return v;
+}
+const std::vector<std::uint8_t> & fusCloudMap()
+{
+	static const std::vector<std::uint8_t> v = WwCloudNoise::Bungo1::cloudMap();
+	return v;
+}
+const std::vector<std::uint8_t> & fusDispMap()
+{
+	static const std::vector<std::uint8_t> v = WwCloudNoise::Bungo1::displacementMap();
+	return v;
+}
+const std::vector<float> & fusHeightLut()
+{
+	static const std::vector<float> v = WwCloudNoise::Bungo1::heightLut();
+	return v;
 }
 
 /* lane VKSHARE1: while the view is on Vulkan (WW_VKVIEW=1, its size settled) the march and history targets live on the
@@ -726,6 +757,20 @@ struct CvRedo
 	float hazeAbs = 0.0f;	// Wave 282I: cvDeckL.z (Fusion's absolute horizon luminance for the closing haze; 0 = ap's)
 	float glow[4] = { 1.0f, 1.0f, 1.0f, 0.0f };	// cvGlow: rgb the engine sun's chroma (luminance 1), w Fusion's keepEngineTint; 0 = off
 	float glowW = 0.0f, glowGain = 1.0f;	// the weather's glow and the ambient's luminance gain (log)
+	// Milestone A (bungo1): 3-layer weather parameters packed for LooseUniforms
+	struct Bungo1Pack
+	{
+		float layer[3][4] = {};	// base, top, cover, density (m, m, 0..1, rel)
+		float layerType[4] = {};	// midStreak, mainType, midForm, closure
+		float layerOn[4] = {};	// on1, on2, on3, nimbostratus
+		float wind01[4] = {}, wind2[4] = {};
+		float windDir01[4] = {}, windDir2[4] = {};
+		float drift2[4] = {};
+		float main0[4] = {}, main1[4] = {};
+		float low0[4] = {};
+		float mid0[4] = {}, mid1[4] = {}, mid2[4] = {};
+		float shape0[4] = {};	// x=1 bungo1 on (0=red oldshape), y=0.05/m extinction, z=flags, w=0
+	} bungo1;
 	int tier = 0, hw = 1, hh = 1, mw = 1, mh = 1, stride = 1, cur = 0, prev = 1;
 	float phase[2] = {}, frameNo = 0.0f;
 	int blueSlice = 0;	// lane CLOUD5 round 2: the blue noise slice of this 16-frame refresh cycle
@@ -1536,9 +1581,185 @@ bool ensureNative( Tgt & t, int w, int h )
 bool ensureNoiseNative( CvGpu & g )
 {
 	const std::uintptr_t k = reinterpret_cast<std::uintptr_t>( g.inKeys.get() );
-	const bool s = WwCloudInShare::ensureVolNative( g.shape, k, noise( false ).data(), WwCloudNoise::kShapeN, "cvShape" );
-	const bool d = WwCloudInShare::ensureVolNative( g.detail, k + 1, noise( true ).data(), WwCloudNoise::kDetailN, "cvDetail" );
-	return s && d;
+	if ( red( "oldshape" ) ) {
+		const bool s = WwCloudInShare::ensureVolNative( g.shape, k, noise( false ).data(), WwCloudNoise::kShapeN, "cvShape" );
+		const bool d = WwCloudInShare::ensureVolNative( g.detail, k + 1, noise( true ).data(), WwCloudNoise::kDetailN, "cvDetail" );
+		return s && d;
+	}
+	namespace B = WwCloudNoise::Bungo1;
+	const bool s = WwCloudInShare::ensureVolRgbaNative( g.shape, k, fusBaseVol().data(), B::kBaseN, "cvShape" );
+	const bool d = WwCloudInShare::ensureVolRgbaNative( g.detail, k + 1, fusDetailVol().data(), B::kDetailN, "cvDetail" );
+	const bool m = WwCloudInShare::ensureTex2DNative( g.fusMap, k + 3, fusCloudMap().data(), fusCloudMap().size(), B::kMapN, B::kMapN, 0x8058u, "cvFusMap" );
+	const bool dp = WwCloudInShare::ensureTex2DNative( g.disp, k + 4, fusDispMap().data(), fusDispMap().size(), B::kDispN, B::kDispN, 0x8058u, "cvDisp" );
+	const bool lut = WwCloudInShare::ensureTex2DNative( g.heightLut, k + 5, fusHeightLut().data(), fusHeightLut().size() * sizeof( float ), B::kLutH, B::kLutT, 0x8814u /* GL_RGBA32F */, "cvHeightLut" );
+	return s && d && m && dp && lut;
+}
+
+bool ensureEvoDevNative( CvGpu & g, const CvRedo::Bungo1Pack & bp )
+{
+	if ( bp.shape0[0] <= 0.5f )
+		return true;
+	namespace B = WwCloudNoise::Bungo1;
+	const std::uintptr_t k = reinterpret_cast<std::uintptr_t>( g.inKeys.get() );
+	const float lifePhase = bp.wind2[3];
+	const bool evoLive = g.evo.shared && WwVkPresent::sharedTargetIs( k + 6, 0 );
+	const bool needEvo = !evoLive || g.evoCpu.empty() || std::fabs( lifePhase - g.lastLifePhase ) > 0.002f;
+	if ( needEvo ) {
+		g.evoCpu = B::evolveMap( fusCloudMap().data(), B::kMapN, B::kEvoN, lifePhase );
+		if ( !WwCloudInShare::ensureTex2DNative( g.evo, k + 6, g.evoCpu.data(), g.evoCpu.size(), B::kEvoN, B::kEvoN, 0x8058u, "cvEvo", true ) )
+			return false;
+		g.lastLifePhase = lifePhase;
+		g.lastDevCover = -1.0f;
+	}
+	const float mainCover = bp.layer[1][2], mainType = bp.layerType[1], closure = bp.layerType[3];
+	const bool devLive = g.dev.shared && WwVkPresent::sharedTargetIs( k + 7, 0 );
+	const bool needDev = !devLive || std::fabs( mainCover - g.lastDevCover ) > 0.002f
+		|| std::fabs( mainType - g.lastDevType ) > 0.002f || std::fabs( closure - g.lastDevClosure ) > 0.002f;
+	if ( needDev ) {
+		const auto devCpu = B::developMap( g.evoCpu.data(), B::kEvoN, fusCloudMap().data(), B::kMapN, mainCover, mainType, closure );
+		if ( !WwCloudInShare::ensureTex2DNative( g.dev, k + 7, devCpu.data(), devCpu.size() * sizeof( std::uint16_t ), B::kDevN, B::kDevN, 0x822Fu /* GL_RG16F */, "cvDev", true ) )
+			return false;
+		g.lastDevCover = mainCover;
+		g.lastDevType = mainType;
+		g.lastDevClosure = closure;
+	}
+	return true;
+}
+
+//! Milestone A (bungo1): ResolveLayers + ClassClouds + Blend (VolumetricCloudsModel.h:91-134, 379-536)
+void resolveBungo1( const WwCloudMap & m, double secs, CvRedo::Bungo1Pack & out )
+{
+	out = CvRedo::Bungo1Pack();
+	const bool on = !red( "oldshape" );
+	out.shape0[0] = on ? 1.0f : 0.0f;
+	out.shape0[1] = 0.05f;	// Light.extinction = 0.05/m = 50/km
+	out.shape0[2] = float( 1u | 8u );	// kVcLightReuse | kVcDevelopment
+	if ( !on )
+		return;
+	struct WRow
+	{
+		float cover[3] = { 0.02f, 0.15f, 0.25f };
+		float type[3] = { 0.3f, 0.85f, 0.4f };
+		float heightOffset = 300.0f;
+		float thickness = 0.6f;
+		float density = 1.0f;
+		float nimbostratus = 0.0f;
+		float storm = 0.0f;
+	};
+	auto rowOf = []( const char * cls ) -> WRow {
+		WRow w;
+		auto set = [&]( float c1, float c2, float c3, float y2, float off, float thick, float nim, float st ) {
+			w.cover[0] = c1; w.cover[1] = c2; w.cover[2] = c3;
+			w.type[0] = 0.3f; w.type[1] = y2; w.type[2] = 0.4f;
+			w.heightOffset = off; w.thickness = thick; w.nimbostratus = nim; w.storm = st;
+		};
+		if ( !cls ) return w;
+		if ( std::strcmp( cls, "radstorm" ) == 0 ) { set( 0.55f, 0.98f, 0.55f, 0.30f, -300.0f, 1.4f, 0.7f, 0.5f ); }
+		else if ( std::strcmp( cls, "storm" ) == 0 ) { set( 0.60f, 0.99f, 0.50f, 0.50f, -400.0f, 1.6f, 0.9f, 1.0f ); }
+		else if ( std::strcmp( cls, "rain" ) == 0 || std::strcmp( cls, "drizzle" ) == 0 ) { set( 0.55f, 0.97f, 0.60f, 0.15f, -300.0f, 1.3f, 0.6f, 0.0f ); w.density = 1.3f; }
+		else if ( std::strcmp( cls, "snow" ) == 0 ) { set( 0.40f, 0.93f, 0.50f, 0.10f, -200.0f, 1.1f, 0.4f, 0.0f ); }
+		else if ( std::strcmp( cls, "smoke" ) == 0 ) { set( 0.75f, 1.00f, 0.50f, 0.35f, -700.0f, 1.5f, 0.5f, 0.6f ); }
+		else if ( std::strcmp( cls, "fog" ) == 0 || std::strcmp( cls, "mist" ) == 0 ) { set( 0.70f, 0.85f, 0.30f, 0.10f, -600.0f, 0.8f, 0.2f, 0.0f ); }
+		else if ( std::strcmp( cls, "duststorm" ) == 0 ) { set( 0.85f, 0.95f, 0.20f, 0.05f, -800.0f, 0.7f, 0.2f, 0.0f ); }
+		else if ( std::strcmp( cls, "overcast" ) == 0 || std::strcmp( cls, "polluted" ) == 0 || std::strcmp( cls, "dust" ) == 0 ) { set( 0.30f, 0.95f, 0.50f, 0.20f, -150.0f, 1.0f, 0.0f, 0.0f ); }
+		else { set( 0.02f, 0.15f, 0.25f, 0.85f, 300.0f, 0.6f, 0.0f, 0.0f ); }
+		return w;
+	};
+	WwWeatherGen::In gin[2];
+	quint32 gid[2] = {};
+	float gpct = 1.0f;
+	const int gn = wwLookdevWeatherGen( gin, gid, gpct );
+	WRow w;
+	if ( gn >= 1 ) {
+		const WRow cur = rowOf( WwWeatherGen::classify( gin[0].edid, gin[0].flags, gin[0].precipType, gin[0].thunder ) );
+		if ( gn >= 2 ) {
+			const WRow prev = rowOf( WwWeatherGen::classify( gin[1].edid, gin[1].flags, gin[1].precipType, gin[1].thunder ) );
+			const float t = std::clamp( gpct, 0.0f, 1.0f );
+			auto lp = [&]( float a, float b ) { return a + ( b - a ) * t; };
+			for ( int i = 0; i < 3; ++i ) {
+				w.cover[i] = lp( prev.cover[i], cur.cover[i] );
+				w.type[i] = lp( prev.type[i], cur.type[i] );
+			}
+			w.heightOffset = lp( prev.heightOffset, cur.heightOffset );
+			w.thickness = lp( prev.thickness, cur.thickness );
+			w.density = lp( prev.density, cur.density );
+			w.nimbostratus = lp( prev.nimbostratus, cur.nimbostratus );
+			w.storm = lp( prev.storm, cur.storm );
+		} else {
+			w = cur;
+		}
+	}
+	// ResolveLayers with bungo1 defaults (VolumetricCloudsSettings.h + VolumetricCloudsModel.h:476-536)
+	const float off = w.heightOffset;
+	float base[3] = { 450.0f + off, 1500.0f + off, 4500.0f + 0.5f * off + 1000.0f };
+	float top[3] = { base[0] + 550.0f, base[1] + 2500.0f * w.thickness, base[2] + 2250.0f * 0.45f };
+	const float cov[3] = { std::clamp( w.cover[0], 0.0f, 1.0f ), std::clamp( w.cover[1], 0.0f, 1.0f ), std::clamp( w.cover[2] * 0.10f, 0.0f, 1.0f ) };
+	const float dens[3] = { 0.6f, std::max( w.density, 0.0f ), 0.10f };	// Mid 0.10 x 50/km = 5/km
+	for ( int i = 0; i < 3; ++i ) {
+		const float lift = std::max( base[i], 150.0f ) - base[i];
+		base[i] += lift;
+		top[i] = std::max( top[i] + lift, base[i] + 1.0f );
+		out.layer[i][0] = base[i];
+		out.layer[i][1] = top[i];
+		out.layer[i][2] = cov[i];
+		out.layer[i][3] = dens[i];
+	}
+	auto smooth01 = []( float a, float b, float x ) {
+		const float t = std::clamp( ( x - a ) / ( b - a ), 0.0f, 1.0f );
+		return t * t * ( 3.0f - 2.0f * t );
+	};
+	const float closure = smooth01( 0.70f, 1.0f, cov[1] );
+	out.layerType[0] = 0.0f;	// midStreak
+	out.layerType[1] = std::clamp( w.type[1], 0.0f, 1.0f );
+	out.layerType[2] = 0.0f;	// midForm
+	out.layerType[3] = closure;
+	out.layerOn[0] = 1.0f;
+	out.layerOn[1] = 1.0f;
+	out.layerOn[2] = 1.0f;
+	out.layerOn[3] = std::clamp( w.nimbostratus, 0.0f, 1.0f );
+	// Wind & evolution (VolumetricCloudsModel.h:629-731)
+	auto bearing = []( float deg, float d[2] ) {
+		const float r = deg * 0.017453292f;
+		d[0] = std::sin( r );
+		d[1] = std::cos( r );
+	};
+	float wdir[3][2];
+	bearing( 35.0f - 15.0f, wdir[0] );
+	bearing( 35.0f, wdir[1] );
+	bearing( 35.0f + 40.0f, wdir[2] );
+	const double wspd[3] = { 12.0, 12.0, 12.0 * 1.6 };
+	auto wrapM = []( double v ) -> float {
+		constexpr double W = 288000.0;
+		return float( v - std::floor( ( v + 0.5 * W ) / W ) * W );
+	};
+	out.wind01[0] = wrapM( double( wdir[0][0] ) * wspd[0] * secs );
+	out.wind01[1] = wrapM( double( wdir[0][1] ) * wspd[0] * secs );
+	out.wind01[2] = wrapM( double( wdir[1][0] ) * wspd[1] * secs );
+	out.wind01[3] = wrapM( double( wdir[1][1] ) * wspd[1] * secs );
+	const float lifeMin = m.recx14.evolutionMin > 0.0f ? std::clamp( m.recx14.evolutionMin, 1.0f, 1440.0f ) : 25.0f;
+	const double lifeRaw = secs / ( double( lifeMin ) * 60.0 );
+	out.wind2[0] = wrapM( double( wdir[2][0] ) * wspd[2] * secs );
+	out.wind2[1] = wrapM( double( wdir[2][1] ) * wspd[2] * secs );
+	out.wind2[2] = wrapM( wspd[1] * secs );
+	out.wind2[3] = float( lifeRaw - std::floor( lifeRaw / 4096.0 ) * 4096.0 );
+	out.windDir01[0] = wdir[0][0]; out.windDir01[1] = wdir[0][1];
+	out.windDir01[2] = wdir[1][0]; out.windDir01[3] = wdir[1][1];
+	out.windDir2[0] = wdir[2][0]; out.windDir2[1] = wdir[2][1];
+	out.windDir2[2] = 0.02f;	// shear
+	out.windDir2[3] = std::clamp( w.storm, 0.0f, 1.0f );
+	out.drift2[0] = 0.0f; out.drift2[1] = 0.0f; out.drift2[2] = 0.0f;
+	out.drift2[3] = out.layerType[1];	// convection
+	out.main0[0] = 1.2f; out.main0[1] = 1.0f; out.main0[2] = 500.0f; out.main0[3] = 0.32f;
+	out.main1[0] = 0.05f; out.main1[1] = 0.10f; out.main1[2] = 0.15f; out.main1[3] = 1.0f;
+	out.low0[0] = 1.0f; out.low0[1] = 3.0f;
+	out.low0[2] = std::max( base[2] - top[1], 0.0f );	// DevelopmentReach
+	out.low0[3] = 1.0f;	// development on
+	out.mid0[0] = 9000.0f; out.mid0[1] = 0.32f; out.mid0[2] = 0.62f; out.mid0[3] = 0.30f;
+	out.mid1[0] = 0.25f; out.mid1[1] = 0.35f; out.mid1[2] = 0.15f; out.mid1[3] = 0.0f;
+	const float iceTop = std::clamp( std::max( m.band[1].ice, m.band[2].ice ), 0.0f, 1.0f );
+	const float iceOth = std::clamp( m.band[0].ice, 0.0f, 1.0f );
+	out.mid2[0] = 450.0f; out.mid2[1] = 100.0f; out.mid2[2] = 1600.0f;
+	out.mid2[3] = std::round( iceTop * 1000.0f ) + iceOth * 0.999f;
 }
 
 void ensureBlueNative( CvGpu & g )
@@ -1721,7 +1942,25 @@ void fusionSource( const WwAtmoFrame & f, const float keyW[3], float keyK, float
 	float dk[4];
 	const bool deck = keyW[2] > 0.0f && wwCloudDeckThrough( keyW[2], dk );
 	d.fus[2] = ( deck && !red( "nodeckms" ) ) ? d.deckHz[3] : 0.0f;	// VcDeckClosing x (deckRing.x > 0)
-	d.fus[3] = deck ? dk[3] : 0.0f;
+	float tauM = deck ? dk[3] : 0.0f;
+	if ( deck && d.bungo1.shape0[0] > 0.5f ) {
+		// Milestone A (bungo1): RingTex[261].y is the mean vertical optical depth of the bungo1 3-layer deck (not the legacy 1.5 km deck)
+		const float ext = d.bungo1.shape0[1];
+		float bTau = 0.0f;
+		if ( d.bungo1.layerOn[1] > 0.5f && d.bungo1.layer[1][2] > 0.0f && d.bungo1.layer[1][3] > 0.0f ) {
+			const float depth = std::max( d.bungo1.layer[1][1] - d.bungo1.layer[1][0], 1.0f );
+			const float c = d.bungo1.layer[1][2], y = d.bungo1.layerType[1], dens = d.bungo1.layer[1][3];
+			float cD = ( 0.15f + 0.35f * c ) * ( 1.0f - y ) + y;
+			cD = cD + ( 0.85f - cD ) * sstep( 0.93f, 0.98f, c ) * ( 1.0f - y );
+			bTau += ext * dens * ( 0.55f * depth * cD ) * std::pow( std::max( cD, 0.05f ), 0.6f ) * ( 0.75f + 0.25f * y ) * 0.85f;
+		}
+		if ( d.bungo1.layerOn[0] > 0.5f && d.bungo1.layer[0][2] > 0.0f && d.bungo1.layer[0][3] > 0.0f ) {
+			const float depth = std::max( d.bungo1.layer[0][1] - d.bungo1.layer[0][0], 1.0f );
+			bTau += ext * d.bungo1.layer[0][3] * ( 0.25f * depth ) * ( 0.7f * d.bungo1.layer[0][2] + 0.5f * d.bungo1.layerOn[3] );
+		}
+		tauM = std::max( bTau, 0.1f );
+	}
+	d.fus[3] = tauM;
 	float tk[3], und[3];
 	WwAtmoMath::cpuTrans( std::max( d.cam.km[2], 0.0f ), keyW[2], f.haze, false, tk );
 	for ( int c = 0; c < 3; c++ ) {
@@ -1814,6 +2053,8 @@ struct CvMarchFields
 	const WwVkPresent::FxField *tint, *albedoD, *sceneZ, *knee, *powder, *deckHz, *deckL, *fus, *fusDn, *fusDeck, *glow;
 	const WwVkPresent::FxField *atRay, *atMieS, *atMieE, *atHaze, *atOzone, *atG, *atHazeAlbedo, *atHazeSpec, *atMsOld;
 	const WwVkPresent::FxField *restE1, *restE2, *restR, *restP;	// RestTau
+	const WwVkPresent::FxField *fusLayer, *fusLayerType, *fusLayerOn, *fusWind01, *fusWind2, *fusWindDir01, *fusWindDir2;
+	const WwVkPresent::FxField *fusDrift2, *fusMain0, *fusMain1, *fusLow0, *fusMid0, *fusMid1, *fusMid2, *fusShape0;
 
 	static CvMarchFields build( const WwVkPresent::FxField * tab, int n )
 	{
@@ -1828,7 +2069,9 @@ struct CvMarchFields
 			F( "cvFrame" ), F( "cvMaxKm" ), F( "cvSlab" ), F( "cvProbe" ), F( "cvMsOn" ), F( "cvMsG" ), F( "cvWaterK" ), F( "cvTopOn" ), F( "cvAmbDark" ),
 			F( "cvTint" ), F( "cvAlbedoD" ), F( "cvSceneZ" ), F( "cvKnee" ), F( "cvPowder" ), F( "cvDeckHz" ), F( "cvDeckL" ), F( "cvFus" ), F( "cvFusDn" ), F( "cvFusDeck" ), F( "cvGlow" ),
 			F( "atRay" ), F( "atMieS" ), F( "atMieE" ), F( "atHaze" ), F( "atOzone" ), F( "atG" ), F( "atHazeAlbedo" ), F( "atHazeSpec" ), F( "atMsOld" ),
-			F( "cvRestE1" ), F( "cvRestE2" ), F( "cvRestR" ), F( "cvRestP" )
+			F( "cvRestE1" ), F( "cvRestE2" ), F( "cvRestR" ), F( "cvRestP" ),
+			F( "cvFusLayer" ), F( "cvFusLayerType" ), F( "cvFusLayerOn" ), F( "cvFusWind01" ), F( "cvFusWind2" ), F( "cvFusWindDir01" ), F( "cvFusWindDir2" ),
+			F( "cvFusDrift2" ), F( "cvFusMain0" ), F( "cvFusMain1" ), F( "cvFusLow0" ), F( "cvFusMid0" ), F( "cvFusMid1" ), F( "cvFusMid2" ), F( "cvFusShape0" )
 		};
 	}
 	static const CvMarchFields & get( bool accum )
@@ -1897,22 +2140,54 @@ bool restTauBuild( CvGpu & g, const CvRedo & d, const WwCloudMap & m, const floa
 	std::fill( out, out + 16, 0.0f );
 	if ( red( "norest" ) || d.fus[0] < 0.5f || !shapeK || !detailK )
 		return false;
-	// the live ranges, merged, highest first (cloudDensity is 0 outside the Low and Mid bands)
+	// the live ranges, merged, highest first (bungo1 3 layers when enabled, else legacy Low+Mid bands)
 	float rg[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
 	int nr = 0;
-	for ( int b = 1; b >= 0; b-- ) {
-		if ( d.b.density[b] <= 0.0f || d.b.topKm[b] <= d.b.baseKm[b] )
-			continue;
-		rg[nr][0] = d.b.baseKm[b];
-		rg[nr][1] = d.b.topKm[b];
-		nr++;
-	}
-	if ( nr == 2 && rg[1][1] > rg[0][1] )
-		std::swap( rg[0], rg[1] );
-	if ( nr == 2 && rg[1][1] >= rg[0][0] ) {	// overlapping: one range
-		rg[0][0] = std::min( rg[0][0], rg[1][0] );
-		rg[1][0] = rg[1][1] = 0.0f;
-		nr = 1;
+	if ( d.bungo1.shape0[0] > 0.5f ) {
+		float raw[3][2];
+		int nraw = 0;
+		for ( int l = 2; l >= 0; l-- ) {
+			if ( d.bungo1.layerOn[l] < 0.5f || d.bungo1.layer[l][2] <= 0.0f || d.bungo1.layer[l][3] <= 0.0f )
+				continue;
+			const float bKm = d.bungo1.layer[l][0] * 0.001f;
+			const float tKm = ( d.bungo1.layer[l][1] + ( l == 1 && d.bungo1.low0[3] > 0.5f ? d.bungo1.low0[2] : 0.0f ) ) * 0.001f;
+			if ( tKm > bKm ) {
+				raw[nraw][0] = bKm;
+				raw[nraw][1] = tKm;
+				nraw++;
+			}
+		}
+		// sort highest top first and merge overlapping into <= 2 ranges
+		for ( int i = 0; i < nraw; i++ )
+			for ( int j = i + 1; j < nraw; j++ )
+				if ( raw[j][1] > raw[i][1] )
+					std::swap( raw[i], raw[j] );
+		for ( int i = 0; i < nraw; i++ ) {
+			if ( nr > 0 && raw[i][1] >= rg[nr - 1][0] ) {
+				rg[nr - 1][0] = std::min( rg[nr - 1][0], raw[i][0] );
+			} else if ( nr < 2 ) {
+				rg[nr][0] = raw[i][0];
+				rg[nr][1] = raw[i][1];
+				nr++;
+			} else {
+				rg[1][0] = std::min( rg[1][0], raw[i][0] );
+			}
+		}
+	} else {
+		for ( int b = 1; b >= 0; b-- ) {
+			if ( d.b.density[b] <= 0.0f || d.b.topKm[b] <= d.b.baseKm[b] )
+				continue;
+			rg[nr][0] = d.b.baseKm[b];
+			rg[nr][1] = d.b.topKm[b];
+			nr++;
+		}
+		if ( nr == 2 && rg[1][1] > rg[0][1] )
+			std::swap( rg[0], rg[1] );
+		if ( nr == 2 && rg[1][1] >= rg[0][0] ) {	// overlapping: one range
+			rg[0][0] = std::min( rg[0][0], rg[1][0] );
+			rg[1][0] = rg[1][1] = 0.0f;
+			nr = 1;
+		}
 	}
 	if ( nr == 0 )
 		return false;
@@ -1951,6 +2226,18 @@ bool restTauBuild( CvGpu & g, const CvRedo & d, const WwCloudMap & m, const floa
 	t.tex[2].type = 0;
 	t.tex[2].shared = mapK;
 	t.tex[2].sampler = WwVkPresent::kFxLinearClamp;
+	if ( d.bungo1.shape0[0] > 0.5f ) {
+		const std::uintptr_t kN = reinterpret_cast<std::uintptr_t>( g.inKeys.get() );
+		const std::uintptr_t fk[5] = { g.fusMap.shared ? kN + 3 : 0, g.disp.shared ? kN + 4 : 0,
+			g.heightLut.shared ? kN + 5 : 0, g.evo.shared ? kN + 6 : 0, g.dev.shared ? kN + 7 : 0 };
+		const int fs[5] = { WwVkPresent::kFxLinearRepeat, WwVkPresent::kFxLinearRepeat,
+			WwVkPresent::kFxLinearClamp, WwVkPresent::kFxLinearRepeat, WwVkPresent::kFxLinearRepeat };
+		for ( int i = 0; i < 5; i++ ) {
+			t.fusTex[i].type = 0;
+			t.fusTex[i].shared = fk[i];
+			t.fusTex[i].sampler = fs[i];
+		}
+	}
 	WwVkPresent::FxNativePack pk( WwVkPresent::kT_cloudshadow, int( std::size( WwVkPresent::kT_cloudshadow ) ), t.loose, sizeof( t.loose ) );
 	for ( int i = 0; i < 2 * V::kCalN; i++ )
 		pk.setF( "cvCal", cal[i], i );
@@ -1980,6 +2267,22 @@ bool restTauBuild( CvGpu & g, const CvRedo & d, const WwCloudMap & m, const floa
 	pk.setI( "csSheetN", 0 );
 	pk.setFv( "csSheetP", rangesV, 4 );
 	pk.setF( "csUnitKm", float( kUnitKm ) );
+	for ( int i = 0; i < 3; i++ )
+		pk.setFv( "cvFusLayer", d.bungo1.layer[i], 4, i );
+	pk.setFv( "cvFusLayerType", d.bungo1.layerType, 4 );
+	pk.setFv( "cvFusLayerOn", d.bungo1.layerOn, 4 );
+	pk.setFv( "cvFusWind01", d.bungo1.wind01, 4 );
+	pk.setFv( "cvFusWind2", d.bungo1.wind2, 4 );
+	pk.setFv( "cvFusWindDir01", d.bungo1.windDir01, 4 );
+	pk.setFv( "cvFusWindDir2", d.bungo1.windDir2, 4 );
+	pk.setFv( "cvFusDrift2", d.bungo1.drift2, 4 );
+	pk.setFv( "cvFusMain0", d.bungo1.main0, 4 );
+	pk.setFv( "cvFusMain1", d.bungo1.main1, 4 );
+	pk.setFv( "cvFusLow0", d.bungo1.low0, 4 );
+	pk.setFv( "cvFusMid0", d.bungo1.mid0, 4 );
+	pk.setFv( "cvFusMid1", d.bungo1.mid1, 4 );
+	pk.setFv( "cvFusMid2", d.bungo1.mid2, 4 );
+	pk.setFv( "cvFusShape0", d.bungo1.shape0, 4 );
 	if ( !WwVkPresent::cloudShadowRun( t, why ) ) {
 		g.restWhy = why;
 		return false;
@@ -2043,9 +2346,18 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	const V::Droplet drop = V::dropletParams( m.recx14.dropletUm > 0.0f ? m.recx14.dropletUm : V::kDropletUm );
 	float cal[2 * V::kCalN];
 	calibrated( g, d.b, cal );
+	ensureEvoDevNative( g, d.bungo1 );
 	float rest[16];
 	const bool restOn = restTauBuild( g, d, m, cal, shapeK, detailK, mapK, rest );
-	setTex( t.tex[d.accum ? 8 : 7], restOn ? g.restKey : 0, 0, WwVkPresent::kFxLinearClamp );
+	const int restSlot = d.accum ? 8 : 7;
+	setTex( t.tex[restSlot], restOn ? g.restKey : 0, 0, WwVkPresent::kFxLinearClamp );
+	if ( d.bungo1.shape0[0] > 0.5f ) {
+		setTex( t.tex[restSlot + 1], g.fusMap.shared ? kNoise + 3 : 0, 0, WwVkPresent::kFxLinearRepeat );
+		setTex( t.tex[restSlot + 2], g.disp.shared ? kNoise + 4 : 0, 0, WwVkPresent::kFxLinearRepeat );
+		setTex( t.tex[restSlot + 3], g.heightLut.shared ? kNoise + 5 : 0, 0, WwVkPresent::kFxLinearClamp );
+		setTex( t.tex[restSlot + 4], g.evo.shared ? kNoise + 6 : 0, 0, WwVkPresent::kFxLinearRepeat );
+		setTex( t.tex[restSlot + 5], g.dev.shared ? kNoise + 7 : 0, 0, WwVkPresent::kFxLinearRepeat );
+	}
 	{	// one line a change: whether the march reads the column profile, and over what
 		static std::string lastRest;
 		char rb[256];
@@ -2109,6 +2421,27 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 	mp.f4( mf.restE2, rest[4], rest[5], rest[6], rest[7] );
 	mp.f4( mf.restR, rest[8], rest[9], rest[10], rest[11] );
 	mp.f4( mf.restP, rest[12], rest[13], rest[14], rest[15] );
+	{
+		float layFlat[12];
+		for ( int i = 0; i < 3; i++ )
+			for ( int c = 0; c < 4; c++ )
+				layFlat[i * 4 + c] = d.bungo1.layer[i][c];
+		mp.fvArr( mf.fusLayer, layFlat, 4, 3 );
+		mp.f4( mf.fusLayerType, d.bungo1.layerType[0], d.bungo1.layerType[1], d.bungo1.layerType[2], d.bungo1.layerType[3] );
+		mp.f4( mf.fusLayerOn, d.bungo1.layerOn[0], d.bungo1.layerOn[1], d.bungo1.layerOn[2], d.bungo1.layerOn[3] );
+		mp.f4( mf.fusWind01, d.bungo1.wind01[0], d.bungo1.wind01[1], d.bungo1.wind01[2], d.bungo1.wind01[3] );
+		mp.f4( mf.fusWind2, d.bungo1.wind2[0], d.bungo1.wind2[1], d.bungo1.wind2[2], d.bungo1.wind2[3] );
+		mp.f4( mf.fusWindDir01, d.bungo1.windDir01[0], d.bungo1.windDir01[1], d.bungo1.windDir01[2], d.bungo1.windDir01[3] );
+		mp.f4( mf.fusWindDir2, d.bungo1.windDir2[0], d.bungo1.windDir2[1], d.bungo1.windDir2[2], d.bungo1.windDir2[3] );
+		mp.f4( mf.fusDrift2, d.bungo1.drift2[0], d.bungo1.drift2[1], d.bungo1.drift2[2], d.bungo1.drift2[3] );
+		mp.f4( mf.fusMain0, d.bungo1.main0[0], d.bungo1.main0[1], d.bungo1.main0[2], d.bungo1.main0[3] );
+		mp.f4( mf.fusMain1, d.bungo1.main1[0], d.bungo1.main1[1], d.bungo1.main1[2], d.bungo1.main1[3] );
+		mp.f4( mf.fusLow0, d.bungo1.low0[0], d.bungo1.low0[1], d.bungo1.low0[2], d.bungo1.low0[3] );
+		mp.f4( mf.fusMid0, d.bungo1.mid0[0], d.bungo1.mid0[1], d.bungo1.mid0[2], d.bungo1.mid0[3] );
+		mp.f4( mf.fusMid1, d.bungo1.mid1[0], d.bungo1.mid1[1], d.bungo1.mid1[2], d.bungo1.mid1[3] );
+		mp.f4( mf.fusMid2, d.bungo1.mid2[0], d.bungo1.mid2[1], d.bungo1.mid2[2], d.bungo1.mid2[3] );
+		mp.f4( mf.fusShape0, d.bungo1.shape0[0], d.bungo1.shape0[1], d.bungo1.shape0[2], d.bungo1.shape0[3] );
+	}
 	mp.f1( mf.frame, d.frameNo );
 	mp.f1( mf.maxKm, pr.maxKm );
 	mp.f1( mf.slab, 0.0f );
@@ -2185,7 +2518,7 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 			"cloudvol: native bands low %.2f..%.2f km d %.2f cov %.3f | mid %.2f..%.2f km d %.2f cov %.3f | sheet %.3f"
 			" | cal low @.25 %.3f @.5 %.3f @.95 %.3f @1 %.3f | deckAp on %.0f cover %.3f tKey %.3f tSky %.3f | amb %.3g,%.3g,%.3g keyK %.3g"
 			" | deck closing %.2f hz %.2f,%.2f,%.2f under %.3g | low tint %.2f,%.2f,%.2f"
-			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g deckLum %.3g | glow %.2f key %.2f,%.2f,%.2f keep %.2f gain %.3g\n",
+			" | fusion src %.0f buried %.2f deckms %.2f tauM %.3g dn %.3g,%.3g,%.3g deckC %.3g,%.3g,%.3g deckAbs %.3g,%.3g,%.3g hzAbs %.3g,%.3g,%.3g deckLum %.3g | glow %.2f key %.2f,%.2f,%.2f keep %.2f gain %.3g | bungo1 %.0f L1 %.0f..%.0f c%.2f L2 %.0f..%.0f c%.2f y%.2f L3 %.0f..%.0f c%.2f\n",
 			double( d.b.baseKm[0] ), double( d.b.topKm[0] ), double( d.b.density[0] ), double( d.b.coverage[0] ),
 			double( d.b.baseKm[1] ), double( d.b.topKm[1] ), double( d.b.density[1] ), double( d.b.coverage[1] ),
 			double( d.b.sheet ), double( V::calAt( cal, 0.25f ) ), double( V::calAt( cal, 0.5f ) ),
@@ -2197,7 +2530,10 @@ bool runCloudNative( CvGpu & g, const CvRedo & d, const WwAtmoFrame & f, const W
 			double( d.fusDn[1] ), double( d.fusDn[2] ), double( d.fusDeck[0] ), double( d.fusDeck[1] ), double( d.fusDeck[2] ),
 			double( d.deckAbs[0] ), double( d.deckAbs[1] ), double( d.deckAbs[2] ), double( d.hzAbs[0] ), double( d.hzAbs[1] ),
 			double( d.hzAbs[2] ), double( 0.2126f * d.fusDeck[0] + 0.7152f * d.fusDeck[1] + 0.0722f * d.fusDeck[2] ),
-			double( d.glowW ), double( d.glow[0] ), double( d.glow[1] ), double( d.glow[2] ), double( d.glow[3] ), double( d.glowGain ) );
+			double( d.glowW ), double( d.glow[0] ), double( d.glow[1] ), double( d.glow[2] ), double( d.glow[3] ), double( d.glowGain ),
+			double( d.bungo1.shape0[0] ), double( d.bungo1.layer[0][0] ), double( d.bungo1.layer[0][1] ), double( d.bungo1.layer[0][2] ),
+			double( d.bungo1.layer[1][0] ), double( d.bungo1.layer[1][1] ), double( d.bungo1.layer[1][2] ), double( d.bungo1.layerType[1] ),
+			double( d.bungo1.layer[2][0] ), double( d.bungo1.layer[2][1] ), double( d.bungo1.layer[2][2] ) );
 		if ( lastBands != buf ) {
 			lastBands = buf;
 			fputs( buf, stderr );
@@ -2771,9 +3107,11 @@ bool wwCloudVolDraw( Scene * scene, const WwCloudVolView & view, QStringList & d
 				g_apUnder[3] = 1.0f;
 			}
 		}
+		resolveBungo1( m, view.cloudSeconds, d.bungo1 );	// Milestone A (bungo1): 3-layer weather mapping
+		const float deckCov = d.bungo1.shape0[0] > 0.5f ? d.bungo1.layer[1][2] : b.coverage[0];
 		glowDeck( d );	// Fusion's glowing deck: the radstorm's engine sun and glowed ambient (red noglow)
-		deckClosing( f, keyW, keyK, b.coverage[0], d );	// Wave 282H: Fusion's closing deck (red nodeck)
-		fusionSource( f, keyW, keyK, b.coverage[0], d );	// Wave 282I: Fusion's VcSource (red oursrc)
+		deckClosing( f, keyW, keyK, deckCov, d );	// Wave 282H: Fusion's closing deck (red nodeck)
+		fusionSource( f, keyW, keyK, deckCov, d );	// Wave 282I: Fusion's VcSource (red oursrc)
 		d.tier = s.tier;
 		d.hw = hw;
 		d.hh = hh;

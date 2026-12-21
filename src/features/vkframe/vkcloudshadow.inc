@@ -8,7 +8,7 @@
  * sheet with no cache twin is copied into its own twin when its format can be shared, else the run is refused by name. */
 namespace
 {
-constexpr int kCsBindings = 11;  // b31; t64..t66, t67[8], t75[8]; s128..s130, s131[8], s139[8]
+constexpr int kCsBindings = 21;  // b31; t64..t66, t67[8], t75[8], t83..t87; s128..s130, s131[8], s139[8], s147..s151
 
 struct CloudShadow
 {
@@ -47,19 +47,19 @@ bool csStatic( std::string & why )
 	if ( D.made )
 		return true;
 	const double t0 = nowMs();
-	static const std::uint32_t kBind[kCsBindings] = { 31, 64, 65, 66, 67, 75, 128, 129, 130, 131, 139 };
-	static const std::uint32_t kCount[kCsBindings] = { 1, 1, 1, 1, 8, 8, 1, 1, 1, 8, 8 };
+	static const std::uint32_t kBind[kCsBindings] = { 31, 64, 65, 66, 67, 75, 83, 84, 85, 86, 87, 128, 129, 130, 131, 139, 147, 148, 149, 150, 151 };
+	static const std::uint32_t kCount[kCsBindings] = { 1, 1, 1, 1, 8, 8, 1, 1, 1, 1, 1, 1, 1, 1, 8, 8, 1, 1, 1, 1, 1 };
 	VkDescriptorSetLayoutBinding b[kCsBindings] = {};
 	for ( int k = 0; k < kCsBindings; k++ ) {
 		b[k].binding = kBind[k];
-		b[k].descriptorType = k == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : k < 6 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+		b[k].descriptorType = k == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : k < 11 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
 		b[k].descriptorCount = kCount[k];
 		b[k].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
 	VkDescriptorSetLayoutCreateInfo lci { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 	lci.bindingCount = kCsBindings;
 	lci.pBindings = b;
-	VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 19 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 19 } };
+	VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 24 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 24 } };
 	VkDescriptorPoolCreateInfo pci { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	pci.maxSets = 1;
 	pci.poolSizeCount = 3;
@@ -257,13 +257,17 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 	FxNames names;
 	if ( !native )
 		names.add( tgt->tex );
-	VkImageView views[3 + 2 * kCloudShadowSheets] = {};
-	int smp[3 + 2 * kCloudShadowSheets] = {};
+	constexpr int kCsTotalTex = 3 + 2 * kCloudShadowSheets + kCloudShadowFusTex;
+	VkImageView views[kCsTotalTex] = {};
+	int smp[kCsTotalTex] = {};
 	bool cacheTwins = false;
-	for ( int k = 0; k < 3 + 2 * kCloudShadowSheets; k++ ) {
-		FxTex x = k < 3 ? t.tex[k] : k < 3 + kCloudShadowSheets ? t.sheet[k - 3] : t.sheet2[k - 3 - kCloudShadowSheets];
+	for ( int k = 0; k < kCsTotalTex; k++ ) {
+		FxTex x = k < 3 ? t.tex[k]
+			: k < 3 + kCloudShadowSheets ? t.sheet[k - 3]
+			: k < 3 + 2 * kCloudShadowSheets ? t.sheet2[k - 3 - kCloudShadowSheets]
+			: t.fusTex[k - 3 - 2 * kCloudShadowSheets];
 		smp[k] = x.sampler;
-		if ( !native && k >= 3 && x.tex && !x.shared ) {
+		if ( !native && k >= 3 && k < 3 + 2 * kCloudShadowSheets && x.tex && !x.shared ) {
 			const std::uintptr_t ck = objTexKey( x.tex, 0 );
 			const Shared * cs = ck ? farTwinFind( ck ) : nullptr;
 			if ( cs && cs->view ) {  // the texture cache's twin of this sheet: read in place, no copy
@@ -278,7 +282,7 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 		if ( !native && !x.shared && x.tex )
 			x.shared = farSharedOf( x.tex );
 		if ( !fxSlot( x, views[k], names, S.copies, w ) )
-			return refuse( std::string( k < 3 ? "the cloud shadow's input " : "sheets: a layer texture with no cache twin (" )
+			return refuse( std::string( k < 3 ? "the cloud shadow's input " : k < 3 + 2 * kCloudShadowSheets ? "sheets: a layer texture with no cache twin (" : "the cloud shadow's fusTex (" )
 				+ std::to_string( k ) + ( k < 3 ? ": " : "): " ) + w );
 	}
 	if ( !native && cacheTwins && !objTexFlush( w ) )
@@ -291,17 +295,19 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 		std::memmove( u + 676, u + 672, 12 );
 	const bool swapSheets = ( t.red & 1 ) != 0;  // red: csSheetTex <-> csSheetTex2
 	VkDescriptorBufferInfo bi { D.ubo, kFxLooseAt, VkDeviceSize( kT_cloudshadowBytes ) };
-	VkDescriptorImageInfo ii[2][3 + 2 * kCloudShadowSheets] = {};
-	for ( int k = 0; k < 3 + 2 * kCloudShadowSheets; k++ ) {
+	VkDescriptorImageInfo ii[2][kCsTotalTex] = {};
+	for ( int k = 0; k < kCsTotalTex; k++ ) {
 		int src = k;
-		if ( swapSheets && k >= 3 )
+		if ( swapSheets && k >= 3 && k < 3 + 2 * kCloudShadowSheets )
 			src = k < 3 + kCloudShadowSheets ? k + kCloudShadowSheets : k - kCloudShadowSheets;
 		ii[0][k].imageView = views[src];
 		ii[0][k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		ii[1][k].sampler = F.smp[std::clamp( smp[src], 0, int( kFxSamplers ) - 1 )];
 	}
-	static const std::uint32_t kImg[5] = { 64, 65, 66, 67, 75 }, kSmp[5] = { 128, 129, 130, 131, 139 };
-	static const int kFirst[5] = { 0, 1, 2, 3, 3 + kCloudShadowSheets }, kN[5] = { 1, 1, 1, kCloudShadowSheets, kCloudShadowSheets };
+	static const std::uint32_t kImg[10] = { 64, 65, 66, 67, 75, 83, 84, 85, 86, 87 };
+	static const std::uint32_t kSmp[10] = { 128, 129, 130, 131, 139, 147, 148, 149, 150, 151 };
+	static const int kFirst[10] = { 0, 1, 2, 3, 3 + kCloudShadowSheets, 19, 20, 21, 22, 23 };
+	static const int kN[10] = { 1, 1, 1, kCloudShadowSheets, kCloudShadowSheets, 1, 1, 1, 1, 1 };
 	VkWriteDescriptorSet ws[kCsBindings] = {};
 	for ( int k = 0; k < kCsBindings; k++ ) {
 		VkWriteDescriptorSet & x = ws[k];
@@ -314,7 +320,7 @@ bool cloudShadowRun( const CloudShadowRun & t, std::string & why )
 			x.pBufferInfo = &bi;
 			continue;
 		}
-		const int e = ( k - 1 ) % 5, im = ( k - 1 ) < 5;
+		const int e = ( k - 1 ) % 10, im = ( k - 1 ) < 10;
 		x.dstBinding = im ? kImg[e] : kSmp[e];
 		x.descriptorCount = std::uint32_t( kN[e] );
 		x.descriptorType = im ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;

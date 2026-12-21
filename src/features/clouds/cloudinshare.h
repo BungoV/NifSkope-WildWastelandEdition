@@ -64,6 +64,64 @@ inline bool ensureVolNative( Vol & v, std::uintptr_t key, const std::uint8_t * b
 	return true;
 }
 
+//! Milestone A (bungo1): pure-Vulkan native 3D RGBA8 noise volume + full mip chain via CPU 2x2x2 mipgen
+inline bool ensureVolRgbaNative( Vol & v, std::uintptr_t key, const std::uint8_t * bytes, int n, const char * name )
+{
+	const bool live = v.shared && WwVkPresent::sharedTargetIs( key, 0 );
+	if ( live )
+		return true;
+	v.tex = 0;
+	v.shared = false;
+	std::string why;
+	const int levels = chainLevels( n );
+	if ( !WwVkPresent::sharedTargetNative( key, 1, n, n, n, 0x8058u /* GL_RGBA8 */, why, levels ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudvol: native %s rgba refused: %s\n", name, why.c_str() );
+		return false;
+	}
+	if ( bytes && !WwVkPresent::sharedUploadNative( key, bytes, std::size_t( n ) * std::size_t( n ) * std::size_t( n ) * 4u, 0, -1, true, why ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudvol: native %s rgba upload failed: %s\n", name, why.c_str() );
+		return false;
+	}
+	v.shared = true;
+	v.made++;
+	return true;
+}
+
+//! Milestone A (bungo1): pure-Vulkan native 2D texture (cvFusMap, cvDisp, cvHeightLut, cvEvo, cvDev)
+inline bool ensureTex2DNative( Vol & v, std::uintptr_t key, const void * data, std::size_t bytes, int w, int h, unsigned glFmt,
+	const char * name, bool forceUpload = false )
+{
+	const bool live = v.shared && WwVkPresent::sharedTargetIs( key, 0 );
+	if ( live ) {
+		if ( forceUpload && data && bytes ) {
+			std::string why;
+			if ( !WwVkPresent::sharedUploadNative( key, data, bytes, 0, 0, false, why ) ) {
+				std::fprintf( stderr, "cloudvol: native %s re-upload failed: %s\n", name, why.c_str() );
+				return false;
+			}
+		}
+		return true;
+	}
+	v.tex = 0;
+	v.shared = false;
+	std::string why;
+	if ( !WwVkPresent::sharedTargetNative( key, 0, w, h, 1, glFmt, why, 1 ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudvol: native %s %dx%d refused: %s\n", name, w, h, why.c_str() );
+		return false;
+	}
+	if ( data && bytes && !WwVkPresent::sharedUploadNative( key, data, bytes, 0, 0, false, why ) ) {
+		v.refused = true;
+		std::fprintf( stderr, "cloudvol: native %s upload failed: %s\n", name, why.c_str() );
+		return false;
+	}
+	v.shared = true;
+	v.made++;
+	return true;
+}
+
 //! Wave 150D.3B: pure-Vulkan native 2D cloud map target (zero GL)
 inline bool ensureMapNative( Vol & v, int & size, std::uintptr_t key, int n, unsigned glFmt, bool & remade )
 {

@@ -8083,7 +8083,7 @@ SkyStat takeSkyStat()
 namespace
 {
 enum FxProgId { kFxVolsky, kFxMarch, kFxMarchA, kFxResolve, kFxResolveA, kFxFly, kFxFlyA, kFxProgs };
-constexpr int kFxMaxTex = WwVkPresent::kFlyTex;
+constexpr int kFxMaxTex = WwVkPresent::kCloudMaxTex;
 constexpr VkDeviceSize kFxLooseAt = 512;  // b31 past b0 (336), on any minUniformBufferOffsetAlignment up to 256
 
 struct FxProg
@@ -8201,11 +8201,11 @@ bool fxStatic( std::string & why )
 	F.prog[kFxVolsky].looseBytes = WwVkPresent::kT_volskyBytes;
 	F.prog[kFxMarch].code = vkframe_cloud_march_view_ps_spv;
 	F.prog[kFxMarch].bytes = sizeof( vkframe_cloud_march_view_ps_spv );
-	F.prog[kFxMarch].ntex = 8;	// RestTau: + t7 cvRest
+	F.prog[kFxMarch].ntex = 13;	// Milestone A (bungo1): t0..t7 + t8..t12 (cvFusMap..cvDev)
 	F.prog[kFxMarch].looseBytes = WwVkPresent::kT_marchBytes;
 	F.prog[kFxMarchA].code = vkframe_cloud_march_a_view_ps_spv;
 	F.prog[kFxMarchA].bytes = sizeof( vkframe_cloud_march_a_view_ps_spv );
-	F.prog[kFxMarchA].ntex = 9;	// RestTau: + t8 cvRest
+	F.prog[kFxMarchA].ntex = 14;	// Milestone A (bungo1): t0..t8 + t9..t13 (cvFusMap..cvDev)
 	F.prog[kFxMarchA].looseBytes = WwVkPresent::kT_march_aBytes;
 	F.prog[kFxResolve].code = vkframe_cloud_resolve_view_ps_spv;
 	F.prog[kFxResolve].bytes = sizeof( vkframe_cloud_resolve_view_ps_spv );
